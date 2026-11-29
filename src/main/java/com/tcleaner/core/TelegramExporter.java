@@ -140,7 +140,9 @@ public class TelegramExporter {
 
         @Override
         public void write(String text) {
-            currentLine.append(text);
+            for (int i = 0; i < text.length(); i++) {
+                appendCharacter(text.charAt(i));
+            }
         }
 
         @Override
