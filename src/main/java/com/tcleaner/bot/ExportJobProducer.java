@@ -172,6 +172,17 @@ public class ExportJobProducer {
         return (main != null ? main : 0L) + (express != null ? express : 0L) + (subscription != null ? subscription : 0L);
     }
 
+    /**
+     * Returns the pending count shown in interactive bot queue messages.
+     * Background subscription jobs are deliberately excluded because users cannot
+     * see or manage those jobs from their export message.
+     */
+    public long getUserQueueLength() {
+        Long main = redis.opsForList().size(queueName);
+        Long express = redis.opsForList().size(queueName + EXPRESS_QUEUE_SUFFIX);
+        return (main != null ? main : 0L) + (express != null ? express : 0L);
+    }
+
     public boolean hasActiveProcessingJob() {
         return Boolean.TRUE.equals(redis.hasKey(ACTIVE_PROCESSING_JOB_KEY));
     }
