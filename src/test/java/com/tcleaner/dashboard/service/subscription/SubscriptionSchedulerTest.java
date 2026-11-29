@@ -126,9 +126,9 @@ class SubscriptionSchedulerTest {
         when(jobProducer.getQueueLength()).thenReturn(0L);
 
         // Подписка: sinceDate = 25 ч назад, period = 24h → период истёк
-        // desiredTimeMsk = текущее МСК + 10 мин → окно открылось 20 мин назад (windowStart = target - 30min)
+        // desiredTimeMsk = текущее МСК + 4 мин → 5-минутное окно уже открылось.
         Instant sinceDate = Instant.now().minusSeconds(25 * 3600L);
-        String desiredTime = mskHhMm(10); // через 10 мин от сейчас — окно открылось 20 мин назад
+        String desiredTime = mskHhMm(4);
 
         ChatSubscription sub = activeSub(1L, 100L, 200L, 24, desiredTime, sinceDate, null);
         when(repository.findDueForRun(any())).thenReturn(List.of(sub));
@@ -151,7 +151,7 @@ class SubscriptionSchedulerTest {
         when(jobProducer.getQueueLength()).thenReturn(0L);
 
         Instant sinceDate = Instant.now().minusSeconds(25 * 3600L);
-        String desiredTime = mskHhMm(10);
+        String desiredTime = mskHhMm(4);
         ChatSubscription sub = activeSub(1L, 100L, 200L, 24, desiredTime, sinceDate, null);
         when(repository.findDueForRun(any())).thenReturn(List.of(sub));
         when(chatRepository.findAllById(any())).thenReturn(List.of(chat(200L, "@testchat")));
@@ -174,7 +174,7 @@ class SubscriptionSchedulerTest {
     @DisplayName("runDueSubscriptions: кандидат ВНЕ окна desired_time (target=23:00 МСК, now=07:00 МСК) → isInDesiredWindow=false")
     void skipsWhenOutsideDesiredWindow() {
         // desired_time_msk = "23:00" МСК
-        // windowStart = 23:00 МСК - 30min = 22:30 МСК
+        // windowStart = 23:00 МСК - 5min = 22:55 МСК
         // now = 07:00 МСК → задолго до окна → isInDesiredWindow должен вернуть false
         String desiredTime = "23:00";
         Instant sinceDate = Instant.parse("2026-04-22T00:00:00Z");
@@ -198,8 +198,8 @@ class SubscriptionSchedulerTest {
         when(jobProducer.hasActiveProcessingJob()).thenReturn(false);
         when(jobProducer.getQueueLength()).thenReturn(0L);
 
-        // desiredTimeMsk = текущее МСК + 10 мин → окно уже открыто
-        String desiredTime = mskHhMm(10);
+        // desiredTimeMsk = текущее МСК + 4 мин → 5-минутное окно уже открыто
+        String desiredTime = mskHhMm(4);
         Instant sinceDate = Instant.now().minusSeconds(26 * 3600L);
         // lastSuccessAt = всего 5 часов назад, period = 24h → 19 часов ещё не прошло
         Instant lastSuccessAt = Instant.now().minusSeconds(5 * 3600L);
@@ -221,7 +221,7 @@ class SubscriptionSchedulerTest {
 
         // Подписка в допустимом окне и период истёк
         Instant sinceDate = Instant.now().minusSeconds(25 * 3600L);
-        String desiredTime = mskHhMm(10);
+        String desiredTime = mskHhMm(4);
         ChatSubscription sub = activeSub(4L, 100L, 200L, 24, desiredTime, sinceDate, null);
 
         when(repository.findDueForRun(any())).thenReturn(List.of(sub));
@@ -240,7 +240,7 @@ class SubscriptionSchedulerTest {
     @Test
     @DisplayName("isInDesiredWindow: после desired_time окно остаётся открытым до конца суток — catch-up при занятом воркере")
     void isInDesiredWindow_afterDesiredTime_remainsOpen() {
-        // desiredTimeMsk = "09:00" МСК, windowStart = 08:30.
+        // desiredTimeMsk = "09:00" МСК, windowStart = 08:55.
         // now = 13:00 МСК — воркер был занят, но окно не должно закрываться +5 мин.
         // isPeriodElapsed гарантирует, что после успешного run подписка не выстрелит повторно.
         String desiredTime = "09:00";
@@ -263,7 +263,7 @@ class SubscriptionSchedulerTest {
         when(jobProducer.getQueueLength()).thenReturn(0L);
 
         Instant sinceDate = Instant.now().minusSeconds(25 * 3600L);
-        String desiredTime = mskHhMm(10);
+        String desiredTime = mskHhMm(4);
         ChatSubscription sub = activeSub(20L, 100L, 200L, 24, desiredTime, sinceDate, null);
         when(repository.findDueForRun(any())).thenReturn(List.of(sub));
         when(chatRepository.findAllById(any())).thenReturn(List.of(chat(200L, "@testchat")));
@@ -295,7 +295,7 @@ class SubscriptionSchedulerTest {
     @Test
     @DisplayName("isPeriodElapsed: первый запуск (anchor=null) ВНЕ desired-окна → НЕ истёк")
     void isPeriodElapsed_firstRunOutsideDesiredWindow_returnsFalse() {
-        // Подписка создана в 04:00 МСК с desiredTimeMsk=10:00 (окно 09:30-16:00).
+        // Подписка создана в 04:00 МСК с desiredTimeMsk=10:00 (окно 09:55-16:00).
         // sinceDate=4ч назад → now>sinceDate=true. До фикса возвращалось true,
         // подписка сразу же выстреливала в случайное время первого tick'а.
         ZonedDateTime zDt = ZonedDateTime.now(MSK).withHour(4).withMinute(0).withSecond(0).withNano(0);
@@ -318,12 +318,12 @@ class SubscriptionSchedulerTest {
     @Test
     @DisplayName("isPeriodElapsed: первый запуск (anchor=null) В desired-окне → истёк")
     void isPeriodElapsed_firstRunInsideDesiredWindow_returnsTrue() {
-        // desiredTimeMsk=now+10мин → окно (windowStart=now-20мин) уже открыто.
+        // desiredTimeMsk=now+4мин → 5-минутное окно уже открыто.
         Instant now = Instant.now();
         Instant sinceDate = now.minusSeconds(3600);
         ChatSubscription sub = ChatSubscription.builder()
                 .id(51L).botUserId(100L).chatRefId(200L)
-                .periodHours(24).desiredTimeMsk(mskHhMm(10)).sinceDate(sinceDate)
+                .periodHours(24).desiredTimeMsk(mskHhMm(4)).sinceDate(sinceDate)
                 .status(SubscriptionStatus.ACTIVE).consecutiveFailures(0)
                 .lastRunAt(null).lastSuccessAt(null).lastFailureAt(null)
                 .lastConfirmAt(now)
@@ -374,31 +374,62 @@ class SubscriptionSchedulerTest {
         assertThat(elapsed).isFalse();
     }
 
-    // ─── isInDesiredWindow: полуночный разворот (desired≈00:10) ─────────────────
+    @Test
+    @DisplayName("isPeriodElapsed: повторный запуск открывается не раньше чем за 5 минут")
+    void recurringRunUsesFiveMinuteEarlyBuffer() {
+        Instant lastSuccess = ZonedDateTime.of(2026, 1, 14, 9, 0, 0, 0, MSK).toInstant();
+        ChatSubscription sub = activeSub(220L, 1L, 1L, 24, "09:00",
+                lastSuccess.minus(Duration.ofHours(24)), lastSuccess);
+        Instant beforeBuffer = ZonedDateTime.of(2026, 1, 15, 8, 54, 59, 0, MSK).toInstant();
+        Instant insideBuffer = ZonedDateTime.of(2026, 1, 15, 8, 55, 1, 0, MSK).toInstant();
+
+        assertThat(scheduler.isInDesiredWindow(sub, beforeBuffer)).isFalse();
+        assertThat(scheduler.isPeriodElapsed(sub, beforeBuffer)).isFalse();
+        assertThat(scheduler.isInDesiredWindow(sub, insideBuffer)).isTrue();
+        assertThat(scheduler.isPeriodElapsed(sub, insideBuffer)).isTrue();
+    }
 
     @Test
-    @DisplayName("isInDesiredWindow: midnight crossover — currentMsk=23:50, desired=00:10 → в окне")
+    @DisplayName("isPeriodElapsed/firstRun: желаемое окно открывается за 5 минут до desired_time")
+    void firstRunUsesFiveMinuteEarlyBuffer() {
+        Instant beforeBuffer = ZonedDateTime.of(2026, 1, 15, 9, 0, 0, 0, MSK).toInstant();
+        Instant insideBuffer = ZonedDateTime.of(2026, 1, 15, 9, 1, 1, 0, MSK).toInstant();
+        ChatSubscription sub = ChatSubscription.builder()
+                .id(221L).botUserId(1L).chatRefId(1L)
+                .periodHours(24).desiredTimeMsk("09:06").sinceDate(beforeBuffer.minusSeconds(3600))
+                .status(SubscriptionStatus.ACTIVE).consecutiveFailures(0)
+                .lastConfirmAt(beforeBuffer).createdAt(beforeBuffer).updatedAt(beforeBuffer)
+                .build();
+
+        assertThat(scheduler.isPeriodElapsed(sub, beforeBuffer)).isFalse();
+        assertThat(scheduler.isPeriodElapsed(sub, insideBuffer)).isTrue();
+    }
+
+    // ─── isInDesiredWindow: полуночный разворот (desired≈00:03) ─────────────────
+
+    @Test
+    @DisplayName("isInDesiredWindow: midnight crossover — currentMsk=23:59, desired=00:03 → в окне")
     void isInDesiredWindow_midnightCrossover_beforeMidnight_inWindow() {
-        ChatSubscription sub = activeSub(200L, 1L, 1L, 24, "00:10",
+        ChatSubscription sub = activeSub(200L, 1L, 1L, 24, "00:03",
                 Instant.now().minusSeconds(3600), null);
-        // 23:50 МСК — до полуночи, но после windowStart (23:40)
-        Instant now = ZonedDateTime.of(2026, 1, 15, 23, 50, 0, 0, MSK).toInstant();
+        // 23:59 МСК — до полуночи, но после windowStart (23:58)
+        Instant now = ZonedDateTime.of(2026, 1, 15, 23, 59, 0, 0, MSK).toInstant();
         assertThat(scheduler.isInDesiredWindow(sub, now)).isTrue();
     }
 
     @Test
-    @DisplayName("isInDesiredWindow: midnight crossover — currentMsk=04:00, desired=00:10 → в окне (до windowEnd 06:10)")
+    @DisplayName("isInDesiredWindow: midnight crossover — currentMsk=04:00, desired=00:03 → в окне (до windowEnd 06:03)")
     void isInDesiredWindow_midnightCrossover_afterMidnight_inWindow() {
-        ChatSubscription sub = activeSub(201L, 1L, 1L, 24, "00:10",
+        ChatSubscription sub = activeSub(201L, 1L, 1L, 24, "00:03",
                 Instant.now().minusSeconds(3600), null);
         Instant now = ZonedDateTime.of(2026, 1, 15, 4, 0, 0, 0, MSK).toInstant();
         assertThat(scheduler.isInDesiredWindow(sub, now)).isTrue();
     }
 
     @Test
-    @DisplayName("isInDesiredWindow: midnight crossover — currentMsk=12:00, desired=00:10 → вне окна")
+    @DisplayName("isInDesiredWindow: midnight crossover — currentMsk=12:00, desired=00:03 → вне окна")
     void isInDesiredWindow_midnightCrossover_midday_outOfWindow() {
-        ChatSubscription sub = activeSub(202L, 1L, 1L, 24, "00:10",
+        ChatSubscription sub = activeSub(202L, 1L, 1L, 24, "00:03",
                 Instant.now().minusSeconds(3600), null);
         Instant now = ZonedDateTime.of(2026, 1, 15, 12, 0, 0, 0, MSK).toInstant();
         assertThat(scheduler.isInDesiredWindow(sub, now)).isFalse();
@@ -407,13 +438,13 @@ class SubscriptionSchedulerTest {
     // ─── isInStrictFirstRunWindow через isPeriodElapsed (anchor=null) ────────
 
     @Test
-    @DisplayName("isPeriodElapsed/firstRun: desired=00:10 midnight crossover, current=23:55 → в окне → true")
+    @DisplayName("isPeriodElapsed/firstRun: desired=00:03 midnight crossover, current=23:59 → в окне → true")
     void isPeriodElapsed_firstRun_midnightCrossover_windowStart_inWindow() {
-        Instant now = ZonedDateTime.of(2026, 1, 15, 23, 55, 0, 0, MSK).toInstant();
+        Instant now = ZonedDateTime.of(2026, 1, 15, 23, 59, 0, 0, MSK).toInstant();
         Instant sinceDate = now.minusSeconds(3600);
         ChatSubscription sub = ChatSubscription.builder()
                 .id(210L).botUserId(1L).chatRefId(1L)
-                .periodHours(24).desiredTimeMsk("00:10").sinceDate(sinceDate)
+                .periodHours(24).desiredTimeMsk("00:03").sinceDate(sinceDate)
                 .status(SubscriptionStatus.ACTIVE).consecutiveFailures(0)
                 .lastConfirmAt(now).createdAt(now).updatedAt(now)
                 .build();
@@ -421,13 +452,13 @@ class SubscriptionSchedulerTest {
     }
 
     @Test
-    @DisplayName("isPeriodElapsed/firstRun: desired=00:10, current=04:00 (до windowEnd 06:10) → в окне → true")
+    @DisplayName("isPeriodElapsed/firstRun: desired=00:03, current=04:00 (до windowEnd 06:03) → в окне → true")
     void isPeriodElapsed_firstRun_midnightCrossover_windowEnd_inWindow() {
         Instant now = ZonedDateTime.of(2026, 1, 15, 4, 0, 0, 0, MSK).toInstant();
         Instant sinceDate = now.minusSeconds(3600);
         ChatSubscription sub = ChatSubscription.builder()
                 .id(211L).botUserId(1L).chatRefId(1L)
-                .periodHours(24).desiredTimeMsk("00:10").sinceDate(sinceDate)
+                .periodHours(24).desiredTimeMsk("00:03").sinceDate(sinceDate)
                 .status(SubscriptionStatus.ACTIVE).consecutiveFailures(0)
                 .lastConfirmAt(now).createdAt(now).updatedAt(now)
                 .build();
@@ -435,13 +466,13 @@ class SubscriptionSchedulerTest {
     }
 
     @Test
-    @DisplayName("isPeriodElapsed/firstRun: desired=00:10, current=12:00 → вне окна → false")
+    @DisplayName("isPeriodElapsed/firstRun: desired=00:03, current=12:00 → вне окна → false")
     void isPeriodElapsed_firstRun_midnightCrossoverWindowStart_outOfWindow() {
         Instant now = ZonedDateTime.of(2026, 1, 15, 12, 0, 0, 0, MSK).toInstant();
         Instant sinceDate = now.minusSeconds(3600);
         ChatSubscription sub = ChatSubscription.builder()
                 .id(212L).botUserId(1L).chatRefId(1L)
-                .periodHours(24).desiredTimeMsk("00:10").sinceDate(sinceDate)
+                .periodHours(24).desiredTimeMsk("00:03").sinceDate(sinceDate)
                 .status(SubscriptionStatus.ACTIVE).consecutiveFailures(0)
                 .lastConfirmAt(now).createdAt(now).updatedAt(now)
                 .build();
@@ -451,7 +482,7 @@ class SubscriptionSchedulerTest {
     @Test
     @DisplayName("isPeriodElapsed/firstRun: desired=20:00 (windowEnd crosses midnight), current=21:00 → в окне → true")
     void isPeriodElapsed_firstRun_windowEndCrossesMidnight_inWindow() {
-        // desired=20:00, windowStart=19:30, windowEnd=02:00
+        // desired=20:00, windowStart=19:55, windowEnd=02:00
         // windowEnd.isBefore(desired) → true (02:00 < 20:00)
         Instant now = ZonedDateTime.of(2026, 1, 15, 21, 0, 0, 0, MSK).toInstant();
         Instant sinceDate = now.minusSeconds(3600);
@@ -493,7 +524,7 @@ class SubscriptionSchedulerTest {
     }
 
     @Test
-    @DisplayName("isPeriodElapsed/firstRun: normal desired=12:00, current=10:00 (before windowStart 11:30) → false")
+    @DisplayName("isPeriodElapsed/firstRun: normal desired=12:00, current=10:00 (before windowStart 11:55) → false")
     void isPeriodElapsed_firstRun_normalCase_beforeWindow() {
         Instant now = ZonedDateTime.of(2026, 1, 15, 10, 0, 0, 0, MSK).toInstant();
         Instant sinceDate = now.minusSeconds(3600);
@@ -527,7 +558,7 @@ class SubscriptionSchedulerTest {
         when(jobProducer.getQueueLength()).thenReturn(0L);
 
         Instant sinceDate = Instant.now().minusSeconds(25 * 3600L);
-        String desiredTime = mskHhMm(10);
+        String desiredTime = mskHhMm(4);
 
         // Первая подписка: чат не найден
         ChatSubscription sub1 = activeSub(5L, 100L, 999L, 24, desiredTime, sinceDate, null);
@@ -567,7 +598,7 @@ class SubscriptionSchedulerTest {
     void chatRepositoryFailureIsGraceful() {
         when(jobProducer.hasActiveProcessingJob()).thenReturn(false);
         when(jobProducer.getQueueLength()).thenReturn(0L);
-        ChatSubscription sub = activeSub(7L, 70L, 700L, 24, mskHhMm(12),
+        ChatSubscription sub = activeSub(7L, 70L, 700L, 24, mskHhMm(4),
                 Instant.now().minusSeconds(25 * 3600L), null);
         when(repository.findDueForRun(any())).thenReturn(List.of(sub));
         when(chatRepository.findAllById(any())).thenThrow(new RuntimeException("DB down"));
@@ -586,7 +617,7 @@ class SubscriptionSchedulerTest {
         when(jobProducer.getQueueLength()).thenReturn(0L);
         // chat есть → enqueueOne идёт → jobProducer.enqueueSubscription бросает → catch на 120
         //   → recordFailure на 124 бросает → внутренний try/catch ловит (тестируемая ветка)
-        ChatSubscription sub = activeSub(8L, 80L, 800L, 24, mskHhMm(12),
+        ChatSubscription sub = activeSub(8L, 80L, 800L, 24, mskHhMm(4),
                 Instant.now().minusSeconds(25 * 3600L), null);
         Chat chatStub = chat(800L, "@chat800");
         when(repository.findDueForRun(any())).thenReturn(List.of(sub));
