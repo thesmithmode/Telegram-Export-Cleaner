@@ -489,6 +489,8 @@ class ExportBotTest {
             bot.consume(createTextMessageUpdate(123L, "@my_channel"));
             bot.consume(createCallbackUpdate(123L, ExportBot.CB_EXPORT_ALL));
 
+            verify(jobProducerMock).getUserQueueLength();
+            verify(jobProducerMock, never()).getQueueLength();
             verify(jobProducerMock, atLeast(1))
                     .storeQueueMsgId(eq("export_test_id"), eq(123L), anyInt());
         }

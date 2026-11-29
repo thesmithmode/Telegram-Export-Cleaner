@@ -141,3 +141,31 @@ class TestQueuePriority:
         consumer = _make_consumer()
         assert hasattr(consumer, "staging_subscription_name")
         assert consumer.staging_subscription_name == "telegram_export_subscription_processing"
+
+    @pytest.mark.asyncio
+    async def test_pending_positions_exclude_background_subscription_jobs(self):
+        """Позиции для бота включают только express/main, а не скрытые подписки."""
+        consumer = _make_consumer()
+        consumer.redis_client = AsyncMock()
+
+        queues = {
+            consumer.express_queue_name: [_make_job_json("express_task_001")],
+            consumer.queue_name: [_make_job_json("main_task_001")],
+            consumer.subscription_queue_name: [
+                _make_job_json("subscription_task_001", source="subscription")
+            ],
+        }
+        consumer.redis_client.llen = AsyncMock(
+            side_effect=lambda queue_name: len(queues[queue_name])
+        )
+        consumer.redis_client.lrange = AsyncMock(
+            side_effect=lambda queue_name, start, end: queues[queue_name][start:end + 1]
+        )
+
+        result = await consumer.get_pending_jobs()
+
+        assert result["total_count"] == 2
+        assert [job.task_id for job in result["jobs"]] == [
+            "express_task_001",
+            "main_task_001",
+        ]

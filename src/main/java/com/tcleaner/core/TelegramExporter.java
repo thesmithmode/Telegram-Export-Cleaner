@@ -14,7 +14,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.stream.StreamSupport;
 
 @Service
 public class TelegramExporter {
@@ -33,35 +32,15 @@ public class TelegramExporter {
         return processFile(inputPath, null);
     }
 
+    /**
+     * Compatibility API for callers that need the complete result as a list.
+     * JSON is still parsed one message at a time; callers handling large exports
+     * should use {@link #processFileStreaming(Path, MessageFilter, Writer)} to
+     * avoid retaining the complete cleaned output in memory as well.
+     */
     public List<String> processFile(Path inputPath, MessageFilter filter) throws IOException {
-        log.debug("Начало обработки файла: {}", inputPath);
-        validateInputFile(inputPath);
-
-        JsonNode root;
-        try {
-            root = objectMapper.readTree(inputPath.toFile());
-        } catch (Exception ex) {
-            log.error("Ошибка парсинга JSON: {}", ex.getMessage());
-            throw new TelegramExporterException("INVALID_JSON", "Невалидный JSON: " + ex.getMessage(), ex);
-        }
-
-        JsonNode messagesNode = root.get("messages");
-
-        if (messagesNode == null || !messagesNode.isArray()) {
-            log.warn("В файле отсутствует массив messages или он имеет неверный формат: {}", inputPath);
-            return List.of();
-        }
-
-        List<JsonNode> messages = StreamSupport
-                .stream(messagesNode.spliterator(), false)
-                .filter(n -> filter == null || filter.matches(n))
-                .collect(java.util.stream.Collectors.toList());
-
-        log.debug("Найдено {} сообщений для обработки", messages.size());
-
-        List<String> result = messageProcessor.processMessages(messages);
-        log.info("Обработано {} сообщений из файла {}", result.size(), inputPath.getFileName());
-
+        List<String> result = new ArrayList<>();
+        processFileStreaming(inputPath, filter, new LineCollector(result));
         return result;
     }
 
@@ -95,6 +74,11 @@ public class TelegramExporter {
                     written++;
                 }
             }
+
+            // Полный tree-парсер раньше отклонял malformed JSON после messages.
+            // Разбираем оставшиеся поля корневого объекта до его конца, чтобы
+            // streaming путь не принял усечённый файл за успешный экспорт.
+            consumeRemainderOfRootObject(parser);
         } catch (TelegramExporterException ex) {
             throw ex;
         } catch (Exception ex) {
@@ -107,18 +91,82 @@ public class TelegramExporter {
     }
 
     private boolean advanceToMessagesArray(JsonParser parser, Path inputPath) throws IOException {
-        while (parser.nextToken() != null) {
-            if (JsonToken.FIELD_NAME.equals(parser.currentToken())
-                    && "messages".equals(parser.getCurrentName())) {
-                JsonToken next = parser.nextToken();
-                if (JsonToken.START_ARRAY.equals(next)) {
+        JsonToken token = parser.nextToken();
+        if (!JsonToken.START_OBJECT.equals(token)) {
+            // root.get("messages") на non-object root всегда возвращает null.
+            parser.skipChildren();
+            return false;
+        }
+
+        String fieldName;
+        while ((fieldName = parser.nextFieldName()) != null) {
+            JsonToken valueToken = parser.nextToken();
+            if ("messages".equals(fieldName)) {
+                if (JsonToken.START_ARRAY.equals(valueToken)) {
                     return true;
                 }
                 log.warn("Поле messages не является массивом в файле: {}", inputPath);
-                return false;
             }
+
+            // Пропуск nested objects/arrays не ищет в них случайное поле
+            // messages, которого root.get("messages") никогда бы не увидел.
+            parser.skipChildren();
         }
         return false;
+    }
+
+    private void consumeRemainderOfRootObject(JsonParser parser) throws IOException {
+        while (parser.nextFieldName() != null) {
+            parser.nextToken();
+            parser.skipChildren();
+        }
+    }
+
+    private static final class LineCollector extends Writer {
+
+        private final List<String> lines;
+        private final StringBuilder currentLine = new StringBuilder();
+
+        private LineCollector(List<String> lines) {
+            this.lines = lines;
+        }
+
+        @Override
+        public void write(String text) {
+            char[] characters = text.toCharArray();
+            write(characters, 0, characters.length);
+        }
+
+        @Override
+        public void write(char[] buffer, int offset, int length) {
+            for (int i = offset; i < offset + length; i++) {
+                appendCharacter(buffer[i]);
+            }
+        }
+
+        @Override
+        public void write(int character) {
+            appendCharacter((char) character);
+        }
+
+        private void appendCharacter(char character) {
+            if (character == '\n') {
+                lines.add(currentLine.toString());
+                currentLine.setLength(0);
+            } else {
+                currentLine.append(character);
+            }
+        }
+
+        @Override
+        public void flush() {
+            // No buffering beyond the current message line.
+        }
+
+        @Override
+        public void close() {
+            // The exporter owns neither this writer nor the returned list.
+        }
     }
 
     private void validateInputFile(Path inputPath) {
