@@ -49,12 +49,12 @@ class TelegramExporterStreamingTest {
     // ─── Корректность результата ──────────────────────────────────────────────
 
     @Nested
-    @DisplayName("Результат идентичен Tree Model")
+    @DisplayName("Результат совместим с прежним форматом")
     class Correctness {
 
         @Test
         @DisplayName("Одно сообщение — streaming и Tree Model дают одинаковый результат")
-        void singleMessage_matchesTreeModel() throws IOException {
+        void singleMessage_preservesFormattedOutput() throws IOException {
             String json = """
                     {"messages": [
                         {"id": 1, "type": "message", "date": "2025-06-24T10:00:00", "text": "Hello"}
@@ -89,7 +89,7 @@ class TelegramExporterStreamingTest {
 
         @Test
         @DisplayName("Несколько сообщений — streaming и Tree Model дают одинаковый результат")
-        void multipleMessages_matchesTreeModel() throws IOException {
+        void multipleMessages_preserveFormattedOutput() throws IOException {
             StringBuilder sb = new StringBuilder("{\"messages\": [");
             for (int i = 0; i < 50; i++) {
                 if (i > 0) sb.append(",");
@@ -240,7 +240,7 @@ class TelegramExporterStreamingTest {
 
         @Test
         @DisplayName("Фильтр по дате работает идентично Tree Model")
-        void dateFilter_matchesTreeModel() throws IOException {
+        void dateFilter_preservesFilterResult() throws IOException {
             String json = """
                     {"messages": [
                         {"id": 1, "type": "message", "date": "2025-01-10T10:00:00", "text": "January"},
