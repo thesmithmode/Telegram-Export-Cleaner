@@ -201,6 +201,29 @@ class TelegramExporterStreamingTest {
             assertThat(count).isZero();
             assertThat(sw.toString()).isEmpty();
             assertThat(exporter.processFile(file)).isEmpty();
+
+            Path arrayRoot = write("""
+                    [{"messages": [
+                        {"date": "2025-06-24T10:00:00", "text": "Nested"}
+                    ]}]
+                    """);
+            assertThat(exporter.processFileStreaming(arrayRoot, new StringWriter())).isZero();
+        }
+
+        @Test
+        @DisplayName("Корневые поля после messages обрабатываются до конца объекта")
+        void validFieldsAfterMessages_preserveOutput() throws IOException {
+            Path file = write("""
+                    {"messages": [
+                        {"date": "2025-06-24T10:00:00", "text": "Complete"}
+                    ], "metadata": {"source": "test"}}
+                    """);
+            StringWriter sw = new StringWriter();
+
+            int count = exporter.processFileStreaming(file, sw);
+
+            assertThat(count).isEqualTo(1);
+            assertThat(sw.toString()).isEqualTo("20250624 Complete\n");
         }
 
         @Test
