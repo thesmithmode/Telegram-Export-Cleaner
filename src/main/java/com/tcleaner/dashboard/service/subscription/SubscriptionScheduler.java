@@ -33,7 +33,9 @@ public class SubscriptionScheduler {
     private static final Logger log = LoggerFactory.getLogger(SubscriptionScheduler.class);
     private static final ZoneId MSK = ZoneId.of("Europe/Moscow");
 
-    private static final Duration PREWINDOW = Duration.ofMinutes(30);
+    // Keep the early-start window short; the 5-minute cron can start a job up to
+    // roughly 5 minutes before desired time while the low-priority queue protects manual work.
+    private static final Duration EARLY_START_BUFFER = Duration.ofMinutes(5);
     private static final DateTimeFormatter HHMM = DateTimeFormatter.ofPattern("HH:mm");
 
     private final ChatSubscriptionRepository repository;
@@ -133,9 +135,9 @@ public class SubscriptionScheduler {
     boolean isInDesiredWindow(ChatSubscription sub, Instant now) {
         LocalTime desired = LocalTime.parse(sub.getDesiredTimeMsk(), HHMM);
         LocalTime currentMsk = LocalTime.from(now.atZone(MSK));
-        LocalTime windowStart = desired.minus(PREWINDOW);
+        LocalTime windowStart = desired.minus(EARLY_START_BUFFER);
 
-        // Midnight crossover: windowStart (e.g. 23:40) is numerically "after" desired (e.g. 00:10)
+        // Midnight crossover: windowStart (e.g. 23:58) is numerically "after" desired (e.g. 00:03)
         if (windowStart.isAfter(desired)) {
             LocalTime windowEnd = desired.plusHours(6);
             return currentMsk.isAfter(windowStart) || currentMsk.isBefore(windowEnd);
@@ -159,22 +161,22 @@ public class SubscriptionScheduler {
             // isInDesiredWindow создавал бы ложно-широкое окно для anchor=null.
             return now.isAfter(sub.getSinceDate()) && isInStrictFirstRunWindow(sub, now);
         }
-        Instant nextRunMin = anchor.plus(Duration.ofHours(sub.getPeriodHours())).minus(PREWINDOW);
+        Instant nextRunMin = anchor.plus(Duration.ofHours(sub.getPeriodHours())).minus(EARLY_START_BUFFER);
         return now.isAfter(nextRunMin);
     }
 
-    // Строгое окно для первого запуска: [desired-30мин, desired+6ч]. Для уже работающих
+    // Строгое окно для первого запуска: [desired-5мин, desired+6ч]. Для уже работающих
     // подписок open-ended normal case в isInDesiredWindow остаётся допустимым (tolerance
     // на занятость worker), но для anchor=null open-ended приводил бы к мгновенному
     // запуску при создании подписки в течение дня.
     private boolean isInStrictFirstRunWindow(ChatSubscription sub, Instant now) {
         LocalTime desired = LocalTime.parse(sub.getDesiredTimeMsk(), HHMM);
         LocalTime currentMsk = LocalTime.from(now.atZone(MSK));
-        LocalTime windowStart = desired.minus(PREWINDOW);
+        LocalTime windowStart = desired.minus(EARLY_START_BUFFER);
         LocalTime windowEnd = desired.plusHours(6);
 
         if (windowStart.isAfter(desired)) {
-            // Midnight crossover: windowStart=23:40, windowEnd=06:10 (через полночь)
+            // Midnight crossover: windowStart=23:58, windowEnd=06:03 (через полночь)
             return currentMsk.isAfter(windowStart) || currentMsk.isBefore(windowEnd);
         }
         if (windowEnd.isBefore(desired)) {
