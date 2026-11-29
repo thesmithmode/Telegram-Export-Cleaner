@@ -12,6 +12,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.Mockito;
 
 import java.io.IOException;
 import java.io.StringWriter;
@@ -27,6 +28,8 @@ import java.util.concurrent.Future;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 
 @DisplayName("TelegramExporter - Streaming API")
 class TelegramExporterStreamingTest {
@@ -46,12 +49,12 @@ class TelegramExporterStreamingTest {
     // ─── Корректность результата ──────────────────────────────────────────────
 
     @Nested
-    @DisplayName("Результат идентичен Tree Model")
+    @DisplayName("Результат совместим с прежним форматом")
     class Correctness {
 
         @Test
-        @DisplayName("Одно сообщение — streaming и Tree Model дают одинаковый результат")
-        void singleMessage_matchesTreeModel() throws IOException {
+        @DisplayName("Одно сообщение — List и Writer API дают одинаковый результат")
+        void singleMessage_preservesFormattedOutput() throws IOException {
             String json = """
                     {"messages": [
                         {"id": 1, "type": "message", "date": "2025-06-24T10:00:00", "text": "Hello"}
@@ -59,16 +62,34 @@ class TelegramExporterStreamingTest {
                     """;
             Path file = write(json);
 
-            List<String> treeResult = exporter.processFile(file);
+            List<String> listResult = exporter.processFile(file);
             StringWriter sw = new StringWriter();
             exporter.processFileStreaming(file, sw);
 
-            assertThat(sw.toString()).isEqualTo(String.join("\n", treeResult) + "\n");
+            assertThat(sw.toString()).isEqualTo(String.join("\n", listResult) + "\n");
         }
 
         @Test
-        @DisplayName("Несколько сообщений — streaming и Tree Model дают одинаковый результат")
-        void multipleMessages_matchesTreeModel() throws IOException {
+        @DisplayName("Compatibility API не строит дерево всего JSON")
+        void compatibilityApiUsesStreamingParser() throws IOException {
+            ObjectMapper mapper = Mockito.spy(new ObjectMapper());
+            TelegramExporter compatibilityExporter = new TelegramExporter(mapper, new MessageProcessor());
+            Path file = write("""
+                    {"messages": [
+                        {"date": "2025-06-24T10:00:00", "text": "Hello"},
+                        {"date": "2025-06-25T10:00:00", "text": "World"}
+                    ]}
+                    """);
+
+            List<String> result = compatibilityExporter.processFile(file);
+
+            assertThat(result).containsExactly("20250624 Hello", "20250625 World");
+            verify(mapper, never()).readTree(file.toFile());
+        }
+
+        @Test
+        @DisplayName("Несколько сообщений — List и Writer API дают одинаковый результат")
+        void multipleMessages_preserveFormattedOutput() throws IOException {
             StringBuilder sb = new StringBuilder("{\"messages\": [");
             for (int i = 0; i < 50; i++) {
                 if (i > 0) sb.append(",");
@@ -79,16 +100,16 @@ class TelegramExporterStreamingTest {
             sb.append("]}");
             Path file = write(sb.toString());
 
-            List<String> treeResult = exporter.processFile(file);
+            List<String> listResult = exporter.processFile(file);
             StringWriter sw = new StringWriter();
             int count = exporter.processFileStreaming(file, sw);
 
-            assertThat(count).isEqualTo(treeResult.size());
-            assertThat(sw.toString()).isEqualTo(String.join("\n", treeResult) + "\n");
+            assertThat(count).isEqualTo(listResult.size());
+            assertThat(sw.toString()).isEqualTo(String.join("\n", listResult) + "\n");
         }
 
         @Test
-        @DisplayName("Сервисные сообщения пропускаются (как в Tree Model)")
+        @DisplayName("Сервисные сообщения пропускаются")
         void serviceMessagesSkipped() throws IOException {
             String json = """
                     {"messages": [
@@ -166,6 +187,63 @@ class TelegramExporterStreamingTest {
         }
 
         @Test
+        @DisplayName("Вложенное поле messages не считается корневым")
+        void nestedMessagesField_isIgnored() throws IOException {
+            Path file = write("""
+                    {"metadata": {"messages": [
+                        {"date": "2025-06-24T10:00:00", "text": "Nested"}
+                    ]}}
+                    """);
+            StringWriter sw = new StringWriter();
+
+            int count = exporter.processFileStreaming(file, sw);
+
+            assertThat(count).isZero();
+            assertThat(sw.toString()).isEmpty();
+            assertThat(exporter.processFile(file)).isEmpty();
+
+            Path arrayRoot = write("""
+                    [{"messages": [
+                        {"date": "2025-06-24T10:00:00", "text": "Nested"}
+                    ]}]
+                    """);
+            assertThat(exporter.processFileStreaming(arrayRoot, new StringWriter())).isZero();
+        }
+
+        @Test
+        @DisplayName("Корневые поля после messages обрабатываются до конца объекта")
+        void validFieldsAfterMessages_preserveOutput() throws IOException {
+            Path file = write("""
+                    {"messages": [
+                        {"date": "2025-06-24T10:00:00", "text": "Complete"}
+                    ], "metadata": {"source": "test"}}
+                    """);
+            StringWriter sw = new StringWriter();
+
+            int count = exporter.processFileStreaming(file, sw);
+
+            assertThat(count).isEqualTo(1);
+            assertThat(sw.toString()).isEqualTo("20250624 Complete\n");
+        }
+
+        @Test
+        @DisplayName("Ошибка после messages не принимается за успешный экспорт")
+        void malformedJsonAfterMessages_throwsException() throws IOException {
+            Path file = write("""
+                    {"messages": [
+                        {"date": "2025-06-24T10:00:00", "text": "Partial"}
+                    ], "trailing": }
+                    """);
+
+            assertThatThrownBy(() -> exporter.processFileStreaming(file, new StringWriter()))
+                    .isInstanceOf(TelegramExporterException.class)
+                    .hasFieldOrPropertyWithValue("errorCode", "INVALID_JSON");
+            assertThatThrownBy(() -> exporter.processFile(file))
+                    .isInstanceOf(TelegramExporterException.class)
+                    .hasFieldOrPropertyWithValue("errorCode", "INVALID_JSON");
+        }
+
+        @Test
         @DisplayName("Пустой массив messages → возвращает 0")
         void emptyMessagesArray_returnsZero() throws IOException {
             Path file = write("{\"messages\": []}");
@@ -184,8 +262,8 @@ class TelegramExporterStreamingTest {
     class Filtering {
 
         @Test
-        @DisplayName("Фильтр по дате работает идентично Tree Model")
-        void dateFilter_matchesTreeModel() throws IOException {
+        @DisplayName("Фильтр по дате сохраняет прежний результат")
+        void dateFilter_preservesFilterResult() throws IOException {
             String json = """
                     {"messages": [
                         {"id": 1, "type": "message", "date": "2025-01-10T10:00:00", "text": "January"},
@@ -198,11 +276,11 @@ class TelegramExporterStreamingTest {
                     .withStartDate(LocalDate.of(2025, 6, 1))
                     .withEndDate(LocalDate.of(2025, 6, 30));
 
-            List<String> treeResult = exporter.processFile(file, filter);
+            List<String> listResult = exporter.processFile(file, filter);
             StringWriter sw = new StringWriter();
             int count = exporter.processFileStreaming(file, filter, sw);
 
-            assertThat(count).isEqualTo(treeResult.size()).isEqualTo(1);
+            assertThat(count).isEqualTo(listResult.size()).isEqualTo(1);
             assertThat(sw.toString()).contains("June");
             assertThat(sw.toString()).doesNotContain("January");
             assertThat(sw.toString()).doesNotContain("December");
