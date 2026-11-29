@@ -90,7 +90,7 @@ Artifact-cache намеренно вторичен. Большой txt быст�
 
 ## Periodic Subscriptions
 
-`SubscriptionScheduler` (cron 5 мин): находит готовые подписки → enqueue в `telegram_export_subscription` только при `hasActiveProcessingJob() == false && queueLength == 0`.
+`SubscriptionScheduler` (cron 5 мин): открывает окно запуска за 5 мин до желаемого времени и enqueue в `telegram_export_subscription` только при `hasActiveProcessingJob() == false && queueLength == 0`.
 
 Позиционные сообщения бота строятся только по ожидающим задачам `express` и `main`: фоновые подписки не имеют пользовательского queue-message и не должны завышать отображаемую очередь. Общая проверка idle для scheduler по-прежнему учитывает все три очереди.
 
