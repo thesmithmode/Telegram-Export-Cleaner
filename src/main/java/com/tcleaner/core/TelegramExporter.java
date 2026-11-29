@@ -98,8 +98,8 @@ public class TelegramExporter {
             return false;
         }
 
-        while ((token = parser.nextToken()) != null && !JsonToken.END_OBJECT.equals(token)) {
-            String fieldName = parser.getCurrentName();
+        String fieldName;
+        while ((fieldName = parser.nextFieldName()) != null) {
             JsonToken valueToken = parser.nextToken();
             if ("messages".equals(fieldName)) {
                 if (JsonToken.START_ARRAY.equals(valueToken)) {
@@ -116,11 +116,8 @@ public class TelegramExporter {
     }
 
     private void consumeRemainderOfRootObject(JsonParser parser) throws IOException {
-        JsonToken token;
-        while ((token = parser.nextToken()) != null && !JsonToken.END_OBJECT.equals(token)) {
-            if (JsonToken.FIELD_NAME.equals(token)) {
-                parser.nextToken();
-            }
+        while (parser.nextFieldName() != null) {
+            parser.nextToken();
             parser.skipChildren();
         }
     }
