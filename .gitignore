@@ -87,6 +87,8 @@ __pycache__/
 *$py.class
 *.so
 .Python
+# Coverage.py data files from local and parallel test runs
+.coverage*
 build/
 develop-eggs/
 dist/
