@@ -418,11 +418,13 @@ class QueueConsumer:
             return {"jobs": [], "total_count": 0}
 
         try:
-            # Get true totals via LLEN (O(1), no memory cost)
+            # Queue position updates are for interactive exports only. Subscription
+            # jobs run in the background and have no queue message to update, so
+            # counting them here would make the user-visible queue inconsistent
+            # with the list of jobs we can position.
             express_total = await self.redis_client.llen(self.express_queue_name)
             main_total = await self.redis_client.llen(self.queue_name)
-            subscription_total = await self.redis_client.llen(self.subscription_queue_name)
-            total_count = express_total + main_total + subscription_total
+            total_count = express_total + main_total
 
             # Deserialize only the first MAX_PENDING_RETURN items
             express_limit = min(express_total, MAX_PENDING_RETURN)
