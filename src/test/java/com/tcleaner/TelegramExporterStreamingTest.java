@@ -12,6 +12,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.Mockito;
 
 import java.io.IOException;
 import java.io.StringWriter;
@@ -27,6 +28,8 @@ import java.util.concurrent.Future;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 
 @DisplayName("TelegramExporter - Streaming API")
 class TelegramExporterStreamingTest {
@@ -64,6 +67,24 @@ class TelegramExporterStreamingTest {
             exporter.processFileStreaming(file, sw);
 
             assertThat(sw.toString()).isEqualTo(String.join("\n", treeResult) + "\n");
+        }
+
+        @Test
+        @DisplayName("Compatibility API не строит дерево всего JSON")
+        void compatibilityApiUsesStreamingParser() throws IOException {
+            ObjectMapper mapper = Mockito.spy(new ObjectMapper());
+            TelegramExporter compatibilityExporter = new TelegramExporter(mapper, new MessageProcessor());
+            Path file = write("""
+                    {"messages": [
+                        {"date": "2025-06-24T10:00:00", "text": "Hello"},
+                        {"date": "2025-06-25T10:00:00", "text": "World"}
+                    ]}
+                    """);
+
+            List<String> result = compatibilityExporter.processFile(file);
+
+            assertThat(result).containsExactly("20250624 Hello", "20250625 World");
+            verify(mapper, never()).readTree(file.toFile());
         }
 
         @Test
@@ -163,6 +184,40 @@ class TelegramExporterStreamingTest {
 
             assertThat(count).isEqualTo(0);
             assertThat(sw.toString()).isEmpty();
+        }
+
+        @Test
+        @DisplayName("Вложенное поле messages не считается корневым")
+        void nestedMessagesField_isIgnored() throws IOException {
+            Path file = write("""
+                    {"metadata": {"messages": [
+                        {"date": "2025-06-24T10:00:00", "text": "Nested"}
+                    ]}}
+                    """);
+            StringWriter sw = new StringWriter();
+
+            int count = exporter.processFileStreaming(file, sw);
+
+            assertThat(count).isZero();
+            assertThat(sw.toString()).isEmpty();
+            assertThat(exporter.processFile(file)).isEmpty();
+        }
+
+        @Test
+        @DisplayName("Ошибка после messages не принимается за успешный экспорт")
+        void malformedJsonAfterMessages_throwsException() throws IOException {
+            Path file = write("""
+                    {"messages": [
+                        {"date": "2025-06-24T10:00:00", "text": "Partial"}
+                    ], "trailing": }
+                    """);
+
+            assertThatThrownBy(() -> exporter.processFileStreaming(file, new StringWriter()))
+                    .isInstanceOf(TelegramExporterException.class)
+                    .hasFieldOrPropertyWithValue("errorCode", "INVALID_JSON");
+            assertThatThrownBy(() -> exporter.processFile(file))
+                    .isInstanceOf(TelegramExporterException.class)
+                    .hasFieldOrPropertyWithValue("errorCode", "INVALID_JSON");
         }
 
         @Test
