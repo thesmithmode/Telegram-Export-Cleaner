@@ -534,6 +534,17 @@ class ExportJobProducerTest {
         }
 
         @Test
+        @DisplayName("getUserQueueLength: считает express/main, исключая фоновые subscription jobs")
+        void getUserQueueLength_excludesSubscriptionQueue() {
+            when(listOps.size("telegram_export")).thenReturn(2L);
+            when(listOps.size("telegram_export_express")).thenReturn(3L);
+            lenient().when(listOps.size("telegram_export_subscription")).thenReturn(1L);
+
+            assertEquals(5L, jobProducer.getUserQueueLength());
+            verify(listOps, never()).size("telegram_export_subscription");
+        }
+
+        @Test
         @DisplayName("hasActiveProcessingJob: ключ есть → true")
         void hasActiveProcessingJob_whenKeyExists_returnsTrue() {
             when(redis.hasKey("active_processing_job")).thenReturn(Boolean.TRUE);
