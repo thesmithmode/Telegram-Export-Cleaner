@@ -146,16 +146,16 @@ public class TelegramExporter {
         @Override
         public void write(char[] buffer, int offset, int length) {
             for (int i = offset; i < offset + length; i++) {
-                append(buffer[i]);
+                appendCharacter(buffer[i]);
             }
         }
 
         @Override
         public void write(int character) {
-            append((char) character);
+            appendCharacter((char) character);
         }
 
-        private void append(char character) {
+        private void appendCharacter(char character) {
             if (character == '\n') {
                 lines.add(currentLine.toString());
                 currentLine.setLength(0);
