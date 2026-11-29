@@ -99,10 +99,6 @@ public class TelegramExporter {
         }
 
         while ((token = parser.nextToken()) != null && !JsonToken.END_OBJECT.equals(token)) {
-            if (!JsonToken.FIELD_NAME.equals(token)) {
-                continue;
-            }
-
             String fieldName = parser.getCurrentName();
             JsonToken valueToken = parser.nextToken();
             if ("messages".equals(fieldName)) {
@@ -140,9 +136,8 @@ public class TelegramExporter {
 
         @Override
         public void write(String text) {
-            for (int i = 0; i < text.length(); i++) {
-                appendCharacter(text.charAt(i));
-            }
+            char[] characters = text.toCharArray();
+            write(characters, 0, characters.length);
         }
 
         @Override
