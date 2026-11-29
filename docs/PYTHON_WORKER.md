@@ -79,9 +79,13 @@ docker exec -it telegram-cleaner-redis-1 redis-cli --scan --pattern 'worker:hear
 
 `topic_id` добавлен во все 4 таблицы кэша. `topic_id=0` = sentinel для «всей группы» (General = 1 в Telegram, 0 не существует). Сообщения топика и всей группы хранятся изолированно. LRU эвикция по парам `(chat_id, topic_id)`.
 
-### Priority drain (подписки не блокируют ручные)
+### Priority drain (подписки ниже ручных задач)
 
-BLPOP: `express` (1 с) → `main` (2 с) → `subscription` (2 с). Scheduler ставит в `subscription` только когда `hasActiveProcessingJob == false && queueLength == 0`.
+`BLMOVE`: `express` (1 с) → `main` (2 с) → `subscription` (2 с). Subscription остается низкоприоритетной: scheduler ставит её в очередь только когда `hasActiveProcessingJob == false && queueLength == 0`, а worker всегда проверяет ручные очереди перед subscription. Уже начавшийся экспорт не прерывается, поэтому subscription, стартовавшая до прихода ручного запроса, может занять worker до своего завершения.
+
+Queue-position snapshots для сообщений бота считают только `express` + `main` и перечисляют задачи в этом же порядке. Фоновые subscription jobs не имеют `queue_msg` для редактирования в Telegram и не входят в отображаемое число ожидающих задач; scheduler idle-check по-прежнему учитывает их, чтобы не добавлять подписки поверх уже заполненной очереди.
+
+При непрерывном потоке ручных задач подписки ждут, пока ручные очереди опустеют. Worker не прерывает уже начатую подписку, а fairness-переключение во время ручной нагрузки намеренно не включено: оно заставляло бы ручные экспорты ждать долгую фоновую задачу.
 
 
 ### Граница доступа к чатам
