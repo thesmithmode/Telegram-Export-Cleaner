@@ -119,7 +119,7 @@ public class ExportBotCommandHandler {
         String dateInfo = queueDisplayBuilder.dateInfo(lang, session);
 
         boolean fromCache = jobProducer.isLikelyCached(targetIdentifier);
-        long pendingInQueue = jobProducer.getQueueLength();
+        long pendingInQueue = jobProducer.getUserQueueLength();
         boolean hasActiveJob = jobProducer.hasActiveProcessingJob();
         String queueInfo = queueDisplayBuilder.build(lang, fromCache, pendingInQueue, hasActiveJob);
 
