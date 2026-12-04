@@ -79,6 +79,7 @@ public class ExportJobProducer {
             "if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end "
                     + "if redis.call('EXISTS', KEYS[3]) == 1 or redis.call('EXISTS', KEYS[4]) == 1 then "
                     + "redis.call('DEL', KEYS[1]) return 0 end "
+                    + "if redis.call('EXISTS', KEYS[5]) == 1 then return 2 end "
                     + "redis.call('SET', KEYS[2], '1', 'EX', ARGV[2]) "
                     + "redis.call('DEL', KEYS[1]) return 1",
             Long.class);
@@ -255,6 +256,18 @@ public class ExportJobProducer {
     public record QueueMessageRef(long chatId, int messageId) {
     }
 
+    public enum CancelStatus {
+        REQUESTED,
+        TOO_LATE,
+        NOT_ACTIVE
+    }
+
+    public record CancelRequestResult(CancelStatus status, boolean removedFromQueue) {
+        public boolean accepted() {
+            return status == CancelStatus.REQUESTED;
+        }
+    }
+
     public String getActiveExport(long userId) {
         String taskId = redis.opsForValue().get(ACTIVE_EXPORT_PREFIX + userId);
         if (taskId == null) {
@@ -313,10 +326,41 @@ public class ExportJobProducer {
      * равно {@code expectedTaskId}. Не использует {@link #getActiveExport(long)}:
      * тот удаляет ключ, если задача уже снята с очереди, но ещё не помечена processing.
      *
-     * @return true, если флаг отмены выставлен
+     * @return true, если отмена была принята
      */
     public boolean cancelExportIfCurrent(long userId, String expectedTaskId) {
+        CancelRequestResult result = requestCancelIfCurrent(userId, expectedTaskId);
+        completeCancelRequest(userId, expectedTaskId, result);
+        return result.accepted();
+    }
+
+    /** Request cancellation before the bot updates the task message. */
+    public CancelRequestResult requestCancelIfCurrent(long userId, String expectedTaskId) {
         return requestCancel(userId, expectedTaskId);
+    }
+
+    /** Publish immediate cancellation only after the user-facing message was updated. */
+    public void completeCancelRequest(long userId, String taskId, CancelRequestResult result) {
+        if (result == null || !result.accepted() || !result.removedFromQueue()) {
+            return;
+        }
+        try {
+            redis.opsForValue().set("job:completed:" + taskId,
+                    Instant.now().toString(), 24, TimeUnit.HOURS);
+            redis.delete(CANCEL_EXPORT_PREFIX + taskId);
+        } catch (Exception ex) {
+            log.warn("Не удалось записать terminal marker отменённой задачи {}: {}", taskId, ex.getMessage());
+        }
+        publishCancelled(taskId, userId);
+    }
+
+    public boolean isJobCompleted(String taskId) {
+        try {
+            return Boolean.TRUE.equals(redis.hasKey("job:completed:" + taskId));
+        } catch (Exception ex) {
+            log.warn("Не удалось проверить завершение отмены taskId={}: {}", taskId, ex.getMessage());
+            return false;
+        }
     }
 
     public void cancelExport(long userId) {
@@ -325,18 +369,23 @@ public class ExportJobProducer {
             log.warn("Нет активного экспорта для пользователя {}", userId);
             return;
         }
-        requestCancel(userId, taskId);
+        CancelRequestResult result = requestCancelIfCurrent(userId, taskId);
+        completeCancelRequest(userId, taskId, result);
     }
 
-    private boolean requestCancel(long userId, String taskId) {
-        // Compare taskId + set cancellation flag + release reservation in one Redis transaction.
-        // A stale callback cannot cancel or clear a newer export.
+    private CancelRequestResult requestCancel(long userId, String taskId) {
+        // Compare taskId + check send phase + set cancellation flag + release reservation atomically.
+        // A stale callback cannot cancel a newer task, and a send in flight is never called cancelled.
         Long result = redis.execute(CANCEL_IF_CURRENT,
                 List.of(ACTIVE_EXPORT_PREFIX + userId, CANCEL_EXPORT_PREFIX + taskId,
-                        "job:completed:" + taskId, "job:failed:" + taskId),
+                        "job:completed:" + taskId, "job:failed:" + taskId,
+                        "job:sending:" + taskId),
                 taskId, String.valueOf(TimeUnit.MINUTES.toSeconds(ACTIVE_EXPORT_TTL_MINUTES)));
+        if (Long.valueOf(2L).equals(result)) {
+            return new CancelRequestResult(CancelStatus.TOO_LATE, false);
+        }
         if (!Long.valueOf(1L).equals(result)) {
-            return false;
+            return new CancelRequestResult(CancelStatus.NOT_ACTIVE, false);
         }
 
         // Если задача ещё в очереди, её удаление сразу подтверждает отмену.
@@ -363,10 +412,7 @@ public class ExportJobProducer {
         }
 
         log.info("Запрошена отмена экспорта {} для пользователя {}", taskId, userId);
-        if (removedFromQueue) {
-            publishCancelled(taskId, userId);
-        }
-        return true;
+        return new CancelRequestResult(CancelStatus.REQUESTED, removedFromQueue);
     }
 
     private void publishCancelled(String taskId, long userId) {

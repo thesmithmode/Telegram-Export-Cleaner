@@ -50,6 +50,7 @@ Staging: `telegram_export_*_processing` — crash-safe. Worker при старт
 **Управление:**
 - `active_export:{userId}` — запрет параллельного экспорта
 - `cancel_export:{taskId}` — флаг запроса отмены (проверяется каждые 200 msg + FloodWait)
+- `job:sending:{taskId}` — временный барьер против обещания отмены после начала передачи результата
 - `queue_msg:{taskId}` — chat/message ID исходного сообщения бота; воркер редактирует его для очереди и прогресса и продлевает TTL heartbeat-ом
 - `job:processing|completed|failed:{taskId}` — lifecycle маркеры
 - `canonical:{input}` → canonical chat ID (кэш нормализации)
@@ -86,7 +87,7 @@ Artifact-cache намеренно вторичен. Большой txt быст�
 - Worker recovery при старте — задачи из staging возвращаются в обработку.
 - TTL у lock/status — нет «вечных» зависаний.
 - Отмена: Java атомарно сверяет task ID, ставит флаг и снимает `active_export`, позволяя сразу поставить новый экспорт. Если задача ещё в очереди, её удаление сразу подтверждает отмену; если её уже забрал worker, сообщение подтверждается после финализации. Очистка маркеров сравнивает task ID, поэтому старый worker не удалит бронь новой задачи.
-- Worker проверяет `cancel_export:{taskId}` каждые 200 сообщений и в FloodWait. Перед `ExportCancelled` сохраняет текущий батч, затем очищает собственные маркеры и отправляет terminal event.
+- Worker проверяет `cancel_export:{taskId}` каждые 200 сообщений, в FloodWait и во время подсчёта сообщений. Перед передачей результата worker атомарно ставит `job:sending:{taskId}`; Java не принимает отмену при наличии маркера. После остановки задачи worker очищает собственные маркеры и отправляет terminal event.
 
 ---
 

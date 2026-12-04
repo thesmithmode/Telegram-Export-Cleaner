@@ -56,15 +56,15 @@ Canonical cache имеет отдельную content version. При перво
 
 ### Отмена и ExportCancelled
 
-`get_chat_history` / `_get_topic_history` принимают `is_cancelled_fn` и проверяют каждые 200 сообщений. При FloodWait — `cancellable_floodwait_sleep` тикает посекундно. При срабатывании — сохраняют текущий батч и бросают `ExportCancelled` — данные не теряются.
+`get_chat_history` / `_get_topic_history` принимают `is_cancelled_fn` и проверяют каждые 200 сообщений. Подсчёт сообщений ждёт отмену отдельной задачей и прерывает RPC при установленном флаге; если RPC не завершает обработку отмены, worker не ждёт его бесконечно и откладывает terminal-событие до фактической остановки запроса. При FloodWait — `cancellable_floodwait_sleep` тикает посекундно. При отмене выгрузки сохраняется текущий батч и выбрасывается `ExportCancelled` — данные не теряются.
 
-`_make_cancel_checker` пишет heartbeat (`worker:heartbeat:{task_id}`) пиггибэком на cancel-poll. Если Java удалила задачу из очереди, отмена подтверждается сразу; если worker уже забрал её, он завершает текущий шаг, помечает задачу terminal, условно очищает только свои Redis-маркеры и публикует `export.cancelled`. Чат до этого видит «отмена запрошена».
+`_make_cancel_checker` пишет heartbeat (`worker:heartbeat:{task_id}`) пиггибэком на cancel-poll. Если Java удалила задачу из очереди, отмена подтверждается сразу; если worker уже забрал её, он останавливает текущую операцию, условно очищает только свои Redis-маркеры и публикует `export.cancelled`. До этого в чате отображается «отмена запрошена». Перед передачей результата worker атомарно выбирает между отменой и отправкой и держит `job:sending:{taskId}` на весь сетевой вызов; после начала передачи Java отклоняет отмену с честным сообщением о том, что экспорт уже нельзя прервать.
 
 Для ручных экспортов progress tracker редактирует сохранённое `queue_msg:{task_id}` и сохраняет локализованную inline-кнопку отмены при обновлении очереди и прогресса. Heartbeat продлевает TTL ссылки на сообщение.
 
 ### Heartbeat (observability, не kill)
 
-**Ключ:** `worker:heartbeat:{task_id}` · **Значение:** `{"ts": <unix>, "stage": "start|fetch|convert"}` · **TTL:** 120 с.
+**Ключ:** `worker:heartbeat:{task_id}` · **Значение:** `{"ts": <unix>, "stage": "start|count|fetch|convert|send"}` · **TTL:** 120 с.
 
 Kill не делаем — admin смотрит и решает. `ts` > 60 с назад + TTL ≈ 120 = job живой но завис → смотреть `docker logs` по `task_id`.
 

@@ -8,9 +8,13 @@ import sys
 import time
 import psutil
 from datetime import date as date_cls, datetime, timedelta, timezone
-from typing import AsyncGenerator, AsyncIterator, Callable, Literal, Optional
+from typing import AsyncGenerator, AsyncIterator, Awaitable, Callable, Literal, Optional
 
-StageType = Literal["start", "fetch", "convert"]
+StageType = Literal["start", "count", "fetch", "convert", "send"]
+
+
+class _ExportCancellationDeferred(Exception):
+    """The count RPC ignored task cancellation; finalization waits in background."""
 
 import redis.asyncio as aioredis
 
@@ -40,6 +44,16 @@ _MAX_MESSAGE_ID = 2 ** 62  # верхняя граница диапазона с
 
 class ExportWorker:
 
+    _CANCEL_POLL_INTERVAL_SECONDS = 0.25
+    _COUNT_HEARTBEAT_INTERVAL_SECONDS = 15.0
+    _CANCELLED_REQUEST_SHUTDOWN_TIMEOUT_SECONDS = 0.25
+    _SEND_MARKER_TTL_SECONDS = 60 * 60
+    _SEND_HEARTBEAT_INTERVAL_SECONDS = 30.0
+    _CLAIM_SEND_STAGE_SCRIPT = (
+        "if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end; "
+        "redis.call('SET', KEYS[2], ARGV[1], 'EX', ARGV[2]); return 1"
+    )
+
     def __init__(self):
         self.telegram_client: Optional[TelegramClient] = None
         self.queue_consumer: Optional[QueueConsumer] = None
@@ -53,6 +67,7 @@ class ExportWorker:
         self._last_export_direct_cache_eligible = False
         self._last_export_cache_context: Optional[dict] = None
         self._cache_stats_task: Optional[asyncio.Task] = None
+        self._deferred_cancellations: set[asyncio.Task] = set()
 
     @property
     def _redis_ops(self) -> RedisOps:
@@ -162,6 +177,96 @@ class ExportWorker:
                 exc_info=True,
             )
             return False
+
+    async def _await_count_with_cancellation(
+        self,
+        job: ExportRequest,
+        count_request: Awaitable[Optional[int]],
+    ) -> Optional[int]:
+        """Poll cancellation while a Telegram count RPC is in flight.
+
+        Counting used to check the flag only before the request. A stalled
+        Pyrogram request could therefore hold the worker after /cancel had
+        already released the user's active-export reservation. Cancelling the
+        task interrupts the awaited RPC; the bounded wait below never waits on
+        a request that does not cooperate with asyncio cancellation.
+        """
+        request_task = asyncio.ensure_future(count_request)
+        last_heartbeat = time.monotonic()
+        try:
+            while True:
+                if request_task.done():
+                    result = await request_task
+                    if await self.is_cancelled(job.task_id):
+                        raise ExportCancelled("cancelled while counting Telegram history")
+                    return result
+
+                if await self.is_cancelled(job.task_id):
+                    request_task.cancel()
+                    done, _ = await asyncio.wait(
+                        {request_task},
+                        timeout=self._CANCELLED_REQUEST_SHUTDOWN_TIMEOUT_SECONDS,
+                    )
+                    if not done:
+                        async def finalize_after_request_stops() -> None:
+                            try:
+                                await request_task
+                            except BaseException:
+                                pass
+                            await self._finalize_cancelled_job(job)
+
+                        finalizer = asyncio.create_task(finalize_after_request_stops())
+                        self._deferred_cancellations.add(finalizer)
+                        finalizer.add_done_callback(self._deferred_cancellations.discard)
+                        raise _ExportCancellationDeferred(
+                            "count RPC is still unwinding after cancellation"
+                        )
+                    raise ExportCancelled("cancelled while counting Telegram history")
+
+                now = time.monotonic()
+                if now - last_heartbeat >= self._COUNT_HEARTBEAT_INTERVAL_SECONDS:
+                    await self.heartbeat(job.task_id, stage="count")
+                    last_heartbeat = now
+
+                await asyncio.wait(
+                    {request_task},
+                    timeout=self._CANCEL_POLL_INTERVAL_SECONDS,
+                )
+        except _ExportCancellationDeferred:
+            raise
+        except BaseException:
+            if not request_task.done():
+                request_task.cancel()
+                await asyncio.wait(
+                    {request_task},
+                    timeout=self._CANCELLED_REQUEST_SHUTDOWN_TIMEOUT_SECONDS,
+                )
+            raise
+
+    async def _claim_result_send(self, job: ExportRequest) -> bool:
+        """Atomically choose between an accepted cancellation and result send."""
+        if not self.control_redis:
+            # Unit-only/no-Redis mode cannot race a remote cancel request.
+            return True
+        claimed = await self.control_redis.eval(
+            self._CLAIM_SEND_STAGE_SCRIPT,
+            2,
+            f"cancel_export:{job.task_id}",
+            f"job:sending:{job.task_id}",
+            job.task_id,
+            str(self._SEND_MARKER_TTL_SECONDS),
+        )
+        return bool(claimed)
+
+    async def _keep_result_send_claim_alive(self, task_id: str) -> None:
+        """Keep the cancellation barrier alive for a long-running result upload."""
+        marker_key = f"job:sending:{task_id}"
+        while True:
+            await asyncio.sleep(self._SEND_HEARTBEAT_INTERVAL_SECONDS)
+            await self._redis_ops.safe_expire(
+                marker_key, self._SEND_MARKER_TTL_SECONDS, on_error_level="debug"
+            )
+            await self.heartbeat(task_id, stage="send")
 
     async def _bail_if_cancelled_after_counting(self, job: ExportRequest) -> bool:
         """Cancel-check между tracker.counting() и get_messages_count.
@@ -317,6 +422,9 @@ class ExportWorker:
         await self.clear_active_export(job.user_id, job.task_id)
         await self.clear_active_processing_job(job.task_id)
         await self.clear_heartbeat(job.task_id)
+        await self._redis_ops.safe_delete_if_value(
+            f"job:sending:{job.task_id}", job.task_id, on_error_level="debug"
+        )
 
     async def _finalize_cancelled_job(self, job: ExportRequest) -> None:
         """Finalize all cancellation paths, then publish the terminal bot event."""
@@ -328,6 +436,9 @@ class ExportWorker:
             await self._cleanup_job(job)
         except Exception as cleanup_err:
             logger.warning("Cleanup failed for cancelled %s: %s", job.task_id, cleanup_err)
+        await self._redis_ops.safe_delete(
+            f"cancel_export:{job.task_id}", on_error_level="debug"
+        )
         try:
             await self.queue_consumer.publish_cancelled_event(job.task_id, job.user_id)
         except Exception as event_err:
@@ -603,7 +714,7 @@ class ExportWorker:
         msg_count: int,
         messages_for_send,
         chat_info: Optional[dict],
-    ) -> None:
+    ) -> bool:
         """Отправка результата в Java + mark_completed/failed + counters."""
         chat_title = chat_info.get('title') if chat_info else None
         chat_username = chat_info.get('username') if chat_info else None
@@ -624,7 +735,7 @@ class ExportWorker:
             )
             await self._cleanup_job(job)
             self.jobs_processed += 1
-            return
+            return True
 
         if msg_count == 0:
             logger.info(
@@ -634,6 +745,13 @@ class ExportWorker:
         # Heartbeat перед Java-стадией: fetch закончен, cancel-poll больше
         # не тикает, а /api/convert на 300k сообщений может жить минутами.
         await self.heartbeat(job.task_id, stage="convert")
+        if not await self._claim_result_send(job):
+            if await self.is_cancelled(job.task_id):
+                logger.info("🛑 Job %s отменена до передачи результата", job.task_id)
+                await self._finalize_cancelled_job(job)
+                return False
+            raise RuntimeError(f"Could not claim result-send stage for {job.task_id}")
+
         payload = SendResponsePayload(
                 task_id=job.task_id,
                 status="completed",
@@ -657,14 +775,24 @@ class ExportWorker:
             and msg_count > 0
         )
         direct_bytes_count = None
-        if direct_cache_export:
-            success, direct_bytes_count = await self.java_client.send_cached_response_direct(
-                payload,
-                cache=self.message_cache,
-                cache_context=self._last_export_cache_context,
+        send_keepalive = None
+        if self.control_redis:
+            send_keepalive = asyncio.create_task(
+                self._keep_result_send_claim_alive(job.task_id)
             )
-        else:
-            success = await self.java_client.send_response(payload)
+        try:
+            if direct_cache_export:
+                success, direct_bytes_count = await self.java_client.send_cached_response_direct(
+                    payload,
+                    cache=self.message_cache,
+                    cache_context=self._last_export_cache_context,
+                )
+            else:
+                success = await self.java_client.send_response(payload)
+        finally:
+            if send_keepalive:
+                send_keepalive.cancel()
+                await asyncio.gather(send_keepalive, return_exceptions=True)
 
         if success:
             logger.info(f"✅ Job {job.task_id} completed ({msg_count} messages)")
@@ -688,6 +816,7 @@ class ExportWorker:
             await self.queue_consumer.mark_job_failed(job.task_id, error, job.subscription_id, job.user_id)
             self.jobs_failed += 1
             self.log_memory_usage("JOB_FAILED")
+        return True
 
     async def _handle_unexpected_error(self, job: ExportRequest, e: Exception) -> None:
         """Полный обработчик Exception: send_response → fallback notify_user_failure → mark_failed."""
@@ -817,11 +946,26 @@ class ExportWorker:
 
             export_result = await self._run_cache_aware_export(job, topic_name)
             if export_result is None:
+                if await self.is_cancelled(job.task_id):
+                    await self._finalize_cancelled_job(job)
+                else:
+                    await self._cleanup_job(job)
                 return True
             msg_count, messages_for_send = export_result
 
-            await self._send_completed_result(job, msg_count, messages_for_send, chat_info)
+            result_sent = await self._send_completed_result(
+                job, msg_count, messages_for_send, chat_info
+            )
+            if not result_sent:
+                return True
             await self._cleanup_job(job)
+            return True
+
+        except _ExportCancellationDeferred:
+            logger.warning(
+                "Count request for export %s is still stopping; cancellation finalization is deferred",
+                job.task_id,
+            )
             return True
 
         except ExportCancelled:
@@ -929,8 +1073,11 @@ class ExportWorker:
             await tracker.counting()
         if await self._bail_if_cancelled_after_counting(job):
             return None
-        total = await self.telegram_client.get_messages_count(
-            job.chat_id, from_dt, to_dt, topic_id=job.topic_id
+        total = await self._await_count_with_cancellation(
+            job,
+            self.telegram_client.get_messages_count(
+                job.chat_id, from_dt, to_dt, topic_id=job.topic_id
+            ),
         )
         # Cached count at start (for progress offset)
         cached_count = await self.message_cache.count_messages_by_date(
@@ -1051,7 +1198,10 @@ class ExportWorker:
             await tracker.counting()
         if await self._bail_if_cancelled_after_counting(job):
             return None
-        total = await self.telegram_client.get_messages_count(job.chat_id, topic_id=job.topic_id)
+        total = await self._await_count_with_cancellation(
+            job,
+            self.telegram_client.get_messages_count(job.chat_id, topic_id=job.topic_id),
+        )
         if job.limit and job.limit > 0 and (total is None or job.limit < total):
             total = job.limit
         if tracker:
@@ -1254,8 +1404,11 @@ class ExportWorker:
         if await self._bail_if_cancelled_after_counting(job):
             return None
 
-        total = await self.telegram_client.get_messages_count(
-            job.chat_id, from_date, to_date, topic_id=job.topic_id
+        total = await self._await_count_with_cancellation(
+            job,
+            self.telegram_client.get_messages_count(
+                job.chat_id, from_date, to_date, topic_id=job.topic_id
+            ),
         )
         if job.limit and job.limit > 0 and (total is None or job.limit < total):
             total = job.limit

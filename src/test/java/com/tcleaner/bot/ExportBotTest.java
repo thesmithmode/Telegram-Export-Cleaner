@@ -306,11 +306,14 @@ class ExportBotTest {
         @Test
         @DisplayName("CB_CANCEL_EXPORT с taskId отменяет только связанную активную задачу")
         void testCancelCallback() {
-            when(jobProducerMock.cancelExportIfCurrent(123L, "export_test_id")).thenReturn(true);
+            when(jobProducerMock.requestCancelIfCurrent(123L, "export_test_id"))
+                    .thenReturn(new ExportJobProducer.CancelRequestResult(
+                            ExportJobProducer.CancelStatus.REQUESTED, false));
 
             bot.consume(createCallbackUpdate(123L, ExportBot.CB_CANCEL_EXPORT + ":export_test_id"));
 
-            verify(jobProducerMock).cancelExportIfCurrent(123L, "export_test_id");
+            verify(jobProducerMock).requestCancelIfCurrent(123L, "export_test_id");
+            verify(jobProducerMock).completeCancelRequest(eq(123L), eq("export_test_id"), any());
             verify(jobProducerMock, never()).getActiveExport(123L);
             verify(jobProducerMock, never()).cancelExport(anyLong());
             verify(messengerMock).editMessageWithoutKeyboard(
@@ -331,11 +334,13 @@ class ExportBotTest {
         @Test
         @DisplayName("Cancel с чужим/старым taskId не отменяет активный экспорт")
         void staleCancelCallbackWrongTaskIdIgnored() {
-            when(jobProducerMock.cancelExportIfCurrent(123L, "export_old_id")).thenReturn(false);
+            when(jobProducerMock.requestCancelIfCurrent(123L, "export_old_id"))
+                    .thenReturn(new ExportJobProducer.CancelRequestResult(
+                            ExportJobProducer.CancelStatus.NOT_ACTIVE, false));
 
             bot.consume(createCallbackUpdate(123L, ExportBot.CB_CANCEL_EXPORT + ":export_old_id"));
 
-            verify(jobProducerMock).cancelExportIfCurrent(123L, "export_old_id");
+            verify(jobProducerMock).requestCancelIfCurrent(123L, "export_old_id");
             verify(jobProducerMock, never()).cancelExport(anyLong());
             verify(messengerMock).editMessageWithoutKeyboard(
                     eq(123L), anyInt(), contains("активн"));
@@ -444,14 +449,32 @@ class ExportBotTest {
         @DisplayName("/cancel отменяет активный экспорт")
         void testCancelActive() {
             when(jobProducerMock.getActiveExport(123L)).thenReturn("export_xyz");
-            when(jobProducerMock.cancelExportIfCurrent(123L, "export_xyz")).thenReturn(true);
+            when(jobProducerMock.requestCancelIfCurrent(123L, "export_xyz"))
+                    .thenReturn(new ExportJobProducer.CancelRequestResult(
+                            ExportJobProducer.CancelStatus.REQUESTED, false));
 
             bot.consume(createTextMessageUpdate(123L, "/cancel"));
 
-            verify(jobProducerMock).cancelExportIfCurrent(123L, "export_xyz");
+            verify(jobProducerMock).requestCancelIfCurrent(123L, "export_xyz");
+            verify(jobProducerMock).completeCancelRequest(eq(123L), eq("export_xyz"), any());
             verify(jobProducerMock, never()).cancelExport(123L);
             verify(messengerMock).sendGetId(eq(123L), contains("Запрос на отмену"));
-            verify(jobProducerMock).storeQueueMsgIdIfCurrent(123L, "export_xyz", 123L, 43);
+            verify(jobProducerMock).storeQueueMsgId("export_xyz", 123L, 43);
+        }
+
+        @Test
+        @DisplayName("/cancel во время отправки не сообщает об отмене")
+        void testCancelTooLateWhileSending() {
+            when(jobProducerMock.getActiveExport(123L)).thenReturn("export_sending");
+            when(jobProducerMock.requestCancelIfCurrent(123L, "export_sending"))
+                    .thenReturn(new ExportJobProducer.CancelRequestResult(
+                            ExportJobProducer.CancelStatus.TOO_LATE, false));
+
+            bot.consume(createTextMessageUpdate(123L, "/cancel"));
+
+            verify(messengerMock).sendGetId(eq(123L), contains("результата уже началась"));
+            verify(messengerMock, never()).sendGetId(eq(123L), contains("Запрос на отмену"));
+            verify(jobProducerMock, never()).completeCancelRequest(anyLong(), anyString(), any());
         }
 
         @Test

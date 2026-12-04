@@ -547,7 +547,9 @@ class TestExportWithIdCache:
         w.is_cancelled = AsyncMock(return_value=True)
         result = await w._export_with_id_cache(make_job(limit=0))
         assert result is None
-        w.control_redis.delete.assert_awaited()
+        # A cache helper detects cancellation but does not finalize the job;
+        # its cancel flag must remain until process_job stops and cleans it up.
+        w.control_redis.delete.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_step1_tracks_latest_new_id(self):
@@ -640,7 +642,8 @@ class TestExportWithDateCache:
         job = make_job(from_date="2025-01-01", to_date="2025-01-31")
         result = await w._export_with_date_cache(job)
         assert result is None
-        w.control_redis.delete.assert_awaited()
+        # Do not clear the flag before the worker has finalized this task.
+        w.control_redis.delete.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_gap_export_cancelled_flushes_partial(self):
