@@ -523,6 +523,22 @@ class ExportBotTest {
         }
 
         @Test
+        @DisplayName("/cancel сообщает об отмене, если worker уже зафиксировал её")
+        void testCancelObservesWorkerFinalizedBeforeResponse() {
+            when(jobProducerMock.getActiveExport(123L)).thenReturn("export_already_stopped");
+            when(jobProducerMock.requestCancelIfCurrent(123L, "export_already_stopped"))
+                    .thenReturn(new ExportJobProducer.CancelRequestResult(
+                            ExportJobProducer.CancelStatus.REQUESTED, false));
+            when(jobProducerMock.isJobCancelled("export_already_stopped")).thenReturn(true);
+
+            bot.consume(createTextMessageUpdate(123L, "/cancel"));
+
+            verify(messengerMock).sendGetId(eq(123L), contains("✅ Экспорт export_already_stopped отменён."));
+            verify(messengerMock, never()).sendGetId(eq(123L), contains("Запрос на отмену"));
+            verify(jobProducerMock).completeCancelRequest(eq(123L), eq("export_already_stopped"), any());
+        }
+
+        @Test
         @DisplayName("/cancel обновляет fallback сообщение после немедленной остановки очереди")
         void testQueuedCancelUpdatesFallbackMessageAfterCompletion() {
             when(jobProducerMock.getActiveExport(123L)).thenReturn("export_queued_fallback");

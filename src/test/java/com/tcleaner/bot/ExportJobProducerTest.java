@@ -181,6 +181,22 @@ class ExportJobProducerTest {
         }
 
         @Test
+        @DisplayName("Redis failure during queued cancellation finalization is contained")
+        void queuedCancelFinalizationFailureDoesNotEscape() {
+            String taskId = "export_finalize_failure";
+            ExportJobProducer.CancelRequestResult result = new ExportJobProducer.CancelRequestResult(
+                    ExportJobProducer.CancelStatus.REQUESTED, false);
+            when(redis.execute(any(RedisScript.class), anyList(), eq(taskId), anyString(),
+                    eq("86400"), anyString(), eq("100000")))
+                    .thenThrow(new RuntimeException("Redis unavailable"));
+
+            assertDoesNotThrow(() -> jobProducer.completeCancelRequest(35L, taskId, result));
+
+            verify(redis).execute(any(RedisScript.class), anyList(), eq(taskId), anyString(),
+                    eq("86400"), anyString(), eq("100000"));
+        }
+
+        @Test
         @DisplayName("Известная очередь не подтверждает остановку, если payload не найден")
         void knownQueueMissingPayloadDoesNotMarkTaskStopped() {
             String taskId = "export_queue_race";
@@ -382,6 +398,24 @@ class ExportJobProducerTest {
         }
 
         @Test
+        @DisplayName("Некорректные размеры очереди считаются нулевыми, staging без payload очищается")
+        void malformedQueueSizesAndStagingWithoutPayloadAreTreatedAsMissing() {
+            when(valueOps.get("active_export:11")).thenReturn("export_stale_staging");
+            List<Object> state = pipelineResult(false, false, false, 0L, 0L, false);
+            state.set(3, "not-a-number");
+            state.set(4, "not-a-number");
+            state.set(6, "not-a-number");
+            state.set(7, "not-a-number");
+            state.set(9, true);
+            when(redis.executePipelined(any(SessionCallback.class))).thenReturn(state);
+
+            assertNull(jobProducer.getActiveExport(11L));
+
+            verify(redis).execute(any(RedisScript.class), eq(List.of("active_export:11")),
+                    eq("export_stale_staging"));
+        }
+
+        @Test
         @DisplayName("Отменённая задача не остаётся активной")
         void cancelledMarkerClearsActiveExport() {
             when(valueOps.get("active_export:10")).thenReturn("export_cancelled");
@@ -414,6 +448,49 @@ class ExportJobProducerTest {
 
             assertNull(jobProducer.getActiveExport(8L));
             verify(redis).execute(any(RedisScript.class), eq(List.of("active_export:8")), eq("export_stale"));
+        }
+    }
+
+    @Nested
+    @DisplayName("Queue progress cancellation guard")
+    class QueueProgressGuardTests {
+
+        private List<Object> state(String activeTask, boolean cancellationRequested,
+                                   boolean completed, boolean failed, boolean cancelled,
+                                   String queueMessageRef) {
+            return List.of(activeTask, cancellationRequested, completed, failed, cancelled,
+                    queueMessageRef);
+        }
+
+        @Test
+        @DisplayName("Только текущая незавершённая задача может обновлять позицию очереди")
+        void queuePositionRequiresCurrentLiveTaskAndMatchingMessage() {
+            String taskId = "export_progress";
+            when(redis.executePipelined(any(SessionCallback.class)))
+                    .thenReturn(state(taskId, false, false, false, false, "123:45"))
+                    .thenReturn(state("export_new", false, false, false, false, "123:45"))
+                    .thenReturn(state(taskId, true, false, false, false, "123:45"))
+                    .thenReturn(state(taskId, false, true, false, false, "123:45"))
+                    .thenReturn(state(taskId, false, false, true, false, "123:45"))
+                    .thenReturn(state(taskId, false, false, false, true, "123:45"))
+                    .thenReturn(state(taskId, false, false, false, false, "123:46"));
+
+            assertTrue(jobProducer.isQueueProgressAllowed(123L, taskId, 123L, 45));
+            assertFalse(jobProducer.isQueueProgressAllowed(123L, taskId, 123L, 45));
+            assertFalse(jobProducer.isQueueProgressAllowed(123L, taskId, 123L, 45));
+            assertFalse(jobProducer.isQueueProgressAllowed(123L, taskId, 123L, 45));
+            assertFalse(jobProducer.isQueueProgressAllowed(123L, taskId, 123L, 45));
+            assertFalse(jobProducer.isQueueProgressAllowed(123L, taskId, 123L, 45));
+            assertFalse(jobProducer.isQueueProgressAllowed(123L, taskId, 123L, 45));
+        }
+
+        @Test
+        @DisplayName("Сбой Redis запрещает запоздалое обновление очереди")
+        void redisFailureRejectsQueuePositionUpdate() {
+            when(redis.executePipelined(any(SessionCallback.class)))
+                    .thenThrow(new RuntimeException("Redis unavailable"));
+
+            assertFalse(jobProducer.isQueueProgressAllowed(123L, "export_progress", 123L, 45));
         }
     }
 
@@ -678,6 +755,15 @@ class ExportJobProducerTest {
             when(redis.hasKey("job:completed:export_partial")).thenReturn(false);
 
             assertFalse(jobProducer.isJobCancelled("export_partial"));
+        }
+
+        @Test
+        @DisplayName("isJobCancelled fails closed when Redis cannot read durable markers")
+        void isJobCancelledHandlesRedisFailure() {
+            when(redis.hasKey("job:cancelled_event:export_unavailable"))
+                    .thenThrow(new RuntimeException("Redis unavailable"));
+
+            assertFalse(jobProducer.isJobCancelled("export_unavailable"));
         }
 
         @Test
