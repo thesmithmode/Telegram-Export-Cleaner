@@ -127,6 +127,62 @@ class TestCancelledFinalizationRecovery:
         w._cleanup_job.assert_awaited_once_with(job)
         assert job.task_id not in w._pending_cancel_finalizations
 
+    async def test_marker_verification_failure_keeps_cancel_unconfirmed(self):
+        w = _bare_worker()
+        job = make_job(task_id="export_cancel_verification_unavailable")
+        w.queue_consumer = AsyncMock()
+        w.queue_consumer.mark_job_cancelled = AsyncMock(return_value=False)
+        w.queue_consumer.is_job_cancelled = AsyncMock(
+            side_effect=RuntimeError("Redis unavailable")
+        )
+        w._cleanup_job = AsyncMock()
+
+        finalized = await w._try_finalize_cancelled_job(job)
+
+        assert finalized is False
+        w.queue_consumer.is_job_cancelled.assert_awaited_once_with(job.task_id)
+        w._cleanup_job.assert_not_awaited()
+
+    async def test_live_worker_retries_unconfirmed_cancel_and_shutdown_cleans_task(self):
+        w = _bare_worker()
+        job = make_job(task_id="export_cancel_retry_task")
+        w.running = True
+        w._CANCEL_FINALIZATION_RETRY_INTERVAL_SECONDS = 30
+        w._try_finalize_cancelled_job = AsyncMock(return_value=False)
+
+        finalized = await w._finalize_cancelled_job(job)
+
+        assert finalized is False
+        assert w._pending_cancel_finalizations == {job.task_id: job}
+        retry_task = w._cancel_finalization_retry_task
+        assert retry_task is not None
+        await asyncio.sleep(0)
+        await w.cleanup()
+
+        assert retry_task.cancelled()
+        assert w._cancel_finalization_retry_task is None
+        assert w._pending_cancel_finalizations == {job.task_id: job}
+
+    async def test_retry_loop_stops_before_touching_jobs_after_shutdown(self):
+        w = _bare_worker()
+        job = make_job(task_id="export_cancel_shutdown")
+        w.running = True
+        w._CANCEL_FINALIZATION_RETRY_INTERVAL_SECONDS = 0.001
+        w._pending_cancel_finalizations[job.task_id] = job
+        w._try_finalize_cancelled_job = AsyncMock()
+
+        async def shutdown_during_backoff(delay):
+            assert delay == 0.05
+            w.running = False
+
+        with patch("main.asyncio.sleep", side_effect=shutdown_during_backoff) as sleep:
+            await w._retry_pending_cancel_finalizations()
+
+        sleep.assert_awaited_once_with(0.05)
+        w._try_finalize_cancelled_job.assert_not_awaited()
+        assert w._pending_cancel_finalizations == {job.task_id: job}
+        assert w._cancel_finalization_retry_task is None
+
     async def test_retry_worker_retries_pending_finalization_until_durable(self):
         w = _bare_worker()
         job = make_job(task_id="export_cancel_retry")
@@ -152,6 +208,45 @@ class TestCancelledFinalizationRecovery:
         assert [c.args for c in sleep.await_args_list] == [(0.05,), (0.1,)]
         assert w._pending_cancel_finalizations == {}
         assert w._cancel_finalization_retry_task is None
+
+
+class TestQueueMessageReferenceRecovery:
+    async def test_stale_reference_from_another_chat_is_discarded(self):
+        w = _bare_worker()
+        job = make_job(task_id="export_stale_queue_message", user_chat_id=42)
+        w.control_redis = AsyncMock()
+        w.control_redis.get = AsyncMock(return_value="900:77")
+
+        message_id = await w._get_queue_message_id(job)
+
+        assert message_id is None
+        w.control_redis.get.assert_awaited_once_with(f"queue_msg:{job.task_id}")
+
+    async def test_malformed_reference_is_rejected_without_using_a_stale_button(self):
+        w = _bare_worker()
+        job = make_job(task_id="export_bad_queue_message", user_chat_id=42)
+        w.control_redis = AsyncMock()
+        w.control_redis.get = AsyncMock(return_value="42:not-an-id")
+
+        message_id = await w._get_queue_message_id(job)
+
+        assert message_id is None
+        w.control_redis.get.assert_awaited_once_with(f"queue_msg:{job.task_id}")
+
+    async def test_transient_redis_error_retries_until_queue_message_reference_appears(self):
+        w = _bare_worker()
+        job = make_job(task_id="export_queue_message_race", user_chat_id=42)
+        w.control_redis = AsyncMock()
+        w.control_redis.get = AsyncMock(
+            side_effect=[RuntimeError("Redis unavailable"), "42:81"]
+        )
+
+        with patch("main.asyncio.sleep", AsyncMock()) as sleep:
+            message_id = await w._get_queue_message_id(job)
+
+        assert message_id == 81
+        assert w.control_redis.get.await_count == 2
+        sleep.assert_awaited_once_with(0.1)
 
 
 class _AsyncIter:

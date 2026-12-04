@@ -1131,6 +1131,18 @@ class TestQueueConsumerEdges:
         assert result is False
         qc.redis_client.pipeline.assert_not_called()
 
+    async def test_finalize_wrong_typed_staging_metadata_does_not_confirm(self):
+        qc = self._make()
+        qc.redis_client.get = AsyncMock(return_value=json.dumps({
+            "payload": "{}",
+            "queue": ["stg_main"],
+        }))
+
+        result = await qc._finalize_job("t1", "k", "v")
+
+        assert result is False
+        qc.redis_client.pipeline.assert_not_called()
+
     async def test_finalize_valid_staging_meta_calls_lrem(self):
         qc = self._make()
         qc.redis_client.get = AsyncMock(return_value=json.dumps(
