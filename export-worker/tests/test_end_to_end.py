@@ -1,4 +1,5 @@
 
+import asyncio
 import pytest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -19,6 +20,100 @@ def _make_mock_java_client():
 
 @pytest.mark.asyncio
 class TestExportWorkerE2E:
+
+    async def test_cancel_then_immediate_new_export_keeps_new_owner_and_reports_after_stop(self):
+        from main import ExportWorker
+
+        class InMemoryRedis:
+            def __init__(self):
+                self.values = {"active_export:42": "export_old"}
+
+            async def get(self, key):
+                return self.values.get(key)
+
+            async def delete(self, key):
+                return int(self.values.pop(key, None) is not None)
+
+            async def eval(self, script, key_count, key, expected_value):
+                assert key_count == 1
+                assert "redis.call('GET', KEYS[1]) == ARGV[1]" in script
+                if self.values.get(key) == expected_value:
+                    del self.values[key]
+                    return 1
+                return 0
+
+        redis = InMemoryRedis()
+        worker = ExportWorker()
+        worker.control_redis = redis
+        worker.queue_consumer = AsyncMock()
+        worker.java_client = None
+        worker.message_cache = None
+        worker.telegram_client = AsyncMock()
+        worker.telegram_client.verify_and_get_info = AsyncMock(return_value=(
+            True, {"title": "Test", "type": "group"}, None
+        ))
+        worker._setup_processing = AsyncMock(return_value=False)
+        worker.heartbeat = AsyncMock()
+
+        count_started = asyncio.Event()
+        count_cancel_requested = asyncio.Event()
+        allow_count_stop = asyncio.Event()
+        count_stopped = asyncio.Event()
+        cancellation_published = asyncio.Event()
+        terminal_order = []
+
+        async def stalled_count(*args, **kwargs):
+            count_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                count_cancel_requested.set()
+                await allow_count_stop.wait()
+                raise
+            finally:
+                count_stopped.set()
+
+        async def mark_completed(*args, **kwargs):
+            assert count_stopped.is_set(), "terminal marker published before count request stopped"
+            terminal_order.append("stopped")
+
+        async def publish_cancelled(*args, **kwargs):
+            assert terminal_order == ["stopped"]
+            terminal_order.append("cancelled")
+            cancellation_published.set()
+
+        worker.telegram_client.get_messages_count = stalled_count
+        worker.queue_consumer.mark_job_completed.side_effect = mark_completed
+        worker.queue_consumer.publish_cancelled_event.side_effect = publish_cancelled
+
+        old_job = ExportRequest(
+            task_id="export_old", user_id=42, user_chat_id=42, chat_id=100, limit=0
+        )
+        old_export = asyncio.create_task(worker.process_job(old_job))
+        await asyncio.wait_for(count_started.wait(), timeout=1)
+
+        # Java's atomic cancel releases the reservation immediately. A new task
+        # can claim it while the old worker is unwinding its cancelled RPC.
+        redis.values["cancel_export:export_old"] = "1"
+        redis.values.pop("active_export:42")
+        redis.values["active_export:42"] = "export_new"
+
+        await asyncio.wait_for(old_export, timeout=1)
+
+        assert count_cancel_requested.is_set()
+        assert not count_stopped.is_set()
+        assert terminal_order == []
+        assert redis.values["active_export:42"] == "export_new"
+        assert "cancel_export:export_old" in redis.values
+
+        allow_count_stop.set()
+        await asyncio.wait_for(cancellation_published.wait(), timeout=1)
+
+        assert count_stopped.is_set()
+        assert terminal_order == ["stopped", "cancelled"]
+        assert redis.values["active_export:42"] == "export_new"
+        assert "cancel_export:export_old" not in redis.values
+        worker.queue_consumer.publish_cancelled_event.assert_awaited_once_with("export_old", 42)
 
     async def test_worker_initialization(self):
         from main import ExportWorker

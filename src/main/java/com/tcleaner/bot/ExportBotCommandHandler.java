@@ -192,27 +192,37 @@ public class ExportBotCommandHandler {
             messenger.send(chatId, i18n.msg(lang, "bot.cancel.no_active"));
             return;
         }
-        String requestedText = i18n.msg(lang, "bot.cancel.requested", activeTaskId);
         ExportJobProducer.QueueMessageRef message = jobProducer.getQueueMessageRef(activeTaskId);
         int fallbackMessageId = 0;
+        ExportJobProducer.CancelRequestResult cancelResult =
+                jobProducer.requestCancelIfCurrent(userId, activeTaskId);
+        String responseText = switch (cancelResult.status()) {
+            case REQUESTED -> i18n.msg(lang, "bot.cancel.requested", activeTaskId);
+            case TOO_LATE -> i18n.msg(lang, "bot.cancel.too_late");
+            case NOT_ACTIVE -> i18n.msg(lang, "bot.cancel.no_active");
+        };
         if (message != null) {
-            messenger.editMessageWithoutKeyboard(message.chatId(), message.messageId(), requestedText);
+            messenger.editMessageWithoutKeyboard(message.chatId(), message.messageId(), responseText);
+        } else if (fallbackMessageId > 0) {
+            messenger.editMessageWithoutKeyboard(chatId, fallbackMessageId, responseText);
         } else {
-            fallbackMessageId = messenger.sendGetId(chatId, requestedText);
+            fallbackMessageId = messenger.sendGetId(chatId, responseText);
             if (fallbackMessageId > 0) {
-                jobProducer.storeQueueMsgIdIfCurrent(userId, activeTaskId, chatId, fallbackMessageId);
+                jobProducer.storeQueueMsgId(activeTaskId, chatId, fallbackMessageId);
             }
         }
-        if (!jobProducer.cancelExportIfCurrent(userId, activeTaskId)) {
-            String noActiveText = i18n.msg(lang, "bot.cancel.no_active");
-            if (message != null) {
-                messenger.editMessageWithoutKeyboard(message.chatId(), message.messageId(), noActiveText);
-            } else if (fallbackMessageId > 0) {
-                messenger.editMessageWithoutKeyboard(chatId, fallbackMessageId, noActiveText);
-            } else {
-                messenger.send(chatId, noActiveText);
-            }
+        if (!cancelResult.accepted()) {
             return;
+        }
+
+        jobProducer.completeCancelRequest(userId, activeTaskId, cancelResult);
+        if (jobProducer.isJobCompleted(activeTaskId)) {
+            String cancelledText = i18n.msg(lang, "bot.cancel.ok", activeTaskId);
+            if (message != null) {
+                messenger.editMessageWithoutKeyboard(message.chatId(), message.messageId(), cancelledText);
+            } else if (fallbackMessageId > 0) {
+                messenger.editMessageWithoutKeyboard(chatId, fallbackMessageId, cancelledText);
+            }
         }
         getSession(userId).reset();
     }

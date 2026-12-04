@@ -626,10 +626,10 @@ class CoverageRound5Tests {
         @Test
         @DisplayName("handleCallbackSafe: throwing inside → catch + answerCallback + send error")
         void throwingFlow() {
-            // Cancel bound to taskId: matching id reaches cancelExportIfCurrent, which throws.
+            // Cancel bound to taskId: matching id reaches requestCancelIfCurrent, which throws.
             Message m = msg();
             CallbackQuery q = cb("cancel_export:export_boom", m);
-            when(jobProducer.cancelExportIfCurrent(7L, "export_boom"))
+            when(jobProducer.requestCancelIfCurrent(7L, "export_boom"))
                     .thenThrow(new RuntimeException("boom"));
             handler.handleCallbackSafe(q);
             // notify пользователя об ошибке
@@ -1187,7 +1187,8 @@ class CoverageRound5Tests {
             userUpserter = mock(BotUserUpserter.class);
             chatUpserter = mock(ChatUpserter.class);
             subs = mock(SubscriptionService.class);
-            svc = new ExportEventIngestionService(events, userUpserter, chatUpserter, subs);
+            svc = new ExportEventIngestionService(events, userUpserter, chatUpserter, subs,
+                    mock(com.tcleaner.dashboard.service.stats.StatsCacheInvalidator.class));
         }
 
         @Test

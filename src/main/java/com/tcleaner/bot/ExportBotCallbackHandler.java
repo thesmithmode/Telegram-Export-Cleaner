@@ -258,12 +258,22 @@ public class ExportBotCallbackHandler {
             messenger.editMessageWithoutKeyboard(chatId, messageId, i18n.msg(lang, "bot.cancel.no_active"));
             return;
         }
-        jobProducer.storeQueueMsgIdIfCurrent(userId, taskId, chatId, messageId);
-        messenger.editMessageWithoutKeyboard(chatId, messageId,
-                i18n.msg(lang, "bot.cancel.requested", taskId));
-        if (!jobProducer.cancelExportIfCurrent(userId, taskId)) {
-            messenger.editMessageWithoutKeyboard(chatId, messageId, i18n.msg(lang, "bot.cancel.no_active"));
+        ExportJobProducer.CancelRequestResult cancelResult =
+                jobProducer.requestCancelIfCurrent(userId, taskId);
+        jobProducer.storeQueueMsgId(taskId, chatId, messageId);
+        String responseText = switch (cancelResult.status()) {
+            case REQUESTED -> i18n.msg(lang, "bot.cancel.requested", taskId);
+            case TOO_LATE -> i18n.msg(lang, "bot.cancel.too_late");
+            case NOT_ACTIVE -> i18n.msg(lang, "bot.cancel.no_active");
+        };
+        messenger.editMessageWithoutKeyboard(chatId, messageId, responseText);
+        if (!cancelResult.accepted()) {
             return;
+        }
+        jobProducer.completeCancelRequest(userId, taskId, cancelResult);
+        if (jobProducer.isJobCompleted(taskId)) {
+            messenger.editMessageWithoutKeyboard(chatId, messageId,
+                    i18n.msg(lang, "bot.cancel.ok", taskId));
         }
         session.reset();
     }

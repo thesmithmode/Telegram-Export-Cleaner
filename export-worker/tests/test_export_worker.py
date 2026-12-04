@@ -1,4 +1,6 @@
 
+import asyncio
+
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -6,6 +8,7 @@ from main import ExportWorker
 from java_client import ProgressTracker
 from message_cache import MessageCache
 from models import ExportRequest, ExportedMessage
+from pyrogram_client import ExportCancelled
 
 def _make_mock_java_client():
     client = AsyncMock()
@@ -18,6 +21,101 @@ def _make_mock_java_client():
         cancelled_fn=kwargs.get("cancelled_fn"),
     )
     return client
+
+
+class TestCancellationSendBarrier:
+
+    @pytest.mark.asyncio
+    async def test_cancel_before_send_claim_finalizes_without_sending_result(self):
+        worker = ExportWorker()
+        worker.control_redis = AsyncMock()
+        worker.control_redis.eval = AsyncMock(return_value=0)
+        worker.java_client = AsyncMock()
+        worker._finalize_cancelled_job = AsyncMock()
+        worker.is_cancelled = AsyncMock(return_value=True)
+        worker.heartbeat = AsyncMock()
+        job = ExportRequest(
+            task_id="cancel_before_send", user_id=42, user_chat_id=42,
+            chat_id=100, limit=0,
+        )
+
+        result = await worker._send_completed_result(job, 1, [], {"title": "Chat"})
+
+        assert result is False
+        worker._finalize_cancelled_job.assert_awaited_once_with(job)
+        worker.java_client.send_response.assert_not_awaited()
+        eval_args = worker.control_redis.eval.await_args.args
+        assert eval_args[2:4] == (
+            f"cancel_export:{job.task_id}", f"job:sending:{job.task_id}"
+        )
+
+
+class TestCountCancellation:
+
+    @pytest.mark.asyncio
+    async def test_cancel_interrupts_count_request(self):
+        worker = ExportWorker()
+        worker._CANCEL_POLL_INTERVAL_SECONDS = 0.001
+        worker._CANCELLED_REQUEST_SHUTDOWN_TIMEOUT_SECONDS = 0.01
+        count_started = asyncio.Event()
+        worker.is_cancelled = AsyncMock(side_effect=[False, True])
+
+        async def stalled_count():
+            count_started.set()
+            await asyncio.Event().wait()
+
+        job = ExportRequest(task_id="count_cancel", user_id=42, chat_id=100)
+        with pytest.raises(ExportCancelled):
+            await worker._await_count_with_cancellation(job, stalled_count())
+
+        assert count_started.is_set()
+
+    @pytest.mark.asyncio
+    async def test_uncooperative_count_defers_terminal_cancellation_until_stopped(self):
+        worker = ExportWorker()
+        worker._CANCEL_POLL_INTERVAL_SECONDS = 0.001
+        worker._CANCELLED_REQUEST_SHUTDOWN_TIMEOUT_SECONDS = 0.001
+        worker._finalize_cancelled_job = AsyncMock()
+        worker.is_cancelled = AsyncMock(side_effect=[False, True])
+        cancel_seen = asyncio.Event()
+        allow_stop = asyncio.Event()
+        count_stopped = asyncio.Event()
+
+        async def uncooperative_count():
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancel_seen.set()
+                await allow_stop.wait()
+                raise
+            finally:
+                count_stopped.set()
+
+        job = ExportRequest(task_id="count_deferred", user_id=42, chat_id=100)
+        from main import _ExportCancellationDeferred
+
+        with pytest.raises(_ExportCancellationDeferred):
+            await worker._await_count_with_cancellation(job, uncooperative_count())
+
+        assert cancel_seen.is_set()
+        assert not count_stopped.is_set()
+        worker._finalize_cancelled_job.assert_not_awaited()
+
+        allow_stop.set()
+        await asyncio.gather(*tuple(worker._deferred_cancellations))
+        assert count_stopped.is_set()
+        worker._finalize_cancelled_job.assert_awaited_once_with(job)
+
+    @pytest.mark.asyncio
+    async def test_process_job_returns_while_deferred_count_finalizes(self):
+        worker = ExportWorker()
+        job = ExportRequest(task_id="count_deferred", user_id=42, chat_id=100)
+        worker._setup_processing = AsyncMock(return_value=False)
+        worker._verify_and_normalize_chat = AsyncMock(return_value=(True, job, {}, None))
+        from main import _ExportCancellationDeferred
+        worker._run_cache_aware_export = AsyncMock(side_effect=_ExportCancellationDeferred())
+
+        assert await worker.process_job(job) is True
 
 class TestExportWorkerInitialization:
 
@@ -1342,7 +1440,7 @@ class TestFloodWaitHeartbeat:
         tracker.finalize = AsyncMock()
         tracker.on_floodwait = AsyncMock()
 
-        worker._create_tracker = MagicMock(return_value=tracker)
+        worker._create_tracker = AsyncMock(return_value=tracker)
 
         job = ExportRequest(
             task_id="test_flood_123",
