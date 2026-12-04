@@ -43,6 +43,9 @@ class TestExportWorkerRunLoop:
         w.telegram_client = AsyncMock()
         w.java_client = AsyncMock()
         w.message_cache = AsyncMock()
+        # These tests cover the worker loop, not cache statistics. Keep the
+        # background task disabled here; AsyncMock.enabled is truthy by default.
+        w.message_cache.enabled = False
         w.control_redis = AsyncMock()
         return w
 
@@ -85,6 +88,26 @@ class TestExportWorkerRunLoop:
              patch.object(w, "cleanup", AsyncMock()):
             await w.run()
             w.cleanup.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_run_cleans_up_enabled_cache_stats_task_on_shutdown(self):
+        w = self._make_worker_ready()
+        w.message_cache.enabled = True
+
+        async def cancel_after_cache_task_runs():
+            await asyncio.sleep(0)
+            raise asyncio.CancelledError()
+
+        w.queue_consumer.get_job = AsyncMock(side_effect=cancel_after_cache_task_runs)
+
+        with patch.object(w, "initialize", AsyncMock(return_value=True)), \
+             patch("main.build_snapshot", AsyncMock(return_value={})) as build_snapshot, \
+             patch("main.publish_snapshot", AsyncMock()) as publish_snapshot:
+            await w.run()
+
+        build_snapshot.assert_awaited_once_with(w.message_cache, top_n=50)
+        publish_snapshot.assert_awaited_once_with(w.control_redis, {})
+        assert w._cache_stats_task is None
 
     @pytest.mark.asyncio
     async def test_run_handles_keyboard_interrupt(self):

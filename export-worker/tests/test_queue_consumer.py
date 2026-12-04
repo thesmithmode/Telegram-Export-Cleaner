@@ -623,6 +623,36 @@ class TestStagingDurability:
         assert args[17] == payload
 
     @pytest.mark.asyncio
+    async def test_cancel_finalization_and_marker_check_fail_closed_without_redis(self):
+        consumer = QueueConsumer()
+
+        assert await consumer.mark_job_cancelled("export_no_redis", 42) is False
+        assert await consumer.is_job_cancelled("export_no_redis") is False
+
+    @pytest.mark.asyncio
+    async def test_recovery_clears_empty_staging_tracking_without_requeueing(self):
+        mock_redis = AsyncMock()
+        mock_redis.lmove = AsyncMock(return_value=None)
+        mock_redis.delete = AsyncMock(return_value=1)
+        consumer = self._make_consumer(mock_redis)
+        consumer.express_queue_name = "telegram_export_express"
+        consumer.staging_express_name = "telegram_export_express_processing"
+        consumer.queue_name = "telegram_export"
+        consumer.staging_name = "telegram_export_processing"
+        consumer.subscription_queue_name = "telegram_export_subscription"
+        consumer.staging_subscription_name = "telegram_export_subscription_processing"
+
+        assert await consumer.recover_staging_jobs() == 0
+
+        assert mock_redis.lmove.await_count == 3
+        assert [c.args for c in mock_redis.lmove.await_args_list] == [
+            ("telegram_export_express_processing", "telegram_export_express", "LEFT", "RIGHT"),
+            ("telegram_export_processing", "telegram_export", "LEFT", "RIGHT"),
+            ("telegram_export_subscription_processing", "telegram_export_subscription", "LEFT", "RIGHT"),
+        ]
+        mock_redis.delete.assert_awaited_once_with("staging:jobs")
+
+    @pytest.mark.asyncio
     async def test_mark_job_cancelled_does_not_confirm_when_eval_fails_before_commit(self):
         raw_meta = json.dumps({
             "queue": "telegram_export_processing",
@@ -634,6 +664,36 @@ class TestStagingDurability:
         consumer = self._make_consumer(mock_redis)
 
         assert await consumer.mark_job_cancelled("export_eval_failure", 42) is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("staging_metadata", [
+        None,
+        "not-json",
+        json.dumps({"queue": "telegram_export_processing", "payload": None}),
+        json.dumps({"queue": [], "payload": "payload"}),
+    ])
+    async def test_mark_job_cancelled_requires_valid_staging_metadata(self, staging_metadata):
+        mock_redis = AsyncMock()
+        mock_redis.get = AsyncMock(return_value=staging_metadata)
+        consumer = self._make_consumer(mock_redis)
+
+        assert await consumer.mark_job_cancelled("export_bad_staging_meta", 42) is False
+
+        mock_redis.eval.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_mark_job_cancelled_does_not_confirm_when_lua_rejects_transition(self):
+        raw_meta = json.dumps({
+            "queue": "telegram_export_processing",
+            "payload": '{"task_id":"export_stale_cancel"}',
+        })
+        mock_redis = AsyncMock()
+        mock_redis.get = AsyncMock(return_value=raw_meta)
+        mock_redis.eval = AsyncMock(return_value=0)
+        consumer = self._make_consumer(mock_redis)
+
+        assert await consumer.mark_job_cancelled("export_stale_cancel", 42) is False
+        mock_redis.eval.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_cancellation_marker_without_completed_state_is_not_confirmed(self):
@@ -648,6 +708,17 @@ class TestStagingDurability:
 
         mock_redis.exists.return_value = 2
         assert await consumer.is_job_cancelled("export_partial") is True
+
+    @pytest.mark.asyncio
+    async def test_cancellation_marker_read_failure_fails_closed(self):
+        mock_redis = AsyncMock()
+        mock_redis.exists = AsyncMock(side_effect=RuntimeError("Redis unavailable"))
+        consumer = self._make_consumer(mock_redis)
+
+        assert await consumer.is_job_cancelled("export_unavailable") is False
+        mock_redis.exists.assert_awaited_once_with(
+            "job:cancelled_event:export_unavailable", "job:completed:export_unavailable"
+        )
 
     @pytest.mark.asyncio
     async def test_get_job_pushes_to_staging(self):
