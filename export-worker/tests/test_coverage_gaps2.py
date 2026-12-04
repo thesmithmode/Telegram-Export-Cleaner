@@ -147,6 +147,8 @@ class TestProcessJobCancelled:
         w.queue_consumer = AsyncMock()
         w.queue_consumer.mark_job_processing = AsyncMock(return_value=True)
         w.queue_consumer.mark_job_completed = AsyncMock(return_value=True)
+        w.queue_consumer.mark_job_cancelled = AsyncMock(return_value=True)
+        w.queue_consumer.is_job_cancelled = AsyncMock(return_value=False)
         w.telegram_client = AsyncMock()
         w.telegram_client.verify_and_get_info = AsyncMock(
             return_value=(True, {"id": 1, "title": "T", "type": "supergroup"}, None)
@@ -175,13 +177,13 @@ class TestProcessJobCancelled:
             task_id="t1", user_id=1, chat_id=1, user_chat_id=1, limit=0
         )
         result = await worker.process_job(job)
-        # ExportCancelled → result=True + mark_job_completed вызван (не mark_job_failed)
+        # ExportCancelled → result=True + durable cancellation method called.
         assert result is True
-        worker.queue_consumer.mark_job_completed.assert_called()
+        worker.queue_consumer.mark_job_cancelled.assert_awaited_once_with("t1", 1)
 
     @pytest.mark.asyncio
     async def test_export_cancelled_cleanup_fail_still_returns_true(self, worker):
-        worker.queue_consumer.mark_job_completed = AsyncMock(
+        worker.queue_consumer.mark_job_cancelled = AsyncMock(
             side_effect=RuntimeError("redis down")
         )
         job = ExportRequest(

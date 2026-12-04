@@ -193,34 +193,42 @@ public class ExportBotCommandHandler {
             return;
         }
         ExportJobProducer.QueueMessageRef message = jobProducer.getQueueMessageRef(activeTaskId);
-        int fallbackMessageId = 0;
         ExportJobProducer.CancelRequestResult cancelResult =
                 jobProducer.requestCancelIfCurrent(userId, activeTaskId);
-        String responseText = switch (cancelResult.status()) {
-            case REQUESTED -> i18n.msg(lang, "bot.cancel.requested", activeTaskId);
-            case TOO_LATE -> i18n.msg(lang, "bot.cancel.too_late");
-            case NOT_ACTIVE -> i18n.msg(lang, "bot.cancel.no_active");
-        };
-        if (message != null) {
-            messenger.editMessageWithoutKeyboard(message.chatId(), message.messageId(), responseText);
-        } else {
-            fallbackMessageId = messenger.sendGetId(chatId, responseText);
-            if (fallbackMessageId > 0) {
-                jobProducer.storeQueueMsgId(activeTaskId, chatId, fallbackMessageId);
+        int[] fallbackMessageRef = {0};
+        messenger.withTaskMessageLock(activeTaskId, () -> {
+            boolean alreadyCancelled = cancelResult.accepted() && jobProducer.isJobCancelled(activeTaskId);
+            String responseText = alreadyCancelled
+                    ? i18n.msg(lang, "bot.cancel.ok", activeTaskId)
+                    : switch (cancelResult.status()) {
+                        case REQUESTED -> i18n.msg(lang, "bot.cancel.requested", activeTaskId);
+                        case TOO_LATE -> i18n.msg(lang, "bot.cancel.too_late");
+                        case NOT_ACTIVE -> i18n.msg(lang, "bot.cancel.no_active");
+                    };
+            if (message != null) {
+                messenger.editMessageWithoutKeyboard(message.chatId(), message.messageId(), responseText);
+            } else {
+                fallbackMessageRef[0] = messenger.sendGetId(chatId, responseText);
+                if (fallbackMessageRef[0] > 0) {
+                    jobProducer.storeQueueMsgId(activeTaskId, chatId, fallbackMessageRef[0]);
+                }
             }
-        }
+        });
+        int fallbackMessageId = fallbackMessageRef[0];
         if (!cancelResult.accepted()) {
             return;
         }
 
         jobProducer.completeCancelRequest(userId, activeTaskId, cancelResult);
-        if (jobProducer.isJobCompleted(activeTaskId)) {
+        if (jobProducer.isJobCancelled(activeTaskId)) {
             String cancelledText = i18n.msg(lang, "bot.cancel.ok", activeTaskId);
-            if (message != null) {
-                messenger.editMessageWithoutKeyboard(message.chatId(), message.messageId(), cancelledText);
-            } else if (fallbackMessageId > 0) {
-                messenger.editMessageWithoutKeyboard(chatId, fallbackMessageId, cancelledText);
-            }
+            messenger.withTaskMessageLock(activeTaskId, () -> {
+                if (message != null) {
+                    messenger.editMessageWithoutKeyboard(message.chatId(), message.messageId(), cancelledText);
+                } else if (fallbackMessageId > 0) {
+                    messenger.editMessageWithoutKeyboard(chatId, fallbackMessageId, cancelledText);
+                }
+            });
         }
         getSession(userId).reset();
     }

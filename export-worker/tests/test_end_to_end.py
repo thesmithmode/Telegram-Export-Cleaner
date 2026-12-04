@@ -60,7 +60,7 @@ class TestExportWorkerE2E:
         count_cancel_requested = asyncio.Event()
         allow_count_stop = asyncio.Event()
         count_stopped = asyncio.Event()
-        cancellation_published = asyncio.Event()
+        cancellation_committed = asyncio.Event()
         terminal_order = []
 
         async def stalled_count(*args, **kwargs):
@@ -74,19 +74,18 @@ class TestExportWorkerE2E:
             finally:
                 count_stopped.set()
 
-        async def mark_completed(*args, **kwargs):
+        async def mark_cancelled(task_id, bot_user_id):
             assert count_stopped.is_set(), "terminal marker published before count request stopped"
             terminal_order.append("stopped")
+            assert task_id == "export_old" and bot_user_id == 42
+            redis.values.pop(f"cancel_export:{task_id}", None)
+            redis.values[f"job:cancelled_event:{task_id}"] = "1"
+            cancellation_committed.set()
             return True
 
-        async def publish_cancelled(*args, **kwargs):
-            assert terminal_order == ["stopped"]
-            terminal_order.append("cancelled")
-            cancellation_published.set()
-
         worker.telegram_client.get_messages_count = stalled_count
-        worker.queue_consumer.mark_job_completed.side_effect = mark_completed
-        worker.queue_consumer.publish_cancelled_event.side_effect = publish_cancelled
+        worker.queue_consumer.is_job_cancelled = AsyncMock(return_value=False)
+        worker.queue_consumer.mark_job_cancelled.side_effect = mark_cancelled
 
         old_job = ExportRequest(
             task_id="export_old", user_id=42, user_chat_id=42, chat_id=100, limit=0
@@ -109,13 +108,13 @@ class TestExportWorkerE2E:
         assert "cancel_export:export_old" in redis.values
 
         allow_count_stop.set()
-        await asyncio.wait_for(cancellation_published.wait(), timeout=1)
+        await asyncio.wait_for(cancellation_committed.wait(), timeout=1)
 
         assert count_stopped.is_set()
-        assert terminal_order == ["stopped", "cancelled"]
+        assert terminal_order == ["stopped"]
         assert redis.values["active_export:42"] == "export_new"
         assert "cancel_export:export_old" not in redis.values
-        worker.queue_consumer.publish_cancelled_event.assert_awaited_once_with("export_old", 42)
+        worker.queue_consumer.mark_job_cancelled.assert_awaited_once_with("export_old", 42)
 
     async def test_cancel_redis_failure_recovers_without_resuming_export(self, monkeypatch):
         import redis.asyncio as aioredis
@@ -156,20 +155,12 @@ class TestExportWorkerE2E:
             await redis.setex(f"cancel_export:{job.task_id}", 3600, "1")
             await redis.setex("active_export:42", 3600, "export_new")
 
-            real_pipeline = redis.pipeline
-            failed_pipe = MagicMock()
-            failed_pipe.execute = AsyncMock(side_effect=RuntimeError("Redis EXEC unavailable"))
-            should_fail_pipeline = True
+            real_eval = redis.eval
 
-            def pipeline_with_one_failure(*, transaction=False):
-                nonlocal should_fail_pipeline
-                assert transaction is True
-                if should_fail_pipeline:
-                    should_fail_pipeline = False
-                    return failed_pipe
-                return real_pipeline(transaction=transaction)
+            async def fail_before_eval(*args, **kwargs):
+                raise RuntimeError("Redis unavailable before EVAL")
 
-            monkeypatch.setattr(redis, "pipeline", pipeline_with_one_failure)
+            monkeypatch.setattr(redis, "eval", fail_before_eval)
 
             first_worker = ExportWorker()
             first_worker.control_redis = redis
@@ -179,11 +170,16 @@ class TestExportWorkerE2E:
 
             assert finalized is False
             assert not await redis.exists(f"job:completed:{job.task_id}")
+            assert not await redis.exists(f"job:cancelled_event:{job.task_id}")
             assert await redis.get(f"cancel_export:{job.task_id}") == "1"
             assert await redis.xlen("stats:events") == 0
             assert await redis.lrange(consumer.staging_name, 0, -1) == [payload]
             assert await redis.get("active_export:42") == "export_new"
 
+            # This is the distinct pre-EVAL failure case: Redis never ran the
+            # terminal script, so the worker must retain staging and the cancel
+            # request until a restarted worker can retry it.
+            monkeypatch.setattr(redis, "eval", real_eval)
             # A restart restores the staged payload, but the retained cancel flag
             # makes the next worker finalize it before reaching Telegram export.
             assert await consumer.recover_staging_jobs() == 1
@@ -212,6 +208,211 @@ class TestExportWorkerE2E:
             assert event["type"] == "export.cancelled"
             assert event["task_id"] == job.task_id
 
+            await redis.aclose()
+
+    async def test_cancel_committed_reply_loss_is_confirmed_and_never_requeued(self, monkeypatch):
+        import redis.asyncio as aioredis
+        from main import ExportWorker
+        from queue_consumer import QueueConsumer, JOB_MARKER_TTL
+
+        with patch("queue_consumer.settings") as queue_settings:
+            queue_settings.REDIS_HOST = "redis"
+            queue_settings.REDIS_PORT = 6379
+            queue_settings.REDIS_DB = 0
+            queue_settings.REDIS_PASSWORD = None
+            queue_settings.REDIS_QUEUE_NAME = "telegram_export"
+            queue_settings.REDIS_SUBSCRIPTION_QUEUE_SUFFIX = "_subscription"
+            queue_settings.JOB_TIMEOUT = 3600
+            queue_settings.STATS_STREAM_KEY = "stats:events"
+
+            redis = aioredis.from_url("redis://localhost:6379/15", decode_responses=True)
+            await redis.flushdb()
+            consumer = QueueConsumer()
+            consumer.redis_client = redis
+            job = ExportRequest(
+                task_id="export_cancel_lost_eval_reply",
+                user_id=42,
+                user_chat_id=42,
+                chat_id=100,
+                limit=0,
+            )
+            payload = json.dumps(job.model_dump())
+            await redis.rpush(consumer.staging_name, payload)
+            await redis.sadd("staging:jobs", job.task_id)
+            await redis.setex(
+                f"staging:meta:{job.task_id}", JOB_MARKER_TTL,
+                json.dumps({"queue": consumer.staging_name, "payload": payload}),
+            )
+            await redis.setex(f"cancel_export:{job.task_id}", 3600, "1")
+            await redis.setex("active_export:42", 3600, "export_new")
+
+            real_eval = redis.eval
+            lose_response = True
+
+            async def commit_then_lose_reply(*args, **kwargs):
+                nonlocal lose_response
+                result = await real_eval(*args, **kwargs)
+                if lose_response:
+                    lose_response = False
+                    raise RuntimeError("Redis committed EVAL but the reply was lost")
+                return result
+
+            monkeypatch.setattr(redis, "eval", commit_then_lose_reply)
+            worker = ExportWorker()
+            worker.control_redis = redis
+            worker.queue_consumer = consumer
+
+            # Unlike a failure before EVAL, this call already committed the
+            # terminal marker, outbox event, queue cleanup, and flag deletion.
+            assert await worker._finalize_cancelled_job(job) is True
+            assert await redis.exists(f"job:cancelled_event:{job.task_id}")
+            assert await redis.exists(f"job:completed:{job.task_id}")
+            assert await redis.get(f"cancel_export:{job.task_id}") is None
+            assert await redis.get("active_export:42") == "export_new"
+            assert await redis.llen(consumer.staging_name) == 0
+            assert await redis.xlen("stats:events") == 1
+
+            # A restart has nothing to recover, so the stopped export cannot
+            # resume after its successful cancellation.
+            assert await consumer.recover_staging_jobs() == 0
+            await redis.aclose()
+
+    async def test_stats_stream_write_failure_keeps_cancel_pending_for_retry(self, monkeypatch):
+        import redis.asyncio as aioredis
+        from main import ExportWorker
+        from queue_consumer import QueueConsumer, JOB_MARKER_TTL
+
+        with patch("queue_consumer.settings") as queue_settings:
+            queue_settings.REDIS_HOST = "redis"
+            queue_settings.REDIS_PORT = 6379
+            queue_settings.REDIS_DB = 0
+            queue_settings.REDIS_PASSWORD = None
+            queue_settings.REDIS_QUEUE_NAME = "telegram_export"
+            queue_settings.REDIS_SUBSCRIPTION_QUEUE_SUFFIX = "_subscription"
+            queue_settings.JOB_TIMEOUT = 3600
+            queue_settings.STATS_STREAM_KEY = "stats:events"
+
+            redis = aioredis.from_url("redis://localhost:6379/15", decode_responses=True)
+            await redis.flushdb()
+            consumer = QueueConsumer()
+            consumer.redis_client = redis
+            job = ExportRequest(
+                task_id="export_cancel_event_xadd_failure",
+                user_id=42,
+                user_chat_id=42,
+                chat_id=100,
+                limit=0,
+            )
+            payload = json.dumps(job.model_dump())
+            await redis.rpush(consumer.staging_name, payload)
+            await redis.sadd("staging:jobs", job.task_id)
+            await redis.setex(
+                f"staging:meta:{job.task_id}", JOB_MARKER_TTL,
+                json.dumps({"queue": consumer.staging_name, "payload": payload}),
+            )
+            await redis.setex(f"cancel_export:{job.task_id}", 3600, "1")
+            await redis.set("stats:events", "wrong-type")
+            worker = ExportWorker()
+            worker.control_redis = redis
+            worker.queue_consumer = consumer
+            worker.running = True
+            worker._CANCEL_FINALIZATION_RETRY_INTERVAL_SECONDS = 0.01
+
+            assert await worker._finalize_cancelled_job(job) is False
+            assert await redis.get(f"cancel_export:{job.task_id}") == "1"
+            assert await redis.exists(f"job:cancelled_event:{job.task_id}") == 0
+            assert await redis.exists(f"job:completed:{job.task_id}") == 0
+            assert await redis.lrange(consumer.staging_name, 0, -1) == [payload]
+
+            # Redis rejected XADD before the atomic transition changed any state.
+            # Once Redis recovers, the live worker retries without a restart.
+            await redis.delete("stats:events")
+            retry_task = worker._cancel_finalization_retry_task
+            assert retry_task is not None
+            await asyncio.wait_for(retry_task, timeout=2)
+            assert await redis.exists(f"job:cancelled_event:{job.task_id}")
+            assert await redis.exists(f"job:completed:{job.task_id}")
+            assert await redis.get(f"cancel_export:{job.task_id}") is None
+            assert await redis.get("active_export:42") == "export_new"
+            assert await redis.llen(consumer.staging_name) == 0
+            assert await redis.xlen("stats:events") == 1
+            await redis.aclose()
+
+    async def test_java_cancel_request_from_staging_is_finalized_by_worker(self):
+        import redis.asyncio as aioredis
+        from main import ExportWorker
+        from queue_consumer import QueueConsumer, JOB_MARKER_TTL
+
+        with patch("queue_consumer.settings") as queue_settings:
+            queue_settings.REDIS_HOST = "redis"
+            queue_settings.REDIS_PORT = 6379
+            queue_settings.REDIS_DB = 0
+            queue_settings.REDIS_PASSWORD = None
+            queue_settings.REDIS_QUEUE_NAME = "telegram_export"
+            queue_settings.REDIS_SUBSCRIPTION_QUEUE_SUFFIX = "_subscription"
+            queue_settings.JOB_TIMEOUT = 3600
+            queue_settings.STATS_STREAM_KEY = "stats:events"
+
+            redis = aioredis.from_url("redis://localhost:6379/15", decode_responses=True)
+            await redis.flushdb()
+            consumer = QueueConsumer()
+            consumer.redis_client = redis
+            job = ExportRequest(
+                task_id="export_java_to_worker_cancel",
+                user_id=42,
+                user_chat_id=42,
+                chat_id=100,
+                limit=0,
+            )
+            payload = json.dumps(job.model_dump())
+            await redis.rpush(consumer.staging_name, payload)
+            await redis.sadd("staging:jobs", job.task_id)
+            await redis.setex(
+                f"staging:meta:{job.task_id}", JOB_MARKER_TTL,
+                json.dumps({"queue": consumer.staging_name, "payload": payload}),
+            )
+            await redis.setex("active_export:42", 3600, job.task_id)
+
+            # Same six-key Lua request protocol as ExportJobProducer.requestCancel:
+            # Java writes cancel_export:{taskId} and frees only the matching
+            # active_export reservation. The worker then owns terminalization.
+            accepted = await redis.eval(
+                "local t = redis.call('GET', KEYS[1]); "
+                "if t ~= ARGV[1] then return 0 end; "
+                "if redis.call('EXISTS', KEYS[3]) == 1 or redis.call('EXISTS', KEYS[4]) == 1 "
+                "or redis.call('EXISTS', KEYS[6]) == 1 then "
+                "redis.call('DEL', KEYS[1]); return 0 end; "
+                "if redis.call('EXISTS', KEYS[5]) == 1 then return 2 end; "
+                "redis.call('SET', KEYS[2], '1', 'EX', ARGV[2]); "
+                "redis.call('DEL', KEYS[1]); return 1",
+                6,
+                f"active_export:{job.user_id}",
+                f"cancel_export:{job.task_id}",
+                f"job:completed:{job.task_id}",
+                f"job:failed:{job.task_id}",
+                f"job:sending:{job.task_id}",
+                f"job:cancelled_event:{job.task_id}",
+                job.task_id,
+                "3600",
+            )
+            assert accepted == 1
+            await redis.set("active_export:42", "export_new")
+
+            worker = ExportWorker()
+            worker.control_redis = redis
+            worker.queue_consumer = consumer
+            worker.telegram_client = AsyncMock()
+            worker.java_client = AsyncMock()
+
+            assert await worker.process_job(job) is True
+            worker.telegram_client.verify_and_get_info.assert_not_awaited()
+            worker.java_client.send_response.assert_not_awaited()
+            assert await redis.get("active_export:42") == "export_new"
+            assert await redis.exists(f"job:cancelled_event:{job.task_id}")
+            assert await redis.llen(consumer.staging_name) == 0
+            events = await redis.xrange("stats:events")
+            assert len(events) == 1
+            assert json.loads(events[0][1]["payload"])["type"] == "export.cancelled"
             await redis.aclose()
 
     async def test_worker_initialization(self):

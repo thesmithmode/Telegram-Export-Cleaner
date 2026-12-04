@@ -31,6 +31,10 @@ public class ExportJobProducer {
     private final ObjectMapper objectMapper;
     private final String queueName;
     private final ObjectProvider<StatsStreamPublisher> statsPublisherProvider;
+    @Value("${dashboard.stats.stream.key:stats:events}")
+    private String statsStreamKey = "stats:events";
+    @Value("${dashboard.stats.stream.maxlen:100000}")
+    private long statsStreamMaxLen = 100_000L;
 
     public ExportJobProducer(
             StringRedisTemplate redis,
@@ -77,11 +81,75 @@ public class ExportJobProducer {
             Long.class);
     private static final DefaultRedisScript<Long> CANCEL_IF_CURRENT = new DefaultRedisScript<>(
             "if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end "
-                    + "if redis.call('EXISTS', KEYS[3]) == 1 or redis.call('EXISTS', KEYS[4]) == 1 then "
+                    + "if redis.call('EXISTS', KEYS[3]) == 1 or redis.call('EXISTS', KEYS[4]) == 1 "
+                    + "or redis.call('EXISTS', KEYS[6]) == 1 then "
                     + "redis.call('DEL', KEYS[1]) return 0 end "
                     + "if redis.call('EXISTS', KEYS[5]) == 1 then return 2 end "
                     + "redis.call('SET', KEYS[2], '1', 'EX', ARGV[2]) "
                     + "redis.call('DEL', KEYS[1]) return 1",
+            Long.class);
+    private static final DefaultRedisScript<Long> COMPLETE_QUEUED_CANCEL = new DefaultRedisScript<>(
+            """
+                    local function kind(key)
+                        local t = redis.call('TYPE', key)
+                        if type(t) == 'table' then return t.ok else return t end
+                    end
+                    local expected = {
+                        [KEYS[1]] = 'string', [KEYS[2]] = 'string',
+                        [KEYS[3]] = 'string', [KEYS[4]] = 'string',
+                        [KEYS[5]] = 'stream', [KEYS[6]] = 'list',
+                        [KEYS[7]] = 'list', [KEYS[8]] = 'string',
+                        [KEYS[9]] = 'string'
+                    }
+                    for key, wanted in pairs(expected) do
+                        local actual = kind(key)
+                        if actual ~= 'none' and actual ~= wanted then return 0 end
+                    end
+                    if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+                    if redis.call('EXISTS', KEYS[2]) == 1 then
+                        if redis.call('EXISTS', KEYS[8]) == 1 then return 2 else return 0 end
+                    end
+                    if redis.call('EXISTS', KEYS[9]) == 1 then return 0 end
+
+                    local payload = redis.call('GET', KEYS[3])
+                    if not payload then return 0 end
+                    local target = redis.call('GET', KEYS[4])
+                    local queue = nil
+                    if target == KEYS[6] or target == KEYS[7] then queue = target end
+                    if not queue then
+                        if kind(KEYS[6]) == 'list' and redis.call('LPOS', KEYS[6], payload) then queue = KEYS[6] end
+                        if not queue and kind(KEYS[7]) == 'list' and redis.call('LPOS', KEYS[7], payload) then queue = KEYS[7] end
+                    end
+                    if not queue or not redis.call('LPOS', queue, payload) then return 0 end
+                    local terminal = redis.pcall('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
+                    if type(terminal) == 'table' and terminal.err then return 0 end
+                    local event_id = nil
+                    if redis.call('EXISTS', KEYS[8]) == 0 then
+                        local event = redis.pcall(
+                            'XADD', KEYS[5], 'MAXLEN', '~', ARGV[5], '*', 'payload', ARGV[4])
+                        if type(event) == 'table' and event.err then
+                            redis.call('DEL', KEYS[2])
+                            return 0
+                        end
+                        event_id = event
+                        local marker = redis.pcall('SET', KEYS[8], '1', 'EX', ARGV[3])
+                        if type(marker) == 'table' and marker.err then
+                            redis.call('XDEL', KEYS[5], event_id)
+                            redis.call('DEL', KEYS[2])
+                            return 0
+                        end
+                    end
+                    if redis.call('LREM', queue, 1, payload) == 0 then
+                        if event_id then
+                            redis.call('XDEL', KEYS[5], event_id)
+                            redis.call('DEL', KEYS[8])
+                        end
+                        redis.call('DEL', KEYS[2])
+                        return 0
+                    end
+                    redis.call('DEL', KEYS[1], KEYS[3], KEYS[4])
+                    return 1
+                    """,
             Long.class);
     private static final DefaultRedisScript<Long> STORE_QUEUE_MSG_IF_CURRENT = new DefaultRedisScript<>(
             "if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end "
@@ -288,6 +356,10 @@ public class ExportJobProducer {
                 ops.opsForList().size(queueName);
                 ops.opsForList().size(queueName + EXPRESS_QUEUE_SUFFIX);
                 ops.hasKey(JOB_JSON_PREFIX + taskId);
+                ops.opsForList().size(queueName + "_processing");
+                ops.opsForList().size(queueName + EXPRESS_QUEUE_SUFFIX + "_processing");
+                ops.hasKey("job:cancelled_event:" + taskId);
+                ops.opsForSet().isMember("staging:jobs", taskId);
                 return null;
             }
         });
@@ -297,8 +369,12 @@ public class ExportJobProducer {
         long queueSize = results.get(3) instanceof Number n3 ? n3.longValue() : 0L;
         long expressSize = results.get(4) instanceof Number n4 ? n4.longValue() : 0L;
         boolean jobPayloadExists = Boolean.TRUE.equals(results.get(5));
+        long processingQueueSize = results.get(6) instanceof Number n6 ? n6.longValue() : 0L;
+        long expressProcessingQueueSize = results.get(7) instanceof Number n7 ? n7.longValue() : 0L;
+        boolean cancellationCompleted = Boolean.TRUE.equals(results.get(8));
+        boolean stagingTracked = Boolean.TRUE.equals(results.get(9));
 
-        if (isCompleted || isFailed) {
+        if (isCompleted || isFailed || cancellationCompleted) {
             // Задача завершена, но ключ не был очищен — чистим
             log.info("Очищаю протухший active_export для user {} (task {} завершена)", userId, taskId);
             releaseIfCurrent(userId, taskId);
@@ -310,7 +386,9 @@ public class ExportJobProducer {
             return taskId;
         }
 
-        if (queueSize + expressSize > 0 && jobPayloadExists) {
+        if ((stagingTracked
+                || queueSize + expressSize + processingQueueSize + expressProcessingQueueSize > 0)
+                && jobPayloadExists) {
             // Очередь не пуста И наш payload жив — наша задача там
             return taskId;
         }
@@ -339,19 +417,72 @@ public class ExportJobProducer {
         return requestCancel(userId, expectedTaskId);
     }
 
-    /** Publish immediate cancellation only after the user-facing message was updated. */
+    /** Atomically remove a still-queued task, persist cancellation, and append its event. */
     public void completeCancelRequest(long userId, String taskId, CancelRequestResult result) {
-        if (result == null || !result.accepted() || !result.removedFromQueue()) {
+        if (result == null || !result.accepted()) {
             return;
         }
         try {
-            redis.opsForValue().set("job:completed:" + taskId,
-                    Instant.now().toString(), 24, TimeUnit.HOURS);
-            redis.delete(CANCEL_EXPORT_PREFIX + taskId);
+            StatsEventPayload event = StatsEventPayload.builder()
+                    .type(StatsEventType.EXPORT_CANCELLED)
+                    .taskId(taskId)
+                    .botUserId(userId)
+                    .status("cancelled")
+                    .source("bot")
+                    .ts(Instant.now())
+                    .build();
+            String eventJson = objectMapper.writeValueAsString(event);
+            Long completed = redis.execute(COMPLETE_QUEUED_CANCEL,
+                    List.of(CANCEL_EXPORT_PREFIX + taskId, "job:completed:" + taskId,
+                            JOB_JSON_PREFIX + taskId, "job_queue:" + taskId,
+                            statsStreamKey, queueName, queueName + EXPRESS_QUEUE_SUFFIX,
+                            "job:cancelled_event:" + taskId, "job:failed:" + taskId),
+                    taskId, Instant.now().toString(), String.valueOf(TimeUnit.HOURS.toSeconds(24)),
+                    eventJson, String.valueOf(statsStreamMaxLen));
+            if (Long.valueOf(1L).equals(completed)) {
+                log.info("Задача {} удалена из очереди и отмена зафиксирована атомарно", taskId);
+            }
         } catch (Exception ex) {
-            log.warn("Не удалось записать terminal marker отменённой задачи {}: {}", taskId, ex.getMessage());
+            log.warn("Не удалось атомарно завершить отмену очереди taskId={}: {}",
+                    taskId, ex.getMessage());
         }
-        publishCancelled(taskId, userId);
+    }
+
+    public boolean isJobCancelled(String taskId) {
+        try {
+            return Boolean.TRUE.equals(redis.hasKey("job:cancelled_event:" + taskId))
+                    && Boolean.TRUE.equals(redis.hasKey("job:completed:" + taskId));
+        } catch (Exception ex) {
+            log.warn("Не удалось проверить отмену taskId={}: {}", taskId, ex.getMessage());
+            return false;
+        }
+    }
+
+    public boolean isQueueProgressAllowed(long userId, String taskId, long chatId, int messageId) {
+        try {
+            @SuppressWarnings("unchecked")
+            List<Object> state = redis.executePipelined(new SessionCallback<Object>() {
+                @Override
+                public Object execute(RedisOperations ops) {
+                    ops.opsForValue().get(ACTIVE_EXPORT_PREFIX + userId);
+                    ops.hasKey(CANCEL_EXPORT_PREFIX + taskId);
+                    ops.hasKey("job:completed:" + taskId);
+                    ops.hasKey("job:failed:" + taskId);
+                    ops.hasKey("job:cancelled_event:" + taskId);
+                    ops.opsForValue().get("queue_msg:" + taskId);
+                    return null;
+                }
+            });
+            return taskId.equals(state.get(0))
+                    && !Boolean.TRUE.equals(state.get(1))
+                    && !Boolean.TRUE.equals(state.get(2))
+                    && !Boolean.TRUE.equals(state.get(3))
+                    && !Boolean.TRUE.equals(state.get(4))
+                    && (chatId + ":" + messageId).equals(state.get(5));
+        } catch (Exception ex) {
+            log.warn("Не удалось проверить разрешение queue update taskId={}: {}", taskId, ex.getMessage());
+            return false;
+        }
     }
 
     public boolean isJobCompleted(String taskId) {
@@ -379,7 +510,7 @@ public class ExportJobProducer {
         Long result = redis.execute(CANCEL_IF_CURRENT,
                 List.of(ACTIVE_EXPORT_PREFIX + userId, CANCEL_EXPORT_PREFIX + taskId,
                         "job:completed:" + taskId, "job:failed:" + taskId,
-                        "job:sending:" + taskId),
+                        "job:sending:" + taskId, "job:cancelled_event:" + taskId),
                 taskId, String.valueOf(TimeUnit.MINUTES.toSeconds(ACTIVE_EXPORT_TTL_MINUTES)));
         if (Long.valueOf(2L).equals(result)) {
             return new CancelRequestResult(CancelStatus.TOO_LATE, false);
@@ -388,42 +519,11 @@ public class ExportJobProducer {
             return new CancelRequestResult(CancelStatus.NOT_ACTIVE, false);
         }
 
-        // Если задача ещё в очереди, её удаление сразу подтверждает отмену.
-        // Если воркер уже забрал её, он опубликует terminal event после остановки.
-        boolean removedFromQueue = false;
-        String json = redis.opsForValue().get(JOB_JSON_PREFIX + taskId);
-        if (json != null) {
-            String targetQueue = redis.opsForValue().get("job_queue:" + taskId);
-            if (targetQueue != null) {
-                Long removed = redis.opsForList().remove(targetQueue, 1, json);
-                if (removed != null && removed > 0) {
-                    removedFromQueue = true;
-                    log.info("Задача {} удалена из очереди {} (не успела начаться)", taskId, targetQueue);
-                }
-            } else {
-                // Fallback: пробуем обе очереди
-                Long removedMain = redis.opsForList().remove(queueName, 1, json);
-                Long removedExpress = redis.opsForList().remove(queueName + EXPRESS_QUEUE_SUFFIX, 1, json);
-                removedFromQueue = (removedMain != null && removedMain > 0)
-                        || (removedExpress != null && removedExpress > 0);
-            }
-            redis.delete(JOB_JSON_PREFIX + taskId);
-            redis.delete("job_queue:" + taskId);
-        }
-
         log.info("Запрошена отмена экспорта {} для пользователя {}", taskId, userId);
-        return new CancelRequestResult(CancelStatus.REQUESTED, removedFromQueue);
-    }
-
-    private void publishCancelled(String taskId, long userId) {
-        publishStats(StatsEventPayload.builder()
-                .type(StatsEventType.EXPORT_CANCELLED)
-                .taskId(taskId)
-                .botUserId(userId)
-                .status("cancelled")
-                .source("bot")
-                .ts(Instant.now())
-                .build());
+        // Keep the payload in its ready queue until completeCancelRequest can
+        // atomically remove it and persist the terminal event. If that commit
+        // fails, the worker still receives the durable cancel flag and finalizes it.
+        return new CancelRequestResult(CancelStatus.REQUESTED, false);
     }
 
     /**
