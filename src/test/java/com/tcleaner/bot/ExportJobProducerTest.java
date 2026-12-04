@@ -148,8 +148,6 @@ class ExportJobProducerTest {
             String taskId = "export_abc123";
 
             when(valueOps.get("active_export:" + userId)).thenReturn(taskId);
-            when(valueOps.get("job_json:" + taskId)).thenReturn("{\"task_id\":\"" + taskId + "\"}");
-            when(valueOps.get("job_queue:" + taskId)).thenReturn("telegram_export");
 
             when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString())).thenReturn(1L);
             jobProducer.cancelExport(userId);
@@ -636,10 +634,11 @@ class ExportJobProducerTest {
         @DisplayName("publishStats: publisher.publish бросает exception — глотается, нет propagation")
         void publishStatsSwallowsException() {
             doThrow(new RuntimeException("stream down")).when(publisherMock).publish(any());
-            when(valueOps.get("active_export:101")).thenReturn("export_throw");
-            when(redis.execute(any(RedisScript.class), anyList(), eq("export_throw"), eq("3600"))).thenReturn(1L);
-            assertDoesNotThrow(() -> producerWithPublisher.cancelExport(101L));
-            verify(publisherMock, never()).publish(any());
+            when(valueOps.setIfAbsent(anyString(), anyString(), anyLong(), any(TimeUnit.class)))
+                    .thenReturn(true);
+            assertDoesNotThrow(() -> producerWithPublisher.enqueue(
+                    101L, 101L, "@stats_failure", "2026-01-01", "2026-01-31"));
+            verify(publisherMock).publish(any());
         }
     }
 

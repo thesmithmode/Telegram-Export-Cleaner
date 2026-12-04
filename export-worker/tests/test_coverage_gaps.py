@@ -174,7 +174,12 @@ class TestNotifyQueuePosition:
         job = ExportRequest(task_id="export_java_queue", user_id=42,
                             user_chat_id=123, chat_id=100,
                             cancel_button_text="Cancel export")
-        worker.control_redis.get = AsyncMock(return_value="123:456")
+        async def redis_get(key):
+            if key == f"queue_msg:{job.task_id}":
+                return "123:456"
+            return None
+
+        worker.control_redis.get = AsyncMock(side_effect=redis_get)
         worker.queue_consumer = AsyncMock()
         worker.queue_consumer.is_job_cancelled = AsyncMock(return_value=False)
 

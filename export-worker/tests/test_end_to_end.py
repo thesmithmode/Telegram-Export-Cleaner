@@ -311,6 +311,9 @@ class TestExportWorkerE2E:
                 json.dumps({"queue": consumer.staging_name, "payload": payload}),
             )
             await redis.setex(f"cancel_export:{job.task_id}", 3600, "1")
+            # The prior owner was released by Java's cancel request; a new task
+            # may already own the reservation while this worker finalizes the old job.
+            await redis.set("active_export:42", "export_new")
             await redis.set("stats:events", "wrong-type")
             worker = ExportWorker()
             worker.control_redis = redis

@@ -68,12 +68,16 @@ def _bare_worker() -> ExportWorker:
     w.jobs_processed = 0
     w.jobs_failed = 0
     w._cache_stats_task = None
+    w._pending_cancel_finalizations = {}
+    w._cancel_finalization_retry_task = None
     return w
 
 
 def _wire_common(w: ExportWorker) -> ExportWorker:
     w.queue_consumer = AsyncMock()
     w.queue_consumer.mark_job_completed = AsyncMock(return_value=True)
+    w.queue_consumer.mark_job_cancelled = AsyncMock(return_value=True)
+    w.queue_consumer.is_job_cancelled = AsyncMock(return_value=False)
     w.queue_consumer.mark_job_failed = AsyncMock(return_value=True)
     w.queue_consumer.mark_job_processing = AsyncMock(return_value=True)
     w.java_client = AsyncMock()
@@ -244,7 +248,9 @@ class TestRunCacheAwareExportCancels:
         job = make_job(from_date="2025-01-01T00:00:00")
         result = await w._run_cache_aware_export(job, topic_name=None)
         assert result is None
-        w.queue_consumer.mark_job_completed.assert_awaited()
+        w.queue_consumer.mark_job_cancelled.assert_awaited_once_with(job.task_id, job.user_id)
+        w.queue_consumer.mark_job_completed.assert_not_awaited()
+        w._cleanup_job.assert_awaited_once_with(job)
 
     async def test_cancel_before_fallback_returns_none(self):
         """cache disabled → проверка отмены перед fallback (501-505)."""
@@ -254,7 +260,9 @@ class TestRunCacheAwareExportCancels:
         job = make_job()
         result = await w._run_cache_aware_export(job, topic_name=None)
         assert result is None
-        w.queue_consumer.mark_job_completed.assert_awaited()
+        w.queue_consumer.mark_job_cancelled.assert_awaited_once_with(job.task_id, job.user_id)
+        w.queue_consumer.mark_job_completed.assert_not_awaited()
+        w._cleanup_job.assert_awaited_once_with(job)
 
     async def test_cancel_after_fallback_returns_none(self):
         """_fetch_all_messages=None + cancelled внутри fallback (513-517)."""
@@ -270,6 +278,9 @@ class TestRunCacheAwareExportCancels:
         result = await w._run_cache_aware_export(job, topic_name=None)
         assert result is None
         w._fetch_all_messages.assert_awaited_once()
+        w.queue_consumer.mark_job_cancelled.assert_awaited_once_with(job.task_id, job.user_id)
+        w.queue_consumer.mark_job_completed.assert_not_awaited()
+        w._cleanup_job.assert_awaited_once_with(job)
 
     async def test_cancel_at_final_check_before_send(self):
         """Финальный cancel-check (523-527) — cache hit, success, но cancel перед send."""
@@ -289,6 +300,9 @@ class TestRunCacheAwareExportCancels:
         job = make_job()  # no date filter → id_cache
         result = await w._run_cache_aware_export(job, topic_name=None)
         assert result is None
+        w.queue_consumer.mark_job_cancelled.assert_awaited_once_with(job.task_id, job.user_id)
+        w.queue_consumer.mark_job_completed.assert_not_awaited()
+        w._cleanup_job.assert_awaited_once_with(job)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -538,16 +552,23 @@ class TestProcessJobRouter:
         w._verify_and_normalize_chat.side_effect = ExportCancelled("x")
         result = await w.process_job(job)
         assert result is True
-        w.queue_consumer.mark_job_completed.assert_awaited()
+        w.queue_consumer.mark_job_cancelled.assert_awaited_once_with(job.task_id, job.user_id)
+        w.queue_consumer.mark_job_completed.assert_not_awaited()
         w._cleanup_job.assert_awaited()
 
-    async def test_export_cancelled_mark_completed_fails_swallowed(self):
+    async def test_export_cancelled_mark_cancelled_failure_is_deferred(self):
         w = self._make()
         job = make_job()
         w._verify_and_normalize_chat.side_effect = ExportCancelled("x")
-        w.queue_consumer.mark_job_completed = AsyncMock(side_effect=RuntimeError("r"))
-        # не пробрасывает
-        await w.process_job(job)
+        w.queue_consumer.mark_job_cancelled = AsyncMock(side_effect=RuntimeError("redis down"))
+        w.queue_consumer.is_job_cancelled = AsyncMock(return_value=False)
+
+        result = await w.process_job(job)
+
+        assert result is True
+        assert w._pending_cancel_finalizations == {job.task_id: job}
+        w.queue_consumer.is_job_cancelled.assert_awaited_once_with(job.task_id)
+        w._cleanup_job.assert_not_awaited()
 
     async def test_export_cancelled_cleanup_fails_swallowed(self):
         w = self._make()
