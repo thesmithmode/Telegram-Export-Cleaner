@@ -1119,6 +1119,7 @@ class TestQueueConsumerEdges:
         pipe.delete = MagicMock()
         pipe.srem = MagicMock()
         pipe.lrem = MagicMock()
+        pipe.set = MagicMock()
         pipe.execute = AsyncMock(return_value=[1, 1, 1, 1, True])
         qc.redis_client.pipeline = MagicMock(return_value=pipe)
         result = await qc._finalize_job("t1", "k", "v")

@@ -425,6 +425,7 @@ class TestQueueConsumerMarkExceptions:
     async def test_mark_completed_idempotent_when_already_final(self, consumer):
         # A terminal marker may already exist. Cleanup is safe to retry, but a
         # normal duplicate completion must not publish a second success.
+        consumer.redis_client.get = AsyncMock(return_value=None)
         pipe = MagicMock()
         pipe.execute = AsyncMock(return_value=[1, 1, None])
         consumer.redis_client.pipeline = MagicMock(return_value=pipe)
@@ -433,6 +434,7 @@ class TestQueueConsumerMarkExceptions:
 
     @pytest.mark.asyncio
     async def test_mark_failed_idempotent_when_already_final(self, consumer):
+        consumer.redis_client.get = AsyncMock(return_value=None)
         pipe = MagicMock()
         pipe.execute = AsyncMock(return_value=[1, 1, None])
         consumer.redis_client.pipeline = MagicMock(return_value=pipe)
