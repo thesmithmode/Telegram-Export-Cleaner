@@ -49,8 +49,134 @@ class TestCancellationSendBarrier:
             f"cancel_export:{job.task_id}", f"job:sending:{job.task_id}"
         )
 
+    @pytest.mark.asyncio
+    async def test_send_claim_failure_without_cancel_is_an_error(self):
+        worker = ExportWorker()
+        worker.control_redis = AsyncMock()
+        worker.control_redis.eval = AsyncMock(return_value=0)
+        worker.is_cancelled = AsyncMock(return_value=False)
+        worker.heartbeat = AsyncMock()
+        worker.java_client = AsyncMock()
+        job = ExportRequest(task_id="send_claim_failed", user_id=42, chat_id=100)
+
+        with pytest.raises(RuntimeError, match="Could not claim result-send stage"):
+            await worker._send_completed_result(job, 1, [], {"title": "Chat"})
+
+        worker.java_client.send_response.assert_not_awaited()
+
 
 class TestCountCancellation:
+
+    @pytest.mark.asyncio
+    async def test_completed_count_request_observes_late_cancel(self):
+        worker = ExportWorker()
+        worker.is_cancelled = AsyncMock(return_value=True)
+        completed_count = asyncio.get_running_loop().create_future()
+        completed_count.set_result(9)
+        job = ExportRequest(task_id="count_done_cancelled", user_id=42, chat_id=100)
+
+        with pytest.raises(ExportCancelled):
+            await worker._await_count_with_cancellation(job, completed_count)
+
+    @pytest.mark.asyncio
+    async def test_count_heartbeat_runs_while_request_is_pending(self):
+        worker = ExportWorker()
+        worker._COUNT_HEARTBEAT_INTERVAL_SECONDS = 0
+        worker._CANCEL_POLL_INTERVAL_SECONDS = 0.001
+        worker.is_cancelled = AsyncMock(return_value=False)
+        worker.heartbeat = AsyncMock()
+        count_started = asyncio.Event()
+        release_count = asyncio.Event()
+
+        async def pending_count():
+            count_started.set()
+            await release_count.wait()
+            return 9
+
+        job = ExportRequest(task_id="count_heartbeat", user_id=42, chat_id=100)
+        request = asyncio.create_task(worker._await_count_with_cancellation(job, pending_count()))
+        await asyncio.wait_for(count_started.wait(), timeout=1)
+        release_count.set()
+
+        assert await request == 9
+        worker.heartbeat.assert_awaited_once_with(job.task_id, stage="count")
+
+    @pytest.mark.asyncio
+    async def test_cancelling_caller_cancels_pending_count_request(self):
+        worker = ExportWorker()
+        worker.is_cancelled = AsyncMock(return_value=False)
+        worker._CANCEL_POLL_INTERVAL_SECONDS = 0.001
+        worker._CANCELLED_REQUEST_SHUTDOWN_TIMEOUT_SECONDS = 0.01
+        count_started = asyncio.Event()
+        count_stopped = asyncio.Event()
+
+        async def pending_count():
+            count_started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                count_stopped.set()
+
+        job = ExportRequest(task_id="count_caller_cancelled", user_id=42, chat_id=100)
+        request = asyncio.create_task(worker._await_count_with_cancellation(job, pending_count()))
+        await asyncio.wait_for(count_started.wait(), timeout=1)
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+
+        assert count_stopped.is_set()
+
+    @pytest.mark.asyncio
+    async def test_result_send_keepalive_renews_marker_and_heartbeat(self):
+        worker = ExportWorker()
+        worker.control_redis = AsyncMock()
+        worker._SEND_HEARTBEAT_INTERVAL_SECONDS = 0.01
+        worker.heartbeat = AsyncMock()
+        keepalive = asyncio.create_task(worker._keep_result_send_claim_alive("export_send"))
+        try:
+            for _ in range(10):
+                if worker.control_redis.expire.await_count and worker.heartbeat.await_count:
+                    break
+                await asyncio.sleep(0.01)
+        finally:
+            keepalive.cancel()
+            await asyncio.gather(keepalive, return_exceptions=True)
+
+        worker.control_redis.expire.assert_awaited_with(
+            "job:sending:export_send", worker._SEND_MARKER_TTL_SECONDS
+        )
+        worker.heartbeat.assert_awaited_with("export_send", stage="send")
+
+    @pytest.mark.asyncio
+    async def test_process_job_finalizes_cancelled_empty_export_result(self):
+        worker = ExportWorker()
+        job = ExportRequest(task_id="cancelled_empty_result", user_id=42, chat_id=100)
+        worker._setup_processing = AsyncMock(return_value=False)
+        worker._verify_and_normalize_chat = AsyncMock(return_value=(True, job, {}, None))
+        worker._run_cache_aware_export = AsyncMock(return_value=None)
+        worker.is_cancelled = AsyncMock(return_value=True)
+        worker._finalize_cancelled_job = AsyncMock()
+        worker._cleanup_job = AsyncMock()
+
+        assert await worker.process_job(job) is True
+
+        worker._finalize_cancelled_job.assert_awaited_once_with(job)
+        worker._cleanup_job.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_process_job_does_not_clean_up_cancelled_send_path_twice(self):
+        worker = ExportWorker()
+        job = ExportRequest(task_id="cancelled_send", user_id=42, chat_id=100)
+        worker._setup_processing = AsyncMock(return_value=False)
+        worker._verify_and_normalize_chat = AsyncMock(return_value=(True, job, {}, None))
+        worker._run_cache_aware_export = AsyncMock(return_value=(1, []))
+        worker._send_completed_result = AsyncMock(return_value=False)
+        worker._cleanup_job = AsyncMock()
+
+        assert await worker.process_job(job) is True
+
+        worker._send_completed_result.assert_awaited_once_with(job, 1, [], {})
+        worker._cleanup_job.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_cancel_interrupts_count_request(self):

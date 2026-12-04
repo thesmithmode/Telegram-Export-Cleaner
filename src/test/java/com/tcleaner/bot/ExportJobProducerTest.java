@@ -149,7 +149,8 @@ class ExportJobProducerTest {
             jobProducer.cancelExport(userId);
 
             verify(redis).execute(any(RedisScript.class), eq(List.of("active_export:" + userId,
-                    "cancel_export:" + taskId, "job:completed:" + taskId, "job:failed:" + taskId)),
+                    "cancel_export:" + taskId, "job:completed:" + taskId, "job:failed:" + taskId,
+                    "job:sending:" + taskId)),
                     eq(taskId), eq("3600"));
         }
 
