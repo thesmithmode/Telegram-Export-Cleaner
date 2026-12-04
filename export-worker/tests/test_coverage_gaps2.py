@@ -352,9 +352,6 @@ class TestQueueConsumerMarkExceptions:
     def consumer(self):
         c = QueueConsumer()
         c.redis_client = AsyncMock()
-        # Atomic claim в _finalize_job: SET NX вернул True → по умолчанию мы выиграли
-        # финализацию, тесты могут fall through в pipeline-логику.
-        c.redis_client.set = AsyncMock(return_value=True)
         return c
 
     @pytest.mark.asyncio
@@ -405,43 +402,42 @@ class TestQueueConsumerMarkExceptions:
             return_value=json.dumps({"queue": "staging", "payload": "{}"})
         )
         pipe = MagicMock()
-        pipe.execute = AsyncMock(return_value=None)
+        pipe.execute = AsyncMock(return_value=[1, 1, 1, 1, True])
         consumer.redis_client.pipeline = MagicMock(return_value=pipe)
         result = await consumer.mark_job_completed("t1")
         assert result is True
         pipe.lrem.assert_called_once_with("staging", 1, "{}")
+        pipe.set.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_mark_completed_staging_json_bad_silent(self, consumer):
-        # Broken JSON в staging:meta — должно быть проглочено в pipeline
+    async def test_mark_completed_staging_json_bad_does_not_confirm(self, consumer):
+        # Without a valid payload reference the worker cannot prove the staging
+        # entry was removed, so it must leave cancellation pending.
         consumer.redis_client.get = AsyncMock(return_value="{bad json")
         pipe = MagicMock()
         pipe.execute = AsyncMock(return_value=None)
         consumer.redis_client.pipeline = MagicMock(return_value=pipe)
         result = await consumer.mark_job_completed("t1")
-        assert result is True
-        pipe.lrem.assert_not_called()
+        assert result is False
+        pipe.execute.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_mark_completed_idempotent_when_already_final(self, consumer):
-        # REGRESSION: второй mark_job_completed после финализации — no-op, иначе
-        # дубль stats-события и перезаписанный completed_key. SET NX вернул None
-        # → кто-то уже взял ключ, pipeline не должен стартовать.
-        consumer.redis_client.set = AsyncMock(return_value=None)
+        # A terminal marker may already exist. Cleanup is safe to retry, but a
+        # normal duplicate completion must not publish a second success.
         pipe = MagicMock()
-        pipe.execute = AsyncMock(return_value=None)
+        pipe.execute = AsyncMock(return_value=[1, 1, None])
         consumer.redis_client.pipeline = MagicMock(return_value=pipe)
         assert await consumer.mark_job_completed("t1") is False
-        pipe.execute.assert_not_called()
+        pipe.execute.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_mark_failed_idempotent_when_already_final(self, consumer):
-        consumer.redis_client.set = AsyncMock(return_value=None)
         pipe = MagicMock()
-        pipe.execute = AsyncMock(return_value=None)
+        pipe.execute = AsyncMock(return_value=[1, 1, None])
         consumer.redis_client.pipeline = MagicMock(return_value=pipe)
         assert await consumer.mark_job_failed("t1", "err") is False
-        pipe.execute.assert_not_called()
+        pipe.execute.assert_awaited_once()
 
 
 # ─────────────────────────────────────────────────────────────────────────────

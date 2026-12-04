@@ -272,44 +272,68 @@ class QueueConsumer:
             logger.error(f"Failed to mark job as processing: {e}")
             return False
 
-    async def _finalize_job(self, task_id: str, terminal_key: str, terminal_value: str) -> bool:
+    async def _finalize_job(
+        self,
+        task_id: str,
+        terminal_key: str,
+        terminal_value: str,
+        *,
+        retry_existing_terminal: bool = False,
+    ) -> bool:
         """Общий terminal-transition для mark_job_completed/failed.
 
-        Атомарный guard: SET terminal_key NX — только один воркер из конкурентных retry
-        пройдёт дальше. Затем MULTI/EXEC делает cleanup: delete processing, srem
-        staging:jobs, опционально lrem(queue, payload), delete staging:meta. SET NX
-        одновременно и претендует на финализацию, и предотвращает повтор —
-        EXISTS+pipeline был TOCTOU, два retry могли оба пройти check.
-        Возвращает False при уже-финализированном job или ошибке Redis.
+        MULTI/EXEC удаляет processing/staging и записывает terminal marker в одной
+        транзакции. Поэтому читатели не увидят подтверждение, пока задача ещё может
+        вернуться из staging после рестарта. SET NX остаётся последней командой и
+        служит атомарным guard для конкурентных финализаторов.
+        Возвращает False при уже-финализированном job (если retry выключен) или
+        ошибке Redis. Cancellation retry повторно выполняет cleanup, если terminal
+        marker уже существует после неоднозначного результата предыдущего EXEC.
         """
         if not self.redis_client:
             return False
         try:
-            claimed = await self.redis_client.set(
-                terminal_key, terminal_value, nx=True, ex=JOB_MARKER_TTL,
-            )
-            if not claimed:
-                logger.debug(f"_finalize_job: {task_id} уже финализирован, пропускаем")
-                return False
-
             raw = await self.redis_client.get(f"staging:meta:{task_id}")
+            meta = None
+            if raw:
+                try:
+                    meta = json.loads(raw)
+                    if not isinstance(meta.get("queue"), str) or not isinstance(meta.get("payload"), str):
+                        raise ValueError("staging metadata needs string queue and payload")
+                except Exception as e:
+                    logger.warning(
+                        f"_finalize_job: malformed staging:meta:{task_id}; "
+                        f"refusing terminal confirmation: {e}"
+                    )
+                    return False
 
             # transaction=True — частичный fail оставил бы job в несогласованном
             # состоянии (processing удалён, staging ещё числит → перезапуск завершённой).
             pipe = self.redis_client.pipeline(transaction=True)
             pipe.delete(f"job:processing:{task_id}")
             pipe.srem("staging:jobs", task_id)
-            if raw:
-                try:
-                    meta = json.loads(raw)
-                    pipe.lrem(meta["queue"], 1, meta["payload"])
-                except Exception as e:
-                    logger.warning(
-                        f"_finalize_job: malformed staging:meta:{task_id}, lrem пропущен: {e}"
-                    )
+            if meta is not None:
+                pipe.lrem(meta["queue"], 1, meta["payload"])
             pipe.delete(f"staging:meta:{task_id}")
-            await pipe.execute()
-            return True
+            # Keep SET NX in the same transaction as cleanup. If another
+            # finalizer already wrote the marker, the cleanup commands above are
+            # still safe to repeat and the caller decides whether that is success.
+            pipe.set(terminal_key, terminal_value, nx=True, ex=JOB_MARKER_TTL)
+            results = await pipe.execute()
+            claimed = bool(results and results[-1])
+            if claimed:
+                return True
+            if retry_existing_terminal:
+                # The marker existed before this transaction, or another
+                # finalizer committed first. This transaction has now also
+                # removed any stale staging entry, so cancellation is durable.
+                logger.info(
+                    "_finalize_job: completed cleanup for %s with an existing terminal marker",
+                    task_id,
+                )
+                return True
+            logger.debug(f"_finalize_job: {task_id} уже финализирован, пропускаем")
+            return False
         except Exception as e:
             logger.error(f"_finalize_job failed for {task_id}: {e}")
             return False
@@ -318,11 +342,13 @@ class QueueConsumer:
                                   bot_user_id: Optional[int] = None,
                                   subscription_id: Optional[int] = None,
                                   messages_count: Optional[int] = None,
-                                  bytes_count: Optional[int] = None) -> bool:
+                                  bytes_count: Optional[int] = None,
+                                  *, retry_existing: bool = False) -> bool:
         ok = await self._finalize_job(
             task_id,
             terminal_key=f"job:completed:{task_id}",
             terminal_value=str(datetime.now().isoformat()),
+            retry_existing_terminal=retry_existing,
         )
         if ok:
             logger.debug(f"Marked job completed: {task_id}")

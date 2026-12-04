@@ -65,6 +65,29 @@ class TestCancellationSendBarrier:
         worker.java_client.send_response.assert_not_awaited()
 
 
+class TestCancellationFinalizationDurability:
+
+    @pytest.mark.asyncio
+    async def test_failed_redis_finalization_keeps_cancel_pending_without_event(self):
+        worker = ExportWorker()
+        worker.control_redis = AsyncMock()
+        worker.queue_consumer = AsyncMock()
+        worker.queue_consumer.mark_job_completed = AsyncMock(return_value=False)
+        worker.queue_consumer.publish_cancelled_event = AsyncMock()
+        worker._cleanup_job = AsyncMock()
+        job = ExportRequest(task_id="cancel_finalize_failure", user_id=42, chat_id=100)
+
+        result = await worker._finalize_cancelled_job(job)
+
+        assert result is False
+        worker.queue_consumer.mark_job_completed.assert_awaited_once_with(
+            job.task_id, retry_existing=True
+        )
+        worker._cleanup_job.assert_not_awaited()
+        worker.control_redis.delete.assert_not_awaited()
+        worker.queue_consumer.publish_cancelled_event.assert_not_awaited()
+
+
 class TestCountCancellation:
 
     @pytest.mark.asyncio
@@ -1445,7 +1468,9 @@ class TestCancelBeforeStart:
         # verify_and_get_info НЕ должен вызываться — отменили до старта
         worker.telegram_client.verify_and_get_info.assert_not_called()
         # Задача должна быть помечена как completed (не failed)
-        worker.queue_consumer.mark_job_completed.assert_called_once_with("cancel_early_task")
+        worker.queue_consumer.mark_job_completed.assert_called_once_with(
+            "cancel_early_task", retry_existing=True
+        )
         worker.queue_consumer.publish_cancelled_event.assert_awaited_once_with("cancel_early_task", 1)
         worker.queue_consumer.mark_job_failed.assert_not_called()
 

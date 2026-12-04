@@ -426,12 +426,25 @@ class ExportWorker:
             f"job:sending:{job.task_id}", job.task_id, on_error_level="debug"
         )
 
-    async def _finalize_cancelled_job(self, job: ExportRequest) -> None:
-        """Finalize all cancellation paths, then publish the terminal bot event."""
+    async def _finalize_cancelled_job(self, job: ExportRequest) -> bool:
+        """Finalize cancellation durably before clearing its request or publishing it."""
         try:
-            await self.queue_consumer.mark_job_completed(job.task_id)
+            finalized = await self.queue_consumer.mark_job_completed(
+                job.task_id, retry_existing=True
+            )
         except Exception as mark_err:
             logger.warning("Failed to mark cancelled job %s completed: %s", job.task_id, mark_err)
+            return False
+        if not finalized:
+            # Keep cancel_export and staging state intact. A worker restart will
+            # recover this job, see the durable cancel request, and retry finalization
+            # before any Telegram export work can resume.
+            logger.warning(
+                "Cancellation finalization for %s is not durable yet; "
+                "leaving the request pending for retry",
+                job.task_id,
+            )
+            return False
         try:
             await self._cleanup_job(job)
         except Exception as cleanup_err:
@@ -443,6 +456,7 @@ class ExportWorker:
             await self.queue_consumer.publish_cancelled_event(job.task_id, job.user_id)
         except Exception as event_err:
             logger.warning("Failed to publish cancelled event for %s: %s", job.task_id, event_err)
+        return True
 
     async def _alert_admin_session_invalid(self) -> None:
         """Уведомляет администратора о невалидной MTProto-сессии напрямую через

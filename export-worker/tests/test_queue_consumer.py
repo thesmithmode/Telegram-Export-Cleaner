@@ -171,14 +171,12 @@ class TestQueueConsumerJobManagement:
 
             with patch('queue_consumer.redis.from_url', new_callable=AsyncMock) as mock_redis:
                 mock_client = AsyncMock()
-                # Atomic claim: SET NX вернул True → мы выиграли финализацию
-                mock_client.set = AsyncMock(return_value=True)
                 # No staging meta → lrem path skipped
                 mock_client.get = AsyncMock(return_value=None)
 
-                # Pipeline mock: sync pipeline(), sync queueing, async execute()
+                # Pipeline mock: terminal marker and cleanup share one MULTI/EXEC.
                 mock_pipe = MagicMock()
-                mock_pipe.execute = AsyncMock(return_value=[1, 1, 1])
+                mock_pipe.execute = AsyncMock(return_value=[1, 1, 1, True])
                 mock_client.pipeline = MagicMock(return_value=mock_pipe)
 
                 mock_redis.return_value = mock_client
@@ -192,9 +190,9 @@ class TestQueueConsumerJobManagement:
                 # Regression S2: pipeline с transaction=True — иначе partial-fail
                 # оставит job в несогласованном состоянии.
                 mock_client.pipeline.assert_called_once_with(transaction=True)
-                # Атомарный SET NX на completed_key сделан ДО pipeline
-                mock_client.set.assert_awaited_once()
-                set_call = mock_client.set.call_args
+                # SET NX is the last command in the same transaction, after cleanup.
+                mock_pipe.set.assert_called_once()
+                set_call = mock_pipe.set.call_args
                 assert set_call.args[0] == "job:completed:test_123"
                 assert set_call.kwargs.get("nx") is True
                 assert set_call.kwargs.get("ex") is not None
@@ -213,11 +211,10 @@ class TestQueueConsumerJobManagement:
 
             with patch('queue_consumer.redis.from_url', new_callable=AsyncMock) as mock_redis:
                 mock_client = AsyncMock()
-                mock_client.set = AsyncMock(return_value=True)
                 mock_client.get = AsyncMock(return_value=None)
 
                 mock_pipe = MagicMock()
-                mock_pipe.execute = AsyncMock(return_value=[1, 1, 1])
+                mock_pipe.execute = AsyncMock(return_value=[1, 1, 1, True])
                 mock_client.pipeline = MagicMock(return_value=mock_pipe)
 
                 mock_redis.return_value = mock_client
@@ -230,9 +227,9 @@ class TestQueueConsumerJobManagement:
                 assert result is True
                 mock_client.pipeline.assert_called_once_with(transaction=True)
                 mock_pipe.delete.assert_any_call("job:processing:test_123")
-                # Ошибка записана в terminal_key через атомарный SET NX
-                mock_client.set.assert_awaited_once()
-                set_call = mock_client.set.call_args
+                # Ошибка записана в terminal_key в той же MULTI/EXEC.
+                mock_pipe.set.assert_called_once()
+                set_call = mock_pipe.set.call_args
                 assert set_call.args[0] == "job:failed:test_123"
                 assert set_call.kwargs.get("nx") is True
                 json_value = json.loads(set_call.args[1])
@@ -683,12 +680,11 @@ class TestStagingDurability:
             "queue": "telegram_export_processing"
         })
         mock_client = AsyncMock()
-        mock_client.set = AsyncMock(return_value=True)
         mock_client.get = AsyncMock(return_value=staging_meta)
 
         # Pipeline mock: sync queueing, async execute
         mock_pipe = MagicMock()
-        mock_pipe.execute = AsyncMock(return_value=[1, 1, 1, 1, 1])
+        mock_pipe.execute = AsyncMock(return_value=[1, 1, 1, 1, True])
         mock_client.pipeline = MagicMock(return_value=mock_pipe)
 
         consumer = self._make_consumer(mock_client)
@@ -714,6 +710,7 @@ class TestStagingDurability:
 
         # Pipeline реально выполнен (execute awaited)
         mock_pipe.execute.assert_awaited_once()
+        mock_pipe.set.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_mark_job_completed_pipeline_failure_reports_false(self):
@@ -723,7 +720,6 @@ class TestStagingDurability:
             "queue": "telegram_export_processing"
         })
         mock_client = AsyncMock()
-        mock_client.set = AsyncMock(return_value=True)
         mock_client.get = AsyncMock(return_value=staging_meta)
 
         mock_pipe = MagicMock()
@@ -740,6 +736,41 @@ class TestStagingDurability:
         mock_client.pipeline.assert_called_once_with(transaction=True)
 
     @pytest.mark.asyncio
+    async def test_cancel_finalization_retries_after_redis_exec_failure(self):
+        staging_meta = json.dumps({
+            "payload": '{"task_id":"task_123"}',
+            "queue": "telegram_export_processing",
+        })
+        mock_client = AsyncMock()
+        mock_client.get = AsyncMock(return_value=staging_meta)
+
+        failed_pipe = MagicMock()
+        failed_pipe.execute = AsyncMock(side_effect=RuntimeError("Redis connection lost"))
+        recovered_pipe = MagicMock()
+        # Redis committed the first finalization, but the client lost its reply.
+        # The retry must clean stale staging and report success without replacing
+        # the already existing terminal marker.
+        recovered_pipe.execute = AsyncMock(return_value=[1, 1, 1, 1, None])
+        recovered_pipe.set = MagicMock()
+        mock_client.pipeline = MagicMock(side_effect=[failed_pipe, recovered_pipe])
+
+        consumer = self._make_consumer(mock_client)
+        first = await consumer.mark_job_completed("task_123", retry_existing=True)
+        second = await consumer.mark_job_completed("task_123", retry_existing=True)
+
+        assert first is False
+        assert second is True
+        assert mock_client.pipeline.call_count == 2
+        recovered_pipe.lrem.assert_called_once_with(
+            "telegram_export_processing", 1, '{"task_id":"task_123"}'
+        )
+        recovered_pipe.set.assert_called_once_with(
+            "job:completed:task_123", recovered_pipe.set.call_args.args[1],
+            nx=True, ex=recovered_pipe.set.call_args.kwargs["ex"],
+        )
+        recovered_pipe.execute.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_mark_job_failed_untracks_and_removes_staging(self):
         import json as _json
         staging_meta = _json.dumps({
@@ -747,11 +778,10 @@ class TestStagingDurability:
             "queue": "telegram_export_processing"
         })
         mock_client = AsyncMock()
-        mock_client.set = AsyncMock(return_value=True)
         mock_client.get = AsyncMock(return_value=staging_meta)
 
         mock_pipe = MagicMock()
-        mock_pipe.execute = AsyncMock(return_value=[1, 1, 1, 1, 1])
+        mock_pipe.execute = AsyncMock(return_value=[1, 1, 1, 1, True])
         mock_client.pipeline = MagicMock(return_value=mock_pipe)
 
         consumer = self._make_consumer(mock_client)
@@ -772,12 +802,11 @@ class TestStagingDurability:
             "queue": "telegram_export_processing"
         })
         mock_client = AsyncMock()
-        mock_client.set = AsyncMock(return_value=True)
         mock_client.get = AsyncMock(return_value=staging_meta)
         mock_client.xadd = AsyncMock(return_value=b"1-0")
 
         mock_pipe = MagicMock()
-        mock_pipe.execute = AsyncMock(return_value=[1, 1, 1, 1, 1])
+        mock_pipe.execute = AsyncMock(return_value=[1, 1, 1, 1, True])
         mock_client.pipeline = MagicMock(return_value=mock_pipe)
 
         with patch('queue_consumer.settings') as mock_settings:
