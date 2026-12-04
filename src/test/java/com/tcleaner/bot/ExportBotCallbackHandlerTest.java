@@ -285,12 +285,15 @@ class ExportBotCallbackHandlerTest {
         @Test
         @DisplayName("cancel_export:taskId отменяет только если taskId = active")
         void cancelBoundToActiveTaskId() {
-            when(jobProducerMock.cancelExportIfCurrent(9L, "export_abc")).thenReturn(true);
+            when(jobProducerMock.requestCancelIfCurrent(9L, "export_abc"))
+                    .thenReturn(new ExportJobProducer.CancelRequestResult(
+                            ExportJobProducer.CancelStatus.REQUESTED, false));
 
             handler.handleCallbackSafe(makeCallback(9L, ExportBot.CB_CANCEL_EXPORT + ":export_abc"));
 
-            verify(jobProducerMock).cancelExportIfCurrent(9L, "export_abc");
-            verify(jobProducerMock).storeQueueMsgIdIfCurrent(9L, "export_abc", 9L, 10);
+            verify(jobProducerMock).requestCancelIfCurrent(9L, "export_abc");
+            verify(jobProducerMock).completeCancelRequest(eq(9L), eq("export_abc"), any());
+            verify(jobProducerMock).storeQueueMsgId("export_abc", 9L, 10);
             verify(jobProducerMock, never()).getActiveExport(anyLong());
             verify(jobProducerMock, never()).cancelExport(anyLong());
             verify(messengerMock).editMessageWithoutKeyboard(eq(9L), anyInt(), contains("Запрос на отмену"));
@@ -299,13 +302,29 @@ class ExportBotCallbackHandlerTest {
         @Test
         @DisplayName("cancel_export:старый taskId не трогает новый активный экспорт")
         void cancelWrongTaskIdDoesNotCancel() {
-            when(jobProducerMock.cancelExportIfCurrent(10L, "export_old")).thenReturn(false);
+            when(jobProducerMock.requestCancelIfCurrent(10L, "export_old"))
+                    .thenReturn(new ExportJobProducer.CancelRequestResult(
+                            ExportJobProducer.CancelStatus.NOT_ACTIVE, false));
 
             handler.handleCallbackSafe(makeCallback(10L, ExportBot.CB_CANCEL_EXPORT + ":export_old"));
 
-            verify(jobProducerMock).cancelExportIfCurrent(10L, "export_old");
+            verify(jobProducerMock).requestCancelIfCurrent(10L, "export_old");
             verify(jobProducerMock, never()).cancelExport(anyLong());
             verify(messengerMock).editMessageWithoutKeyboard(eq(10L), anyInt(), contains("активн"));
+        }
+
+        @Test
+        @DisplayName("Кнопка при начавшейся отправке честно сообщает, что отменить уже нельзя")
+        void cancelDuringSendingExplainsThatItIsTooLate() {
+            when(jobProducerMock.requestCancelIfCurrent(12L, "export_sending"))
+                    .thenReturn(new ExportJobProducer.CancelRequestResult(
+                            ExportJobProducer.CancelStatus.TOO_LATE, false));
+
+            handler.handleCallbackSafe(makeCallback(12L, ExportBot.CB_CANCEL_EXPORT + ":export_sending"));
+
+            verify(messengerMock).editMessageWithoutKeyboard(
+                    eq(12L), anyInt(), contains("результата уже началась"));
+            verify(jobProducerMock, never()).completeCancelRequest(anyLong(), anyString(), any());
         }
     }
 
@@ -510,7 +529,9 @@ class ExportBotCallbackHandlerTest {
             verify(jobProducerMock, never()).cancelExportIfCurrent(anyLong(), anyString());
             verify(messengerMock).editMessageWithoutKeyboard(eq(60L), anyInt(), contains("активн"));
 
-            when(jobProducerMock.cancelExportIfCurrent(61L, "export_x")).thenReturn(false);
+            when(jobProducerMock.requestCancelIfCurrent(61L, "export_x"))
+                    .thenReturn(new ExportJobProducer.CancelRequestResult(
+                            ExportJobProducer.CancelStatus.NOT_ACTIVE, false));
             handler.handleCallbackSafe(makeCallback(61L, ExportBot.CB_CANCEL_EXPORT + ":export_x"));
             verify(jobProducerMock, never()).cancelExport(eq(61L));
             verify(messengerMock).editMessageWithoutKeyboard(eq(61L), anyInt(), contains("активн"));
@@ -575,7 +596,8 @@ class ExportBotCallbackHandlerTest {
 
             when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class),
                     eq(List.of("active_export:" + userId, "cancel_export:export_abc",
-                            "job:completed:export_abc", "job:failed:export_abc")),
+                            "job:completed:export_abc", "job:failed:export_abc",
+                            "job:sending:export_abc")),
                     eq("export_abc"), eq("3600"))).thenAnswer(inv -> {
                 ops.add("atomic:cancel-and-release");
                 return 1L;

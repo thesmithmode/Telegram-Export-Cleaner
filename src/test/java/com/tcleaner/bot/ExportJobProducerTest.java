@@ -8,6 +8,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.beans.factory.ObjectProvider;
@@ -205,7 +206,8 @@ class ExportJobProducerTest {
             assertTrue(jobProducer.cancelExportIfCurrent(9L, "export_abc"));
 
             verify(redis).execute(any(RedisScript.class), eq(List.of("active_export:9", "cancel_export:export_abc",
-                    "job:completed:export_abc", "job:failed:export_abc")), eq("export_abc"), eq("3600"));
+                    "job:completed:export_abc", "job:failed:export_abc", "job:sending:export_abc")),
+                    eq("export_abc"), eq("3600"));
             verify(redis, never()).delete("active_export:9");
         }
     }
@@ -218,6 +220,25 @@ class ExportJobProducerTest {
         assertFalse(jobProducer.cancelExportIfCurrent(19L, "export_old"));
         verify(listOps, never()).remove(anyString(), anyLong(), anyString());
         verify(redis, never()).delete(anyString());
+    }
+
+    @Test
+    @DisplayName("Отмена уже отправляемого результата отклоняется без снятия active_export")
+    void cancellationIsRejectedAfterResultSendingStarts() {
+        when(redis.execute(any(RedisScript.class), anyList(), eq("export_sending"), eq("3600")))
+                .thenReturn(2L);
+
+        ExportJobProducer.CancelRequestResult result =
+                jobProducer.requestCancelIfCurrent(9L, "export_sending");
+
+        assertEquals(ExportJobProducer.CancelStatus.TOO_LATE, result.status());
+        assertFalse(result.accepted());
+        ArgumentCaptor<RedisScript> scriptCaptor = ArgumentCaptor.forClass(RedisScript.class);
+        verify(redis).execute(scriptCaptor.capture(), anyList(), eq("export_sending"), eq("3600"));
+        assertTrue(scriptCaptor.getValue().getScriptAsString().contains("EXISTS', KEYS[5]"));
+        verify(valueOps, never()).set(eq("cancel_export:export_sending"), anyString(), anyLong(), any());
+        verify(redis, never()).delete("active_export:9");
+        verify(listOps, never()).remove(anyString(), anyLong(), anyString());
     }
 
     @Nested
@@ -526,16 +547,37 @@ class ExportJobProducerTest {
         void publishStatsSwallowsException() {
             doThrow(new RuntimeException("stream down")).when(publisherMock).publish(any());
             when(valueOps.get("active_export:101")).thenReturn("export_throw");
-            when(valueOps.get("job_json:export_throw")).thenReturn(null);
+            String payload = "{\"task_id\":\"export_throw\"}";
+            when(valueOps.get("job_json:export_throw")).thenReturn(payload);
+            when(valueOps.get("job_queue:export_throw")).thenReturn("telegram_export");
+            when(listOps.remove("telegram_export", 1L, payload)).thenReturn(1L);
 
             when(redis.execute(any(RedisScript.class), anyList(), eq("export_throw"), eq("3600"))).thenReturn(1L);
             assertDoesNotThrow(() -> producerWithPublisher.cancelExport(101L));
+            verify(publisherMock).publish(any());
         }
     }
 
     @Nested
     @DisplayName("Вспомогательные методы")
     class UtilityTests {
+
+        @Test
+        @DisplayName("isJobCompleted возвращает terminal marker")
+        void isJobCompletedReadsTerminalMarker() {
+            when(redis.hasKey("job:completed:export_abc")).thenReturn(true);
+
+            assertTrue(jobProducer.isJobCompleted("export_abc"));
+        }
+
+        @Test
+        @DisplayName("isJobCompleted не прерывает обработчик при ошибке Redis")
+        void isJobCompletedHandlesRedisFailure() {
+            when(redis.hasKey("job:completed:export_abc"))
+                    .thenThrow(new RuntimeException("redis unavailable"));
+
+            assertFalse(jobProducer.isJobCompleted("export_abc"));
+        }
 
         @Test
         @DisplayName("queue message ref is stored only while task owns the active marker")
