@@ -1079,19 +1079,26 @@ class TestQueueConsumerEdges:
 
     async def test_finalize_already_claimed_returns_false(self):
         qc = self._make()
-        qc.redis_client.set = AsyncMock(return_value=None)  # not claimed
+        qc.redis_client.get = AsyncMock(return_value=None)
+        pipe = MagicMock()
+        pipe.execute = AsyncMock(return_value=[1, 1, None])
+        qc.redis_client.pipeline = MagicMock(return_value=pipe)
         result = await qc._finalize_job("t1", "k", "v")
         assert result is False
+        pipe.set.assert_called_once()
+        assert pipe.set.call_args.args[:2] == ("k", "v")
+        assert pipe.set.call_args.kwargs.get("nx") is True
+        assert pipe.set.call_args.kwargs.get("ex") is not None
+        pipe.execute.assert_awaited_once()
 
     async def test_finalize_redis_exception_returns_false(self):
         qc = self._make()
-        qc.redis_client.set = AsyncMock(side_effect=RuntimeError("r"))
+        qc.redis_client.get = AsyncMock(side_effect=RuntimeError("r"))
         result = await qc._finalize_job("t1", "k", "v")
         assert result is False
 
-    async def test_finalize_malformed_staging_meta_swallowed(self):
+    async def test_finalize_malformed_staging_meta_does_not_confirm(self):
         qc = self._make()
-        qc.redis_client.set = AsyncMock(return_value=True)
         qc.redis_client.get = AsyncMock(return_value="not-json")
         pipe = AsyncMock()
         pipe.delete = MagicMock()
@@ -1100,11 +1107,11 @@ class TestQueueConsumerEdges:
         pipe.execute = AsyncMock()
         qc.redis_client.pipeline = MagicMock(return_value=pipe)
         result = await qc._finalize_job("t1", "k", "v")
-        assert result is True
+        assert result is False
+        qc.redis_client.pipeline.assert_not_called()
 
     async def test_finalize_valid_staging_meta_calls_lrem(self):
         qc = self._make()
-        qc.redis_client.set = AsyncMock(return_value=True)
         qc.redis_client.get = AsyncMock(return_value=json.dumps(
             {"payload": "{}", "queue": "stg_main"}
         ))
@@ -1112,7 +1119,7 @@ class TestQueueConsumerEdges:
         pipe.delete = MagicMock()
         pipe.srem = MagicMock()
         pipe.lrem = MagicMock()
-        pipe.execute = AsyncMock()
+        pipe.execute = AsyncMock(return_value=[1, 1, 1, 1, True])
         qc.redis_client.pipeline = MagicMock(return_value=pipe)
         result = await qc._finalize_job("t1", "k", "v")
         assert result is True
