@@ -13,11 +13,13 @@ import org.telegram.telegrambots.meta.api.methods.groupadministration.GetChat;
 import org.telegram.telegrambots.meta.api.methods.menubutton.SetChatMenuButton;
 import org.telegram.telegrambots.meta.api.methods.send.SendMessage;
 import org.telegram.telegrambots.meta.api.methods.updatingmessages.EditMessageText;
+import org.telegram.telegrambots.meta.api.objects.ApiResponse;
 import org.telegram.telegrambots.meta.api.objects.chat.ChatFullInfo;
 import org.telegram.telegrambots.meta.api.objects.commands.BotCommand;
 import org.telegram.telegrambots.meta.api.objects.message.Message;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
 import org.telegram.telegrambots.meta.exceptions.TelegramApiException;
+import org.telegram.telegrambots.meta.exceptions.TelegramApiRequestException;
 import org.telegram.telegrambots.meta.generics.TelegramClient;
 
 import java.util.List;
@@ -43,6 +45,14 @@ class BotMessengerTest {
 
     private void setupMessenger() {
         botMessenger = new BotMessenger(mockTelegramClient);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static TelegramApiRequestException telegramRequestException(int errorCode, String description) {
+        ApiResponse<?> response = mock(ApiResponse.class);
+        when(response.getErrorCode()).thenReturn(errorCode);
+        when(response.getErrorDescription()).thenReturn(description);
+        return new TelegramApiRequestException("editMessageText failed", response);
     }
 
     @Nested
@@ -233,6 +243,58 @@ class BotMessengerTest {
             ArgumentCaptor<EditMessageText> captor = ArgumentCaptor.forClass(EditMessageText.class);
             verify(mockTelegramClient).execute(captor.capture());
             assertNotNull(captor.getValue().getReplyMarkup());
+        }
+
+        @Test
+        @DisplayName("окончательный отказ Telegram классифицируется отдельно")
+        void shouldClassifyPermanentTelegramRejection() throws TelegramApiException {
+            setupMessenger();
+            when(mockTelegramClient.execute(any(EditMessageText.class)))
+                    .thenThrow(telegramRequestException(400, "Bad Request: message to edit not found"));
+
+            BotMessenger.EditOutcome result = botMessenger.tryEditMessageWithOutcome(
+                    12345L, 999, "Экспорт отменён", null);
+
+            assertEquals(BotMessenger.EditOutcome.PERMANENT_FAILURE, result);
+        }
+
+        @Test
+        @DisplayName("429 остаётся повторяемой ошибкой, а не окончательным отказом")
+        void shouldRetryTelegramRateLimit() throws TelegramApiException {
+            setupMessenger();
+            when(mockTelegramClient.execute(any(EditMessageText.class)))
+                    .thenThrow(telegramRequestException(429, "Too Many Requests"));
+
+            BotMessenger.EditOutcome result = botMessenger.tryEditMessageWithOutcome(
+                    12345L, 999, "Экспорт отменён", null);
+
+            assertEquals(BotMessenger.EditOutcome.RETRYABLE_FAILURE, result);
+        }
+
+        @Test
+        @DisplayName("сетевой сбой остаётся повторяемым")
+        void shouldRetryUnknownTelegramFailure() throws TelegramApiException {
+            setupMessenger();
+            when(mockTelegramClient.execute(any(EditMessageText.class)))
+                    .thenThrow(new TelegramApiException("network down"));
+
+            BotMessenger.EditOutcome result = botMessenger.tryEditMessageWithOutcome(
+                    12345L, 999, "Экспорт отменён", null);
+
+            assertEquals(BotMessenger.EditOutcome.RETRYABLE_FAILURE, result);
+        }
+
+        @Test
+        @DisplayName("повторное редактирование уже установленного текста считается успехом")
+        void shouldTreatUnchangedMessageAsSuccessfulRetry() throws TelegramApiException {
+            setupMessenger();
+            when(mockTelegramClient.execute(any(EditMessageText.class)))
+                    .thenThrow(new TelegramApiException("Bad Request: message is not modified"));
+
+            BotMessenger.EditOutcome result = botMessenger.tryEditMessageWithOutcome(
+                    12345L, 999, "Экспорт отменён", null);
+
+            assertEquals(BotMessenger.EditOutcome.UPDATED, result);
         }
     }
 

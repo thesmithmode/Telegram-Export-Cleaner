@@ -1,11 +1,18 @@
 package com.tcleaner.dashboard.events;
 
-import com.tcleaner.bot.BotExportStatusNotifier;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import com.tcleaner.bot.BotExportStatusNotifier;
+import com.tcleaner.bot.BotI18n;
+import com.tcleaner.bot.BotMessenger;
+import com.tcleaner.bot.ExportJobProducer;
+import com.tcleaner.core.BotLanguage;
+import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
+import com.tcleaner.dashboard.service.ingestion.ExportEventIngestionService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.context.support.ReloadableResourceBundleMessageSource;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.data.domain.Range;
 import org.springframework.data.redis.connection.stream.MapRecord;
@@ -16,10 +23,16 @@ import org.springframework.data.redis.connection.stream.StreamRecords;
 import org.springframework.data.redis.core.StreamOperations;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.scheduling.TaskScheduler;
+import org.telegram.telegrambots.meta.api.methods.updatingmessages.EditMessageText;
+import org.telegram.telegrambots.meta.api.objects.ApiResponse;
+import org.telegram.telegrambots.meta.exceptions.TelegramApiRequestException;
+import org.telegram.telegrambots.meta.generics.TelegramClient;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -31,6 +44,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -107,6 +121,52 @@ class StatsStreamConsumerTest {
         verify(streamOps).acknowledge(props.key(), props.group(), "0-99");
     }
 
+    @Test
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    void permanentTelegramRejectionStillIngestsAndAcksCancellationOnce() throws Exception {
+        TelegramClient telegramClient = mock(TelegramClient.class);
+        ApiResponse<?> response = mock(ApiResponse.class);
+        when(response.getErrorCode()).thenReturn(400);
+        when(response.getErrorDescription()).thenReturn("Bad Request: message to edit not found");
+        when(telegramClient.execute(any(EditMessageText.class)))
+                .thenThrow(new TelegramApiRequestException("editMessageText failed", response));
+
+        ExportJobProducer jobProducer = mock(ExportJobProducer.class);
+        when(jobProducer.getQueueMessageRef("export_missing_telegram_message"))
+                .thenReturn(new ExportJobProducer.QueueMessageRef(123L, 77));
+        BotUserUpserter userUpserter = mock(BotUserUpserter.class);
+        when(userUpserter.resolveLanguage(42L)).thenReturn(BotLanguage.RU);
+        BotExportStatusNotifier notifier = new BotExportStatusNotifier(
+                jobProducer, new BotMessenger(telegramClient), new BotI18n(testMessageSource()), userUpserter);
+        ObjectProvider<BotExportStatusNotifier> notifierProvider = mock(ObjectProvider.class);
+        when(notifierProvider.getIfAvailable()).thenReturn(notifier);
+
+        ExportEventIngestionService ingestionService = mock(ExportEventIngestionService.class);
+        ObjectProvider<ExportEventIngestionService> ingestionProvider = mock(ObjectProvider.class);
+        when(ingestionProvider.getIfAvailable()).thenReturn(ingestionService);
+        StatsStreamConsumer consumerWithNotifier = new StatsStreamConsumer(
+                mapper, redis, props, ingestionProvider, notifierProvider, retryScheduler);
+        StatsEventPayload cancelled = StatsEventPayload.builder()
+                .type(StatsEventType.EXPORT_CANCELLED)
+                .taskId("export_missing_telegram_message")
+                .botUserId(42L)
+                .ts(Instant.parse("2026-04-15T12:00:00Z"))
+                .build();
+        MapRecord<String, String, String> record = StreamRecords.newRecord()
+                .in(props.key())
+                .withId(RecordId.of("0-100"))
+                .ofMap(Map.of("payload", mapper.writeValueAsString(cancelled)));
+
+        consumerWithNotifier.onMessage(record);
+
+        var order = inOrder(ingestionService, streamOps);
+        order.verify(ingestionService).ingest(any(StatsEventPayload.class));
+        order.verify(streamOps).acknowledge(props.key(), props.group(), "0-100");
+        verify(ingestionService, times(1)).ingest(any(StatsEventPayload.class));
+        verify(streamOps, times(1)).acknowledge(props.key(), props.group(), "0-100");
+        verify(retryScheduler, never()).schedule(any(Runnable.class), any(Instant.class));
+    }
+
     @BeforeEach
     @SuppressWarnings("unchecked")
     void setUp() {
@@ -128,6 +188,15 @@ class StatsStreamConsumerTest {
                 captured.set(payload);
             }
         };
+    }
+
+    private static ReloadableResourceBundleMessageSource testMessageSource() {
+        ReloadableResourceBundleMessageSource source = new ReloadableResourceBundleMessageSource();
+        source.setBasename("classpath:bot_messages");
+        source.setDefaultEncoding(StandardCharsets.UTF_8.name());
+        source.setFallbackToSystemLocale(false);
+        source.setDefaultLocale(Locale.ENGLISH);
+        return source;
     }
 
     @Test
