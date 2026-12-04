@@ -164,6 +164,8 @@ class TestMainCleanupErrorSwallow:
         worker.running = True
         worker.jobs_processed = 0
         worker.jobs_failed = 0
+        worker._pending_cancel_finalizations = {}
+        worker._cancel_finalization_retry_task = None
 
         # _cache_stats_task на cancel поднимает RuntimeError (не CancelledError) →
         # ветка lines 1338-1340 (except Exception)
@@ -200,6 +202,8 @@ class TestMainCleanupErrorSwallow:
         worker.running = True
         worker.jobs_processed = 0
         worker.jobs_failed = 0
+        worker._pending_cancel_finalizations = {}
+        worker._cancel_finalization_retry_task = None
 
         async def _sleeper():
             await asyncio.sleep(100)

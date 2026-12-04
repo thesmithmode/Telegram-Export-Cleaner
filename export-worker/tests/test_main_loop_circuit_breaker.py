@@ -35,6 +35,8 @@ def _build_worker_with_failing_queue(error_count: int) -> ExportWorker:
     worker.message_cache = None
     worker.control_redis = None
     worker._cache_stats_task = None
+    worker._pending_cancel_finalizations = {}
+    worker._cancel_finalization_retry_task = None
     worker.cleanup = AsyncMock()
     worker.initialize = AsyncMock(return_value=True)
     worker._update_all_queue_positions = AsyncMock()
