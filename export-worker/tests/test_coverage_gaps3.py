@@ -1371,7 +1371,7 @@ class TestRunCacheAwareExportFallbackCancel:
         w.message_cache = MagicMock()
         w.message_cache.enabled = False
         w.queue_consumer = MagicMock()
-        w.queue_consumer.mark_job_completed = AsyncMock()
+        w.queue_consumer.mark_job_completed = AsyncMock(return_value=True)
         w._cleanup_job = AsyncMock()
         w._fetch_all_messages = AsyncMock(return_value=None)
         return w
@@ -1388,7 +1388,9 @@ class TestRunCacheAwareExportFallbackCancel:
 
         assert result is None
         w._fetch_all_messages.assert_awaited_once()
-        w.queue_consumer.mark_job_completed.assert_awaited_once_with("cancel_fallback_task")
+        w.queue_consumer.mark_job_completed.assert_awaited_once_with(
+            "cancel_fallback_task", retry_existing=True
+        )
         w._cleanup_job.assert_awaited_once_with(job)
 
     @pytest.mark.asyncio
@@ -1401,5 +1403,7 @@ class TestRunCacheAwareExportFallbackCancel:
         result = await w._run_cache_aware_export(job, topic_name=None)
 
         assert result is None
-        w.queue_consumer.mark_job_completed.assert_awaited_once_with("no_cancel_fallback")
+        w.queue_consumer.mark_job_completed.assert_awaited_once_with(
+            "no_cancel_fallback", retry_existing=True
+        )
         w._cleanup_job.assert_awaited_once_with(job)
