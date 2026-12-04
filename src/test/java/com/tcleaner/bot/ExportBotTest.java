@@ -10,6 +10,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.support.ReloadableResourceBundleMessageSource;
 import org.telegram.telegrambots.meta.api.objects.CallbackQuery;
@@ -37,6 +38,7 @@ import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -475,6 +477,76 @@ class ExportBotTest {
             verify(messengerMock).sendGetId(eq(123L), contains("результата уже началась"));
             verify(messengerMock, never()).sendGetId(eq(123L), contains("Запрос на отмену"));
             verify(jobProducerMock, never()).completeCancelRequest(anyLong(), anyString(), any());
+        }
+
+        @Test
+        @DisplayName("/cancel со старой активной отметкой сообщает, что задачи уже нет")
+        void testCancelNoLongerActiveTask() {
+            when(jobProducerMock.getActiveExport(123L)).thenReturn("export_stale");
+            when(jobProducerMock.requestCancelIfCurrent(123L, "export_stale"))
+                    .thenReturn(new ExportJobProducer.CancelRequestResult(
+                            ExportJobProducer.CancelStatus.NOT_ACTIVE, false));
+
+            bot.consume(createTextMessageUpdate(123L, "/cancel"));
+
+            verify(messengerMock).sendGetId(123L, "❌ Нет активного экспорта.");
+            verify(jobProducerMock, never()).completeCancelRequest(anyLong(), anyString(), any());
+            verify(jobProducerMock, never()).isJobCompleted(anyString());
+        }
+
+        @Test
+        @DisplayName("/cancel подтверждает отмену очереди только после terminal marker")
+        void testQueuedCancelShowsTerminalStateAfterCompletion() {
+            when(jobProducerMock.getActiveExport(123L)).thenReturn("export_queued");
+            when(jobProducerMock.getQueueMessageRef("export_queued"))
+                    .thenReturn(new ExportJobProducer.QueueMessageRef(123L, 77));
+            when(jobProducerMock.requestCancelIfCurrent(123L, "export_queued"))
+                    .thenReturn(new ExportJobProducer.CancelRequestResult(
+                            ExportJobProducer.CancelStatus.REQUESTED, true));
+            when(jobProducerMock.isJobCompleted("export_queued")).thenReturn(true);
+
+            bot.consume(createTextMessageUpdate(123L, "/cancel"));
+
+            InOrder order = inOrder(jobProducerMock, messengerMock);
+            order.verify(jobProducerMock).requestCancelIfCurrent(123L, "export_queued");
+            order.verify(messengerMock).editMessageWithoutKeyboard(123L, 77,
+                    "⏳ Запрос на отмену экспорта export_queued принят. Подтвержу, когда он остановится.");
+            order.verify(jobProducerMock).completeCancelRequest(eq(123L), eq("export_queued"), any());
+            order.verify(jobProducerMock).isJobCompleted("export_queued");
+            order.verify(messengerMock).editMessageWithoutKeyboard(123L, 77, "✅ Экспорт export_queued отменён.");
+        }
+
+        @Test
+        @DisplayName("/cancel обновляет fallback сообщение после немедленной остановки очереди")
+        void testQueuedCancelUpdatesFallbackMessageAfterCompletion() {
+            when(jobProducerMock.getActiveExport(123L)).thenReturn("export_queued_fallback");
+            when(jobProducerMock.requestCancelIfCurrent(123L, "export_queued_fallback"))
+                    .thenReturn(new ExportJobProducer.CancelRequestResult(
+                            ExportJobProducer.CancelStatus.REQUESTED, true));
+            when(jobProducerMock.isJobCompleted("export_queued_fallback")).thenReturn(true);
+
+            bot.consume(createTextMessageUpdate(123L, "/cancel"));
+
+            verify(messengerMock).sendGetId(123L,
+                    "⏳ Запрос на отмену экспорта export_queued_fallback принят. Подтвержу, когда он остановится.");
+            verify(messengerMock).editMessageWithoutKeyboard(123L, 43,
+                    "✅ Экспорт export_queued_fallback отменён.");
+        }
+
+        @Test
+        @DisplayName("/cancel не считает задачу отменённой, если terminal message не создан")
+        void testQueuedCancelDoesNotClaimSuccessWithoutMessageId() {
+            when(jobProducerMock.getActiveExport(123L)).thenReturn("export_queued_no_message");
+            when(jobProducerMock.requestCancelIfCurrent(123L, "export_queued_no_message"))
+                    .thenReturn(new ExportJobProducer.CancelRequestResult(
+                            ExportJobProducer.CancelStatus.REQUESTED, true));
+            when(jobProducerMock.isJobCompleted("export_queued_no_message")).thenReturn(true);
+            when(messengerMock.sendGetId(eq(123L), anyString())).thenReturn(0);
+
+            bot.consume(createTextMessageUpdate(123L, "/cancel"));
+
+            verify(messengerMock, never()).editMessageWithoutKeyboard(anyLong(), anyInt(), contains("отменён"));
+            verify(jobProducerMock).completeCancelRequest(eq(123L), eq("export_queued_no_message"), any());
         }
 
         @Test

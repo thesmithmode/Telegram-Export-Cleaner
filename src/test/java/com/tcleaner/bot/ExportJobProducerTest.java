@@ -155,6 +155,42 @@ class ExportJobProducerTest {
         }
 
         @Test
+        @DisplayName("Удаление из известной очереди подтверждает, что задачу можно закрыть сразу")
+        void knownQueueRemovalMarksTaskStopped() {
+            String taskId = "export_known_queue";
+            String payload = "{\"task_id\":\"" + taskId + "\"}";
+            when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString())).thenReturn(1L);
+            when(valueOps.get("job_json:" + taskId)).thenReturn(payload);
+            when(valueOps.get("job_queue:" + taskId)).thenReturn("telegram_export");
+            when(listOps.remove("telegram_export", 1L, payload)).thenReturn(1L);
+
+            ExportJobProducer.CancelRequestResult result = jobProducer.requestCancelIfCurrent(35L, taskId);
+
+            assertTrue(result.accepted());
+            assertTrue(result.removedFromQueue());
+            jobProducer.completeCancelRequest(35L, taskId, result);
+
+            verify(valueOps).set(eq("job:completed:" + taskId), anyString(), eq(24L), eq(TimeUnit.HOURS));
+            verify(redis).delete("cancel_export:" + taskId);
+        }
+
+        @Test
+        @DisplayName("Известная очередь не подтверждает остановку, если payload не найден")
+        void knownQueueMissingPayloadDoesNotMarkTaskStopped() {
+            String taskId = "export_queue_race";
+            String payload = "{\"task_id\":\"" + taskId + "\"}";
+            when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString())).thenReturn(1L);
+            when(valueOps.get("job_json:" + taskId)).thenReturn(payload);
+            when(valueOps.get("job_queue:" + taskId)).thenReturn("telegram_export");
+            when(listOps.remove("telegram_export", 1L, payload)).thenReturn(0L);
+
+            ExportJobProducer.CancelRequestResult result = jobProducer.requestCancelIfCurrent(36L, taskId);
+
+            assertTrue(result.accepted());
+            assertFalse(result.removedFromQueue());
+        }
+
+        @Test
         @DisplayName("должен обработать отмену несуществующего экспорта без ошибки")
         void shouldHandleCancelOfNonexistentExport() {
             long userId = 22222L;
@@ -180,6 +216,40 @@ class ExportJobProducerTest {
 
             verify(listOps).remove(eq("telegram_export"), eq(1L), anyString());
             verify(listOps).remove(eq("telegram_export_express"), eq(1L), anyString());
+        }
+
+        @Test
+        @DisplayName("Fallback подтверждает удаление задачи из основной очереди")
+        void fallbackReportsRemovalFromMainQueue() {
+            String taskId = "export_fallback_main";
+            String payload = "{\"task_id\":\"" + taskId + "\"}";
+            when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString())).thenReturn(1L);
+            when(valueOps.get("job_json:" + taskId)).thenReturn(payload);
+            when(valueOps.get("job_queue:" + taskId)).thenReturn(null);
+            when(listOps.remove("telegram_export", 1L, payload)).thenReturn(1L);
+            when(listOps.remove("telegram_export_express", 1L, payload)).thenReturn(0L);
+
+            ExportJobProducer.CancelRequestResult result = jobProducer.requestCancelIfCurrent(33L, taskId);
+
+            assertEquals(ExportJobProducer.CancelStatus.REQUESTED, result.status());
+            assertTrue(result.removedFromQueue());
+        }
+
+        @Test
+        @DisplayName("Fallback подтверждает удаление задачи из express очереди")
+        void fallbackReportsRemovalFromExpressQueue() {
+            String taskId = "export_fallback_express";
+            String payload = "{\"task_id\":\"" + taskId + "\"}";
+            when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString())).thenReturn(1L);
+            when(valueOps.get("job_json:" + taskId)).thenReturn(payload);
+            when(valueOps.get("job_queue:" + taskId)).thenReturn(null);
+            when(listOps.remove("telegram_export", 1L, payload)).thenReturn(0L);
+            when(listOps.remove("telegram_export_express", 1L, payload)).thenReturn(1L);
+
+            ExportJobProducer.CancelRequestResult result = jobProducer.requestCancelIfCurrent(34L, taskId);
+
+            assertEquals(ExportJobProducer.CancelStatus.REQUESTED, result.status());
+            assertTrue(result.removedFromQueue());
         }
 
         @Test
@@ -578,6 +648,32 @@ class ExportJobProducerTest {
                     .thenThrow(new RuntimeException("redis unavailable"));
 
             assertFalse(jobProducer.isJobCompleted("export_abc"));
+        }
+
+        @Test
+        @DisplayName("completeCancelRequest игнорирует отсутствующий результат")
+        void completeCancelRequestIgnoresNullResult() {
+            assertDoesNotThrow(() -> jobProducer.completeCancelRequest(9L, "export_abc", null));
+
+            verify(valueOps, never()).set(anyString(), anyString(), anyLong(), any(TimeUnit.class));
+            verify(redis, never()).delete(anyString());
+        }
+
+        @Test
+        @DisplayName("getQueueMessageRef отклоняет отсутствующую и некорректную ссылку")
+        void getQueueMessageRefRejectsMalformedValues() {
+            when(valueOps.get("queue_msg:export_ref"))
+                    .thenReturn(null, "", " ", ":12", "12:", "x:12", "12:x", "123:45");
+
+            assertNull(jobProducer.getQueueMessageRef("export_ref"));
+            assertNull(jobProducer.getQueueMessageRef("export_ref"));
+            assertNull(jobProducer.getQueueMessageRef("export_ref"));
+            assertNull(jobProducer.getQueueMessageRef("export_ref"));
+            assertNull(jobProducer.getQueueMessageRef("export_ref"));
+            assertNull(jobProducer.getQueueMessageRef("export_ref"));
+            assertNull(jobProducer.getQueueMessageRef("export_ref"));
+            assertEquals(new ExportJobProducer.QueueMessageRef(123L, 45),
+                    jobProducer.getQueueMessageRef("export_ref"));
         }
 
         @Test

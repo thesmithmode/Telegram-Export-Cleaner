@@ -203,8 +203,6 @@ public class ExportBotCommandHandler {
         };
         if (message != null) {
             messenger.editMessageWithoutKeyboard(message.chatId(), message.messageId(), responseText);
-        } else if (fallbackMessageId > 0) {
-            messenger.editMessageWithoutKeyboard(chatId, fallbackMessageId, responseText);
         } else {
             fallbackMessageId = messenger.sendGetId(chatId, responseText);
             if (fallbackMessageId > 0) {

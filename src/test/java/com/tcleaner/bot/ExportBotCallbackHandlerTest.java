@@ -326,6 +326,26 @@ class ExportBotCallbackHandlerTest {
                     eq(12L), anyInt(), contains("результата уже началась"));
             verify(jobProducerMock, never()).completeCancelRequest(anyLong(), anyString(), any());
         }
+
+        @Test
+        @DisplayName("Кнопка сообщает об отмене очереди после подтверждения остановки")
+        void queuedCancelShowsTerminalStateOnlyAfterCompletion() {
+            when(jobProducerMock.requestCancelIfCurrent(13L, "export_queued"))
+                    .thenReturn(new ExportJobProducer.CancelRequestResult(
+                            ExportJobProducer.CancelStatus.REQUESTED, true));
+            when(jobProducerMock.isJobCompleted("export_queued")).thenReturn(true);
+
+            handler.handleCallbackSafe(makeCallback(13L, ExportBot.CB_CANCEL_EXPORT + ":export_queued"));
+
+            InOrder order = inOrder(jobProducerMock, messengerMock);
+            order.verify(jobProducerMock).requestCancelIfCurrent(13L, "export_queued");
+            order.verify(messengerMock).editMessageWithoutKeyboard(
+                    eq(13L), anyInt(), contains("Запрос на отмену"));
+            order.verify(jobProducerMock).completeCancelRequest(eq(13L), eq("export_queued"), any());
+            order.verify(jobProducerMock).isJobCompleted("export_queued");
+            order.verify(messengerMock).editMessageWithoutKeyboard(
+                    eq(13L), anyInt(), contains("отменён"));
+        }
     }
 
     @Nested

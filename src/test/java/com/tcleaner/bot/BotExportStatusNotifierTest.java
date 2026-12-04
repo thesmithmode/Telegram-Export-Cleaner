@@ -10,7 +10,11 @@ import org.springframework.context.support.ReloadableResourceBundleMessageSource
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -53,6 +57,33 @@ class BotExportStatusNotifierTest {
                 .build());
 
         verify(messenger).editMessageWithoutKeyboard(123L, 78, "✅ Экспорт export_2 завершён.");
+    }
+
+    @Test
+    void failureRemovesCancelButtonAndInvalidOrNonterminalEventsAreIgnored() {
+        ExportJobProducer producer = mock(ExportJobProducer.class);
+        BotMessenger messenger = mock(BotMessenger.class);
+        BotUserUpserter userUpserter = mock(BotUserUpserter.class);
+        when(producer.getQueueMessageRef("export_failed"))
+                .thenReturn(new ExportJobProducer.QueueMessageRef(123L, 79));
+
+        BotExportStatusNotifier notifier = new BotExportStatusNotifier(
+                producer, messenger, new BotI18n(messageSource()), userUpserter);
+        notifier.handle(StatsEventPayload.builder().type(StatsEventType.EXPORT_STARTED)
+                .taskId("export_started").build());
+        notifier.handle(StatsEventPayload.builder().type(StatsEventType.EXPORT_CANCELLED).build());
+        notifier.handle(StatsEventPayload.builder().type(StatsEventType.EXPORT_COMPLETED)
+                .taskId(" ").build());
+        notifier.handle(StatsEventPayload.builder().type(StatsEventType.EXPORT_CANCELLED)
+                .taskId("export_missing_message").build());
+        notifier.handle(StatsEventPayload.builder().type(StatsEventType.EXPORT_FAILED)
+                .taskId("export_failed").build());
+
+        verify(producer).getQueueMessageRef("export_missing_message");
+        verify(producer).getQueueMessageRef("export_failed");
+        verify(messenger).removeInlineKeyboard(123L, 79);
+        verify(messenger, never()).editMessageWithoutKeyboard(anyLong(), anyInt(), anyString());
+        verify(userUpserter, never()).resolveLanguage(anyLong());
     }
 
     private static ReloadableResourceBundleMessageSource messageSource() {
