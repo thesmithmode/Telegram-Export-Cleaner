@@ -10,6 +10,8 @@ import org.springframework.context.support.ReloadableResourceBundleMessageSource
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -31,8 +33,8 @@ class BotExportStatusNotifierTest {
         when(producer.getQueueMessageRef("export_1"))
                 .thenReturn(new ExportJobProducer.QueueMessageRef(123L, 77));
         when(userUpserter.resolveLanguage(42L)).thenReturn(BotLanguage.RU);
-        when(messenger.tryEditMessageWithoutKeyboard(123L, 77,
-                "✅ Экспорт export_1 отменён.")).thenReturn(true);
+        when(messenger.tryEditMessageWithoutKeyboardWithOutcome(123L, 77,
+                "✅ Экспорт export_1 отменён.")).thenReturn(BotMessenger.EditOutcome.UPDATED);
 
         BotExportStatusNotifier notifier = new BotExportStatusNotifier(
                 producer, messenger, new BotI18n(messageSource()), userUpserter);
@@ -42,7 +44,73 @@ class BotExportStatusNotifierTest {
                 .botUserId(42L)
                 .build());
 
-        verify(messenger).tryEditMessageWithoutKeyboard(123L, 77, "✅ Экспорт export_1 отменён.");
+        verify(messenger).tryEditMessageWithoutKeyboardWithOutcome(
+                123L, 77, "✅ Экспорт export_1 отменён.");
+    }
+
+    @Test
+    void permanentTelegramRejectionDoesNotBlockCancellationEvent() {
+        ExportJobProducer producer = mock(ExportJobProducer.class);
+        BotMessenger messenger = mock(BotMessenger.class);
+        runTaskMessageActions(messenger);
+        BotUserUpserter userUpserter = mock(BotUserUpserter.class);
+        when(producer.getQueueMessageRef("export_missing_message"))
+                .thenReturn(new ExportJobProducer.QueueMessageRef(123L, 80));
+        when(userUpserter.resolveLanguage(42L)).thenReturn(BotLanguage.RU);
+        when(messenger.tryEditMessageWithoutKeyboardWithOutcome(123L, 80,
+                "✅ Экспорт export_missing_message отменён."))
+                .thenReturn(BotMessenger.EditOutcome.PERMANENT_FAILURE);
+        BotExportStatusNotifier notifier = new BotExportStatusNotifier(
+                producer, messenger, new BotI18n(messageSource()), userUpserter);
+
+        assertDoesNotThrow(() -> notifier.handle(cancelledTask("export_missing_message")));
+
+        verify(messenger).tryEditMessageWithoutKeyboardWithOutcome(
+                123L, 80, "✅ Экспорт export_missing_message отменён.");
+    }
+
+    @Test
+    void transientTelegramFailureKeepsCancellationEventRetryable() {
+        ExportJobProducer producer = mock(ExportJobProducer.class);
+        BotMessenger messenger = mock(BotMessenger.class);
+        runTaskMessageActions(messenger);
+        BotUserUpserter userUpserter = mock(BotUserUpserter.class);
+        when(producer.getQueueMessageRef("export_temporary_failure"))
+                .thenReturn(new ExportJobProducer.QueueMessageRef(123L, 81));
+        when(userUpserter.resolveLanguage(42L)).thenReturn(BotLanguage.RU);
+        when(messenger.tryEditMessageWithoutKeyboardWithOutcome(123L, 81,
+                "✅ Экспорт export_temporary_failure отменён."))
+                .thenReturn(BotMessenger.EditOutcome.RETRYABLE_FAILURE);
+        BotExportStatusNotifier notifier = new BotExportStatusNotifier(
+                producer, messenger, new BotI18n(messageSource()), userUpserter);
+
+        assertThrows(IllegalStateException.class,
+                () -> notifier.handle(cancelledTask("export_temporary_failure")));
+    }
+
+    @Test
+    void cancellationRecoversWhenQueueMessageReferenceAppearsOnRetry() {
+        ExportJobProducer producer = mock(ExportJobProducer.class);
+        BotMessenger messenger = mock(BotMessenger.class);
+        runTaskMessageActions(messenger);
+        BotUserUpserter userUpserter = mock(BotUserUpserter.class);
+        when(producer.getQueueMessageRef("export_waiting_for_message"))
+                .thenReturn(null)
+                .thenReturn(new ExportJobProducer.QueueMessageRef(123L, 82));
+        when(userUpserter.resolveLanguage(42L)).thenReturn(BotLanguage.RU);
+        when(messenger.tryEditMessageWithoutKeyboardWithOutcome(123L, 82,
+                "✅ Экспорт export_waiting_for_message отменён."))
+                .thenReturn(BotMessenger.EditOutcome.UPDATED);
+        BotExportStatusNotifier notifier = new BotExportStatusNotifier(
+                producer, messenger, new BotI18n(messageSource()), userUpserter);
+        StatsEventPayload cancelled = cancelledTask("export_waiting_for_message");
+
+        assertThrows(IllegalStateException.class, () -> notifier.handle(cancelled));
+        assertDoesNotThrow(() -> notifier.handle(cancelled));
+
+        verify(producer, org.mockito.Mockito.times(2)).getQueueMessageRef("export_waiting_for_message");
+        verify(messenger).tryEditMessageWithoutKeyboardWithOutcome(
+                123L, 82, "✅ Экспорт export_waiting_for_message отменён.");
     }
 
     @Test
@@ -126,6 +194,14 @@ class BotExportStatusNotifierTest {
             invocation.getArgument(1, Runnable.class).run();
             return null;
         }).when(messenger).withTaskMessageLock(anyString(), any(Runnable.class));
+    }
+
+    private static StatsEventPayload cancelledTask(String taskId) {
+        return StatsEventPayload.builder()
+                .type(StatsEventType.EXPORT_CANCELLED)
+                .taskId(taskId)
+                .botUserId(42L)
+                .build();
     }
 
     private static ReloadableResourceBundleMessageSource messageSource() {
