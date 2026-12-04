@@ -107,7 +107,7 @@ class TestFlushBatchAndCheckCancel:
         batch = [make_msg(1)]
         result = await worker._flush_batch_and_check_cancel(job, batch)
         assert result is True
-        worker.control_redis.delete.assert_awaited_once_with(f"active_export:{job.user_id}")
+        worker.control_redis.delete.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_flush_no_cache_skips_store(self, worker):
@@ -159,28 +159,37 @@ class TestFlushPartialBatch:
 
 class TestCreateTracker:
 
-    def test_no_java_client_returns_none(self):
+    @pytest.mark.asyncio
+    async def test_no_java_client_returns_none(self):
         w = ExportWorker()
         w.java_client = None
-        assert w._create_tracker(make_job()) is None
+        assert await w._create_tracker(make_job()) is None
 
-    def test_no_user_chat_id_returns_none(self):
+    @pytest.mark.asyncio
+    async def test_no_user_chat_id_returns_none(self):
         w = ExportWorker()
         w.java_client = MagicMock()
         job = ExportRequest(task_id="t1", user_id=1, chat_id=100, limit=0)
-        assert w._create_tracker(job) is None
+        assert await w._create_tracker(job) is None
 
-    def test_with_client_and_chat_id_creates_tracker(self):
+    @pytest.mark.asyncio
+    async def test_with_client_and_chat_id_creates_tracker_using_queue_message(self):
         w = ExportWorker()
         w.java_client = MagicMock()
+        w.control_redis = AsyncMock()
+        w.control_redis.get = AsyncMock(return_value="42:777")
         tracker = MagicMock()
         w.java_client.create_progress_tracker = MagicMock(return_value=tracker)
-        job = make_job(user_chat_id=42)
-        result = w._create_tracker(job, topic_name="topic")
+        job = make_job(user_chat_id=42, cancel_button_text="Cancel export")
+        result = await w._create_tracker(job, topic_name="topic")
         assert result is tracker
-        w.java_client.create_progress_tracker.assert_called_once_with(
-            42, "t1", topic_name="topic",
-        )
+        w.java_client.create_progress_tracker.assert_called_once()
+        args, kwargs = w.java_client.create_progress_tracker.call_args
+        assert args == (42, "t1")
+        assert kwargs["topic_name"] == "topic"
+        assert kwargs["progress_message_id"] == 777
+        assert kwargs["cancel_button_text"] == "Cancel export"
+        assert callable(kwargs["cancelled_fn"])
 
 
 class TestLogMemoryUsage:

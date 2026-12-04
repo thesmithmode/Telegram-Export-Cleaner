@@ -8,7 +8,13 @@ from java_client import ProgressTracker
 def _make_mock_java_client():
     client = AsyncMock()
     client.send_progress_update = AsyncMock(return_value=12345)
-    client.create_progress_tracker = lambda uid, tid: ProgressTracker(client, uid, tid)
+    client.create_progress_tracker = lambda uid, tid, **kwargs: ProgressTracker(
+        client, uid, tid,
+        topic_name=kwargs.get("topic_name"),
+        progress_message_id=kwargs.get("progress_message_id"),
+        cancel_button_text=kwargs.get("cancel_button_text"),
+        cancelled_fn=kwargs.get("cancelled_fn"),
+    )
     return client
 
 @pytest.mark.asyncio
@@ -432,7 +438,7 @@ class TestCancelSupport:
             assert is_cancelled == True
             worker.message_cache.store_messages.assert_called_once_with(job.chat_id, test_messages, topic_id=job.effective_topic_id)
 
-    async def test_cancel_clears_active_export_marker(self):
+    async def test_cancel_cleanup_compares_active_export_task_id(self):
         from main import ExportWorker
 
         with patch('main.TelegramClient'), \
@@ -441,10 +447,11 @@ class TestCancelSupport:
 
             worker = ExportWorker()
             worker.control_redis = AsyncMock()
-            worker.control_redis.delete = AsyncMock(return_value=None)
+            worker.control_redis.eval = AsyncMock(return_value=0)
 
-            # Call clear_active_export
-            await worker.clear_active_export(456)
+            await worker.clear_active_export(456, "export_old")
 
-            # Verify Redis delete was called for active_export marker
-            worker.control_redis.delete.assert_called_once_with("active_export:456")
+            worker.control_redis.eval.assert_awaited_once()
+            script, num_keys, key, expected = worker.control_redis.eval.await_args.args
+            assert "GET', KEYS[1]) == ARGV[1]" in script
+            assert (num_keys, key, expected) == (1, "active_export:456", "export_old")

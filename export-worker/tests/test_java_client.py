@@ -2042,6 +2042,23 @@ class TestUpdateQueuePosition:
         finally:
             p.stop()
 
+    async def test_queue_edit_keeps_task_specific_cancel_button(self):
+        client, p = _make_client()
+        try:
+            client._http_client.post = AsyncMock(return_value=MagicMock(status_code=200))
+
+            await client.update_queue_position(
+                user_chat_id=123, msg_id=456, position=2, total=5,
+                task_id="export_abc", cancel_button_text="Cancel export",
+            )
+
+            data = client._http_client.post.call_args.kwargs["data"]
+            markup = json.loads(data["reply_markup"])
+            assert markup["inline_keyboard"][0][0]["text"] == "Cancel export"
+            assert markup["inline_keyboard"][0][0]["callback_data"] == "cancel_export:export_abc"
+        finally:
+            p.stop()
+
     async def test_handles_http_error_gracefully(self):
         client, p = _make_client()
         try:
@@ -2057,6 +2074,46 @@ class TestUpdateQueuePosition:
 
 @pytest.mark.asyncio
 class TestProgressTracker:
+
+    async def test_cancel_requested_suppresses_late_progress_edits(self):
+        client = AsyncMock()
+        client.send_progress_update = AsyncMock(return_value=777)
+        cancelled_fn = AsyncMock(return_value=True)
+        tracker = ProgressTracker(
+            client=client,
+            user_chat_id=123,
+            task_id="export_abc",
+            progress_message_id=777,
+            cancel_button_text="Cancel export",
+            cancelled_fn=cancelled_fn,
+        )
+
+        await tracker.start(total=100)
+
+        cancelled_fn.assert_awaited_once()
+        client.send_progress_update.assert_not_awaited()
+        assert tracker.message_id == 777
+
+    async def test_tracker_edits_saved_queue_message_with_cancel_button(self):
+        client, p = _make_client()
+        try:
+            client._http_client.post = AsyncMock(return_value=MagicMock(status_code=200))
+            tracker = client.create_progress_tracker(
+                123, "export_abc", progress_message_id=456,
+                cancel_button_text="Cancel export",
+            )
+
+            await tracker.start(total=100)
+
+            url = client._http_client.post.call_args.args[0]
+            data = client._http_client.post.call_args.kwargs["data"]
+            markup = json.loads(data["reply_markup"])
+            assert "editMessageText" in url
+            assert data["message_id"] == 456
+            assert tracker.message_id == 456
+            assert markup["inline_keyboard"][0][0]["callback_data"] == "cancel_export:export_abc"
+        finally:
+            p.stop()
 
     async def test_send_progress_update_clamps_over_100_percent(self):
         client, p = _make_client()
