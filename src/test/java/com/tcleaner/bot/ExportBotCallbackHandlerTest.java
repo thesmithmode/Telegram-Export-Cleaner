@@ -44,6 +44,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -351,6 +352,24 @@ class ExportBotCallbackHandlerTest {
             order.verify(jobProducerMock).isJobCancelled("export_queued");
             order.verify(messengerMock).editMessageWithoutKeyboard(
                     eq(13L), anyInt(), contains("отменён"));
+        }
+
+        @Test
+        @DisplayName("Кнопка сообщает об отмене, если worker завершил её до ответа")
+        void callbackObservesWorkerFinalizedBeforeResponse() {
+            when(jobProducerMock.requestCancelIfCurrent(14L, "export_already_stopped"))
+                    .thenReturn(new ExportJobProducer.CancelRequestResult(
+                            ExportJobProducer.CancelStatus.REQUESTED, false));
+            when(jobProducerMock.isJobCancelled("export_already_stopped")).thenReturn(true);
+
+            handler.handleCallbackSafe(makeCallback(
+                    14L, ExportBot.CB_CANCEL_EXPORT + ":export_already_stopped"));
+
+            verify(messengerMock, atLeastOnce()).editMessageWithoutKeyboard(
+                    eq(14L), anyInt(), contains("✅ Экспорт export_already_stopped отменён."));
+            verify(messengerMock, never()).editMessageWithoutKeyboard(
+                    eq(14L), anyInt(), contains("Запрос на отмену"));
+            verify(jobProducerMock).completeCancelRequest(eq(14L), eq("export_already_stopped"), any());
         }
     }
 

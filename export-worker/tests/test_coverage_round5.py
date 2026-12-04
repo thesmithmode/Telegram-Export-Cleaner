@@ -33,7 +33,7 @@ from __future__ import annotations
 import asyncio
 import pytest
 from datetime import datetime, timezone
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import aiosqlite
 
@@ -93,6 +93,65 @@ def _bare_cache() -> MessageCache:
     c._chat_locks = {}
     c.redis_client = None
     return c
+
+
+class TestCancelledFinalizationRecovery:
+    async def test_setup_skips_processing_when_cancellation_is_already_durable(self):
+        w = _bare_worker()
+        job = make_job(task_id="export_cancelled_before_restart")
+        w.control_redis = AsyncMock()
+        w.queue_consumer = AsyncMock()
+        w.queue_consumer.is_job_cancelled = AsyncMock(return_value=True)
+        w._finalize_cancelled_job = AsyncMock(return_value=True)
+
+        stopped = await w._setup_processing(job)
+
+        assert stopped is True
+        w.queue_consumer.is_job_cancelled.assert_awaited_once_with(job.task_id)
+        w._finalize_cancelled_job.assert_awaited_once_with(job)
+        w.queue_consumer.mark_job_processing.assert_not_awaited()
+
+    async def test_worker_confirms_lost_redis_reply_from_durable_markers(self):
+        w = _bare_worker()
+        job = make_job(task_id="export_cancel_reply_lost")
+        w.queue_consumer = AsyncMock()
+        w.queue_consumer.mark_job_cancelled = AsyncMock(return_value=False)
+        w.queue_consumer.is_job_cancelled = AsyncMock(return_value=True)
+        w._cleanup_job = AsyncMock()
+
+        finalized = await w._finalize_cancelled_job(job)
+
+        assert finalized is True
+        w.queue_consumer.mark_job_cancelled.assert_awaited_once_with(job.task_id, job.user_id)
+        w.queue_consumer.is_job_cancelled.assert_awaited_once_with(job.task_id)
+        w._cleanup_job.assert_awaited_once_with(job)
+        assert job.task_id not in w._pending_cancel_finalizations
+
+    async def test_retry_worker_retries_pending_finalization_until_durable(self):
+        w = _bare_worker()
+        job = make_job(task_id="export_cancel_retry")
+        w.running = True
+        w._CANCEL_FINALIZATION_RETRY_INTERVAL_SECONDS = 0.001
+        w._pending_cancel_finalizations[job.task_id] = job
+        attempts = 0
+
+        async def finalize_on_second_attempt(candidate):
+            nonlocal attempts
+            assert candidate is job
+            attempts += 1
+            if attempts == 2:
+                w.running = False
+                return True
+            return False
+
+        w._try_finalize_cancelled_job = AsyncMock(side_effect=finalize_on_second_attempt)
+        with patch("main.asyncio.sleep", AsyncMock()) as sleep:
+            await w._retry_pending_cancel_finalizations()
+
+        assert attempts == 2
+        assert [c.args for c in sleep.await_args_list] == [(0.05,), (0.1,)]
+        assert w._pending_cancel_finalizations == {}
+        assert w._cancel_finalization_retry_task is None
 
 
 class _AsyncIter:
@@ -987,6 +1046,76 @@ class TestMainNotifyQueuePosition:
         w.java_client = AsyncMock()
         await w._notify_queue_position("t1", 1, 5)
         w.java_client.update_queue_position.assert_awaited_once_with(42, 777, 1, 5)
+
+    async def test_export_job_uses_java_task_guard_and_preserves_cancel_button(self):
+        w = _bare_worker()
+        job = make_job(task_id="export_queue_position")
+        w.control_redis = AsyncMock()
+        w.control_redis.get = AsyncMock(return_value="42:777")
+        w.java_client = AsyncMock()
+        w.queue_consumer = AsyncMock()
+        w.queue_consumer.is_job_cancelled = AsyncMock(return_value=False)
+        w.is_cancelled = AsyncMock(return_value=False)
+
+        await w._notify_queue_position(job, 2, 4)
+
+        w.is_cancelled.assert_has_awaits([
+            call(job.task_id), call(job.task_id),
+        ])
+        w.queue_consumer.is_job_cancelled.assert_awaited_once_with(job.task_id)
+        w.java_client.update_queue_position.assert_awaited_once_with(
+            42, 777, 2, 4,
+            task_id=job.task_id,
+            bot_user_id=job.user_id,
+            cancel_button_text=job.cancel_button_text,
+        )
+
+    async def test_export_job_does_not_update_after_durable_cancellation(self):
+        w = _bare_worker()
+        job = make_job(task_id="export_queue_position_cancelled")
+        w.control_redis = AsyncMock()
+        w.control_redis.get = AsyncMock(return_value="42:777")
+        w.java_client = AsyncMock()
+        w.queue_consumer = AsyncMock()
+        w.queue_consumer.is_job_cancelled = AsyncMock(return_value=True)
+        w.is_cancelled = AsyncMock(return_value=False)
+
+        await w._notify_queue_position(job, 2, 4)
+
+        w.queue_consumer.is_job_cancelled.assert_awaited_once_with(job.task_id)
+        w.java_client.update_queue_position.assert_not_awaited()
+
+    async def test_export_job_does_not_update_after_cancel_request(self):
+        w = _bare_worker()
+        job = make_job(task_id="export_queue_position_pending_cancel")
+        w.control_redis = AsyncMock()
+        w.control_redis.get = AsyncMock(return_value="42:777")
+        w.java_client = AsyncMock()
+        w.queue_consumer = AsyncMock()
+        w.is_cancelled = AsyncMock(return_value=True)
+
+        await w._notify_queue_position(job, 2, 4)
+
+        w.queue_consumer.is_job_cancelled.assert_not_awaited()
+        w.java_client.update_queue_position.assert_not_awaited()
+
+    async def test_export_job_does_not_update_when_cancel_arrives_after_read(self):
+        w = _bare_worker()
+        job = make_job(task_id="export_queue_position_cancel_race")
+        w.control_redis = AsyncMock()
+        w.control_redis.get = AsyncMock(return_value="42:777")
+        w.java_client = AsyncMock()
+        w.queue_consumer = AsyncMock()
+        w.queue_consumer.is_job_cancelled = AsyncMock(return_value=False)
+        w.is_cancelled = AsyncMock(side_effect=[False, True])
+
+        await w._notify_queue_position(job, 2, 4)
+
+        w.is_cancelled.assert_has_awaits([
+            call(job.task_id), call(job.task_id),
+        ])
+        w.queue_consumer.is_job_cancelled.assert_not_awaited()
+        w.java_client.update_queue_position.assert_not_awaited()
 
 
 class TestMainUpdateAllQueuePositions:
