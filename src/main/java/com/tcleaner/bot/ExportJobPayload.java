@@ -35,6 +35,7 @@ public record ExportJobPayload(
         @JsonProperty("keywords") String keywords,
         @JsonProperty("exclude_keywords") String excludeKeywords,
         @JsonProperty("source") String source,
-        @JsonProperty("subscription_id") Long subscriptionId
+        @JsonProperty("subscription_id") Long subscriptionId,
+        @JsonProperty("cancel_button_text") String cancelButtonText
 ) {
 }

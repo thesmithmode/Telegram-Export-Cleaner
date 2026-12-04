@@ -221,7 +221,7 @@ class ExportBotCallbackHandlerTest {
         @Test
         @DisplayName("CB_LAST_24H запускает quickRangeExport за 1 день")
         void last24h() {
-            when(jobProducerMock.enqueue(anyLong(), anyLong(), any(), any(), anyString(), isNull()))
+            when(jobProducerMock.enqueue(anyLong(), anyLong(), any(), any(), anyString(), isNull(), anyString()))
                     .thenReturn("tid");
             when(jobProducerMock.isLikelyCached(any())).thenReturn(false);
             when(jobProducerMock.getQueueLength()).thenReturn(0L);
@@ -235,13 +235,14 @@ class ExportBotCallbackHandlerTest {
 
             handler.handleCallbackSafe(makeCallback(5L, ExportBot.CB_LAST_24H));
 
-            verify(jobProducerMock).enqueue(eq(5L), eq(5L), eq("ch"), isNull(), anyString(), isNull());
+            verify(jobProducerMock).enqueue(eq(5L), eq(5L), eq("ch"), isNull(), anyString(), isNull(),
+                    eq("❌ Отменить экспорт"));
         }
 
         @Test
         @DisplayName("CB_LAST_7D запускает quickRangeExport за 7 дней")
         void last7d() {
-            when(jobProducerMock.enqueue(anyLong(), anyLong(), any(), any(), anyString(), isNull()))
+            when(jobProducerMock.enqueue(anyLong(), anyLong(), any(), any(), anyString(), isNull(), anyString()))
                     .thenReturn("tid");
             when(jobProducerMock.isLikelyCached(any())).thenReturn(false);
             when(jobProducerMock.getQueueLength()).thenReturn(0L);
@@ -255,7 +256,8 @@ class ExportBotCallbackHandlerTest {
 
             handler.handleCallbackSafe(makeCallback(6L, ExportBot.CB_LAST_7D));
 
-            verify(jobProducerMock).enqueue(eq(6L), eq(6L), eq("ch2"), isNull(), anyString(), isNull());
+            verify(jobProducerMock).enqueue(eq(6L), eq(6L), eq("ch2"), isNull(), anyString(), isNull(),
+                    eq("❌ Отменить экспорт"));
         }
 
         @Test
@@ -276,7 +278,7 @@ class ExportBotCallbackHandlerTest {
 
             handler.handleCallbackSafe(makeCallback(8L, ExportBot.CB_LAST_24H));
 
-            verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), any(), any(), any(), any());
+            verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), any(), any(), any(), any(), anyString());
             verify(messengerMock).send(eq(8L), contains("истекла"));
         }
 
@@ -288,9 +290,10 @@ class ExportBotCallbackHandlerTest {
             handler.handleCallbackSafe(makeCallback(9L, ExportBot.CB_CANCEL_EXPORT + ":export_abc"));
 
             verify(jobProducerMock).cancelExportIfCurrent(9L, "export_abc");
+            verify(jobProducerMock).storeQueueMsgIdIfCurrent(9L, "export_abc", 9L, 10);
             verify(jobProducerMock, never()).getActiveExport(anyLong());
             verify(jobProducerMock, never()).cancelExport(anyLong());
-            verify(messengerMock).editMessage(eq(9L), anyInt(), contains("отменён"), isNull());
+            verify(messengerMock).editMessageWithoutKeyboard(eq(9L), anyInt(), contains("Запрос на отмену"));
         }
 
         @Test
@@ -302,7 +305,7 @@ class ExportBotCallbackHandlerTest {
 
             verify(jobProducerMock).cancelExportIfCurrent(10L, "export_old");
             verify(jobProducerMock, never()).cancelExport(anyLong());
-            verify(messengerMock).editMessage(eq(10L), anyInt(), contains("активн"), isNull());
+            verify(messengerMock).editMessageWithoutKeyboard(eq(10L), anyInt(), contains("активн"));
         }
     }
 
@@ -407,7 +410,7 @@ class ExportBotCallbackHandlerTest {
     class StateAndCancelBranches {
 
         private void prepareEnqueueMocks() {
-            when(jobProducerMock.enqueue(anyLong(), anyLong(), any(), any(), any(), any()))
+            when(jobProducerMock.enqueue(anyLong(), anyLong(), any(), any(), any(), any(), anyString()))
                     .thenReturn("tid");
             when(jobProducerMock.isLikelyCached(any())).thenReturn(false);
             when(jobProducerMock.getQueueLength()).thenReturn(0L);
@@ -424,14 +427,16 @@ class ExportBotCallbackHandlerTest {
             s3.setChatDisplay("@c3");
             s3.setState(UserSession.State.AWAITING_DATE_CHOICE);
             handler.handleCallbackSafe(makeCallback(31L, ExportBot.CB_LAST_3D));
-            verify(jobProducerMock).enqueue(eq(31L), eq(31L), eq("c3"), isNull(), anyString(), isNull());
+            verify(jobProducerMock).enqueue(eq(31L), eq(31L), eq("c3"), isNull(), anyString(), isNull(),
+                    eq("❌ Отменить экспорт"));
 
             UserSession s30 = sessionRegistry.get(32L);
             s30.setChatId("c30");
             s30.setChatDisplay("@c30");
             s30.setState(UserSession.State.AWAITING_DATE_CHOICE);
             handler.handleCallbackSafe(makeCallback(32L, ExportBot.CB_LAST_30D));
-            verify(jobProducerMock).enqueue(eq(32L), eq(32L), eq("c30"), isNull(), anyString(), isNull());
+            verify(jobProducerMock).enqueue(eq(32L), eq(32L), eq("c30"), isNull(), anyString(), isNull(),
+                    eq("❌ Отменить экспорт"));
         }
 
         @Test
@@ -443,14 +448,15 @@ class ExportBotCallbackHandlerTest {
             idle.setChatId("x");
             idle.setChatDisplay("@x");
             handler.handleCallbackSafe(makeCallback(40L, ExportBot.CB_EXPORT_ALL));
-            verify(jobProducerMock, never()).enqueue(eq(40L), anyLong(), any(), any(), any(), any());
+            verify(jobProducerMock, never()).enqueue(eq(40L), anyLong(), any(), any(), any(), any(), anyString());
 
             UserSession choice = sessionRegistry.get(41L);
             choice.setChatId("y");
             choice.setChatDisplay("@y");
             choice.setState(UserSession.State.AWAITING_DATE_CHOICE);
             handler.handleCallbackSafe(makeCallback(41L, ExportBot.CB_EXPORT_ALL));
-            verify(jobProducerMock).enqueue(eq(41L), eq(41L), eq("y"), isNull(), isNull(), isNull());
+            verify(jobProducerMock).enqueue(eq(41L), eq(41L), eq("y"), isNull(), isNull(), isNull(),
+                    eq("❌ Отменить экспорт"));
 
             UserSession wrongFrom = sessionRegistry.get(42L);
             wrongFrom.setChatDisplay("@z");
@@ -469,14 +475,15 @@ class ExportBotCallbackHandlerTest {
             wrongTo.setChatDisplay("@t");
             wrongTo.setState(UserSession.State.AWAITING_FROM_DATE);
             handler.handleCallbackSafe(makeCallback(44L, ExportBot.CB_TO_TODAY));
-            verify(jobProducerMock, never()).enqueue(eq(44L), anyLong(), any(), any(), any(), any());
+            verify(jobProducerMock, never()).enqueue(eq(44L), anyLong(), any(), any(), any(), any(), anyString());
 
             UserSession to = sessionRegistry.get(45L);
             to.setChatId("t2");
             to.setChatDisplay("@t2");
             to.setState(UserSession.State.AWAITING_TO_DATE);
             handler.handleCallbackSafe(makeCallback(45L, ExportBot.CB_TO_TODAY));
-            verify(jobProducerMock).enqueue(eq(45L), eq(45L), eq("t2"), isNull(), isNull(), isNull());
+            verify(jobProducerMock).enqueue(eq(45L), eq(45L), eq("t2"), isNull(), isNull(), isNull(),
+                    eq("❌ Отменить экспорт"));
         }
 
         @Test
@@ -501,12 +508,12 @@ class ExportBotCallbackHandlerTest {
             handler.handleCallbackSafe(makeCallback(60L, ExportBot.CB_CANCEL_EXPORT + ":"));
             verify(jobProducerMock, never()).cancelExport(anyLong());
             verify(jobProducerMock, never()).cancelExportIfCurrent(anyLong(), anyString());
-            verify(messengerMock).editMessage(eq(60L), anyInt(), contains("активн"), isNull());
+            verify(messengerMock).editMessageWithoutKeyboard(eq(60L), anyInt(), contains("активн"));
 
             when(jobProducerMock.cancelExportIfCurrent(61L, "export_x")).thenReturn(false);
             handler.handleCallbackSafe(makeCallback(61L, ExportBot.CB_CANCEL_EXPORT + ":export_x"));
             verify(jobProducerMock, never()).cancelExport(eq(61L));
-            verify(messengerMock).editMessage(eq(61L), anyInt(), contains("активн"), isNull());
+            verify(messengerMock).editMessageWithoutKeyboard(eq(61L), anyInt(), contains("активн"));
         }
 
         @Test
@@ -567,7 +574,8 @@ class ExportBotCallbackHandlerTest {
                     registry, userUpserterMock, subscriptionServiceMock, cmdHandler, mock(com.tcleaner.dashboard.service.FeedbackService.class));
 
             when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class),
-                    eq(List.of("active_export:" + userId, "cancel_export:export_abc")),
+                    eq(List.of("active_export:" + userId, "cancel_export:export_abc",
+                            "job:completed:export_abc", "job:failed:export_abc")),
                     eq("export_abc"), eq("3600"))).thenAnswer(inv -> {
                 ops.add("atomic:cancel-and-release");
                 return 1L;
@@ -579,7 +587,7 @@ class ExportBotCallbackHandlerTest {
             verify(valueOps, never()).set(
                     eq("cancel_export:export_abc"), eq("1"), eq(60L), eq(TimeUnit.MINUTES));
             verify(redis, never()).delete("active_export:" + userId);
-            verify(messengerMock).editMessage(eq(userId), anyInt(), contains("отменён"), isNull());
+            verify(messengerMock).editMessageWithoutKeyboard(eq(userId), anyInt(), contains("Запрос на отмену"));
         }
 
         @Test

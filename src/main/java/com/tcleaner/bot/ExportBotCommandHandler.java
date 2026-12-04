@@ -100,9 +100,10 @@ public class ExportBotCommandHandler {
         }
 
         String taskId;
+        String cancelButtonText = i18n.msg(lang, "bot.button.cancel_export");
         try {
             taskId = jobProducer.enqueue(userId, chatId, targetIdentifier,
-                    session.getTopicId(), session.getFromDate(), session.getToDate());
+                    session.getTopicId(), session.getFromDate(), session.getToDate(), cancelButtonText);
         } catch (IllegalStateException ex) {
             log.warn("Попытка дублирующего экспорта от пользователя {}: {}", userId, ex.getMessage());
             messenger.send(chatId, i18n.msg(lang, "bot.error.active_export_exists"));
@@ -129,7 +130,7 @@ public class ExportBotCommandHandler {
         InlineKeyboardMarkup cancelKeyboard = InlineKeyboardMarkup.builder()
                 .keyboardRow(new InlineKeyboardRow(
                         InlineKeyboardButton.builder()
-                                .text(i18n.msg(lang, "bot.button.cancel_export"))
+                                .text(cancelButtonText)
                                 .callbackData(ExportBot.CB_CANCEL_EXPORT + ":" + taskId)
                                 .build()))
                 .build();
@@ -191,8 +192,28 @@ public class ExportBotCommandHandler {
             messenger.send(chatId, i18n.msg(lang, "bot.cancel.no_active"));
             return;
         }
-        jobProducer.cancelExport(userId);
-        messenger.send(chatId, i18n.msg(lang, "bot.cancel.ok", activeTaskId));
+        String requestedText = i18n.msg(lang, "bot.cancel.requested", activeTaskId);
+        ExportJobProducer.QueueMessageRef message = jobProducer.getQueueMessageRef(activeTaskId);
+        int fallbackMessageId = 0;
+        if (message != null) {
+            messenger.editMessageWithoutKeyboard(message.chatId(), message.messageId(), requestedText);
+        } else {
+            fallbackMessageId = messenger.sendGetId(chatId, requestedText);
+            if (fallbackMessageId > 0) {
+                jobProducer.storeQueueMsgIdIfCurrent(userId, activeTaskId, chatId, fallbackMessageId);
+            }
+        }
+        if (!jobProducer.cancelExportIfCurrent(userId, activeTaskId)) {
+            String noActiveText = i18n.msg(lang, "bot.cancel.no_active");
+            if (message != null) {
+                messenger.editMessageWithoutKeyboard(message.chatId(), message.messageId(), noActiveText);
+            } else if (fallbackMessageId > 0) {
+                messenger.editMessageWithoutKeyboard(chatId, fallbackMessageId, noActiveText);
+            } else {
+                messenger.send(chatId, noActiveText);
+            }
+            return;
+        }
         getSession(userId).reset();
     }
 

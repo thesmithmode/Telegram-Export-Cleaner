@@ -58,7 +58,9 @@ Canonical cache имеет отдельную content version. При перво
 
 `get_chat_history` / `_get_topic_history` принимают `is_cancelled_fn` и проверяют каждые 200 сообщений. При FloodWait — `cancellable_floodwait_sleep` тикает посекундно. При срабатывании — сохраняют текущий батч и бросают `ExportCancelled` — данные не теряются.
 
-`_make_cancel_checker` пишет heartbeat (`worker:heartbeat:{task_id}`) пиггибэком на cancel-poll.
+`_make_cancel_checker` пишет heartbeat (`worker:heartbeat:{task_id}`) пиггибэком на cancel-poll. Если Java удалила задачу из очереди, отмена подтверждается сразу; если worker уже забрал её, он завершает текущий шаг, помечает задачу terminal, условно очищает только свои Redis-маркеры и публикует `export.cancelled`. Чат до этого видит «отмена запрошена».
+
+Для ручных экспортов progress tracker редактирует сохранённое `queue_msg:{task_id}` и сохраняет локализованную inline-кнопку отмены при обновлении очереди и прогресса. Heartbeat продлевает TTL ссылки на сообщение.
 
 ### Heartbeat (observability, не kill)
 

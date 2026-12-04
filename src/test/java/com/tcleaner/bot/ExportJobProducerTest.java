@@ -147,7 +147,9 @@ class ExportJobProducerTest {
             when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString())).thenReturn(1L);
             jobProducer.cancelExport(userId);
 
-            verify(redis).execute(any(RedisScript.class), eq(List.of("active_export:" + userId, "cancel_export:" + taskId)), eq(taskId), eq("3600"));
+            verify(redis).execute(any(RedisScript.class), eq(List.of("active_export:" + userId,
+                    "cancel_export:" + taskId, "job:completed:" + taskId, "job:failed:" + taskId)),
+                    eq(taskId), eq("3600"));
         }
 
         @Test
@@ -202,7 +204,8 @@ class ExportJobProducerTest {
             when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString())).thenReturn(1L);
             assertTrue(jobProducer.cancelExportIfCurrent(9L, "export_abc"));
 
-            verify(redis).execute(any(RedisScript.class), eq(List.of("active_export:9", "cancel_export:export_abc")), eq("export_abc"), eq("3600"));
+            verify(redis).execute(any(RedisScript.class), eq(List.of("active_export:9", "cancel_export:export_abc",
+                    "job:completed:export_abc", "job:failed:export_abc")), eq("export_abc"), eq("3600"));
             verify(redis, never()).delete("active_export:9");
         }
     }
@@ -476,16 +479,37 @@ class ExportJobProducerTest {
         }
 
         @Test
-        @DisplayName("cancelExport с publisher: publishStats вызывается с типом EXPORT_CANCELLED")
+        @DisplayName("cancel queued task publishes terminal cancellation event")
         void cancelExportPublishesStats() {
             String taskId = "export_stat_test";
             when(valueOps.get("active_export:100")).thenReturn(taskId);
-            when(valueOps.get("job_json:" + taskId)).thenReturn(null);
+            String payload = "{\"task_id\":\"" + taskId + "\"}";
+            when(valueOps.get("job_json:" + taskId)).thenReturn(payload);
+            when(valueOps.get("job_queue:" + taskId)).thenReturn("telegram_export");
+            when(listOps.remove("telegram_export", 1L, payload)).thenReturn(1L);
 
             when(redis.execute(any(RedisScript.class), anyList(), eq(taskId), eq("3600"))).thenReturn(1L);
             producerWithPublisher.cancelExport(100L);
 
-            verify(publisherMock).publish(any());
+            verify(publisherMock).publish(argThat(payloadEvent ->
+                    payloadEvent.getType() == com.tcleaner.dashboard.events.StatsEventType.EXPORT_CANCELLED
+                            && taskId.equals(payloadEvent.getTaskId())));
+        }
+
+        @Test
+        @DisplayName("cancel claimed task does not publish terminal event before worker stops")
+        void cancelClaimedTaskWaitsForWorkerEvent() {
+            String taskId = "export_claimed_test";
+            String payload = "{\"task_id\":\"" + taskId + "\"}";
+            when(valueOps.get("active_export:102")).thenReturn(taskId);
+            when(valueOps.get("job_json:" + taskId)).thenReturn(payload);
+            when(valueOps.get("job_queue:" + taskId)).thenReturn("telegram_export");
+            when(listOps.remove("telegram_export", 1L, payload)).thenReturn(0L);
+            when(redis.execute(any(RedisScript.class), anyList(), eq(taskId), eq("3600"))).thenReturn(1L);
+
+            producerWithPublisher.cancelExport(102L);
+
+            verify(publisherMock, never()).publish(any());
         }
 
         @Test
@@ -512,6 +536,16 @@ class ExportJobProducerTest {
     @Nested
     @DisplayName("Вспомогательные методы")
     class UtilityTests {
+
+        @Test
+        @DisplayName("queue message ref is stored only while task owns the active marker")
+        void queueMessageRefIsBoundToCurrentTask() {
+            when(redis.execute(any(RedisScript.class),
+                    eq(List.of("active_export:9", "queue_msg:export_abc")),
+                    eq("export_abc"), eq("123:45"), eq("7200"))).thenReturn(1L);
+
+            assertTrue(jobProducer.storeQueueMsgIdIfCurrent(9L, "export_abc", 123L, 45));
+        }
 
         @Test
         @DisplayName("getQueueLength: null sizes → 0")

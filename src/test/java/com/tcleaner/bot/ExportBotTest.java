@@ -9,6 +9,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.support.ReloadableResourceBundleMessageSource;
 import org.telegram.telegrambots.meta.api.objects.CallbackQuery;
@@ -73,10 +74,13 @@ class ExportBotTest {
                 .thenReturn("export_test_id");
         when(jobProducerMock.enqueue(anyLong(), anyLong(), any(String.class), any(), any(String.class), any(String.class)))
                 .thenReturn("export_test_id");
+        when(jobProducerMock.enqueue(anyLong(), anyLong(), any(String.class), any(), any(), any(), anyString()))
+                .thenReturn("export_test_id");
         when(jobProducerMock.isLikelyCached(any())).thenReturn(false);
         when(jobProducerMock.getQueueLength()).thenReturn(0L);
         when(jobProducerMock.hasActiveProcessingJob()).thenReturn(false);
         when(messengerMock.sendWithKeyboardGetId(anyLong(), anyString(), any())).thenReturn(42);
+        when(messengerMock.sendGetId(anyLong(), anyString())).thenReturn(43);
         when(messengerMock.getChatInfo(anyString())).thenAnswer(invocation -> {
             String identifier = invocation.getArgument(0, String.class);
             return chatInfo("supergroup", stripAt(identifier), "Test Chat");
@@ -176,7 +180,7 @@ class ExportBotTest {
                     eq(123L),
                     contains("Чат:"),
                     any(InlineKeyboardMarkup.class));
-            verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any());
+            verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString());
         }
 
         @Test
@@ -247,9 +251,12 @@ class ExportBotTest {
             bot.consume(createTextMessageUpdate(123L, "@my_channel"));
             bot.consume(createCallbackUpdate(123L, ExportBot.CB_EXPORT_ALL));
 
-            verify(jobProducerMock).enqueue(123L, 123L, "my_channel", null, null, null);
+            verify(jobProducerMock).enqueue(123L, 123L, "my_channel", null, null, null, "❌ Отменить экспорт");
+            ArgumentCaptor<InlineKeyboardMarkup> keyboard = ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
             verify(messengerMock).editMessage(
-                    eq(123L), anyInt(), contains("Задача принята"), any(InlineKeyboardMarkup.class));
+                    eq(123L), anyInt(), contains("Задача принята"), keyboard.capture());
+            assertThat(keyboard.getValue().getKeyboard().get(0).get(0).getCallbackData())
+                    .isEqualTo(ExportBot.CB_CANCEL_EXPORT + ":export_test_id");
         }
 
         @Test
@@ -292,7 +299,8 @@ class ExportBotTest {
             bot.consume(createCallbackUpdate(123L, ExportBot.CB_TO_TODAY));
 
             verify(jobProducerMock).enqueue(
-                    eq(123L), eq(123L), eq("my_channel"), isNull(), contains("2024-01-01"), isNull());
+                    eq(123L), eq(123L), eq("my_channel"), isNull(), contains("2024-01-01"), isNull(),
+                    eq("❌ Отменить экспорт"));
         }
 
         @Test
@@ -305,8 +313,8 @@ class ExportBotTest {
             verify(jobProducerMock).cancelExportIfCurrent(123L, "export_test_id");
             verify(jobProducerMock, never()).getActiveExport(123L);
             verify(jobProducerMock, never()).cancelExport(anyLong());
-            verify(messengerMock).editMessage(
-                    eq(123L), anyInt(), contains("отменён"), isNull());
+            verify(messengerMock).editMessageWithoutKeyboard(
+                    eq(123L), anyInt(), contains("Запрос на отмену"));
         }
 
         @Test
@@ -329,8 +337,8 @@ class ExportBotTest {
 
             verify(jobProducerMock).cancelExportIfCurrent(123L, "export_old_id");
             verify(jobProducerMock, never()).cancelExport(anyLong());
-            verify(messengerMock).editMessage(
-                    eq(123L), anyInt(), contains("активн"), isNull());
+            verify(messengerMock).editMessageWithoutKeyboard(
+                    eq(123L), anyInt(), contains("активн"));
         }
 
         @Test
@@ -339,7 +347,7 @@ class ExportBotTest {
             bot.consume(createTextMessageUpdate(123L, "@my_channel"));
             bot.consume(createCallbackUpdate(123L, -100999888777L, "supergroup", ExportBot.CB_EXPORT_ALL));
 
-            verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any());
+            verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString());
             verify(messengerMock).answerCallback(anyString());
         }
 
@@ -348,7 +356,7 @@ class ExportBotTest {
         void staleDateRangeCallbackIgnoredWhenIdle() {
             bot.consume(createCallbackUpdate(123L, ExportBot.CB_DATE_RANGE));
 
-            verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any());
+            verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString());
             verify(messengerMock).send(eq(123L), contains("истекла"));
         }
 
@@ -366,7 +374,7 @@ class ExportBotTest {
             bot.consume(update);
 
             verify(messengerMock).answerCallback("cb_nomsg");
-            verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any());
+            verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString());
         }
 
         @Test
@@ -374,7 +382,7 @@ class ExportBotTest {
         void privateCallbackStillProcessed() {
             bot.consume(createTextMessageUpdate(123L, "@my_channel"));
             bot.consume(createCallbackUpdate(123L, ExportBot.CB_EXPORT_ALL));
-            verify(jobProducerMock).enqueue(123L, 123L, "my_channel", null, null, null);
+            verify(jobProducerMock).enqueue(123L, 123L, "my_channel", null, null, null, "❌ Отменить экспорт");
         }
     }
 
@@ -392,7 +400,7 @@ class ExportBotTest {
 
             verify(jobProducerMock).enqueue(
                     eq(123L), eq(123L), eq("my_channel"),
-                    isNull(), contains("2024-01-01"), contains("2024-12-31"));
+                    isNull(), contains("2024-01-01"), contains("2024-12-31"), eq("❌ Отменить экспорт"));
         }
 
         @Test
@@ -436,11 +444,14 @@ class ExportBotTest {
         @DisplayName("/cancel отменяет активный экспорт")
         void testCancelActive() {
             when(jobProducerMock.getActiveExport(123L)).thenReturn("export_xyz");
+            when(jobProducerMock.cancelExportIfCurrent(123L, "export_xyz")).thenReturn(true);
 
             bot.consume(createTextMessageUpdate(123L, "/cancel"));
 
-            verify(jobProducerMock).cancelExport(123L);
-            verify(messengerMock).send(eq(123L), contains("отменён"));
+            verify(jobProducerMock).cancelExportIfCurrent(123L, "export_xyz");
+            verify(jobProducerMock, never()).cancelExport(123L);
+            verify(messengerMock).sendGetId(eq(123L), contains("Запрос на отмену"));
+            verify(jobProducerMock).storeQueueMsgIdIfCurrent(123L, "export_xyz", 123L, 43);
         }
 
         @Test
@@ -460,7 +471,7 @@ class ExportBotTest {
             bot.consume(createTextMessageUpdate(123L, "@my_channel"));
 
             verify(messengerMock).send(eq(123L), contains("уже есть активный экспорт"));
-            verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any());
+            verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString());
         }
 
         @Test
@@ -656,7 +667,7 @@ class ExportBotTest {
             bot.consume(createCallbackUpdate(123L, ExportBot.CB_EXPORT_ALL));
 
             verify(jobProducerMock).enqueue(eq(123L), eq(123L), eq("public_channel"),
-                    eq(148220), isNull(), isNull());
+                    eq(148220), isNull(), isNull(), eq("❌ Отменить экспорт"));
         }
 
         @Test
@@ -666,7 +677,7 @@ class ExportBotTest {
             bot.consume(createCallbackUpdate(123L, ExportBot.CB_EXPORT_ALL));
 
             verify(jobProducerMock).enqueue(eq(123L), eq(123L), eq("public_channel"),
-                    isNull(), isNull(), isNull());
+                    isNull(), isNull(), isNull(), eq("❌ Отменить экспорт"));
         }
     }
 
@@ -868,7 +879,7 @@ class ExportBotTest {
             bot.consume(createCallbackUpdate(50L, ExportBot.CB_EXPORT_ALL));
 
             verify(messengerMock).send(eq(50L), anyString());
-            verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any());
+            verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString());
         }
 
         @Test
@@ -883,13 +894,13 @@ class ExportBotTest {
 
             // Оба пути блокированы → enqueue ни разу не вызван
             verify(messengerMock, org.mockito.Mockito.atLeastOnce()).send(eq(51L), anyString());
-            verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any());
+            verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString());
         }
 
         @Test
         @DisplayName("enqueue бросает IllegalStateException: сообщение о дублировании")
         void enqueueIllegalStateNotifiesUser() {
-            when(jobProducerMock.enqueue(anyLong(), anyLong(), anyString(), any(), any(), any()))
+            when(jobProducerMock.enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString()))
                     .thenThrow(new IllegalStateException("duplicate"));
 
             bot.consume(createTextMessageUpdate(52L, "@chan"));
@@ -901,7 +912,7 @@ class ExportBotTest {
         @Test
         @DisplayName("enqueue бросает RuntimeException: сообщение об ошибке очереди")
         void enqueueRuntimeExceptionNotifiesUser() {
-            when(jobProducerMock.enqueue(anyLong(), anyLong(), anyString(), any(), any(), any()))
+            when(jobProducerMock.enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString()))
                     .thenThrow(new RuntimeException("redis down"));
 
             bot.consume(createTextMessageUpdate(53L, "@chan"));

@@ -227,18 +227,18 @@ class TestControlRedisExceptionTolerance:
 
     @pytest.mark.asyncio
     async def test_clear_active_export_redis_failure_silent(self, worker):
-        worker.control_redis.delete = AsyncMock(side_effect=RuntimeError("boom"))
-        await worker.clear_active_export(user_id=42)
+        worker.control_redis.eval = AsyncMock(side_effect=RuntimeError("boom"))
+        await worker.clear_active_export(user_id=42, expected_task_id="task1")
 
     @pytest.mark.asyncio
     async def test_set_active_processing_job_redis_failure_silent(self, worker):
-        worker.control_redis.set = AsyncMock(side_effect=RuntimeError("boom"))
+        worker.control_redis.eval = AsyncMock(side_effect=RuntimeError("boom"))
         await worker.set_active_processing_job("task1")
 
     @pytest.mark.asyncio
     async def test_clear_active_processing_job_redis_failure_silent(self, worker):
-        worker.control_redis.delete = AsyncMock(side_effect=RuntimeError("boom"))
-        await worker.clear_active_processing_job()
+        worker.control_redis.eval = AsyncMock(side_effect=RuntimeError("boom"))
+        await worker.clear_active_processing_job("task1")
 
     @pytest.mark.asyncio
     async def test_is_cancelled_redis_failure_returns_false(self, worker):

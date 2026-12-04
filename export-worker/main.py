@@ -75,7 +75,6 @@ class ExportWorker:
             return False
 
         logger.info(f"🛑 Export {job.task_id} cancelled by user")
-        await self.clear_active_export(job.user_id)
         return True
 
     # Maximum messages buffered in RAM before writing to cache.
@@ -176,7 +175,6 @@ class ExportWorker:
         logger.info(
             f"🛑 Export {job.task_id} отменён (после counting, перед get_messages_count)"
         )
-        await self.clear_active_export(job.user_id)
         return True
 
     # TTL = 2×порог: один пропущенный heartbeat не ломает observability.
@@ -193,7 +191,7 @@ class ExportWorker:
         # Extend active_processing_job синхронно с heartbeat — пока worker
         # активно работает, scheduler видит "занят". При FloodWait/зависании
         # heartbeat не вызывается, ключ протухает (~180с), scheduler разблокируется.
-        await self._redis_ops.safe_set(
+        await self._redis_ops.safe_set_if_absent_or_same(
             RedisKeys.ACTIVE_PROCESSING_JOB, task_id,
             ex=self._ACTIVE_PROCESSING_JOB_TTL_SECONDS,
             on_error_level="debug",
@@ -207,6 +205,7 @@ class ExportWorker:
             ex=settings.JOB_TIMEOUT,
             on_error_level="debug",
         )
+        await self._redis_ops.safe_expire(f"queue_msg:{task_id}", 24 * 60 * 60)
 
     async def clear_heartbeat(self, task_id: str) -> None:
         await self._redis_ops.safe_delete(
@@ -222,8 +221,10 @@ class ExportWorker:
             return await self.is_cancelled(task_id)
         return _check
 
-    async def clear_active_export(self, user_id: int) -> None:
-        await self._redis_ops.safe_delete(RedisKeys.active_export(user_id))
+    async def clear_active_export(self, user_id: int, expected_task_id: str) -> None:
+        await self._redis_ops.safe_delete_if_value(
+            RedisKeys.active_export(user_id), expected_task_id
+        )
 
     # TTL active_processing_job привязан к heartbeat TTL (120с) с запасом — если
     # worker завис в FloodWait sleep, cancel-poll не вызывается, heartbeat не
@@ -233,21 +234,61 @@ class ExportWorker:
     _ACTIVE_PROCESSING_JOB_TTL_SECONDS: int = 180
 
     async def set_active_processing_job(self, task_id: str) -> None:
-        await self._redis_ops.safe_set(
+        await self._redis_ops.safe_set_if_absent_or_same(
             RedisKeys.ACTIVE_PROCESSING_JOB, task_id,
             ex=self._ACTIVE_PROCESSING_JOB_TTL_SECONDS,
         )
 
-    async def clear_active_processing_job(self) -> None:
-        await self._redis_ops.safe_delete(RedisKeys.ACTIVE_PROCESSING_JOB)
+    async def clear_active_processing_job(self, expected_task_id: str) -> None:
+        await self._redis_ops.safe_delete_if_value(
+            RedisKeys.ACTIVE_PROCESSING_JOB, expected_task_id
+        )
 
-    def _create_tracker(self, job: ExportRequest,
-                        topic_name: Optional[str] = None) -> Optional[ProgressTracker]:
+    async def _create_tracker(self, job: ExportRequest,
+                              topic_name: Optional[str] = None) -> Optional[ProgressTracker]:
         if job.user_chat_id and self.java_client:
+            message_id = await self._get_queue_message_id(job)
             return self.java_client.create_progress_tracker(
-                job.user_chat_id, job.task_id, topic_name=topic_name
+                job.user_chat_id, job.task_id, topic_name=topic_name,
+                progress_message_id=message_id,
+                cancel_button_text=job.cancel_button_text,
+                cancelled_fn=lambda: self.is_cancelled(job.task_id),
             )
         return None
+
+    async def _get_queue_message_id(self, job: ExportRequest) -> Optional[int]:
+        if not self.control_redis:
+            return None
+        # Java stores the message id just after enqueue; allow that short write race
+        # to settle before the worker falls back to sending a second progress message.
+        for attempt in range(10):
+            try:
+                raw = await self.control_redis.get(f"queue_msg:{job.task_id}")
+                if raw:
+                    chat_id, message_id = raw.split(":", 1)
+                    if int(chat_id) != job.user_chat_id:
+                        return None
+                    return int(message_id)
+            except (ValueError, AttributeError, TypeError):
+                logger.warning("Некорректная queue_msg-ссылка для task_id=%s", job.task_id)
+                return None
+            except Exception as exc:
+                logger.debug("Не удалось прочитать queue_msg для task_id=%s: %s", job.task_id, exc)
+            if attempt < 9:
+                await asyncio.sleep(0.1)
+        return None
+
+    async def _persist_tracker_message(self, job: ExportRequest, tracker: Optional[ProgressTracker]) -> None:
+        if not self.control_redis or not job.user_chat_id or not tracker or not tracker.message_id:
+            return
+        try:
+            await self.control_redis.set(
+                f"queue_msg:{job.task_id}",
+                f"{job.user_chat_id}:{tracker.message_id}",
+                ex=24 * 60 * 60,
+            )
+        except Exception as exc:
+            logger.debug("Не удалось сохранить progress message для task_id=%s: %s", job.task_id, exc)
 
     # psutil-снимок имеет TTL: log_memory_usage вызывается 4× за job
     # (START/DONE/FAILED/ERROR), а psutil.virtual_memory() + cpu_percent — sync
@@ -273,9 +314,24 @@ class ExportWorker:
             logger.warning(f"Could not get resource stats: {e}")
 
     async def _cleanup_job(self, job: ExportRequest) -> None:
-        await self.clear_active_export(job.user_id)
-        await self.clear_active_processing_job()
+        await self.clear_active_export(job.user_id, job.task_id)
+        await self.clear_active_processing_job(job.task_id)
         await self.clear_heartbeat(job.task_id)
+
+    async def _finalize_cancelled_job(self, job: ExportRequest) -> None:
+        """Finalize all cancellation paths, then publish the terminal bot event."""
+        try:
+            await self.queue_consumer.mark_job_completed(job.task_id)
+        except Exception as mark_err:
+            logger.warning("Failed to mark cancelled job %s completed: %s", job.task_id, mark_err)
+        try:
+            await self._cleanup_job(job)
+        except Exception as cleanup_err:
+            logger.warning("Cleanup failed for cancelled %s: %s", job.task_id, cleanup_err)
+        try:
+            await self.queue_consumer.publish_cancelled_event(job.task_id, job.user_id)
+        except Exception as event_err:
+            logger.warning("Failed to publish cancelled event for %s: %s", job.task_id, event_err)
 
     async def _alert_admin_session_invalid(self) -> None:
         """Уведомляет администратора о невалидной MTProto-сессии напрямую через
@@ -311,14 +367,14 @@ class ExportWorker:
         # OOM-рестарта воркер восстанавливает задачу из staging — без обновления ключ
         # может истечь и /cancel вернёт "Нет активного экспорта".
         if job.user_id:
-            await self._redis_ops.safe_set(
-                RedisKeys.active_export(job.user_id), job.task_id, ex=3600
+            await self._redis_ops.safe_set_if_absent_or_same(
+                RedisKeys.active_export(job.user_id), job.task_id, ex=3600,
+                blocked_by_key=f"cancel_export:{job.task_id}",
             )
 
         if await self.is_cancelled(job.task_id):
             logger.info(f"🛑 Job {job.task_id} отменена до начала обработки")
-            await self.queue_consumer.mark_job_completed(job.task_id)
-            await self._cleanup_job(job)
+            await self._finalize_cancelled_job(job)
             return True
         return False
 
@@ -508,28 +564,25 @@ class ExportWorker:
         if messages_for_send is None and cache_was_tried:
             if await self.is_cancelled(job.task_id):
                 logger.info(f"🛑 Job {job.task_id} отменена после cache path")
-                await self.queue_consumer.mark_job_completed(job.task_id)
-                await self._cleanup_job(job)
+                await self._finalize_cancelled_job(job)
                 return None
 
         # Fallback: кэш отключён или cache path завершился с ошибкой (не отменой)
         if messages_for_send is None:
             if await self.is_cancelled(job.task_id):
                 logger.info(f"🛑 Job {job.task_id} отменена перед fallback")
-                await self.queue_consumer.mark_job_completed(job.task_id)
-                await self._cleanup_job(job)
+                await self._finalize_cancelled_job(job)
                 return None
             fallback_result = await self._fetch_all_messages(job, topic_name)
             if fallback_result is None:
                 # _fetch_all_messages возвращает None при отмене (после counting /
-                # mid-stream). Отмена уже зачистила active_export, но финализацию
+                # mid-stream). Финализацию
                 # очереди/staging делаем здесь — иначе `job:processing`, `staging:*`
                 # и payload в staging-list остаются висеть до JOB_MARKER_TTL,
                 # и recover_staging_jobs на рестарте вернёт отменённый job в очередь.
                 if await self.is_cancelled(job.task_id):
                     logger.info(f"🛑 Job {job.task_id} отменена внутри fallback fetch")
-                await self.queue_consumer.mark_job_completed(job.task_id)
-                await self._cleanup_job(job)
+                await self._finalize_cancelled_job(job)
                 return None
             msg_count, messages_for_send = fallback_result
             self._mark_direct_cache_eligible_if_context_ready(msg_count)
@@ -539,8 +592,7 @@ class ExportWorker:
         # Финальная проверка отмены перед отправкой в Java
         if await self.is_cancelled(job.task_id):
             logger.info(f"🛑 Job {job.task_id} отменена перед отправкой результата")
-            await self.queue_consumer.mark_job_completed(job.task_id)
-            await self._cleanup_job(job)
+            await self._finalize_cancelled_job(job)
             return None
 
         return msg_count, messages_for_send
@@ -778,18 +830,7 @@ class ExportWorker:
                 f"🛑 Job {job.task_id} cancelled during Telegram fetch — "
                 f"cleanly finalizing"
             )
-            try:
-                await self.queue_consumer.mark_job_completed(job.task_id)
-            except Exception as mark_err:
-                logger.warning(
-                    f"Failed to mark cancelled job {job.task_id} completed: {mark_err}"
-                )
-            try:
-                await self._cleanup_job(job)
-            except Exception as cleanup_err:
-                logger.warning(
-                    f"Cleanup failed for cancelled {job.task_id}: {cleanup_err}"
-                )
+            await self._finalize_cancelled_job(job)
             return True
 
         except Exception as e:
@@ -846,13 +887,13 @@ class ExportWorker:
                 f"  Cache HIT (полный) для чата {job.chat_id} "
                 f"[{from_date_str} - {to_date_str}]: {count} сообщений"
             )
-            tracker = self._create_tracker(job, topic_name)
+            tracker = await self._create_tracker(job, topic_name)
             if tracker:
                 await tracker.start(count)
+                await self._persist_tracker_message(job, tracker)
 
             if await self.is_cancelled(job.task_id):
                 logger.info(f"🛑 Export {job.task_id} отменён (перед finalize, date cache HIT)")
-                await self.clear_active_export(job.user_id)
                 return None
 
             if tracker:
@@ -876,9 +917,10 @@ class ExportWorker:
             f"  Cache MISS (частичный) для чата {job.chat_id}: missing={missing}"
         )
 
-        tracker = self._create_tracker(job, topic_name)
+        tracker = await self._create_tracker(job, topic_name)
         if tracker:
             await tracker.start()
+            await self._persist_tracker_message(job, tracker)
 
         # Получаем total для прогресса (запрашиваем у Telegram для всего диапазона)
         from_dt = datetime.fromisoformat(from_date_str + "T00:00:00+00:00")
@@ -952,7 +994,6 @@ class ExportWorker:
 
         if await self.is_cancelled(job.task_id):
             logger.info(f"🛑 Export {job.task_id} отменён (перед finalize, date cache MISS)")
-            await self.clear_active_export(job.user_id)
             return None
 
         if tracker:
@@ -1000,9 +1041,10 @@ class ExportWorker:
         )
 
         # Прогресс-трекер
-        tracker = self._create_tracker(job, topic_name)
+        tracker = await self._create_tracker(job, topic_name)
         if tracker:
             await tracker.start()
+            await self._persist_tracker_message(job, tracker)
 
         # Получаем total для прогресс-репортинга
         if tracker:
@@ -1150,7 +1192,6 @@ class ExportWorker:
         # Проверяем отмену ДО finalize — иначе спамит 100% при каждом рестарте
         if await self.is_cancelled(job.task_id):
             logger.info(f"🛑 Export {job.task_id} отменён (перед finalize)")
-            await self.clear_active_export(job.user_id)
             return None
 
         if tracker:
@@ -1204,9 +1245,10 @@ class ExportWorker:
         # Раньше total брали ДО start() ради одного API call, но это создавало
         # длинное окно тишины: worker уходил в count-запрос (возможный FloodWait 20с)
         # не отправив пользователю ни одного сообщения.
-        tracker = self._create_tracker(job, topic_name)
+        tracker = await self._create_tracker(job, topic_name)
         if tracker:
             await tracker.start()
+            await self._persist_tracker_message(job, tracker)
             await tracker.counting()
 
         if await self._bail_if_cancelled_after_counting(job):
@@ -1258,7 +1300,6 @@ class ExportWorker:
                     nocache_messages.append(message)
                     if count % self._CACHE_BATCH_SIZE == 0:
                         if await self.is_cancelled(job.task_id):
-                            await self.clear_active_export(job.user_id)
                             return None
 
                 if tracker:
@@ -1344,7 +1385,7 @@ class ExportWorker:
     # Telegram API throttles ~30 req/sec/bot — без лимита 100+ pending jobs дают 429.
     _NOTIFY_MAX_CONCURRENCY: int = 10
 
-    async def _update_all_queue_positions(self, current_task_id: str) -> None:
+    async def _update_all_queue_positions(self, current_job: ExportRequest | str) -> None:
         if not self.control_redis or not self.java_client or not self.queue_consumer:
             return
         try:
@@ -1354,14 +1395,14 @@ class ExportWorker:
 
             semaphore = asyncio.Semaphore(self._NOTIFY_MAX_CONCURRENCY)
 
-            async def _notify_bounded(task_id: str, position: int) -> None:
+            async def _notify_bounded(job: ExportRequest, position: int) -> None:
                 async with semaphore:
-                    await self._notify_queue_position(task_id, position, total)
+                    await self._notify_queue_position(job, position, total)
 
             results = await asyncio.gather(
-                _notify_bounded(current_task_id, 0),
+                _notify_bounded(current_job, 0),
                 *[
-                    _notify_bounded(job.task_id, i + 1)
+                    _notify_bounded(job, i + 1)
                     for i, job in enumerate(pending)
                 ],
                 return_exceptions=True,
@@ -1377,11 +1418,14 @@ class ExportWorker:
             logger.warning(f"Could not update queue positions: {e}")
 
     async def _notify_queue_position(
-        self, task_id: str, position: int, total: int
+        self, job: ExportRequest | str, position: int, total: int
     ) -> None:
         if not self.control_redis or not self.java_client:
             return
 
+        task_id = job.task_id if isinstance(job, ExportRequest) else job
+        if isinstance(job, ExportRequest) and await self.is_cancelled(task_id):
+            return
         raw_value = await self.control_redis.get(f"queue_msg:{task_id}")
         if not raw_value:
             return
@@ -1394,7 +1438,15 @@ class ExportWorker:
             logger.warning(f"Skipping malformed queue message metadata for task {task_id}")
             return
 
-        await self.java_client.update_queue_position(user_chat_id, msg_id, position, total)
+        if isinstance(job, ExportRequest):
+            await self.java_client.update_queue_position(
+                user_chat_id, msg_id, position, total,
+                task_id=job.task_id,
+                cancel_button_text=job.cancel_button_text,
+            )
+        else:
+            # Keep the helper convenient for existing callers that only have a task id.
+            await self.java_client.update_queue_position(user_chat_id, msg_id, position, total)
 
     async def run(self):
         if not await self.initialize():
@@ -1417,7 +1469,7 @@ class ExportWorker:
                     job = await self.queue_consumer.get_job()
 
                     if job:
-                        await self._update_all_queue_positions(job.task_id)
+                        await self._update_all_queue_positions(job)
                         await self.process_job(job)
                     else:
                         # No job - should not happen with BLPOP timeout=0

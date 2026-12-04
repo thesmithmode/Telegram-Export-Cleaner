@@ -10,6 +10,7 @@ import org.telegram.telegrambots.meta.api.methods.send.SendMessage;
 import org.telegram.telegrambots.meta.api.methods.commands.SetMyCommands;
 import org.telegram.telegrambots.meta.api.methods.groupadministration.GetChat;
 import org.telegram.telegrambots.meta.api.methods.updatingmessages.EditMessageText;
+import org.telegram.telegrambots.meta.api.methods.updatingmessages.EditMessageReplyMarkup;
 import org.telegram.telegrambots.meta.api.objects.chat.ChatFullInfo;
 import org.telegram.telegrambots.meta.api.objects.commands.BotCommand;
 import org.telegram.telegrambots.meta.api.objects.message.Message;
@@ -69,6 +70,12 @@ public class BotMessenger {
         }
     }
 
+    public int sendGetId(long chatId, String text) {
+        Message sent = executeQuietly(buildMessage(chatId, text).build(),
+                "Не удалось отправить сообщение в чат " + chatId, true);
+        return sent != null ? sent.getMessageId() : 0;
+    }
+
     /**
      * В отличие от {@link #send(long, String)} возвращает статус доставки,
      * чтобы вызывающий мог отдать пользователю 503 / ретрай вместо fire-and-forget.
@@ -117,6 +124,21 @@ public class BotMessenger {
         // debug-уровень, не засорять error-log.
         executeQuietly(builder.build(),
                 "Не удалось отредактировать сообщение " + messageId + " в чате " + chatId, false);
+    }
+
+    public void editMessageWithoutKeyboard(long chatId, int messageId, String text) {
+        editMessage(chatId, messageId, text,
+                InlineKeyboardMarkup.builder().keyboard(List.of()).build());
+    }
+
+    public void removeInlineKeyboard(long chatId, int messageId) {
+        EditMessageReplyMarkup method = EditMessageReplyMarkup.builder()
+                .chatId(String.valueOf(chatId))
+                .messageId(messageId)
+                .replyMarkup(InlineKeyboardMarkup.builder().keyboard(List.of()).build())
+                .build();
+        executeQuietly(method,
+                "Не удалось убрать клавиатуру у сообщения " + messageId + " в чате " + chatId, false);
     }
 
     public void answerCallback(String callbackQueryId) {

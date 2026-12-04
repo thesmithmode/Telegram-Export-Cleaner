@@ -57,6 +57,7 @@ class ExportRequest(BaseModel):
     to_date: Optional[str] = Field(None, description="ISO date filter (YYYY-MM-DD, YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM:SS)")
     keywords: Optional[str] = Field(None, max_length=4096, description="Comma-separated keywords to include")
     exclude_keywords: Optional[str] = Field(None, max_length=4096, description="Comma-separated keywords to exclude")
+    cancel_button_text: Optional[str] = Field(None, max_length=64, description="Localized cancel button label for bot exports")
     source: Optional[Literal["bot", "api", "subscription"]] = Field(
         default="bot", description="Request source: bot/api/subscription"
     )

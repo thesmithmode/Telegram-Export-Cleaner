@@ -2,10 +2,12 @@ package com.tcleaner.dashboard.events;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.tcleaner.bot.BotExportStatusNotifier;
 import com.tcleaner.dashboard.service.ingestion.ExportEventIngestionService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.data.domain.Range;
@@ -45,6 +47,7 @@ public class StatsStreamConsumer implements StreamListener<String, MapRecord<Str
     private final StringRedisTemplate redis;
     private final StatsStreamProperties props;
     private final ObjectProvider<ExportEventIngestionService> ingestionServiceProvider;
+    private final ObjectProvider<BotExportStatusNotifier> botStatusNotifierProvider;
     private final TaskScheduler retryScheduler;
     private final AtomicBoolean recoveryScheduled = new AtomicBoolean(false);
     private final Set<String> scheduledRecordRetries = ConcurrentHashMap.newKeySet();
@@ -56,10 +59,23 @@ public class StatsStreamConsumer implements StreamListener<String, MapRecord<Str
             ObjectProvider<ExportEventIngestionService> ingestionServiceProvider,
             TaskScheduler retryScheduler
     ) {
+        this(objectMapper, redis, props, ingestionServiceProvider, null, retryScheduler);
+    }
+
+    @Autowired
+    public StatsStreamConsumer(
+            ObjectMapper objectMapper,
+            StringRedisTemplate redis,
+            StatsStreamProperties props,
+            ObjectProvider<ExportEventIngestionService> ingestionServiceProvider,
+            ObjectProvider<BotExportStatusNotifier> botStatusNotifierProvider,
+            TaskScheduler retryScheduler
+    ) {
         this.objectMapper = objectMapper;
         this.redis = redis;
         this.props = props;
         this.ingestionServiceProvider = ingestionServiceProvider;
+        this.botStatusNotifierProvider = botStatusNotifierProvider;
         this.retryScheduler = retryScheduler;
     }
 
@@ -269,6 +285,17 @@ public class StatsStreamConsumer implements StreamListener<String, MapRecord<Str
     }
 
     void handle(StatsEventPayload payload) {
+        BotExportStatusNotifier notifier = botStatusNotifierProvider == null
+                ? null : botStatusNotifierProvider.getIfAvailable();
+        if (notifier != null) {
+            try {
+                notifier.handle(payload);
+            } catch (Exception ex) {
+                // Telegram status updates are best-effort and must not block stats ingestion.
+                log.warn("Не удалось обновить сообщение экспорта task_id={}: {}",
+                        payload.getTaskId(), ex.getMessage());
+            }
+        }
         ExportEventIngestionService service = ingestionServiceProvider.getIfAvailable();
         if (service != null) {
             service.ingest(payload);
