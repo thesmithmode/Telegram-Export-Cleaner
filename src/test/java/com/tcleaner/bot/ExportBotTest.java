@@ -38,6 +38,7 @@ import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -58,6 +59,10 @@ class ExportBotTest {
     void setUp() {
         jobProducerMock = mock(ExportJobProducer.class);
         messengerMock = mock(BotMessenger.class);
+        doAnswer(invocation -> {
+            invocation.getArgument(1, Runnable.class).run();
+            return null;
+        }).when(messengerMock).withTaskMessageLock(anyString(), any(Runnable.class));
         userUpserterMock = mock(BotUserUpserter.class);
         subscriptionServiceMock = mock(SubscriptionService.class);
         securityGateMock = mock(BotSecurityGate.class);
@@ -461,6 +466,7 @@ class ExportBotTest {
             verify(jobProducerMock).completeCancelRequest(eq(123L), eq("export_xyz"), any());
             verify(jobProducerMock, never()).cancelExport(123L);
             verify(messengerMock).sendGetId(eq(123L), contains("Запрос на отмену"));
+            verify(messengerMock, never()).sendGetId(eq(123L), contains("отменён"));
             verify(jobProducerMock).storeQueueMsgId("export_xyz", 123L, 43);
         }
 
@@ -503,7 +509,7 @@ class ExportBotTest {
             when(jobProducerMock.requestCancelIfCurrent(123L, "export_queued"))
                     .thenReturn(new ExportJobProducer.CancelRequestResult(
                             ExportJobProducer.CancelStatus.REQUESTED, true));
-            when(jobProducerMock.isJobCompleted("export_queued")).thenReturn(true);
+            when(jobProducerMock.isJobCancelled("export_queued")).thenReturn(false, true);
 
             bot.consume(createTextMessageUpdate(123L, "/cancel"));
 
@@ -512,7 +518,7 @@ class ExportBotTest {
             order.verify(messengerMock).editMessageWithoutKeyboard(123L, 77,
                     "⏳ Запрос на отмену экспорта export_queued принят. Подтвержу, когда он остановится.");
             order.verify(jobProducerMock).completeCancelRequest(eq(123L), eq("export_queued"), any());
-            order.verify(jobProducerMock).isJobCompleted("export_queued");
+            order.verify(jobProducerMock).isJobCancelled("export_queued");
             order.verify(messengerMock).editMessageWithoutKeyboard(123L, 77, "✅ Экспорт export_queued отменён.");
         }
 
@@ -523,7 +529,7 @@ class ExportBotTest {
             when(jobProducerMock.requestCancelIfCurrent(123L, "export_queued_fallback"))
                     .thenReturn(new ExportJobProducer.CancelRequestResult(
                             ExportJobProducer.CancelStatus.REQUESTED, true));
-            when(jobProducerMock.isJobCompleted("export_queued_fallback")).thenReturn(true);
+            when(jobProducerMock.isJobCancelled("export_queued_fallback")).thenReturn(false, true);
 
             bot.consume(createTextMessageUpdate(123L, "/cancel"));
 
@@ -540,7 +546,7 @@ class ExportBotTest {
             when(jobProducerMock.requestCancelIfCurrent(123L, "export_queued_no_message"))
                     .thenReturn(new ExportJobProducer.CancelRequestResult(
                             ExportJobProducer.CancelStatus.REQUESTED, true));
-            when(jobProducerMock.isJobCompleted("export_queued_no_message")).thenReturn(true);
+            when(jobProducerMock.isJobCancelled("export_queued_no_message")).thenReturn(false, true);
             when(messengerMock.sendGetId(eq(123L), anyString())).thenReturn(0);
 
             bot.consume(createTextMessageUpdate(123L, "/cancel"));

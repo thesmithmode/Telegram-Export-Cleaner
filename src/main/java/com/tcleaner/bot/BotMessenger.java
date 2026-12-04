@@ -30,6 +30,7 @@ import java.util.List;
 public class BotMessenger {
 
     private static final Logger log = LoggerFactory.getLogger(BotMessenger.class);
+    private static final Object[] TASK_MESSAGE_LOCKS = createTaskMessageLocks();
 
     private final TelegramClient telegramClient;
 
@@ -113,6 +114,11 @@ public class BotMessenger {
     }
 
     public void editMessage(long chatId, int messageId, String text, InlineKeyboardMarkup keyboard) {
+        tryEditMessage(chatId, messageId, text, keyboard);
+    }
+
+    public boolean tryEditMessage(long chatId, int messageId, String text,
+                                  InlineKeyboardMarkup keyboard) {
         EditMessageText.EditMessageTextBuilder<?, ?> builder = EditMessageText.builder()
                 .chatId(String.valueOf(chatId))
                 .messageId(messageId)
@@ -120,15 +126,48 @@ public class BotMessenger {
         if (keyboard != null) {
             builder.replyMarkup(keyboard);
         }
-        // Edit fail обычно "message is not modified" / "message to edit not found" —
-        // debug-уровень, не засорять error-log.
-        executeQuietly(builder.build(),
-                "Не удалось отредактировать сообщение " + messageId + " в чате " + chatId, false);
+        try {
+            telegramClient.execute(builder.build());
+            return true;
+        } catch (TelegramApiException e) {
+            // Telegram reports an idempotent retry of the same terminal text as
+            // an error. It already has the desired contents, so it is success.
+            if (e.getMessage() != null
+                    && e.getMessage().toLowerCase(java.util.Locale.ROOT).contains("message is not modified")) {
+                return true;
+            }
+            log.debug("Не удалось отредактировать сообщение {} в чате {}: {}",
+                    messageId, chatId, e.getMessage());
+            return false;
+        }
     }
 
     public void editMessageWithoutKeyboard(long chatId, int messageId, String text) {
         editMessage(chatId, messageId, text,
                 InlineKeyboardMarkup.builder().keyboard(List.of()).build());
+    }
+
+    public boolean tryEditMessageWithoutKeyboard(long chatId, int messageId, String text) {
+        return tryEditMessage(chatId, messageId, text,
+                InlineKeyboardMarkup.builder().keyboard(List.of()).build());
+    }
+
+    /** Serialize progress and terminal edits for one task without retaining unbounded task keys. */
+    public void withTaskMessageLock(String taskId, Runnable action) {
+        if (taskId == null || taskId.isBlank()) {
+            action.run();
+            return;
+        }
+        Object lock = TASK_MESSAGE_LOCKS[Math.floorMod(taskId.hashCode(), TASK_MESSAGE_LOCKS.length)];
+        synchronized (lock) {
+            action.run();
+        }
+    }
+
+    private static Object[] createTaskMessageLocks() {
+        Object[] locks = new Object[256];
+        java.util.Arrays.setAll(locks, ignored -> new Object());
+        return locks;
     }
 
     public void removeInlineKeyboard(long chatId, int messageId) {

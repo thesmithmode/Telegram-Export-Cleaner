@@ -13,7 +13,9 @@ import java.util.Locale;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -24,10 +26,13 @@ class BotExportStatusNotifierTest {
     void cancellationEditsTaskMessageOnlyAfterTerminalEvent() {
         ExportJobProducer producer = mock(ExportJobProducer.class);
         BotMessenger messenger = mock(BotMessenger.class);
+        runTaskMessageActions(messenger);
         BotUserUpserter userUpserter = mock(BotUserUpserter.class);
         when(producer.getQueueMessageRef("export_1"))
                 .thenReturn(new ExportJobProducer.QueueMessageRef(123L, 77));
         when(userUpserter.resolveLanguage(42L)).thenReturn(BotLanguage.RU);
+        when(messenger.tryEditMessageWithoutKeyboard(123L, 77,
+                "✅ Экспорт export_1 отменён.")).thenReturn(true);
 
         BotExportStatusNotifier notifier = new BotExportStatusNotifier(
                 producer, messenger, new BotI18n(messageSource()), userUpserter);
@@ -37,13 +42,14 @@ class BotExportStatusNotifierTest {
                 .botUserId(42L)
                 .build());
 
-        verify(messenger).editMessageWithoutKeyboard(123L, 77, "✅ Экспорт export_1 отменён.");
+        verify(messenger).tryEditMessageWithoutKeyboard(123L, 77, "✅ Экспорт export_1 отменён.");
     }
 
     @Test
     void completionUpdatesTaskMessageAndRemovesCancelButton() {
         ExportJobProducer producer = mock(ExportJobProducer.class);
         BotMessenger messenger = mock(BotMessenger.class);
+        runTaskMessageActions(messenger);
         BotUserUpserter userUpserter = mock(BotUserUpserter.class);
         when(producer.getQueueMessageRef("export_2"))
                 .thenReturn(new ExportJobProducer.QueueMessageRef(123L, 78));
@@ -51,18 +57,21 @@ class BotExportStatusNotifierTest {
 
         BotExportStatusNotifier notifier = new BotExportStatusNotifier(
                 producer, messenger, new BotI18n(messageSource()), userUpserter);
+        when(messenger.tryEditMessageWithoutKeyboard(123L, 78,
+                "✅ Экспорт export_2 завершён.")).thenReturn(true);
         notifier.handle(StatsEventPayload.builder()
                 .type(StatsEventType.EXPORT_COMPLETED)
                 .taskId("export_2")
                 .build());
 
-        verify(messenger).editMessageWithoutKeyboard(123L, 78, "✅ Экспорт export_2 завершён.");
+        verify(messenger).tryEditMessageWithoutKeyboard(123L, 78, "✅ Экспорт export_2 завершён.");
     }
 
     @Test
     void failureRemovesCancelButtonAndInvalidOrNonterminalEventsAreIgnored() {
         ExportJobProducer producer = mock(ExportJobProducer.class);
         BotMessenger messenger = mock(BotMessenger.class);
+        runTaskMessageActions(messenger);
         BotUserUpserter userUpserter = mock(BotUserUpserter.class);
         when(producer.getQueueMessageRef("export_failed"))
                 .thenReturn(new ExportJobProducer.QueueMessageRef(123L, 79));
@@ -74,16 +83,49 @@ class BotExportStatusNotifierTest {
         notifier.handle(StatsEventPayload.builder().type(StatsEventType.EXPORT_CANCELLED).build());
         notifier.handle(StatsEventPayload.builder().type(StatsEventType.EXPORT_COMPLETED)
                 .taskId(" ").build());
-        notifier.handle(StatsEventPayload.builder().type(StatsEventType.EXPORT_CANCELLED)
-                .taskId("export_missing_message").build());
         notifier.handle(StatsEventPayload.builder().type(StatsEventType.EXPORT_FAILED)
                 .taskId("export_failed").build());
 
-        verify(producer).getQueueMessageRef("export_missing_message");
         verify(producer).getQueueMessageRef("export_failed");
         verify(messenger).removeInlineKeyboard(123L, 79);
         verify(messenger, never()).editMessageWithoutKeyboard(anyLong(), anyInt(), anyString());
         verify(userUpserter, never()).resolveLanguage(anyLong());
+    }
+
+    @Test
+    void missingQueueMessageKeepsCancellationEventRetryable() {
+        ExportJobProducer producer = mock(ExportJobProducer.class);
+        BotMessenger messenger = mock(BotMessenger.class);
+        runTaskMessageActions(messenger);
+        BotExportStatusNotifier notifier = new BotExportStatusNotifier(
+                producer, messenger, new BotI18n(messageSource()), mock(BotUserUpserter.class));
+
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                () -> notifier.handle(StatsEventPayload.builder()
+                        .type(StatsEventType.EXPORT_CANCELLED)
+                        .taskId("export_waiting_for_message")
+                        .build()));
+    }
+
+    @Test
+    void queueProgressIsDroppedAfterTerminalState() {
+        ExportJobProducer producer = mock(ExportJobProducer.class);
+        BotMessenger messenger = mock(BotMessenger.class);
+        runTaskMessageActions(messenger);
+        when(producer.isQueueProgressAllowed(42L, "export_1", 123L, 77)).thenReturn(false);
+        BotExportStatusNotifier notifier = new BotExportStatusNotifier(
+                producer, messenger, new BotI18n(messageSource()), mock(BotUserUpserter.class));
+
+        notifier.updateQueuePosition("export_1", 42L, 123L, 77, 3, 10, "Cancel export");
+
+        verify(messenger, never()).editMessage(anyLong(), anyInt(), anyString(), any());
+    }
+
+    private static void runTaskMessageActions(BotMessenger messenger) {
+        doAnswer(invocation -> {
+            invocation.getArgument(1, Runnable.class).run();
+            return null;
+        }).when(messenger).withTaskMessageLock(anyString(), any(Runnable.class));
     }
 
     private static ReloadableResourceBundleMessageSource messageSource() {

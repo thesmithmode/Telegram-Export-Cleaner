@@ -582,6 +582,74 @@ class TestStagingDurability:
             return consumer
 
     @pytest.mark.asyncio
+    async def test_mark_job_cancelled_atomically_writes_event_and_cleanup(self):
+        task_id = "export_atomic_cancel"
+        payload = '{"task_id":"export_atomic_cancel"}'
+        raw_meta = json.dumps({"queue": "telegram_export_processing", "payload": payload})
+        mock_redis = AsyncMock()
+        mock_redis.get = AsyncMock(return_value=raw_meta)
+        mock_redis.eval = AsyncMock(return_value=1)
+        with patch("queue_consumer.settings") as queue_settings:
+            queue_settings.REDIS_HOST = "redis"
+            queue_settings.REDIS_PORT = 6379
+            queue_settings.REDIS_DB = 0
+            queue_settings.REDIS_PASSWORD = None
+            queue_settings.REDIS_QUEUE_NAME = "telegram_export"
+            queue_settings.REDIS_SUBSCRIPTION_QUEUE_SUFFIX = "_subscription"
+            queue_settings.STATS_STREAM_KEY = "stats:events"
+            consumer = self._make_consumer(mock_redis)
+
+        assert await consumer.mark_job_cancelled(task_id, 42) is True
+        args = mock_redis.eval.call_args.args
+        assert args[0].startswith("\nlocal function key_type")
+        assert args[1] == 9
+        assert args[2:11] == (
+            f"job:completed:{task_id}",
+            f"job:processing:{task_id}",
+            "staging:jobs",
+            "telegram_export_processing",
+            f"staging:meta:{task_id}",
+            "stats:events",
+            f"job:cancelled_event:{task_id}",
+            f"cancel_export:{task_id}",
+            f"job:failed:{task_id}",
+        )
+        event = json.loads(args[14])
+        assert event["type"] == "export.cancelled"
+        assert event["task_id"] == task_id
+        assert event["bot_user_id"] == 42
+        assert args[15] == "100000"
+        assert args[16] == raw_meta
+        assert args[17] == payload
+
+    @pytest.mark.asyncio
+    async def test_mark_job_cancelled_does_not_confirm_when_eval_fails_before_commit(self):
+        raw_meta = json.dumps({
+            "queue": "telegram_export_processing",
+            "payload": '{"task_id":"export_eval_failure"}',
+        })
+        mock_redis = AsyncMock()
+        mock_redis.get = AsyncMock(return_value=raw_meta)
+        mock_redis.eval = AsyncMock(side_effect=RuntimeError("before EVAL"))
+        consumer = self._make_consumer(mock_redis)
+
+        assert await consumer.mark_job_cancelled("export_eval_failure", 42) is False
+
+    @pytest.mark.asyncio
+    async def test_cancellation_marker_without_completed_state_is_not_confirmed(self):
+        mock_redis = AsyncMock()
+        mock_redis.exists = AsyncMock(return_value=1)
+        consumer = self._make_consumer(mock_redis)
+
+        assert await consumer.is_job_cancelled("export_partial") is False
+        mock_redis.exists.assert_awaited_once_with(
+            "job:cancelled_event:export_partial", "job:completed:export_partial"
+        )
+
+        mock_redis.exists.return_value = 2
+        assert await consumer.is_job_cancelled("export_partial") is True
+
+    @pytest.mark.asyncio
     async def test_get_job_pushes_to_staging(self):
         valid_job = json.dumps({
             "task_id": "task_123",

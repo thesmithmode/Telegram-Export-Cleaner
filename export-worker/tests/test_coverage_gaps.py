@@ -148,6 +148,44 @@ class TestNotifyQueuePosition:
         )
 
     @pytest.mark.asyncio
+    async def test_cancel_arriving_after_message_read_suppresses_dispatch(self, worker):
+        job = ExportRequest(task_id="export_late_queue", user_id=42,
+                            user_chat_id=123, chat_id=100)
+        worker.queue_consumer = AsyncMock()
+        worker.queue_consumer.is_job_cancelled = AsyncMock(return_value=False)
+        state = {"cancel": None}
+
+        async def redis_get(key):
+            if key == f"cancel_export:{job.task_id}":
+                return state["cancel"]
+            if key == f"queue_msg:{job.task_id}":
+                state["cancel"] = "1"
+                return "123:456"
+            return None
+
+        worker.control_redis.get = AsyncMock(side_effect=redis_get)
+
+        await worker._notify_queue_position(job, 2, 5)
+
+        worker.java_client.update_queue_position.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_job_queue_edit_routes_through_java_task_guard(self, worker):
+        job = ExportRequest(task_id="export_java_queue", user_id=42,
+                            user_chat_id=123, chat_id=100,
+                            cancel_button_text="Cancel export")
+        worker.control_redis.get = AsyncMock(return_value="123:456")
+        worker.queue_consumer = AsyncMock()
+        worker.queue_consumer.is_job_cancelled = AsyncMock(return_value=False)
+
+        await worker._notify_queue_position(job, 2, 5)
+
+        worker.java_client.update_queue_position.assert_awaited_once_with(
+            123, 456, 2, 5, task_id=job.task_id,
+            bot_user_id=job.user_id, cancel_button_text="Cancel export",
+        )
+
+    @pytest.mark.asyncio
     async def test_malformed_queue_msg_no_colon_skips(self, worker):
         # Строка без ':' → split вернёт [raw], unpacking сломается → ValueError
         worker.control_redis.get = AsyncMock(return_value="notanint")

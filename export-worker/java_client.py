@@ -1106,7 +1106,38 @@ class JavaBotClient:
         total: int,
         task_id: str = "",
         cancel_button_text: Optional[str] = None,
+        bot_user_id: Optional[int] = None,
     ) -> None:
+        if task_id and bot_user_id is not None:
+            if not self.bot_token:
+                return
+            text = (
+                "⏳ Ваш экспорт начался..."
+                if position == 0
+                else f"🕐 Вы в очереди: позиция {position}/{total}. Ожидайте..."
+            )
+            data = {
+                "taskId": task_id,
+                "userId": bot_user_id,
+                "chatId": user_chat_id,
+                "messageId": msg_id,
+                "position": position,
+                "total": total,
+            }
+            if cancel_button_text:
+                data["cancelButtonText"] = cancel_button_text
+            try:
+                response = await self._http_client.post(
+                    f"{self.base_url}/api/worker/queue-position",
+                    data=data,
+                    headers=self._java_api_headers(),
+                    timeout=30.0,
+                )
+                response.raise_for_status()
+            except Exception as e:
+                logger.debug("Failed to update queue position through Java: %s", _safe_err(e))
+            return
+
         if not self.bot_token:
             return
 

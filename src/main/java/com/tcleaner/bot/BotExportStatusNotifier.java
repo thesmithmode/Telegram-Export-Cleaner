@@ -6,6 +6,9 @@ import com.tcleaner.dashboard.events.StatsEventType;
 import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.stereotype.Service;
+import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
+import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKeyboardButton;
+import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKeyboardRow;
 
 /** Updates the task's original message when its worker reports a terminal state. */
 @Service
@@ -37,6 +40,12 @@ public class BotExportStatusNotifier {
         }
         ExportJobProducer.QueueMessageRef message = jobProducer.getQueueMessageRef(payload.getTaskId());
         if (message == null) {
+            if (type == StatsEventType.EXPORT_CANCELLED) {
+                // Keep the stream record pending until the command/callback has
+                // stored the message reference; otherwise the final status could
+                // be acknowledged before there is a message to update.
+                throw new IllegalStateException("No queue message for cancelled task " + payload.getTaskId());
+            }
             return;
         }
 
@@ -45,10 +54,40 @@ public class BotExportStatusNotifier {
             BotLanguage lang = userUpserter.resolveLanguage(userId);
             String messageKey = type == StatsEventType.EXPORT_CANCELLED
                     ? "bot.cancel.ok" : "bot.task.completed";
-            messenger.editMessageWithoutKeyboard(message.chatId(), message.messageId(),
-                    i18n.msg(lang, messageKey, payload.getTaskId()));
+            messenger.withTaskMessageLock(payload.getTaskId(), () -> {
+                boolean updated = messenger.tryEditMessageWithoutKeyboard(
+                        message.chatId(), message.messageId(),
+                        i18n.msg(lang, messageKey, payload.getTaskId()));
+                if (!updated && type == StatsEventType.EXPORT_CANCELLED) {
+                    throw new IllegalStateException("Telegram did not accept cancelled status edit");
+                }
+            });
         } else {
             messenger.removeInlineKeyboard(message.chatId(), message.messageId());
         }
+    }
+
+    /** Queue edits run through the same lock as /cancel and terminal event edits. */
+    public void updateQueuePosition(String taskId, long userId, long chatId, int messageId,
+                                    int position, int total, String cancelButtonText) {
+        messenger.withTaskMessageLock(taskId, () -> {
+            if (!jobProducer.isQueueProgressAllowed(userId, taskId, chatId, messageId)) {
+                return;
+            }
+            BotLanguage lang = userUpserter.resolveLanguage(userId);
+            String text = position == 0
+                    ? "⏳ Ваш экспорт начался..."
+                    : "🕐 Вы в очереди: позиция " + position + "/" + total + ". Ожидайте...";
+            InlineKeyboardMarkup keyboard = null;
+            if (cancelButtonText != null && !cancelButtonText.isBlank()) {
+                keyboard = InlineKeyboardMarkup.builder()
+                        .keyboardRow(new InlineKeyboardRow(InlineKeyboardButton.builder()
+                                .text(cancelButtonText)
+                                .callbackData(ExportBot.CB_CANCEL_EXPORT + ":" + taskId)
+                                .build()))
+                        .build();
+            }
+            messenger.editMessage(chatId, messageId, text, keyboard);
+        });
     }
 }

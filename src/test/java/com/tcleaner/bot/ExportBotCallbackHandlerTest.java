@@ -1,6 +1,7 @@
 package com.tcleaner.bot;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.tcleaner.core.BotLanguage;
 import com.tcleaner.dashboard.domain.ChatSubscription;
 import com.tcleaner.dashboard.events.StatsStreamPublisher;
@@ -64,6 +65,10 @@ class ExportBotCallbackHandlerTest {
     void setUp() {
         jobProducerMock = mock(ExportJobProducer.class);
         messengerMock = mock(BotMessenger.class);
+        doAnswer(invocation -> {
+            invocation.getArgument(1, Runnable.class).run();
+            return null;
+        }).when(messengerMock).withTaskMessageLock(anyString(), any(Runnable.class));
         userUpserterMock = mock(BotUserUpserter.class);
         subscriptionServiceMock = mock(SubscriptionService.class);
         when(userUpserterMock.resolveLanguage(anyLong())).thenReturn(BotLanguage.RU);
@@ -297,6 +302,7 @@ class ExportBotCallbackHandlerTest {
             verify(jobProducerMock, never()).getActiveExport(anyLong());
             verify(jobProducerMock, never()).cancelExport(anyLong());
             verify(messengerMock).editMessageWithoutKeyboard(eq(9L), anyInt(), contains("Запрос на отмену"));
+            verify(messengerMock, never()).editMessageWithoutKeyboard(eq(9L), anyInt(), contains("отменён"));
         }
 
         @Test
@@ -333,7 +339,7 @@ class ExportBotCallbackHandlerTest {
             when(jobProducerMock.requestCancelIfCurrent(13L, "export_queued"))
                     .thenReturn(new ExportJobProducer.CancelRequestResult(
                             ExportJobProducer.CancelStatus.REQUESTED, true));
-            when(jobProducerMock.isJobCompleted("export_queued")).thenReturn(true);
+            when(jobProducerMock.isJobCancelled("export_queued")).thenReturn(false, true);
 
             handler.handleCallbackSafe(makeCallback(13L, ExportBot.CB_CANCEL_EXPORT + ":export_queued"));
 
@@ -342,7 +348,7 @@ class ExportBotCallbackHandlerTest {
             order.verify(messengerMock).editMessageWithoutKeyboard(
                     eq(13L), anyInt(), contains("Запрос на отмену"));
             order.verify(jobProducerMock).completeCancelRequest(eq(13L), eq("export_queued"), any());
-            order.verify(jobProducerMock).isJobCompleted("export_queued");
+            order.verify(jobProducerMock).isJobCancelled("export_queued");
             order.verify(messengerMock).editMessageWithoutKeyboard(
                     eq(13L), anyInt(), contains("отменён"));
         }
@@ -602,7 +608,7 @@ class ExportBotCallbackHandlerTest {
             ObjectProvider<StatsStreamPublisher> noPublisher = mock(ObjectProvider.class);
             when(noPublisher.getIfAvailable()).thenReturn(null);
             ExportJobProducer realProducer = new ExportJobProducer(
-                    redis, new ObjectMapper(), "telegram_export", noPublisher);
+                    redis, new ObjectMapper().registerModule(new JavaTimeModule()), "telegram_export", noPublisher);
 
             BotI18n i18n = new BotI18n(newTestMessageSource());
             BotKeyboards keyboards = new BotKeyboards(i18n);
@@ -617,7 +623,7 @@ class ExportBotCallbackHandlerTest {
             when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class),
                     eq(List.of("active_export:" + userId, "cancel_export:export_abc",
                             "job:completed:export_abc", "job:failed:export_abc",
-                            "job:sending:export_abc")),
+                            "job:sending:export_abc", "job:cancelled_event:export_abc")),
                     eq("export_abc"), eq("3600"))).thenAnswer(inv -> {
                 ops.add("atomic:cancel-and-release");
                 return 1L;

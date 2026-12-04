@@ -2059,6 +2059,35 @@ class TestUpdateQueuePosition:
         finally:
             p.stop()
 
+    async def test_worker_queue_edit_uses_authenticated_java_route(self):
+        client, p = _make_client()
+        try:
+            response = MagicMock(status_code=204)
+            response.raise_for_status = MagicMock()
+            client._http_client.post = AsyncMock(return_value=response)
+
+            await client.update_queue_position(
+                user_chat_id=123, msg_id=456, position=2, total=5,
+                task_id="export_abc", bot_user_id=42,
+                cancel_button_text="Cancel export",
+            )
+
+            args, kwargs = client._http_client.post.call_args
+            assert args[0].endswith("/api/worker/queue-position")
+            assert kwargs["data"] == {
+                "taskId": "export_abc",
+                "userId": 42,
+                "chatId": 123,
+                "messageId": 456,
+                "position": 2,
+                "total": 5,
+                "cancelButtonText": "Cancel export",
+            }
+            assert kwargs["headers"] == client._java_api_headers()
+            response.raise_for_status.assert_called_once()
+        finally:
+            p.stop()
+
     async def test_handles_http_error_gracefully(self):
         client, p = _make_client()
         try:

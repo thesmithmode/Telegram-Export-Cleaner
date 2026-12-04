@@ -1,5 +1,6 @@
 package com.tcleaner.dashboard.events;
 
+import com.tcleaner.bot.BotExportStatusNotifier;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import org.junit.jupiter.api.BeforeEach;
@@ -20,6 +21,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -59,6 +61,50 @@ class StatsStreamConsumerTest {
         verify(retryScheduler).schedule(action.capture(), when.capture());
         assertThat(when.getValue()).isAfterOrEqualTo(before);
         verify(redis, never()).opsForStream();
+    }
+
+    @Test
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    void failedCancellationNotificationRemainsPendingForRetry() throws Exception {
+        BotExportStatusNotifier notifier = mock(BotExportStatusNotifier.class);
+        AtomicBoolean firstDeliveryFails = new AtomicBoolean(true);
+        org.mockito.Mockito.doAnswer(invocation -> {
+            if (firstDeliveryFails.getAndSet(false)) {
+                throw new IllegalStateException("Telegram unavailable");
+            }
+            return null;
+        }).when(notifier).handle(any(StatsEventPayload.class));
+        ObjectProvider<BotExportStatusNotifier> notifierProvider = mock(ObjectProvider.class);
+        when(notifierProvider.getIfAvailable()).thenReturn(notifier);
+        ObjectProvider<com.tcleaner.dashboard.service.ingestion.ExportEventIngestionService> noIngestion =
+                mock(ObjectProvider.class);
+        when(noIngestion.getIfAvailable()).thenReturn(null);
+        consumer = new StatsStreamConsumer(mapper, redis, props, noIngestion,
+                notifierProvider, retryScheduler);
+
+        StatsEventPayload cancelled = StatsEventPayload.builder()
+                .type(StatsEventType.EXPORT_CANCELLED)
+                .taskId("export_retry_notification")
+                .build();
+        MapRecord<String, String, String> record = StreamRecords.newRecord()
+                .in(props.key())
+                .withId(RecordId.of("0-99"))
+                .ofMap(Map.of("payload", mapper.writeValueAsString(cancelled)));
+
+        consumer.onMessage(record);
+
+        verify(streamOps, never()).acknowledge(props.key(), props.group(), "0-99");
+        var retryAction = org.mockito.ArgumentCaptor.forClass(Runnable.class);
+        verify(retryScheduler).schedule(retryAction.capture(), any(Instant.class));
+
+        when(streamOps.claim(
+                eq(props.key()), eq(props.group()), eq(props.consumer()),
+                eq(Duration.ofSeconds(30)), eq(RecordId.of("0-99"))))
+                .thenReturn(List.of(record));
+        retryAction.getValue().run();
+
+        verify(notifier, times(2)).handle(any(StatsEventPayload.class));
+        verify(streamOps).acknowledge(props.key(), props.group(), "0-99");
     }
 
     @BeforeEach
