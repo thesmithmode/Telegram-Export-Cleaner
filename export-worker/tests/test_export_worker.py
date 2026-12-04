@@ -72,20 +72,18 @@ class TestCancellationFinalizationDurability:
         worker = ExportWorker()
         worker.control_redis = AsyncMock()
         worker.queue_consumer = AsyncMock()
-        worker.queue_consumer.mark_job_completed = AsyncMock(return_value=False)
-        worker.queue_consumer.publish_cancelled_event = AsyncMock()
+        worker.queue_consumer.mark_job_cancelled = AsyncMock(return_value=False)
+        worker.queue_consumer.is_job_cancelled = AsyncMock(return_value=False)
         worker._cleanup_job = AsyncMock()
         job = ExportRequest(task_id="cancel_finalize_failure", user_id=42, chat_id=100)
 
         result = await worker._finalize_cancelled_job(job)
 
         assert result is False
-        worker.queue_consumer.mark_job_completed.assert_awaited_once_with(
-            job.task_id, retry_existing=True
-        )
+        worker.queue_consumer.mark_job_cancelled.assert_awaited_once_with(job.task_id, job.user_id)
+        worker.queue_consumer.is_job_cancelled.assert_awaited_once_with(job.task_id)
         worker._cleanup_job.assert_not_awaited()
         worker.control_redis.delete.assert_not_awaited()
-        worker.queue_consumer.publish_cancelled_event.assert_not_awaited()
 
 
 class TestCountCancellation:
@@ -1426,6 +1424,8 @@ class TestCancelBeforeStart:
         w.queue_consumer = AsyncMock()
         w.queue_consumer.mark_job_processing = AsyncMock()
         w.queue_consumer.mark_job_completed = AsyncMock()
+        w.queue_consumer.mark_job_cancelled = AsyncMock(return_value=True)
+        w.queue_consumer.is_job_cancelled = AsyncMock(return_value=False)
         w.queue_consumer.mark_job_failed = AsyncMock()
         # MagicMock (не AsyncMock) — иначе доступ к атрибутам вроде
         # pipeline() создаёт unawaited coroutines и RuntimeWarning при cleanup.
@@ -1467,11 +1467,9 @@ class TestCancelBeforeStart:
         assert result is True
         # verify_and_get_info НЕ должен вызываться — отменили до старта
         worker.telegram_client.verify_and_get_info.assert_not_called()
-        # Задача должна быть помечена как completed (не failed)
-        worker.queue_consumer.mark_job_completed.assert_called_once_with(
-            "cancel_early_task", retry_existing=True
-        )
-        worker.queue_consumer.publish_cancelled_event.assert_awaited_once_with("cancel_early_task", 1)
+        # Terminal marker, outbox event, and staging removal are one Redis commit.
+        worker.queue_consumer.mark_job_cancelled.assert_awaited_once_with("cancel_early_task", 1)
+        worker.queue_consumer.publish_cancelled_event.assert_not_awaited()
         worker.queue_consumer.mark_job_failed.assert_not_called()
 
     @pytest.mark.asyncio

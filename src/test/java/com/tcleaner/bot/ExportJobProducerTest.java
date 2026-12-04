@@ -2,6 +2,7 @@ package com.tcleaner.bot;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.tcleaner.dashboard.events.StatsStreamPublisher;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -65,7 +66,8 @@ class ExportJobProducerTest {
         @SuppressWarnings("unchecked")
         ObjectProvider<StatsStreamPublisher> noPublisher = mock(ObjectProvider.class);
         lenient().when(noPublisher.getIfAvailable()).thenReturn(null);
-        jobProducer = new ExportJobProducer(redis, new ObjectMapper(), "telegram_export", noPublisher);
+        jobProducer = new ExportJobProducer(redis,
+                new ObjectMapper().registerModule(new JavaTimeModule()), "telegram_export", noPublisher);
     }
 
     private List<Object> pipelineResult(boolean processing, boolean completed, boolean failed,
@@ -77,6 +79,10 @@ class ExportJobProducerTest {
         res.add(queue);
         res.add(express);
         res.add(payload);
+        res.add(0L);
+        res.add(0L);
+        res.add(false);
+        res.add(false);
         return res;
     }
 
@@ -150,44 +156,44 @@ class ExportJobProducerTest {
 
             verify(redis).execute(any(RedisScript.class), eq(List.of("active_export:" + userId,
                     "cancel_export:" + taskId, "job:completed:" + taskId, "job:failed:" + taskId,
-                    "job:sending:" + taskId)),
+                    "job:sending:" + taskId, "job:cancelled_event:" + taskId)),
                     eq(taskId), eq("3600"));
         }
 
         @Test
-        @DisplayName("Удаление из известной очереди подтверждает, что задачу можно закрыть сразу")
-        void knownQueueRemovalMarksTaskStopped() {
+        @DisplayName("Очередная отмена завершается одной Lua-фиксацией со статусом и событием")
+        void queuedCancelUsesAtomicTerminalAndEventScript() {
             String taskId = "export_known_queue";
-            String payload = "{\"task_id\":\"" + taskId + "\"}";
             when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString())).thenReturn(1L);
-            when(valueOps.get("job_json:" + taskId)).thenReturn(payload);
-            when(valueOps.get("job_queue:" + taskId)).thenReturn("telegram_export");
-            when(listOps.remove("telegram_export", 1L, payload)).thenReturn(1L);
+            when(redis.execute(any(RedisScript.class), anyList(), eq(taskId), anyString(),
+                    eq("86400"), anyString(), eq("100000"))).thenReturn(1L);
 
             ExportJobProducer.CancelRequestResult result = jobProducer.requestCancelIfCurrent(35L, taskId);
 
             assertTrue(result.accepted());
-            assertTrue(result.removedFromQueue());
+            assertFalse(result.removedFromQueue());
             jobProducer.completeCancelRequest(35L, taskId, result);
 
-            verify(valueOps).set(eq("job:completed:" + taskId), anyString(), eq(24L), eq(TimeUnit.HOURS));
-            verify(redis).delete("cancel_export:" + taskId);
+            verify(redis).execute(any(RedisScript.class), eq(List.of(
+                            "cancel_export:" + taskId, "job:completed:" + taskId,
+                            "job_json:" + taskId, "job_queue:" + taskId, "stats:events",
+                            "telegram_export", "telegram_export_express",
+                            "job:cancelled_event:" + taskId, "job:failed:" + taskId)),
+                    eq(taskId), anyString(), eq("86400"), anyString(), eq("100000"));
         }
 
         @Test
         @DisplayName("Известная очередь не подтверждает остановку, если payload не найден")
         void knownQueueMissingPayloadDoesNotMarkTaskStopped() {
             String taskId = "export_queue_race";
-            String payload = "{\"task_id\":\"" + taskId + "\"}";
             when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString())).thenReturn(1L);
-            when(valueOps.get("job_json:" + taskId)).thenReturn(payload);
-            when(valueOps.get("job_queue:" + taskId)).thenReturn("telegram_export");
-            when(listOps.remove("telegram_export", 1L, payload)).thenReturn(0L);
 
             ExportJobProducer.CancelRequestResult result = jobProducer.requestCancelIfCurrent(36L, taskId);
 
             assertTrue(result.accepted());
             assertFalse(result.removedFromQueue());
+            verify(redis, never()).execute(any(RedisScript.class), anyList(), eq(taskId),
+                    anyString(), eq("86400"), anyString(), eq("100000"));
         }
 
         @Test
@@ -202,54 +208,40 @@ class ExportJobProducerTest {
         }
 
         @Test
-        @DisplayName("targetQueue отсутствует → fallback на обе основные очереди")
-        void shouldFallBackToBothQueuesWhenTargetQueueKeyMissing() {
+        @DisplayName("Запрос отмены оставляет поиск задачи атомарному финализатору")
+        void requestDoesNotRemoveFromQueueBeforeFinalization() {
             long userId = 33333L;
             String taskId = "export_fallback";
 
-            when(valueOps.get("active_export:" + userId)).thenReturn(taskId);
-            when(valueOps.get("job_json:" + taskId)).thenReturn("{\"task_id\":\"" + taskId + "\"}");
-            when(valueOps.get("job_queue:" + taskId)).thenReturn(null);
-
             when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString())).thenReturn(1L);
-            jobProducer.cancelExport(userId);
+            ExportJobProducer.CancelRequestResult result = jobProducer.requestCancelIfCurrent(userId, taskId);
 
-            verify(listOps).remove(eq("telegram_export"), eq(1L), anyString());
-            verify(listOps).remove(eq("telegram_export_express"), eq(1L), anyString());
+            assertTrue(result.accepted());
+            verify(listOps, never()).remove(anyString(), anyLong(), anyString());
         }
 
         @Test
-        @DisplayName("Fallback подтверждает удаление задачи из основной очереди")
-        void fallbackReportsRemovalFromMainQueue() {
+        @DisplayName("Fallback request does not claim the task was removed")
+        void fallbackRequestWaitsForFinalizer() {
             String taskId = "export_fallback_main";
-            String payload = "{\"task_id\":\"" + taskId + "\"}";
             when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString())).thenReturn(1L);
-            when(valueOps.get("job_json:" + taskId)).thenReturn(payload);
-            when(valueOps.get("job_queue:" + taskId)).thenReturn(null);
-            when(listOps.remove("telegram_export", 1L, payload)).thenReturn(1L);
-            when(listOps.remove("telegram_export_express", 1L, payload)).thenReturn(0L);
 
             ExportJobProducer.CancelRequestResult result = jobProducer.requestCancelIfCurrent(33L, taskId);
 
             assertEquals(ExportJobProducer.CancelStatus.REQUESTED, result.status());
-            assertTrue(result.removedFromQueue());
+            assertFalse(result.removedFromQueue());
         }
 
         @Test
-        @DisplayName("Fallback подтверждает удаление задачи из express очереди")
-        void fallbackReportsRemovalFromExpressQueue() {
+        @DisplayName("Fallback request does not claim express queue removal")
+        void fallbackExpressRequestWaitsForFinalizer() {
             String taskId = "export_fallback_express";
-            String payload = "{\"task_id\":\"" + taskId + "\"}";
             when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString())).thenReturn(1L);
-            when(valueOps.get("job_json:" + taskId)).thenReturn(payload);
-            when(valueOps.get("job_queue:" + taskId)).thenReturn(null);
-            when(listOps.remove("telegram_export", 1L, payload)).thenReturn(0L);
-            when(listOps.remove("telegram_export_express", 1L, payload)).thenReturn(1L);
 
             ExportJobProducer.CancelRequestResult result = jobProducer.requestCancelIfCurrent(34L, taskId);
 
             assertEquals(ExportJobProducer.CancelStatus.REQUESTED, result.status());
-            assertTrue(result.removedFromQueue());
+            assertFalse(result.removedFromQueue());
         }
 
         @Test
@@ -277,7 +269,8 @@ class ExportJobProducerTest {
             assertTrue(jobProducer.cancelExportIfCurrent(9L, "export_abc"));
 
             verify(redis).execute(any(RedisScript.class), eq(List.of("active_export:9", "cancel_export:export_abc",
-                    "job:completed:export_abc", "job:failed:export_abc", "job:sending:export_abc")),
+                    "job:completed:export_abc", "job:failed:export_abc", "job:sending:export_abc",
+                    "job:cancelled_event:export_abc")),
                     eq("export_abc"), eq("3600"));
             verify(redis, never()).delete("active_export:9");
         }
@@ -375,6 +368,32 @@ class ExportJobProducerTest {
                     .thenReturn(pipelineResult(false, false, false, 0L, 2L, true));
 
             assertEquals("export_exp", jobProducer.getActiveExport(6L));
+        }
+
+        @Test
+        @DisplayName("Задача сразу после BLMOVE в staging остаётся активной до processing marker")
+        void jobMovedToStagingBeforeProcessingMarkerIsStillActive() {
+            when(valueOps.get("active_export:9")).thenReturn("export_staging");
+            List<Object> state = pipelineResult(false, false, false, 0L, 0L, true);
+            state.set(6, 1L);
+            when(redis.executePipelined(any(SessionCallback.class))).thenReturn(state);
+
+            assertEquals("export_staging", jobProducer.getActiveExport(9L));
+            verify(redis, never()).execute(any(RedisScript.class),
+                    eq(List.of("active_export:9")), eq("export_staging"));
+        }
+
+        @Test
+        @DisplayName("Отменённая задача не остаётся активной")
+        void cancelledMarkerClearsActiveExport() {
+            when(valueOps.get("active_export:10")).thenReturn("export_cancelled");
+            List<Object> state = pipelineResult(false, false, false, 0L, 0L, true);
+            state.set(8, true);
+            when(redis.executePipelined(any(SessionCallback.class))).thenReturn(state);
+
+            assertNull(jobProducer.getActiveExport(10L));
+            verify(redis).execute(any(RedisScript.class),
+                    eq(List.of("active_export:10")), eq("export_cancelled"));
         }
 
         @Test
@@ -567,36 +586,36 @@ class ExportJobProducerTest {
             @SuppressWarnings("unchecked")
             ObjectProvider<StatsStreamPublisher> provider = mock(ObjectProvider.class);
             lenient().when(provider.getIfAvailable()).thenReturn(publisherMock);
-            producerWithPublisher = new ExportJobProducer(redis, new ObjectMapper(), "telegram_export", provider);
+            producerWithPublisher = new ExportJobProducer(redis,
+                    new ObjectMapper().registerModule(new JavaTimeModule()), "telegram_export", provider);
         }
 
         @Test
-        @DisplayName("cancel queued task publishes terminal cancellation event")
-        void cancelExportPublishesStats() {
+        @DisplayName("queued cancellation stores its event atomically without async publisher")
+        void cancelExportUsesDurableCancellationStreamWrite() {
             String taskId = "export_stat_test";
             when(valueOps.get("active_export:100")).thenReturn(taskId);
-            String payload = "{\"task_id\":\"" + taskId + "\"}";
-            when(valueOps.get("job_json:" + taskId)).thenReturn(payload);
-            when(valueOps.get("job_queue:" + taskId)).thenReturn("telegram_export");
-            when(listOps.remove("telegram_export", 1L, payload)).thenReturn(1L);
 
             when(redis.execute(any(RedisScript.class), anyList(), eq(taskId), eq("3600"))).thenReturn(1L);
+            when(redis.execute(any(RedisScript.class), anyList(), eq(taskId), anyString(),
+                    eq("86400"), anyString(), eq("100000"))).thenReturn(1L);
             producerWithPublisher.cancelExport(100L);
 
-            verify(publisherMock).publish(argThat(payloadEvent ->
-                    payloadEvent.getType() == com.tcleaner.dashboard.events.StatsEventType.EXPORT_CANCELLED
-                            && taskId.equals(payloadEvent.getTaskId())));
+            verify(publisherMock, never()).publish(argThat(payloadEvent ->
+                    payloadEvent.getType() == com.tcleaner.dashboard.events.StatsEventType.EXPORT_CANCELLED));
+            verify(redis).execute(argThat(script -> script.getScriptAsString().contains("XADD")),
+                    eq(List.of("cancel_export:" + taskId, "job:completed:" + taskId,
+                            "job_json:" + taskId, "job_queue:" + taskId, "stats:events",
+                            "telegram_export", "telegram_export_express",
+                            "job:cancelled_event:" + taskId, "job:failed:" + taskId)),
+                    eq(taskId), anyString(), eq("86400"), anyString(), eq("100000"));
         }
 
         @Test
         @DisplayName("cancel claimed task does not publish terminal event before worker stops")
         void cancelClaimedTaskWaitsForWorkerEvent() {
             String taskId = "export_claimed_test";
-            String payload = "{\"task_id\":\"" + taskId + "\"}";
             when(valueOps.get("active_export:102")).thenReturn(taskId);
-            when(valueOps.get("job_json:" + taskId)).thenReturn(payload);
-            when(valueOps.get("job_queue:" + taskId)).thenReturn("telegram_export");
-            when(listOps.remove("telegram_export", 1L, payload)).thenReturn(0L);
             when(redis.execute(any(RedisScript.class), anyList(), eq(taskId), eq("3600"))).thenReturn(1L);
 
             producerWithPublisher.cancelExport(102L);
@@ -618,14 +637,9 @@ class ExportJobProducerTest {
         void publishStatsSwallowsException() {
             doThrow(new RuntimeException("stream down")).when(publisherMock).publish(any());
             when(valueOps.get("active_export:101")).thenReturn("export_throw");
-            String payload = "{\"task_id\":\"export_throw\"}";
-            when(valueOps.get("job_json:export_throw")).thenReturn(payload);
-            when(valueOps.get("job_queue:export_throw")).thenReturn("telegram_export");
-            when(listOps.remove("telegram_export", 1L, payload)).thenReturn(1L);
-
             when(redis.execute(any(RedisScript.class), anyList(), eq("export_throw"), eq("3600"))).thenReturn(1L);
             assertDoesNotThrow(() -> producerWithPublisher.cancelExport(101L));
-            verify(publisherMock).publish(any());
+            verify(publisherMock, never()).publish(any());
         }
     }
 
@@ -648,6 +662,23 @@ class ExportJobProducerTest {
                     .thenThrow(new RuntimeException("redis unavailable"));
 
             assertFalse(jobProducer.isJobCompleted("export_abc"));
+        }
+
+        @Test
+        @DisplayName("isJobCancelled requires the terminal marker and durable event marker")
+        void isJobCancelledReadsDurableMarker() {
+            when(redis.hasKey("job:cancelled_event:export_abc")).thenReturn(true);
+            when(redis.hasKey("job:completed:export_abc")).thenReturn(true);
+
+            assertTrue(jobProducer.isJobCancelled("export_abc"));
+        }
+
+        @Test
+        void eventMarkerWithoutTerminalStateDoesNotConfirmCancellation() {
+            when(redis.hasKey("job:cancelled_event:export_partial")).thenReturn(true);
+            when(redis.hasKey("job:completed:export_partial")).thenReturn(false);
+
+            assertFalse(jobProducer.isJobCancelled("export_partial"));
         }
 
         @Test

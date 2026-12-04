@@ -16,6 +16,60 @@ logger = logging.getLogger(__name__)
 JOB_MARKER_TTL = 3600  # 1 hour — TTL for completed/failed job markers in Redis
 MAX_PENDING_RETURN = 100  # Max number of pending jobs to deserialize (prevents OOM)
 
+_FINALIZE_CANCELLED_SCRIPT = """
+local function key_type(key)
+    local value = redis.call('TYPE', key)
+    if type(value) == 'table' then return value.ok else return value end
+end
+
+local allowed_types = {
+    [KEYS[1]] = 'string',
+    [KEYS[3]] = 'set',
+    [KEYS[4]] = 'list',
+    [KEYS[5]] = 'string',
+    [KEYS[6]] = 'stream',
+    [KEYS[7]] = 'string',
+    [KEYS[8]] = 'string',
+    [KEYS[9]] = 'string',
+}
+for key, expected in pairs(allowed_types) do
+    local actual = key_type(key)
+    if actual ~= 'none' and actual ~= expected then
+        return redis.error_reply('WRONGTYPE cancellation finalization key ' .. key)
+    end
+end
+
+if redis.call('EXISTS', KEYS[9]) == 1 then return 0 end
+local event_already_committed = redis.call('EXISTS', KEYS[7]) == 1
+if redis.call('EXISTS', KEYS[8]) == 0 and not event_already_committed then return 0 end
+if redis.call('GET', KEYS[5]) ~= ARGV[6] then return 0 end
+local completed_already_committed = redis.call('EXISTS', KEYS[1]) == 1
+if not completed_already_committed then
+    local completed = redis.pcall('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
+    if type(completed) == 'table' and completed.err then return 0 end
+end
+if not event_already_committed then
+    local event = redis.pcall(
+        'XADD', KEYS[6], 'MAXLEN', '~', ARGV[5], '*', 'payload', ARGV[4])
+    if type(event) == 'table' and event.err then
+        if not completed_already_committed then redis.call('DEL', KEYS[1]) end
+        return 0
+    end
+    local marker = redis.pcall('SET', KEYS[7], '1', 'EX', ARGV[3])
+    if type(marker) == 'table' and marker.err then
+        redis.call('XDEL', KEYS[6], event)
+        if not completed_already_committed then redis.call('DEL', KEYS[1]) end
+        return 0
+end
+end
+redis.call('DEL', KEYS[2])
+redis.call('SREM', KEYS[3], ARGV[1])
+redis.call('LREM', KEYS[4], 1, ARGV[7])
+redis.call('DEL', KEYS[5])
+redis.call('DEL', KEYS[8])
+return 1
+"""
+
 class QueueConsumer:
 
     def __init__(self):
@@ -336,6 +390,72 @@ class QueueConsumer:
             return False
         except Exception as e:
             logger.error(f"_finalize_job failed for {task_id}: {e}")
+            return False
+
+    async def mark_job_cancelled(self, task_id: str, bot_user_id: int) -> bool:
+        """Atomically finalize cancellation and persist its user-facing stream event."""
+        if not self.redis_client:
+            return False
+        try:
+            meta_key = f"staging:meta:{task_id}"
+            raw = await self.redis_client.get(meta_key)
+            if not raw:
+                logger.warning("Cannot confirm cancellation for %s without staging metadata", task_id)
+                return False
+            try:
+                meta = json.loads(raw)
+                queue = meta.get("queue")
+                payload = meta.get("payload")
+                if not isinstance(queue, str) or not isinstance(payload, str):
+                    raise ValueError("staging metadata needs string queue and payload")
+            except Exception as e:
+                logger.warning("Malformed staging metadata for cancellation %s: %s", task_id, e)
+                return False
+
+            event_key = f"job:cancelled_event:{task_id}"
+            event_data = {
+                "type": "export.cancelled",
+                "task_id": task_id,
+                "bot_user_id": bot_user_id,
+                "status": "cancelled",
+                "source": "worker",
+                "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+            result = await self.redis_client.eval(
+                _FINALIZE_CANCELLED_SCRIPT,
+                9,
+                f"job:completed:{task_id}",
+                f"job:processing:{task_id}",
+                "staging:jobs",
+                queue,
+                meta_key,
+                settings.STATS_STREAM_KEY,
+                event_key,
+                f"cancel_export:{task_id}",
+                f"job:failed:{task_id}",
+                task_id,
+                str(datetime.now().isoformat()),
+                str(JOB_MARKER_TTL),
+                json.dumps(event_data),
+                "100000",
+                raw,
+                payload,
+            )
+            return bool(result)
+        except Exception as e:
+            logger.warning("Durable cancellation finalization failed for %s: %s", task_id, e)
+            return False
+
+    async def is_job_cancelled(self, task_id: str) -> bool:
+        """Return whether the durable cancellation event is committed."""
+        if not self.redis_client:
+            return False
+        try:
+            return await self.redis_client.exists(
+                f"job:cancelled_event:{task_id}", f"job:completed:{task_id}"
+            ) == 2
+        except Exception as e:
+            logger.warning("Could not check cancellation marker for %s: %s", task_id, e)
             return False
 
     async def mark_job_completed(self, task_id: str,

@@ -1,6 +1,7 @@
 package com.tcleaner;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.tcleaner.bot.BotI18n;
 import com.tcleaner.bot.BotKeyboards;
 import com.tcleaner.bot.BotMessenger;
@@ -80,6 +81,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -312,7 +314,8 @@ class CoverageRound5Tests {
             publisher = mock(StatsStreamPublisher.class);
             when(redis.opsForValue()).thenReturn(valueOps);
             when(redis.opsForList()).thenReturn(listOps);
-            producer = new ExportJobProducer(redis, new ObjectMapper(), "telegram_queue", publisherProvider);
+            producer = new ExportJobProducer(redis,
+                    new ObjectMapper().registerModule(new JavaTimeModule()), "telegram_queue", publisherProvider);
         }
 
         @Test
@@ -409,35 +412,28 @@ class CoverageRound5Tests {
         }
 
         @Test
-        @DisplayName("cancelExport: target_queue найден → удаляет из конкретной очереди")
-        void cancelTargetQueueKnown() {
+        @DisplayName("cancelExport: request leaves queue mutation to atomic finalizer")
+        void cancelTargetQueueWaitsForAtomicFinalizer() {
             when(valueOps.get(eq("active_export:5"))).thenReturn("task_x");
-            when(valueOps.get(eq("job_json:task_x"))).thenReturn("{\"taskId\":\"task_x\"}");
-            when(valueOps.get(eq("job_queue:task_x"))).thenReturn("telegram_queue_express");
-            when(listOps.remove(eq("telegram_queue_express"), eq(1L), anyString())).thenReturn(1L);
             when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class), org.mockito.ArgumentMatchers.anyList(), eq("task_x"), eq("3600"))).thenReturn(1L);
             producer.cancelExport(5L);
-            verify(listOps).remove(eq("telegram_queue_express"), eq(1L), anyString());
+            verify(listOps, never()).remove(anyString(), anyLong(), anyString());
             verify(redis, never()).delete(eq("active_export:5"));
         }
 
         @Test
-        @DisplayName("cancelExport: target_queue == null → fallback на main+express")
-        void cancelFallback() {
+        @DisplayName("cancelExport: missing queue metadata does not mutate either queue early")
+        void cancelFallbackWaitsForAtomicFinalizer() {
             when(valueOps.get(eq("active_export:5"))).thenReturn("task_y");
-            when(valueOps.get(eq("job_json:task_y"))).thenReturn("{}");
-            when(valueOps.get(eq("job_queue:task_y"))).thenReturn(null);
             when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class), org.mockito.ArgumentMatchers.anyList(), eq("task_y"), eq("3600"))).thenReturn(1L);
             producer.cancelExport(5L);
-            verify(listOps).remove(eq("telegram_queue"), eq(1L), anyString());
-            verify(listOps).remove(eq("telegram_queue_express"), eq(1L), anyString());
+            verify(listOps, never()).remove(anyString(), anyLong(), anyString());
         }
 
         @Test
-        @DisplayName("cancelExport: json не найден → пропускаем удаление из очереди")
+        @DisplayName("cancelExport: missing payload does not remove a queue item")
         void cancelNoJson() {
             when(valueOps.get(eq("active_export:5"))).thenReturn("task_z");
-            when(valueOps.get(eq("job_json:task_z"))).thenReturn(null);
             when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class),
                     org.mockito.ArgumentMatchers.anyList(), eq("task_z"), eq("3600"))).thenReturn(1L);
             producer.cancelExport(5L);
@@ -584,6 +580,10 @@ class CoverageRound5Tests {
         void init() {
             jobProducer = mock(ExportJobProducer.class);
             messenger = mock(BotMessenger.class);
+            doAnswer(invocation -> {
+                invocation.getArgument(1, Runnable.class).run();
+                return null;
+            }).when(messenger).withTaskMessageLock(anyString(), any(Runnable.class));
             i18n = mock(BotI18n.class);
             keyboards = mock(BotKeyboards.class);
             registry = mock(BotSessionRegistry.class);

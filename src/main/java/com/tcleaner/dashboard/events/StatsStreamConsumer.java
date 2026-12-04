@@ -296,9 +296,14 @@ public class StatsStreamConsumer implements StreamListener<String, MapRecord<Str
             try {
                 notifier.handle(payload);
             } catch (Exception ex) {
-                // Telegram status updates are best-effort and must not block stats ingestion.
                 log.warn("Не удалось обновить сообщение экспорта task_id={}: {}",
                         payload.getTaskId(), ex.getMessage());
+                if (payload.getType() == StatsEventType.EXPORT_CANCELLED) {
+                    // Cancellation is user-facing durable state. Keep its stream
+                    // entry pending so the addressed retry can deliver it later.
+                    throw ex instanceof RuntimeException runtime
+                            ? runtime : new IllegalStateException(ex);
+                }
             }
         }
         ExportEventIngestionService service = ingestionServiceProvider.getIfAvailable();

@@ -1358,8 +1358,8 @@ class TestCreateJavaClient:
 
 
 class TestRunCacheAwareExportFallbackCancel:
-    """bug_010: при cancel внутри fallback fetch (_fetch_all_messages → None)
-    нужно вызывать mark_job_completed + _cleanup_job — иначе staging-payload
+    """При cancel внутри fallback fetch (_fetch_all_messages → None)
+    нужно атомарно финализировать отмену и очистить staging — иначе payload
     висит до JOB_MARKER_TTL и recover_staging_jobs на рестарте вернёт
     отменённый job в очередь.
     """
@@ -1371,7 +1371,7 @@ class TestRunCacheAwareExportFallbackCancel:
         w.message_cache = MagicMock()
         w.message_cache.enabled = False
         w.queue_consumer = MagicMock()
-        w.queue_consumer.mark_job_completed = AsyncMock(return_value=True)
+        w.queue_consumer.mark_job_cancelled = AsyncMock(return_value=True)
         w._cleanup_job = AsyncMock()
         w._fetch_all_messages = AsyncMock(return_value=None)
         return w
@@ -1388,8 +1388,8 @@ class TestRunCacheAwareExportFallbackCancel:
 
         assert result is None
         w._fetch_all_messages.assert_awaited_once()
-        w.queue_consumer.mark_job_completed.assert_awaited_once_with(
-            "cancel_fallback_task", retry_existing=True
+        w.queue_consumer.mark_job_cancelled.assert_awaited_once_with(
+            "cancel_fallback_task", job.user_id
         )
         w._cleanup_job.assert_awaited_once_with(job)
 
@@ -1403,7 +1403,7 @@ class TestRunCacheAwareExportFallbackCancel:
         result = await w._run_cache_aware_export(job, topic_name=None)
 
         assert result is None
-        w.queue_consumer.mark_job_completed.assert_awaited_once_with(
-            "no_cancel_fallback", retry_existing=True
+        w.queue_consumer.mark_job_cancelled.assert_awaited_once_with(
+            "no_cancel_fallback", job.user_id
         )
         w._cleanup_job.assert_awaited_once_with(job)

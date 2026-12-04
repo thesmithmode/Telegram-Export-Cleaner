@@ -49,6 +49,7 @@ class ExportWorker:
     _CANCELLED_REQUEST_SHUTDOWN_TIMEOUT_SECONDS = 0.25
     _SEND_MARKER_TTL_SECONDS = 60 * 60
     _SEND_HEARTBEAT_INTERVAL_SECONDS = 30.0
+    _CANCEL_FINALIZATION_RETRY_INTERVAL_SECONDS = 1.0
     _CLAIM_SEND_STAGE_SCRIPT = (
         "if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end; "
         "redis.call('SET', KEYS[2], ARGV[1], 'EX', ARGV[2]); return 1"
@@ -68,6 +69,8 @@ class ExportWorker:
         self._last_export_cache_context: Optional[dict] = None
         self._cache_stats_task: Optional[asyncio.Task] = None
         self._deferred_cancellations: set[asyncio.Task] = set()
+        self._pending_cancel_finalizations: dict[str, ExportRequest] = {}
+        self._cancel_finalization_retry_task: Optional[asyncio.Task] = None
 
     @property
     def _redis_ops(self) -> RedisOps:
@@ -426,19 +429,29 @@ class ExportWorker:
             f"job:sending:{job.task_id}", job.task_id, on_error_level="debug"
         )
 
-    async def _finalize_cancelled_job(self, job: ExportRequest) -> bool:
-        """Finalize cancellation durably before clearing its request or publishing it."""
+    async def _try_finalize_cancelled_job(self, job: ExportRequest) -> bool:
+        """Commit the terminal state and event, resolving an ambiguous Redis reply."""
         try:
-            finalized = await self.queue_consumer.mark_job_completed(
-                job.task_id, retry_existing=True
-            )
+            finalized = await self.queue_consumer.mark_job_cancelled(job.task_id, job.user_id)
         except Exception as mark_err:
-            logger.warning("Failed to mark cancelled job %s completed: %s", job.task_id, mark_err)
-            return False
+            logger.warning("Failed to finalize cancelled job %s: %s", job.task_id, mark_err)
+            finalized = False
         if not finalized:
-            # Keep cancel_export and staging state intact. A worker restart will
-            # recover this job, see the durable cancel request, and retry finalization
-            # before any Telegram export work can resume.
+            # Redis may have committed the Lua transaction and lost only its
+            # response. Confirm from the durable event marker before deciding
+            # whether the task can be reported as cancelled.
+            try:
+                finalized = await self.queue_consumer.is_job_cancelled(job.task_id)
+            except Exception as check_err:
+                logger.warning(
+                    "Could not verify cancellation commit for %s: %s",
+                    job.task_id,
+                    check_err,
+                )
+        if not finalized:
+            # Keep cancel_export and staging intact. The live worker retries in
+            # the background; if it exits first, restart recovery sees the same
+            # request and retries before any export work resumes.
             logger.warning(
                 "Cancellation finalization for %s is not durable yet; "
                 "leaving the request pending for retry",
@@ -449,14 +462,47 @@ class ExportWorker:
             await self._cleanup_job(job)
         except Exception as cleanup_err:
             logger.warning("Cleanup failed for cancelled %s: %s", job.task_id, cleanup_err)
-        await self._redis_ops.safe_delete(
-            f"cancel_export:{job.task_id}", on_error_level="debug"
-        )
-        try:
-            await self.queue_consumer.publish_cancelled_event(job.task_id, job.user_id)
-        except Exception as event_err:
-            logger.warning("Failed to publish cancelled event for %s: %s", job.task_id, event_err)
         return True
+
+    async def _finalize_cancelled_job(self, job: ExportRequest) -> bool:
+        """Only confirm durable cancellation; keep retrying transient Redis failures."""
+        if await self._try_finalize_cancelled_job(job):
+            self._pending_cancel_finalizations.pop(job.task_id, None)
+            return True
+
+        self._pending_cancel_finalizations[job.task_id] = job
+        if self.running and (
+            self._cancel_finalization_retry_task is None
+            or self._cancel_finalization_retry_task.done()
+        ):
+            self._cancel_finalization_retry_task = asyncio.create_task(
+                self._retry_pending_cancel_finalizations(),
+                name="retry-cancel-finalizations",
+            )
+        return False
+
+    async def _retry_pending_cancel_finalizations(self) -> None:
+        """Retry staged cancellations without blocking queue processing or user replies."""
+        delay = max(0.05, self._CANCEL_FINALIZATION_RETRY_INTERVAL_SECONDS)
+        try:
+            while self.running and self._pending_cancel_finalizations:
+                await asyncio.sleep(delay)
+                for task_id, job in list(self._pending_cancel_finalizations.items()):
+                    if not self.running:
+                        break
+                    if await self._try_finalize_cancelled_job(job):
+                        self._pending_cancel_finalizations.pop(task_id, None)
+                delay = min(delay * 2, 30.0)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            self._cancel_finalization_retry_task = None
+            # A new pending item can race with task exit after the loop condition.
+            if self.running and self._pending_cancel_finalizations:
+                self._cancel_finalization_retry_task = asyncio.create_task(
+                    self._retry_pending_cancel_finalizations(),
+                    name="retry-cancel-finalizations",
+                )
 
     async def _alert_admin_session_invalid(self) -> None:
         """Уведомляет администратора о невалидной MTProto-сессии напрямую через
@@ -484,6 +530,14 @@ class ExportWorker:
             True если job отменена и обработка должна прерваться (caller вернёт True).
             False если можно продолжать.
         """
+        # A committed cancellation removes the staging payload in the same Redis
+        # transaction as its terminal marker. This guard also blocks a duplicate
+        # delivery from resuming if the original worker lost the EXEC reply.
+        if self.control_redis and (await self.queue_consumer.is_job_cancelled(job.task_id)) is True:
+            logger.info("🛑 Job %s already has a durable cancellation marker", job.task_id)
+            await self._finalize_cancelled_job(job)
+            return True
+
         await self.queue_consumer.mark_job_processing(job.task_id)
         await self.set_active_processing_job(job.task_id)
         await self.heartbeat(job.task_id, stage="start")
@@ -1606,9 +1660,18 @@ class ExportWorker:
             return
 
         if isinstance(job, ExportRequest):
+            # Queue edits go through Java, where a per-task message lock and a
+            # final Redis state check serialize them with /cancel and terminal
+            # event edits. A request already in flight cannot overwrite the
+            # cancelled message after the terminal edit.
+            if await self.is_cancelled(task_id):
+                return
+            if self.queue_consumer and (await self.queue_consumer.is_job_cancelled(task_id)) is True:
+                return
             await self.java_client.update_queue_position(
                 user_chat_id, msg_id, position, total,
                 task_id=job.task_id,
+                bot_user_id=job.user_id,
                 cancel_button_text=job.cancel_button_text,
             )
         else:
@@ -1701,6 +1764,16 @@ class ExportWorker:
             except Exception as e:
                 logger.warning(f"_cache_stats_task await failed during cleanup: {e}")
             self._cache_stats_task = None
+
+        if self._cancel_finalization_retry_task:
+            self._cancel_finalization_retry_task.cancel()
+            try:
+                await self._cancel_finalization_retry_task
+            except asyncio.CancelledError:
+                pass
+            except Exception as e:
+                logger.warning("Cancellation retry task failed during cleanup: %s", e)
+            self._cancel_finalization_retry_task = None
 
         if self.telegram_client:
             try:
