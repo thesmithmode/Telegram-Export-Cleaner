@@ -802,3 +802,22 @@ class TestStagingDurability:
         assert event["task_id"] == "task_999"
         assert event.get("bot_user_id") == 42
         assert "subscription_id" not in event
+
+    @pytest.mark.asyncio
+    async def test_publish_cancelled_event_includes_task_and_user(self):
+        import json as _json
+        mock_client = AsyncMock()
+        mock_client.xadd = AsyncMock(return_value=b"1-0")
+        consumer = self._make_consumer(mock_client)
+        with patch('queue_consumer.settings') as mock_settings:
+            mock_settings.STATS_STREAM_KEY = "stats:events"
+
+            await consumer.publish_cancelled_event("export_cancelled", 42)
+
+        mock_client.xadd.assert_called_once()
+        payload = mock_client.xadd.call_args.args[1]["payload"]
+        event = _json.loads(payload)
+        assert event["type"] == "export.cancelled"
+        assert event["task_id"] == "export_cancelled"
+        assert event["bot_user_id"] == 42
+        assert event["status"] == "cancelled"

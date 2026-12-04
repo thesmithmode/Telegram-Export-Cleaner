@@ -371,6 +371,26 @@ class QueueConsumer:
         except Exception as e:
             logger.debug(f"stats completed-xadd failed for {task_id}: {e}")
 
+    async def publish_cancelled_event(self, task_id: str, bot_user_id: int) -> None:
+        """Publish cancellation only after the worker has finalized the task."""
+        try:
+            event_data = {
+                "type": "export.cancelled",
+                "task_id": task_id,
+                "bot_user_id": bot_user_id,
+                "status": "cancelled",
+                "source": "bot",
+                "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+            await self.redis_client.xadd(
+                settings.STATS_STREAM_KEY,
+                {"payload": json.dumps(event_data)},
+                maxlen=100_000,
+                approximate=True,
+            )
+        except Exception as e:
+            logger.warning("stats cancelled-xadd failed for %s: %s", task_id, e)
+
     async def mark_job_failed(self, task_id: str, error: str,
                               subscription_id: Optional[int] = None,
                               bot_user_id: Optional[int] = None) -> bool:

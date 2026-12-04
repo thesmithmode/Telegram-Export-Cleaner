@@ -254,11 +254,17 @@ public class ExportBotCallbackHandler {
     private void handleCancelExportCallback(long chatId, long userId, int messageId, String data,
                                             BotLanguage lang, UserSession session) {
         String taskId = data.substring((ExportBot.CB_CANCEL_EXPORT + ":").length());
-        if (taskId.isBlank() || !jobProducer.cancelExportIfCurrent(userId, taskId)) {
-            messenger.editMessage(chatId, messageId, i18n.msg(lang, "bot.cancel.no_active"), null);
+        if (taskId.isBlank()) {
+            messenger.editMessageWithoutKeyboard(chatId, messageId, i18n.msg(lang, "bot.cancel.no_active"));
             return;
         }
-        messenger.editMessage(chatId, messageId, i18n.msg(lang, "bot.cancel.ok_simple"), null);
+        jobProducer.storeQueueMsgIdIfCurrent(userId, taskId, chatId, messageId);
+        messenger.editMessageWithoutKeyboard(chatId, messageId,
+                i18n.msg(lang, "bot.cancel.requested", taskId));
+        if (!jobProducer.cancelExportIfCurrent(userId, taskId)) {
+            messenger.editMessageWithoutKeyboard(chatId, messageId, i18n.msg(lang, "bot.cancel.no_active"));
+            return;
+        }
         session.reset();
     }
 

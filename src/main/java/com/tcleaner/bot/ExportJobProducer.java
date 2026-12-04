@@ -63,7 +63,13 @@ public class ExportJobProducer {
 
     public String enqueue(long userId, long userChatId, String chatIdentifier,
                           Integer topicId, String fromDate, String toDate) {
-        return enqueue(userId, userChatId, (Object) chatIdentifier, topicId, fromDate, toDate, null, null);
+        return enqueue(userId, userChatId, chatIdentifier, topicId, fromDate, toDate, null);
+    }
+
+    public String enqueue(long userId, long userChatId, String chatIdentifier,
+                          Integer topicId, String fromDate, String toDate, String cancelButtonText) {
+        return enqueue(userId, userChatId, (Object) chatIdentifier, topicId, fromDate, toDate,
+                null, null, cancelButtonText);
     }
 
     private static final DefaultRedisScript<Long> RELEASE_IF_CURRENT = new DefaultRedisScript<>(
@@ -71,8 +77,14 @@ public class ExportJobProducer {
             Long.class);
     private static final DefaultRedisScript<Long> CANCEL_IF_CURRENT = new DefaultRedisScript<>(
             "if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end "
+                    + "if redis.call('EXISTS', KEYS[3]) == 1 or redis.call('EXISTS', KEYS[4]) == 1 then "
+                    + "redis.call('DEL', KEYS[1]) return 0 end "
                     + "redis.call('SET', KEYS[2], '1', 'EX', ARGV[2]) "
                     + "redis.call('DEL', KEYS[1]) return 1",
+            Long.class);
+    private static final DefaultRedisScript<Long> STORE_QUEUE_MSG_IF_CURRENT = new DefaultRedisScript<>(
+            "if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end "
+                    + "redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3]) return 1",
             Long.class);
 
     private boolean releaseIfCurrent(long userId, String taskId) {
@@ -92,6 +104,13 @@ public class ExportJobProducer {
 
     private String enqueue(long userId, long userChatId, Object chatId, Integer topicId,
                            String fromDate, String toDate, String keywords, String excludeKeywords) {
+        return enqueue(userId, userChatId, chatId, topicId, fromDate, toDate,
+                keywords, excludeKeywords, null);
+    }
+
+    private String enqueue(long userId, long userChatId, Object chatId, Integer topicId,
+                           String fromDate, String toDate, String keywords, String excludeKeywords,
+                           String cancelButtonText) {
         String taskId = "export_" + UUID.randomUUID().toString().replace("-", "").substring(0, TASK_ID_LENGTH);
 
         ExportJobPayload payload = ExportJobPayload.builder()
@@ -104,6 +123,7 @@ public class ExportJobProducer {
                 .toDate(toDate)
                 .keywords(keywords)
                 .excludeKeywords(excludeKeywords)
+                .cancelButtonText(cancelButtonText)
                 .build();
 
         String json;
@@ -188,11 +208,51 @@ public class ExportJobProducer {
     }
 
     public void storeQueueMsgId(String taskId, long userChatId, int msgId) {
-        redis.opsForValue().set(
-                "queue_msg:" + taskId,
-                userChatId + ":" + msgId,
-                QUEUE_MSG_TTL_HOURS, TimeUnit.HOURS
-        );
+        try {
+            redis.opsForValue().set(
+                    "queue_msg:" + taskId,
+                    userChatId + ":" + msgId,
+                    QUEUE_MSG_TTL_HOURS, TimeUnit.HOURS
+            );
+        } catch (Exception ex) {
+            log.warn("Не удалось сохранить ссылку на сообщение taskId={}: {}", taskId, ex.getMessage());
+        }
+    }
+
+    public boolean storeQueueMsgIdIfCurrent(long userId, String taskId, long userChatId, int msgId) {
+        try {
+            Long stored = redis.execute(STORE_QUEUE_MSG_IF_CURRENT,
+                    List.of(ACTIVE_EXPORT_PREFIX + userId, "queue_msg:" + taskId),
+                    taskId, userChatId + ":" + msgId,
+                    String.valueOf(TimeUnit.HOURS.toSeconds(QUEUE_MSG_TTL_HOURS)));
+            return Long.valueOf(1L).equals(stored);
+        } catch (Exception ex) {
+            log.warn("Не удалось сохранить ссылку на сообщение taskId={}: {}", taskId, ex.getMessage());
+            return false;
+        }
+    }
+
+    public QueueMessageRef getQueueMessageRef(String taskId) {
+        String raw = redis.opsForValue().get("queue_msg:" + taskId);
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        int separator = raw.indexOf(':');
+        if (separator <= 0 || separator == raw.length() - 1) {
+            log.warn("Некорректная ссылка на сообщение очереди taskId={}", taskId);
+            return null;
+        }
+        try {
+            return new QueueMessageRef(
+                    Long.parseLong(raw.substring(0, separator)),
+                    Integer.parseInt(raw.substring(separator + 1)));
+        } catch (NumberFormatException ex) {
+            log.warn("Некорректная ссылка на сообщение очереди taskId={}", taskId);
+            return null;
+        }
+    }
+
+    public record QueueMessageRef(long chatId, int messageId) {
     }
 
     public String getActiveExport(long userId) {
@@ -272,31 +332,44 @@ public class ExportJobProducer {
         // Compare taskId + set cancellation flag + release reservation in one Redis transaction.
         // A stale callback cannot cancel or clear a newer export.
         Long result = redis.execute(CANCEL_IF_CURRENT,
-                List.of(ACTIVE_EXPORT_PREFIX + userId, CANCEL_EXPORT_PREFIX + taskId),
+                List.of(ACTIVE_EXPORT_PREFIX + userId, CANCEL_EXPORT_PREFIX + taskId,
+                        "job:completed:" + taskId, "job:failed:" + taskId),
                 taskId, String.valueOf(TimeUnit.MINUTES.toSeconds(ACTIVE_EXPORT_TTL_MINUTES)));
         if (!Long.valueOf(1L).equals(result)) {
             return false;
         }
 
-        // 2. Затем удаляем из очереди (если ещё не взята воркером).
+        // Если задача ещё в очереди, её удаление сразу подтверждает отмену.
+        // Если воркер уже забрал её, он опубликует terminal event после остановки.
+        boolean removedFromQueue = false;
         String json = redis.opsForValue().get(JOB_JSON_PREFIX + taskId);
         if (json != null) {
             String targetQueue = redis.opsForValue().get("job_queue:" + taskId);
             if (targetQueue != null) {
                 Long removed = redis.opsForList().remove(targetQueue, 1, json);
                 if (removed != null && removed > 0) {
+                    removedFromQueue = true;
                     log.info("Задача {} удалена из очереди {} (не успела начаться)", taskId, targetQueue);
                 }
             } else {
                 // Fallback: пробуем обе очереди
-                redis.opsForList().remove(queueName, 1, json);
-                redis.opsForList().remove(queueName + EXPRESS_QUEUE_SUFFIX, 1, json);
+                Long removedMain = redis.opsForList().remove(queueName, 1, json);
+                Long removedExpress = redis.opsForList().remove(queueName + EXPRESS_QUEUE_SUFFIX, 1, json);
+                removedFromQueue = (removedMain != null && removedMain > 0)
+                        || (removedExpress != null && removedExpress > 0);
             }
             redis.delete(JOB_JSON_PREFIX + taskId);
             redis.delete("job_queue:" + taskId);
         }
 
         log.info("Запрошена отмена экспорта {} для пользователя {}", taskId, userId);
+        if (removedFromQueue) {
+            publishCancelled(taskId, userId);
+        }
+        return true;
+    }
+
+    private void publishCancelled(String taskId, long userId) {
         publishStats(StatsEventPayload.builder()
                 .type(StatsEventType.EXPORT_CANCELLED)
                 .taskId(taskId)
@@ -305,7 +378,6 @@ public class ExportJobProducer {
                 .source("bot")
                 .ts(Instant.now())
                 .build());
-        return true;
     }
 
     /**

@@ -113,3 +113,62 @@ async def test_safe_delete_swallows_exception_debug_level():
 
     logger.debug.assert_called_once()
     logger.warning.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_safe_set_if_absent_or_same_uses_atomic_script():
+    client = AsyncMock()
+    client.eval.return_value = 1
+    logger = MagicMock(spec=logging.Logger)
+    ops = RedisOps(client, logger)
+
+    result = await ops.safe_set_if_absent_or_same("active_export:1", "task_new", ex=3600)
+
+    assert result is True
+    args = client.eval.await_args.args
+    assert "current ~= ARGV[1]" in args[0]
+    assert args[1:] == (1, "active_export:1", "task_new", "3600")
+
+
+@pytest.mark.asyncio
+async def test_safe_set_if_absent_or_same_respects_cancel_blocker():
+    client = AsyncMock()
+    client.eval.return_value = 0
+    logger = MagicMock(spec=logging.Logger)
+    ops = RedisOps(client, logger)
+
+    result = await ops.safe_set_if_absent_or_same(
+        "active_export:1", "task_old", ex=3600,
+        blocked_by_key="cancel_export:task_old",
+    )
+
+    assert result is False
+    args = client.eval.await_args.args
+    assert "EXISTS', KEYS[2]" in args[0]
+    assert args[1:] == (2, "active_export:1", "cancel_export:task_old", "task_old", "3600")
+
+
+@pytest.mark.asyncio
+async def test_safe_delete_if_value_uses_atomic_compare_delete():
+    client = AsyncMock()
+    client.eval.return_value = 0
+    logger = MagicMock(spec=logging.Logger)
+    ops = RedisOps(client, logger)
+
+    result = await ops.safe_delete_if_value("active_export:1", "task_old")
+
+    assert result is False
+    args = client.eval.await_args.args
+    assert "GET', KEYS[1]) == ARGV[1]" in args[0]
+    assert args[1:] == (1, "active_export:1", "task_old")
+
+
+@pytest.mark.asyncio
+async def test_safe_expire_calls_client_expire():
+    client = AsyncMock()
+    logger = MagicMock(spec=logging.Logger)
+    ops = RedisOps(client, logger)
+
+    await ops.safe_expire("queue_msg:task", 86400)
+
+    client.expire.assert_awaited_once_with("queue_msg:task", 86400)

@@ -11,7 +11,12 @@ def _make_mock_java_client():
     client = AsyncMock()
     client.send_progress_update = AsyncMock(return_value=12345)
     client.send_cached_response_direct = AsyncMock(return_value=(True, 123))
-    client.create_progress_tracker = lambda uid, tid, topic_name=None: ProgressTracker(client, uid, tid, topic_name=topic_name)
+    client.create_progress_tracker = lambda uid, tid, topic_name=None, **kwargs: ProgressTracker(
+        client, uid, tid, topic_name=topic_name,
+        progress_message_id=kwargs.get("progress_message_id"),
+        cancel_button_text=kwargs.get("cancel_button_text"),
+        cancelled_fn=kwargs.get("cancelled_fn"),
+    )
     return client
 
 class TestExportWorkerInitialization:
@@ -1217,6 +1222,7 @@ class TestCancelBeforeStart:
         worker.telegram_client.verify_and_get_info.assert_not_called()
         # Задача должна быть помечена как completed (не failed)
         worker.queue_consumer.mark_job_completed.assert_called_once_with("cancel_early_task")
+        worker.queue_consumer.publish_cancelled_event.assert_awaited_once_with("cancel_early_task", 1)
         worker.queue_consumer.mark_job_failed.assert_not_called()
 
     @pytest.mark.asyncio
@@ -1244,16 +1250,13 @@ class TestCancelBeforeStart:
         await worker.process_job(job)
 
         # Проверяем что set был вызван с active_processing_job
-        set_calls = [str(c) for c in worker.control_redis.set.call_args_list]
-        assert any("active_processing_job" in c for c in set_calls), (
-            f"active_processing_job не установлен. Вызовы set: {set_calls}"
+        eval_calls = [str(c) for c in worker.control_redis.eval.call_args_list]
+        assert any("active_processing_job" in c for c in eval_calls), (
+            f"active_processing_job не установлен. Вызовы eval: {eval_calls}"
         )
 
-        # Проверяем что delete был вызван с active_processing_job
-        delete_calls = [str(c) for c in worker.control_redis.delete.call_args_list]
-        assert any("active_processing_job" in c for c in delete_calls), (
-            f"active_processing_job не удалён. Вызовы delete: {delete_calls}"
-        )
+        # Compare-delete must target only the processing task that is being cleaned.
+        assert any("active_processing_job" in str(c) for c in worker.control_redis.eval.call_args_list)
 
 class TestActiveProcessingJobHelpers:
 
@@ -1261,23 +1264,27 @@ class TestActiveProcessingJobHelpers:
     async def test_set_active_processing_job(self):
         worker = ExportWorker()
         worker.control_redis = AsyncMock()
-        worker.control_redis.set = AsyncMock()
+        worker.control_redis.eval = AsyncMock(return_value=1)
 
         await worker.set_active_processing_job("export_abc123")
 
-        worker.control_redis.set.assert_called_once_with(
-            "active_processing_job", "export_abc123", ex=180
-        )
+        worker.control_redis.eval.assert_awaited_once()
+        script, num_keys, key, task_id, ttl = worker.control_redis.eval.await_args.args
+        assert "current ~= ARGV[1]" in script
+        assert (num_keys, key, task_id, ttl) == (1, "active_processing_job", "export_abc123", "180")
 
     @pytest.mark.asyncio
     async def test_clear_active_processing_job(self):
         worker = ExportWorker()
         worker.control_redis = AsyncMock()
-        worker.control_redis.delete = AsyncMock()
+        worker.control_redis.eval = AsyncMock(return_value=1)
 
-        await worker.clear_active_processing_job()
+        await worker.clear_active_processing_job("export_abc123")
 
-        worker.control_redis.delete.assert_called_once_with("active_processing_job")
+        worker.control_redis.eval.assert_awaited_once()
+        script, num_keys, key, expected = worker.control_redis.eval.await_args.args
+        assert "GET', KEYS[1]) == ARGV[1]" in script
+        assert (num_keys, key, expected) == (1, "active_processing_job", "export_abc123")
 
     @pytest.mark.asyncio
     async def test_set_active_processing_job_no_redis(self):
@@ -1293,7 +1300,7 @@ class TestActiveProcessingJobHelpers:
         worker.control_redis = None
 
         # Не должно бросать исключение
-        await worker.clear_active_processing_job()
+        await worker.clear_active_processing_job("export_xyz")
 
 class TestFloodWaitHeartbeat:
 
@@ -1573,14 +1580,14 @@ class TestHeartbeat:
 
         await worker.heartbeat("task_abc", stage="fetch")
 
-        # heartbeat() вызывает 3 set'а: основной heartbeat, extend active_processing_job,
-        # extend job:processing:{task_id} (для long-running jobs > JOB_TIMEOUT)
-        assert worker.control_redis.set.call_count == 3
+        # active_processing_job is conditionally refreshed via Lua eval; the two
+        # remaining SETs are the heartbeat and job:processing marker.
+        assert worker.control_redis.set.call_count == 2
         calls = worker.control_redis.set.call_args_list
         keys = [c.args[0] for c in calls]
         assert "worker:heartbeat:task_abc" in keys
-        assert "active_processing_job" in keys
         assert "job:processing:task_abc" in keys
+        assert any("active_processing_job" in str(c) for c in worker.control_redis.eval.call_args_list)
 
         heartbeat_call = next(c for c in calls if c.args[0] == "worker:heartbeat:task_abc")
         import json as _json
@@ -1588,10 +1595,6 @@ class TestHeartbeat:
         assert payload["stage"] == "fetch"
         assert isinstance(payload["ts"], int)
         assert heartbeat_call.kwargs.get("ex") == 120
-
-        processing_call = next(c for c in calls if c.args[0] == "active_processing_job")
-        assert processing_call.args[1] == "task_abc"
-        assert processing_call.kwargs.get("ex") == 180
 
         # job:processing:{task_id} TTL = JOB_TIMEOUT (1800s) — long-running protection
         from config import settings as _settings

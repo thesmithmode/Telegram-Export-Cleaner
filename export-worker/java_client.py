@@ -10,7 +10,7 @@ import tempfile
 import time
 import unicodedata
 from datetime import datetime
-from typing import Optional, Union, AsyncIterator
+from typing import Optional, Union, AsyncIterator, Callable, Awaitable
 
 import httpx
 
@@ -1076,8 +1076,27 @@ class JavaBotClient:
         return None
 
     def create_progress_tracker(self, user_chat_id: int, task_id: str,
-                                topic_name: Optional[str] = None):
-        return ProgressTracker(self, user_chat_id, task_id, topic_name=topic_name)
+                                topic_name: Optional[str] = None,
+                                progress_message_id: Optional[int] = None,
+                                cancel_button_text: Optional[str] = None,
+                                cancelled_fn: Optional[Callable[[], Awaitable[bool]]] = None):
+        return ProgressTracker(
+            self, user_chat_id, task_id, topic_name=topic_name,
+            progress_message_id=progress_message_id,
+            cancel_button_text=cancel_button_text,
+            cancelled_fn=cancelled_fn,
+        )
+
+    @staticmethod
+    def _cancel_keyboard(task_id: str, button_text: Optional[str]) -> Optional[str]:
+        if not button_text:
+            return None
+        return json.dumps({
+            "inline_keyboard": [[{
+                "text": button_text,
+                "callback_data": f"cancel_export:{task_id}",
+            }]],
+        }, ensure_ascii=False)
 
     async def update_queue_position(
         self,
@@ -1085,6 +1104,8 @@ class JavaBotClient:
         msg_id: int,
         position: int,
         total: int,
+        task_id: str = "",
+        cancel_button_text: Optional[str] = None,
     ) -> None:
         if not self.bot_token:
             return
@@ -1096,13 +1117,17 @@ class JavaBotClient:
 
         try:
             url = f"https://api.telegram.org/bot{self.bot_token}/editMessageText"
+            data = {
+                "chat_id": user_chat_id,
+                "message_id": msg_id,
+                "text": text,
+            }
+            keyboard = self._cancel_keyboard(task_id, cancel_button_text)
+            if keyboard:
+                data["reply_markup"] = keyboard
             await self._http_client.post(
                 url,
-                data={
-                    "chat_id": user_chat_id,
-                    "message_id": msg_id,
-                    "text": text,
-                },
+                data=data,
                 timeout=self._tg_timeout,
             )
         except Exception as e:
@@ -1128,6 +1153,7 @@ class JavaBotClient:
         progress_message_id=None,
         eta_text: Optional[str] = None,
         topic_name: Optional[str] = None,
+        cancel_button_text: Optional[str] = None,
     ):
         if counting:
             text = "🔢 Определяю количество сообщений..."
@@ -1147,24 +1173,31 @@ class JavaBotClient:
         if topic_name:
             text += f"\nТопик: {topic_name}"
 
+        keyboard = self._cancel_keyboard(task_id, cancel_button_text)
         try:
             if progress_message_id:
                 url = f"https://api.telegram.org/bot{self.bot_token}/editMessageText"
+                data = {
+                    "chat_id": user_chat_id,
+                    "message_id": progress_message_id,
+                    "text": text,
+                }
+                if keyboard:
+                    data["reply_markup"] = keyboard
                 resp = await self._http_client.post(
                     url,
-                    data={
-                        "chat_id": user_chat_id,
-                        "message_id": progress_message_id,
-                        "text": text,
-                    },
+                    data=data,
                     timeout=self._tg_timeout,
                 )
                 return progress_message_id if resp.status_code == 200 else None
             else:
                 url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
+                data = {"chat_id": user_chat_id, "text": text}
+                if keyboard:
+                    data["reply_markup"] = keyboard
                 resp = await self._http_client.post(
                     url,
-                    data={"chat_id": user_chat_id, "text": text},
+                    data=data,
                     timeout=self._tg_timeout,
                 )
                 if resp.status_code == 200:
@@ -1194,12 +1227,17 @@ def _format_eta(seconds: float) -> Optional[str]:
 
 class ProgressTracker:
 
-    def __init__(self, client, user_chat_id, task_id, topic_name: Optional[str] = None):
+    def __init__(self, client, user_chat_id, task_id, topic_name: Optional[str] = None,
+                 progress_message_id: Optional[int] = None,
+                 cancel_button_text: Optional[str] = None,
+                 cancelled_fn: Optional[Callable[[], Awaitable[bool]]] = None):
         self._client = client
         self._user_chat_id = user_chat_id
         self._task_id = task_id
         self._topic_name = topic_name
-        self._message_id: Optional[int] = None
+        self._message_id: Optional[int] = progress_message_id
+        self._cancel_button_text = cancel_button_text
+        self._cancelled_fn = cancelled_fn
         self._total: Optional[int] = None
         self._last_reported_pct = 0
         self._last_reported_at = 0.0
@@ -1207,6 +1245,13 @@ class ProgressTracker:
         self._baseline_count = 0
         self._last_count: int = 0
         self._total_adjustment_logged = False
+
+    async def _send_progress_update(self, *args, **kwargs):
+        # A late progress edit must not overwrite the user's cancellation-pending
+        # message or restore its inline button while the worker is stopping.
+        if self._cancelled_fn and await self._cancelled_fn():
+            return self._message_id
+        return await self._client.send_progress_update(*args, **kwargs)
 
     def _raise_total_to_observed(self, count: int) -> None:
         if self._total is not None and count > self._total:
@@ -1229,9 +1274,11 @@ class ProgressTracker:
         self._last_reported_at = time.time()
         self._last_reported_pct = 0
         self._baseline_count = 0
-        self._message_id = await self._client.send_progress_update(
+        self._message_id = await self._send_progress_update(
             self._user_chat_id, self._task_id, 0, total=total, started=True,
             topic_name=self._topic_name,
+            progress_message_id=self._message_id,
+            cancel_button_text=self._cancel_button_text,
         )
 
     async def set_total(self, total):
@@ -1241,25 +1288,27 @@ class ProgressTracker:
         # воркер не застрял, а дальше track() будет слать "📊 Экспортировано N...".
         if not total:
             if self._message_id:
-                await self._client.send_progress_update(
+                await self._send_progress_update(
                     self._user_chat_id,
                     self._task_id,
                     message_count=self._baseline_count,
                     started=True,
                     progress_message_id=self._message_id,
                     topic_name=self._topic_name,
+                    cancel_button_text=self._cancel_button_text,
                 )
             return
         self._total = total
         self._raise_total_to_observed(self._last_count)
         if self._message_id:
-            await self._client.send_progress_update(
+            await self._send_progress_update(
                 self._user_chat_id,
                 self._task_id,
                 message_count=self._baseline_count,
                 total=self._total,
                 progress_message_id=self._message_id,
                 topic_name=self._topic_name,
+                cancel_button_text=self._cancel_button_text,
             )
 
     async def seed(self, cached_count: int) -> None:
@@ -1269,13 +1318,14 @@ class ProgressTracker:
         self._start_time = time.time()  # ETA timer starts fresh from "now"
         self._last_reported_at = self._start_time
         self._last_reported_pct = min(cached_count * 100 // self._total, 100)
-        mid = await self._client.send_progress_update(
+        mid = await self._send_progress_update(
             self._user_chat_id,
             self._task_id,
             cached_count,
             self._total,
             progress_message_id=self._message_id,
             topic_name=self._topic_name,
+            cancel_button_text=self._cancel_button_text,
         )
         if mid:
             self._message_id = mid
@@ -1319,7 +1369,7 @@ class ProgressTracker:
                 remaining = self._total - count
                 eta_text = _format_eta(remaining / rate)
 
-        mid = await self._client.send_progress_update(
+        mid = await self._send_progress_update(
             self._user_chat_id,
             self._task_id,
             count,
@@ -1327,6 +1377,7 @@ class ProgressTracker:
             progress_message_id=self._message_id,
             eta_text=eta_text,
             topic_name=self._topic_name,
+            cancel_button_text=self._cancel_button_text,
         )
         if mid:
             self._message_id = mid
@@ -1337,13 +1388,14 @@ class ProgressTracker:
         # messages.GetHistory (count-only) ждёт FloodWait до 20с.
         if not self._message_id:
             return
-        await self._client.send_progress_update(
+        await self._send_progress_update(
             self._user_chat_id,
             self._task_id,
             message_count=0,
             counting=True,
             progress_message_id=self._message_id,
             topic_name=self._topic_name,
+            cancel_button_text=self._cancel_button_text,
         )
 
     async def on_floodwait(self, wait_seconds: int) -> None:
@@ -1351,7 +1403,7 @@ class ProgressTracker:
             return
         if self._baseline_count <= 0:
             self._raise_total_to_observed(self._last_count)
-        await self._client.send_progress_update(
+        await self._send_progress_update(
             self._user_chat_id,
             self._task_id,
             message_count=self._last_count,
@@ -1359,18 +1411,24 @@ class ProgressTracker:
             progress_message_id=self._message_id,
             eta_text=f"⏳ Telegram: ожидание ~{wait_seconds}с",
             topic_name=self._topic_name,
+            cancel_button_text=self._cancel_button_text,
         )
 
     async def finalize(self, count):
         final_total = self._total if self._total is not None else count
-        await self._client.send_progress_update(
+        await self._send_progress_update(
             self._user_chat_id,
             self._task_id,
             count,
             final_total,
             progress_message_id=self._message_id,
             topic_name=self._topic_name,
+            cancel_button_text=self._cancel_button_text,
         )
+
+    @property
+    def message_id(self) -> Optional[int]:
+        return self._message_id
 
 async def create_java_client() -> JavaBotClient:
     client = JavaBotClient()
