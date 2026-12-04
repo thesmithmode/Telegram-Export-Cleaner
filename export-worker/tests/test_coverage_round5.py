@@ -73,6 +73,8 @@ def _bare_worker() -> ExportWorker:
     w.jobs_processed = 0
     w.jobs_failed = 0
     w._cache_stats_task = None
+    w._pending_cancel_finalizations = {}
+    w._cancel_finalization_retry_task = None
     return w
 
 
