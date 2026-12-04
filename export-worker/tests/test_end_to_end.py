@@ -118,8 +118,8 @@ class TestExportWorkerE2E:
         worker.queue_consumer.publish_cancelled_event.assert_awaited_once_with("export_old", 42)
 
     async def test_cancel_redis_failure_recovers_without_resuming_export(self, monkeypatch):
-        from fakeredis.aioredis import FakeRedis
-        from main import ExportWorker, RedisOps
+        import redis.asyncio as aioredis
+        from main import ExportWorker
         from queue_consumer import QueueConsumer, JOB_MARKER_TTL
 
         with patch("queue_consumer.settings") as queue_settings:
@@ -132,7 +132,10 @@ class TestExportWorkerE2E:
             queue_settings.JOB_TIMEOUT = 3600
             queue_settings.STATS_STREAM_KEY = "stats:events"
 
-            redis = FakeRedis(decode_responses=True)
+            # The E2E workflow provides a real Redis service; use an isolated
+            # database so Redis transaction behavior matches production.
+            redis = aioredis.from_url("redis://localhost:6379/15", decode_responses=True)
+            await redis.flushdb()
             consumer = QueueConsumer()
             consumer.redis_client = redis
             job = ExportRequest(
@@ -167,25 +170,6 @@ class TestExportWorkerE2E:
                 return real_pipeline(transaction=transaction)
 
             monkeypatch.setattr(redis, "pipeline", pipeline_with_one_failure)
-
-            async def safe_set_if_absent_or_same(
-                ops, key, value, ex=None, blocked_by_key=None, on_error_level="warning"
-            ):
-                if blocked_by_key and await ops._client.exists(blocked_by_key):
-                    return False
-                current = await ops._client.get(key)
-                if current is not None and current != value:
-                    return False
-                await ops._client.set(key, value, ex=ex)
-                return True
-
-            async def safe_delete_if_value(ops, key, expected_value, on_error_level="warning"):
-                if await ops._client.get(key) != expected_value:
-                    return False
-                return bool(await ops._client.delete(key))
-
-            monkeypatch.setattr(RedisOps, "safe_set_if_absent_or_same", safe_set_if_absent_or_same)
-            monkeypatch.setattr(RedisOps, "safe_delete_if_value", safe_delete_if_value)
 
             first_worker = ExportWorker()
             first_worker.control_redis = redis
