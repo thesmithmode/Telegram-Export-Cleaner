@@ -151,6 +151,25 @@ class ExportEventIngestionServiceTest {
     }
 
     @Test
+    @DisplayName("повторный CANCELLED не создаёт дубликат и не меняет терминальный статус")
+    void duplicateCancellationRemainsIdempotent() {
+        service.ingest(started());
+        StatsEventPayload cancelled = StatsEventPayload.builder()
+                .type(StatsEventType.EXPORT_CANCELLED)
+                .taskId(TASK).botUserId(USER_ID)
+                .status("cancelled").ts(TS.plusSeconds(30)).build();
+
+        service.ingest(cancelled);
+        service.ingest(cancelled);
+
+        ExportEvent event = events.findByTaskId(TASK).orElseThrow();
+        assertThat(events.count()).isEqualTo(1);
+        assertThat(event.getStatus()).isEqualTo(ExportStatus.CANCELLED);
+        assertThat(event.getFinishedAt()).isEqualTo(TS.plusSeconds(30));
+        assertThat(users.findById(USER_ID).orElseThrow().getTotalExports()).isZero();
+    }
+
+    @Test
     @DisplayName("bytes_measured дописывает байты, не меняя статус")
     void bytesMeasuredUpdatesBytesOnly() {
         service.ingest(started());

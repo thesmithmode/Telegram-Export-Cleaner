@@ -17,6 +17,7 @@ import org.telegram.telegrambots.meta.api.objects.message.Message;
 import org.telegram.telegrambots.meta.api.objects.commands.scope.BotCommandScopeDefault;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
 import org.telegram.telegrambots.meta.exceptions.TelegramApiException;
+import org.telegram.telegrambots.meta.exceptions.TelegramApiRequestException;
 import org.telegram.telegrambots.meta.generics.TelegramClient;
 import org.telegram.telegrambots.meta.api.methods.menubutton.SetChatMenuButton;
 import org.telegram.telegrambots.meta.api.objects.menubutton.MenuButtonWebApp;
@@ -28,6 +29,12 @@ import java.util.List;
 @Service
 @ConditionalOnExpression("'${telegram.bot.token:}' != ''")
 public class BotMessenger {
+
+    public enum EditOutcome {
+        UPDATED,
+        PERMANENT_FAILURE,
+        RETRYABLE_FAILURE
+    }
 
     private static final Logger log = LoggerFactory.getLogger(BotMessenger.class);
     private static final Object[] TASK_MESSAGE_LOCKS = createTaskMessageLocks();
@@ -119,6 +126,15 @@ public class BotMessenger {
 
     public boolean tryEditMessage(long chatId, int messageId, String text,
                                   InlineKeyboardMarkup keyboard) {
+        return tryEditMessageWithOutcome(chatId, messageId, text, keyboard) == EditOutcome.UPDATED;
+    }
+
+    /**
+     * Edits a message and distinguishes terminal Telegram rejections from failures
+     * that can succeed on a later retry (network, rate limits, and server errors).
+     */
+    public EditOutcome tryEditMessageWithOutcome(long chatId, int messageId, String text,
+                                                 InlineKeyboardMarkup keyboard) {
         EditMessageText.EditMessageTextBuilder<?, ?> builder = EditMessageText.builder()
                 .chatId(String.valueOf(chatId))
                 .messageId(messageId)
@@ -128,18 +144,33 @@ public class BotMessenger {
         }
         try {
             telegramClient.execute(builder.build());
-            return true;
+            return EditOutcome.UPDATED;
         } catch (TelegramApiException e) {
             // Telegram reports an idempotent retry of the same terminal text as
             // an error. It already has the desired contents, so it is success.
             if (e.getMessage() != null
                     && e.getMessage().toLowerCase(java.util.Locale.ROOT).contains("message is not modified")) {
-                return true;
+                return EditOutcome.UPDATED;
+            }
+            if (isPermanentEditRejection(e)) {
+                log.warn("Telegram отклонил редактирование сообщения {} в чате {}: {}",
+                        messageId, chatId, e.getMessage());
+                return EditOutcome.PERMANENT_FAILURE;
             }
             log.debug("Не удалось отредактировать сообщение {} в чате {}: {}",
                     messageId, chatId, e.getMessage());
+            return EditOutcome.RETRYABLE_FAILURE;
+        }
+    }
+
+    private static boolean isPermanentEditRejection(TelegramApiException exception) {
+        if (!(exception instanceof TelegramApiRequestException requestException)) {
             return false;
         }
+        Integer errorCode = requestException.getErrorCode();
+        // A 4xx response will not succeed unchanged. Telegram's 429 is the
+        // explicit rate-limit response and must stay pending for a later retry.
+        return errorCode != null && errorCode >= 400 && errorCode < 500 && errorCode != 429;
     }
 
     public void editMessageWithoutKeyboard(long chatId, int messageId, String text) {
@@ -149,6 +180,11 @@ public class BotMessenger {
 
     public boolean tryEditMessageWithoutKeyboard(long chatId, int messageId, String text) {
         return tryEditMessage(chatId, messageId, text,
+                InlineKeyboardMarkup.builder().keyboard(List.of()).build());
+    }
+
+    public EditOutcome tryEditMessageWithoutKeyboardWithOutcome(long chatId, int messageId, String text) {
+        return tryEditMessageWithOutcome(chatId, messageId, text,
                 InlineKeyboardMarkup.builder().keyboard(List.of()).build());
     }
 

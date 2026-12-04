@@ -4,6 +4,8 @@ import com.tcleaner.core.BotLanguage;
 import com.tcleaner.dashboard.events.StatsEventPayload;
 import com.tcleaner.dashboard.events.StatsEventType;
 import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.stereotype.Service;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
@@ -14,6 +16,8 @@ import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKe
 @Service
 @ConditionalOnExpression("'${telegram.bot.token:}' != ''")
 public class BotExportStatusNotifier {
+
+    private static final Logger log = LoggerFactory.getLogger(BotExportStatusNotifier.class);
 
     private final ExportJobProducer jobProducer;
     private final BotMessenger messenger;
@@ -55,11 +59,23 @@ public class BotExportStatusNotifier {
             String messageKey = type == StatsEventType.EXPORT_CANCELLED
                     ? "bot.cancel.ok" : "bot.task.completed";
             messenger.withTaskMessageLock(payload.getTaskId(), () -> {
-                boolean updated = messenger.tryEditMessageWithoutKeyboard(
-                        message.chatId(), message.messageId(),
-                        i18n.msg(lang, messageKey, payload.getTaskId()));
-                if (!updated && type == StatsEventType.EXPORT_CANCELLED) {
-                    throw new IllegalStateException("Telegram did not accept cancelled status edit");
+                String text = i18n.msg(lang, messageKey, payload.getTaskId());
+                if (type == StatsEventType.EXPORT_CANCELLED) {
+                    BotMessenger.EditOutcome outcome = messenger.tryEditMessageWithoutKeyboardWithOutcome(
+                            message.chatId(), message.messageId(), text);
+                    if (outcome == BotMessenger.EditOutcome.RETRYABLE_FAILURE) {
+                        throw new IllegalStateException("Temporary Telegram failure while editing cancelled status");
+                    }
+                    if (outcome == BotMessenger.EditOutcome.PERMANENT_FAILURE) {
+                        // The export is already durably cancelled. An uneditable
+                        // message cannot recover, so continue to stats ingestion.
+                        log.warn("Cannot update Telegram message for cancelled task {} (chat={}, message={}); " +
+                                        "proceeding with cancellation ingestion",
+                                payload.getTaskId(), message.chatId(), message.messageId());
+                    }
+                } else {
+                    messenger.tryEditMessageWithoutKeyboard(
+                            message.chatId(), message.messageId(), text);
                 }
             });
         } else {
