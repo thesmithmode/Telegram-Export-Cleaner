@@ -345,6 +345,7 @@ class TestExportWorkerE2E:
         ("missing_final", True),  # Java fallback send failed / no ref can arrive.
         ("stored", True),         # The short-lived queue_msg expired after being persisted.
         ("pending", False),       # Initial message creation may still produce a late link.
+        (None, True),              # The pending marker itself expired; no late link can arrive.
     ])
     async def test_java_cancel_request_from_staging_is_finalized_by_worker(
         self, reference_state, expected_final
@@ -381,10 +382,11 @@ class TestExportWorkerE2E:
                 f"staging:meta:{job.task_id}", JOB_MARKER_TTL,
                 json.dumps({"queue": consumer.staging_name, "payload": payload}),
             )
-            await redis.set(
-                f"queue_msg_ref_state:{job.task_id}", reference_state,
-                ex=QUEUE_MSG_REF_STATE_TTL_SECONDS,
-            )
+            if reference_state is not None:
+                await redis.set(
+                    f"queue_msg_ref_state:{job.task_id}", reference_state,
+                    ex=QUEUE_MSG_REF_STATE_TTL_SECONDS,
+                )
             await redis.setex("active_export:42", 3600, job.task_id)
 
             # Same six-key Lua request protocol as ExportJobProducer.requestCancel:

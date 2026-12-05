@@ -97,6 +97,7 @@ class BotExportStatusNotifierTest {
         when(producer.getQueueMessageRef("export_waiting_for_message"))
                 .thenReturn(null)
                 .thenReturn(new ExportJobProducer.QueueMessageRef(123L, 82));
+        when(producer.isQueueMessageRefFinal("export_waiting_for_message")).thenReturn(false);
         when(userUpserter.resolveLanguage(42L)).thenReturn(BotLanguage.RU);
         when(messenger.tryEditMessageWithoutKeyboardWithOutcome(123L, 82,
                 "✅ Экспорт export_waiting_for_message отменён."))
@@ -109,6 +110,7 @@ class BotExportStatusNotifierTest {
         assertDoesNotThrow(() -> notifier.handle(cancelled));
 
         verify(producer, org.mockito.Mockito.times(2)).getQueueMessageRef("export_waiting_for_message");
+        verify(producer).isQueueMessageRefFinal("export_waiting_for_message");
         verify(messenger).tryEditMessageWithoutKeyboardWithOutcome(
                 123L, 82, "✅ Экспорт export_waiting_for_message отменён.");
     }

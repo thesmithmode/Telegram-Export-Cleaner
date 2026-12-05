@@ -390,10 +390,16 @@ class CoverageRound5Tests {
         }
 
         @Test
-        @DisplayName("storeQueueMsgId: пишет ключ с TTL 2h")
+        @DisplayName("storeQueueMsgId: атомарно пишет ссылку с TTL 2h и finality marker на 7d")
         void storeQueueMsgId() {
-            producer.storeQueueMsgId("task_x", 100L, 42);
-            verify(valueOps).set(eq("queue_msg:task_x"), eq("100:42"), eq(2L), any());
+            when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class),
+                    eq(List.of("queue_msg:task_x", "queue_msg_ref_state:task_x")),
+                    eq("100:42"), eq("7200"), eq("604800"))).thenReturn(1L);
+
+            assertThat(producer.storeQueueMsgId("task_x", 100L, 42)).isTrue();
+            verify(redis).execute(any(org.springframework.data.redis.core.script.RedisScript.class),
+                    eq(List.of("queue_msg:task_x", "queue_msg_ref_state:task_x")),
+                    eq("100:42"), eq("7200"), eq("604800"));
         }
 
         @Test
