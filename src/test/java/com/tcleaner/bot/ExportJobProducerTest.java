@@ -160,7 +160,7 @@ class ExportJobProducerTest {
 
         @Test
         @DisplayName("Очередная отмена завершается одной Lua-фиксацией со статусом и событием")
-        void queuedCancelUsesAtomicTerminalAndEventScript() {
+        void queuedCancelUsesAtomicTerminalAndEventScript() throws Exception {
             String taskId = "export_known_queue";
             when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString())).thenReturn(1L);
             when(redis.execute(any(RedisScript.class), anyList(), eq(taskId), anyString(),
@@ -170,14 +170,17 @@ class ExportJobProducerTest {
 
             assertTrue(result.accepted());
             assertFalse(result.removedFromQueue());
-            jobProducer.completeCancelRequest(35L, taskId, result);
+            jobProducer.completeCancelRequest(35L, taskId, result, true);
 
+            ArgumentCaptor<String> eventPayload = ArgumentCaptor.forClass(String.class);
             verify(redis).execute(any(RedisScript.class), eq(List.of(
                             "cancel_export:" + taskId, "job:completed:" + taskId,
                             "job_json:" + taskId, "job_queue:" + taskId, "stats:events",
                             "telegram_export", "telegram_export_express",
                             "job:cancelled_event:" + taskId, "job:failed:" + taskId)),
-                    eq(taskId), anyString(), eq("86400"), anyString(), eq("100000"));
+                    eq(taskId), anyString(), eq("86400"), eventPayload.capture(), eq("100000"));
+            assertTrue(new ObjectMapper().readTree(eventPayload.getValue())
+                    .path("queue_message_ref_final").asBoolean());
         }
 
         @Test
@@ -863,7 +866,7 @@ class ExportJobProducerTest {
         @Test
         @DisplayName("storeQueueMsgId: сохраняет key=queue_msg:<taskId> value=chatId:msgId")
         void storeQueueMsgId_storesCorrectKeyAndValue() {
-            jobProducer.storeQueueMsgId("export_abc", 99L, 42);
+            assertTrue(jobProducer.storeQueueMsgId("export_abc", 99L, 42));
 
             verify(valueOps).set(
                     eq("queue_msg:export_abc"),
@@ -871,6 +874,15 @@ class ExportJobProducerTest {
                     eq(2L),
                     eq(TimeUnit.HOURS)
             );
+        }
+
+        @Test
+        @DisplayName("storeQueueMsgId: сообщает о неудачной записи ссылки")
+        void storeQueueMsgIdReturnsFalseWhenRedisWriteFails() {
+            doThrow(new RuntimeException("Redis unavailable")).when(valueOps).set(
+                    eq("queue_msg:export_abc"), eq("99:42"), eq(2L), eq(TimeUnit.HOURS));
+
+            assertFalse(jobProducer.storeQueueMsgId("export_abc", 99L, 42));
         }
     }
 }

@@ -196,6 +196,7 @@ public class ExportBotCommandHandler {
         ExportJobProducer.CancelRequestResult cancelResult =
                 jobProducer.requestCancelIfCurrent(userId, activeTaskId);
         int[] fallbackMessageRef = {0};
+        boolean[] queueMessageRefStored = {message != null};
         messenger.withTaskMessageLock(activeTaskId, () -> {
             boolean alreadyCancelled = cancelResult.accepted() && jobProducer.isJobCancelled(activeTaskId);
             String responseText = alreadyCancelled
@@ -210,7 +211,8 @@ public class ExportBotCommandHandler {
             } else {
                 fallbackMessageRef[0] = messenger.sendGetId(chatId, responseText);
                 if (fallbackMessageRef[0] > 0) {
-                    jobProducer.storeQueueMsgId(activeTaskId, chatId, fallbackMessageRef[0]);
+                    queueMessageRefStored[0] = jobProducer.storeQueueMsgId(
+                            activeTaskId, chatId, fallbackMessageRef[0]);
                 }
             }
         });
@@ -219,7 +221,7 @@ public class ExportBotCommandHandler {
             return;
         }
 
-        jobProducer.completeCancelRequest(userId, activeTaskId, cancelResult);
+        jobProducer.completeCancelRequest(userId, activeTaskId, cancelResult, !queueMessageRefStored[0]);
         if (jobProducer.isJobCancelled(activeTaskId)) {
             String cancelledText = i18n.msg(lang, "bot.cancel.ok", activeTaskId);
             messenger.withTaskMessageLock(activeTaskId, () -> {
