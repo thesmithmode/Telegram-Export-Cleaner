@@ -192,6 +192,35 @@ class BotExportStatusNotifierTest {
     }
 
     @Test
+    void expiredQueueMessageReferenceIsFinalEvenWhenEventPredatesTheMarker() {
+        ExportJobProducer producer = mock(ExportJobProducer.class);
+        BotMessenger messenger = mock(BotMessenger.class);
+        BotExportStatusNotifier notifier = new BotExportStatusNotifier(
+                producer, messenger, new BotI18n(messageSource()), mock(BotUserUpserter.class));
+        StatsEventPayload cancelled = cancelledTask("export_expired_queue_message_ref");
+        when(producer.isQueueMessageRefFinal("export_expired_queue_message_ref")).thenReturn(true);
+
+        assertDoesNotThrow(() -> notifier.handle(cancelled));
+
+        verify(producer).getQueueMessageRef("export_expired_queue_message_ref");
+        verify(producer).isQueueMessageRefFinal("export_expired_queue_message_ref");
+        verify(messenger, never()).tryEditMessageWithoutKeyboardWithOutcome(
+                anyLong(), anyInt(), anyString());
+    }
+
+    @Test
+    void temporaryRedisFailureWhileCheckingReferenceFinalityKeepsCancellationRetryable() {
+        ExportJobProducer producer = mock(ExportJobProducer.class);
+        BotExportStatusNotifier notifier = new BotExportStatusNotifier(
+                producer, mock(BotMessenger.class), new BotI18n(messageSource()), mock(BotUserUpserter.class));
+        when(producer.isQueueMessageRefFinal("export_ref_state_redis_failure"))
+                .thenThrow(new IllegalStateException("Redis unavailable"));
+
+        assertThrows(IllegalStateException.class,
+                () -> notifier.handle(cancelledTask("export_ref_state_redis_failure")));
+    }
+
+    @Test
     void queueProgressIsDroppedAfterTerminalState() {
         ExportJobProducer producer = mock(ExportJobProducer.class);
         BotMessenger messenger = mock(BotMessenger.class);

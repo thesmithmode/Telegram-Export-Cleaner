@@ -14,6 +14,7 @@ from models import ExportRequest
 logger = logging.getLogger(__name__)
 
 JOB_MARKER_TTL = 3600  # 1 hour — TTL for completed/failed job markers in Redis
+QUEUE_MSG_REF_STATE_TTL_SECONDS = 7 * 24 * 60 * 60
 MAX_PENDING_RETURN = 100  # Max number of pending jobs to deserialize (prevents OOM)
 
 _FINALIZE_CANCELLED_SCRIPT = """
@@ -421,6 +422,12 @@ class QueueConsumer:
                 "source": "worker",
                 "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             }
+            queue_message_ref, queue_message_ref_state = await self.redis_client.mget([
+                f"queue_msg:{task_id}",
+                f"queue_msg_ref_state:{task_id}",
+            ])
+            if queue_message_ref is not None or queue_message_ref_state in {"stored", "missing_final"}:
+                event_data["queue_message_ref_final"] = True
             result = await self.redis_client.eval(
                 _FINALIZE_CANCELLED_SCRIPT,
                 9,

@@ -2,7 +2,7 @@
 import asyncio
 
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 from main import ExportWorker
 from java_client import ProgressTracker
@@ -21,6 +21,57 @@ def _make_mock_java_client():
         cancelled_fn=kwargs.get("cancelled_fn"),
     )
     return client
+
+
+def _assert_queue_message_ref_state_written(worker, task_id):
+    pipe_set_calls = worker._test_pipe.set.call_args_list
+    message_refs = [c for c in pipe_set_calls if c.args[:1] == (f"queue_msg:{task_id}",)]
+    states = [c for c in pipe_set_calls if c.args[:1] == (f"queue_msg_ref_state:{task_id}",)]
+    assert message_refs, f"queue_msg:{task_id} was not persisted"
+    assert states, f"queue_msg_ref_state:{task_id} tombstone was not persisted"
+    assert message_refs[-1].kwargs.get("ex") == 24 * 60 * 60
+    assert states[-1].args[1] == "stored"
+    assert states[-1].kwargs.get("ex") == 7 * 24 * 60 * 60
+
+
+class TestQueueMessageReferencePersistence:
+
+    @pytest.mark.asyncio
+    async def test_persist_tracker_message_stores_ref_and_expiry_tombstone_atomically(self):
+        worker = ExportWorker()
+        worker.control_redis = MagicMock()
+        pipe = MagicMock()
+        pipe.execute = AsyncMock(return_value=[True, True])
+        worker.control_redis.pipeline.return_value = pipe
+        job = ExportRequest(task_id="persist_queue_ref", user_id=42, user_chat_id=123, chat_id=100)
+        tracker = MagicMock(message_id=77)
+
+        await worker._persist_tracker_message(job, tracker)
+
+        worker.control_redis.pipeline.assert_called_once_with(transaction=True)
+        assert pipe.set.call_args_list[0].args == (
+            "queue_msg:persist_queue_ref", "123:77"
+        )
+        assert pipe.set.call_args_list[0].kwargs == {"ex": 24 * 60 * 60}
+        assert pipe.set.call_args_list[1].args == (
+            "queue_msg_ref_state:persist_queue_ref", "stored"
+        )
+        assert pipe.set.call_args_list[1].kwargs["ex"] == 7 * 24 * 60 * 60
+        pipe.execute.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_tracker_reference_storage_failure_is_best_effort(self):
+        worker = ExportWorker()
+        worker.control_redis = MagicMock()
+        pipe = MagicMock()
+        pipe.execute = AsyncMock(side_effect=RuntimeError("Redis unavailable"))
+        worker.control_redis.pipeline.return_value = pipe
+        job = ExportRequest(task_id="persist_queue_ref_failure", user_id=42,
+                            user_chat_id=123, chat_id=100)
+
+        await worker._persist_tracker_message(job, MagicMock(message_id=77))
+
+        pipe.execute.assert_awaited_once()
 
 
 class TestCancellationSendBarrier:
@@ -546,7 +597,9 @@ class TestChatIdNormalization:
         # СТРОГО: canonical-маппинг должен быть записан в Redis, иначе Java-бот
         # не сможет зарезолвить username→numeric на fast-path при следующем
         # экспорте того же чата.
-        worker.control_redis.pipeline.assert_called_once()
+        assert worker.control_redis.pipeline.call_args_list == [
+            call(transaction=True), call(transaction=True)
+        ]
         pipe_set_calls = worker._test_pipe.set.call_args_list
         matching = [
             c for c in pipe_set_calls
@@ -559,7 +612,8 @@ class TestChatIdNormalization:
         # TTL должен быть ~30 дней — иначе маппинг слишком быстро протухнет
         assert matching[0].kwargs.get("ex") == 86400 * 30
         # pipe.execute должен быть awaited — иначе команды просто накоплены и не ушли в Redis
-        worker._test_pipe.execute.assert_awaited_once()
+        assert worker._test_pipe.execute.await_count == 2
+        _assert_queue_message_ref_state_written(worker, job.task_id)
 
     @pytest.mark.asyncio
     async def test_chat_id_no_change_when_already_canonical(self, worker):
@@ -607,7 +661,11 @@ class TestChatIdNormalization:
             f"Обратный canonical:<numeric_id>→<username> не записан. "
             f"Все pipe.set: {list(pipe_set_calls)}"
         )
-        worker._test_pipe.execute.assert_awaited_once()
+        assert worker.control_redis.pipeline.call_args_list == [
+            call(transaction=True), call(transaction=True)
+        ]
+        assert worker._test_pipe.execute.await_count == 2
+        _assert_queue_message_ref_state_written(worker, job.task_id)
 
 class TestThreePathCaching:
 

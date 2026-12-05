@@ -153,7 +153,20 @@ public class ExportJobProducer {
             Long.class);
     private static final DefaultRedisScript<Long> STORE_QUEUE_MSG_IF_CURRENT = new DefaultRedisScript<>(
             "if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end "
-                    + "redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3]) return 1",
+                    + "redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3]) "
+                    + "redis.call('SET', KEYS[3], 'stored', 'EX', ARGV[4]) return 1",
+            Long.class);
+    private static final DefaultRedisScript<Long> STORE_QUEUE_MSG = new DefaultRedisScript<>(
+            "redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2]); "
+                    + "redis.call('SET', KEYS[2], 'stored', 'EX', ARGV[3]); return 1",
+            Long.class);
+    private static final DefaultRedisScript<Long> FINALIZE_QUEUE_MSG_REF = new DefaultRedisScript<>(
+            "if redis.call('EXISTS', KEYS[1]) == 1 then "
+                    + "redis.call('SET', KEYS[2], 'stored', 'EX', ARGV[2]); return 1 end "
+                    + "local state = redis.call('GET', KEYS[2]); "
+                    + "if state == 'stored' or state == 'missing_final' then return 1 end "
+                    + "if state == 'pending' and ARGV[1] ~= 'true' then return 0 end "
+                    + "redis.call('SET', KEYS[2], 'missing_final', 'EX', ARGV[2]); return 1",
             Long.class);
 
     private boolean releaseIfCurrent(long userId, String taskId) {
@@ -165,8 +178,10 @@ public class ExportJobProducer {
     private static final String CANCEL_EXPORT_PREFIX = "cancel_export:";
     private static final String JOB_JSON_PREFIX = "job_json:";
     private static final String ACTIVE_PROCESSING_JOB_KEY = "active_processing_job";
+    private static final String QUEUE_MSG_REF_STATE_PREFIX = "queue_msg_ref_state:";
     private static final long ACTIVE_EXPORT_TTL_MINUTES = 60;
     private static final long QUEUE_MSG_TTL_HOURS = 2;
+    private static final long QUEUE_MSG_REF_STATE_TTL_DAYS = 7;
     private static final int TASK_ID_LENGTH = 16;
     private static final String EXPRESS_QUEUE_SUFFIX = "_express";
     private static final String SUBSCRIPTION_QUEUE_SUFFIX = "_subscription";
@@ -221,6 +236,8 @@ public class ExportJobProducer {
             // Если же SET упадёт до LPUSH — задача не попадёт в очередь (безопасно).
             redis.opsForValue().set(JOB_JSON_PREFIX + taskId, json, ACTIVE_EXPORT_TTL_MINUTES, TimeUnit.MINUTES);
             redis.opsForValue().set("job_queue:" + taskId, targetQueue, ACTIVE_EXPORT_TTL_MINUTES, TimeUnit.MINUTES);
+            redis.opsForValue().set(QUEUE_MSG_REF_STATE_PREFIX + taskId, "pending",
+                    QUEUE_MSG_REF_STATE_TTL_DAYS, TimeUnit.DAYS);
             redis.opsForList().rightPush(targetQueue, json);
             log.info("Задача {} добавлена в очередь {} (chat_id={}, cached={})", taskId, targetQueue, chatId, cached);
             publishExportStarted(taskId, userId, chatId, topicId, fromDate, toDate, keywords, excludeKeywords);
@@ -278,12 +295,12 @@ public class ExportJobProducer {
 
     public boolean storeQueueMsgId(String taskId, long userChatId, int msgId) {
         try {
-            redis.opsForValue().set(
-                    "queue_msg:" + taskId,
+            Long stored = redis.execute(STORE_QUEUE_MSG,
+                    List.of("queue_msg:" + taskId, QUEUE_MSG_REF_STATE_PREFIX + taskId),
                     userChatId + ":" + msgId,
-                    QUEUE_MSG_TTL_HOURS, TimeUnit.HOURS
-            );
-            return true;
+                    String.valueOf(TimeUnit.HOURS.toSeconds(QUEUE_MSG_TTL_HOURS)),
+                    String.valueOf(TimeUnit.DAYS.toSeconds(QUEUE_MSG_REF_STATE_TTL_DAYS)));
+            return Long.valueOf(1L).equals(stored);
         } catch (Exception ex) {
             log.warn("Не удалось сохранить ссылку на сообщение taskId={}: {}", taskId, ex.getMessage());
             return false;
@@ -293,9 +310,11 @@ public class ExportJobProducer {
     public boolean storeQueueMsgIdIfCurrent(long userId, String taskId, long userChatId, int msgId) {
         try {
             Long stored = redis.execute(STORE_QUEUE_MSG_IF_CURRENT,
-                    List.of(ACTIVE_EXPORT_PREFIX + userId, "queue_msg:" + taskId),
+                    List.of(ACTIVE_EXPORT_PREFIX + userId, "queue_msg:" + taskId,
+                            QUEUE_MSG_REF_STATE_PREFIX + taskId),
                     taskId, userChatId + ":" + msgId,
-                    String.valueOf(TimeUnit.HOURS.toSeconds(QUEUE_MSG_TTL_HOURS)));
+                    String.valueOf(TimeUnit.HOURS.toSeconds(QUEUE_MSG_TTL_HOURS)),
+                    String.valueOf(TimeUnit.DAYS.toSeconds(QUEUE_MSG_REF_STATE_TTL_DAYS)));
             return Long.valueOf(1L).equals(stored);
         } catch (Exception ex) {
             log.warn("Не удалось сохранить ссылку на сообщение taskId={}: {}", taskId, ex.getMessage());
@@ -303,10 +322,43 @@ public class ExportJobProducer {
         }
     }
 
+    /**
+     * Records that no future task-message reference is expected. The initial
+     * queue-message send can still be in flight when /cancel runs, so callers
+     * may leave a pending attempt untouched until that send completes.
+     */
+    public boolean markQueueMessageRefFinal(String taskId, boolean initialSendFinished) {
+        try {
+            Long finalized = redis.execute(FINALIZE_QUEUE_MSG_REF,
+                    List.of("queue_msg:" + taskId, QUEUE_MSG_REF_STATE_PREFIX + taskId),
+                    Boolean.toString(initialSendFinished),
+                    String.valueOf(TimeUnit.DAYS.toSeconds(QUEUE_MSG_REF_STATE_TTL_DAYS)));
+            return Long.valueOf(1L).equals(finalized);
+        } catch (Exception ex) {
+            log.warn("Не удалось зафиксировать отсутствие ссылки taskId={}: {}", taskId, ex.getMessage());
+            return false;
+        }
+    }
+
+    /** True when a missing queue message reference cannot appear later. */
+    public boolean isQueueMessageRefFinal(String taskId) {
+        String state = redis.opsForValue().get(QUEUE_MSG_REF_STATE_PREFIX + taskId);
+        return "stored".equals(state) || "missing_final".equals(state);
+    }
+
     public QueueMessageRef getQueueMessageRef(String taskId) {
         String raw = redis.opsForValue().get("queue_msg:" + taskId);
         if (raw == null || raw.isBlank()) {
             return null;
+        }
+        try {
+            // Backfill the durable tombstone for references created before the
+            // state key was introduced. If queue_msg later expires, consumers
+            // can distinguish that from an initial send still being in flight.
+            redis.opsForValue().set(QUEUE_MSG_REF_STATE_PREFIX + taskId, "stored",
+                    QUEUE_MSG_REF_STATE_TTL_DAYS, TimeUnit.DAYS);
+        } catch (Exception ex) {
+            log.debug("Не удалось обновить состояние queue_msg taskId={}: {}", taskId, ex.getMessage());
         }
         int separator = raw.indexOf(':');
         if (separator <= 0 || separator == raw.length() - 1) {
@@ -433,6 +485,11 @@ public class ExportJobProducer {
         if (result == null || !result.accepted()) {
             return;
         }
+        boolean queueMessageRefFinalized = !queueMessageRefFinal
+                || markQueueMessageRefFinal(taskId, false);
+        if (queueMessageRefFinal && !queueMessageRefFinalized) {
+            log.info("Ссылка taskId={} ещё может появиться; финальность отложена", taskId);
+        }
         try {
             StatsEventPayload event = StatsEventPayload.builder()
                     .type(StatsEventType.EXPORT_CANCELLED)
@@ -440,7 +497,8 @@ public class ExportJobProducer {
                     .botUserId(userId)
                     .status("cancelled")
                     .source("bot")
-                    .queueMessageRefFinal(queueMessageRefFinal ? Boolean.TRUE : null)
+                    .queueMessageRefFinal(queueMessageRefFinalized && queueMessageRefFinal
+                            ? Boolean.TRUE : null)
                     .ts(Instant.now())
                     .build();
             String eventJson = objectMapper.writeValueAsString(event);

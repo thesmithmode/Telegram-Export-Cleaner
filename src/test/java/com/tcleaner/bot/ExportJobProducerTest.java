@@ -184,6 +184,34 @@ class ExportJobProducerTest {
         }
 
         @Test
+        @DisplayName("queued cancellation waits for an in-flight initial message before marking ref final")
+        void queuedCancellationDoesNotMarkPendingMessageRefFinal() throws Exception {
+            String taskId = "export_pending_queue_ref";
+            when(redis.execute(any(RedisScript.class), anyList(), eq("false"), eq("604800")))
+                    .thenReturn(0L);
+            when(redis.execute(any(RedisScript.class), eq(List.of(
+                            "cancel_export:" + taskId, "job:completed:" + taskId,
+                            "job_json:" + taskId, "job_queue:" + taskId, "stats:events",
+                            "telegram_export", "telegram_export_express",
+                            "job:cancelled_event:" + taskId, "job:failed:" + taskId)),
+                    eq(taskId), anyString(), eq("86400"), anyString(), eq("100000"))).thenReturn(1L);
+            ExportJobProducer.CancelRequestResult result = new ExportJobProducer.CancelRequestResult(
+                    ExportJobProducer.CancelStatus.REQUESTED, false);
+
+            jobProducer.completeCancelRequest(35L, taskId, result, true);
+
+            ArgumentCaptor<String> eventPayload = ArgumentCaptor.forClass(String.class);
+            verify(redis).execute(any(RedisScript.class), eq(List.of(
+                            "cancel_export:" + taskId, "job:completed:" + taskId,
+                            "job_json:" + taskId, "job_queue:" + taskId, "stats:events",
+                            "telegram_export", "telegram_export_express",
+                            "job:cancelled_event:" + taskId, "job:failed:" + taskId)),
+                    eq(taskId), anyString(), eq("86400"), eventPayload.capture(), eq("100000"));
+            assertFalse(new ObjectMapper().readTree(eventPayload.getValue())
+                    .path("queue_message_ref_final").asBoolean());
+        }
+
+        @Test
         @DisplayName("Redis failure during queued cancellation finalization is contained")
         void queuedCancelFinalizationFailureDoesNotEscape() {
             String taskId = "export_finalize_failure";
@@ -799,10 +827,36 @@ class ExportJobProducerTest {
         @DisplayName("queue message ref is stored only while task owns the active marker")
         void queueMessageRefIsBoundToCurrentTask() {
             when(redis.execute(any(RedisScript.class),
-                    eq(List.of("active_export:9", "queue_msg:export_abc")),
-                    eq("export_abc"), eq("123:45"), eq("7200"))).thenReturn(1L);
+                    eq(List.of("active_export:9", "queue_msg:export_abc",
+                            "queue_msg_ref_state:export_abc")),
+                    eq("export_abc"), eq("123:45"), eq("7200"), eq("604800"))).thenReturn(1L);
 
             assertTrue(jobProducer.storeQueueMsgIdIfCurrent(9L, "export_abc", 123L, 45));
+        }
+
+        @Test
+        @DisplayName("missing message ref is final only after the initial send attempt finishes")
+        void queueMessageRefFinalityWaitsForPendingInitialSend() {
+            when(redis.execute(any(RedisScript.class),
+                    eq(List.of("queue_msg:export_pending", "queue_msg_ref_state:export_pending")),
+                    eq("false"), eq("604800"))).thenReturn(0L);
+
+            assertFalse(jobProducer.markQueueMessageRefFinal("export_pending", false));
+        }
+
+        @Test
+        @DisplayName("a persisted ref remains final after its short-lived message key expires")
+        void storedQueueMessageRefIsFinalAfterExpiry() {
+            when(valueOps.get("queue_msg_ref_state:export_expired")).thenReturn("stored");
+
+            assertTrue(jobProducer.isQueueMessageRefFinal("export_expired"));
+        }
+
+        @Test
+        void pendingQueueMessageRefCanStillAppearLater() {
+            when(valueOps.get("queue_msg_ref_state:export_pending")).thenReturn("pending");
+
+            assertFalse(jobProducer.isQueueMessageRefFinal("export_pending"));
         }
 
         @Test
@@ -866,21 +920,22 @@ class ExportJobProducerTest {
         @Test
         @DisplayName("storeQueueMsgId: сохраняет key=queue_msg:<taskId> value=chatId:msgId")
         void storeQueueMsgId_storesCorrectKeyAndValue() {
+            when(redis.execute(any(RedisScript.class),
+                    eq(List.of("queue_msg:export_abc", "queue_msg_ref_state:export_abc")),
+                    eq("99:42"), eq("7200"), eq("604800"))).thenReturn(1L);
+
             assertTrue(jobProducer.storeQueueMsgId("export_abc", 99L, 42));
 
-            verify(valueOps).set(
-                    eq("queue_msg:export_abc"),
-                    eq("99:42"),
-                    eq(2L),
-                    eq(TimeUnit.HOURS)
-            );
+            verify(redis).execute(any(RedisScript.class),
+                    eq(List.of("queue_msg:export_abc", "queue_msg_ref_state:export_abc")),
+                    eq("99:42"), eq("7200"), eq("604800"));
         }
 
         @Test
         @DisplayName("storeQueueMsgId: сообщает о неудачной записи ссылки")
         void storeQueueMsgIdReturnsFalseWhenRedisWriteFails() {
-            doThrow(new RuntimeException("Redis unavailable")).when(valueOps).set(
-                    eq("queue_msg:export_abc"), eq("99:42"), eq(2L), eq(TimeUnit.HOURS));
+            when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString(), anyString()))
+                    .thenThrow(new RuntimeException("Redis unavailable"));
 
             assertFalse(jobProducer.storeQueueMsgId("export_abc", 99L, 42));
         }

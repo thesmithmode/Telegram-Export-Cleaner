@@ -143,7 +143,11 @@ public class ExportBotCommandHandler {
             sentMsgId = messenger.sendWithKeyboardGetId(chatId, resultText, cancelKeyboard);
         }
         if (sentMsgId > 0) {
-            jobProducer.storeQueueMsgId(taskId, chatId, sentMsgId);
+            if (!jobProducer.storeQueueMsgId(taskId, chatId, sentMsgId)) {
+                jobProducer.markQueueMessageRefFinal(taskId, true);
+            }
+        } else {
+            jobProducer.markQueueMessageRefFinal(taskId, true);
         }
 
         log.info("Пользователь {} запросил экспорт чата {}, taskId={}, from={}, to={}",

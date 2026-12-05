@@ -86,7 +86,7 @@ public class StatsEventPayload {
     @JsonProperty("ts")
     private Instant ts;
 
-    /** True when queued-cancel handling has finished all attempts to persist the task-message ref. */
+    /** True when no future task-message ref is expected (including a persisted ref that expired). */
     @JsonProperty("queue_message_ref_final")
     private Boolean queueMessageRefFinal;
 }
