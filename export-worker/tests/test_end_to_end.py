@@ -341,10 +341,17 @@ class TestExportWorkerE2E:
             assert await redis.xlen("stats:events") == 1
             await redis.aclose()
 
-    async def test_java_cancel_request_from_staging_is_finalized_by_worker(self):
+    @pytest.mark.parametrize("reference_state,expected_final", [
+        ("missing_final", True),  # Java fallback send failed / no ref can arrive.
+        ("stored", True),         # The short-lived queue_msg expired after being persisted.
+        ("pending", False),       # Initial message creation may still produce a late link.
+    ])
+    async def test_java_cancel_request_from_staging_is_finalized_by_worker(
+        self, reference_state, expected_final
+    ):
         import redis.asyncio as aioredis
         from main import ExportWorker
-        from queue_consumer import QueueConsumer, JOB_MARKER_TTL
+        from queue_consumer import QueueConsumer, JOB_MARKER_TTL, QUEUE_MSG_REF_STATE_TTL_SECONDS
 
         with patch("queue_consumer.settings") as queue_settings:
             queue_settings.REDIS_HOST = "redis"
@@ -373,6 +380,10 @@ class TestExportWorkerE2E:
             await redis.setex(
                 f"staging:meta:{job.task_id}", JOB_MARKER_TTL,
                 json.dumps({"queue": consumer.staging_name, "payload": payload}),
+            )
+            await redis.set(
+                f"queue_msg_ref_state:{job.task_id}", reference_state,
+                ex=QUEUE_MSG_REF_STATE_TTL_SECONDS,
             )
             await redis.setex("active_export:42", 3600, job.task_id)
 
@@ -415,7 +426,11 @@ class TestExportWorkerE2E:
             assert await redis.llen(consumer.staging_name) == 0
             events = await redis.xrange("stats:events")
             assert len(events) == 1
-            assert json.loads(events[0][1]["payload"])["type"] == "export.cancelled"
+            event = json.loads(events[0][1]["payload"])
+            assert event["type"] == "export.cancelled"
+            assert event.get("queue_message_ref_final") is (True if expected_final else None)
+            assert await consumer.mark_job_cancelled(job.task_id, job.user_id) is False
+            assert await redis.xlen("stats:events") == 1
             await redis.aclose()
 
     async def test_worker_initialization(self):

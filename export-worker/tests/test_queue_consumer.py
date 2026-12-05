@@ -588,6 +588,7 @@ class TestStagingDurability:
         raw_meta = json.dumps({"queue": "telegram_export_processing", "payload": payload})
         mock_redis = AsyncMock()
         mock_redis.get = AsyncMock(return_value=raw_meta)
+        mock_redis.mget = AsyncMock(return_value=[None, None])
         mock_redis.eval = AsyncMock(return_value=1)
         with patch("queue_consumer.settings") as queue_settings:
             queue_settings.REDIS_HOST = "redis"
@@ -621,6 +622,34 @@ class TestStagingDurability:
         assert args[15] == "100000"
         assert args[16] == raw_meta
         assert args[17] == payload
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("message_ref", "reference_state", "expected_final"), [
+        ("123:77", "pending", True),
+        (None, "stored", True),
+        (None, "missing_final", True),
+        (None, "pending", False),
+    ])
+    async def test_worker_event_marks_only_resolved_missing_message_refs_final(
+        self, message_ref, reference_state, expected_final
+    ):
+        task_id = "export_ref_finality"
+        raw_meta = json.dumps({
+            "queue": "telegram_export_processing",
+            "payload": '{"task_id":"export_ref_finality"}',
+        })
+        mock_redis = AsyncMock()
+        mock_redis.get = AsyncMock(return_value=raw_meta)
+        mock_redis.mget = AsyncMock(return_value=[message_ref, reference_state])
+        mock_redis.eval = AsyncMock(return_value=1)
+        consumer = TestStagingDurability()._make_consumer(mock_redis)
+        with patch("queue_consumer.settings") as queue_settings:
+            queue_settings.STATS_STREAM_KEY = "stats:events"
+
+            assert await consumer.mark_job_cancelled(task_id, 42) is True
+
+        event = json.loads(mock_redis.eval.call_args.args[14])
+        assert event.get("queue_message_ref_final") is (True if expected_final else None)
 
     @pytest.mark.asyncio
     async def test_cancel_finalization_and_marker_check_fail_closed_without_redis(self):
@@ -660,6 +689,7 @@ class TestStagingDurability:
         })
         mock_redis = AsyncMock()
         mock_redis.get = AsyncMock(return_value=raw_meta)
+        mock_redis.mget = AsyncMock(return_value=[None, None])
         mock_redis.eval = AsyncMock(side_effect=RuntimeError("before EVAL"))
         consumer = self._make_consumer(mock_redis)
 
@@ -689,6 +719,7 @@ class TestStagingDurability:
         })
         mock_redis = AsyncMock()
         mock_redis.get = AsyncMock(return_value=raw_meta)
+        mock_redis.mget = AsyncMock(return_value=[None, None])
         mock_redis.eval = AsyncMock(return_value=0)
         consumer = self._make_consumer(mock_redis)
 
