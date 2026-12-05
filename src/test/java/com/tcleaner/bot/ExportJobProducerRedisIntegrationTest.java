@@ -68,7 +68,9 @@ class ExportJobProducerRedisIntegrationTest {
         assertThat(redis.opsForStream().size("stats:events")).isEqualTo(1L);
         var records = redis.opsForStream().range("stats:events", Range.unbounded());
         assertThat(records).hasSize(1);
-        JsonNode eventPayload = new ObjectMapper().readTree(records.get(0).getValue().get("payload"));
+        Object rawEventPayload = records.get(0).getValue().get("payload");
+        assertThat(rawEventPayload).isInstanceOf(String.class);
+        JsonNode eventPayload = new ObjectMapper().readTree((String) rawEventPayload);
         assertThat(eventPayload.path("queue_message_ref_final").asBoolean()).isTrue();
         assertThat(redis.opsForValue().get("active_export:42")).isEqualTo("export_new");
         assertThat(producer.isQueueProgressAllowed(42L, taskId, 123L, 77)).isFalse();
