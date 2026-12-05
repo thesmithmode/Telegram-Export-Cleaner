@@ -629,6 +629,7 @@ class TestStagingDurability:
         (None, "stored", True),
         (None, "missing_final", True),
         (None, "pending", False),
+        (None, None, True),  # The pending marker expired; no late ref is possible.
     ])
     async def test_worker_event_marks_only_resolved_missing_message_refs_final(
         self, message_ref, reference_state, expected_final

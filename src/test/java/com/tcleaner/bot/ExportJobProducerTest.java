@@ -860,6 +860,14 @@ class ExportJobProducerTest {
         }
 
         @Test
+        @DisplayName("an expired pending marker means no future message reference can arrive")
+        void missingQueueMessageRefStateIsFinalAfterExpiry() {
+            when(valueOps.get("queue_msg_ref_state:export_expired_pending")).thenReturn(null);
+
+            assertTrue(jobProducer.isQueueMessageRefFinal("export_expired_pending"));
+        }
+
+        @Test
         @DisplayName("getQueueLength: null sizes → 0")
         void getQueueLength_withNullSizes_returnsZero() {
             when(listOps.size("telegram_export")).thenReturn(null);

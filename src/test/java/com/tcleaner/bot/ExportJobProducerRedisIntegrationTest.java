@@ -18,6 +18,7 @@ import org.springframework.context.MessageSource;
 import org.springframework.data.redis.connection.stream.Consumer;
 import org.springframework.data.redis.connection.stream.MapRecord;
 import org.springframework.data.redis.connection.stream.ReadOffset;
+import org.springframework.data.redis.connection.stream.StreamRecords;
 import org.springframework.data.domain.Range;
 import org.springframework.data.redis.connection.stream.StreamOffset;
 import org.springframework.data.redis.connection.stream.StreamReadOptions;
@@ -30,6 +31,7 @@ import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -151,8 +153,8 @@ class ExportJobProducerRedisIntegrationTest {
         redis.opsForValue().set("staging:meta:" + taskId,
                 "{\"queue\":\"telegram_export_processing\",\"payload\":\""
                         + payload.replace("\"", "\\\"") + "\"}");
-        redis.opsForValue().set("queue_msg_ref_state:" + taskId, "pending");
-        assertThat(producer.markQueueMessageRefFinal(taskId, true)).isTrue();
+        String refStateKey = "queue_msg_ref_state:" + taskId;
+        redis.opsForValue().set(refStateKey, "pending", Duration.ofDays(7));
 
         ExportJobProducer.CancelRequestResult cancel = producer.requestCancelIfCurrent(42L, taskId);
         assertThat(cancel.accepted()).isTrue();
@@ -160,8 +162,16 @@ class ExportJobProducerRedisIntegrationTest {
         producer.completeCancelRequest(42L, taskId, cancel, true);
         assertThat(redis.opsForList().size("telegram_export_processing")).isEqualTo(1L);
         assertThat(producer.getQueueMessageRef(taskId)).isNull();
-        assertThat(producer.isQueueMessageRefFinal(taskId)).isTrue();
+        assertThat(producer.isQueueMessageRefFinal(taskId)).isFalse();
         assertThat(redis.opsForValue().get("active_export:42")).isEqualTo("export_new");
+
+        // Model the seven-day pending marker expiring before a replayed worker
+        // event is consumed. The event has no finality flag in this recovery
+        // path, so the bot must resolve the absent state as terminal itself.
+        redis.expire(refStateKey, Duration.ofMillis(1));
+        Thread.sleep(25L);
+        assertThat(redis.opsForValue().get(refStateKey)).isNull();
+        assertThat(producer.isQueueMessageRefFinal(taskId)).isTrue();
 
         StatsEventPayload workerEvent = StatsEventPayload.builder()
                 .type(StatsEventType.EXPORT_CANCELLED)
@@ -194,23 +204,32 @@ class ExportJobProducerRedisIntegrationTest {
                 new ObjectMapper().registerModule(new JavaTimeModule()), redis, streamProps,
                 ingestionProvider, notifierProvider, mock(TaskScheduler.class));
 
-        List<MapRecord<String, String, String>> records = redis.opsForStream().read(
+        List<MapRecord<String, Object, Object>> records = redis.opsForStream().read(
                 Consumer.from(streamProps.group(), streamProps.consumer()),
                 StreamReadOptions.empty().count(1),
                 StreamOffset.create(streamProps.key(), ReadOffset.lastConsumed()));
         assertThat(records).hasSize(1);
 
-        streamConsumer.onMessage(records.get(0));
+        streamConsumer.onMessage(asStringRecord(streamProps.key(), records.get(0)));
 
         assertThat(ingestCount.get()).isEqualTo(1);
-        assertThat(redis.opsForStream().pending(streamProps.key(), streamProps.group()).size()).isZero();
-        List<MapRecord<String, String, String>> redelivered = redis.opsForStream().read(
+        assertThat(redis.opsForStream().pending(streamProps.key(), streamProps.group())
+                .getTotalPendingMessages()).isZero();
+        List<MapRecord<String, Object, Object>> redelivered = redis.opsForStream().read(
                 Consumer.from(streamProps.group(), streamProps.consumer()),
                 StreamReadOptions.empty().count(1),
                 StreamOffset.create(streamProps.key(), ReadOffset.lastConsumed()));
         assertThat(redelivered).isNullOrEmpty();
         verify(ingestion, times(1)).ingest(any(StatsEventPayload.class));
         verifyNoInteractions(messenger);
+    }
+
+    private static MapRecord<String, String, String> asStringRecord(
+            String stream, MapRecord<String, Object, Object> record) {
+        return StreamRecords.newRecord()
+                .in(stream)
+                .withId(record.getId())
+                .ofMap(Map.of("payload", String.valueOf(record.getValue().get("payload"))));
     }
 
     @Test
