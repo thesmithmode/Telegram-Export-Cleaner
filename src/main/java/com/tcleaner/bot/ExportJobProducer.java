@@ -343,7 +343,12 @@ public class ExportJobProducer {
     /** True when a missing queue message reference cannot appear later. */
     public boolean isQueueMessageRefFinal(String taskId) {
         String state = redis.opsForValue().get(QUEUE_MSG_REF_STATE_PREFIX + taskId);
-        return "stored".equals(state) || "missing_final".equals(state);
+        // A live export is enqueued with a `pending` state before it becomes
+        // visible to the worker. If that state has expired, there can no
+        // longer be an in-flight initial send that may publish a late link.
+        // Treating absence as final also lets old worker events leave the PEL
+        // after Redis expires this marker instead of retrying forever.
+        return state == null || "stored".equals(state) || "missing_final".equals(state);
     }
 
     public QueueMessageRef getQueueMessageRef(String taskId) {

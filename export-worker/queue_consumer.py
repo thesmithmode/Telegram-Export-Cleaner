@@ -426,7 +426,8 @@ class QueueConsumer:
                 f"queue_msg:{task_id}",
                 f"queue_msg_ref_state:{task_id}",
             ])
-            if queue_message_ref is not None or queue_message_ref_state in {"stored", "missing_final"}:
+            if (queue_message_ref is not None or queue_message_ref_state is None
+                    or queue_message_ref_state in {"stored", "missing_final"}):
                 event_data["queue_message_ref_final"] = True
             result = await self.redis_client.eval(
                 _FINALIZE_CANCELLED_SCRIPT,
