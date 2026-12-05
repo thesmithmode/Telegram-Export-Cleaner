@@ -16,6 +16,21 @@ jobs:
     name: Build & Test
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # These integration tests connect to a real, job-scoped Redis service.
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+    env:
+      TEC_TEST_REDIS_HOST: localhost
+      TEC_TEST_REDIS_PORT: 6379
+      TEC_TEST_REDIS_DB: 15
     steps:
       - uses: actions/checkout@v4
         with:
