@@ -36,6 +36,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -294,11 +295,12 @@ class ExportBotCallbackHandlerTest {
             when(jobProducerMock.requestCancelIfCurrent(9L, "export_abc"))
                     .thenReturn(new ExportJobProducer.CancelRequestResult(
                             ExportJobProducer.CancelStatus.REQUESTED, false));
+            when(jobProducerMock.storeQueueMsgId("export_abc", 9L, 10)).thenReturn(true);
 
             handler.handleCallbackSafe(makeCallback(9L, ExportBot.CB_CANCEL_EXPORT + ":export_abc"));
 
             verify(jobProducerMock).requestCancelIfCurrent(9L, "export_abc");
-            verify(jobProducerMock).completeCancelRequest(eq(9L), eq("export_abc"), any());
+            verify(jobProducerMock).completeCancelRequest(eq(9L), eq("export_abc"), any(), eq(false));
             verify(jobProducerMock).storeQueueMsgId("export_abc", 9L, 10);
             verify(jobProducerMock, never()).getActiveExport(anyLong());
             verify(jobProducerMock, never()).cancelExport(anyLong());
@@ -331,7 +333,7 @@ class ExportBotCallbackHandlerTest {
 
             verify(messengerMock).editMessageWithoutKeyboard(
                     eq(12L), anyInt(), contains("результата уже началась"));
-            verify(jobProducerMock, never()).completeCancelRequest(anyLong(), anyString(), any());
+            verify(jobProducerMock, never()).completeCancelRequest(anyLong(), anyString(), any(), anyBoolean());
         }
 
         @Test
@@ -340,6 +342,7 @@ class ExportBotCallbackHandlerTest {
             when(jobProducerMock.requestCancelIfCurrent(13L, "export_queued"))
                     .thenReturn(new ExportJobProducer.CancelRequestResult(
                             ExportJobProducer.CancelStatus.REQUESTED, true));
+            when(jobProducerMock.storeQueueMsgId("export_queued", 13L, 10)).thenReturn(true);
             when(jobProducerMock.isJobCancelled("export_queued")).thenReturn(false, true);
 
             handler.handleCallbackSafe(makeCallback(13L, ExportBot.CB_CANCEL_EXPORT + ":export_queued"));
@@ -348,7 +351,8 @@ class ExportBotCallbackHandlerTest {
             order.verify(jobProducerMock).requestCancelIfCurrent(13L, "export_queued");
             order.verify(messengerMock).editMessageWithoutKeyboard(
                     eq(13L), anyInt(), contains("Запрос на отмену"));
-            order.verify(jobProducerMock).completeCancelRequest(eq(13L), eq("export_queued"), any());
+            order.verify(jobProducerMock).completeCancelRequest(
+                    eq(13L), eq("export_queued"), any(), eq(false));
             order.verify(jobProducerMock).isJobCancelled("export_queued");
             order.verify(messengerMock).editMessageWithoutKeyboard(
                     eq(13L), anyInt(), contains("отменён"));
@@ -360,6 +364,7 @@ class ExportBotCallbackHandlerTest {
             when(jobProducerMock.requestCancelIfCurrent(14L, "export_already_stopped"))
                     .thenReturn(new ExportJobProducer.CancelRequestResult(
                             ExportJobProducer.CancelStatus.REQUESTED, false));
+            when(jobProducerMock.storeQueueMsgId("export_already_stopped", 14L, 10)).thenReturn(true);
             when(jobProducerMock.isJobCancelled("export_already_stopped")).thenReturn(true);
 
             handler.handleCallbackSafe(makeCallback(
@@ -369,7 +374,27 @@ class ExportBotCallbackHandlerTest {
                     eq(14L), anyInt(), contains("✅ Экспорт export_already_stopped отменён."));
             verify(messengerMock, never()).editMessageWithoutKeyboard(
                     eq(14L), anyInt(), contains("Запрос на отмену"));
-            verify(jobProducerMock).completeCancelRequest(eq(14L), eq("export_already_stopped"), any());
+            verify(jobProducerMock).completeCancelRequest(
+                    eq(14L), eq("export_already_stopped"), any(), eq(false));
+        }
+
+        @Test
+        @DisplayName("Кнопка помечает отсутствие ссылки финальным, если запись не удалась")
+        void queuedCallbackMarksFailedMessageReferenceAsFinal() {
+            when(jobProducerMock.requestCancelIfCurrent(15L, "export_callback_store_failure"))
+                    .thenReturn(new ExportJobProducer.CancelRequestResult(
+                            ExportJobProducer.CancelStatus.REQUESTED, true));
+            when(jobProducerMock.storeQueueMsgId("export_callback_store_failure", 15L, 10))
+                    .thenReturn(false);
+            when(jobProducerMock.isJobCancelled("export_callback_store_failure")).thenReturn(false, true);
+
+            handler.handleCallbackSafe(makeCallback(
+                    15L, ExportBot.CB_CANCEL_EXPORT + ":export_callback_store_failure"));
+
+            verify(jobProducerMock).completeCancelRequest(
+                    eq(15L), eq("export_callback_store_failure"), any(), eq(true));
+            verify(messengerMock).editMessageWithoutKeyboard(
+                    eq(15L), anyInt(), contains("✅ Экспорт export_callback_store_failure отменён."));
         }
     }
 

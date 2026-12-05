@@ -276,15 +276,17 @@ public class ExportJobProducer {
         return Boolean.TRUE.equals(redis.hasKey(ACTIVE_PROCESSING_JOB_KEY));
     }
 
-    public void storeQueueMsgId(String taskId, long userChatId, int msgId) {
+    public boolean storeQueueMsgId(String taskId, long userChatId, int msgId) {
         try {
             redis.opsForValue().set(
                     "queue_msg:" + taskId,
                     userChatId + ":" + msgId,
                     QUEUE_MSG_TTL_HOURS, TimeUnit.HOURS
             );
+            return true;
         } catch (Exception ex) {
             log.warn("Не удалось сохранить ссылку на сообщение taskId={}: {}", taskId, ex.getMessage());
+            return false;
         }
     }
 
@@ -419,6 +421,15 @@ public class ExportJobProducer {
 
     /** Atomically remove a still-queued task, persist cancellation, and append its event. */
     public void completeCancelRequest(long userId, String taskId, CancelRequestResult result) {
+        completeCancelRequest(userId, taskId, result, false);
+    }
+
+    /**
+     * Atomically finalizes a queued cancellation and publishes whether the bot
+     * has finished all attempts to persist a task-message reference.
+     */
+    public void completeCancelRequest(long userId, String taskId, CancelRequestResult result,
+                                      boolean queueMessageRefFinal) {
         if (result == null || !result.accepted()) {
             return;
         }
@@ -429,6 +440,7 @@ public class ExportJobProducer {
                     .botUserId(userId)
                     .status("cancelled")
                     .source("bot")
+                    .queueMessageRefFinal(queueMessageRefFinal ? Boolean.TRUE : null)
                     .ts(Instant.now())
                     .build();
             String eventJson = objectMapper.writeValueAsString(event);

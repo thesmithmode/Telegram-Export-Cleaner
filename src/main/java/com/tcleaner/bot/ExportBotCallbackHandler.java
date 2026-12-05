@@ -260,7 +260,7 @@ public class ExportBotCallbackHandler {
         }
         ExportJobProducer.CancelRequestResult cancelResult =
                 jobProducer.requestCancelIfCurrent(userId, taskId);
-        jobProducer.storeQueueMsgId(taskId, chatId, messageId);
+        boolean queueMessageRefStored = jobProducer.storeQueueMsgId(taskId, chatId, messageId);
         messenger.withTaskMessageLock(taskId, () -> {
             boolean alreadyCancelled = cancelResult.accepted() && jobProducer.isJobCancelled(taskId);
             String responseText = alreadyCancelled
@@ -275,7 +275,7 @@ public class ExportBotCallbackHandler {
         if (!cancelResult.accepted()) {
             return;
         }
-        jobProducer.completeCancelRequest(userId, taskId, cancelResult);
+        jobProducer.completeCancelRequest(userId, taskId, cancelResult, !queueMessageRefStored);
         if (jobProducer.isJobCancelled(taskId)) {
             messenger.withTaskMessageLock(taskId, () -> messenger.editMessageWithoutKeyboard(
                     chatId, messageId, i18n.msg(lang, "bot.cancel.ok", taskId)));
