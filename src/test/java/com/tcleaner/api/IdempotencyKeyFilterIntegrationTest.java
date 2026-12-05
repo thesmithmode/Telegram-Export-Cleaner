@@ -3,23 +3,21 @@ package com.tcleaner.api;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
+import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.mock.web.MockFilterChain;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
-import org.testcontainers.containers.GenericContainer;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
-
 import static org.assertj.core.api.Assertions.assertThat;
 
-@Testcontainers(disabledWithoutDocker = true)
 class IdempotencyKeyFilterIntegrationTest {
 
-    @Container
-    static final GenericContainer<?> REDIS =
-            new GenericContainer<>("redis:7-alpine").withExposedPorts(6379);
+    private static final String REDIS_HOST = System.getenv().getOrDefault("TEC_TEST_REDIS_HOST", "localhost");
+    private static final int REDIS_PORT = Integer.parseInt(
+            System.getenv().getOrDefault("TEC_TEST_REDIS_PORT", "6379"));
+    private static final int REDIS_DB = 14;
 
     private LettuceConnectionFactory factory;
     private StringRedisTemplate redis;
@@ -27,9 +25,16 @@ class IdempotencyKeyFilterIntegrationTest {
 
     @BeforeEach
     void setUp() {
-        factory = new LettuceConnectionFactory(REDIS.getHost(), REDIS.getMappedPort(6379));
+        RedisStandaloneConfiguration redisConfiguration = new RedisStandaloneConfiguration(REDIS_HOST, REDIS_PORT);
+        redisConfiguration.setDatabase(REDIS_DB);
+        factory = new LettuceConnectionFactory(redisConfiguration);
         factory.afterPropertiesSet();
         redis = new StringRedisTemplate(factory);
+        redis.afterPropertiesSet();
+        redis.execute((RedisCallback<Void>) connection -> {
+            connection.serverCommands().flushDb();
+            return null;
+        });
         filter = new IdempotencyKeyFilter(redis, true);
     }
 
