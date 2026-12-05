@@ -1,5 +1,6 @@
 package com.tcleaner.bot;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.tcleaner.dashboard.events.StatsStreamPublisher;
@@ -7,6 +8,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.data.domain.Range;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.RedisScript;
@@ -50,13 +52,13 @@ class ExportJobProducerRedisIntegrationTest {
     }
 
     @Test
-    void queuedCancellationCommitsRemovalTerminalMarkerAndEventTogether() {
+    void queuedCancellationCommitsRemovalTerminalMarkerAndEventTogether() throws Exception {
         String taskId = seedQueuedExport("export_atomic_cancel");
         ExportJobProducer.CancelRequestResult request = producer.requestCancelIfCurrent(42L, taskId);
         assertThat(request.accepted()).isTrue();
         redis.opsForValue().set("active_export:42", "export_new");
 
-        producer.completeCancelRequest(42L, taskId, request);
+        producer.completeCancelRequest(42L, taskId, request, true);
 
         assertThat(producer.isJobCancelled(taskId)).isTrue();
         assertThat(redis.hasKey("job:completed:" + taskId)).isTrue();
@@ -64,6 +66,10 @@ class ExportJobProducerRedisIntegrationTest {
         assertThat(redis.hasKey("job_json:" + taskId)).isFalse();
         assertThat(redis.opsForList().size("telegram_export")).isZero();
         assertThat(redis.opsForStream().size("stats:events")).isEqualTo(1L);
+        var records = redis.opsForStream().range("stats:events", Range.unbounded());
+        assertThat(records).hasSize(1);
+        JsonNode eventPayload = new ObjectMapper().readTree(records.get(0).getValue().get("payload"));
+        assertThat(eventPayload.path("queue_message_ref_final").asBoolean()).isTrue();
         assertThat(redis.opsForValue().get("active_export:42")).isEqualTo("export_new");
         assertThat(producer.isQueueProgressAllowed(42L, taskId, 123L, 77)).isFalse();
     }

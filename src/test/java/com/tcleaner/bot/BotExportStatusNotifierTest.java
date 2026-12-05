@@ -176,6 +176,22 @@ class BotExportStatusNotifierTest {
     }
 
     @Test
+    void finalMissingQueueMessageReferenceDoesNotBlockCancellationIngestion() {
+        ExportJobProducer producer = mock(ExportJobProducer.class);
+        BotMessenger messenger = mock(BotMessenger.class);
+        BotExportStatusNotifier notifier = new BotExportStatusNotifier(
+                producer, messenger, new BotI18n(messageSource()), mock(BotUserUpserter.class));
+        StatsEventPayload cancelled = cancelledTask("export_no_future_message_ref");
+        cancelled.setQueueMessageRefFinal(true);
+
+        assertDoesNotThrow(() -> notifier.handle(cancelled));
+
+        verify(producer).getQueueMessageRef("export_no_future_message_ref");
+        verify(messenger, never()).tryEditMessageWithoutKeyboardWithOutcome(
+                anyLong(), anyInt(), anyString());
+    }
+
+    @Test
     void queueProgressIsDroppedAfterTerminalState() {
         ExportJobProducer producer = mock(ExportJobProducer.class);
         BotMessenger messenger = mock(BotMessenger.class);

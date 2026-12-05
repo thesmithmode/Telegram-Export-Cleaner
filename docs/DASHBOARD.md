@@ -74,6 +74,8 @@ Stream `stats:events`, JSON в поле `payload` (`StatsEventPayload`). Consume
 
 ACK-стратегия (`StatsStreamConsumer`): poison (битый JSON, пустой payload) → ACK; transient (DB/Redis/downstream) → no ACK → at-least-once retry. Runtime-retry адресно забирает из PEL только упавший `RecordId`; после рестарта один постраничный recovery-проход подбирает весь оставшийся хвост, не давая первой падающей batch заблокировать более новые события. Постоянного polling всего PEL нет.
 
+Для `export.cancelled` отсутствие ссылки на сообщение остаётся retryable, пока ссылка может появиться. Если Java атомарно завершила queued-отмену и отметила `queue_message_ref_final`, notifier пропускает недоступное сообщение, чтобы выполнить ingestion и ACK; временные ошибки Telegram по-прежнему оставляют событие в PEL.
+
 Ошибки самого чтения `XREADGROUP` не отменяют подписку: отдельный reader ждёт
 30 секунд и повторяет чтение с сохранённой позиции группы. При `NOGROUP` группа
 создаётся заново с `0` и `MKSTREAM`, чтобы подобрать сохранившиеся события.

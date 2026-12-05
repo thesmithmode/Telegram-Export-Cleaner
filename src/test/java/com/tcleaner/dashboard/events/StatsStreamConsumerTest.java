@@ -40,6 +40,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -166,6 +167,44 @@ class StatsStreamConsumerTest {
         order.verify(streamOps).acknowledge(props.key(), props.group(), "0-100");
         verify(ingestionService, times(1)).ingest(any(StatsEventPayload.class));
         verify(streamOps, times(1)).acknowledge(props.key(), props.group(), "0-100");
+        verify(retryScheduler, never()).schedule(any(Runnable.class), any(Instant.class));
+    }
+
+    @Test
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    void queuedCancellationWithoutFutureMessageRefIsIngestedAndAckedWithoutRetry() throws Exception {
+        ExportJobProducer jobProducer = mock(ExportJobProducer.class);
+        BotMessenger messenger = mock(BotMessenger.class);
+        BotExportStatusNotifier notifier = new BotExportStatusNotifier(
+                jobProducer, messenger, new BotI18n(testMessageSource()), mock(BotUserUpserter.class));
+        ObjectProvider<BotExportStatusNotifier> notifierProvider = mock(ObjectProvider.class);
+        when(notifierProvider.getIfAvailable()).thenReturn(notifier);
+
+        ExportEventIngestionService ingestionService = mock(ExportEventIngestionService.class);
+        ObjectProvider<ExportEventIngestionService> ingestionProvider = mock(ObjectProvider.class);
+        when(ingestionProvider.getIfAvailable()).thenReturn(ingestionService);
+        StatsStreamConsumer consumerWithNotifier = new StatsStreamConsumer(
+                mapper, redis, props, ingestionProvider, notifierProvider, retryScheduler);
+        StatsEventPayload cancelled = StatsEventPayload.builder()
+                .type(StatsEventType.EXPORT_CANCELLED)
+                .taskId("export_queued_without_message_ref")
+                .botUserId(42L)
+                .queueMessageRefFinal(true)
+                .ts(Instant.parse("2026-04-15T12:00:00Z"))
+                .build();
+        MapRecord<String, String, String> record = StreamRecords.newRecord()
+                .in(props.key())
+                .withId(RecordId.of("0-101"))
+                .ofMap(Map.of("payload", mapper.writeValueAsString(cancelled)));
+
+        consumerWithNotifier.onMessage(record);
+
+        var order = inOrder(ingestionService, streamOps);
+        order.verify(ingestionService).ingest(any(StatsEventPayload.class));
+        order.verify(streamOps).acknowledge(props.key(), props.group(), "0-101");
+        verify(ingestionService, times(1)).ingest(any(StatsEventPayload.class));
+        verify(streamOps, times(1)).acknowledge(props.key(), props.group(), "0-101");
+        verify(messenger, never()).tryEditMessageWithoutKeyboardWithOutcome(anyLong(), anyInt(), anyString());
         verify(retryScheduler, never()).schedule(any(Runnable.class), any(Instant.class));
     }
 
