@@ -128,8 +128,10 @@ class StatsStreamConsumerTest {
         ApiResponse<?> response = mock(ApiResponse.class);
         when(response.getErrorCode()).thenReturn(400);
         when(response.getErrorDescription()).thenReturn("Bad Request: message to edit not found");
+        TelegramApiRequestException telegramFailure =
+                new TelegramApiRequestException("editMessageText failed", response);
         when(telegramClient.execute(any(EditMessageText.class)))
-                .thenThrow(new TelegramApiRequestException("editMessageText failed", response));
+                .thenThrow(telegramFailure);
 
         ExportJobProducer jobProducer = mock(ExportJobProducer.class);
         when(jobProducer.getQueueMessageRef("export_missing_telegram_message"))
