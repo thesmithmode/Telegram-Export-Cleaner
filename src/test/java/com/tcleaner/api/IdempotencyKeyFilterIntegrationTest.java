@@ -1,51 +1,60 @@
 package com.tcleaner.api;
 
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
-import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.mock.web.MockFilterChain;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
+import java.util.LinkedHashSet;
+import java.util.Set;
+import java.util.UUID;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
 class IdempotencyKeyFilterIntegrationTest {
 
-    private static final String REDIS_HOST = System.getenv().getOrDefault("TEC_TEST_REDIS_HOST", "localhost");
-    private static final int REDIS_PORT = Integer.parseInt(
-            System.getenv().getOrDefault("TEC_TEST_REDIS_PORT", "6379"));
-    private static final int REDIS_DB = 14;
-
     private LettuceConnectionFactory factory;
     private StringRedisTemplate redis;
     private IdempotencyKeyFilter filter;
+    private String namespace;
+    private final Set<String> ownedKeys = new LinkedHashSet<>();
 
     @BeforeEach
     void setUp() {
-        RedisStandaloneConfiguration redisConfiguration = new RedisStandaloneConfiguration(REDIS_HOST, REDIS_PORT);
-        redisConfiguration.setDatabase(REDIS_DB);
+        String redisHost = System.getenv("TEC_TEST_REDIS_HOST");
+        String redisPort = System.getenv("TEC_TEST_REDIS_PORT");
+        Assumptions.assumeTrue(redisHost != null && !redisHost.isBlank()
+                        && redisPort != null && !redisPort.isBlank(),
+                "Set TEC_TEST_REDIS_HOST and TEC_TEST_REDIS_PORT to opt in to a dedicated test Redis");
+
+        namespace = UUID.randomUUID().toString().replace("-", "");
+        RedisStandaloneConfiguration redisConfiguration = new RedisStandaloneConfiguration(
+                redisHost, Integer.parseInt(redisPort));
         factory = new LettuceConnectionFactory(redisConfiguration);
         factory.afterPropertiesSet();
         redis = new StringRedisTemplate(factory);
         redis.afterPropertiesSet();
-        redis.execute((RedisCallback<Void>) connection -> {
-            connection.serverCommands().flushDb();
-            return null;
-        });
         filter = new IdempotencyKeyFilter(redis, true);
     }
 
     @AfterEach
     void tearDown() {
-        factory.destroy();
+        if (redis != null && !ownedKeys.isEmpty()) {
+            redis.delete(ownedKeys);
+        }
+        if (factory != null) {
+            factory.destroy();
+        }
     }
 
     @Test
     void firstRequestPasses() throws Exception {
-        MockHttpServletRequest req = post("/api/convert", "integ-first-1234567890abcd");
+        MockHttpServletRequest req = post("/api/convert", key("/api/convert", "first"));
         MockHttpServletResponse res = new MockHttpServletResponse();
         MockFilterChain chain = new MockFilterChain();
 
@@ -57,7 +66,7 @@ class IdempotencyKeyFilterIntegrationTest {
 
     @Test
     void duplicateRequestReturns409() throws Exception {
-        String key = "integ-dup-1234567890abcdef";
+        String key = key("/api/convert", "duplicate");
         MockFilterChain chain1 = new MockFilterChain();
         filter.doFilterInternal(post("/api/convert", key), new MockHttpServletResponse(), chain1);
         assertThat(chain1.getRequest()).isNotNull();
@@ -71,7 +80,8 @@ class IdempotencyKeyFilterIntegrationTest {
 
     @Test
     void sameKeyDifferentUrisAreIndependent() throws Exception {
-        String key = "integ-uri-diff-1234567890abcd";
+        String key = key("/api/convert", "different_uris");
+        String dashboardKey = key("/dashboard/api/me", "different_uris");
 
         MockFilterChain chain1 = new MockFilterChain();
         filter.doFilterInternal(post("/api/convert", key), new MockHttpServletResponse(), chain1);
@@ -79,7 +89,7 @@ class IdempotencyKeyFilterIntegrationTest {
 
         MockHttpServletResponse res2 = new MockHttpServletResponse();
         MockFilterChain chain2 = new MockFilterChain();
-        filter.doFilterInternal(post("/dashboard/api/me", key), res2, chain2);
+        filter.doFilterInternal(post("/dashboard/api/me", dashboardKey), res2, chain2);
 
         assertThat(chain2.getRequest()).isNotNull();
         assertThat(res2.getStatus()).isEqualTo(200);
@@ -87,7 +97,7 @@ class IdempotencyKeyFilterIntegrationTest {
 
     @Test
     void setIfAbsentIsAtomic() throws Exception {
-        String key = "integ-atomic-1234567890abcdef";
+        String key = key("/api/convert", "atomic");
         MockFilterChain chain1 = new MockFilterChain();
         MockFilterChain chain2 = new MockFilterChain();
 
@@ -109,7 +119,8 @@ class IdempotencyKeyFilterIntegrationTest {
         IdempotencyKeyFilter failClosed = new IdempotencyKeyFilter(brokenRedis, false);
 
         MockHttpServletResponse res = new MockHttpServletResponse();
-        failClosed.doFilterInternal(post("/api/convert", "fail-closed-valid-12345678"), res, new MockFilterChain());
+        failClosed.doFilterInternal(post("/api/convert", "fail_closed_" + UUID.randomUUID().toString().replace("-", "")),
+                res, new MockFilterChain());
 
         assertThat(res.getStatus()).isEqualTo(503);
         assertThat(res.getHeader("Retry-After")).isEqualTo("5");
@@ -122,5 +133,11 @@ class IdempotencyKeyFilterIntegrationTest {
         MockHttpServletRequest req = new MockHttpServletRequest("POST", uri);
         req.addHeader("Idempotency-Key", idempotencyKey);
         return req;
+    }
+
+    private String key(String uri, String label) {
+        String key = "integ_" + namespace + "_" + label;
+        ownedKeys.add(IdempotencyKeyFilter.KEY_PREFIX + uri + ":" + key);
+        return key;
     }
 }

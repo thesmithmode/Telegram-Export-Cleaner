@@ -30,7 +30,6 @@ jobs:
     env:
       TEC_TEST_REDIS_HOST: localhost
       TEC_TEST_REDIS_PORT: 6379
-      TEC_TEST_REDIS_DB: 15
     steps:
       - uses: actions/checkout@v4
         with:

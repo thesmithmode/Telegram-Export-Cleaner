@@ -11,6 +11,7 @@ import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
 import com.tcleaner.dashboard.service.ingestion.ExportEventIngestionService;
 import com.tcleaner.dashboard.events.StatsStreamPublisher;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.ObjectProvider;
@@ -25,13 +26,17 @@ import org.springframework.data.redis.connection.stream.StreamReadOptions;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.domain.Range;
 import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.scheduling.TaskScheduler;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -44,127 +49,163 @@ import static org.mockito.Mockito.when;
 
 class ExportJobProducerRedisIntegrationTest {
 
-    private static final String REDIS_HOST = System.getenv().getOrDefault("TEC_TEST_REDIS_HOST", "localhost");
-    private static final int REDIS_PORT = Integer.parseInt(
-            System.getenv().getOrDefault("TEC_TEST_REDIS_PORT", "6379"));
-    private static final int REDIS_DB = Integer.parseInt(
-            System.getenv().getOrDefault("TEC_TEST_REDIS_DB", "15"));
-
     private LettuceConnectionFactory factory;
     private StringRedisTemplate redis;
     private ExportJobProducer producer;
+    private String namespace;
+    private String queueName;
+    private String statsStreamKey;
+    private long userId;
+    private final Set<String> taskIds = new LinkedHashSet<>();
 
     @BeforeEach
     void setUp() {
-        RedisStandaloneConfiguration redisConfiguration = new RedisStandaloneConfiguration(REDIS_HOST, REDIS_PORT);
-        redisConfiguration.setDatabase(REDIS_DB);
+        String redisHost = System.getenv("TEC_TEST_REDIS_HOST");
+        String redisPort = System.getenv("TEC_TEST_REDIS_PORT");
+        Assumptions.assumeTrue(redisHost != null && !redisHost.isBlank()
+                        && redisPort != null && !redisPort.isBlank(),
+                "Set TEC_TEST_REDIS_HOST and TEC_TEST_REDIS_PORT to opt in to a dedicated test Redis");
+
+        namespace = UUID.randomUUID().toString().replace("-", "");
+        queueName = "tec_test_export_" + namespace;
+        statsStreamKey = "tec_test:stats:" + namespace;
+        userId = Long.parseUnsignedLong(namespace.substring(0, 15), 16);
+        RedisStandaloneConfiguration redisConfiguration = new RedisStandaloneConfiguration(
+                redisHost, Integer.parseInt(redisPort));
         factory = new LettuceConnectionFactory(redisConfiguration);
         factory.afterPropertiesSet();
         redis = new StringRedisTemplate(factory);
         redis.afterPropertiesSet();
-        redis.execute((RedisCallback<Void>) connection -> {
-            connection.serverCommands().flushDb();
-            return null;
-        });
-        producer = producer(redis);
+        producer = producer(redis, queueName, statsStreamKey);
     }
 
     @AfterEach
     void tearDown() {
-        factory.destroy();
+        if (redis != null) {
+            taskIds.forEach(taskId -> redis.opsForSet().remove("staging:jobs", taskId));
+            List<String> ownedKeys = new ArrayList<>();
+            for (String taskId : taskIds) {
+                ownedKeys.add("job_json:" + taskId);
+                ownedKeys.add("job_queue:" + taskId);
+                ownedKeys.add("queue_msg:" + taskId);
+                ownedKeys.add("queue_msg_ref_state:" + taskId);
+                ownedKeys.add("job:processing:" + taskId);
+                ownedKeys.add("job:completed:" + taskId);
+                ownedKeys.add("job:failed:" + taskId);
+                ownedKeys.add("job:sending:" + taskId);
+                ownedKeys.add("cancel_export:" + taskId);
+                ownedKeys.add("job:cancelled_event:" + taskId);
+                ownedKeys.add("staging:meta:" + taskId);
+            }
+            ownedKeys.add("active_export:" + userId);
+            ownedKeys.add(queueName);
+            ownedKeys.add(queueName + "_express");
+            ownedKeys.add(queueName + "_processing");
+            ownedKeys.add(queueName + "_subscription");
+            ownedKeys.add(statsStreamKey);
+            redis.delete(ownedKeys);
+        }
+        if (factory != null) {
+            factory.destroy();
+        }
     }
 
     @Test
     void queuedCancellationCommitsRemovalTerminalMarkerAndEventTogether() throws Exception {
-        String taskId = seedQueuedExport("export_atomic_cancel");
-        ExportJobProducer.CancelRequestResult request = producer.requestCancelIfCurrent(42L, taskId);
+        String taskId = seedQueuedExport("atomic_cancel");
+        String newOwner = newTaskId("new_owner");
+        ExportJobProducer.CancelRequestResult request = producer.requestCancelIfCurrent(userId, taskId);
         assertThat(request.accepted()).isTrue();
-        redis.opsForValue().set("active_export:42", "export_new");
+        redis.opsForValue().set(activeExportKey(), newOwner);
 
-        producer.completeCancelRequest(42L, taskId, request, true);
+        producer.completeCancelRequest(userId, taskId, request, true);
 
         assertThat(producer.isJobCancelled(taskId)).isTrue();
         assertThat(redis.hasKey("job:completed:" + taskId)).isTrue();
         assertThat(redis.hasKey("cancel_export:" + taskId)).isFalse();
         assertThat(redis.hasKey("job_json:" + taskId)).isFalse();
-        assertThat(redis.opsForList().size("telegram_export")).isZero();
-        assertThat(redis.opsForStream().size("stats:events")).isEqualTo(1L);
-        var records = redis.opsForStream().range("stats:events", Range.unbounded());
+        assertThat(redis.opsForList().size(queueName)).isZero();
+        assertThat(redis.opsForStream().size(statsStreamKey)).isEqualTo(1L);
+        var records = redis.opsForStream().range(statsStreamKey, Range.unbounded());
         assertThat(records).hasSize(1);
         Object rawEventPayload = records.get(0).getValue().get("payload");
         assertThat(rawEventPayload).isInstanceOf(String.class);
         JsonNode eventPayload = new ObjectMapper().readTree((String) rawEventPayload);
         assertThat(eventPayload.path("queue_message_ref_final").asBoolean()).isTrue();
-        assertThat(redis.opsForValue().get("active_export:42")).isEqualTo("export_new");
-        assertThat(producer.isQueueProgressAllowed(42L, taskId, 123L, 77)).isFalse();
+        assertThat(redis.opsForValue().get(activeExportKey())).isEqualTo(newOwner);
+        assertThat(producer.isQueueProgressAllowed(userId, taskId, 123L, 77)).isFalse();
     }
 
     @Test
     void wrongTypeEventStreamLeavesQueuedTaskAndRequestForRetry() {
-        String taskId = seedQueuedExport("export_cancel_retry");
-        redis.opsForValue().set("stats:events", "wrong-type");
-        ExportJobProducer.CancelRequestResult request = producer.requestCancelIfCurrent(42L, taskId);
+        String taskId = seedQueuedExport("cancel_retry");
+        redis.opsForValue().set(statsStreamKey, "wrong-type");
+        ExportJobProducer.CancelRequestResult request = producer.requestCancelIfCurrent(userId, taskId);
 
-        producer.completeCancelRequest(42L, taskId, request);
+        producer.completeCancelRequest(userId, taskId, request);
 
         assertThat(producer.isJobCancelled(taskId)).isFalse();
         assertThat(redis.hasKey("job:completed:" + taskId)).isFalse();
-        assertThat(redis.opsForList().range("telegram_export", 0, -1))
+        assertThat(redis.opsForList().range(queueName, 0, -1))
                 .containsOnly("{\"task_id\":\"" + taskId + "\"}");
         assertThat(redis.opsForValue().get("cancel_export:" + taskId)).isEqualTo("1");
 
-        redis.delete("stats:events");
-        producer.completeCancelRequest(42L, taskId, request);
+        redis.delete(statsStreamKey);
+        producer.completeCancelRequest(userId, taskId, request);
 
         assertThat(producer.isJobCancelled(taskId)).isTrue();
-        assertThat(redis.opsForStream().size("stats:events")).isEqualTo(1L);
-        assertThat(redis.opsForList().size("telegram_export")).isZero();
+        assertThat(redis.opsForStream().size(statsStreamKey)).isEqualTo(1L);
+        assertThat(redis.opsForList().size(queueName)).isZero();
     }
 
     @Test
     void stagingWindowIsStillActiveAndFallsThroughToWorkerFinalization() {
-        String taskId = "export_staging_window";
+        String taskId = newTaskId("staging_window");
+        String processingQueue = queueName + "_processing";
         String payload = "{\"task_id\":\"" + taskId + "\"}";
-        redis.opsForValue().set("active_export:42", taskId);
+        redis.opsForValue().set(activeExportKey(), taskId);
         redis.opsForValue().set("job_json:" + taskId, payload);
-        redis.opsForValue().set("job_queue:" + taskId, "telegram_export");
+        redis.opsForValue().set("job_queue:" + taskId, queueName);
         redis.opsForValue().set("queue_msg:" + taskId, "123:77");
-        redis.opsForList().rightPush("telegram_export_processing", payload);
+        redis.opsForList().rightPush(processingQueue, payload);
 
-        assertThat(producer.getActiveExport(42L)).isEqualTo(taskId);
-        ExportJobProducer.CancelRequestResult request = producer.requestCancelIfCurrent(42L, taskId);
-        producer.completeCancelRequest(42L, taskId, request);
+        assertThat(producer.getActiveExport(userId)).isEqualTo(taskId);
+        ExportJobProducer.CancelRequestResult request = producer.requestCancelIfCurrent(userId, taskId);
+        producer.completeCancelRequest(userId, taskId, request);
 
         assertThat(request.accepted()).isTrue();
         assertThat(producer.isJobCancelled(taskId)).isFalse();
         assertThat(redis.opsForValue().get("cancel_export:" + taskId)).isEqualTo("1");
-        assertThat(redis.opsForList().size("telegram_export_processing")).isEqualTo(1L);
+        assertThat(redis.opsForList().size(processingQueue)).isEqualTo(1L);
     }
 
     @Test
     void stagingCancellationWithoutMessageRefIsIngestedAndAcknowledgedOnceOnRealRedis() throws Exception {
-        String taskId = "export_staging_cancel_without_ref";
+        String taskId = newTaskId("staging_cancel_without_ref");
+        String processingQueue = queueName + "_processing";
+        String newOwner = newTaskId("new_owner");
+        String streamGroup = "cancel-integration-" + namespace;
         String payload = "{\"task_id\":\"" + taskId + "\"}";
-        redis.opsForValue().set("active_export:42", taskId);
+        redis.opsForValue().set(activeExportKey(), taskId);
         redis.opsForValue().set("job_json:" + taskId, payload);
-        redis.opsForValue().set("job_queue:" + taskId, "telegram_export");
+        redis.opsForValue().set("job_queue:" + taskId, queueName);
         redis.opsForValue().set("job:processing:" + taskId, "processing");
-        redis.opsForList().rightPush("telegram_export_processing", payload);
+        redis.opsForList().rightPush(processingQueue, payload);
         redis.opsForSet().add("staging:jobs", taskId);
         redis.opsForValue().set("staging:meta:" + taskId,
-                "{\"queue\":\"telegram_export_processing\",\"payload\":\""
+                "{\"queue\":\"" + processingQueue + "\",\"payload\":\""
                         + payload.replace("\"", "\\\"") + "\"}");
         String refStateKey = "queue_msg_ref_state:" + taskId;
         redis.opsForValue().set(refStateKey, "pending", Duration.ofDays(7));
 
-        ExportJobProducer.CancelRequestResult cancel = producer.requestCancelIfCurrent(42L, taskId);
+        ExportJobProducer.CancelRequestResult cancel = producer.requestCancelIfCurrent(userId, taskId);
         assertThat(cancel.accepted()).isTrue();
-        redis.opsForValue().set("active_export:42", "export_new");
-        producer.completeCancelRequest(42L, taskId, cancel, true);
-        assertThat(redis.opsForList().size("telegram_export_processing")).isEqualTo(1L);
+        redis.opsForValue().set(activeExportKey(), newOwner);
+        producer.completeCancelRequest(userId, taskId, cancel, true);
+        assertThat(redis.opsForList().size(processingQueue)).isEqualTo(1L);
         assertThat(producer.getQueueMessageRef(taskId)).isNull();
         assertThat(producer.isQueueMessageRefFinal(taskId)).isFalse();
-        assertThat(redis.opsForValue().get("active_export:42")).isEqualTo("export_new");
+        assertThat(redis.opsForValue().get(activeExportKey())).isEqualTo(newOwner);
 
         // Model the seven-day pending marker expiring before a replayed worker
         // event is consumed. The event has no finality flag in this recovery
@@ -177,14 +218,14 @@ class ExportJobProducerRedisIntegrationTest {
         StatsEventPayload workerEvent = StatsEventPayload.builder()
                 .type(StatsEventType.EXPORT_CANCELLED)
                 .taskId(taskId)
-                .botUserId(42L)
+                .botUserId(userId)
                 .status("cancelled")
                 .source("worker")
                 .build();
-        redis.opsForStream().add("stats:events", Map.of(
+        redis.opsForStream().add(statsStreamKey, Map.of(
                 "payload", new ObjectMapper().registerModule(new JavaTimeModule())
                         .writeValueAsString(workerEvent)));
-        redis.opsForStream().createGroup("stats:events", ReadOffset.from("0-0"), "cancel-integration");
+        redis.opsForStream().createGroup(statsStreamKey, ReadOffset.from("0-0"), streamGroup);
 
         BotMessenger messenger = mock(BotMessenger.class);
         BotExportStatusNotifier notifier = new BotExportStatusNotifier(
@@ -200,7 +241,7 @@ class ExportJobProducerRedisIntegrationTest {
             return null;
         }).when(ingestion).ingest(any(StatsEventPayload.class));
         StatsStreamProperties streamProps = new StatsStreamProperties(
-                "stats:events", "cancel-integration", "java-test", 100, true);
+                statsStreamKey, streamGroup, "java-test", 100, true);
         StatsStreamConsumer streamConsumer = new StatsStreamConsumer(
                 new ObjectMapper().registerModule(new JavaTimeModule()), redis, streamProps,
                 ingestionProvider, notifierProvider, mock(TaskScheduler.class));
@@ -235,33 +276,47 @@ class ExportJobProducerRedisIntegrationTest {
 
     @Test
     void committedButLostLuaReplyIsResolvedFromDurableMarker() {
-        String taskId = seedQueuedExport("export_cancel_lost_reply");
-        ExportJobProducer.CancelRequestResult request = producer.requestCancelIfCurrent(42L, taskId);
+        String taskId = seedQueuedExport("cancel_lost_reply");
+        ExportJobProducer.CancelRequestResult request = producer.requestCancelIfCurrent(userId, taskId);
         LostReplyRedisTemplate lostReplyRedis = new LostReplyRedisTemplate(factory, taskId);
         lostReplyRedis.afterPropertiesSet();
-        producer = producer(lostReplyRedis);
+        producer = producer(lostReplyRedis, queueName, statsStreamKey);
 
-        producer.completeCancelRequest(42L, taskId, request);
+        producer.completeCancelRequest(userId, taskId, request);
 
         assertThat(producer.isJobCancelled(taskId)).isTrue();
-        assertThat(redis.opsForList().size("telegram_export")).isZero();
-        assertThat(redis.opsForStream().size("stats:events")).isEqualTo(1L);
+        assertThat(redis.opsForList().size(queueName)).isZero();
+        assertThat(redis.opsForStream().size(statsStreamKey)).isEqualTo(1L);
     }
 
-    private String seedQueuedExport(String taskId) {
+    private String seedQueuedExport(String label) {
+        String taskId = newTaskId(label);
         String payload = "{\"task_id\":\"" + taskId + "\"}";
-        redis.opsForValue().set("active_export:42", taskId);
+        redis.opsForValue().set(activeExportKey(), taskId);
         redis.opsForValue().set("job_json:" + taskId, payload);
-        redis.opsForValue().set("job_queue:" + taskId, "telegram_export");
-        redis.opsForList().rightPush("telegram_export", payload);
+        redis.opsForValue().set("job_queue:" + taskId, queueName);
+        redis.opsForList().rightPush(queueName, payload);
         return taskId;
     }
 
+    private String newTaskId(String label) {
+        String taskId = "export_" + namespace + "_" + label;
+        taskIds.add(taskId);
+        return taskId;
+    }
+
+    private String activeExportKey() {
+        return "active_export:" + userId;
+    }
+
     @SuppressWarnings("unchecked")
-    private static ExportJobProducer producer(StringRedisTemplate template) {
+    private static ExportJobProducer producer(
+            StringRedisTemplate template, String queueName, String statsStreamKey) {
         ObjectProvider<StatsStreamPublisher> provider = mock(ObjectProvider.class);
-        return new ExportJobProducer(template,
-                new ObjectMapper().registerModule(new JavaTimeModule()), "telegram_export", provider);
+        ExportJobProducer result = new ExportJobProducer(template,
+                new ObjectMapper().registerModule(new JavaTimeModule()), queueName, provider);
+        ReflectionTestUtils.setField(result, "statsStreamKey", statsStreamKey);
+        return result;
     }
 
     private static final class LostReplyRedisTemplate extends StringRedisTemplate {
