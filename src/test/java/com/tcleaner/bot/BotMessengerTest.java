@@ -249,8 +249,10 @@ class BotMessengerTest {
         @DisplayName("окончательный отказ Telegram классифицируется отдельно")
         void shouldClassifyPermanentTelegramRejection() throws TelegramApiException {
             setupMessenger();
+            TelegramApiRequestException failure = telegramRequestException(
+                    400, "Bad Request: message to edit not found");
             when(mockTelegramClient.execute(any(EditMessageText.class)))
-                    .thenThrow(telegramRequestException(400, "Bad Request: message to edit not found"));
+                    .thenThrow(failure);
 
             BotMessenger.EditOutcome result = botMessenger.tryEditMessageWithOutcome(
                     12345L, 999, "Экспорт отменён", null);
@@ -262,8 +264,9 @@ class BotMessengerTest {
         @DisplayName("429 остаётся повторяемой ошибкой, а не окончательным отказом")
         void shouldRetryTelegramRateLimit() throws TelegramApiException {
             setupMessenger();
+            TelegramApiRequestException failure = telegramRequestException(429, "Too Many Requests");
             when(mockTelegramClient.execute(any(EditMessageText.class)))
-                    .thenThrow(telegramRequestException(429, "Too Many Requests"));
+                    .thenThrow(failure);
 
             BotMessenger.EditOutcome result = botMessenger.tryEditMessageWithOutcome(
                     12345L, 999, "Экспорт отменён", null);
