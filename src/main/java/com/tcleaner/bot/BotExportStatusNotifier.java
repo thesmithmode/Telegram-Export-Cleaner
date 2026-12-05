@@ -45,7 +45,8 @@ public class BotExportStatusNotifier {
         ExportJobProducer.QueueMessageRef message = jobProducer.getQueueMessageRef(payload.getTaskId());
         if (message == null) {
             if (type == StatsEventType.EXPORT_CANCELLED) {
-                if (Boolean.TRUE.equals(payload.getQueueMessageRefFinal())) {
+                if (Boolean.TRUE.equals(payload.getQueueMessageRefFinal())
+                        || jobProducer.isQueueMessageRefFinal(payload.getTaskId())) {
                     log.warn("No persisted task-message reference remains for cancelled task {}; " +
                                     "continuing cancellation ingestion",
                             payload.getTaskId());

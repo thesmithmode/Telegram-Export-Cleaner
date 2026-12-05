@@ -25,7 +25,11 @@ from pyrogram_client import (
     ensure_utc,
     ExportCancelled,
 )
-from queue_consumer import QueueConsumer, create_queue_consumer
+from queue_consumer import (
+    QUEUE_MSG_REF_STATE_TTL_SECONDS,
+    QueueConsumer,
+    create_queue_consumer,
+)
 from redis_ops import RedisKeys, RedisOps
 from java_client import JavaBotClient, ProgressTracker, _safe_err, create_java_client
 from message_cache import MessageCache
@@ -390,11 +394,18 @@ class ExportWorker:
         if not self.control_redis or not job.user_chat_id or not tracker or not tracker.message_id:
             return
         try:
-            await self.control_redis.set(
+            pipe = self.control_redis.pipeline(transaction=True)
+            pipe.set(
                 f"queue_msg:{job.task_id}",
                 f"{job.user_chat_id}:{tracker.message_id}",
                 ex=24 * 60 * 60,
             )
+            pipe.set(
+                f"queue_msg_ref_state:{job.task_id}",
+                "stored",
+                ex=QUEUE_MSG_REF_STATE_TTL_SECONDS,
+            )
+            await pipe.execute()
         except Exception as exc:
             logger.debug("Не удалось сохранить progress message для task_id=%s: %s", job.task_id, exc)
 

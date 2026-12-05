@@ -640,6 +640,8 @@ class ExportBotTest {
         @Test
         @DisplayName("Успешный экспорт сохраняет queue msg id для progress-трекинга")
         void testStoreQueueMsgId() {
+            when(jobProducerMock.storeQueueMsgId(eq("export_test_id"), eq(123L), anyInt()))
+                    .thenReturn(true);
             bot.consume(createTextMessageUpdate(123L, "@my_channel"));
             bot.consume(createCallbackUpdate(123L, ExportBot.CB_EXPORT_ALL));
 
@@ -647,6 +649,29 @@ class ExportBotTest {
             verify(jobProducerMock, never()).getQueueLength();
             verify(jobProducerMock, atLeast(1))
                     .storeQueueMsgId(eq("export_test_id"), eq(123L), anyInt());
+        }
+
+        @Test
+        @DisplayName("Неудачная запись ссылки на стартовое сообщение помечается окончательной")
+        void initialQueueMessageStoreFailureMarksRefFinal() {
+            when(jobProducerMock.storeQueueMsgId(eq("export_test_id"), eq(123L), anyInt()))
+                    .thenReturn(false);
+
+            bot.consume(createTextMessageUpdate(123L, "@my_channel"));
+            bot.consume(createCallbackUpdate(123L, ExportBot.CB_EXPORT_ALL));
+
+            verify(jobProducerMock).markQueueMessageRefFinal("export_test_id", true);
+        }
+
+        @Test
+        @DisplayName("Неотправленное стартовое сообщение закрывает попытку получить ссылку")
+        void missingInitialQueueMessageIdIsMarkedFinal() {
+            when(messengerMock.sendWithKeyboardGetId(anyLong(), anyString(), any())).thenReturn(0);
+
+            bot.consume(createTextMessageUpdate(123L, "@my_channel"));
+            bot.consume(createCallbackUpdate(123L, ExportBot.CB_EXPORT_ALL));
+
+            verify(jobProducerMock).markQueueMessageRefFinal("export_test_id", true);
         }
     }
 

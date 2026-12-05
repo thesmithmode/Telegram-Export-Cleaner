@@ -3,24 +3,44 @@ package com.tcleaner.bot;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import com.tcleaner.dashboard.events.StatsEventPayload;
+import com.tcleaner.dashboard.events.StatsEventType;
+import com.tcleaner.dashboard.events.StatsStreamConsumer;
+import com.tcleaner.dashboard.events.StatsStreamProperties;
+import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
+import com.tcleaner.dashboard.service.ingestion.ExportEventIngestionService;
 import com.tcleaner.dashboard.events.StatsStreamPublisher;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.context.MessageSource;
+import org.springframework.data.redis.connection.stream.Consumer;
+import org.springframework.data.redis.connection.stream.MapRecord;
+import org.springframework.data.redis.connection.stream.ReadOffset;
 import org.springframework.data.domain.Range;
+import org.springframework.data.redis.connection.stream.StreamOffset;
+import org.springframework.data.redis.connection.stream.StreamReadOptions;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.data.redis.core.RedisCallback;
+import org.springframework.scheduling.TaskScheduler;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 @Testcontainers(disabledWithoutDocker = true)
 class ExportJobProducerRedisIntegrationTest {
@@ -116,6 +136,81 @@ class ExportJobProducerRedisIntegrationTest {
         assertThat(producer.isJobCancelled(taskId)).isFalse();
         assertThat(redis.opsForValue().get("cancel_export:" + taskId)).isEqualTo("1");
         assertThat(redis.opsForList().size("telegram_export_processing")).isEqualTo(1L);
+    }
+
+    @Test
+    void stagingCancellationWithoutMessageRefIsIngestedAndAcknowledgedOnceOnRealRedis() throws Exception {
+        String taskId = "export_staging_cancel_without_ref";
+        String payload = "{\"task_id\":\"" + taskId + "\"}";
+        redis.opsForValue().set("active_export:42", taskId);
+        redis.opsForValue().set("job_json:" + taskId, payload);
+        redis.opsForValue().set("job_queue:" + taskId, "telegram_export");
+        redis.opsForValue().set("job:processing:" + taskId, "processing");
+        redis.opsForList().rightPush("telegram_export_processing", payload);
+        redis.opsForSet().add("staging:jobs", taskId);
+        redis.opsForValue().set("staging:meta:" + taskId,
+                "{\"queue\":\"telegram_export_processing\",\"payload\":\""
+                        + payload.replace("\"", "\\\"") + "\"}");
+        redis.opsForValue().set("queue_msg_ref_state:" + taskId, "pending");
+        assertThat(producer.markQueueMessageRefFinal(taskId, true)).isTrue();
+
+        ExportJobProducer.CancelRequestResult cancel = producer.requestCancelIfCurrent(42L, taskId);
+        assertThat(cancel.accepted()).isTrue();
+        redis.opsForValue().set("active_export:42", "export_new");
+        producer.completeCancelRequest(42L, taskId, cancel, true);
+        assertThat(redis.opsForList().size("telegram_export_processing")).isEqualTo(1L);
+        assertThat(producer.getQueueMessageRef(taskId)).isNull();
+        assertThat(producer.isQueueMessageRefFinal(taskId)).isTrue();
+        assertThat(redis.opsForValue().get("active_export:42")).isEqualTo("export_new");
+
+        StatsEventPayload workerEvent = StatsEventPayload.builder()
+                .type(StatsEventType.EXPORT_CANCELLED)
+                .taskId(taskId)
+                .botUserId(42L)
+                .status("cancelled")
+                .source("worker")
+                .build();
+        redis.opsForStream().add("stats:events", Map.of(
+                "payload", new ObjectMapper().registerModule(new JavaTimeModule())
+                        .writeValueAsString(workerEvent)));
+        redis.opsForStream().createGroup("stats:events", ReadOffset.from("0-0"), "cancel-integration");
+
+        BotMessenger messenger = mock(BotMessenger.class);
+        BotExportStatusNotifier notifier = new BotExportStatusNotifier(
+                producer, messenger, new BotI18n(mock(MessageSource.class)), mock(BotUserUpserter.class));
+        ObjectProvider<BotExportStatusNotifier> notifierProvider = mock(ObjectProvider.class);
+        when(notifierProvider.getIfAvailable()).thenReturn(notifier);
+        ExportEventIngestionService ingestion = mock(ExportEventIngestionService.class);
+        ObjectProvider<ExportEventIngestionService> ingestionProvider = mock(ObjectProvider.class);
+        when(ingestionProvider.getIfAvailable()).thenReturn(ingestion);
+        AtomicInteger ingestCount = new AtomicInteger();
+        org.mockito.Mockito.doAnswer(invocation -> {
+            ingestCount.incrementAndGet();
+            return null;
+        }).when(ingestion).ingest(any(StatsEventPayload.class));
+        StatsStreamProperties streamProps = new StatsStreamProperties(
+                "stats:events", "cancel-integration", "java-test", 100, true);
+        StatsStreamConsumer streamConsumer = new StatsStreamConsumer(
+                new ObjectMapper().registerModule(new JavaTimeModule()), redis, streamProps,
+                ingestionProvider, notifierProvider, mock(TaskScheduler.class));
+
+        List<MapRecord<String, String, String>> records = redis.opsForStream().read(
+                Consumer.from(streamProps.group(), streamProps.consumer()),
+                StreamReadOptions.empty().count(1),
+                StreamOffset.create(streamProps.key(), ReadOffset.lastConsumed()));
+        assertThat(records).hasSize(1);
+
+        streamConsumer.onMessage(records.get(0));
+
+        assertThat(ingestCount.get()).isEqualTo(1);
+        assertThat(redis.opsForStream().pending(streamProps.key(), streamProps.group()).size()).isZero();
+        List<MapRecord<String, String, String>> redelivered = redis.opsForStream().read(
+                Consumer.from(streamProps.group(), streamProps.consumer()),
+                StreamReadOptions.empty().count(1),
+                StreamOffset.create(streamProps.key(), ReadOffset.lastConsumed()));
+        assertThat(redelivered).isNullOrEmpty();
+        verify(ingestion, times(1)).ingest(any(StatsEventPayload.class));
+        verifyNoInteractions(messenger);
     }
 
     @Test
