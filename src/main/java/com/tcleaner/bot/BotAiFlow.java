@@ -27,7 +27,6 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.FutureTask;
-import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -101,7 +100,7 @@ public class BotAiFlow {
         final Instant deadline;
         volatile boolean started;
         FutureTask<Void> task;
-        ScheduledFuture<?> timeout;
+        volatile ScheduledFuture<?> timeout;
 
         Job(Instant deadline) {
             this.deadline = deadline;
@@ -123,7 +122,8 @@ public class BotAiFlow {
     private final ThreadPoolExecutor keyChecks = new ThreadPoolExecutor(2, 2, 0, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(8));
     private final ScheduledThreadPoolExecutor deadlines = new ScheduledThreadPoolExecutor(1);
-    private final java.util.concurrent.ExecutorService notices = Executors.newVirtualThreadPerTaskExecutor();
+    private final ThreadPoolExecutor notices = new ThreadPoolExecutor(2, 2, 0, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(16), new ThreadPoolExecutor.DiscardPolicy());
     private final AiVault vault;
     private final AiProviders providers;
     private final BotMessenger messenger;
@@ -726,17 +726,21 @@ public class BotAiFlow {
 
     private void dispatch(long owner, Flow flow) {
         Job job = new Job(now.get().plus(ANALYSIS_TIMEOUT));
+        job.task = new FutureTask<>(() -> analyze(owner, job, flow), null);
         if (jobs.putIfAbsent(owner, job) != null) {
             say(owner, "busy");
             return;
         }
         try {
-            job.task = new FutureTask<>(() -> analyze(owner, job, flow), null);
             job.timeout = deadlines.schedule(() -> expireAnalysis(owner, job),
                     ANALYSIS_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
             requests.execute(job.task);
             clear(owner);
-            say(owner, "queued");
+            if (job.cancelled.get()) {
+                removeQueuedAnalysis(owner, job);
+            } else {
+                say(owner, "queued");
+            }
         } catch (RejectedExecutionException ex) {
             stopTimeout(job);
             jobs.remove(owner, job);
@@ -825,18 +829,47 @@ public class BotAiFlow {
         }
     }
 
+    boolean cancelActiveAnalysis(long owner, Runnable cancelExport) {
+        Job job = jobs.get(owner);
+        if (job == null) {
+            return false;
+        }
+        if (cancelAnalysis(owner, job)) {
+            notices.execute(() -> {
+                try {
+                    say(owner, job.started ? "cancel_sent" : "cancelled");
+                } finally {
+                    cancelExport.run();
+                }
+            });
+        }
+        return true;
+    }
+
+    private boolean cancelAnalysis(long owner, Job job) {
+        if (job.cancelled.getAndSet(true)) {
+            return false;
+        }
+        removeQueuedAnalysis(owner, job);
+        return true;
+    }
+
+    private void removeQueuedAnalysis(long owner, Job job) {
+        if (requests.remove(job.task)) {
+            job.task.cancel(false);
+            stopTimeout(job);
+            jobs.remove(owner, job);
+        }
+    }
+
     private boolean cancel(long owner) {
         boolean cleared = clear(owner);
         Job job = jobs.get(owner);
-        if (job != null && !job.cancelled.getAndSet(true)) {
-            if (requests.remove(job.task)) {
-                job.task.cancel(false);
-                stopTimeout(job);
-                jobs.remove(owner, job);
-            }
+        if (job != null && cancelAnalysis(owner, job)) {
             say(owner, job.started ? "cancel_sent" : "cancelled");
             return true;
-        } else if (cleared) {
+        }
+        if (cleared) {
             say(owner, "cancelled");
         }
         return cleared;
