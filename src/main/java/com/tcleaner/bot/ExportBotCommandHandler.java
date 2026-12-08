@@ -1,6 +1,8 @@
 package com.tcleaner.bot;
 
 import com.tcleaner.core.BotLanguage;
+import com.tcleaner.dashboard.dto.FeedbackRequest;
+import com.tcleaner.dashboard.service.FeedbackService;
 import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -35,6 +37,8 @@ public class ExportBotCommandHandler {
     private final BotUserUpserter userUpserter;
     private final QueueDisplayBuilder queueDisplayBuilder;
     private final ChatEligibilityService chatEligibilityService;
+    @Autowired
+    private FeedbackService feedback;
 
     public ExportBotCommandHandler(
             ExportJobProducer jobProducer,
@@ -78,9 +82,26 @@ public class ExportBotCommandHandler {
             handleCancel(chatId, userId);
         } else if (text.startsWith("/settings")) {
             handleSettings(chatId, userId);
+        } else if (text.matches("(?s)^/feedback(?:\\s.*)?$")) {
+            handleFeedback(chatId, userId, text.substring("/feedback".length()).strip());
         } else {
             handleTextInput(chatId, userId, text);
         }
+    }
+
+    private void handleFeedback(long chatId, long userId, String message) {
+        BotLanguage lang = resolveLanguage(userId);
+        if (message.isEmpty() || message.length() > FeedbackRequest.MAX_LENGTH) {
+            messenger.send(chatId, i18n.msg(lang, "bot.feedback.usage"));
+            return;
+        }
+        String result = switch (feedback.submit(userId, message)) {
+            case SENT -> "sent";
+            case RATE_LIMITED -> "rate_limited";
+            case SEND_FAILED -> "failed";
+            case BLOCKED, FORBIDDEN -> "blocked";
+        };
+        messenger.send(chatId, i18n.msg(lang, "bot.feedback." + result));
     }
 
     public void startExport(long chatId, long userId, int editMessageId) {
