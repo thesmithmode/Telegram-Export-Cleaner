@@ -50,8 +50,12 @@ public class ExportBotCallbackHandler {
     }
 
     public void handleCallbackSafe(CallbackQuery callback) {
+        handleCallbackSafe(callback, BotWorkAdmission.IMMEDIATE);
+    }
+
+    void handleCallbackSafe(CallbackQuery callback, BotWorkAdmission admission) {
         try {
-            handleCallback(callback);
+            handleCallback(callback, admission);
         } catch (Exception ex) {
             long userId = callback.getFrom().getId();
             log.error("Callback error for user {}: {}", userId, ex.getMessage(), ex);
@@ -73,7 +77,7 @@ public class ExportBotCallbackHandler {
         }
     }
 
-    private void handleCallback(CallbackQuery callback) {
+    private void handleCallback(CallbackQuery callback, BotWorkAdmission admission) {
         Object maybe = callback.getMessage();
         if (!(maybe instanceof Message cbMessage)) {
             log.warn("Callback без доступного message от пользователя {}", callback.getFrom().getId());
@@ -129,31 +133,31 @@ public class ExportBotCallbackHandler {
                 }
                 session.setFromDate(null);
                 session.setToDate(null);
-                commandHandler.startExport(chatId, userId, messageId);
+                commandHandler.startExport(chatId, userId, messageId, admission);
             }
             case ExportBot.CB_LAST_24H -> {
                 if (!requireState(chatId, session, lang, UserSession.State.AWAITING_DATE_CHOICE)) {
                     return;
                 }
-                commandHandler.startQuickRangeExport(chatId, userId, messageId, 1);
+                commandHandler.startQuickRangeExport(chatId, userId, messageId, 1, admission);
             }
             case ExportBot.CB_LAST_3D -> {
                 if (!requireState(chatId, session, lang, UserSession.State.AWAITING_DATE_CHOICE)) {
                     return;
                 }
-                commandHandler.startQuickRangeExport(chatId, userId, messageId, 3);
+                commandHandler.startQuickRangeExport(chatId, userId, messageId, 3, admission);
             }
             case ExportBot.CB_LAST_7D -> {
                 if (!requireState(chatId, session, lang, UserSession.State.AWAITING_DATE_CHOICE)) {
                     return;
                 }
-                commandHandler.startQuickRangeExport(chatId, userId, messageId, 7);
+                commandHandler.startQuickRangeExport(chatId, userId, messageId, 7, admission);
             }
             case ExportBot.CB_LAST_30D -> {
                 if (!requireState(chatId, session, lang, UserSession.State.AWAITING_DATE_CHOICE)) {
                     return;
                 }
-                commandHandler.startQuickRangeExport(chatId, userId, messageId, 30);
+                commandHandler.startQuickRangeExport(chatId, userId, messageId, 30, admission);
             }
             case ExportBot.CB_DATE_RANGE -> {
                 if (!requireState(chatId, session, lang, UserSession.State.AWAITING_DATE_CHOICE)) {
@@ -183,7 +187,7 @@ public class ExportBotCallbackHandler {
                     return;
                 }
                 session.setToDate(null);
-                commandHandler.startExport(chatId, userId, messageId);
+                commandHandler.startExport(chatId, userId, messageId, admission);
             }
             case ExportBot.CB_BACK_TO_MAIN -> {
                 session.reset();

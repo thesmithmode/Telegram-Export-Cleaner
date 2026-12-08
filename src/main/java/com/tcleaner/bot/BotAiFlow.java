@@ -57,7 +57,8 @@ public class BotAiFlow {
         byte[] pendingKey;
         String instruction;
         int replyPromptId;
-        SnapshotDownload download;
+        volatile SnapshotDownload download;
+        volatile boolean cancelled;
 
         Flow(Step step, Instant now) {
             this.step = step;
@@ -176,6 +177,10 @@ public class BotAiFlow {
     }
 
     public boolean callback(CallbackQuery query, Message message) {
+        return callback(query, message, BotWorkAdmission.IMMEDIATE);
+    }
+
+    boolean callback(CallbackQuery query, Message message, BotWorkAdmission admission) {
         String data = query.getData();
         if (!isAiCallback(data)) {
             return false;
@@ -187,13 +192,13 @@ public class BotAiFlow {
         }
         OwnerLock lock = lockOwner(owner);
         try {
-            return handleCallback(owner, data, message);
+            return handleCallback(owner, data, message, admission);
         } finally {
             unlockOwner(owner, lock);
         }
     }
 
-    private boolean handleCallback(long owner, String data, Message message) {
+    private boolean handleCallback(long owner, String data, Message message, BotWorkAdmission admission) {
         if (!vault.enabled()) {
             say(owner, "off");
             return true;
@@ -216,7 +221,7 @@ public class BotAiFlow {
                         say(owner, "expired");
                     } else {
                         String arg = args.length == 4 ? args[3] : "";
-                        handleAction(owner, flow, action, arg);
+                        handleAction(owner, flow, action, arg, admission);
                     }
                 }
             }
@@ -241,15 +246,6 @@ public class BotAiFlow {
             say(owner, "expired");
         }
         showKeys(owner);
-    }
-
-    boolean cancelMessage(long owner) {
-        OwnerLock lock = lockOwner(owner);
-        try {
-            return cancel(owner);
-        } finally {
-            unlockOwner(owner, lock);
-        }
     }
 
     public boolean message(Message message) {
@@ -402,7 +398,7 @@ public class BotAiFlow {
         try {
             OwnerLock ownerLock0 = lockOwner(owner);
             try {
-                if (flows.get(owner) != flow || flow.expired(now.get())) {
+                if (!isCurrent(owner, flow)) {
                     return;
                 }
             } finally {
@@ -438,7 +434,7 @@ public class BotAiFlow {
     }
 
     private boolean isCurrent(long owner, Flow flow) {
-        return flows.get(owner) == flow && !flow.expired(now.get());
+        return flows.get(owner) == flow && !flow.cancelled && !flow.expired(now.get());
     }
 
     private void saveVerified(long owner, Flow flow, String provider, byte[] key) {
@@ -509,7 +505,7 @@ public class BotAiFlow {
     private void keyFailure(long owner, Flow flow, String key) {
         OwnerLock lock = lockOwner(owner);
         try {
-            if (flows.get(owner) == flow && !flow.expired(now.get())) {
+            if (isCurrent(owner, flow)) {
                 say(owner, key);
                 beginKey(owner, flow.provider, flow.exportId);
             }
@@ -645,7 +641,7 @@ public class BotAiFlow {
             "models", Step.INSTRUCTION, "summary", Step.INSTRUCTION,
             "model", Step.MODEL, "custommodel", Step.MODEL, "send", Step.CONFIRM, "probe", Step.PROBE);
 
-    private void handleAction(long owner, Flow flow, String action, String argument) {
+    private void handleAction(long owner, Flow flow, String action, String argument, BotWorkAdmission admission) {
         if (flow.step != ACTION_STAGES.get(action)) {
             say(owner, "expired");
             return;
@@ -667,7 +663,7 @@ public class BotAiFlow {
                 askInstruction(owner, flow);
             }
             case "summary" -> confirm(owner, flow, AiAnalysis.SUMMARY);
-            case "send" -> dispatch(owner, flow);
+            case "send" -> dispatch(owner, flow, admission);
             case "probe" -> dispatchProbe(owner, flow);
             default -> throw new AiVault.Unavailable();
         }
@@ -724,10 +720,14 @@ public class BotAiFlow {
                 List.of(row(label(owner, "send"), action(flow, "send", ""))));
     }
 
-    private void dispatch(long owner, Flow flow) {
+    private void dispatch(long owner, Flow flow, BotWorkAdmission admission) {
         Job job = new Job(now.get().plus(ANALYSIS_TIMEOUT));
-        job.task = new FutureTask<>(() -> analyze(owner, job, flow), null);
-        if (jobs.putIfAbsent(owner, job) != null) {
+        job.task = new FutureTask<>(() -> analyze(owner, job, flow, admission), null);
+        Boolean registered = admission.start(() -> jobs.putIfAbsent(owner, job) == null);
+        if (registered == null) {
+            return;
+        }
+        if (!registered) {
             say(owner, "busy");
             return;
         }
@@ -768,7 +768,7 @@ public class BotAiFlow {
         }
     }
 
-    private void analyze(long owner, Job job, Flow flow) {
+    private void analyze(long owner, Job job, Flow flow, BotWorkAdmission admission) {
         try {
             checkActive(job);
             var plan = prepare(owner, flow, flow.instruction);
@@ -777,8 +777,15 @@ public class BotAiFlow {
                 checkActive(job);
                 byte[] key = vault.openKey(owner, flow.credential);
                 try {
-                    checkActive(job);
-                    job.started = true;
+                    if (admission.start(() -> {
+                        synchronized (job) {
+                            checkActive(job);
+                            job.started = true;
+                            return Boolean.TRUE;
+                        }
+                    }) == null) {
+                        throw new CancellationException();
+                    }
                     String result = provider.generate(key, flow.model, flow.instruction, chunk);
                     if (result.contains(new String(key, StandardCharsets.US_ASCII))) {
                         throw new AiProviders.Failure(AiProviders.Error.RESPONSE);
@@ -819,7 +826,9 @@ public class BotAiFlow {
 
     private void deliver(long owner, Job job, String answer) {
         for (int from = 0; from < answer.length();) {
-            checkActive(job);
+            synchronized (job) {
+                checkActive(job);
+            }
             int end = Math.min(from + 3500, answer.length());
             if (end < answer.length() && Character.isHighSurrogate(answer.charAt(end - 1))) {
                 end--;
@@ -829,29 +838,24 @@ public class BotAiFlow {
         }
     }
 
-    boolean cancelActiveAnalysis(long owner, Runnable cancelExport) {
-        Job job = jobs.get(owner);
-        if (job == null) {
-            return false;
-        }
-        if (cancelAnalysis(owner, job)) {
-            notices.execute(() -> {
-                try {
-                    say(owner, job.started ? "cancel_sent" : "cancelled");
-                } finally {
-                    cancelExport.run();
-                }
-            });
-        }
-        return true;
+    enum CancelNotice {
+        QUEUED, STARTED
     }
 
-    private boolean cancelAnalysis(long owner, Job job) {
-        if (job.cancelled.getAndSet(true)) {
-            return false;
+    CancelNotice stopAnalysis(long owner) {
+        Job job = jobs.get(owner);
+        if (job == null) {
+            return null;
+        }
+        CancelNotice notice;
+        synchronized (job) {
+            if (job.cancelled.getAndSet(true)) {
+                return null;
+            }
+            notice = job.started ? CancelNotice.STARTED : CancelNotice.QUEUED;
         }
         removeQueuedAnalysis(owner, job);
-        return true;
+        return notice;
     }
 
     private void removeQueuedAnalysis(long owner, Job job) {
@@ -862,17 +866,32 @@ public class BotAiFlow {
         }
     }
 
-    private boolean cancel(long owner) {
-        boolean cleared = clear(owner);
-        Job job = jobs.get(owner);
-        if (job != null && cancelAnalysis(owner, job)) {
-            say(owner, job.started ? "cancel_sent" : "cancelled");
-            return true;
+    void invalidateCurrentFlow(long owner) {
+        Flow flow = flows.get(owner);
+        if (flow != null) {
+            flow.cancelled = true;
+            SnapshotDownload download = flow.download;
+            if (download != null) {
+                download.cancelDownload();
+            }
         }
-        if (cleared) {
+    }
+
+    boolean clearCancelledFlow(long owner) {
+        OwnerLock lock = lockOwner(owner);
+        try {
+            return clear(owner);
+        } finally {
+            unlockOwner(owner, lock);
+        }
+    }
+
+    void notifyCancellation(long owner, CancelNotice notice, boolean cleared) {
+        if (notice == CancelNotice.STARTED) {
+            say(owner, "cancel_sent");
+        } else if (notice != null || cleared) {
             say(owner, "cancelled");
         }
-        return cleared;
     }
 
     @Scheduled(fixedDelay = 60_000)

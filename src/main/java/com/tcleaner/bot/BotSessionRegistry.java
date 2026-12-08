@@ -34,6 +34,13 @@ public class BotSessionRegistry {
         return session;
     }
 
+    void resetExisting(long owner) {
+        UserSession session = sessions.get(owner);
+        if (session != null) {
+            session.reset();
+        }
+    }
+
     @Scheduled(fixedDelay = SESSION_EVICT_DELAY_MS)
     public void evictStaleSessions() {
         if (sessions.isEmpty()) return;

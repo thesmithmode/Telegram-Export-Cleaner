@@ -395,8 +395,12 @@ public class ExportJobProducer {
         }
     }
 
+    String currentExportReservation(long userId) {
+        return redis.opsForValue().get(ACTIVE_EXPORT_PREFIX + userId);
+    }
+
     public String getActiveExport(long userId) {
-        String taskId = redis.opsForValue().get(ACTIVE_EXPORT_PREFIX + userId);
+        String taskId = currentExportReservation(userId);
         if (taskId == null) {
             return null;
         }
@@ -570,7 +574,7 @@ public class ExportJobProducer {
     }
 
     public void cancelExport(long userId) {
-        String taskId = redis.opsForValue().get(ACTIVE_EXPORT_PREFIX + userId);
+        String taskId = currentExportReservation(userId);
         if (taskId == null) {
             log.warn("Нет активного экспорта для пользователя {}", userId);
             return;

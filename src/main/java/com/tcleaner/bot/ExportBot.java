@@ -27,9 +27,14 @@ import java.time.Instant;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 @Component
 @ConditionalOnExpression("'${telegram.bot.token:}' != ''")
@@ -61,14 +66,46 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
     private static final int MAX_PENDING_UPDATES = 256;
     private static final int MAX_PENDING_PER_OWNER = 16;
 
+    private static final int MAX_PENDING_CANCELS = 256;
+    private static final Pattern CANCEL_COMMAND = Pattern.compile("^/cancel(?:@([a-zA-Z0-9_]+))?(?:\\s|$)");
+
     private static final class PendingUpdates {
-        CompletableFuture<Void> tail;
-        int count;
+        CompletableFuture<Void> tail = CompletableFuture.completedFuture(null);
+        volatile CompletableFuture<CancelDecision> control = CompletableFuture.completedFuture(null);
+        long sequence;
+        long cancelledThrough;
+        int ordinary;
+        int confirmations;
+        int controls;
+        boolean lastWasCancel;
+
+        // An authorization can arrive while a registration waits. Recheck under the same
+        // monitor that chooses cancellation targets. The polling thread only publishes the future.
+        <T> T start(long position, Supplier<T> register) {
+            for (;;) {
+                var decision = control;
+                decision.join();
+                synchronized (this) {
+                    if (decision == control) {
+                        return position > cancelledThrough ? register.get() : null;
+                    }
+                }
+            }
+        }
+    }
+
+    private record CancelDecision(BotAiFlow.CancelNotice analysis,
+                                  ExportBotCommandHandler.ExportCancellation export,
+                                  boolean exportUnavailable) {
     }
 
     private final ExecutorService updates = Executors.newVirtualThreadPerTaskExecutor();
+    private final ThreadPoolExecutor cancelNotices = new ThreadPoolExecutor(2, 2, 0, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(16), new ThreadPoolExecutor.DiscardPolicy());
     private final Map<Long, PendingUpdates> pendingByOwner = new HashMap<>();
     private int pendingUpdates;
+    private int pendingCancels;
+    private boolean stopping;
     private final Counter overloadDrops;
     private final String botToken;
     private final String miniAppUrl;
@@ -85,6 +122,8 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
     private BotSubscriptionCommands subscriptionCommands;
     @Value("${dashboard.auth.admin.telegram-id:0}")
     private long dashboardAdmin;
+    @Value("${telegram.bot.username}")
+    private String botUsername;
 
     public ExportBot(
             @Value("${telegram.bot.token}") String botToken,
@@ -165,81 +204,215 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
         batch.forEach(this::enqueueUpdate);
     }
 
-    private void enqueueUpdate(Update update) {
+    private CompletableFuture<Void> enqueueUpdate(Update update) {
         long owner = extractUserId(update);
-        if (cancelActiveAnalysis(update, owner)) {
-            return;
+        boolean cancel = isCancel(update);
+        if (cancel && !isOwnersPrivateChat(update.getMessage(), owner)) {
+            return CompletableFuture.completedFuture(null);
         }
-        PendingUpdates pending;
-        CompletableFuture<Void> next;
         synchronized (pendingByOwner) {
-            if (updates.isShutdown()) {
-                return;
+            if (stopping) {
+                return CompletableFuture.completedFuture(null);
             }
-            pending = pendingByOwner.get(owner);
-            if (pendingUpdates >= MAX_PENDING_UPDATES
-                    || pending != null && pending.count >= MAX_PENDING_PER_OWNER) {
+            PendingUpdates pending = pendingByOwner.get(owner);
+            if (cancel && pending != null && pending.lastWasCancel) {
+                return pending.tail;
+            }
+            if (cancel ? pendingCancels >= MAX_PENDING_CANCELS
+                    : pendingUpdates >= MAX_PENDING_UPDATES
+                            || pending != null && pending.ordinary >= MAX_PENDING_PER_OWNER) {
                 overloadDrops.increment();
-                return;
+                return CompletableFuture.completedFuture(null);
             }
             if (pending == null) {
                 pending = new PendingUpdates();
                 pendingByOwner.put(owner, pending);
-                next = CompletableFuture.runAsync(() -> consume(update), updates);
-            } else {
-                next = pending.tail.handleAsync((ignored, failure) -> {
-                    consume(update);
-                    return null;
-                }, updates);
             }
-            pending.tail = next;
-            pending.count++;
+            long position = ++pending.sequence;
+            pending.lastWasCancel = cancel;
+            if (cancel) {
+                return enqueueCancel(owner, pending, position);
+            }
+
+            boolean confirmation = isAnalysisConfirmation(update);
             pendingUpdates++;
+            pending.ordinary++;
+            if (confirmation) {
+                pending.confirmations++;
+            }
+            PendingUpdates queue = pending;
+            BotWorkAdmission admission = new BotWorkAdmission() {
+                @Override
+                public <T> T start(Supplier<T> register) {
+                    return queue.start(position, register);
+                }
+            };
+            var next = queue.tail.handleAsync((ignored, failure) -> {
+                processOrdinaryUpdate(update, owner, admission);
+                return (Void) null;
+            }, updates);
+            queue.tail = next;
+            next.whenComplete((ignored, failure) -> finishUpdate(owner, position, false, confirmation));
+            return next;
         }
-        next.whenComplete((ignored, failure) -> finishUpdate(owner));
     }
 
-    private boolean cancelActiveAnalysis(Update update, long owner) {
-        if (aiFlow == null || owner <= 0 || !update.hasMessage()) {
-            return false;
-        }
-        Message message = update.getMessage();
-        if (!message.hasText() || message.getChat() == null || !"private".equals(message.getChat().getType())
-                || !Long.valueOf(owner).equals(message.getChatId())) {
-            return false;
-        }
-        String command = message.getText().strip().split("\\s+", 2)[0];
-        return command.matches("/cancel(?:@[a-zA-Z0-9_]+)?") && !securityGate.isBlocked(owner)
-                && aiFlow.cancelActiveAnalysis(owner, () -> commandHandler.handleCancel(owner, owner, true));
+    private CompletableFuture<Void> enqueueCancel(long owner, PendingUpdates pending, long position) {
+        pendingCancels++;
+        pending.controls++;
+        boolean hasConfirmation = pending.confirmations > 0;
+        var previousControl = pending.control;
+        var decision = new CompletableFuture<CancelDecision>();
+        pending.control = decision;
+        previousControl.whenCompleteAsync((ignored, failure) -> {
+            try {
+                CancelDecision result = decideCancellation(owner, pending, position, hasConfirmation);
+                if (result != null && result.analysis() != null) {
+                    cancelNotices.execute(() -> notifyCancellation(owner, result, false));
+                }
+                decision.complete(result);
+            } catch (Exception ex) {
+                recordConsumeError();
+                decision.complete(null);
+            }
+        }, updates);
+        // Decide early, but clear the dialog at the command's place in the owner's FIFO.
+        var next = pending.tail.handle((ignored, failure) -> null)
+                .thenAcceptBothAsync(decision, (ignored, result) -> {
+                    if (result != null) {
+                        finishCancellation(owner, result);
+                    }
+                }, updates);
+        pending.tail = next;
+        next.whenComplete((ignored, failure) -> finishUpdate(owner, position, true, false));
+        return next;
     }
 
-    private void finishUpdate(long owner) {
+    private CancelDecision decideCancellation(long owner, PendingUpdates pending, long position,
+                                               boolean hasConfirmation) {
+        if (securityGate.isBlocked(owner)
+                || (!hasConfirmation && (aiFlow == null || !aiFlow.canCancel(owner))
+                        && securityGate.isFlooded(owner))) {
+            return null;
+        }
+        synchronized (pending) {
+            pending.cancelledThrough = position;
+            var analysis = aiFlow == null ? null : aiFlow.stopAnalysis(owner);
+            if (aiFlow != null) {
+                aiFlow.invalidateCurrentFlow(owner);
+            }
+            try {
+                return new CancelDecision(analysis, commandHandler.cancelCurrentExport(owner), false);
+            } catch (Exception ex) {
+                recordConsumeError();
+                return new CancelDecision(analysis, null, true);
+            }
+        }
+    }
+
+    private void finishCancellation(long owner, CancelDecision decision) {
+        boolean cleared = aiFlow != null && aiFlow.clearCancelledFlow(owner);
+        commandHandler.resetCancelledSession(owner);
+        if (decision.analysis() == null) {
+            cancelNotices.execute(() -> notifyCancellation(owner, decision, cleared));
+        }
+    }
+
+    private void notifyCancellation(long owner, CancelDecision decision, boolean cleared) {
+        try {
+            if (aiFlow != null) {
+                aiFlow.notifyCancellation(owner, decision.analysis(), cleared);
+            }
+        } finally {
+            if (decision.exportUnavailable()) {
+                commandHandler.notifyCancellationUnavailable(owner);
+            } else {
+                commandHandler.notifyExportCancellation(owner, decision.export(), cleared || decision.analysis() != null);
+            }
+        }
+    }
+
+    private boolean isCancel(Update update) {
+        if (!update.hasMessage() || !update.getMessage().hasText()) {
+            return false;
+        }
+        var command = CANCEL_COMMAND.matcher(update.getMessage().getText().strip());
+        if (!command.find()) {
+            return false;
+        }
+        String addressedTo = command.group(1);
+        return addressedTo == null || addressedTo.equalsIgnoreCase(botUsername);
+    }
+
+    private static boolean isOwnersPrivateChat(Message message, long owner) {
+        return owner > 0 && message.getChat() != null && "private".equals(message.getChat().getType())
+                && Long.valueOf(owner).equals(message.getChatId());
+    }
+
+    private static boolean isAnalysisConfirmation(Update update) {
+        if (!update.hasCallbackQuery()) {
+            return false;
+        }
+        String data = update.getCallbackQuery().getData();
+        return data != null && data.startsWith("ai:send:");
+    }
+
+    private void finishUpdate(long owner, long position, boolean cancel, boolean confirmation) {
         synchronized (pendingByOwner) {
-            pendingUpdates--;
-            if (--pendingByOwner.get(owner).count == 0) {
+            var pending = pendingByOwner.get(owner);
+            if (cancel) {
+                pendingCancels--;
+                pending.controls--;
+                if (position == pending.sequence) {
+                    pending.lastWasCancel = false;
+                }
+            } else {
+                pendingUpdates--;
+                pending.ordinary--;
+                if (confirmation) {
+                    pending.confirmations--;
+                }
+            }
+            if (pending.ordinary == 0 && pending.controls == 0) {
                 pendingByOwner.remove(owner);
             }
+            shutdownIfIdle();
         }
     }
 
     @jakarta.annotation.PreDestroy
     void shutdownUpdates() {
         synchronized (pendingByOwner) {
-            updates.shutdown();
+            stopping = true;
+            shutdownIfIdle();
         }
     }
 
-    public void consume(Update update) {
-        long userId = extractUserId(update);
-        if (userId > 0 && (securityGate.isBlocked(userId) || isRateLimited(update, userId))) {
-            return;
+    private void shutdownIfIdle() {
+        if (stopping && pendingByOwner.isEmpty()) {
+            updates.shutdown();
+            cancelNotices.shutdown();
         }
+    }
+
+    void consume(Update update) {
+        enqueueUpdate(update).join();
+    }
+
+    private void processOrdinaryUpdate(Update update, long userId, BotWorkAdmission admission) {
         try {
-            processUpdate(update);
+            if (userId > 0 && (securityGate.isBlocked(userId) || isRateLimited(update, userId))) {
+                return;
+            }
+            processUpdate(update, admission);
         } catch (Exception ex) {
-            consumeErrorsCounter.increment();
-            log.error("Telegram update processing failed");
+            recordConsumeError();
         }
+    }
+
+    private void recordConsumeError() {
+        consumeErrorsCounter.increment();
+        log.error("Telegram update processing failed");
     }
 
     private boolean isRateLimited(Update update, long owner) {
@@ -249,9 +422,6 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
         }
         if (aiFlow != null && update.hasMessage()) {
             Message message = update.getMessage();
-            if (message.hasText() && message.getText().strip().startsWith("/cancel") && aiFlow.canCancel(owner)) {
-                return false;
-            }
             if (aiFlow.isInteractive(owner) && BotInputParser.extractUsername(message.getText()) == null) {
                 return securityGate.isAiFlooded(owner);
             }
@@ -269,7 +439,7 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
         return 0L;
     }
 
-    private void processUpdate(Update update) {
+    private void processUpdate(Update update, BotWorkAdmission admission) {
         if (update.hasCallbackQuery()) {
             CallbackQuery callback = update.getCallbackQuery();
             if (!isPrivateChatCallback(callback)) {
@@ -277,8 +447,8 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
                 return;
             }
             publishBotUserSeen(callback.getFrom());
-            if (aiFlow == null || !aiFlow.callback(callback, (Message) callback.getMessage())) {
-                callbackHandler.handleCallbackSafe(callback);
+            if (aiFlow == null || !aiFlow.callback(callback, (Message) callback.getMessage(), admission)) {
+                callbackHandler.handleCallbackSafe(callback, admission);
             }
             return;
         }
@@ -288,7 +458,7 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
         }
 
         Message message = update.getMessage();
-        if (!"private".equals(message.getChat().getType())) {
+        if (message.getChat() == null || !"private".equals(message.getChat().getType())) {
             return;
         }
 
@@ -296,13 +466,6 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
 
         if (message.getFrom() == null) {
             return;
-        }
-        if (aiFlow != null && message.hasText() && message.getText().strip().startsWith("/cancel")) {
-            long owner = message.getFrom().getId();
-            if (aiFlow.cancelMessage(owner)) {
-                commandHandler.handleCancel(message.getChatId(), owner, true);
-                return;
-            }
         }
         if (subscriptionCommands != null && subscriptionCommands.handle(message)) {
             return;
@@ -312,7 +475,7 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
         }
         if (message.hasText()) {
             commandHandler.handleMessageText(
-                    message.getChatId(), message.getFrom().getId(), message.getText().trim());
+                    message.getChatId(), message.getFrom().getId(), message.getText().trim(), admission);
         }
     }
 
