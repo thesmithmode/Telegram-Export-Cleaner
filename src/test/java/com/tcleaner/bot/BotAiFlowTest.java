@@ -594,6 +594,49 @@ class BotAiFlowTest {
     }
 
     @Test
+    void blockedAnalysesDoNotDelayKeyChecksOrSendMoreCallsAfterDeadline() throws Exception {
+        var clock = new java.util.concurrent.atomic.AtomicReference<>(java.time.Instant.now());
+        var registry = mock(AiProviders.class);
+        when(registry.get("openai")).thenReturn(adapter);
+        when(registry.adapters()).thenReturn(List.of(adapter));
+        var model = new AiProviders.Model("small-fixture", 28_000, null, null);
+        when(adapter.models()).thenReturn(List.of(model));
+        flow.shutdown();
+        flow = new BotAiFlow(vault, registry, messenger,
+                new BotI18n(new BotI18nConfig().botMessageSource()), mock(BotUserUpserter.class), clock::get);
+
+        var blocked = new CountDownLatch(2);
+        var release = new CountDownLatch(1);
+        when(adapter.generate(any(), eq(model), anyString(), anyString())).thenAnswer(call -> {
+            blocked.countDown();
+            assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+            return "Fixture answer [L1]";
+        });
+        try {
+            for (long owner : new long[]{OWNER, OTHER, 81L}) {
+                vault.save(owner, "openai", bytes(FAKE), true);
+                String export = vault.register(owner, bytes(EXPORT.repeat(800)));
+                callback(owner, "ai:export:" + export);
+                callback(owner, lastButton("ai:summary:"));
+                callback(owner, lastButton("ai:send:"));
+            }
+            assertThat(blocked.await(2, TimeUnit.SECONDS)).isTrue();
+            callback(82L, "ai:add");
+            flow.message(message(82L, FAKE));
+            verify(messenger, timeout(2000)).sendSensitive(eq(82L),
+                    org.mockito.ArgumentMatchers.startsWith("API key saved"), isNull());
+
+            clock.updateAndGet(time -> time.plusSeconds(121));
+            release.countDown();
+            verify(messenger, timeout(2000).times(3)).sendSensitive(anyLong(),
+                    org.mockito.ArgumentMatchers.contains("two-minute analysis limit"), isNull());
+            verify(adapter, org.mockito.Mockito.times(2)).generate(any(), eq(model), anyString(), anyString());
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
     void limitsQueuedWorkAndCancelsCandidatesWithoutLeakingOrSendingThem() throws Exception {
         var started = new CountDownLatch(2);
         var release = new CountDownLatch(1);
@@ -602,8 +645,6 @@ class BotAiFlowTest {
             release.await(3, TimeUnit.SECONDS);
             return AiProviders.Verification.VERIFIED;
         });
-        vault.save(OWNER, "openai", bytes(FAKE), true);
-        String export = register(EXPORT);
         try {
             for (long user = 100; user < 110; user++) {
                 callback(user, "ai:add");
@@ -613,11 +654,6 @@ class BotAiFlowTest {
             callback(OTHER, "ai:add");
             flow.message(message(OTHER, FAKE));
             verify(messenger).sendSensitive(eq(OTHER), org.mockito.ArgumentMatchers.contains("queue is busy"),
-                    isNull());
-            callback(OWNER, "ai:export:" + export);
-            callback(OWNER, lastButton("ai:summary:"));
-            callback(OWNER, lastButton("ai:send:"));
-            verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("queue is busy"),
                     isNull());
             for (long user = 100; user < 110; user++) {
                 assertThat(flow.cancelMessage(user)).isTrue();
