@@ -541,6 +541,59 @@ class BotAiFlowTest {
     }
 
     @Test
+    void rejectedAnalysisCanBeRetriedWithTheSameConfirmationExactlyOnce() throws Exception {
+        var firstTwoStarted = new CountDownLatch(2);
+        var release = new CountDownLatch(1);
+        var queueMadeSpace = new CountDownLatch(1);
+        var calls = new AtomicInteger();
+        var retriedCalls = new AtomicInteger();
+        when(adapter.generate(any(), any(), anyString(), anyString())).thenAnswer(invocation -> {
+            int count = calls.incrementAndGet();
+            if (count <= 2) {
+                firstTwoStarted.countDown();
+                assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+            } else {
+                queueMadeSpace.countDown();
+            }
+            String chunk = invocation.getArgument(3);
+            if (chunk.contains("Retry fixture")) {
+                retriedCalls.incrementAndGet();
+            }
+            return "Fixture answer [L1]";
+        });
+
+        try {
+            for (long user = 100; user < 110; user++) {
+                vault.save(user, "openai", bytes(FAKE), true);
+                String export = vault.register(user, bytes(EXPORT));
+                callback(user, "ai:export:" + export);
+                callback(user, lastButton("ai:summary:"));
+                callback(user, lastButton("ai:send:"));
+            }
+            assertThat(firstTwoStarted.await(2, TimeUnit.SECONDS)).isTrue();
+            vault.save(OWNER, "openai", bytes(FAKE), true);
+            callback(OWNER, "ai:export:" + register("20261208 Retry fixture"));
+            callback(OWNER, lastButton("ai:summary:"));
+            String confirmation = lastButton("ai:send:");
+            callback(OWNER, confirmation);
+            verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("queue is busy"),
+                    isNull());
+
+            release.countDown();
+            assertThat(queueMadeSpace.await(2, TimeUnit.SECONDS)).isTrue();
+            callback(OWNER, confirmation);
+            callback(OWNER, confirmation);
+            verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                    org.mockito.ArgumentMatchers.startsWith("Fixture answer"), isNull());
+            assertThat(retriedCalls.get()).isEqualTo(1);
+            verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith("This action expired"),
+                    isNull());
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
     void limitsQueuedWorkAndCancelsCandidatesWithoutLeakingOrSendingThem() throws Exception {
         var started = new CountDownLatch(2);
         var release = new CountDownLatch(1);
