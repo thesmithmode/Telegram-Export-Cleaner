@@ -530,8 +530,8 @@ class TestQueueConsumerDLQ:
     @pytest.mark.asyncio
     async def test_invalid_json_moved_to_dlq(self, consumer):
         # blmove возвращает broken JSON
-        consumer.redis_client.blmove = AsyncMock(
-            side_effect=[None, "{not-json"]
+        consumer.redis_client.eval = AsyncMock(
+            return_value=[consumer.staging_name, "{not-json"]
         )
         consumer.redis_client.lrem = AsyncMock()
         consumer.redis_client.rpush = AsyncMock()
@@ -548,8 +548,8 @@ class TestQueueConsumerDLQ:
     async def test_invalid_schema_moved_to_dlq(self, consumer):
         # JSON валидный, но поля не соответствуют ExportRequest
         bad_json = json.dumps({"random_field": "no task_id here"})
-        consumer.redis_client.blmove = AsyncMock(
-            side_effect=[None, bad_json]
+        consumer.redis_client.eval = AsyncMock(
+            return_value=[consumer.staging_name, bad_json]
         )
         consumer.redis_client.lrem = AsyncMock()
         consumer.redis_client.rpush = AsyncMock()

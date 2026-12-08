@@ -948,12 +948,14 @@ class MessageCache:
 
     async def count_messages_by_date(
         self, chat_id: Union[int, str], from_date: str, to_date: str,
-        topic_id: int = 0,
+        topic_id: int = 0, *, exact_bounds: Optional[tuple[datetime, datetime]] = None,
     ) -> int:
         if not self.enabled or self._db is None:
             return 0
         ts_from = int(self._date_str_to_timestamp(from_date))
         ts_to   = int(self._date_str_to_timestamp(to_date)) + 86400 - 1
+        if exact_bounds is not None:
+            ts_from, ts_to = (int(bound.timestamp()) for bound in exact_bounds)
         async with self._db.execute(
             "SELECT COUNT(*) FROM messages"
             " WHERE chat_id=? AND topic_id=? AND msg_ts BETWEEN ? AND ?",
