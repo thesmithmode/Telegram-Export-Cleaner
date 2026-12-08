@@ -1,7 +1,14 @@
 package com.tcleaner.bot;
 
+import okhttp3.Call;
+import okhttp3.Callback;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.Response;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.stereotype.Service;
 import org.telegram.telegrambots.meta.api.methods.AnswerCallbackQuery;
@@ -29,7 +36,11 @@ import org.telegram.telegrambots.meta.api.objects.webapp.WebAppInfo;
 
 import java.io.IOException;
 import java.io.Serializable;
+import java.util.Arrays;
 import java.util.List;
+import java.time.Duration;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 
 @Service
 @ConditionalOnExpression("'${telegram.bot.token:}' != ''")
@@ -44,10 +55,22 @@ public class BotMessenger {
     private static final Logger log = LoggerFactory.getLogger(BotMessenger.class);
     private static final Object[] TASK_MESSAGE_LOCKS = createTaskMessageLocks();
 
-    private final TelegramClient telegramClient;
+    private static final OkHttpClient FILE_HTTP = new OkHttpClient.Builder()
+            .followRedirects(false).followSslRedirects(false).callTimeout(Duration.ofSeconds(30)).build();
 
-    public BotMessenger(TelegramClient telegramClient) {
+    private final TelegramClient telegramClient;
+    private final OkHttpClient fileHttp;
+    private final String botToken;
+
+    @Autowired
+    public BotMessenger(TelegramClient telegramClient, @Value("${telegram.bot.token}") String token) {
+        this(telegramClient, FILE_HTTP, token);
+    }
+
+    BotMessenger(TelegramClient telegramClient, OkHttpClient fileHttp, String token) {
         this.telegramClient = telegramClient;
+        this.fileHttp = fileHttp;
+        this.botToken = token;
     }
 
     private SendMessage.SendMessageBuilder<?, ?> buildMessage(long chatId, String text) {
@@ -76,13 +99,72 @@ public class BotMessenger {
     }
 
     byte[] readExportDocument(String fileId, int byteCount) {
+        Call call;
         try {
             var file = telegramClient.execute(GetFile.builder().fileId(fileId).build());
-            try (var stream = telegramClient.downloadFileAsStream(file)) {
-                return stream.readNBytes(byteCount + 1);
-            }
-        } catch (TelegramApiException | IOException ex) {
+            call = fileHttp.newCall(new Request.Builder().url(file.getFileUrl(botToken)).build());
+        } catch (TelegramApiException | IllegalArgumentException ex) {
             throw new com.tcleaner.ai.AiVault.Unavailable();
+        }
+
+        var download = new CompletableFuture<byte[]>();
+        call.enqueue(new Callback() {
+            @Override
+            public void onFailure(Call failed, IOException error) {
+                download.completeExceptionally(error);
+            }
+
+            @Override
+            public void onResponse(Call received, Response response) {
+                byte[] content;
+                try (response) {
+                    var body = response.body();
+                    if (!response.isSuccessful() || body == null || body.contentLength() > byteCount) {
+                        received.cancel();
+                        throw new com.tcleaner.ai.AiVault.Unavailable();
+                    }
+                    content = readApprovedBody(received, body.byteStream(), byteCount);
+                } catch (IOException | RuntimeException ex) {
+                    download.completeExceptionally(ex);
+                    return;
+                }
+                if (!download.complete(content)) {
+                    Arrays.fill(content, (byte) 0);
+                }
+            }
+        });
+
+        try {
+            return download.get();
+        } catch (InterruptedException ex) {
+            // Interrupting the waiter alone does not stop OkHttp's asynchronous read.
+            call.cancel();
+            download.cancel(false);
+            Thread.currentThread().interrupt();
+            throw new com.tcleaner.ai.AiVault.Unavailable();
+        } catch (ExecutionException ex) {
+            throw new com.tcleaner.ai.AiVault.Unavailable();
+        }
+    }
+
+    private static byte[] readApprovedBody(Call call, java.io.InputStream stream, int byteCount) throws IOException {
+        byte[] content = new byte[byteCount];
+        try {
+            for (int offset = 0; offset < byteCount;) {
+                int read = stream.read(content, offset, byteCount - offset);
+                if (read < 0) {
+                    throw new com.tcleaner.ai.AiVault.Unavailable();
+                }
+                offset += read;
+            }
+            if (stream.read() != -1) {
+                throw new com.tcleaner.ai.AiVault.Unavailable();
+            }
+            return content;
+        } catch (IOException | RuntimeException ex) {
+            call.cancel();
+            Arrays.fill(content, (byte) 0);
+            throw ex;
         }
     }
 

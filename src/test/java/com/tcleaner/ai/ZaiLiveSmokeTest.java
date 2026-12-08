@@ -29,7 +29,7 @@ class ZaiLiveSmokeTest {
             provider.probe(key, model);
             System.out.println("Z.ai default key probe passed for " + model.id());
         } catch (AiProviders.Failure ex) {
-            fail("Z.ai default key probe failed with " + ex.error());
+            fail("Z.ai default key probe failed with " + ex.getMessage());
         } finally {
             Arrays.fill(key, (byte) 0);
         }

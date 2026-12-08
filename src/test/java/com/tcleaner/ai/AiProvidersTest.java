@@ -96,6 +96,20 @@ class AiProvidersTest {
                 });
     }
 
+    @ParameterizedTest
+    @CsvSource({"429,1302,1302", "402,private-fixture,unknown"})
+    void zaiProbeReportsOnlyTheStatusAndNumericProviderCode(int status, String code, String safeCode) {
+        var providers = new AiProviders(new ObjectMapper(), request -> reply(status,
+                "{\"error\":{\"code\":\"" + code + "\",\"message\":\"" + FAKE + "\"}}"), "", "");
+        var adapter = providers.get("zai");
+        assertThatThrownBy(() -> adapter.probe(bytes(FAKE), adapter.models().getFirst()))
+                .isInstanceOfSatisfying(AiProviders.Failure.class, failure -> {
+                    assertThat(failure.error()).isEqualTo(AiProviders.Error.QUOTA);
+                    assertThat(failure).hasNoCause()
+                            .hasMessage("QUOTA (HTTP " + status + ", Z.ai code " + safeCode + ")");
+                });
+    }
+
     @Test
     void verifiesOnlyOnDocumentedReadAndDoesNotProbeZaiOrCustom() {
         var calls = new AtomicInteger();

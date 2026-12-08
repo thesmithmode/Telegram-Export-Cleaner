@@ -140,7 +140,7 @@ class StatsStreamConsumerTest {
         BotUserUpserter userUpserter = mock(BotUserUpserter.class);
         when(userUpserter.resolveLanguage(42L)).thenReturn(BotLanguage.RU);
         BotExportStatusNotifier notifier = new BotExportStatusNotifier(
-                jobProducer, new BotMessenger(telegramClient), new BotI18n(testMessageSource()), userUpserter);
+                jobProducer, new BotMessenger(telegramClient, "synthetic"), new BotI18n(testMessageSource()), userUpserter);
         ObjectProvider<BotExportStatusNotifier> notifierProvider = mock(ObjectProvider.class);
         when(notifierProvider.getIfAvailable()).thenReturn(notifier);
 
