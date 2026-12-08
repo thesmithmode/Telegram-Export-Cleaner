@@ -32,6 +32,7 @@ import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -244,7 +245,7 @@ class ExportBotCallbackHandlerTest {
         @Test
         @DisplayName("CB_LAST_24H запускает quickRangeExport за 1 день")
         void last24h() {
-            when(jobProducerMock.enqueue(anyLong(), anyLong(), any(), any(), anyString(), isNull(), anyString()))
+            when(jobProducerMock.enqueue(anyLong(), anyLong(), any(), any(), anyString(), anyString(), isNull(), isNull(), anyString(), anyString()))
                     .thenReturn("tid");
             when(jobProducerMock.isLikelyCached(any())).thenReturn(false);
             when(jobProducerMock.getQueueLength()).thenReturn(0L);
@@ -258,14 +259,18 @@ class ExportBotCallbackHandlerTest {
 
             handler.handleCallbackSafe(makeCallback(5L, ExportBot.CB_LAST_24H));
 
-            verify(jobProducerMock).enqueue(eq(5L), eq(5L), eq("ch"), isNull(), anyString(), isNull(),
-                    eq("❌ Отменить экспорт"));
+            var start = org.mockito.ArgumentCaptor.forClass(String.class);
+            var end = org.mockito.ArgumentCaptor.forClass(String.class);
+            verify(jobProducerMock).enqueue(eq(5L), eq(5L), eq("ch"), isNull(), start.capture(), end.capture(),
+                    isNull(), isNull(), eq("❌ Отменить экспорт"), eq("24h"));
+            assertThat(java.time.Duration.between(java.time.LocalDateTime.parse(start.getValue()),
+                    java.time.LocalDateTime.parse(end.getValue()))).isEqualTo(java.time.Duration.ofHours(24));
         }
 
         @Test
         @DisplayName("CB_LAST_7D запускает quickRangeExport за 7 дней")
         void last7d() {
-            when(jobProducerMock.enqueue(anyLong(), anyLong(), any(), any(), anyString(), isNull(), anyString()))
+            when(jobProducerMock.enqueue(anyLong(), anyLong(), any(), any(), anyString(), anyString(), isNull(), isNull(), anyString(), anyString()))
                     .thenReturn("tid");
             when(jobProducerMock.isLikelyCached(any())).thenReturn(false);
             when(jobProducerMock.getQueueLength()).thenReturn(0L);
@@ -279,8 +284,14 @@ class ExportBotCallbackHandlerTest {
 
             handler.handleCallbackSafe(makeCallback(6L, ExportBot.CB_LAST_7D));
 
-            verify(jobProducerMock).enqueue(eq(6L), eq(6L), eq("ch2"), isNull(), anyString(), isNull(),
-                    eq("❌ Отменить экспорт"));
+            var start = org.mockito.ArgumentCaptor.forClass(String.class);
+            var end = org.mockito.ArgumentCaptor.forClass(String.class);
+            verify(jobProducerMock).enqueue(eq(6L), eq(6L), eq("ch2"), isNull(), start.capture(), end.capture(),
+                    isNull(), isNull(), eq("❌ Отменить экспорт"), eq("7d"));
+            var from = java.time.LocalDateTime.parse(start.getValue());
+            assertThat(from.toLocalTime()).isEqualTo(java.time.LocalTime.MIDNIGHT);
+            assertThat(from.toLocalDate()).isEqualTo(java.time.LocalDateTime.parse(end.getValue())
+                    .toLocalDate().minusDays(6));
         }
 
         @Test
@@ -527,21 +538,23 @@ class ExportBotCallbackHandlerTest {
         @DisplayName("CB_LAST_3D / CB_LAST_30D при AWAITING_DATE_CHOICE запускают экспорт")
         void quickRangesWithValidState() {
             prepareEnqueueMocks();
+            when(jobProducerMock.enqueue(anyLong(), anyLong(), any(), any(), anyString(), anyString(),
+                    isNull(), isNull(), anyString(), anyString())).thenReturn("tid");
             UserSession s3 = sessionRegistry.get(31L);
             s3.setChatId("c3");
             s3.setChatDisplay("@c3");
             s3.setState(UserSession.State.AWAITING_DATE_CHOICE);
             handler.handleCallbackSafe(makeCallback(31L, ExportBot.CB_LAST_3D));
-            verify(jobProducerMock).enqueue(eq(31L), eq(31L), eq("c3"), isNull(), anyString(), isNull(),
-                    eq("❌ Отменить экспорт"));
+            verify(jobProducerMock).enqueue(eq(31L), eq(31L), eq("c3"), isNull(), anyString(), anyString(),
+                    isNull(), isNull(), eq("❌ Отменить экспорт"), eq("3d"));
 
             UserSession s30 = sessionRegistry.get(32L);
             s30.setChatId("c30");
             s30.setChatDisplay("@c30");
             s30.setState(UserSession.State.AWAITING_DATE_CHOICE);
             handler.handleCallbackSafe(makeCallback(32L, ExportBot.CB_LAST_30D));
-            verify(jobProducerMock).enqueue(eq(32L), eq(32L), eq("c30"), isNull(), anyString(), isNull(),
-                    eq("❌ Отменить экспорт"));
+            verify(jobProducerMock).enqueue(eq(32L), eq(32L), eq("c30"), isNull(), anyString(), anyString(),
+                    isNull(), isNull(), eq("❌ Отменить экспорт"), eq("30d"));
         }
 
         @Test

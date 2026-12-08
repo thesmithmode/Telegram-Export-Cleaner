@@ -359,11 +359,13 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
     }
 
     private static boolean isAnalysisConfirmation(Update update) {
-        if (!update.hasCallbackQuery()) {
-            return false;
+        if (update.hasCallbackQuery()) {
+            String data = update.getCallbackQuery().getData();
+            return data != null && data.startsWith("ai:summary:");
         }
-        String data = update.getCallbackQuery().getData();
-        return data != null && data.startsWith("ai:send:");
+        return update.hasMessage() && update.getMessage().hasText()
+                && update.getMessage().getReplyToMessage() != null
+                && !update.getMessage().getText().startsWith("/");
     }
 
     private void finishUpdate(long owner, long position, boolean cancel, boolean confirmation) {
@@ -483,7 +485,7 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
         if (message.getFrom() == null) {
             return;
         }
-        if (aiFlow != null && aiFlow.message(message)) {
+        if (aiFlow != null && aiFlow.message(message, admission)) {
             return;
         }
         if (subscriptionCommands != null && subscriptionCommands.handle(message)) {
