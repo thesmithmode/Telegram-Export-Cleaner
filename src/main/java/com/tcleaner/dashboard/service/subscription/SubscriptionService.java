@@ -55,14 +55,16 @@ public class SubscriptionService {
         if (repository.findByBotUserIdAndStatus(botUserId, SubscriptionStatus.ACTIVE).isPresent()) {
             throw new IllegalStateException("user already has an active subscription");
         }
-        // PAUSED-подписка auto-архивируется при создании новой: пользователь хочет
-        // сменить чат, не удаляя паузу вручную. ACTIVE не архивируем — это деструктивно.
-        repository.findByBotUserIdAndStatus(botUserId, SubscriptionStatus.PAUSED).ifPresent(paused -> {
+        // A single paused subscription is the implicit replacement. With several, none
+        // is implied, so leave all of them available for explicit management in the bot.
+        var pausedSubscriptions = repository.findAllByBotUserIdAndStatus(botUserId, SubscriptionStatus.PAUSED);
+        if (pausedSubscriptions.size() == 1) {
+            var paused = pausedSubscriptions.getFirst();
             paused.setStatus(SubscriptionStatus.ARCHIVED);
             paused.setUpdatedAt(Instant.now());
             repository.save(paused);
             log.info("Auto-archived paused subscription {} for botUserId={} on new create", paused.getId(), botUserId);
-        });
+        }
 
         ChatSubscription subscription = ChatSubscription.builder()
                 .botUserId(botUserId)
