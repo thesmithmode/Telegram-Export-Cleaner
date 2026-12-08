@@ -31,7 +31,9 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.cookie;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.redirectedUrl;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -187,6 +189,19 @@ class TelegramAuthControllerTest {
                 .andExpect(redirectedUrl("/dashboard/login?error=forbidden"));
         assertThat(dashboardUsers.findByTelegramId(222L)).isEmpty();
         assertThat(botUsers.findById(222L)).isEmpty();
+    }
+
+    @Test
+    void forbiddenTelegramAccountSeesAccessDeniedWithoutDashboardInstructions() throws Exception {
+        String deniedUrl = mvc.perform(post("/dashboard/login/telegram")
+                        .param("initData", buildInitData(222L, "Stranger", null, 1_000_000L)))
+                .andExpect(redirectedUrl("/dashboard/login?error=forbidden"))
+                .andReturn().getResponse().getRedirectedUrl();
+        mvc.perform(get(deniedUrl))
+                .andExpect(status().isOk())
+                .andExpect(content().string(org.hamcrest.Matchers.containsString("does not have access")))
+                .andExpect(content().string(org.hamcrest.Matchers.not(
+                        org.hamcrest.Matchers.containsString("<strong>Dashboard</strong>"))));
     }
 
     @Test
