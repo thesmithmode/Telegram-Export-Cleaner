@@ -232,8 +232,7 @@ class BotAiFlowTest {
             verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
                     org.mockito.ArgumentMatchers.startsWith("Stopped remaining analysis"), isNull());
             releaseProvider.countDown();
-            org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(5))
-                    .until(() -> !flow.canCancel(OWNER));
+            awaitAnalysisWorkers();
             verify(adapter).generate(any(), any(), anyString(), anyString());
         } finally {
             releaseProvider.countDown();
@@ -295,6 +294,44 @@ class BotAiFlowTest {
         } finally {
             releaseOwner.countDown();
             releaseOthers.countDown();
+            bot.shutdownUpdates();
+        }
+    }
+
+    @Test
+    void aNewConfirmationCanRunWhileAnAlreadyStartedCancelledRequestFinishes() throws Exception {
+        vault.save(OWNER, "openai", bytes(FAKE), true);
+        String export = register(EXPORT);
+        callback(OWNER, "ai:export:" + export);
+        callback(OWNER, lastButton("ai:summary:"));
+        String oldConfirm = lastButton("ai:send:");
+        var oldStarted = new CountDownLatch(1);
+        var releaseOld = new CountDownLatch(1);
+        when(adapter.generate(any(), any(), eq(AiAnalysis.SUMMARY), anyString())).thenAnswer(call -> {
+            oldStarted.countDown();
+            assertThat(releaseOld.await(8, TimeUnit.SECONDS)).isTrue();
+            return "Old answer [L1]";
+        });
+        when(adapter.generate(any(), any(), eq("Fresh question"), anyString())).thenReturn("New answer [L1]");
+        var bot = pollingBot(mock(BotSecurityGate.class), mock(ExportBotCommandHandler.class));
+        try {
+            bot.consume(List.of(pollingCallback(OWNER, "old confirmation", oldConfirm)));
+            assertThat(oldStarted.await(5, TimeUnit.SECONDS)).isTrue();
+            bot.consume(List.of(pollingMessage(OWNER, "/cancel"),
+                    pollingCallback(OWNER, "open again", "ai:export:" + export),
+                    pollingMessage(OWNER, "Fresh question")));
+            org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(3))
+                    .until(() -> !lastButton("ai:send:").equals(oldConfirm));
+            bot.consume(List.of(pollingCallback(OWNER, "new confirmation", lastButton("ai:send:"))));
+            verify(adapter, timeout(2000)).generate(any(), any(), eq("Fresh question"), anyString());
+            verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                    org.mockito.ArgumentMatchers.startsWith("New answer"), isNull());
+            releaseOld.countDown();
+            awaitAnalysisWorkers();
+            verify(messenger, never()).sendSensitive(eq(OWNER),
+                    org.mockito.ArgumentMatchers.startsWith("Old answer"), isNull());
+        } finally {
+            releaseOld.countDown();
             bot.shutdownUpdates();
         }
     }
@@ -979,8 +1016,7 @@ class BotAiFlowTest {
             bot.shutdownUpdates();
         }
         assertThat(delivered.await(5, TimeUnit.SECONDS)).isTrue();
-        org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(5))
-                .until(() -> !flow.canCancel(OWNER));
+        awaitAnalysisWorkers();
         verify(messenger, never()).sendSensitive(eq(OWNER),
                 org.mockito.ArgumentMatchers.startsWith("second piece"), isNull());
     }
@@ -1227,6 +1263,28 @@ class BotAiFlowTest {
         assertThat(standard).containsEntry("label", "KI-Analyse starten");
         assertThat(standard.get("callback")).startsWith("ai:offer:");
         assertThat(large).containsEntry("label", "KI-Analyse starten").containsEntry("callback", "ai:large");
+    }
+
+    private void awaitAnalysisWorkers() throws InterruptedException {
+        var requests = (java.util.concurrent.ThreadPoolExecutor)
+                org.springframework.test.util.ReflectionTestUtils.getField(flow, "requests");
+        var idle = new CountDownLatch(2);
+        var release = new CountDownLatch(1);
+        Runnable barrier = () -> {
+            idle.countDown();
+            try {
+                release.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            }
+        };
+        try {
+            requests.execute(barrier);
+            requests.execute(barrier);
+            assertThat(idle.await(5, TimeUnit.SECONDS)).isTrue();
+        } finally {
+            release.countDown();
+        }
     }
 
     private static boolean cancelFlow(BotAiFlow flow, long owner) {
