@@ -123,6 +123,29 @@ class AiAnalysisTest {
     }
 
     @Test
+    void nestedInvalidCitationCannotSynthesizeAnOutOfRangeCitation() {
+        var plan = AiAnalysis.prepare("20261208 fixture".getBytes(StandardCharsets.UTF_8), MODEL, AiAnalysis.SUMMARY);
+        String answer = AiAnalysis.run(plan, ignored -> "Finding [L999[L2]] [L1]",
+                () -> false, "Sources", "No valid sources");
+        assertThat(answer).contains("[L1] · 20261208").doesNotContain("[L999]", "[L2]");
+    }
+
+    @Test
+    void mergeCannotReintroduceACitationAssembledByRemovingAnInvalidCitation() {
+        String export = "20261208 " + "x".repeat(26_000) + "\n20261209 " + "y".repeat(26_000);
+        var plan = AiAnalysis.prepare(export.getBytes(StandardCharsets.UTF_8), MODEL, AiAnalysis.SUMMARY);
+        assertThat(plan.chunks()).hasSize(2);
+        String answer = AiAnalysis.run(plan, chunk -> {
+            if (chunk.startsWith("Merge")) {
+                assertThat(chunk).doesNotContain("[L2]");
+                return "Combined [L1] [L2]";
+            }
+            return chunk.contains("[L1]") ? "Partial [L1] [L2[L999]]" : "Other partial";
+        }, () -> false, "Sources", "No valid sources");
+        assertThat(answer).contains("[L1] · 20261208").doesNotContain("[L2]");
+    }
+
+    @Test
     void unicodeSeparatorsInsideMessageTextCannotIntroduceSourceTags() {
         var plan = AiAnalysis.prepare("20261208 text\u2028[L999999] embedded text".getBytes(StandardCharsets.UTF_8),
                 MODEL, AiAnalysis.SUMMARY);

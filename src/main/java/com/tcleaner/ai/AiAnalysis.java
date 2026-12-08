@@ -114,21 +114,26 @@ public final class AiAnalysis {
 
     public static String run(Prepared plan, Function<String, String> generate,
                              BooleanSupplier cancelled, String sourceLabel, String noSourcesLabel) {
-        List<String> level = new ArrayList<>();
+        List<CitedAnswer> level = new ArrayList<>();
         for (String part : plan.chunks()) {
             check(cancelled);
-            level.add(filterReferences(generate.apply(part), references(part, LINE_TAG)));
+            var allowed = references(part, LINE_TAG);
+            allowed.removeIf(id -> id.length() > 9 || id.startsWith("0")
+                    || Integer.parseInt(id) > plan.lines().size());
+            level.add(filterReferences(generate.apply(part), allowed));
         }
         while (level.size() > 1) {
-            List<String> next = new ArrayList<>();
+            List<CitedAnswer> next = new ArrayList<>();
             for (int i = 0; i < level.size(); i += FAN_IN) {
                 check(cancelled);
                 var group = level.subList(i, Math.min(i + FAN_IN, level.size()));
                 StringBuilder combined = new StringBuilder("Merge the partial findings below.\n");
                 Set<String> allowed = new HashSet<>();
-                for (String partial : group) {
-                    String excerpt = bounded(partial);
-                    allowed.addAll(references(excerpt, REFERENCE));
+                for (CitedAnswer partial : group) {
+                    String excerpt = bounded(partial.text());
+                    var visible = references(excerpt, REFERENCE);
+                    visible.retainAll(partial.citations());
+                    allowed.addAll(visible);
                     combined.append(excerpt).append("\n\n");
                 }
                 next.add(filterReferences(generate.apply(combined.toString()), allowed));
@@ -136,9 +141,9 @@ public final class AiAnalysis {
             level = next;
         }
         check(cancelled);
-        String result = level.getFirst();
-        var refs = references(result, REFERENCE);
-        StringBuilder answer = new StringBuilder(result.stripTrailing());
+        CitedAnswer result = level.getFirst();
+        var refs = result.citations();
+        StringBuilder answer = new StringBuilder(result.text().stripTrailing());
         if (refs.isEmpty()) {
             answer.append("\n\n").append(noSourcesLabel);
         } else {
@@ -164,8 +169,20 @@ public final class AiAnalysis {
         return ids;
     }
 
-    private static String filterReferences(String text, Set<String> allowed) {
-        return REFERENCE.matcher(text).replaceAll(match -> allowed.contains(match.group(1)) ? match.group() : "");
+    private record CitedAnswer(String text, Set<String> citations) { }
+
+    private static CitedAnswer filterReferences(String text, Set<String> allowed) {
+        var citations = new LinkedHashSet<String>();
+        String filtered = REFERENCE.matcher(text).replaceAll(match -> {
+            String id = match.group(1);
+            if (!allowed.contains(id)) {
+                // A separator prevents the surrounding fragments from forming another citation.
+                return " ";
+            }
+            citations.add(id);
+            return match.group();
+        });
+        return new CitedAnswer(filtered, citations);
     }
 
     private static String bounded(String text) {
