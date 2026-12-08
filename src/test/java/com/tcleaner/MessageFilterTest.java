@@ -216,4 +216,21 @@ class MessageFilterTest {
         assertThat(result).hasSize(1);
         assertThat(result.get(0).get("id").asInt()).isEqualTo(2);
     }
+
+    @Test
+    void exclusionOnlyFilterHonorsInclusiveDateBoundsAndRejectsAnInvertedRange() {
+        var filter = com.tcleaner.core.MessageFilter.fromParameters(null, "2026-01-02", null, "drop");
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        var retained = mapper.createObjectNode().put("date", "2026-01-02T18:00:00").put("text", "retain");
+        org.assertj.core.api.Assertions.assertThat(filter.matches(retained)).isTrue();
+        retained.put("text", "drop");
+        org.assertj.core.api.Assertions.assertThat(filter.matches(retained)).isFalse();
+        retained.put("date", "2026-01-03T00:00:00").put("text", "retain");
+        org.assertj.core.api.Assertions.assertThat(filter.matches(retained)).isFalse();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                com.tcleaner.core.MessageFilter.fromParameters("2026-01-03", "2026-01-02", null, null))
+                .isInstanceOf(IllegalArgumentException.class);
+        org.assertj.core.api.Assertions.assertThat(com.tcleaner.core.MessageFilter.fromParameters(
+                (java.time.LocalDate) null, null, null, " ")).isNull();
+    }
 }

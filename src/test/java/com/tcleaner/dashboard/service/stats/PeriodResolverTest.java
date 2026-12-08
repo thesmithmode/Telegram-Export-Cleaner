@@ -111,4 +111,14 @@ class PeriodResolverTest {
         StatsPeriod p = resolver.resolve("custom", from, to, UTC);
         assertThat(p.to()).isAfterOrEqualTo(p.from());
     }
+
+    @Test
+    void boundsVeryLongCustomQueriesAndDefaultsToUtc() {
+        var from = LocalDate.of(2008, 1, 1);
+        var to = LocalDate.of(2026, 12, 8);
+        var period = resolver.resolve("custom", from, to, null);
+        assertThat(period.from()).isEqualTo(to.minusDays(1095));
+        assertThat(period.to()).isEqualTo(to);
+        assertThat(period.granularity()).isEqualTo(StatsPeriod.Granularity.MONTH);
+    }
 }

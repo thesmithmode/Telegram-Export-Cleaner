@@ -75,4 +75,10 @@ class DashboardUserServiceTest {
 
         assertThat(user.getUsername()).isEqualTo("tg_777");
     }
+
+    @Test
+    void whitespaceCannotBecomeADashboardUsername() {
+        when(repo.save(any(DashboardUser.class))).thenAnswer(inv -> inv.getArgument(0));
+        assertThat(service.findOrCreate(42L, " ", " ", DashboardRole.ADMIN, null).getUsername()).isEqualTo("tg_42");
+    }
 }

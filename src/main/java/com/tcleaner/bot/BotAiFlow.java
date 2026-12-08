@@ -43,7 +43,7 @@ public class BotAiFlow {
     private static final String PREFIX = "ai:";
     private static final String ID_PATTERN = "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}";
 
-    private enum Step { KEY, ISSUER, VERIFY, PROBE, PROVIDER, MODEL, CUSTOM_MODEL, INSTRUCTION, CONFIRM }
+    private enum Step { KEY, ISSUER, VERIFY, PROBE, LOADING, PROVIDER, MODEL, CUSTOM_MODEL, INSTRUCTION, CONFIRM }
 
     private static final class Flow {
         final String nonce = UUID.randomUUID().toString();
@@ -441,28 +441,44 @@ public class BotAiFlow {
             throw new AiVault.Unavailable();
         }
         String fileId = message.getDocument().getFileId();
+        Flow loading = new Flow(Step.LOADING, now.get());
         try {
-            requests.execute(() -> loadSnapshot(owner, id, messageId, fileId, bytes));
+            requests.execute(() -> loadSnapshot(owner, id, messageId, fileId, bytes, loading));
+            replace(owner, loading);
         } catch (RejectedExecutionException ex) {
             say(owner, "busy");
         }
     }
 
-    private void loadSnapshot(long owner, String id, int messageId, String fileId, int bytes) {
+    private void loadSnapshot(long owner, String id, int messageId, String fileId, int bytes, Flow loading) {
         try {
+            synchronized (this) {
+                if (!isCurrent(owner, loading)) {
+                    return;
+                }
+            }
             byte[] content = messenger.readExportDocument(fileId, bytes);
             try {
-                vault.materialize(owner, id, messageId, content);
+                synchronized (this) {
+                    if (isCurrent(owner, loading)) {
+                        vault.materialize(owner, id, messageId, content);
+                        openExport(owner, id);
+                    }
+                }
             } finally {
                 Arrays.fill(content, (byte) 0);
             }
-            synchronized (this) {
-                openExport(owner, id);
-            }
         } catch (AiVault.SnapshotQuotaExceeded ex) {
-            say(owner, "snapshot_quota");
+            reportSnapshotFailure(owner, loading, "snapshot_quota");
         } catch (RuntimeException ex) {
-            say(owner, "unavailable");
+            reportSnapshotFailure(owner, loading, "unavailable");
+        }
+    }
+
+    private synchronized void reportSnapshotFailure(long owner, Flow loading, String reason) {
+        if (isCurrent(owner, loading)) {
+            clear(owner);
+            say(owner, reason);
         }
     }
 

@@ -26,6 +26,7 @@ import org.telegram.telegrambots.meta.api.objects.message.Message;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
 
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 
@@ -249,6 +250,94 @@ class ExportBotTest {
 
         bot.consume(createTextMessageUpdate(123L, "@sample_chat"));
         verify(messengerMock).sendWithKeyboard(eq(123L), contains("Чат: @sample_chat"), any());
+    }
+
+    @Test
+    void outdatedRangeButtonsCannotQueueWorkBeforeAChatWasChosen() {
+        for (String action : List.of(ExportBot.CB_LAST_3D, ExportBot.CB_LAST_7D,
+                ExportBot.CB_LAST_30D, ExportBot.CB_BACK_TO_DATE_CHOICE)) {
+            bot.consume(createCallbackUpdate(123L, action));
+        }
+        verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString());
+        verify(messengerMock, org.mockito.Mockito.times(4)).send(eq(123L),
+                eq(i18n.msg(BotLanguage.RU, "bot.error.session_expired")));
+    }
+
+    @Test
+    void missingOrInaccessibleTelegramMessagesDoNotInvokeAiOrQueueExports() {
+        var ai = mock(BotAiFlow.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
+        var missing = createCallbackUpdate(123L, "ai:add");
+        missing.getCallbackQuery().setMessage(null);
+        bot.consume(missing);
+        var inaccessible = createCallbackUpdate(123L, "ai:add");
+        inaccessible.getCallbackQuery().setMessage(
+                new org.telegram.telegrambots.meta.api.objects.message.InaccessibleMessage(
+                        Chat.builder().id(123L).type("private").build(), 12, 0));
+        bot.consume(inaccessible);
+        var noChat = createCallbackUpdate(123L, "ai:add");
+        ((Message) noChat.getCallbackQuery().getMessage()).setChat(null);
+        bot.consume(noChat);
+        var noSender = createTextMessageUpdate(123L, "@test_chat");
+        noSender.getMessage().setFrom(null);
+        bot.consume(noSender);
+
+        verify(ai, never()).callback(any(), any());
+        verify(ai, never()).message(any());
+        verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString());
+    }
+
+    @Test
+    void ordinaryCancellationStillWorksWhenAiDoesNotOwnTheAction() {
+        var ai = mock(BotAiFlow.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
+        bot.consume(createTextMessageUpdate(123L, "/cancel"));
+        verify(ai).canCancel(123L);
+        verify(ai).cancelMessage(123L);
+        verify(jobProducerMock).getActiveExport(123L);
+    }
+
+    @Test
+    void chatDisplayUsesTitleOrFallsBackToTheRequestedHandle() {
+        when(messengerMock.getChatInfo("@title_chat")).thenReturn(chatInfo("supergroup", null, "Fixture title"));
+        when(messengerMock.getChatInfo("@bare_chat")).thenReturn(chatInfo("channel", " ", ""));
+        when(messengerMock.getChatInfo("@null_title")).thenReturn(chatInfo("channel", null, null));
+        var unknown = mock(ChatFullInfo.class);
+        when(messengerMock.getChatInfo("@unknown_type")).thenReturn(unknown);
+
+        bot.consume(createTextMessageUpdate(123L, "@title_chat"));
+        bot.consume(createTextMessageUpdate(123L, "@bare_chat"));
+        bot.consume(createTextMessageUpdate(123L, "@null_title"));
+        bot.consume(createTextMessageUpdate(123L, "@unknown_type"));
+
+        verify(messengerMock).sendWithKeyboard(eq(123L), contains("Fixture title"), any());
+        verify(messengerMock).sendWithKeyboard(eq(123L), contains("@bare_chat"), any());
+        verify(messengerMock).sendWithKeyboard(eq(123L), contains("@null_title"), any());
+        verify(messengerMock).send(123L, i18n.msg(BotLanguage.RU, "bot.error.private_chat_forbidden"));
+    }
+
+    @Test
+    void aLateQueueConflictOrAnExpiredChatSelectionCannotStartAnotherExport() {
+        var commands = (ExportBotCommandHandler)
+                org.springframework.test.util.ReflectionTestUtils.getField(bot, "commandHandler");
+        commands.startExport(123L, 123L, 0);
+        verify(messengerMock).send(123L, i18n.msg(BotLanguage.RU, "bot.error.session_expired"));
+        bot.consume(createTextMessageUpdate(123L, "@test_chat"));
+        when(jobProducerMock.getActiveExport(123L)).thenReturn("existing-task");
+        bot.consume(createCallbackUpdate(123L, ExportBot.CB_EXPORT_ALL));
+        verify(messengerMock).send(eq(123L), contains("existing-task"));
+        verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString());
+    }
+
+    @Test
+    void unsuccessfulQueueMessageDeliveryMarksReferenceFinal() {
+        var commands = (ExportBotCommandHandler)
+                org.springframework.test.util.ReflectionTestUtils.getField(bot, "commandHandler");
+        bot.consume(createTextMessageUpdate(123L, "@test_chat"));
+        when(messengerMock.sendWithKeyboardGetId(eq(123L), anyString(), any())).thenReturn(0);
+        commands.startExport(123L, 123L, 0);
+        verify(jobProducerMock).markQueueMessageRefFinal("export_test_id", true);
+        verify(jobProducerMock, never()).storeQueueMsgId(anyString(), anyLong(), anyInt());
     }
 
     @Test

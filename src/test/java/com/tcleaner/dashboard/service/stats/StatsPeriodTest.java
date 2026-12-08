@@ -134,4 +134,14 @@ class StatsPeriodTest {
         assertThat(keys).allMatch(k -> k.matches("\\d{4}-W\\d{2}"));
         assertThat(keys.get(0)).isLessThan(keys.get(1));
     }
+
+    @Test
+    void weeklyBucketsMatchSqliteBeforeTheFirstMondayAndWhenTheYearStartsOnMonday() {
+        var monday = LocalDate.of(2024, 1, 1);
+        var thursday = LocalDate.of(2026, 1, 1);
+        assertThat(new StatsPeriod(monday, monday, StatsPeriod.Granularity.WEEK).allPeriodKeys())
+                .containsExactly("2024-W01");
+        assertThat(new StatsPeriod(thursday, thursday, StatsPeriod.Granularity.WEEK).allPeriodKeys())
+                .containsExactly("2026-W00");
+    }
 }
