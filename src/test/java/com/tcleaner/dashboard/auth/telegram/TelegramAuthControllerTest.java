@@ -146,6 +146,7 @@ class TelegramAuthControllerTest {
 
     @Test
     void duplicateVerifiedLoginKeepsOnlyTheExistingAdminSession() throws Exception {
+        when(redisOps.setIfAbsent(anyString(), eq("1"), any())).thenReturn(true, false, false);
         String signed = buildInitData(999L, "Admin", null, 1_000_000L);
         var first = mvc.perform(post("/dashboard/login/telegram").param("initData", signed))
                 .andExpect(redirectedUrl("/dashboard/overview")).andReturn();
