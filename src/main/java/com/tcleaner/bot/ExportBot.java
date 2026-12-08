@@ -425,6 +425,10 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
     }
 
     private boolean isRateLimited(Update update, long owner) {
+        if (update.hasCallbackQuery()
+                && BotSubscriptionCommands.isSubscriptionCallback(update.getCallbackQuery().getData())) {
+            return securityGate.isSubscriptionFlooded(owner);
+        }
         if (aiFlow != null && update.hasCallbackQuery()
                 && BotAiFlow.isAiCallback(update.getCallbackQuery().getData())) {
             return securityGate.isAiFlooded(owner);

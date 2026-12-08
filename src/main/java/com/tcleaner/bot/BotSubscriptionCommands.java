@@ -145,9 +145,13 @@ class BotSubscriptionCommands {
         return true;
     }
 
+    static boolean isSubscriptionCallback(String data) {
+        return data != null && data.startsWith(PREFIX);
+    }
+
     boolean handleCallback(CallbackQuery callback) {
         String data = callback.getData();
-        if (data == null || !data.startsWith(PREFIX)) {
+        if (!isSubscriptionCallback(data)) {
             return false;
         }
         messenger.answerCallback(callback.getId());
@@ -197,8 +201,9 @@ class BotSubscriptionCommands {
     }
 
     private void begin(Flow flow, BotLanguage lang, User user, String[] parts) {
-        var current = currentSubscription(flow.owner);
-        if (current != null && current.getStatus() == SubscriptionStatus.ACTIVE) {
+        var current = visibleSubscriptions(flow.owner).stream()
+                .filter(row -> row.getStatus() == SubscriptionStatus.ACTIVE).findFirst().orElse(null);
+        if (current != null) {
             showCard(flow, lang, current);
             return;
         }
@@ -368,15 +373,15 @@ class BotSubscriptionCommands {
                 .filter(row -> row.getStatus() != SubscriptionStatus.ARCHIVED).orElseThrow();
     }
 
-    private ChatSubscription currentSubscription(long owner) {
+    private List<ChatSubscription> visibleSubscriptions(long owner) {
         return subscriptions.listForUser(owner).stream()
-                .filter(row -> row.getStatus() != SubscriptionStatus.ARCHIVED).findFirst().orElse(null);
+                .filter(row -> row.getStatus() != SubscriptionStatus.ARCHIVED).toList();
     }
 
     private void showList(Flow flow, BotLanguage lang) {
-        var subscription = currentSubscription(flow.owner);
+        var subscriptions = visibleSubscriptions(flow.owner);
         flow.subscriptionId = null;
-        show(flow, lang, subscription == null ? Screen.EMPTY : Screen.LIST, subscription);
+        show(flow, lang, subscriptions.isEmpty() ? Screen.EMPTY : Screen.LIST, null, subscriptions);
     }
 
     private void showCard(Flow flow, BotLanguage lang, ChatSubscription subscription) {
@@ -403,11 +408,16 @@ class BotSubscriptionCommands {
     }
 
     private void show(Flow flow, BotLanguage lang, Screen screen, ChatSubscription subscription) {
+        show(flow, lang, screen, subscription, List.of());
+    }
+
+    private void show(Flow flow, BotLanguage lang, Screen screen, ChatSubscription subscription,
+                      List<ChatSubscription> listedSubscriptions) {
         flow.screen = screen;
         flow.updatedAt = Instant.now();
         flow.generation = SCREEN_TOKENS.incrementAndGet();
         flow.replyId = 0;
-        var rows = choices(flow, lang, subscription);
+        var rows = choices(flow, lang, listedSubscriptions);
         var markup = InlineKeyboardMarkup.builder();
         var actions = new HashSet<String>();
         for (var row : rows) {
@@ -438,8 +448,8 @@ class BotSubscriptionCommands {
                     i18n.msg(lang, TEXT + "period." + PERIODS.indexOf(subscription.getPeriodHours())),
                     subscription.getDesiredTimeMsk(), linkValue(lang, subscription.isPreserveLinks()));
             case REVIEW -> {
-                var current = currentSubscription(flow.owner);
-                String notice = current != null && current.getStatus() == SubscriptionStatus.PAUSED
+                String notice = visibleSubscriptions(flow.owner).stream()
+                        .anyMatch(row -> row.getStatus() == SubscriptionStatus.PAUSED)
                         ? i18n.msg(lang, TEXT + "paused_replace") : "";
                 yield i18n.msg(lang, key, flow.channel, i18n.msg(lang, TEXT + "period." + flow.periodIndex),
                         time(flow), linkValue(lang, flow.links), notice);
@@ -451,15 +461,16 @@ class BotSubscriptionCommands {
         };
     }
 
-    private List<List<Choice>> choices(Flow flow, BotLanguage lang, ChatSubscription subscription) {
+    private List<List<Choice>> choices(Flow flow, BotLanguage lang, List<ChatSubscription> listedSubscriptions) {
         List<List<Choice>> rows = new ArrayList<>();
         switch (flow.screen) {
             case EMPTY -> rows.add(List.of(button(lang, "new", "new")));
             case LIST -> {
-                boolean paused = subscription.getStatus() == SubscriptionStatus.PAUSED;
-                String prefix = paused ? "⏸ " : "🟢 ";
-                rows.add(List.of(new Choice(prefix + chatName(flow, subscription), "show:" + subscription.getId())));
-                if (paused) {
+                for (var subscription : listedSubscriptions) {
+                    String prefix = subscription.getStatus() == SubscriptionStatus.PAUSED ? "⏸ " : "🟢 ";
+                    rows.add(List.of(new Choice(prefix + chatName(flow, subscription), "show:" + subscription.getId())));
+                }
+                if (listedSubscriptions.stream().noneMatch(row -> row.getStatus() == SubscriptionStatus.ACTIVE)) {
                     rows.add(List.of(button(lang, "new", "new")));
                 }
             }
