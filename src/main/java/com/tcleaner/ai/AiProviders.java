@@ -52,6 +52,12 @@ public class AiProviders {
         List<Model> models();
         Verification verify(byte[] secret);
         String generate(byte[] secret, Model model, String instruction, String export);
+
+        default void probe(byte[] secret, Model model) {
+            Model shortReply = new Model(model.id(), model.inputBudget(), model.inputPrice(),
+                    model.outputPrice(), 32, model.disableThinking());
+            generate(secret, shortReply, "Reply with OK.", "");
+        }
     }
 
     private enum Protocol { RESPONSES, MESSAGES, GEMINI, CHAT }
