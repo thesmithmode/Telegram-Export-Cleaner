@@ -1,6 +1,8 @@
 package com.tcleaner.bot;
 
+import com.tcleaner.ai.AiVault;
 import com.tcleaner.core.BotLanguage;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKeyboardButton;
@@ -8,6 +10,7 @@ import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKe
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.BooleanSupplier;
 
 /**
  * Билдеры InlineKeyboardMarkup для Telegram-бота. Выделено из ExportBot
@@ -18,9 +21,20 @@ import java.util.List;
 public class BotKeyboards {
 
     private final BotI18n i18n;
+    private final BooleanSupplier aiEnabled;
 
     public BotKeyboards(BotI18n i18n) {
+        this(i18n, () -> false);
+    }
+
+    @Autowired
+    public BotKeyboards(BotI18n i18n, AiVault vault) {
+        this(i18n, vault::enabled);
+    }
+
+    private BotKeyboards(BotI18n i18n, BooleanSupplier aiEnabled) {
         this.i18n = i18n;
+        this.aiEnabled = aiEnabled;
     }
 
     public InlineKeyboardMarkup dateChoiceKeyboard(BotLanguage lang) {
@@ -52,12 +66,14 @@ public class BotKeyboards {
     }
 
     public InlineKeyboardMarkup settingsKeyboard(BotLanguage lang) {
-        return InlineKeyboardMarkup.builder()
+        var markup = InlineKeyboardMarkup.builder()
                 .keyboardRow(new InlineKeyboardRow(
-                        button(lang, "bot.settings.change_language", ExportBot.CB_SETTINGS_LANGUAGE)))
-                .keyboardRow(new InlineKeyboardRow(button(lang, "bot.ai.add", "ai:add")))
-                .keyboardRow(new InlineKeyboardRow(button(lang, "bot.ai.keys_title", "ai:keys")))
-                .build();
+                        button(lang, "bot.settings.change_language", ExportBot.CB_SETTINGS_LANGUAGE)));
+        if (aiEnabled.getAsBoolean()) {
+            markup.keyboardRow(new InlineKeyboardRow(button(lang, "bot.ai.add", "ai:add")))
+                    .keyboardRow(new InlineKeyboardRow(button(lang, "bot.ai.keys_title", "ai:keys")));
+        }
+        return markup.build();
     }
 
     public InlineKeyboardMarkup mainMenuKeyboard(BotLanguage lang) {

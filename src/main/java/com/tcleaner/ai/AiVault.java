@@ -1,5 +1,6 @@
 package com.tcleaner.ai;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -30,11 +31,16 @@ public class AiVault {
     private final SecretKeySpec master;
     private final SecretKeySpec previous;
 
-    public AiVault(JdbcTemplate db,
-                   @Value("${ai.master-key:}") String key,
-                   @Value("${ai.previous-master-key:}") String previousKey) {
+    public AiVault(JdbcTemplate db, String key, String previousKey) {
+        this(db, key, previousKey, "true");
+    }
+
+    @Autowired
+    public AiVault(JdbcTemplate db, @Value("${ai.master-key:}") String key,
+                   @Value("${ai.previous-master-key:}") String previousKey,
+                   @Value("${ai.analysis-enabled:false}") String flag) {
         this.db = db;
-        master = parse(key);
+        master = "true".equalsIgnoreCase(flag) ? parse(key) : null;
         previous = parse(previousKey);
     }
 

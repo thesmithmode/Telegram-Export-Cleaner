@@ -616,6 +616,35 @@ class BotAiFlowTest {
         assertThat(flow.cancelMessage(OWNER)).isFalse();
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "true,true,true", "true,false,false", "false,true,false", "false,false,false"
+    })
+    void flagAndMasterKeyGateSettingsOldCallbacksAndOfferRegistration(
+            boolean flag, boolean validKey, boolean expected) {
+        String key = validKey ? Base64.getEncoder().encodeToString(new byte[32]) : "";
+        var configured = new AiVault(jdbc, key, "", Boolean.toString(flag));
+        var i18n = new BotI18n(new BotI18nConfig().botMessageSource());
+        var users = mock(BotUserUpserter.class);
+        var keys = new BotKeyboards(i18n, configured);
+        var keyboard = keys.settingsKeyboard(com.tcleaner.core.BotLanguage.EN);
+        assertThat(keyboard.getKeyboard().stream().flatMap(List::stream)
+                .map(button -> button.getCallbackData()).filter(BotAiFlow::isAiCallback).count())
+                .isEqualTo(expected ? 2 : 0);
+        var endpoint = new AiExportController(configured, i18n, users);
+        when(users.getLanguage(OWNER)).thenReturn(Optional.of("en"));
+        assertThat(endpoint.offer(new AiExportController.OfferRequest(OWNER, 10, 42))
+                .getStatusCode().value()).isEqualTo(expected ? 200 : 404);
+
+        flow.shutdown();
+        flow = new BotAiFlow(configured, mock(AiProviders.class), messenger, i18n, users);
+        callback(OWNER, "ai:add");
+        assertThat(flow.isInteractive(OWNER)).isEqualTo(expected);
+        assertThat(flow.message(message(OWNER, "https://t.me/fixture"))).isFalse();
+        assertThat(keys.subConfirmKeyboard(com.tcleaner.core.BotLanguage.EN, 77L)
+                .getKeyboard().getFirst().getFirst().getCallbackData()).isEqualTo("sub_confirm:77");
+    }
+
     private String register(String content) {
         return vault.register(OWNER, bytes(content));
     }
