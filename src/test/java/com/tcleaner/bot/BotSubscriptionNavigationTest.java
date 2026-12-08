@@ -218,6 +218,19 @@ class BotSubscriptionNavigationTest {
     }
 
     @Test
+    void listsPausedAndActiveWithoutOfferingAnotherSubscription() {
+        var paused = saved(SubscriptionStatus.PAUSED);
+        var active = com.tcleaner.dashboard.domain.ChatSubscription.builder()
+                .id(4L).chatRefId(9L).botUserId(OWNER)
+                .periodHours(24).desiredTimeMsk("10:00").status(SubscriptionStatus.ACTIVE).build();
+        when(subscriptions.listForUser(OWNER)).thenReturn(List.of(paused, active));
+
+        push(BotSubscriptionCommands.OPEN);
+
+        assertThat(labels()).containsExactly("⏸ 8", "🟢 9", "◀️ Назад");
+    }
+
+    @Test
     void archivedSubscriptionsAreHiddenAndCannotBeOpenedFromAnOlderList() {
         var archived = saved(SubscriptionStatus.ARCHIVED);
         when(subscriptions.listForUser(OWNER)).thenReturn(List.of(archived), List.of(saved(SubscriptionStatus.ACTIVE)));
