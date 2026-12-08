@@ -145,7 +145,8 @@ public class AiProviders {
     }
 
     public static boolean recognizableKey(String token) {
-        return looksLikeKey(token) && detect(token) != null;
+        return looksLikeKey(token) && (detect(token) != null || token.startsWith("sk-")
+                || token.matches("[a-fA-F0-9]{32}\\.[a-zA-Z0-9]{16}"));
     }
 
     public static String detect(String value) {
