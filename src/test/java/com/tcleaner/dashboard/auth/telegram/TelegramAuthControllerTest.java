@@ -145,6 +145,22 @@ class TelegramAuthControllerTest {
     }
 
     @Test
+    void duplicateVerifiedLoginKeepsOnlyTheExistingAdminSession() throws Exception {
+        String signed = buildInitData(999L, "Admin", null, 1_000_000L);
+        var first = mvc.perform(post("/dashboard/login/telegram").param("initData", signed))
+                .andExpect(redirectedUrl("/dashboard/overview")).andReturn();
+        var session = (org.springframework.mock.web.MockHttpSession) first.getRequest().getSession(false);
+
+        var repeated = mvc.perform(post("/dashboard/login/telegram").session(session).param("initData", signed))
+                .andExpect(redirectedUrl("/dashboard/overview")).andReturn();
+        assertThat(session.isInvalid()).isFalse();
+        assertThat(repeated.getRequest().getSession(false)).isSameAs(session);
+
+        mvc.perform(post("/dashboard/login/telegram").param("initData", signed))
+                .andExpect(redirectedUrl("/dashboard/login?error=invalid"));
+    }
+
+    @Test
     void malformedSignedAuthDateStillClearsExistingAdminSession() throws Exception {
         var result = mvc.perform(post("/dashboard/login/telegram")
                         .param("initData", buildInitData(999L, "Admin", null, 1_000_000L)))

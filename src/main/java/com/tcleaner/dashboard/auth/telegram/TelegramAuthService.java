@@ -56,7 +56,9 @@ public class TelegramAuthService {
         }
         String nonceResult = claimNonce(data, clientIp);
         if (nonceResult != null) {
-            return LoginOutcome.fail(nonceResult);
+            return "invalid".equals(nonceResult)
+                    ? new LoginOutcome(null, data.id(), nonceResult)
+                    : LoginOutcome.fail(nonceResult);
         }
         // tgUserId передаём отдельно — DashboardUser.botUserId nullable для ADMIN,
         // controller'у нужен оригинальный Telegram ID для tg_uid cookie.
