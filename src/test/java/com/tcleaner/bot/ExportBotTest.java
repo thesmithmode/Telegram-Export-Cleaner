@@ -178,7 +178,9 @@ class ExportBotTest {
                 release.countDown();
             }
             assertThat(following.await(5, TimeUnit.SECONDS)).isTrue();
-            assertThat(accepted.subList(0, 3)).containsExactly("ai:add", "ai:keys", "ai:large");
+            assertThat(List.copyOf(accepted).subList(0, 3)).containsExactly("ai:add", "ai:keys", "ai:large");
+        } finally {
+            bot.shutdownUpdates();
         }
     }
 
