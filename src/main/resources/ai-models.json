@@ -18,6 +18,7 @@
     {"id": "gemini-2.5-flash-lite"}
   ],
   "zai": [
+    {"id": "glm-4.7-flash", "inputUsdPerMillion": 0, "outputUsdPerMillion": 0, "disableThinking": true},
     {"id": "glm-5.2", "disableThinking": true},
     {"id": "glm-5.3", "outputTokens": 8192},
     {"id": "glm-4.7"}
