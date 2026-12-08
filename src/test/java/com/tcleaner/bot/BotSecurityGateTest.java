@@ -88,6 +88,17 @@ class BotSecurityGateTest {
         assertThat(gate.isFlooded(100L)).isFalse();
     }
 
+    @Test
+    void subscriptionBudgetAllowsACompleteWizardAndStillCapsBursts() {
+        for (int i = 0; i < 10; i++) {
+            assertThat(gate.isSubscriptionFlooded(100L)).isFalse();
+        }
+        assertThat(gate.isSubscriptionFlooded(100L)).isTrue();
+        assertThat(gate.isSubscriptionFlooded(101L)).isFalse();
+        assertThat(gate.isAiFlooded(100L)).isFalse();
+        assertThat(gate.isFlooded(100L)).isFalse();
+    }
+
     @Nested
     @DisplayName("Flood limiter")
     class FloodLimiter {
