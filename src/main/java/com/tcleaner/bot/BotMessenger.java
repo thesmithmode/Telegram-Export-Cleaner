@@ -5,6 +5,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.stereotype.Service;
 import org.telegram.telegrambots.meta.api.methods.AnswerCallbackQuery;
+import org.telegram.telegrambots.meta.api.methods.GetFile;
 import org.telegram.telegrambots.meta.api.methods.botapimethods.BotApiMethod;
 import org.telegram.telegrambots.meta.api.methods.send.SendMessage;
 import org.telegram.telegrambots.meta.api.methods.commands.SetMyCommands;
@@ -25,6 +26,7 @@ import org.telegram.telegrambots.meta.api.objects.menubutton.MenuButtonCommands;
 import org.telegram.telegrambots.meta.api.methods.updatingmessages.DeleteMessage;
 import org.telegram.telegrambots.meta.api.objects.webapp.WebAppInfo;
 
+import java.io.IOException;
 import java.io.Serializable;
 import java.util.List;
 
@@ -69,6 +71,17 @@ public class BotMessenger {
                 log.debug("{}: {}", errorContext, e.getMessage());
             }
             return null;
+        }
+    }
+
+    byte[] readExportDocument(String fileId, int byteCount) {
+        try {
+            var file = telegramClient.execute(GetFile.builder().fileId(fileId).build());
+            try (var stream = telegramClient.downloadFileAsStream(file)) {
+                return stream.readNBytes(byteCount + 1);
+            }
+        } catch (TelegramApiException | IOException ex) {
+            throw new com.tcleaner.ai.AiVault.Unavailable();
         }
     }
 

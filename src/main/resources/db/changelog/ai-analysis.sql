@@ -16,3 +16,13 @@ CREATE TABLE ai_exports (
     content BLOB NOT NULL
 );
 CREATE INDEX ai_exports_expiry ON ai_exports(expires_at);
+
+--changeset tcleaner:ai-analysis-offers
+CREATE TABLE ai_export_offers (
+    id TEXT PRIMARY KEY,
+    owner INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    byte_count INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX ai_export_offers_expiry ON ai_export_offers(expires_at);

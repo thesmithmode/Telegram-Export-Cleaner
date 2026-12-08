@@ -16,8 +16,8 @@ import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
-import org.springframework.mock.web.MockHttpServletRequest;
 import org.telegram.telegrambots.meta.api.objects.CallbackQuery;
+import org.telegram.telegrambots.meta.api.objects.Document;
 import org.telegram.telegrambots.meta.api.objects.User;
 import org.telegram.telegrambots.meta.api.objects.message.Message;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
@@ -268,17 +268,42 @@ class BotAiFlowTest {
     }
 
     @Test
-    void disabledVaultAndSizeLimitRejectInternalSnapshotWithoutEchoingText() {
-        var req = new MockHttpServletRequest();
-        req.setContent(new byte[AiVault.MAX_BYTES + 1]);
-        assertThat(controller.register(OWNER, req).getStatusCode().value()).isEqualTo(413);
+    void onlyOwnerCanRequestSnapshotOfDeliveredDocument() {
+        var response = controller.offer(new AiExportController.OfferRequest(OWNER, 10, bytes(EXPORT).length));
+        String action = response.getBody().get("callback");
+        String id = action.substring("ai:offer:".length());
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ai_exports", Integer.class)).isZero();
+        callback(OTHER, action);
+        verify(messenger, never()).readExportDocument(anyString(), org.mockito.ArgumentMatchers.anyInt());
+
+        var msg = message(OWNER, null);
+        var document = mock(Document.class);
+        when(document.getFileId()).thenReturn("fixture-document");
+        when(msg.getDocument()).thenReturn(document);
+        when(messenger.readExportDocument("fixture-document", bytes(EXPORT).length)).thenReturn(bytes(EXPORT));
+        var query = mock(CallbackQuery.class);
+        when(query.getData()).thenReturn(action);
+        var from = msg.getFrom();
+        when(query.getFrom()).thenReturn(from);
+        assertThat(flow.callback(query, msg)).isTrue();
+
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.contains("API key"), any());
+        assertThat(vault.export(OWNER, id)).isEqualTo(bytes(EXPORT));
+        verify(adapter, never()).generate(any(), any(), anyString(), anyString());
+    }
+
+    @Test
+    void disabledVaultAndInvalidOfferMetadataFailClosed() {
+        var large = new AiExportController.OfferRequest(OWNER, 10, AiVault.MAX_BYTES + 1L);
+        assertThat(controller.offer(large).getBody()).containsEntry("callback", "ai:large");
         var disabled = new AiVault(jdbc, "invalid base64", "");
         var otherController = new AiExportController(disabled, mock(BotI18n.class), mock(BotUserUpserter.class));
-        assertThat(otherController.register(OWNER, req).getStatusCode().value()).isEqualTo(404);
-        var empty = new MockHttpServletRequest();
-        assertThat(controller.register(OWNER, empty).getStatusCode().value()).isEqualTo(503);
-        empty.setContent(bytes(EXPORT));
-        assertThat(controller.register(-1, empty).getStatusCode().value()).isEqualTo(503);
+        assertThat(otherController.offer(large).getStatusCode().value()).isEqualTo(404);
+        assertThat(controller.offer(new AiExportController.OfferRequest(OWNER, 10, 0))
+                .getStatusCode().value()).isEqualTo(400);
+        assertThat(controller.offer(new AiExportController.OfferRequest(-1, 10, 100))
+                .getStatusCode().value()).isEqualTo(400);
     }
 
     @Test
@@ -591,11 +616,7 @@ class BotAiFlowTest {
     }
 
     private String register(String content) {
-        var request = new MockHttpServletRequest();
-        request.setContent(bytes(content));
-        var response = controller.register(OWNER, request);
-        assertThat(response.getStatusCode().value()).isEqualTo(200);
-        return response.getBody().get("id");
+        return vault.register(OWNER, bytes(content));
     }
 
     private void callback(long owner, String data) {
