@@ -208,8 +208,11 @@ public class SubscriptionScheduler {
         String toIso = ldtUtc.format(DateTimeFormatter.ISO_LOCAL_DATE_TIME);
 
         subscriptionService.recordRunStarted(sub.getId());
-        String taskId = jobProducer.enqueueSubscription(sub.getBotUserId(), sub.getBotUserId(),
-                chatIdentifier, fromIso, toIso, sub.getId());
+        String taskId = chat.getTopicId() == null
+                ? jobProducer.enqueueSubscription(sub.getBotUserId(), sub.getBotUserId(),
+                        chatIdentifier, fromIso, toIso, sub.getId())
+                : jobProducer.enqueueSubscription(sub.getBotUserId(), sub.getBotUserId(),
+                        chatIdentifier, chat.getTopicId(), fromIso, toIso, sub.getId());
         log.info("Subscription {} enqueued as {} for chat {}", sub.getId(), taskId, chatIdentifier);
     }
 }
