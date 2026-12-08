@@ -72,6 +72,7 @@ class BotAiFlowTest {
         var users = mock(BotUserUpserter.class);
         when(users.getLanguage(anyLong())).thenReturn(Optional.of("en"));
         messenger = mock(BotMessenger.class);
+        when(messenger.askSensitiveReply(anyLong(), anyString())).thenReturn(99);
         var i18n = new BotI18n(new BotI18nConfig().botMessageSource());
         var providers = mock(AiProviders.class);
         adapter = mock(AiProviders.Adapter.class);
@@ -635,6 +636,9 @@ class BotAiFlowTest {
         when(message.getFrom()).thenReturn(user);
         when(message.getChatId()).thenReturn(account);
         when(message.getMessageId()).thenReturn(10);
+        var prompt = mock(Message.class);
+        when(prompt.getMessageId()).thenReturn(99);
+        when(message.getReplyToMessage()).thenReturn(prompt);
         when(message.hasText()).thenReturn(text != null);
         when(message.getText()).thenReturn(text);
         return message;

@@ -202,6 +202,39 @@ class ExportBotTest {
     }
 
     @Test
+    void exportLinkStillReachesExportWizardWhileKeyPromptRequiresReply() {
+        var vault = mock(com.tcleaner.ai.AiVault.class);
+        var providers = mock(com.tcleaner.ai.AiProviders.class);
+        var adapter = mock(com.tcleaner.ai.AiProviders.Adapter.class);
+        when(vault.enabled()).thenReturn(true);
+        when(vault.seal(any(), anyString())).thenReturn(new byte[]{1, 2});
+        when(messengerMock.askSensitiveReply(eq(123L), anyString())).thenReturn(99);
+        when(providers.get("openai")).thenReturn(adapter);
+        var flow = new BotAiFlow(vault, providers, messengerMock, i18n, userUpserterMock);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", flow);
+        try {
+            bot.consume(createCallbackUpdate(123L, "ai:replace:openai"));
+            var link = createTextMessageUpdate(123L, "https://t.me/test_chat");
+            bot.consume(link);
+            verify(messengerMock).sendWithKeyboard(eq(123L), contains("Чат: @test_chat"), any());
+            verify(messengerMock, never()).deleteSensitiveMessage(123L, 1);
+
+            String fixture = "sk-proj-synthetic_not_a_real_key1234";
+            bot.consume(createTextMessageUpdate(123L, fixture));
+            verify(vault, never()).seal(any(), anyString());
+
+            var reply = createTextMessageUpdate(123L, fixture);
+            var prompt = new Message();
+            prompt.setMessageId(99);
+            reply.getMessage().setReplyToMessage(prompt);
+            bot.consume(reply);
+            verify(vault).seal(any(), anyString());
+        } finally {
+            flow.shutdown();
+        }
+    }
+
+    @Test
     void aiCallbacksUsePrivateChatAndSeparateRateLimitWithoutConsumingExportCallbacks() {
         var ai = mock(BotAiFlow.class);
         org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);

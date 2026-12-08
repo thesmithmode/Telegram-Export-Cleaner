@@ -16,6 +16,7 @@ import org.telegram.telegrambots.meta.api.objects.chat.ChatFullInfo;
 import org.telegram.telegrambots.meta.api.objects.commands.BotCommand;
 import org.telegram.telegrambots.meta.api.objects.message.Message;
 import org.telegram.telegrambots.meta.api.objects.commands.scope.BotCommandScopeDefault;
+import org.telegram.telegrambots.meta.api.objects.replykeyboard.ForceReplyKeyboard;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
 import org.telegram.telegrambots.meta.exceptions.TelegramApiException;
 import org.telegram.telegrambots.meta.exceptions.TelegramApiRequestException;
@@ -282,6 +283,18 @@ public class BotMessenger {
             telegramClient.execute(DeleteMessage.builder().chatId(String.valueOf(chatId)).messageId(messageId).build());
         } catch (TelegramApiException | RuntimeException ex) {
             log.warn("Could not remove a sensitive Telegram message");
+        }
+    }
+
+    int askSensitiveReply(long chatId, String text) {
+        try {
+            var reply = ForceReplyKeyboard.builder().forceReply(true).build();
+            Message sent = telegramClient.execute(buildMessage(chatId, text).disableWebPagePreview(true)
+                    .replyMarkup(reply).build());
+            return sent.getMessageId();
+        } catch (TelegramApiException | RuntimeException ex) {
+            log.warn("Could not send an AI reply prompt");
+            return 0;
         }
     }
 
