@@ -299,7 +299,7 @@ public class ExportBotCommandHandler {
                 keyboards.dateChoiceKeyboard(lang));
     }
 
-    private static boolean isExportableChat(ChatFullInfo chatInfo) {
+    static boolean isExportableChat(ChatFullInfo chatInfo) {
         if (chatInfo.getType() == null) {
             return false;
         }
