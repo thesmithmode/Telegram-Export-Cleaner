@@ -50,6 +50,11 @@ public class TelegramExporter {
 
     public int processFileStreaming(Path inputPath, MessageFilter filter, Writer out)
             throws IOException {
+        return processFileStreaming(inputPath, filter, out, false);
+    }
+
+    public int processFileStreaming(Path inputPath, MessageFilter filter, Writer out, boolean preserveLinks)
+            throws IOException {
         log.debug("Streaming-обработка файла: {}", inputPath);
         validateInputFile(inputPath);
 
@@ -67,7 +72,7 @@ public class TelegramExporter {
                 if (filter != null && !filter.matches(message)) {
                     continue;
                 }
-                String line = messageProcessor.processMessage(message);
+                String line = messageProcessor.processMessage(message, preserveLinks);
                 if (line != null) {
                     out.write(line);
                     out.write('\n');

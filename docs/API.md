@@ -30,6 +30,7 @@ Base URL (локально): `http://localhost:8080`
 | `chatTitle` | string | Нет | Человекочитаемое имя чата, попадает в `export_events.chat_title`. |
 | `messagesCount` | long (≥0) | Нет | Количество исходных сообщений в экспорте (до фильтров); пишется в событие `EXPORT_COMPLETED`. |
 | `subscriptionId` | long (>0) | Нет | ID подписки, если экспорт запущен периодическим триггером. Используется для обновления lifecycle подписки (`recordSuccess` / `recordFailure`). |
+| `preserveLinks` | boolean | Нет | По умолчанию `false`. Внутренний вызов воркера передаёт `true`, чтобы вывести подготовленное им поле сообщения `rendered_text`, если оно есть. Фильтры используют исходное поле `text`. |
 
 > Параметры `taskId`/`botUserId`/`chatTitle`/`messagesCount`/`subscriptionId` опциональны и используются исключительно для телеметрии дашборда. Если не передать, экспорт выполнится полноценно, но соответствующее событие не попадёт в Redis Stream `stats:events` (запись в `export_events` для этого задания не появится).
 

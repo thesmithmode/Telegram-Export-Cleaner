@@ -16,10 +16,13 @@ import httpx
 
 from config import settings
 from models import ExportedMessage, SendResponsePayload
+from linked_workspace import current_linked_workspace
 from text_format import (
     format_cached_message_line,
+    format_linked_message_line,
     format_java_export_date,
     parse_keywords,
+    render_message_links,
 )
 
 logger = logging.getLogger(__name__)
@@ -125,7 +128,12 @@ class JavaBotClient:
             return True
 
         # 1. Stream messages directly to a temporary file on disk (Memory O(1))
-        tmp_path = await self._stream_to_temp_json(payload.messages, payload.actual_count)
+        if payload.preserve_links:
+            tmp_path = await self._stream_to_temp_json(
+                payload.messages, payload.actual_count, preserve_links=True
+            )
+        else:
+            tmp_path = await self._stream_to_temp_json(payload.messages, payload.actual_count)
 
         try:
             file_size_mb = os.path.getsize(tmp_path) / (1024 * 1024)
@@ -143,6 +151,7 @@ class JavaBotClient:
                 bot_user_id=payload.user_id,
                 chat_title=payload.chat_title,
                 messages_count=payload.actual_count,
+                **({"preserve_links": True} if payload.preserve_links else {}),
             )
         finally:
             try:
@@ -209,7 +218,9 @@ class JavaBotClient:
             return await self.send_response(payload), None
 
         started_at = time.monotonic()
-        artifact_eligible = self._is_full_artifact_eligible(payload, cache, cache_context)
+        artifact_eligible = not payload.preserve_links and self._is_full_artifact_eligible(
+            payload, cache, cache_context
+        )
         if artifact_eligible:
             artifact_lookup_started = time.monotonic()
             artifact = await cache.get_full_export_artifact(
@@ -454,10 +465,17 @@ class JavaBotClient:
     async def _stream_to_temp_json(
         self,
         messages: Union[list[ExportedMessage], AsyncIterator[ExportedMessage]],
-        count: int
+        count: int,
+        preserve_links: bool = False,
     ) -> str:
         fd, tmp_path = self._mkstemp(suffix=".json", prefix="tg_stream_")
+        bytes_since_disk_check = 0
         try:
+            if preserve_links and not self._has_free_disk_for_write(
+                tmp_path, _DISK_FREE_CHECK_INTERVAL_BYTES
+            ):
+                os.close(fd)
+                raise OSError("Not enough free disk space for linked export staging")
             with os.fdopen(fd, "wb") as f:
                 f.write(f'{{"type":"personal_chat","name":"Export","message_count":{count},"messages":['.encode("utf-8"))
 
@@ -466,15 +484,27 @@ class JavaBotClient:
 
                 async for msg in msgs_iter:
                     m_dict = msg.model_dump(exclude_none=True)
+                    if preserve_links:
+                        rendered = render_message_links(msg.text, msg.text_entities)
+                        if rendered != msg.text:
+                            m_dict["rendered_text"] = rendered
                     if m_dict.get("text_entities"):
                         m_dict["text_entities"] = self._transform_entities(m_dict.get("text") or "", m_dict["text_entities"])
 
-                    if not first: f.write(b",")
-                    f.write(json.dumps(m_dict, ensure_ascii=False).encode("utf-8"))
+                    encoded = json.dumps(m_dict, ensure_ascii=False).encode("utf-8")
+                    if not first:
+                        encoded = b"," + encoded
+                    if preserve_links:
+                        bytes_since_disk_check += len(encoded)
+                        if bytes_since_disk_check >= _DISK_FREE_CHECK_INTERVAL_BYTES:
+                            if not self._has_free_disk_for_write(tmp_path, _DISK_FREE_CHECK_INTERVAL_BYTES):
+                                raise OSError("Linked export staging exhausted the disk reserve")
+                            bytes_since_disk_check = 0
+                    f.write(encoded)
                     first = False
 
                 f.write(b"]}")
-        except Exception:
+        except BaseException:
             try:
                 os.unlink(tmp_path)
             except FileNotFoundError:
@@ -509,8 +539,19 @@ class JavaBotClient:
                 raise OSError(f"Not enough free disk space for direct export task {payload.task_id}")
 
             lines_iter = None
+            linked_messages_iter = None
             if cache is not None and cache_context:
-                if cache_context.get("range_type") == "date":
+                if payload.preserve_links and cache_context.get("range_type") == "date":
+                    linked_messages_iter = cache.iter_messages_by_date(
+                        cache_context["chat_id"], cache_context.get("from_date"),
+                        cache_context.get("to_date"), topic_id=cache_context.get("topic_id", 0),
+                    )
+                elif payload.preserve_links:
+                    linked_messages_iter = cache.iter_messages(
+                        cache_context["chat_id"], cache_context.get("low_id", 0),
+                        cache_context.get("high_id", 2 ** 62), topic_id=cache_context.get("topic_id", 0),
+                    )
+                elif cache_context.get("range_type") == "date":
                     lines_iter = cache.iter_export_lines(
                         cache_context["chat_id"],
                         topic_id=cache_context.get("topic_id", 0),
@@ -529,17 +570,21 @@ class JavaBotClient:
                         exclude_keywords=exclude_keywords,
                     )
             msgs_iter = None
-            if lines_iter is None:
+            if lines_iter is None and linked_messages_iter is None:
                 msgs_iter = (
                     payload.messages
                     if not isinstance(payload.messages, list)
                     else self._iter_list(payload.messages)
                 )
             with os.fdopen(fd, "w", encoding="utf-8", newline="") as out:
-                source_iter = lines_iter if lines_iter is not None else msgs_iter
+                source_iter = lines_iter if lines_iter is not None else (linked_messages_iter or msgs_iter)
                 async for item in source_iter:
                     if lines_iter is not None:
                         line = item
+                    elif payload.preserve_links:
+                        line = format_linked_message_line(
+                            item, include_keywords=include_keywords, exclude_keywords=exclude_keywords,
+                        )
                     else:
                         line = self._format_cached_message_line(
                             item,
@@ -562,7 +607,7 @@ class JavaBotClient:
                     out.write(line)
                     out.write("\n")
                     written += 1
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             try:
                 os.unlink(output_path)
             except FileNotFoundError:
@@ -608,7 +653,7 @@ class JavaBotClient:
         return parse_keywords(raw)
 
     def _mkstemp(self, suffix: str, prefix: str) -> tuple[int, str]:
-        temp_dir = settings.EXPORT_TEMP_DIR
+        temp_dir = current_linked_workspace() or settings.EXPORT_TEMP_DIR
         if temp_dir:
             os.makedirs(temp_dir, exist_ok=True)
         return tempfile.mkstemp(suffix=suffix, prefix=prefix, dir=temp_dir or None)
@@ -665,6 +710,7 @@ class JavaBotClient:
         chat_title: Optional[str] = None,
         messages_count: Optional[int] = None,
         subscription_id: Optional[int] = None,
+        preserve_links: bool = False,
     ) -> Optional[str]:
         """Upload JSON to Java and stream the cleaned text into a temp file."""
         url = f"{self.base_url}/api/convert"
@@ -679,6 +725,8 @@ class JavaBotClient:
         if chat_title: data["chatTitle"] = chat_title
         if messages_count: data["messagesCount"] = str(messages_count)
         if subscription_id is not None: data["subscriptionId"] = str(subscription_id)
+        if preserve_links:
+            data["preserveLinks"] = "true"
 
         retry_count = 0
         while retry_count <= self.max_retries:
@@ -821,6 +869,7 @@ class JavaBotClient:
 
     async def _deliver_export(self, payload, file_path, filename) -> bool:
         owner = payload.user_id
+        preserve_links = getattr(payload, "preserve_links", False)
         ai_requested = (
             os.environ.get("AI_ANALYSIS_ENABLED", "").lower() == "true"
             and payload.source == "bot"
@@ -829,11 +878,13 @@ class JavaBotClient:
         )
         if not ai_requested:
             return await self._send_file_path_to_user(
-                payload.user_chat_id, payload.task_id, file_path, filename=filename
+                payload.user_chat_id, payload.task_id, file_path, filename=filename,
+                **({"preserve_links": True} if preserve_links else {}),
             )
         sent_messages: list[int] = []
         sent = await self._send_file_path_to_user(
-            owner, payload.task_id, file_path, filename=filename, sent_messages=sent_messages
+            owner, payload.task_id, file_path, filename=filename, sent_messages=sent_messages,
+            **({"preserve_links": True} if preserve_links else {}),
         )
         if sent and sent_messages:
             await self._offer_analysis(owner, sent_messages[-1], file_path)
@@ -873,7 +924,7 @@ class JavaBotClient:
             logger.warning("Optional AI analysis offer was not attached")
 
     async def _send_file_path_to_user(
-        self, chat_id, task_id, file_path, filename, sent_messages=None
+        self, chat_id, task_id, file_path, filename, sent_messages=None, preserve_links=False
     ) -> bool:
         file_size = os.path.getsize(file_path)
         capture = {"sent_messages": sent_messages} if sent_messages is not None else {}
@@ -884,28 +935,44 @@ class JavaBotClient:
                     chat_id, task_id, f, filename, "✅ Экспорт завершен", **capture
                 )
 
-        part_no = 0
-        async for part_path in self._split_file_by_size(file_path, TELEGRAM_MAX_FILE_SIZE_BYTES):
-            part_no += 1
-            try:
-                with open(part_path, "rb") as f:
-                    success = await self._send_single_file(
-                        chat_id, task_id, f, f"part{part_no}_{filename}", f"✅ Часть {part_no}", **capture
-                    )
-                if not success:
-                    return False
-            finally:
-                try:
-                    os.unlink(part_path)
-                except FileNotFoundError:
-                    pass
-        return True
+        if preserve_links and not self._has_free_disk_for_write(
+            file_path, TELEGRAM_MAX_FILE_SIZE_BYTES
+        ):
+            raise OSError("Not enough free disk space to safely split linked export")
 
-    async def _split_file_by_size(self, file_path: str, max_bytes: int):
+        part_no = 0
+        parts = self._split_file_by_size(file_path, TELEGRAM_MAX_FILE_SIZE_BYTES, preserve_links=preserve_links)
+        try:
+            async for part_path in parts:
+                part_no += 1
+                try:
+                    with open(part_path, "rb") as f:
+                        success = await self._send_single_file(
+                            chat_id, task_id, f, f"part{part_no}_{filename}", f"✅ Часть {part_no}", **capture
+                        )
+                    if not success:
+                        return False
+                finally:
+                    try:
+                        os.unlink(part_path)
+                    except FileNotFoundError:
+                        pass
+            return True
+        finally:
+            await parts.aclose()
+
+    async def _split_file_by_size(self, file_path: str, max_bytes: int, preserve_links=False):
         fd, part_path = self._mkstemp(suffix=".txt", prefix="tg_part_")
         current_size = 0
+        bytes_since_disk_check = 0
         part = None
         try:
+            if preserve_links and not self._has_free_disk_for_write(
+                part_path, _DISK_FREE_CHECK_INTERVAL_BYTES
+            ):
+                os.close(fd)
+                os.unlink(part_path)
+                raise OSError("Not enough free disk space for linked export split part")
             part = os.fdopen(fd, "wb")
             with open(file_path, "rb") as src:
                 for line in src:
@@ -916,6 +983,12 @@ class JavaBotClient:
                             part.close()
                             yield part_path
                             fd, part_path = self._mkstemp(suffix=".txt", prefix="tg_part_")
+                            if preserve_links and not self._has_free_disk_for_write(
+                                part_path, _DISK_FREE_CHECK_INTERVAL_BYTES
+                            ):
+                                os.close(fd)
+                                os.unlink(part_path)
+                                raise OSError("Not enough free disk space for linked export split part")
                             part = os.fdopen(fd, "wb")
                             current_size = 0
                             remaining = max_bytes
@@ -927,12 +1000,26 @@ class JavaBotClient:
                                 part.close()
                                 yield part_path
                                 fd, part_path = self._mkstemp(suffix=".txt", prefix="tg_part_")
+                                if preserve_links and not self._has_free_disk_for_write(
+                                    part_path, _DISK_FREE_CHECK_INTERVAL_BYTES
+                                ):
+                                    os.close(fd)
+                                    os.unlink(part_path)
+                                    raise OSError("Not enough free disk space for linked export split part")
                                 part = os.fdopen(fd, "wb")
                                 current_size = 0
                                 continue
                             take = min(self._utf8_char_width(line[start]), len(line) - start)
 
                         part.write(line[start:start + take])
+                        if preserve_links:
+                            bytes_since_disk_check += take
+                            if bytes_since_disk_check >= _DISK_FREE_CHECK_INTERVAL_BYTES:
+                                if not self._has_free_disk_for_write(
+                                    part_path, _DISK_FREE_CHECK_INTERVAL_BYTES
+                                ):
+                                    raise OSError("Linked export split exhausted the disk reserve")
+                                bytes_since_disk_check = 0
                         current_size += take
                         start += take
 
@@ -941,7 +1028,7 @@ class JavaBotClient:
                 yield part_path
             else:
                 os.unlink(part_path)
-        except Exception:
+        except BaseException:
             try:
                 part.close()
             except Exception:

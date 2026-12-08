@@ -1284,7 +1284,7 @@ class BotAiFlowTest {
         var i18n = new BotI18n(new BotI18nConfig().botMessageSource());
         var users = mock(BotUserUpserter.class);
         var keys = new BotKeyboards(i18n, configured);
-        var keyboard = keys.settingsKeyboard(com.tcleaner.core.BotLanguage.EN);
+        var keyboard = keys.settingsKeyboard(com.tcleaner.core.BotLanguage.EN, false);
         assertThat(keyboard.getKeyboard().stream().flatMap(List::stream)
                 .map(button -> button.getCallbackData()).filter(BotAiFlow::isAiCallback).count())
                 .isEqualTo(expected ? 2 : 0);

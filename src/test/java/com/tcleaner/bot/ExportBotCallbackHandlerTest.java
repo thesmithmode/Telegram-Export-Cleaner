@@ -41,6 +41,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.contains;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
@@ -107,6 +108,21 @@ class ExportBotCallbackHandlerTest {
         handler.handleCallbackSafe(makeCallback(2L, "feedback:unblock:not-an-id"));
         verify(messengerMock, never()).send(anyLong(), anyString());
         verify(feedbackServiceMock).moderate(2L, 2L, 42L, true);
+    }
+
+    @Test
+    void manualLinkButtonsSaveTheSelectedValueForTheCaller() {
+        when(userUpserterMock.preservesLinks(9L)).thenReturn(true, false);
+
+        handler.handleCallbackSafe(makeCallback(9L, BotKeyboards.SETTINGS_LINKS_ENABLE));
+        handler.handleCallbackSafe(makeCallback(9L, BotKeyboards.SETTINGS_LINKS_DISABLE));
+
+        verify(userUpserterMock).setPreserveLinks(9L, true);
+        verify(userUpserterMock).setPreserveLinks(9L, false);
+        verify(messengerMock).editMessage(eq(9L), eq(10), eq("⚙️ Настройки"), argThat(markup ->
+                markup.getKeyboard().getFirst().getFirst().getText().equals("🔗 Встроенные ссылки: вкл.")));
+        verify(messengerMock).editMessage(eq(9L), eq(10), eq("⚙️ Настройки"), argThat(markup ->
+                markup.getKeyboard().getFirst().getFirst().getText().equals("🔗 Встроенные ссылки: выкл.")));
     }
 
     private static ReloadableResourceBundleMessageSource newTestMessageSource() {
@@ -652,7 +668,8 @@ class ExportBotCallbackHandlerTest {
             ObjectProvider<StatsStreamPublisher> noPublisher = mock(ObjectProvider.class);
             when(noPublisher.getIfAvailable()).thenReturn(null);
             ExportJobProducer realProducer = new ExportJobProducer(
-                    redis, new ObjectMapper().registerModule(new JavaTimeModule()), "telegram_export", noPublisher);
+                    redis, new ObjectMapper().registerModule(new JavaTimeModule()), "telegram_export", noPublisher,
+                    mock(BotUserUpserter.class));
 
             BotI18n i18n = new BotI18n(newTestMessageSource());
             BotKeyboards keyboards = new BotKeyboards(i18n);

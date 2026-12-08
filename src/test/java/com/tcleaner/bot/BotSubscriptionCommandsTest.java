@@ -1,167 +1,343 @@
 package com.tcleaner.bot;
 
-import com.tcleaner.core.BotLanguage;
 import com.tcleaner.dashboard.domain.Chat;
 import com.tcleaner.dashboard.domain.ChatSubscription;
 import com.tcleaner.dashboard.domain.SubscriptionStatus;
-import com.tcleaner.dashboard.repository.ChatSubscriptionRepository;
 import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
 import com.tcleaner.dashboard.service.ingestion.ChatUpserter;
+import com.tcleaner.dashboard.repository.ChatRepository;
 import com.tcleaner.dashboard.service.subscription.SubscriptionService;
 import org.junit.jupiter.api.Test;
+import org.telegram.telegrambots.meta.api.objects.CallbackQuery;
 import org.telegram.telegrambots.meta.api.objects.User;
 import org.telegram.telegrambots.meta.api.objects.chat.ChatFullInfo;
 import org.telegram.telegrambots.meta.api.objects.message.Message;
 
-import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.ArgumentMatchers.isNull;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
 
 class BotSubscriptionCommandsTest {
 
     @Test
-    void createsSubscriptionForSenderOfTelegramUpdate() {
+    void commandCreationRequiresLinkChoiceAndReviewConfirmation() {
         var subscriptions = mock(SubscriptionService.class);
         var chats = mock(ChatUpserter.class);
         var users = mock(BotUserUpserter.class);
         var messenger = mock(BotMessenger.class);
-        var i18n = mock(BotI18n.class);
-        var commands = new BotSubscriptionCommands(subscriptions, chats, users,
-                new ChatEligibilityService(), messenger, i18n);
-        var message = mock(Message.class);
-        var chat = mock(Chat.class);
-        when(message.hasText()).thenReturn(true);
-        when(message.getText()).thenReturn("/subscribe @sample_channel 24 09:00");
-        when(message.getFrom()).thenReturn(User.builder().id(42L).firstName("Sample").isBot(false).build());
-        when(message.getChatId()).thenReturn(42L);
-        when(users.getLanguage(42L)).thenReturn(Optional.empty());
-        when(chat.getId()).thenReturn(71L);
-        when(chats.upsert(eq("sample_channel"), eq("@sample_channel"), isNull(), isNull(), any()))
-                .thenReturn(chat);
+        var i18n = new BotI18n(new BotI18nConfig().botMessageSource());
+        var commands = new BotSubscriptionCommands(subscriptions, chats, mock(ChatRepository.class), users,
+                new ChatEligibilityService(), messenger, i18n, mock(BotKeyboards.class));
+        when(users.resolveLanguage(42L)).thenReturn(com.tcleaner.core.BotLanguage.RU);
+        ChatFullInfo channelInfo = publicChat();
+        when(messenger.getChatInfo("@sample_channel")).thenReturn(channelInfo);
+        when(chats.upsert(eq("sample_channel"), eq("@sample_channel"), isNull(), eq("Sample"), any()))
+                .thenReturn(Chat.builder().id(71L).build());
+        when(subscriptions.create(42L, 71L, 24, "09:00", null, true))
+                .thenReturn(subscription(77L, 42L, 71L, SubscriptionStatus.ACTIVE, 24, "09:00", true));
+        when(messenger.sendWithKeyboardGetId(eq(42L), anyString(), any())).thenReturn(100);
 
-        assertTrue(commands.handle(message));
+        assertTrue(commands.handle(command(42L, "/subscribe @sample_channel 24 09:00")));
+        verify(subscriptions, never()).create(anyLong(), anyLong(), anyInt(), anyString(), any(), anyBoolean());
 
-        verify(subscriptions).create(42L, 71L, 24, "09:00", null);
+        click(commands, 42L, 100, "links:on");
+        verify(subscriptions, never()).create(anyLong(), anyLong(), anyInt(), anyString(), any(), anyBoolean());
+        click(commands, 42L, 100, "create");
+        verify(subscriptions).create(42L, 71L, 24, "09:00", null, true);
     }
 
     @Test
-    void onlyOwnerCanReadOrChangeSubscription() {
-        var repository = mock(ChatSubscriptionRepository.class);
-        var users = mock(BotUserUpserter.class);
-        var messenger = mock(BotMessenger.class);
-        var i18n = mock(BotI18n.class);
-        var commands = new BotSubscriptionCommands(new SubscriptionService(repository),
-                mock(ChatUpserter.class), users, new ChatEligibilityService(), messenger, i18n);
-        var subscription = ChatSubscription.builder().id(77L).botUserId(42L).chatRefId(71L)
-                .status(SubscriptionStatus.ACTIVE).periodHours(24).desiredTimeMsk("09:00").build();
-        when(repository.findById(77L)).thenReturn(Optional.of(subscription));
-        when(repository.save(subscription)).thenReturn(subscription);
-        when(users.getLanguage(42L)).thenReturn(Optional.empty());
-        when(users.getLanguage(43L)).thenReturn(Optional.empty());
-
-        assertTrue(commands.handle(command(43L, "/subscriptions show 77")));
-        assertTrue(commands.handle(command(43L, "/subscriptions edit 77 48 11:00")));
-        assertTrue(commands.handle(command(43L, "/subscriptions pause 77")));
-        assertTrue(commands.handle(command(43L, "/subscriptions delete 77")));
-        verify(repository, never()).save(subscription);
-        verify(repository, never()).deleteById(77L);
-        verify(i18n, never()).msg((BotLanguage) null, "bot.subscription.details", "77", "71", 24, "09:00",
-                SubscriptionStatus.ACTIVE);
-
-        assertTrue(commands.handle(command(42L, "/subscriptions show 77")));
-        verify(i18n).msg((BotLanguage) null, "bot.subscription.details", "77", "71", 24, "09:00", SubscriptionStatus.ACTIVE);
-        assertTrue(commands.handle(command(42L, "/subscriptions edit 77 48 11:00")));
-        assertTrue(commands.handle(command(42L, "/subscriptions pause 77")));
-        assertTrue(commands.handle(command(42L, "/subscriptions resume 77")));
-        verify(i18n).msg((BotLanguage) null, "bot.subscription.details", "77", "71", 48, "11:00", SubscriptionStatus.PAUSED);
-        assertTrue(commands.handle(command(42L, "/subscriptions delete 77")));
-        verify(repository).deleteById(77L);
-    }
-
-    @Test
-    void rejectsInvalidTargetsSchedulesAndConflictsAndLetsOtherInputPass() {
-        var repository = mock(ChatSubscriptionRepository.class);
+    void callbacksAreBoundToOwnerAndCurrentScreenMessage() {
+        var subscriptions = mock(SubscriptionService.class);
         var chats = mock(ChatUpserter.class);
         var users = mock(BotUserUpserter.class);
         var messenger = mock(BotMessenger.class);
         var i18n = new BotI18n(new BotI18nConfig().botMessageSource());
-        var commands = new BotSubscriptionCommands(new SubscriptionService(repository), chats,
-                users, new ChatEligibilityService(), messenger, i18n);
-        when(users.getLanguage(42L)).thenReturn(Optional.of("en"));
-        var privateChat = mock(ChatFullInfo.class);
-        when(privateChat.getType()).thenReturn("private");
-        when(messenger.getChatInfo("@private_chat")).thenReturn(privateChat);
-        var publicChat = mock(ChatFullInfo.class);
-        when(publicChat.getType()).thenReturn("supergroup");
-        when(publicChat.getTitle()).thenReturn("Fixture");
-        when(messenger.getChatInfo("@sample_chat")).thenReturn(publicChat);
-        when(chats.upsert(eq("sample_chat"), eq("@sample_chat"), isNull(), eq("Fixture"), any()))
-                .thenReturn(Chat.builder().id(71L).build());
+        var commands = new BotSubscriptionCommands(subscriptions, chats, mock(ChatRepository.class), users,
+                new ChatEligibilityService(), messenger, i18n, mock(BotKeyboards.class));
+        when(users.resolveLanguage(anyLong())).thenReturn(com.tcleaner.core.BotLanguage.EN);
+        when(subscriptions.listForUser(42L)).thenReturn(java.util.List.of());
+        when(messenger.sendWithKeyboardGetId(eq(42L), anyString(), any())).thenReturn(200);
+        open(commands, 42L, 200);
 
-        assertFalse(commands.handle(mock(Message.class)));
-        assertFalse(commands.handle(command(42L, "@sample_chat")));
-        assertTrue(commands.handle(command(42L, "/subscribe")));
-        assertTrue(commands.handle(command(42L, "/subscribe https://t.me/+private 24 09:00")));
-        assertTrue(commands.handle(command(42L, "/subscribe @private_chat 24 09:00")));
-        assertTrue(commands.handle(command(42L, "/subscribe @sample_chat 25 09:00")));
-        verify(messenger, org.mockito.Mockito.times(2)).send(42L, i18n.msg(BotLanguage.EN, "bot.subscription.usage"));
-        verify(messenger, org.mockito.Mockito.times(2)).send(42L,
-                i18n.msg(BotLanguage.EN, "bot.error.private_chat_forbidden"));
-
-        when(repository.findByBotUserIdAndStatus(42L, SubscriptionStatus.ACTIVE))
-                .thenReturn(Optional.of(ChatSubscription.builder().id(77L).build()));
-        assertTrue(commands.handle(command(42L, "/subscribe @sample_chat 24 09:00")));
-        verify(messenger).send(42L, i18n.msg(BotLanguage.EN, "bot.subscription.conflict"));
-        verify(repository, never()).save(any());
+        assertTrue(commands.handleCallback(callback(43L, 42L, 200, "subs:" + commands.generationForTest(42L) + ":new")));
+        verify(messenger).send(42L, i18n.msg(com.tcleaner.core.BotLanguage.EN, "bot.subui.stale"));
+        assertTrue(commands.handleCallback(callback(42L, 42L, 199, "subs:" + commands.generationForTest(42L) + ":new")));
     }
 
     @Test
-    void listsOnlyCurrentSubscriptionsAndExplainsInvalidActions() {
-        var repository = mock(ChatSubscriptionRepository.class);
+    void menuCreationWithNoLinksRequiresExplicitReviewAndConfirmation() {
+        var subscriptions = mock(SubscriptionService.class);
+        var chats = mock(ChatUpserter.class);
         var users = mock(BotUserUpserter.class);
         var messenger = mock(BotMessenger.class);
         var i18n = new BotI18n(new BotI18nConfig().botMessageSource());
-        var commands = new BotSubscriptionCommands(new SubscriptionService(repository), mock(ChatUpserter.class),
-                users, new ChatEligibilityService(), messenger, i18n);
-        when(users.getLanguage(42L)).thenReturn(Optional.of("en"));
-        var archived = ChatSubscription.builder().id(71L).botUserId(42L).chatRefId(35L)
-                .status(SubscriptionStatus.ARCHIVED).periodHours(24).desiredTimeMsk("09:00").build();
-        var active = ChatSubscription.builder().id(77L).botUserId(42L).chatRefId(36L)
-                .status(SubscriptionStatus.ACTIVE).periodHours(48).desiredTimeMsk("10:00").build();
-        when(repository.findAllByBotUserId(42L)).thenReturn(List.of(archived, active));
-        when(repository.findById(71L)).thenReturn(Optional.of(archived));
-        assertTrue(commands.handle(command(42L, "/subscriptions")));
-        verify(messenger).send(42L, i18n.msg(BotLanguage.EN, "bot.subscription.details",
-                "77", "36", 48, "10:00", SubscriptionStatus.ACTIVE));
-        verify(messenger, never()).send(42L, i18n.msg(BotLanguage.EN, "bot.subscription.details",
-                "71", "35", 24, "09:00", SubscriptionStatus.ARCHIVED));
-        assertTrue(commands.handle(command(42L, "/subscriptions pause 71")));
-        verify(messenger).send(42L, i18n.msg(BotLanguage.EN, "bot.subscription.not_found"));
-        assertTrue(commands.handle(command(42L, "/subscriptions resume 71")));
-        verify(messenger).send(42L, i18n.msg(BotLanguage.EN, "bot.subscription.conflict"));
-        assertTrue(commands.handle(command(42L, "/subscriptions pause")));
-        assertTrue(commands.handle(command(42L, "/subscriptions edit 77")));
-        assertTrue(commands.handle(command(42L, "/subscriptions unknown 77")));
-        verify(messenger, org.mockito.Mockito.times(4)).send(42L,
-                i18n.msg(BotLanguage.EN, "bot.subscription.manage_usage"));
-        verify(repository, never()).save(any());
+        var commands = new BotSubscriptionCommands(subscriptions, chats, mock(ChatRepository.class), users,
+                new ChatEligibilityService(), messenger, i18n, mock(BotKeyboards.class));
+        when(users.resolveLanguage(42L)).thenReturn(com.tcleaner.core.BotLanguage.RU);
+        when(subscriptions.listForUser(42L)).thenReturn(java.util.List.of());
+        when(messenger.sendWithKeyboardGetId(eq(42L), anyString(), any())).thenReturn(200);
+        when(messenger.askSensitiveReply(eq(42L), anyString())).thenReturn(301);
+        ChatFullInfo channelInfo = publicChat();
+        when(messenger.getChatInfo("@sample_channel")).thenReturn(channelInfo);
+        when(chats.upsert(eq("sample_channel"), eq("@sample_channel"), isNull(), eq("Sample"), any()))
+                .thenReturn(Chat.builder().id(71L).build());
+        when(subscriptions.create(42L, 71L, 24, "09:23", null, false))
+                .thenReturn(subscription(77L, 42L, 71L, SubscriptionStatus.ACTIVE, 24, "09:23", false));
+
+        open(commands, 42L, 200);
+        click(commands, 42L, 200, "new");
+        assertTrue(commands.handle(reply(42L, "@sample_channel", 301)));
+        verify(subscriptions, never()).create(anyLong(), anyLong(), anyInt(), anyString(), any(), anyBoolean());
+        click(commands, 42L, 200, "period:0");
+        click(commands, 42L, 200, "hour:9");
+        click(commands, 42L, 200, "minute_start:20");
+        click(commands, 42L, 200, "minute:3");
+        click(commands, 42L, 200, "links:off");
+        verify(subscriptions, never()).create(anyLong(), anyLong(), anyInt(), anyString(), any(), anyBoolean());
+        click(commands, 42L, 200, "create");
+        verify(subscriptions).create(42L, 71L, 24, "09:23", null, false);
     }
 
-    private Message command(long owner, String text) {
-        var message = mock(Message.class);
-        when(message.hasText()).thenReturn(true);
-        when(message.getText()).thenReturn(text);
-        when(message.getFrom()).thenReturn(User.builder().id(owner).firstName("Sample").isBot(false).build());
+    @Test
+    void managementCanEditScheduleAndLinksPauseResumeAndConfirmDelete() {
+        var subscriptions = mock(SubscriptionService.class);
+        var chats = mock(ChatUpserter.class);
+        var users = mock(BotUserUpserter.class);
+        var messenger = mock(BotMessenger.class);
+        var chatsRepository = mock(ChatRepository.class);
+        var i18n = new BotI18n(new BotI18nConfig().botMessageSource());
+        var commands = new BotSubscriptionCommands(subscriptions, chats, chatsRepository, users,
+                new ChatEligibilityService(), messenger, i18n, mock(BotKeyboards.class));
+        when(users.resolveLanguage(42L)).thenReturn(com.tcleaner.core.BotLanguage.EN);
+        var active = ChatSubscription.builder().id(77L).botUserId(42L).chatRefId(71L)
+                .status(com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE)
+                .periodHours(24).desiredTimeMsk("09:00").build();
+        var paused = ChatSubscription.builder().id(77L).botUserId(42L).chatRefId(71L)
+                .status(com.tcleaner.dashboard.domain.SubscriptionStatus.PAUSED)
+                .periodHours(48).desiredTimeMsk("11:00").build();
+        when(subscriptions.listForUser(42L)).thenReturn(java.util.List.of(active));
+        when(subscriptions.findOwned(42L, 77L)).thenAnswer(invocation -> Optional.of(active));
+        when(subscriptions.updateSchedule(42L, 77L, 48, "11:00")).thenReturn(active);
+        when(subscriptions.updateLinks(42L, 77L, true)).thenReturn(active);
+        org.mockito.Mockito.doAnswer(invocation -> { active.setStatus(com.tcleaner.dashboard.domain.SubscriptionStatus.PAUSED); return paused; })
+                .when(subscriptions).pause(77L);
+        org.mockito.Mockito.doAnswer(invocation -> { active.setStatus(com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE); return active; })
+                .when(subscriptions).resume(77L);
+        when(messenger.sendWithKeyboardGetId(eq(42L), anyString(), any())).thenReturn(200);
+        when(chatsRepository.findById(71L)).thenReturn(Optional.of(Chat.builder().id(71L)
+                .chatIdRaw("@sample_channel").canonicalChatId("sample_channel").build()));
+
+        assertTrue(commands.handle(command(42L, "/subscriptions")));
+        click(commands, 42L, 200, "show:77");
+        click(commands, 42L, 200, "edit_schedule");
+        click(commands, 42L, 200, "period:1");
+        click(commands, 42L, 200, "hour:11");
+        click(commands, 42L, 200, "minute_start:0");
+        click(commands, 42L, 200, "minute:0");
+        click(commands, 42L, 200, "save_schedule");
+        verify(subscriptions).updateSchedule(42L, 77L, 48, "11:00");
+
+        click(commands, 42L, 200, "edit_links");
+        click(commands, 42L, 200, "edit_links:on");
+        verify(subscriptions).updateLinks(42L, 77L, true);
+        click(commands, 42L, 200, "pause");
+        verify(subscriptions).pause(77L);
+        click(commands, 42L, 200, "resume");
+        verify(subscriptions).resume(77L);
+        click(commands, 42L, 200, "delete");
+        verify(subscriptions, never()).delete(77L);
+        click(commands, 42L, 200, "delete:yes");
+        verify(subscriptions).delete(77L);
+    }
+
+    @Test
+    void channelPromptIgnoresUnrelatedTextAndSupportsBackAndCancel() {
+        var subscriptions = mock(SubscriptionService.class);
+        var chats = mock(ChatUpserter.class);
+        var users = mock(BotUserUpserter.class);
+        var messenger = mock(BotMessenger.class);
+        var i18n = new BotI18n(new BotI18nConfig().botMessageSource());
+        var commands = new BotSubscriptionCommands(subscriptions, chats, mock(ChatRepository.class), users,
+                new ChatEligibilityService(), messenger, i18n, mock(BotKeyboards.class));
+        when(users.resolveLanguage(42L)).thenReturn(com.tcleaner.core.BotLanguage.RU);
+        when(subscriptions.listForUser(42L)).thenReturn(java.util.List.of());
+        when(messenger.sendWithKeyboardGetId(eq(42L), anyString(), any())).thenReturn(200);
+        when(messenger.askSensitiveReply(eq(42L), anyString())).thenReturn(301);
+
+        assertTrue(commands.handle(command(42L, "/subscribe")));
+        assertFalse(commands.handle(command(42L, "@sample_channel")));
+        click(commands, 42L, 200, "back:list");
+        long oldGeneration = commands.generationForTest(42L);
+        click(commands, 42L, 200, "new");
+        assertTrue(commands.handleCallback(callback(42L, 42L, 200, "subs:" + oldGeneration + ":new")));
+        click(commands, 42L, 200, "cancel");
+        verify(subscriptions, never()).create(anyLong(), anyLong(), anyInt(), anyString(), any(), anyBoolean());
+    }
+
+    @Test
+    void invalidChannelReplyCanBeCorrectedAgainstTheRetryPrompt() {
+        var subscriptions = mock(SubscriptionService.class);
+        var chats = mock(ChatUpserter.class);
+        var users = mock(BotUserUpserter.class);
+        var messenger = mock(BotMessenger.class);
+        var commands = new BotSubscriptionCommands(subscriptions, chats, mock(ChatRepository.class), users,
+                new ChatEligibilityService(), messenger, new BotI18n(new BotI18nConfig().botMessageSource()),
+                mock(BotKeyboards.class));
+        when(users.resolveLanguage(42L)).thenReturn(com.tcleaner.core.BotLanguage.RU);
+        when(messenger.sendWithKeyboardGetId(eq(42L), anyString(), any())).thenReturn(200);
+        when(messenger.askSensitiveReply(eq(42L), anyString())).thenReturn(301, 302);
+        ChatFullInfo channelInfo = publicChat();
+        when(messenger.getChatInfo("@sample_channel")).thenReturn(channelInfo);
+        when(chats.upsert(eq("sample_channel"), eq("@sample_channel"), isNull(), eq("Sample"), any()))
+                .thenReturn(Chat.builder().id(71L).build());
+
+        assertTrue(commands.handle(command(42L, "/subscribe")));
+        assertTrue(commands.handle(reply(42L, "https://t.me/+private", 301)));
+        assertTrue(commands.handle(reply(42L, "@sample_channel", 302)));
+        verify(messenger).getChatInfo("@sample_channel");
+        verify(chats).upsert(eq("sample_channel"), eq("@sample_channel"), isNull(), eq("Sample"), any());
+        verify(subscriptions, never()).create(anyLong(), anyLong(), anyInt(), anyString(), any(), anyBoolean());
+    }
+
+    @Test
+    void activeSubscriptionKeepsSubscribeCommandOnItsCurrentCard() {
+        var subscriptions = mock(SubscriptionService.class);
+        var chats = mock(ChatUpserter.class);
+        var users = mock(BotUserUpserter.class);
+        var messenger = mock(BotMessenger.class);
+        var commands = new BotSubscriptionCommands(subscriptions, chats, mock(ChatRepository.class), users,
+                new ChatEligibilityService(), messenger, new BotI18n(new BotI18nConfig().botMessageSource()),
+                mock(BotKeyboards.class));
+        when(users.resolveLanguage(42L)).thenReturn(com.tcleaner.core.BotLanguage.EN);
+        when(subscriptions.listForUser(42L)).thenReturn(java.util.List.of(
+                subscription(77L, 42L, 71L, SubscriptionStatus.ACTIVE, 24, "09:00", false)));
+        when(messenger.sendWithKeyboardGetId(eq(42L), anyString(), any())).thenReturn(200);
+
+        assertTrue(commands.handle(command(42L, "/subscribe @other_channel 48 10:30")));
+        verify(messenger, never()).getChatInfo(anyString());
+        verify(chats, never()).upsert(anyString(), anyString(), any(), any(), any());
+        verify(subscriptions, never()).create(anyLong(), anyLong(), anyInt(), anyString(), any(), anyBoolean());
+    }
+
+    @Test
+    void unissuedDeleteConfirmationCannotDeleteFromAnEmptyScreen() {
+        var subscriptions = mock(SubscriptionService.class);
+        var users = mock(BotUserUpserter.class);
+        var messenger = mock(BotMessenger.class);
+        var commands = new BotSubscriptionCommands(subscriptions, mock(ChatUpserter.class),
+                mock(ChatRepository.class), users, new ChatEligibilityService(), messenger,
+                new BotI18n(new BotI18nConfig().botMessageSource()), mock(BotKeyboards.class));
+        when(users.resolveLanguage(42L)).thenReturn(com.tcleaner.core.BotLanguage.EN);
+        when(subscriptions.listForUser(42L)).thenReturn(java.util.List.of());
+        when(messenger.sendWithKeyboardGetId(eq(42L), anyString(), any())).thenReturn(200);
+        open(commands, 42L, 200);
+        String forged = "subs:" + commands.generationForTest(42L) + ":delete:yes";
+
+        assertTrue(commands.handleCallback(callback(42L, 42L, 200, forged)));
+        verify(subscriptions, never()).delete(anyLong());
+    }
+
+    @Test
+    void legacyManagementCommandsStillRouteThroughOwnedScreensAndConfirmDeletion() {
+        var subscriptions = mock(SubscriptionService.class);
+        var users = mock(BotUserUpserter.class);
+        var messenger = mock(BotMessenger.class);
+        var i18n = new BotI18n(new BotI18nConfig().botMessageSource());
+        var commands = new BotSubscriptionCommands(subscriptions, mock(ChatUpserter.class),
+                mock(ChatRepository.class), users, new ChatEligibilityService(), messenger, i18n,
+                mock(BotKeyboards.class));
+        when(users.resolveLanguage(42L)).thenReturn(com.tcleaner.core.BotLanguage.EN);
+        var active = subscription(77L, 42L, 71L, SubscriptionStatus.ACTIVE, 24, "09:00", false);
+        var paused = subscription(77L, 42L, 71L, SubscriptionStatus.PAUSED, 24, "09:00", false);
+        when(subscriptions.findOwned(42L, 77L)).thenAnswer(invocation -> Optional.of(active));
+        when(subscriptions.updateSchedule(42L, 77L, 48, "11:00")).thenReturn(active);
+        org.mockito.Mockito.doAnswer(invocation -> { active.setStatus(SubscriptionStatus.PAUSED); return paused; })
+                .when(subscriptions).pause(77L);
+        org.mockito.Mockito.doAnswer(invocation -> { active.setStatus(SubscriptionStatus.ACTIVE); return active; })
+                .when(subscriptions).resume(77L);
+        when(subscriptions.listForUser(42L)).thenReturn(java.util.List.of(active));
+        when(messenger.sendWithKeyboardGetId(eq(42L), anyString(), any())).thenReturn(420);
+
+        assertTrue(commands.handle(command(42L, "/subscriptions show 77")));
+        assertTrue(commands.handle(command(42L, "/subscriptions edit 77 48 11:00")));
+        click(commands, 42L, 420, "save_schedule");
+        verify(subscriptions).updateSchedule(42L, 77L, 48, "11:00");
+        assertTrue(commands.handle(command(42L, "/subscriptions pause 77")));
+        verify(subscriptions).pause(77L);
+        assertTrue(commands.handle(command(42L, "/subscriptions resume 77")));
+        verify(subscriptions).resume(77L);
+        assertTrue(commands.handle(command(42L, "/subscriptions delete 77")));
+        verify(subscriptions, never()).delete(77L);
+        click(commands, 42L, 420, "delete:yes");
+        verify(subscriptions).delete(77L);
+    }
+
+    @Test
+    void malformedAndForeignSubscriptionTargetsReportErrorsWithoutCreating() {
+        var subscriptions = mock(SubscriptionService.class);
+        var chats = mock(ChatUpserter.class);
+        var users = mock(BotUserUpserter.class);
+        var messenger = mock(BotMessenger.class);
+        var i18n = new BotI18n(new BotI18nConfig().botMessageSource());
+        var commands = new BotSubscriptionCommands(subscriptions, chats, mock(ChatRepository.class), users,
+                new ChatEligibilityService(), messenger, i18n, mock(BotKeyboards.class));
+        when(users.resolveLanguage(42L)).thenReturn(com.tcleaner.core.BotLanguage.EN);
+        when(subscriptions.findOwned(42L, 77L)).thenReturn(Optional.empty());
+        when(messenger.sendWithKeyboardGetId(eq(42L), anyString(), any())).thenReturn(420);
+
+        assertTrue(commands.handle(command(42L, "/subscriptions show 77")));
+        verify(messenger).send(42L, i18n.msg(com.tcleaner.core.BotLanguage.EN, "bot.subscription.not_found"));
+        assertTrue(commands.handle(command(42L, "/subscriptions show not-a-number")));
+        verify(messenger).send(42L, i18n.msg(com.tcleaner.core.BotLanguage.EN, "bot.subscription.manage_usage"));
+        assertTrue(commands.handle(command(42L, "/subscribe https://t.me/+private 24 09:00")));
+        verify(chats, never()).upsert(anyString(), anyString(), any(), any(), any());
+        verify(subscriptions, never()).create(anyLong(), anyLong(), anyInt(), anyString(), any(), anyBoolean());
+    }
+
+    private static void open(BotSubscriptionCommands commands,long owner,int messageId) {
+        assertTrue(commands.handleCallback(callback(owner, owner, messageId, BotSubscriptionCommands.OPEN)));
+    }
+    private static void click(BotSubscriptionCommands commands,long owner,int messageId,String action) {
+        String data="subs:"+commands.generationForTest(owner)+":"+action;
+        assertTrue(commands.handleCallback(callback(owner, owner, messageId, data)));
+    }
+    private static CallbackQuery callback(long owner,long chatId,int messageId,String data) {
+        var message=mock(Message.class);
+        when(message.getChatId()).thenReturn(chatId);
+        when(message.getMessageId()).thenReturn(messageId);
+        var callback=mock(CallbackQuery.class);
+        when(callback.getId()).thenReturn("cb-1");
+        when(callback.getFrom()).thenReturn(User.builder().id(owner).firstName("User").isBot(false).build());
+        when(callback.getMessage()).thenReturn(message);
+        when(callback.getData()).thenReturn(data);
+        return callback;
+    }
+    private static Message command(long owner,String text) {
+        var message=mock(Message.class);
+        when(message.hasText()).thenReturn(true); when(message.getText()).thenReturn(text);
+        when(message.getFrom()).thenReturn(User.builder().id(owner).firstName("User").isBot(false).build());
         when(message.getChatId()).thenReturn(owner);
         return message;
+    }
+    private static Message reply(long owner,String text,int promptId) {
+        var message=command(owner,text);
+        var prompt=mock(Message.class);
+        when(prompt.getMessageId()).thenReturn(promptId);
+        when(message.getReplyToMessage()).thenReturn(prompt);
+        return message;
+    }
+    private static ChatFullInfo publicChat() {
+        var info=mock(ChatFullInfo.class);
+        when(info.getType()).thenReturn("supergroup"); when(info.getTitle()).thenReturn("Sample");
+        return info;
+    }
+    private static ChatSubscription subscription(long id,long owner,long chatRef,SubscriptionStatus status,
+                                                  int period,String time,boolean preserveLinks) {
+        return ChatSubscription.builder().id(id).botUserId(owner).chatRefId(chatRef).status(status)
+                .periodHours(period).desiredTimeMsk(time).preserveLinks(preserveLinks).build();
     }
 }

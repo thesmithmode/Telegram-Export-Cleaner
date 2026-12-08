@@ -115,11 +115,21 @@ public class ExportBotCallbackHandler {
                     keyboards.languageChoiceKeyboard());
             return;
         }
-        if (ExportBot.CB_SETTINGS_OPEN.equals(data)) {
+        if (BotKeyboards.SETTINGS_BACK.equals(data)) {
             BotLanguage lang = resolveLanguage(userId);
-            messenger.editMessage(chatId, messageId,
-                    i18n.msg(lang, "bot.settings.title"),
-                    keyboards.settingsKeyboard(lang));
+            messenger.editMessage(chatId, messageId, i18n.msg(lang, "bot.start.help"),
+                    keyboards.mainMenuKeyboard(lang));
+            return;
+        }
+        boolean enableLinks = BotKeyboards.SETTINGS_LINKS_ENABLE.equals(data);
+        boolean disableLinks = BotKeyboards.SETTINGS_LINKS_DISABLE.equals(data);
+        if (ExportBot.CB_SETTINGS_OPEN.equals(data) || enableLinks || disableLinks) {
+            BotLanguage lang = resolveLanguage(userId);
+            if (enableLinks || disableLinks) {
+                userUpserter.setPreserveLinks(userId, enableLinks);
+            }
+            messenger.editMessage(chatId, messageId, i18n.msg(lang, "bot.settings.title"),
+                    keyboards.settingsKeyboard(lang, userUpserter.preservesLinks(userId)));
             return;
         }
 
