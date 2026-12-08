@@ -64,6 +64,8 @@ public class ExportBot implements SpringLongPollingBot, LongPollingSingleThreadU
     private final ExportBotCallbackHandler callbackHandler;
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private BotAiFlow aiFlow;
+    @org.springframework.beans.factory.annotation.Autowired
+    private BotSubscriptionCommands subscriptionCommands;
     @Value("${dashboard.auth.admin.telegram-id:0}")
     private long dashboardAdmin;
 
@@ -123,7 +125,8 @@ public class ExportBot implements SpringLongPollingBot, LongPollingSingleThreadU
         return List.of(
                 new BotCommand("/start", i18n.msg(lang, "bot.command.start")),
                 new BotCommand("/cancel", i18n.msg(lang, "bot.command.cancel")),
-                new BotCommand("/settings", i18n.msg(lang, "bot.command.settings"))
+                new BotCommand("/settings", i18n.msg(lang, "bot.command.settings")),
+                new BotCommand("/subscribe", i18n.msg(lang, "bot.command.subscribe"))
         );
     }
 
@@ -212,6 +215,9 @@ public class ExportBot implements SpringLongPollingBot, LongPollingSingleThreadU
                 commandHandler.handleCancel(message.getChatId(), owner, true);
                 return;
             }
+        }
+        if (subscriptionCommands != null && subscriptionCommands.handle(message)) {
+            return;
         }
         if (aiFlow != null && aiFlow.message(message)) {
             return;
