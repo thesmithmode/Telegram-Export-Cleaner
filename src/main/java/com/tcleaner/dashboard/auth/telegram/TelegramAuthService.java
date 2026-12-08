@@ -5,6 +5,9 @@ import org.slf4j.LoggerFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 
+import java.time.Duration;
+import java.util.Locale;
+
 /**
  * Auth pipeline для Telegram Mini App: парсинг initData → HMAC → nonce (replay) →
  * user.id sanity → loginOrCreate. Каждая стадия возвращает либо причину отказа,
@@ -21,6 +24,9 @@ public class TelegramAuthService {
 
     private static final Logger log = LoggerFactory.getLogger(TelegramAuthService.class);
     private static final String NONCE_PREFIX = "tg:nonce:";
+    // A signature first accepted at the future edge stays valid through the final
+    // inclusive epoch second at the past edge.
+    private static final Duration NONCE_TTL = TelegramMiniAppAuthVerifier.MAX_AGE.multipliedBy(2).plusSeconds(1);
 
     private final TelegramMiniAppAuthVerifier verifier;
     private final TelegramLoginService loginService;
@@ -81,7 +87,7 @@ public class TelegramAuthService {
     private String claimNonce(TelegramMiniAppLoginData data, String ip) {
         try {
             Boolean isNew = redis.opsForValue().setIfAbsent(
-                    NONCE_PREFIX + data.hash(), "1", TelegramMiniAppAuthVerifier.MAX_AGE);
+                    NONCE_PREFIX + data.hash().toLowerCase(Locale.ROOT), "1", NONCE_TTL);
             if (!Boolean.TRUE.equals(isNew)) {
                 log.warn("Telegram Mini App login rejected: replay detected, id={} ip={}",
                         data.id(), ip);
