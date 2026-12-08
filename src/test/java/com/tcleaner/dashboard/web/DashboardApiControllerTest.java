@@ -98,7 +98,7 @@ class DashboardApiControllerTest {
     @Test
     @DisplayName("/me для USER: role=USER, botUserId=1")
     void meUser() throws Exception {
-        mockMvc.perform(get("/dashboard/api/me").with(user(USER_1)))
+        mockMvc.perform(get("/dashboard/api/me").with(DashboardTestUsers.controllerPrincipal(USER_1)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.role").value("USER"))
                 .andExpect(jsonPath("$.botUserId").value(1));
@@ -139,7 +139,7 @@ class DashboardApiControllerTest {
                         .param("period", "custom")
                         .param("from", "2026-04-08")
                         .param("to", "2026-04-15")
-                        .with(user(USER_1)))
+                        .with(DashboardTestUsers.controllerPrincipal(USER_1)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.totalExports").value(2));
     }
@@ -152,7 +152,7 @@ class DashboardApiControllerTest {
                         .param("from", "2026-04-08")
                         .param("to", "2026-04-15")
                         .param("userId", "2")
-                        .with(user(USER_1)))
+                        .with(DashboardTestUsers.controllerPrincipal(USER_1)))
                 .andExpect(status().isForbidden());
     }
 
@@ -201,7 +201,7 @@ class DashboardApiControllerTest {
     @Test
     @DisplayName("USER_1: /stats/user/1 — свои данные, 200")
     void userDetailUserOwn() throws Exception {
-        mockMvc.perform(get("/dashboard/api/stats/user/1").with(user(USER_1)))
+        mockMvc.perform(get("/dashboard/api/stats/user/1").with(DashboardTestUsers.controllerPrincipal(USER_1)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.username").value("alice"));
     }
@@ -209,7 +209,7 @@ class DashboardApiControllerTest {
     @Test
     @DisplayName("USER_1: /stats/user/2 — чужие данные, 403")
     void userDetailUserForbidden() throws Exception {
-        mockMvc.perform(get("/dashboard/api/stats/user/2").with(user(USER_1)))
+        mockMvc.perform(get("/dashboard/api/stats/user/2").with(DashboardTestUsers.controllerPrincipal(USER_1)))
                 .andExpect(status().isForbidden());
     }
 
@@ -360,7 +360,7 @@ class DashboardApiControllerTest {
     @Test
     @DisplayName("USER_1: /stats/recent — только свои 2 записи")
     void eventsUserOnlyOwn() throws Exception {
-        mockMvc.perform(get("/dashboard/api/stats/recent").with(user(USER_1)))
+        mockMvc.perform(get("/dashboard/api/stats/recent").with(DashboardTestUsers.controllerPrincipal(USER_1)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$", org.hamcrest.Matchers.hasSize(2)));
     }
@@ -370,7 +370,7 @@ class DashboardApiControllerTest {
     void eventsUserForbidden() throws Exception {
         mockMvc.perform(get("/dashboard/api/stats/recent")
                         .param("userId", "2")
-                        .with(user(USER_1)))
+                        .with(DashboardTestUsers.controllerPrincipal(USER_1)))
                 .andExpect(status().isForbidden());
     }
 

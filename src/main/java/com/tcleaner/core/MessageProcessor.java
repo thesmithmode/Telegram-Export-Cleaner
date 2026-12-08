@@ -26,6 +26,10 @@ public class MessageProcessor {
     }
 
     public String processMessage(JsonNode message) {
+        return processMessage(message, false);
+    }
+
+    public String processMessage(JsonNode message, boolean preserveLinks) {
         if (message == null) {
             return null;
         }
@@ -50,6 +54,10 @@ public class MessageProcessor {
             return null;
         }
 
+        JsonNode rendered = message.path("rendered_text");
+        if (preserveLinks && rendered.isTextual() && !rendered.asText().isBlank()) {
+            text = rendered.asText();
+        }
         text = MessageFormatter.normalizeNewlines(text);
         return MessageFormatter.format(date, text);
     }

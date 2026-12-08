@@ -35,12 +35,13 @@ public class SubscriptionService {
     @Transactional
     public ChatSubscription create(long botUserId, long chatRefId, int periodHours,
                                    String desiredTimeMsk, Instant sinceDate) {
-        if (!ALLOWED_PERIODS.contains(periodHours)) {
-            throw new IllegalArgumentException("period_hours must be 24/48/72/168");
-        }
-        if (desiredTimeMsk == null || !TIME_PATTERN.matcher(desiredTimeMsk).matches()) {
-            throw new IllegalArgumentException("desired_time_msk must be HH:MM");
-        }
+        return create(botUserId, chatRefId, periodHours, desiredTimeMsk, sinceDate, false);
+    }
+
+    @Transactional
+    public ChatSubscription create(long botUserId, long chatRefId, int periodHours,
+                                   String desiredTimeMsk, Instant sinceDate, boolean preserveLinks) {
+        validateSchedule(periodHours, desiredTimeMsk);
         Instant now = Instant.now();
         if (sinceDate == null) {
             sinceDate = now;
@@ -54,14 +55,16 @@ public class SubscriptionService {
         if (repository.findByBotUserIdAndStatus(botUserId, SubscriptionStatus.ACTIVE).isPresent()) {
             throw new IllegalStateException("user already has an active subscription");
         }
-        // PAUSED-подписка auto-архивируется при создании новой: пользователь хочет
-        // сменить чат, не удаляя паузу вручную. ACTIVE не архивируем — это деструктивно.
-        repository.findByBotUserIdAndStatus(botUserId, SubscriptionStatus.PAUSED).ifPresent(paused -> {
+        // A single paused subscription is the implicit replacement. With several, none
+        // is implied, so leave all of them available for explicit management in the bot.
+        var pausedSubscriptions = repository.findAllByBotUserIdAndStatus(botUserId, SubscriptionStatus.PAUSED);
+        if (pausedSubscriptions.size() == 1) {
+            var paused = pausedSubscriptions.getFirst();
             paused.setStatus(SubscriptionStatus.ARCHIVED);
             paused.setUpdatedAt(Instant.now());
             repository.save(paused);
             log.info("Auto-archived paused subscription {} for botUserId={} on new create", paused.getId(), botUserId);
-        });
+        }
 
         ChatSubscription subscription = ChatSubscription.builder()
                 .botUserId(botUserId)
@@ -69,6 +72,7 @@ public class SubscriptionService {
                 .periodHours(periodHours)
                 .desiredTimeMsk(desiredTimeMsk)
                 .sinceDate(sinceDate)
+                .preserveLinks(preserveLinks)
                 .status(SubscriptionStatus.ACTIVE)
                 .consecutiveFailures(0)
                 .lastConfirmAt(now)
@@ -84,6 +88,39 @@ public class SubscriptionService {
         log.info("Subscription created: id={} botUserId={} chatRefId={} period={}",
                 saved.getId(), botUserId, chatRefId, periodHours);
         return saved;
+    }
+
+    @Transactional(readOnly = true)
+    public Optional<ChatSubscription> findOwned(long botUserId, long id) {
+        return repository.findById(id).filter(subscription -> subscription.getBotUserId() == botUserId);
+    }
+
+    @Transactional
+    public ChatSubscription updateSchedule(long botUserId, long id, int periodHours, String desiredTimeMsk) {
+        ChatSubscription subscription = findOwned(botUserId, id).orElseThrow();
+        validateSchedule(periodHours, desiredTimeMsk);
+        subscription.setPeriodHours(periodHours);
+        subscription.setDesiredTimeMsk(desiredTimeMsk);
+        subscription.setUpdatedAt(Instant.now());
+        return repository.save(subscription);
+    }
+
+    @Transactional
+    public ChatSubscription updateLinks(long botUserId, long id, boolean preserveLinks) {
+        ChatSubscription subscription = findOwned(botUserId, id)
+                .filter(row -> row.getStatus() != SubscriptionStatus.ARCHIVED)
+                .orElseThrow();
+        subscription.setPreserveLinks(preserveLinks);
+        return repository.save(subscription);
+    }
+
+    private static void validateSchedule(int periodHours, String desiredTimeMsk) {
+        if (!ALLOWED_PERIODS.contains(periodHours)) {
+            throw new IllegalArgumentException("period_hours must be 24/48/72/168");
+        }
+        if (desiredTimeMsk == null || !TIME_PATTERN.matcher(desiredTimeMsk).matches()) {
+            throw new IllegalArgumentException("desired_time_msk must be HH:MM");
+        }
     }
 
     @Transactional

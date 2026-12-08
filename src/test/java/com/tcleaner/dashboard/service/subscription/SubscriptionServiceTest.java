@@ -8,6 +8,7 @@ import com.tcleaner.dashboard.domain.SubscriptionStatus;
 import com.tcleaner.dashboard.repository.BotUserRepository;
 import com.tcleaner.dashboard.repository.ChatRepository;
 import com.tcleaner.dashboard.repository.ChatSubscriptionRepository;
+import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -40,6 +41,9 @@ class SubscriptionServiceTest {
 
     @Autowired
     private ChatRepository chatRepo;
+
+    @Autowired
+    private BotUserUpserter botUsers;
 
     @MockitoBean
     private TelegramExporter mockExporter;
@@ -98,6 +102,28 @@ class SubscriptionServiceTest {
         assertThat(sub.getLastConfirmAt()).isBetween(before, after);
         assertThat(sub.getCreatedAt()).isBetween(before, after);
         assertThat(sub.getUpdatedAt()).isBetween(before, after);
+    }
+
+    @Test
+    void updatingSubscriptionLinksDoesNotChangeTheManualSettingOrSchedule() {
+        botUsers.setPreserveLinks(BOT_USER_ID, true);
+        ChatSubscription subscription = subscriptionService.create(BOT_USER_ID, chatRefId, 72, "09:27", null);
+        assertThat(subscription.isPreserveLinks()).isFalse();
+        assertThatThrownBy(() -> subscriptionService.updateLinks(123L, subscription.getId(), true))
+                .isInstanceOf(java.util.NoSuchElementException.class);
+
+        subscriptionService.updateLinks(BOT_USER_ID, subscription.getId(), true);
+        botUsers.setPreserveLinks(BOT_USER_ID, false);
+
+        var stored = subscriptionService.findById(subscription.getId()).orElseThrow();
+        assertThat(stored.isPreserveLinks()).isTrue();
+        assertThat(stored.getPeriodHours()).isEqualTo(72);
+        assertThat(stored.getDesiredTimeMsk()).isEqualTo("09:27");
+        assertThat(botUsers.preservesLinks(BOT_USER_ID)).isFalse();
+
+        subscriptionService.archive(subscription.getId());
+        assertThatThrownBy(() -> subscriptionService.updateLinks(BOT_USER_ID, subscription.getId(), false))
+                .isInstanceOf(java.util.NoSuchElementException.class);
     }
 
     // ─── Happy path: pause ─────────────────────────────────────────────────────
@@ -386,6 +412,23 @@ class SubscriptionServiceTest {
         assertThat(reloadedOld.getStatus()).isEqualTo(SubscriptionStatus.ARCHIVED);
     }
 
+    @Test
+    void createWithMultiplePausedSubscriptionsPreservesBoth() {
+        var active = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null);
+        Instant now = Instant.now();
+        var paused = subscriptionRepo.save(ChatSubscription.builder()
+                .botUserId(BOT_USER_ID).chatRefId(chatRefId).periodHours(48).desiredTimeMsk("10:00")
+                .sinceDate(now).status(SubscriptionStatus.PAUSED).lastConfirmAt(now)
+                .createdAt(now).updatedAt(now).build());
+        subscriptionService.pause(active.getId());
+
+        var created = subscriptionService.create(BOT_USER_ID, chatRefId, 72, "11:00", null);
+
+        assertThat(created.getStatus()).isEqualTo(SubscriptionStatus.ACTIVE);
+        assertThat(subscriptionRepo.findAllByBotUserIdAndStatus(BOT_USER_ID, SubscriptionStatus.PAUSED))
+                .extracting(ChatSubscription::getId).containsExactlyInAnyOrder(active.getId(), paused.getId());
+    }
+
     // ─── Validation: resume ARCHIVED ──────────────────────────────────────────
 
     @Test
@@ -441,5 +484,24 @@ class SubscriptionServiceTest {
         assertThatThrownBy(() -> subscriptionService.resume(savedSecond.getId()))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("active subscription");
+    }
+
+    @Test
+    void missingClockTimeIsRejectedAndResumingAnActiveSubscriptionIsIdempotent() {
+        assertThatThrownBy(() -> subscriptionService.create(BOT_USER_ID, chatRefId, 24, null, null))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("desired_time_msk");
+        var active = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null);
+        var resumed = subscriptionService.resume(active.getId());
+        assertThat(resumed.getStatus()).isEqualTo(SubscriptionStatus.ACTIVE);
+        assertThat(resumed.getUpdatedAt()).isEqualTo(active.getUpdatedAt());
+    }
+
+    @Test
+    void workerOutcomeForADeletedSubscriptionIsSafeToAcknowledge() {
+        var sub = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null);
+        subscriptionService.delete(sub.getId());
+        assertThat(subscriptionService.recordSuccess(sub.getId())).isNull();
+        assertThat(subscriptionService.recordFailure(sub.getId())).isNull();
+        assertThat(subscriptionRepo.findById(sub.getId())).isEmpty();
     }
 }

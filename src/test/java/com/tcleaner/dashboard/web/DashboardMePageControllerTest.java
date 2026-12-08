@@ -12,7 +12,6 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 
 import static org.hamcrest.Matchers.containsString;
-import static org.hamcrest.Matchers.not;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
@@ -38,20 +37,15 @@ class DashboardMePageControllerTest {
     private static final DashboardUserDetails ADMIN = DashboardTestUsers.admin();
 
     @Test
-    @DisplayName("USER → 200, заголовок My Dashboard, нет ссылок на admin-страницы")
-    void userSeesMyDashboard() throws Exception {
+    void userCannotOpenMyDashboard() throws Exception {
         mockMvc.perform(get("/dashboard/me").with(user(USER)))
-                .andExpect(status().isOk())
-                .andExpect(content().string(containsString("user-detail")))
-                .andExpect(content().string(containsString("data-has-bot-user-id=\"true\"")))
-                .andExpect(content().string(containsString("/dashboard/js/pages/me.js")))
-                .andExpect(content().string(not(containsString("/dashboard/users"))));
+                .andExpect(status().isForbidden());
     }
 
     @Test
     @DisplayName("USER без botUserId → 200 + empty-state баннер")
     void unboundUserSeesEmptyState() throws Exception {
-        mockMvc.perform(get("/dashboard/me").with(user(UNBOUND)))
+        mockMvc.perform(get("/dashboard/me").with(DashboardTestUsers.controllerPrincipal(UNBOUND)))
                 .andExpect(status().isOk())
                 .andExpect(content().string(containsString("empty-state")))
                 .andExpect(content().string(containsString("data-has-bot-user-id=\"false\"")));

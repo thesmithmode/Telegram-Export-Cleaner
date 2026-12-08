@@ -1,6 +1,8 @@
 package com.tcleaner.bot;
 
+import com.tcleaner.ai.AiVault;
 import com.tcleaner.core.BotLanguage;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKeyboardButton;
@@ -8,6 +10,7 @@ import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKe
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.BooleanSupplier;
 
 /**
  * Билдеры InlineKeyboardMarkup для Telegram-бота. Выделено из ExportBot
@@ -17,10 +20,25 @@ import java.util.List;
 @Component
 public class BotKeyboards {
 
+    static final String SETTINGS_LINKS_ENABLE = "settings:links:on";
+    static final String SETTINGS_LINKS_DISABLE = "settings:links:off";
+    static final String SETTINGS_BACK = "settings:back";
+
     private final BotI18n i18n;
+    private final BooleanSupplier aiEnabled;
 
     public BotKeyboards(BotI18n i18n) {
+        this(i18n, () -> false);
+    }
+
+    @Autowired
+    public BotKeyboards(BotI18n i18n, AiVault vault) {
+        this(i18n, vault::enabled);
+    }
+
+    private BotKeyboards(BotI18n i18n, BooleanSupplier aiEnabled) {
         this.i18n = i18n;
+        this.aiEnabled = aiEnabled;
     }
 
     public InlineKeyboardMarkup dateChoiceKeyboard(BotLanguage lang) {
@@ -51,15 +69,24 @@ public class BotKeyboards {
                 .build();
     }
 
-    public InlineKeyboardMarkup settingsKeyboard(BotLanguage lang) {
-        return InlineKeyboardMarkup.builder()
+    public InlineKeyboardMarkup settingsKeyboard(BotLanguage lang, boolean preserveLinks) {
+        var markup = InlineKeyboardMarkup.builder()
+                .keyboardRow(new InlineKeyboardRow(button(lang,
+                        preserveLinks ? "bot.settings.links_on" : "bot.settings.links_off",
+                        preserveLinks ? SETTINGS_LINKS_DISABLE : SETTINGS_LINKS_ENABLE)))
                 .keyboardRow(new InlineKeyboardRow(
-                        button(lang, "bot.settings.change_language", ExportBot.CB_SETTINGS_LANGUAGE)))
-                .build();
+                        button(lang, "bot.settings.change_language", ExportBot.CB_SETTINGS_LANGUAGE)));
+        if (aiEnabled.getAsBoolean()) {
+            markup.keyboardRow(new InlineKeyboardRow(button(lang, "bot.ai.add", "ai:add")))
+                    .keyboardRow(new InlineKeyboardRow(button(lang, "bot.ai.keys_title", "ai:keys")));
+        }
+        return markup.keyboardRow(new InlineKeyboardRow(
+                button(lang, "bot.button.back", SETTINGS_BACK))).build();
     }
 
     public InlineKeyboardMarkup mainMenuKeyboard(BotLanguage lang) {
         return InlineKeyboardMarkup.builder()
+                .keyboardRow(new InlineKeyboardRow(button(lang, "bot.subui.open", BotSubscriptionCommands.OPEN)))
                 .keyboardRow(new InlineKeyboardRow(
                         button(lang, "bot.settings.title", ExportBot.CB_SETTINGS_OPEN)))
                 .build();

@@ -5,3 +5,9 @@ databaseChangeLog:
   - include:
       file: feedback-moderation.sql
       relativeToChangelogFile: true
+  - include:
+      file: ai-analysis.sql
+      relativeToChangelogFile: true
+  - include:
+      file: export-links.sql
+      relativeToChangelogFile: true

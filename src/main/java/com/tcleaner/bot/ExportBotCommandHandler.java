@@ -1,6 +1,8 @@
 package com.tcleaner.bot;
 
 import com.tcleaner.core.BotLanguage;
+import com.tcleaner.dashboard.dto.FeedbackRequest;
+import com.tcleaner.dashboard.service.FeedbackService;
 import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -35,6 +37,8 @@ public class ExportBotCommandHandler {
     private final BotUserUpserter userUpserter;
     private final QueueDisplayBuilder queueDisplayBuilder;
     private final ChatEligibilityService chatEligibilityService;
+    @Autowired
+    private FeedbackService feedback;
 
     public ExportBotCommandHandler(
             ExportJobProducer jobProducer,
@@ -70,20 +74,35 @@ public class ExportBotCommandHandler {
         this.chatEligibilityService = chatEligibilityService;
     }
 
-    public void handleMessageText(long chatId, long userId, String text) {
+    void handleMessageText(long chatId, long userId, String text, BotWorkAdmission admission) {
         if (text.startsWith("/start")) {
             getSession(userId).reset();
             handleStart(chatId, userId);
-        } else if (text.startsWith("/cancel")) {
-            handleCancel(chatId, userId);
         } else if (text.startsWith("/settings")) {
             handleSettings(chatId, userId);
+        } else if (text.matches("(?s)^/feedback(?:\\s.*)?$")) {
+            handleFeedback(chatId, userId, text.substring("/feedback".length()).strip());
         } else {
-            handleTextInput(chatId, userId, text);
+            handleTextInput(chatId, userId, text, admission);
         }
     }
 
-    public void startExport(long chatId, long userId, int editMessageId) {
+    private void handleFeedback(long chatId, long userId, String message) {
+        BotLanguage lang = resolveLanguage(userId);
+        if (message.isEmpty() || message.length() > FeedbackRequest.MAX_LENGTH) {
+            messenger.send(chatId, i18n.msg(lang, "bot.feedback.usage"));
+            return;
+        }
+        String result = switch (feedback.submit(userId, message)) {
+            case SENT -> "sent";
+            case RATE_LIMITED -> "rate_limited";
+            case SEND_FAILED -> "failed";
+            case BLOCKED, FORBIDDEN -> "blocked";
+        };
+        messenger.send(chatId, i18n.msg(lang, "bot.feedback." + result));
+    }
+
+    void startExport(long chatId, long userId, int editMessageId, BotWorkAdmission admission) {
         BotLanguage lang = resolveLanguage(userId);
         UserSession session = getSession(userId);
 
@@ -102,8 +121,11 @@ public class ExportBotCommandHandler {
         String taskId;
         String cancelButtonText = i18n.msg(lang, "bot.button.cancel_export");
         try {
-            taskId = jobProducer.enqueue(userId, chatId, targetIdentifier,
-                    session.getTopicId(), session.getFromDate(), session.getToDate(), cancelButtonText);
+            taskId = admission.start(() -> jobProducer.enqueue(userId, chatId, targetIdentifier,
+                    session.getTopicId(), session.getFromDate(), session.getToDate(), cancelButtonText));
+            if (taskId == null) {
+                return;
+            }
         } catch (IllegalStateException ex) {
             log.warn("Попытка дублирующего экспорта от пользователя {}: {}", userId, ex.getMessage());
             messenger.send(chatId, i18n.msg(lang, "bot.error.active_export_exists"));
@@ -156,12 +178,12 @@ public class ExportBotCommandHandler {
         session.reset();
     }
 
-    public void startQuickRangeExport(long chatId, long userId, int messageId, int days) {
+    void startQuickRangeExport(long chatId, long userId, int messageId, int days, BotWorkAdmission admission) {
         UserSession session = getSession(userId);
         LocalDate from = LocalDate.now().minusDays(days - 1L);
         session.setFromDate(from.atStartOfDay().format(DateTimeFormatter.ISO_LOCAL_DATE_TIME));
         session.setToDate(null);
-        startExport(chatId, userId, messageId);
+        startExport(chatId, userId, messageId, admission);
     }
 
     public boolean checkActiveExportAndNotify(long chatId, long userId, BotLanguage lang) {
@@ -189,68 +211,77 @@ public class ExportBotCommandHandler {
                 keyboards.mainMenuKeyboard(stored));
     }
 
-    private void handleCancel(long chatId, long userId) {
-        BotLanguage lang = resolveLanguage(userId);
-        String activeTaskId = jobProducer.getActiveExport(userId);
-        if (activeTaskId == null) {
-            messenger.send(chatId, i18n.msg(lang, "bot.cancel.no_active"));
+    record ExportCancellation(String taskId, ExportJobProducer.CancelRequestResult result) {
+    }
+
+    ExportCancellation cancelCurrentExport(long owner) {
+        String taskId = jobProducer.currentExportReservation(owner);
+        if (taskId == null) {
+            return null;
+        }
+        var result = jobProducer.requestCancelIfCurrent(owner, taskId);
+        if (result.accepted()) {
+            jobProducer.completeCancelRequest(owner, taskId, result, false);
+        }
+        return new ExportCancellation(taskId, result);
+    }
+
+    void resetCancelledSession(long owner) {
+        sessionRegistry.resetExisting(owner);
+    }
+
+    void notifyCancellationUnavailable(long owner) {
+        messenger.send(owner, i18n.msg(resolveLanguage(owner), "bot.error.internal"));
+    }
+
+    void notifyExportCancellation(long owner, ExportCancellation cancellation, boolean silentWhenNoExport) {
+        if (cancellation == null && silentWhenNoExport) {
             return;
         }
-        ExportJobProducer.QueueMessageRef message = jobProducer.getQueueMessageRef(activeTaskId);
-        ExportJobProducer.CancelRequestResult cancelResult =
-                jobProducer.requestCancelIfCurrent(userId, activeTaskId);
-        int[] fallbackMessageRef = {0};
-        boolean[] queueMessageRefStored = {message != null};
-        messenger.withTaskMessageLock(activeTaskId, () -> {
-            boolean alreadyCancelled = cancelResult.accepted() && jobProducer.isJobCancelled(activeTaskId);
-            String responseText = alreadyCancelled
-                    ? i18n.msg(lang, "bot.cancel.ok", activeTaskId)
-                    : switch (cancelResult.status()) {
-                        case REQUESTED -> i18n.msg(lang, "bot.cancel.requested", activeTaskId);
-                        case TOO_LATE -> i18n.msg(lang, "bot.cancel.too_late");
-                        case NOT_ACTIVE -> i18n.msg(lang, "bot.cancel.no_active");
-                    };
+        BotLanguage lang = resolveLanguage(owner);
+        if (cancellation == null) {
+            messenger.send(owner, i18n.msg(lang, "bot.cancel.no_active"));
+            return;
+        }
+        String taskId = cancellation.taskId();
+        var result = cancellation.result();
+        messenger.withTaskMessageLock(taskId, () -> {
+            boolean cancelled = result.accepted() && jobProducer.isJobCancelled(taskId);
+            String text = cancelled ? i18n.msg(lang, "bot.cancel.ok", taskId) : switch (result.status()) {
+                case REQUESTED -> i18n.msg(lang, "bot.cancel.requested", taskId);
+                case TOO_LATE -> i18n.msg(lang, "bot.cancel.too_late");
+                case NOT_ACTIVE -> i18n.msg(lang, "bot.cancel.no_active");
+            };
+            var message = jobProducer.getQueueMessageRef(taskId);
             if (message != null) {
-                messenger.editMessageWithoutKeyboard(message.chatId(), message.messageId(), responseText);
+                messenger.editMessageWithoutKeyboard(message.chatId(), message.messageId(), text);
             } else {
-                fallbackMessageRef[0] = messenger.sendGetId(chatId, responseText);
-                if (fallbackMessageRef[0] > 0) {
-                    queueMessageRefStored[0] = jobProducer.storeQueueMsgId(
-                            activeTaskId, chatId, fallbackMessageRef[0]);
+                int fallback = messenger.sendGetId(owner, text);
+                if (result.accepted() && fallback > 0) {
+                    // The initial send owns a pending reference, even if it finishes after cancellation.
+                    if (jobProducer.isQueueMessageRefFinal(taskId) && jobProducer.getQueueMessageRef(taskId) == null) {
+                        jobProducer.storeQueueMsgId(taskId, owner, fallback);
+                    }
+                    if (!cancelled && jobProducer.isJobCancelled(taskId)) {
+                        messenger.editMessageWithoutKeyboard(owner, fallback, i18n.msg(lang, "bot.cancel.ok", taskId));
+                    }
                 }
             }
         });
-        int fallbackMessageId = fallbackMessageRef[0];
-        if (!cancelResult.accepted()) {
-            return;
-        }
-
-        jobProducer.completeCancelRequest(userId, activeTaskId, cancelResult, !queueMessageRefStored[0]);
-        if (jobProducer.isJobCancelled(activeTaskId)) {
-            String cancelledText = i18n.msg(lang, "bot.cancel.ok", activeTaskId);
-            messenger.withTaskMessageLock(activeTaskId, () -> {
-                if (message != null) {
-                    messenger.editMessageWithoutKeyboard(message.chatId(), message.messageId(), cancelledText);
-                } else if (fallbackMessageId > 0) {
-                    messenger.editMessageWithoutKeyboard(chatId, fallbackMessageId, cancelledText);
-                }
-            });
-        }
-        getSession(userId).reset();
     }
 
     private void handleSettings(long chatId, long userId) {
         BotLanguage lang = resolveLanguage(userId);
         messenger.sendWithKeyboard(chatId,
                 i18n.msg(lang, "bot.settings.title"),
-                keyboards.settingsKeyboard(lang));
+                keyboards.settingsKeyboard(lang, userUpserter.preservesLinks(userId)));
     }
 
-    private void handleTextInput(long chatId, long userId, String text) {
+    private void handleTextInput(long chatId, long userId, String text, BotWorkAdmission admission) {
         UserSession session = getSession(userId);
         switch (session.getState()) {
             case AWAITING_FROM_DATE -> handleFromDateInput(chatId, userId, text);
-            case AWAITING_TO_DATE -> handleToDateInput(chatId, userId, text);
+            case AWAITING_TO_DATE -> handleToDateInput(chatId, userId, text, admission);
             default -> handleChatIdentifier(chatId, userId, text);
         }
     }
@@ -293,7 +324,7 @@ public class ExportBotCommandHandler {
                 keyboards.dateChoiceKeyboard(lang));
     }
 
-    private static boolean isExportableChat(ChatFullInfo chatInfo) {
+    static boolean isExportableChat(ChatFullInfo chatInfo) {
         if (chatInfo.getType() == null) {
             return false;
         }
@@ -331,7 +362,7 @@ public class ExportBotCommandHandler {
                 keyboards.toDateKeyboard(lang));
     }
 
-    private void handleToDateInput(long chatId, long userId, String text) {
+    private void handleToDateInput(long chatId, long userId, String text, BotWorkAdmission admission) {
         BotLanguage lang = resolveLanguage(userId);
         LocalDate date = BotInputParser.parseDate(text);
         if (date == null) {
@@ -339,7 +370,7 @@ public class ExportBotCommandHandler {
             return;
         }
         getSession(userId).setToDate(date.atTime(END_OF_DAY).toString());
-        startExport(chatId, userId, 0);
+        startExport(chatId, userId, 0, admission);
     }
 
     private BotLanguage resolveLanguage(long userId) {

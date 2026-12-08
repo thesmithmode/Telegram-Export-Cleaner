@@ -46,6 +46,27 @@ class TelegramExporterStreamingTest {
         exporter = new TelegramExporter(mapper, new MessageProcessor());
     }
 
+    @Test
+    void workerLinkModeRendersAfterFilteringVisibleText() throws IOException {
+        Path input = Files.writeString(tempDir.resolve("links.json"), """
+                {"messages":[{"date":"2026-04-04T10:00:00","text":"read the guide",
+                  "rendered_text":"read the [guide](https://example.com/hidden)"}]}
+                """);
+        var linked = new StringWriter();
+        var plain = new StringWriter();
+        var hiddenMatch = new StringWriter();
+
+        exporter.processFileStreaming(input, MessageFilter.fromParameters((LocalDate) null, null, "guide", "hidden"),
+                linked, true);
+        exporter.processFileStreaming(input, plain);
+        exporter.processFileStreaming(input, MessageFilter.fromParameters((LocalDate) null, null, "hidden", null),
+                hiddenMatch, true);
+
+        assertThat(linked.toString()).isEqualTo("20260404 read the [guide](https://example.com/hidden)\n");
+        assertThat(plain.toString()).isEqualTo("20260404 read the guide\n");
+        assertThat(hiddenMatch.toString()).isEmpty();
+    }
+
     // ─── Корректность результата ──────────────────────────────────────────────
 
     @Nested

@@ -1,0 +1,302 @@
+package com.tcleaner.bot;
+
+import com.tcleaner.core.BotLanguage;
+import com.tcleaner.dashboard.domain.Chat;
+import com.tcleaner.dashboard.domain.ChatSubscription;
+import com.tcleaner.dashboard.domain.SubscriptionStatus;
+import com.tcleaner.dashboard.repository.ChatRepository;
+import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
+import com.tcleaner.dashboard.service.ingestion.ChatUpserter;
+import com.tcleaner.dashboard.service.subscription.SubscriptionService;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
+import org.telegram.telegrambots.meta.api.objects.CallbackQuery;
+import org.telegram.telegrambots.meta.api.objects.User;
+import org.telegram.telegrambots.meta.api.objects.chat.ChatFullInfo;
+import org.telegram.telegrambots.meta.api.objects.message.Message;
+import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
+import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKeyboardButton;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+class BotSubscriptionNavigationTest {
+    private static final long OWNER = 41L;
+    private static final int MENU_MESSAGE = 101;
+    private static final int REPLY_MESSAGE = 102;
+
+    private final SubscriptionService subscriptions = mock(SubscriptionService.class);
+    private final ChatUpserter chats = mock(ChatUpserter.class);
+    private final ChatRepository chatRepository = mock(ChatRepository.class);
+    private final BotUserUpserter users = mock(BotUserUpserter.class);
+    private final BotMessenger messenger = mock(BotMessenger.class);
+    private final BotI18n i18n = new BotI18n(new BotI18nConfig().botMessageSource());
+    private final BotSubscriptionCommands commands = new BotSubscriptionCommands(subscriptions, chats,
+            chatRepository, users, new ChatEligibilityService(), messenger, i18n, new BotKeyboards(i18n));
+    private final User owner = User.builder().id(OWNER).firstName("Test").isBot(false).build();
+    private InlineKeyboardMarkup markup;
+    private String text;
+
+    @BeforeEach
+    void configureTelegram() {
+        when(users.resolveLanguage(OWNER)).thenReturn(BotLanguage.RU);
+        when(messenger.tryEditMessage(anyLong(), anyInt(), anyString(), any())).thenAnswer(invocation -> {
+            text = invocation.getArgument(2);
+            markup = invocation.getArgument(3);
+            return true;
+        });
+        when(messenger.sendWithKeyboardGetId(anyLong(), anyString(), any())).thenAnswer(invocation -> {
+            text = invocation.getArgument(1);
+            markup = invocation.getArgument(2);
+            return MENU_MESSAGE;
+        });
+        when(messenger.askSensitiveReply(anyLong(), anyString())).thenReturn(REPLY_MESSAGE);
+        doAnswer(invocation -> {
+            text = invocation.getArgument(2);
+            markup = invocation.getArgument(3);
+            return null;
+        }).when(messenger).editMessage(anyLong(), anyInt(), anyString(), any());
+    }
+
+    @Test
+    void replacingPausedSubscriptionExplainsWhatWillHappenAndCanBeCancelled() {
+        var paused = saved(SubscriptionStatus.PAUSED);
+        when(subscriptions.listForUser(OWNER)).thenReturn(List.of(paused));
+        when(subscriptions.findOwned(OWNER, paused.getId())).thenReturn(Optional.of(paused));
+        when(chatRepository.findById(paused.getChatRefId())).thenReturn(Optional.of(
+                Chat.builder().chatIdRaw("https://t.me/older_chat").build()));
+        when(chats.upsert(anyString(), anyString(), any(), any(), any()))
+                .thenReturn(Chat.builder().id(90L).build());
+
+        push(BotSubscriptionCommands.OPEN);
+        assertThat(labels()).containsExactly("⏸ @older_chat", "➕ Создать подписку", "◀️ Назад");
+        click("➕ Создать подписку");
+        assertThat(commands.handle(reply("@channel_new", OWNER, REPLY_MESSAGE))).isTrue();
+        click("Каждый день");
+        click("09:00");
+        click("◀️ Назад");
+        click("10:00");
+        click("00–09");
+        click("10:05");
+        click("🔗 Сохранять ссылки");
+        assertThat(text).contains("10:05 МСК", "Подписка на паузе будет архивирована.");
+
+        click("❌ Отмена");
+        click("⏸ @older_chat");
+        click("🕒 Изменить расписание");
+        click("◀️ Назад");
+        assertThat(text).contains("Подписка на паузе");
+        click("🔗 Изменить сохранение ссылок");
+        click("◀️ Назад");
+        click("🗑 Удалить");
+        click("❌ Отмена");
+        click("◀️ Назад");
+        click("◀️ Назад");
+
+        assertThat(labels()).containsExactly("📅 Подписки", "⚙️ Настройки");
+        verify(subscriptions, never()).create(anyLong(), anyLong(), anyInt(), anyString(), any(), anyBoolean());
+        verify(subscriptions, never()).delete(anyLong());
+    }
+
+    @Test
+    void aStatusChangeBetweenShowingAndClickingTheCardDoesNotRepeatTheOldAction() {
+        var active = saved(SubscriptionStatus.ACTIVE);
+        when(subscriptions.listForUser(OWNER)).thenReturn(List.of(active));
+        when(subscriptions.findOwned(OWNER, active.getId()))
+                .thenReturn(Optional.of(active), Optional.of(saved(SubscriptionStatus.PAUSED)));
+        when(chatRepository.findById(active.getChatRefId())).thenReturn(Optional.of(
+                Chat.builder().chatIdRaw("@older_chat").build()));
+
+        push(BotSubscriptionCommands.OPEN);
+        assertThat(labels()).containsExactly("🟢 @older_chat", "◀️ Назад");
+        click("🟢 @older_chat");
+        click("⏸ На паузу");
+
+        assertThat(labels()).contains("▶️ Возобновить").doesNotContain("⏸ На паузу");
+        verify(subscriptions, never()).pause(anyLong());
+    }
+
+    @Test
+    void retryingAChannelRequiresTheRightReplyAndAnExportableTarget() {
+        when(messenger.getChatInfo("@private_chat")).thenReturn(
+                ChatFullInfo.builder().id(-100L).type("private").build());
+        when(chats.upsert(anyString(), anyString(), any(), any(), any()))
+                .thenReturn(Chat.builder().id(90L).build());
+
+        assertThat(commands.handle(message("/subscribe", OWNER))).isTrue();
+        assertThat(commands.handle(reply("@ordinary_export", OWNER + 1, REPLY_MESSAGE))).isFalse();
+        assertThat(commands.handle(reply("@ordinary_export", OWNER, REPLY_MESSAGE - 1))).isFalse();
+        assertThat(commands.handle(reply("@private_chat", OWNER, REPLY_MESSAGE))).isTrue();
+        assertThat(text).contains("Не удалось распознать публичный чат");
+        assertThat(commands.handle(reply("@correct_chat", OWNER, REPLY_MESSAGE))).isTrue();
+        click("Раз в неделю");
+        click("23:00");
+        click("50–59");
+        click("23:59");
+        click("📄 Без ссылок");
+        assertThat(text).contains("23:59 МСК", "без ссылок");
+    }
+
+    @Test
+    void onlyCurrentSubscriptionButtonsCanBeRoutedFromATelegramUpdate() {
+        assertThat(commands.handle(new Message())).isFalse();
+        Message noSender = message("a message", OWNER);
+        noSender.setFrom(null);
+        assertThat(commands.handle(noSender)).isFalse();
+
+        assertThat(commands.handleCallback(callback(null))).isFalse();
+        assertThat(commands.handleCallback(callback("settings:open"))).isFalse();
+        CallbackQuery noMessage = callback(BotSubscriptionCommands.OPEN);
+        noMessage.setMessage(null);
+        assertThat(commands.handleCallback(noMessage)).isTrue();
+        CallbackQuery noSenderCallback = callback(BotSubscriptionCommands.OPEN);
+        noSenderCallback.setFrom(null);
+        assertThat(commands.handleCallback(noSenderCallback)).isTrue();
+
+        push("subs:1:delete:yes");
+        verify(messenger).send(OWNER, "Этот экран подписки устарел. Откройте список подписок заново.");
+        verify(subscriptions, never()).delete(anyLong());
+    }
+
+    @Test
+    void invalidLegacySchedulesLeaveTheSubscriptionUnchanged() {
+        assertThat(commands.handle(message("/subscribe @channel_new 48", OWNER))).isTrue();
+        assertThat(commands.handle(message("/subscribe @channel_new 25 09:00", OWNER))).isTrue();
+        assertThat(commands.handle(message("/subscribe @channel_new 24 24:00", OWNER))).isTrue();
+        verify(messenger, times(3)).send(OWNER, i18n.msg(BotLanguage.RU, "bot.subscription.manage_usage"));
+        verify(subscriptions, never()).create(anyLong(), anyLong(), anyInt(), anyString(), any(), anyBoolean());
+    }
+
+    @Test
+    void legacyCreateBackShowsTheRightMinuteRange() {
+        when(chats.upsert(anyString(), anyString(), any(), any(), any()))
+                .thenReturn(Chat.builder().id(90L).build());
+
+        assertThat(commands.handle(message("/subscribe @channel_new 48 09:47", OWNER))).isTrue();
+        click("◀️ Назад");
+
+        assertThat(labels()).contains("09:40", "09:47", "09:49").doesNotContain("09:07");
+    }
+
+    @Test
+    void legacyEditBackShowsTheRightMinuteRange() {
+        var active = saved(SubscriptionStatus.ACTIVE);
+        when(subscriptions.findOwned(OWNER, active.getId())).thenReturn(Optional.of(active));
+
+        assertThat(commands.handle(message("/subscriptions edit 3 48 09:47", OWNER))).isTrue();
+        click("◀️ Назад");
+
+        assertThat(labels()).contains("09:40", "09:47", "09:49").doesNotContain("09:07");
+    }
+
+    @Test
+    void correctingALegacyCreateChannelKeepsTheSuppliedSchedule() {
+        when(chats.upsert(anyString(), anyString(), any(), any(), any()))
+                .thenReturn(Chat.builder().id(90L).build());
+
+        assertThat(commands.handle(message("/subscribe invalid 48 09:47", OWNER))).isTrue();
+        assertThat(commands.handle(reply("@channel_new", OWNER, REPLY_MESSAGE))).isTrue();
+        click("🔗 Сохранять ссылки");
+
+        assertThat(text).contains("09:47 МСК");
+    }
+
+    @Test
+    void listsPausedAndActiveWithoutOfferingAnotherSubscription() {
+        var paused = saved(SubscriptionStatus.PAUSED);
+        var active = com.tcleaner.dashboard.domain.ChatSubscription.builder()
+                .id(4L).chatRefId(9L).botUserId(OWNER)
+                .periodHours(24).desiredTimeMsk("10:00").status(SubscriptionStatus.ACTIVE).build();
+        when(subscriptions.listForUser(OWNER)).thenReturn(List.of(paused, active));
+
+        push(BotSubscriptionCommands.OPEN);
+
+        assertThat(labels()).containsExactly("⏸ 8", "🟢 9", "◀️ Назад");
+    }
+
+    @Test
+    void archivedSubscriptionsAreHiddenAndCannotBeOpenedFromAnOlderList() {
+        var archived = saved(SubscriptionStatus.ARCHIVED);
+        when(subscriptions.listForUser(OWNER)).thenReturn(List.of(archived), List.of(saved(SubscriptionStatus.ACTIVE)));
+        when(subscriptions.findOwned(OWNER, archived.getId())).thenReturn(Optional.of(archived));
+
+        push(BotSubscriptionCommands.OPEN);
+        assertThat(text).isEqualTo("У вас пока нет подписок.");
+        push(BotSubscriptionCommands.OPEN);
+        click("🟢 8");
+        verify(messenger).send(OWNER, "Подписка не найдена.");
+    }
+
+    @Test
+    void expiredChannelPromptsAndTheirButtonsCanNoLongerChangeTheDraft() {
+        assertThat(commands.handle(message("/subscribe", OWNER))).isTrue();
+        String cancelData = markup.getKeyboard().getFirst().getLast().getCallbackData();
+        Map<?, ?> flows = (Map<?, ?>) ReflectionTestUtils.getField(commands, "flows");
+        ReflectionTestUtils.setField(flows.get(OWNER), "updatedAt", Instant.now().minusSeconds(10_800));
+
+        assertThat(commands.handle(reply("@channel_new", OWNER, REPLY_MESSAGE))).isFalse();
+        push(cancelData);
+        verify(messenger).send(OWNER, "Этот экран подписки устарел. Откройте список подписок заново.");
+    }
+
+    private List<String> labels() {
+        return markup.getKeyboard().stream().flatMap(List::stream).map(InlineKeyboardButton::getText).toList();
+    }
+
+    private void click(String label) {
+        String data = markup.getKeyboard().stream().flatMap(List::stream)
+                .filter(key -> label.equals(key.getText())).findFirst().orElseThrow().getCallbackData();
+        push(data);
+    }
+
+    private void push(String data) {
+        assertThat(commands.handleCallback(callback(data))).isTrue();
+    }
+
+    private CallbackQuery callback(String data) {
+        CallbackQuery callback = new CallbackQuery();
+        callback.setId("test");
+        callback.setFrom(owner);
+        callback.setData(data);
+        callback.setMessage(message(null, OWNER));
+        return callback;
+    }
+
+    private Message reply(String value, long chatId, int replyId) {
+        Message message = message(value, chatId);
+        Message previous = new Message();
+        previous.setMessageId(replyId);
+        message.setReplyToMessage(previous);
+        return message;
+    }
+
+    private Message message(String value, long chatId) {
+        Message message = new Message();
+        message.setMessageId(MENU_MESSAGE);
+        message.setText(value);
+        message.setFrom(owner);
+        message.setChat(org.telegram.telegrambots.meta.api.objects.chat.Chat.builder().id(chatId).type("private").build());
+        return message;
+    }
+
+    private static ChatSubscription saved(SubscriptionStatus status) {
+        return ChatSubscription.builder().id(3L).chatRefId(8L).botUserId(OWNER)
+                .periodHours(24).desiredTimeMsk("09:00").status(status).build();
+    }
+}

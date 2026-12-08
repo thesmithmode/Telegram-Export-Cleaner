@@ -31,12 +31,10 @@ class DashboardAboutPageControllerTest {
     @MockitoBean private TelegramExporter mockExporter;
 
     @Test
-    @DisplayName("USER GET /dashboard/about → 200, шаблон about, donateTon в модели")
-    void userGetsPage() throws Exception {
+    @DisplayName("USER GET /dashboard/about → 403")
+    void userCannotReachPage() throws Exception {
         mvc.perform(get("/dashboard/about").with(user(USER_42)))
-                .andExpect(status().isOk())
-                .andExpect(view().name("dashboard/about"))
-                .andExpect(model().attribute("donateTon", "EQCtest-ton-address-1234567890"));
+                .andExpect(status().isForbidden());
     }
 
     @Test
@@ -44,7 +42,8 @@ class DashboardAboutPageControllerTest {
     void adminGetsPage() throws Exception {
         mvc.perform(get("/dashboard/about").with(user(ADMIN)))
                 .andExpect(status().isOk())
-                .andExpect(view().name("dashboard/about"));
+                .andExpect(view().name("dashboard/about"))
+                .andExpect(model().attribute("donateTon", "EQCtest-ton-address-1234567890"));
     }
 
     @Test

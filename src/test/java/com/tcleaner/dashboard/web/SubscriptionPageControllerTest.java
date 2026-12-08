@@ -42,7 +42,7 @@ class SubscriptionPageControllerTest {
     @Test
     @DisplayName("GET /dashboard/subscriptions (USER) → 200, title содержит Subscriptions")
     void userGetsSubscriptionsPage() throws Exception {
-        mockMvc.perform(get("/dashboard/subscriptions").with(user(USER)))
+        mockMvc.perform(get("/dashboard/subscriptions").with(DashboardTestUsers.controllerPrincipal(USER)))
                 .andExpect(status().isOk())
                 .andExpect(content().contentTypeCompatibleWith("text/html"))
                 .andExpect(view().name("dashboard/subscriptions"))
@@ -52,7 +52,7 @@ class SubscriptionPageControllerTest {
     @Test
     @DisplayName("GET /dashboard/subscriptions (USER) → модель содержит role=USER")
     void modelContainsRoleForUser() throws Exception {
-        mockMvc.perform(get("/dashboard/subscriptions").with(user(USER)))
+        mockMvc.perform(get("/dashboard/subscriptions").with(DashboardTestUsers.controllerPrincipal(USER)))
                 .andExpect(status().isOk())
                 .andExpect(model().attribute("role", "USER"));
     }
@@ -77,7 +77,7 @@ class SubscriptionPageControllerTest {
     @Test
     @DisplayName("GET /dashboard/subscriptions (USER) → страница содержит форму создания")
     void userSeesCreateForm() throws Exception {
-        mockMvc.perform(get("/dashboard/subscriptions").with(user(USER)))
+        mockMvc.perform(get("/dashboard/subscriptions").with(DashboardTestUsers.controllerPrincipal(USER)))
                 .andExpect(status().isOk())
                 .andExpect(content().string(containsString("create-subscription-form")));
     }
@@ -85,7 +85,7 @@ class SubscriptionPageControllerTest {
     @Test
     @DisplayName("GET /dashboard/subscriptions (USER) → страница содержит таблицу подписок")
     void userSeesTable() throws Exception {
-        mockMvc.perform(get("/dashboard/subscriptions").with(user(USER)))
+        mockMvc.perform(get("/dashboard/subscriptions").with(DashboardTestUsers.controllerPrincipal(USER)))
                 .andExpect(status().isOk())
                 .andExpect(content().string(containsString("subscriptions-table")))
                 .andExpect(content().string(containsString("subscriptions.js")));

@@ -63,7 +63,7 @@ class DashboardMeSettingsControllerTest {
     @DisplayName("POST с валидным кодом → 204, BotUser.language обновлён")
     void validCodePersistsLanguage() throws Exception {
         mvc.perform(post(URL)
-                        .with(user(USER_42)).with(csrf())
+                        .with(DashboardTestUsers.controllerPrincipal(USER_42)).with(csrf())
                         .contentType(APPLICATION_JSON)
                         .content("{\"language\":\"fa\"}"))
                 .andExpect(status().isNoContent());
@@ -75,7 +75,7 @@ class DashboardMeSettingsControllerTest {
     @DisplayName("POST с pt-BR → 204, canonical код из enum сохраняется")
     void ptBrPersisted() throws Exception {
         mvc.perform(post(URL)
-                        .with(user(USER_42)).with(csrf())
+                        .with(DashboardTestUsers.controllerPrincipal(USER_42)).with(csrf())
                         .contentType(APPLICATION_JSON)
                         .content("{\"language\":\"pt-BR\"}"))
                 .andExpect(status().isNoContent());
@@ -87,7 +87,7 @@ class DashboardMeSettingsControllerTest {
     @DisplayName("POST с невалидным regex → 400")
     void invalidRegexReturns400() throws Exception {
         mvc.perform(post(URL)
-                        .with(user(USER_42)).with(csrf())
+                        .with(DashboardTestUsers.controllerPrincipal(USER_42)).with(csrf())
                         .contentType(APPLICATION_JSON)
                         .content("{\"language\":\"123\"}"))
                 .andExpect(status().isBadRequest());
@@ -99,7 +99,7 @@ class DashboardMeSettingsControllerTest {
     @DisplayName("POST с неподдерживаемым кодом (проходит regex, но нет в enum) → 400")
     void unsupportedCodeReturns400() throws Exception {
         mvc.perform(post(URL)
-                        .with(user(USER_42)).with(csrf())
+                        .with(DashboardTestUsers.controllerPrincipal(USER_42)).with(csrf())
                         .contentType(APPLICATION_JSON)
                         .content("{\"language\":\"xx\"}"))
                 .andExpect(status().isBadRequest());
@@ -111,7 +111,7 @@ class DashboardMeSettingsControllerTest {
     @DisplayName("POST с blank language → 400 (@NotBlank)")
     void blankLanguageReturns400() throws Exception {
         mvc.perform(post(URL)
-                        .with(user(USER_42)).with(csrf())
+                        .with(DashboardTestUsers.controllerPrincipal(USER_42)).with(csrf())
                         .contentType(APPLICATION_JSON)
                         .content("{\"language\":\"\"}"))
                 .andExpect(status().isBadRequest());
@@ -131,7 +131,7 @@ class DashboardMeSettingsControllerTest {
     @DisplayName("POST от unbound USER (botUserId == null) → 401")
     void unboundUserUnauthorized() throws Exception {
         mvc.perform(post(URL)
-                        .with(user(UNBOUND)).with(csrf())
+                        .with(DashboardTestUsers.controllerPrincipal(UNBOUND)).with(csrf())
                         .contentType(APPLICATION_JSON)
                         .content("{\"language\":\"ru\"}"))
                 .andExpect(status().isUnauthorized());
@@ -150,7 +150,7 @@ class DashboardMeSettingsControllerTest {
     @DisplayName("POST без CSRF-токена → 403 (Spring Security CSRF enforcement)")
     void missingCsrfReturns403() throws Exception {
         mvc.perform(post(URL)
-                        .with(user(USER_42))
+                        .with(DashboardTestUsers.controllerPrincipal(USER_42))
                         .contentType(APPLICATION_JSON)
                         .content("{\"language\":\"ru\"}"))
                 .andExpect(status().isForbidden());

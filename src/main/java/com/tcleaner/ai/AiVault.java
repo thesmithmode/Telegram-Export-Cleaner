@@ -1,0 +1,217 @@
+package com.tcleaner.ai;
+
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Service;
+
+import javax.crypto.Cipher;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.SecureRandom;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.List;
+import java.util.UUID;
+
+@Service
+public class AiVault {
+    public static final int MAX_BYTES = 2 * 1024 * 1024;
+    static final long OWNER_SNAPSHOT_LIMIT = 16L * 1024 * 1024;
+    private static final long GLOBAL_SNAPSHOT_LIMIT = 256L * 1024 * 1024;
+    private static final long RETENTION = Duration.ofHours(24).toSeconds();
+    private static final SecureRandom RANDOM = new SecureRandom();
+    private final JdbcTemplate db;
+    private final SecretKeySpec master;
+    private final SecretKeySpec previous;
+
+    public AiVault(JdbcTemplate db, String key, String previousKey) {
+        this(db, key, previousKey, "true");
+    }
+
+    @Autowired
+    public AiVault(JdbcTemplate db, @Value("${ai.master-key:}") String key,
+                   @Value("${ai.previous-master-key:}") String previousKey,
+                   @Value("${ai.analysis-enabled:false}") String flag) {
+        this.db = db;
+        master = "true".equalsIgnoreCase(flag) ? parse(key) : null;
+        previous = parse(previousKey);
+    }
+
+    private static SecretKeySpec parse(String setting) {
+        try {
+            byte[] raw = Base64.getDecoder().decode(setting);
+            try {
+                return raw.length == 32 ? new SecretKeySpec(raw, "AES") : null;
+            } finally {
+                Arrays.fill(raw, (byte) 0);
+            }
+        } catch (IllegalArgumentException ex) {
+            return null;
+        }
+    }
+
+    public boolean enabled() {
+        return master != null;
+    }
+
+    public record Credential(String provider, String revision, boolean verified) { }
+
+    public List<Credential> credentials(long owner) {
+        return db.query("SELECT provider, revision, verified FROM ai_credentials WHERE owner = ? ORDER BY provider",
+                (rs, row) -> new Credential(rs.getString(1), rs.getString(2), rs.getBoolean(3)), owner);
+    }
+
+    public void save(long owner, String provider, byte[] key, boolean verified) {
+        String revision = UUID.randomUUID().toString();
+        byte[] sealed = seal(key, credentialContext(owner, provider, revision));
+        db.update("""
+                INSERT INTO ai_credentials(owner, provider, revision, verified, secret) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(owner, provider) DO UPDATE SET revision = excluded.revision,
+                    verified = excluded.verified, secret = excluded.secret
+                """, owner, provider, revision, verified ? 1 : 0, sealed);
+    }
+
+    public boolean delete(long owner, String provider, String revision) {
+        return db.update("DELETE FROM ai_credentials WHERE owner = ? AND provider = ? AND revision = ?",
+                owner, provider, revision) == 1;
+    }
+
+    public void markVerified(long owner, Credential key) {
+        db.update("UPDATE ai_credentials SET verified = 1 WHERE owner = ? AND provider = ? AND revision = ?",
+                owner, key.provider(), key.revision());
+    }
+
+    public byte[] openKey(long owner, Credential key) {
+        return db.query("SELECT secret FROM ai_credentials WHERE owner = ? AND provider = ? AND revision = ?",
+                (rs, row) -> open(rs.getBytes(1), credentialContext(owner, key.provider(), key.revision())),
+                owner, key.provider(), key.revision()).stream().findFirst().orElseThrow(Unavailable::new);
+    }
+
+    private static String credentialContext(long owner, String provider, String revision) {
+        return "credential:" + owner + ":" + provider + ":" + revision;
+    }
+
+    public String offer(long owner, int messageId, int bytes) {
+        if (owner <= 0 || messageId <= 0 || bytes <= 0 || bytes > MAX_BYTES) {
+            throw new Unavailable();
+        }
+        String id = UUID.randomUUID().toString();
+        db.update("INSERT INTO ai_export_offers(id, owner, message_id, byte_count, expires_at) VALUES (?, ?, ?, ?, ?)",
+                id, owner, messageId, bytes, Instant.now().getEpochSecond() + RETENTION);
+        return id;
+    }
+
+    public int offerSize(long owner, String id, int messageId) {
+        return db.query("SELECT byte_count FROM ai_export_offers WHERE id = ? AND owner = ? "
+                        + "AND message_id = ? AND expires_at > ?",
+                (rs, row) -> rs.getInt(1), id, owner, messageId, Instant.now().getEpochSecond())
+                .stream().findFirst().orElseThrow(Unavailable::new);
+    }
+
+    public boolean hasSnapshot(long owner, String id) {
+        return Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS (SELECT 1 FROM ai_exports "
+                + "WHERE owner = ? AND id = ? AND expires_at > ?)", Boolean.class,
+                owner, id, Instant.now().getEpochSecond()));
+    }
+
+    public synchronized void materialize(long owner, String id, int messageId, byte[] content) {
+        if (offerSize(owner, id, messageId) != content.length) {
+            throw new Unavailable();
+        }
+        if (!hasSnapshot(owner, id)) {
+            storeExport(owner, id, content);
+        }
+    }
+
+    public synchronized String register(long owner, byte[] content) {
+        String id = UUID.randomUUID().toString();
+        storeExport(owner, id, content);
+        return id;
+    }
+
+    private void storeExport(long owner, String id, byte[] content) {
+        if (owner <= 0 || content.length == 0 || content.length > MAX_BYTES) {
+            throw new Unavailable();
+        }
+        long now = Instant.now().getEpochSecond();
+        int inserted = db.update("""
+                INSERT INTO ai_exports(id, owner, expires_at, byte_count, content)
+                SELECT ?, ?, ?, ?, ?
+                WHERE (
+                    SELECT COALESCE(SUM(byte_count), 0) + ? <= ?
+                       AND COALESCE(SUM(CASE WHEN owner = ? THEN byte_count ELSE 0 END), 0) + ? <= ?
+                    FROM ai_exports WHERE expires_at > ?
+                )
+                """, id, owner, now + RETENTION, content.length, seal(content, exportContext(owner, id)),
+                content.length, GLOBAL_SNAPSHOT_LIMIT, owner, content.length, OWNER_SNAPSHOT_LIMIT, now);
+        if (inserted == 0) {
+            throw new SnapshotQuotaExceeded();
+        }
+    }
+
+    private static String exportContext(long owner, String id) {
+        return "export:" + owner + ":" + id;
+    }
+
+    public byte[] export(long owner, String id) {
+        return db.query("SELECT content FROM ai_exports WHERE id = ? AND owner = ? AND expires_at > ?",
+                (rs, row) -> open(rs.getBytes(1), exportContext(owner, id)), id, owner,
+                Instant.now().getEpochSecond()).stream().findFirst().orElseThrow(Unavailable::new);
+    }
+
+    @Scheduled(fixedDelay = 600_000)
+    public void purgeExpired() {
+        long now = Instant.now().getEpochSecond();
+        db.update("DELETE FROM ai_exports WHERE expires_at <= ?", now);
+        db.update("DELETE FROM ai_export_offers WHERE expires_at <= ?", now);
+    }
+
+    public byte[] seal(byte[] clear, String binding) {
+        if (master == null) {
+            throw new Unavailable();
+        }
+        byte[] nonce = new byte[12];
+        RANDOM.nextBytes(nonce);
+        byte[] encrypted = crypt(Cipher.ENCRYPT_MODE, master, nonce, clear, binding);
+        return ByteBuffer.allocate(1 + nonce.length + encrypted.length).put((byte) 1).put(nonce)
+                .put(encrypted).array();
+    }
+
+    public byte[] open(byte[] sealed, String binding) {
+        if (master == null || sealed.length < 29 || sealed[0] != 1) {
+            throw new Unavailable();
+        }
+        byte[] nonce = Arrays.copyOfRange(sealed, 1, 13);
+        byte[] body = Arrays.copyOfRange(sealed, 13, sealed.length);
+        try {
+            return crypt(Cipher.DECRYPT_MODE, master, nonce, body, binding);
+        } catch (Unavailable ex) {
+            if (previous == null) {
+                throw ex;
+            }
+            return crypt(Cipher.DECRYPT_MODE, previous, nonce, body, binding);
+        }
+    }
+
+    private static byte[] crypt(int mode, SecretKeySpec key, byte[] nonce, byte[] input, String binding) {
+        try {
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(mode, key, new GCMParameterSpec(128, nonce));
+            cipher.updateAAD(binding.getBytes(StandardCharsets.UTF_8));
+            return cipher.doFinal(input);
+        } catch (GeneralSecurityException ex) {
+            throw new Unavailable();
+        }
+    }
+
+    public static class Unavailable extends RuntimeException { }
+
+    public static final class SnapshotQuotaExceeded extends Unavailable { }
+}

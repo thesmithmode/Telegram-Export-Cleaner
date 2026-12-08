@@ -1,10 +1,18 @@
 package com.tcleaner.bot;
 
+import okhttp3.Call;
+import okhttp3.Callback;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.Response;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.stereotype.Service;
 import org.telegram.telegrambots.meta.api.methods.AnswerCallbackQuery;
+import org.telegram.telegrambots.meta.api.methods.GetFile;
 import org.telegram.telegrambots.meta.api.methods.botapimethods.BotApiMethod;
 import org.telegram.telegrambots.meta.api.methods.send.SendMessage;
 import org.telegram.telegrambots.meta.api.methods.commands.SetMyCommands;
@@ -15,16 +23,24 @@ import org.telegram.telegrambots.meta.api.objects.chat.ChatFullInfo;
 import org.telegram.telegrambots.meta.api.objects.commands.BotCommand;
 import org.telegram.telegrambots.meta.api.objects.message.Message;
 import org.telegram.telegrambots.meta.api.objects.commands.scope.BotCommandScopeDefault;
+import org.telegram.telegrambots.meta.api.objects.replykeyboard.ForceReplyKeyboard;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
 import org.telegram.telegrambots.meta.exceptions.TelegramApiException;
 import org.telegram.telegrambots.meta.exceptions.TelegramApiRequestException;
 import org.telegram.telegrambots.meta.generics.TelegramClient;
 import org.telegram.telegrambots.meta.api.methods.menubutton.SetChatMenuButton;
 import org.telegram.telegrambots.meta.api.objects.menubutton.MenuButtonWebApp;
+import org.telegram.telegrambots.meta.api.objects.menubutton.MenuButtonCommands;
+import org.telegram.telegrambots.meta.api.methods.updatingmessages.DeleteMessage;
 import org.telegram.telegrambots.meta.api.objects.webapp.WebAppInfo;
 
+import java.io.IOException;
 import java.io.Serializable;
+import java.util.Arrays;
 import java.util.List;
+import java.time.Duration;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 
 @Service
 @ConditionalOnExpression("'${telegram.bot.token:}' != ''")
@@ -39,10 +55,22 @@ public class BotMessenger {
     private static final Logger log = LoggerFactory.getLogger(BotMessenger.class);
     private static final Object[] TASK_MESSAGE_LOCKS = createTaskMessageLocks();
 
-    private final TelegramClient telegramClient;
+    private static final OkHttpClient FILE_HTTP = new OkHttpClient.Builder()
+            .followRedirects(false).followSslRedirects(false).callTimeout(Duration.ofSeconds(30)).build();
 
-    public BotMessenger(TelegramClient telegramClient) {
+    private final TelegramClient telegramClient;
+    private final OkHttpClient fileHttp;
+    private final String botToken;
+
+    @Autowired
+    public BotMessenger(TelegramClient telegramClient, @Value("${telegram.bot.token}") String token) {
+        this(telegramClient, FILE_HTTP, token);
+    }
+
+    BotMessenger(TelegramClient telegramClient, OkHttpClient fileHttp, String token) {
         this.telegramClient = telegramClient;
+        this.fileHttp = fileHttp;
+        this.botToken = token;
     }
 
     private SendMessage.SendMessageBuilder<?, ?> buildMessage(long chatId, String text) {
@@ -67,6 +95,76 @@ public class BotMessenger {
                 log.debug("{}: {}", errorContext, e.getMessage());
             }
             return null;
+        }
+    }
+
+    byte[] readExportDocument(String fileId, int byteCount) {
+        Call call;
+        try {
+            var file = telegramClient.execute(GetFile.builder().fileId(fileId).build());
+            call = fileHttp.newCall(new Request.Builder().url(file.getFileUrl(botToken)).build());
+        } catch (TelegramApiException | IllegalArgumentException ex) {
+            throw new com.tcleaner.ai.AiVault.Unavailable();
+        }
+
+        var download = new CompletableFuture<byte[]>();
+        call.enqueue(new Callback() {
+            @Override
+            public void onFailure(Call failed, IOException error) {
+                download.completeExceptionally(error);
+            }
+
+            @Override
+            public void onResponse(Call received, Response response) {
+                byte[] content;
+                try (response) {
+                    var body = response.body();
+                    if (!response.isSuccessful() || body == null || body.contentLength() > byteCount) {
+                        received.cancel();
+                        throw new com.tcleaner.ai.AiVault.Unavailable();
+                    }
+                    content = readApprovedBody(received, body.byteStream(), byteCount);
+                } catch (IOException | RuntimeException ex) {
+                    download.completeExceptionally(ex);
+                    return;
+                }
+                if (!download.complete(content)) {
+                    Arrays.fill(content, (byte) 0);
+                }
+            }
+        });
+
+        try {
+            return download.get();
+        } catch (InterruptedException ex) {
+            // Interrupting the waiter alone does not stop OkHttp's asynchronous read.
+            call.cancel();
+            download.cancel(false);
+            Thread.currentThread().interrupt();
+            throw new com.tcleaner.ai.AiVault.Unavailable();
+        } catch (ExecutionException ex) {
+            throw new com.tcleaner.ai.AiVault.Unavailable();
+        }
+    }
+
+    private static byte[] readApprovedBody(Call call, java.io.InputStream stream, int byteCount) throws IOException {
+        byte[] content = new byte[byteCount];
+        try {
+            for (int offset = 0; offset < byteCount;) {
+                int read = stream.read(content, offset, byteCount - offset);
+                if (read < 0) {
+                    throw new com.tcleaner.ai.AiVault.Unavailable();
+                }
+                offset += read;
+            }
+            if (stream.read() != -1) {
+                throw new com.tcleaner.ai.AiVault.Unavailable();
+            }
+            return content;
+        } catch (IOException | RuntimeException ex) {
+            call.cancel();
+            Arrays.fill(content, (byte) 0);
+            throw ex;
         }
     }
 
@@ -251,14 +349,42 @@ public class BotMessenger {
         }
     }
 
-    public void setChatMenuButton(String url, String title) {
-        Boolean ok = executeQuietly(
-                SetChatMenuButton.builder()
-                        .menuButton(new MenuButtonWebApp(title, new WebAppInfo(url)))
-                        .build(),
-                "Не удалось установить кнопку меню", true);
-        if (Boolean.TRUE.equals(ok)) {
-            log.info("Кнопка меню установлена: {}", url);
+    public void resetChatMenuButton() {
+        executeQuietly(SetChatMenuButton.builder().menuButton(new MenuButtonCommands()).build(),
+                "Could not reset Telegram menu", true);
+    }
+
+    public void setAdminChatMenuButton(long chatId, String url) {
+        executeQuietly(SetChatMenuButton.builder().chatId(chatId)
+                        .menuButton(new MenuButtonWebApp("Dashboard", new WebAppInfo(url))).build(),
+                "Could not set admin menu", true);
+    }
+
+    public void deleteSensitiveMessage(long chatId, int messageId) {
+        try {
+            telegramClient.execute(DeleteMessage.builder().chatId(String.valueOf(chatId)).messageId(messageId).build());
+        } catch (TelegramApiException | RuntimeException ex) {
+            log.warn("Could not remove a sensitive Telegram message");
+        }
+    }
+
+    int askSensitiveReply(long chatId, String text) {
+        try {
+            var reply = ForceReplyKeyboard.builder().forceReply(true).build();
+            Message sent = telegramClient.execute(buildMessage(chatId, text).disableWebPagePreview(true)
+                    .replyMarkup(reply).build());
+            return sent.getMessageId();
+        } catch (TelegramApiException | RuntimeException ex) {
+            log.warn("Could not send an AI reply prompt");
+            return 0;
+        }
+    }
+
+    public void sendSensitive(long chatId, String text, InlineKeyboardMarkup keyboard) {
+        try {
+            telegramClient.execute(buildMessage(chatId, text).disableWebPagePreview(true).replyMarkup(keyboard).build());
+        } catch (TelegramApiException | RuntimeException ex) {
+            log.warn("Could not send an AI bot message");
         }
     }
 }

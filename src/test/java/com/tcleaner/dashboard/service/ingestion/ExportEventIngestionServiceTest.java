@@ -465,6 +465,68 @@ class ExportEventIngestionServiceTest {
         assertThat(after.getUpdatedAt()).isEqualTo(preUpdated);
     }
 
+    @Test
+    void byteMeasurementFirstPreservesQueueStateAndLateCompletionRetainsChatIdentity() {
+        service.ingest(StatsEventPayload.builder().type(StatsEventType.EXPORT_BYTES_MEASURED)
+                .taskId(TASK).botUserId(USER_ID).canonicalChatId("-100777").fromDate(" ")
+                .bytesCount(81L).build());
+        var queued = events.findByTaskId(TASK).orElseThrow();
+        assertThat(queued.getStatus()).isEqualTo(ExportStatus.QUEUED);
+        assertThat(queued.getFinishedAt()).isNull();
+        assertThat(queued.getFromDate()).isNull();
+        long chatRef = queued.getChatRefId();
+
+        Instant before = Instant.now();
+        service.ingest(StatsEventPayload.builder().type(StatsEventType.EXPORT_COMPLETED)
+                .taskId(TASK).canonicalChatId("-100999").chatTitle("Different canonical ID").build());
+        var completed = events.findByTaskId(TASK).orElseThrow();
+        assertThat(completed.getChatRefId()).isEqualTo(chatRef);
+        assertThat(completed.getStatus()).isEqualTo(ExportStatus.COMPLETED);
+        assertThat(completed.getFinishedAt()).isBetween(before.minusSeconds(1), Instant.now());
+        var user = users.findById(USER_ID).orElseThrow();
+        assertThat(user.getTotalExports()).isEqualTo(1);
+        assertThat(user.getTotalMessages()).isZero();
+        assertThat(user.getTotalBytes()).isEqualTo(81L);
+    }
+
+    @Test
+    void lateUntaggedConversionFailureCannotOverwriteAlreadyCompletedDelivery() {
+        var sub = newActiveSubscription(USER_ID, 1);
+        service.ingest(started(sub.getId()));
+        service.ingest(StatsEventPayload.builder().type(StatsEventType.EXPORT_COMPLETED)
+                .taskId(TASK).subscriptionId(sub.getId()).ts(TS.plusSeconds(5)).build());
+        var lastSuccess = subscriptions.findById(sub.getId()).orElseThrow().getLastSuccessAt();
+
+        service.ingest(StatsEventPayload.builder().type(StatsEventType.EXPORT_FAILED)
+                .taskId(TASK).ts(TS.plusSeconds(10)).build());
+
+        assertThat(events.findByTaskId(TASK).orElseThrow().getStatus()).isEqualTo(ExportStatus.COMPLETED);
+        var after = subscriptions.findById(sub.getId()).orElseThrow();
+        assertThat(after.getLastSuccessAt()).isEqualTo(lastSuccess);
+        assertThat(after.getLastFailureAt()).isNull();
+        assertThat(after.getConsecutiveFailures()).isZero();
+    }
+
+    @Test
+    void successWithoutMeasuredCountsClearsSubscriptionFailuresWithoutInventingTotals() {
+        var sub = newActiveSubscription(USER_ID, 1);
+        service.ingest(started());
+        service.ingest(StatsEventPayload.builder().type(StatsEventType.EXPORT_FAILED)
+                .taskId(TASK).ts(TS.plusSeconds(5)).build());
+        Instant before = Instant.now();
+        service.ingest(StatsEventPayload.builder().type(StatsEventType.EXPORT_COMPLETED)
+                .taskId(TASK).subscriptionId(sub.getId()).build());
+
+        var completed = events.findByTaskId(TASK).orElseThrow();
+        assertThat(completed.getStatus()).isEqualTo(ExportStatus.COMPLETED);
+        assertThat(completed.getFinishedAt()).isBetween(before.minusSeconds(1), Instant.now());
+        var user = users.findById(USER_ID).orElseThrow();
+        assertThat(user.getTotalExports()).isEqualTo(1);
+        assertThat(user.getTotalMessages()).isZero();
+        assertThat(user.getTotalBytes()).isZero();
+        assertThat(subscriptions.findById(sub.getId()).orElseThrow().getConsecutiveFailures()).isZero();
+    }
+
     private ChatSubscription newActiveSubscription(long botUserId, int failures) {
         Instant now = Instant.now();
 

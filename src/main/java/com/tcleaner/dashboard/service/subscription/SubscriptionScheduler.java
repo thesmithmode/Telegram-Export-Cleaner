@@ -209,7 +209,7 @@ public class SubscriptionScheduler {
 
         subscriptionService.recordRunStarted(sub.getId());
         String taskId = jobProducer.enqueueSubscription(sub.getBotUserId(), sub.getBotUserId(),
-                chatIdentifier, fromIso, toIso, sub.getId());
+                chatIdentifier, chat.getTopicId(), fromIso, toIso, sub.getId(), sub.isPreserveLinks());
         log.info("Subscription {} enqueued as {} for chat {}", sub.getId(), taskId, chatIdentifier);
     }
 }

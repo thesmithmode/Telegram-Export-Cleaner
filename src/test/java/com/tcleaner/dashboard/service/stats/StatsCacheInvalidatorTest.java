@@ -46,4 +46,35 @@ class StatsCacheInvalidatorTest {
             TransactionSynchronizationManager.clearSynchronization();
         }
     }
+
+    @Test
+    void absentOrDifferentCacheBackendDoesNotBreakExportIngestion() {
+        var manager = new org.springframework.cache.concurrent.ConcurrentMapCacheManager(CacheConfig.HISTORICAL);
+        Cache cache = manager.getCache(CacheConfig.HISTORICAL);
+        cache.put("timeSeries:period:exports:42", "cached");
+        commitWrite(manager, 42L);
+        assertThat(cache.get("timeSeries:period:exports:42").get()).isEqualTo("cached");
+    }
+
+    @Test
+    void globalInvalidationAndUnknownNativeKeyTypesPreserveUnrelatedCacheEntries() {
+        CacheManager manager = new CacheConfig().cacheManager();
+        Cache cache = manager.getCache(CacheConfig.HISTORICAL);
+        cache.put(42L, "native key");
+        cache.put("timeSeries:period:exports:142", "another user");
+        cache.put("timeSeries:period:exports:null", "global");
+        commitWrite(manager, null);
+        assertThat(cache.get("timeSeries:period:exports:null")).isNull();
+        assertThat(cache.get("timeSeries:period:exports:142").get()).isEqualTo("another user");
+        assertThat(cache.get(42L).get()).isEqualTo("native key");
+    }
+    private static void commitWrite(CacheManager manager, Long owner) {
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            new StatsCacheInvalidator(manager).afterExportWrite(owner);
+            TransactionSynchronizationManager.getSynchronizations().forEach(s -> s.afterCommit());
+        } finally {
+            TransactionSynchronizationManager.clearSynchronization();
+        }
+    }
 }
