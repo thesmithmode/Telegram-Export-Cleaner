@@ -166,7 +166,7 @@ public class ExportBot implements SpringLongPollingBot, LongPollingSingleThreadU
             if (message.hasText() && message.getText().strip().startsWith("/cancel") && aiFlow.canCancel(owner)) {
                 return false;
             }
-            if (aiFlow.isInteractive(owner)) {
+            if (aiFlow.isInteractive(owner) && BotInputParser.extractUsername(message.getText()) == null) {
                 return securityGate.isAiFlooded(owner);
             }
         }

@@ -51,6 +51,7 @@ public class BotAiFlow {
         AiVault.Credential credential;
         byte[] pendingKey;
         String instruction;
+        int replyPromptId;
 
         Flow(Step step, Instant now) {
             this.step = step;
@@ -184,17 +185,23 @@ public class BotAiFlow {
             }
             return false;
         }
+        if (BotInputParser.extractUsername(text) != null) {
+            return false;
+        }
         Flow flow = flows.get(owner);
+        boolean isReply = flow != null && flow.replyPromptId > 0 && message.getReplyToMessage() != null
+                && java.util.Objects.equals(message.getReplyToMessage().getMessageId(), flow.replyPromptId);
         if (flow != null && flow.expired(now.get())) {
             clear(owner);
-            if (flow.step == Step.KEY && (text == null || !looksLikeLink(text))) {
+            if (flow.step == Step.KEY && isReply) {
                 messenger.deleteSensitiveMessage(owner, message.getMessageId());
                 say(owner, "expired");
                 return true;
             }
             flow = null;
         }
-        if (flow == null || flow.step != Step.KEY && flow.step != Step.INSTRUCTION && flow.step != Step.CUSTOM_MODEL) {
+        if (flow == null || !isReply
+                || flow.step != Step.KEY && flow.step != Step.INSTRUCTION && flow.step != Step.CUSTOM_MODEL) {
             if (AiProviders.looksLikeKey(text)) {
                 messenger.deleteSensitiveMessage(owner, message.getMessageId());
                 say(owner, "key_outside");
@@ -231,16 +238,12 @@ public class BotAiFlow {
         return true;
     }
 
-    private static boolean looksLikeLink(String value) {
-        return value.startsWith("https://t.me/") || value.startsWith("t.me/") || value.startsWith("@");
-    }
-
     private void beginKey(long owner, String provider, String exportId) {
         Flow flow = new Flow(Step.KEY, now.get());
         flow.provider = provider;
         flow.exportId = exportId;
         replace(owner, flow);
-        say(owner, "send_key");
+        flow.replyPromptId = messenger.askSensitiveReply(owner, label(owner, "send_key"));
     }
 
     private void showKeys(long owner) {
@@ -484,6 +487,7 @@ public class BotAiFlow {
         send(owner, label(owner, "instruction", providers.get(flow.provider).label(), flow.model.id()), List.of(
                 row(label(owner, "summary"), action(flow, "summary", "")),
                 row(label(owner, "models"), action(flow, "models", ""))));
+        flow.replyPromptId = messenger.askSensitiveReply(owner, label(owner, "reply_instruction"));
     }
 
     private static final Map<String, Step> ACTION_STAGES = Map.of(
@@ -506,7 +510,7 @@ public class BotAiFlow {
                     throw new AiVault.Unavailable();
                 }
                 flow.step = Step.CUSTOM_MODEL;
-                say(owner, "custom_model");
+                flow.replyPromptId = messenger.askSensitiveReply(owner, label(owner, "custom_model"));
             }
             case "model" -> {
                 flow.model = providers.get(flow.provider).models().get(Integer.parseInt(argument));
