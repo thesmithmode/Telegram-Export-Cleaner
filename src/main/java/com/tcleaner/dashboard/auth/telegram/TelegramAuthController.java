@@ -45,6 +45,8 @@ public class TelegramAuthController {
         this.adminTelegramId = adminTelegramId;
     }
 
+    private static final String SESSION_TELEGRAM_ID = TelegramAuthController.class.getName() + ".telegramId";
+
     @PostMapping
     public String callback(@RequestParam("initData") String initData,
                            HttpServletRequest request,
@@ -53,6 +55,12 @@ public class TelegramAuthController {
         TelegramAuthService.LoginOutcome outcome = authService.login(initData, ip, adminTelegramId);
         if (outcome.isFailure()) {
             HttpSession session = request.getSession(false);
+            if (session != null
+                    && Long.valueOf(outcome.tgUserId()).equals(session.getAttribute(SESSION_TELEGRAM_ID))) {
+                // A verified duplicate can keep this existing session, but cannot create or rotate one.
+                writeTgUidCookie(response, outcome.tgUserId(), request.isSecure());
+                return "redirect:/dashboard/overview";
+            }
             if (session != null) {
                 session.invalidate();
             }
@@ -89,6 +97,7 @@ public class TelegramAuthController {
         context.setAuthentication(auth);
         SecurityContextHolder.setContext(context);
         contextRepository.saveContext(context, request, response);
+        request.getSession(false).setAttribute(SESSION_TELEGRAM_ID, tgUserId);
 
         writeTgUidCookie(response, tgUserId, request.isSecure());
 
