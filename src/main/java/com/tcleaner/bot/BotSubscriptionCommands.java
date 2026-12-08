@@ -72,6 +72,7 @@ class BotSubscriptionCommands {
         private final long chatId;
         private int messageId;
         private int replyId;
+        private Screen afterChannel = Screen.PERIOD;
         private Screen screen;
         private Instant updatedAt = Instant.now();
         private long generation;
@@ -126,7 +127,7 @@ class BotSubscriptionCommands {
         BotLanguage lang = users.resolveLanguage(user.getId());
         try {
             if (channelReply) {
-                selectChannel(flow, user, lang, input, Screen.PERIOD);
+                selectChannel(flow, user, lang, input);
             } else {
                 Flow next = new Flow(user.getId(), message.getChatId(), 0);
                 flows.put(user.getId(), next);
@@ -209,10 +210,11 @@ class BotSubscriptionCommands {
             throw new IllegalArgumentException("Invalid subscription command");
         }
         setSchedule(flow, Integer.parseInt(parts[2]), parts[3]);
-        selectChannel(flow, user, lang, parts[1], Screen.LINKS);
+        flow.afterChannel = Screen.LINKS;
+        selectChannel(flow, user, lang, parts[1]);
     }
 
-    private void selectChannel(Flow flow, User user, BotLanguage lang, String input, Screen next) {
+    private void selectChannel(Flow flow, User user, BotLanguage lang, String input) {
         var target = eligibility.check(input, BotInputParser.extractUsername(input), BotInputParser.extractTopicId(input));
         if (!target.eligible()) {
             show(flow, lang, Screen.BAD_CHANNEL, null);
@@ -229,7 +231,7 @@ class BotSubscriptionCommands {
                 info == null ? null : info.getTitle(), now);
         flow.chatRef = chat.getId();
         flow.channel = target.displayName();
-        show(flow, lang, next, null);
+        show(flow, lang, flow.afterChannel, null);
     }
 
     private void transition(Flow flow, String action, User user, BotLanguage lang) {
@@ -358,6 +360,7 @@ class BotSubscriptionCommands {
         flow.periodIndex = index;
         flow.hour = parsed.getHour();
         flow.minute = parsed.getMinute();
+        flow.minuteStart = flow.minute / 10 * 10;
     }
 
     private ChatSubscription owned(Flow flow) {

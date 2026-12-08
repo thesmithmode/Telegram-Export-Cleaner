@@ -184,6 +184,40 @@ class BotSubscriptionNavigationTest {
     }
 
     @Test
+    void legacyCreateBackShowsTheRightMinuteRange() {
+        when(chats.upsert(anyString(), anyString(), any(), any(), any()))
+                .thenReturn(Chat.builder().id(90L).build());
+
+        assertThat(commands.handle(message("/subscribe @channel_new 48 09:47", OWNER))).isTrue();
+        click("◀️ Назад");
+
+        assertThat(labels()).contains("09:40", "09:47", "09:49").doesNotContain("09:07");
+    }
+
+    @Test
+    void legacyEditBackShowsTheRightMinuteRange() {
+        var active = saved(SubscriptionStatus.ACTIVE);
+        when(subscriptions.findOwned(OWNER, active.getId())).thenReturn(Optional.of(active));
+
+        assertThat(commands.handle(message("/subscriptions edit 3 48 09:47", OWNER))).isTrue();
+        click("◀️ Назад");
+
+        assertThat(labels()).contains("09:40", "09:47", "09:49").doesNotContain("09:07");
+    }
+
+    @Test
+    void correctingALegacyCreateChannelKeepsTheSuppliedSchedule() {
+        when(chats.upsert(anyString(), anyString(), any(), any(), any()))
+                .thenReturn(Chat.builder().id(90L).build());
+
+        assertThat(commands.handle(message("/subscribe invalid 48 09:47", OWNER))).isTrue();
+        assertThat(commands.handle(reply("@channel_new", OWNER, REPLY_MESSAGE))).isTrue();
+        click("🔗 Сохранять ссылки");
+
+        assertThat(text).contains("09:47 МСК");
+    }
+
+    @Test
     void archivedSubscriptionsAreHiddenAndCannotBeOpenedFromAnOlderList() {
         var archived = saved(SubscriptionStatus.ARCHIVED);
         when(subscriptions.listForUser(OWNER)).thenReturn(List.of(archived), List.of(saved(SubscriptionStatus.ACTIVE)));
