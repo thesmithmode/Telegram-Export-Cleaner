@@ -90,7 +90,45 @@ public class AiVault {
         return "credential:" + owner + ":" + provider + ":" + revision;
     }
 
+    public String offer(long owner, int messageId, int bytes) {
+        if (owner <= 0 || messageId <= 0 || bytes <= 0 || bytes > MAX_BYTES) {
+            throw new Unavailable();
+        }
+        String id = UUID.randomUUID().toString();
+        db.update("INSERT INTO ai_export_offers(id, owner, message_id, byte_count, expires_at) VALUES (?, ?, ?, ?, ?)",
+                id, owner, messageId, bytes, Instant.now().getEpochSecond() + RETENTION);
+        return id;
+    }
+
+    public int offerSize(long owner, String id, int messageId) {
+        return db.query("SELECT byte_count FROM ai_export_offers WHERE id = ? AND owner = ? "
+                        + "AND message_id = ? AND expires_at > ?",
+                (rs, row) -> rs.getInt(1), id, owner, messageId, Instant.now().getEpochSecond())
+                .stream().findFirst().orElseThrow(Unavailable::new);
+    }
+
+    public boolean hasSnapshot(long owner, String id) {
+        return Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS (SELECT 1 FROM ai_exports "
+                + "WHERE owner = ? AND id = ? AND expires_at > ?)", Boolean.class,
+                owner, id, Instant.now().getEpochSecond()));
+    }
+
+    public synchronized void materialize(long owner, String id, int messageId, byte[] content) {
+        if (offerSize(owner, id, messageId) != content.length) {
+            throw new Unavailable();
+        }
+        if (!hasSnapshot(owner, id)) {
+            storeExport(owner, id, content);
+        }
+    }
+
     public synchronized String register(long owner, byte[] content) {
+        String id = UUID.randomUUID().toString();
+        storeExport(owner, id, content);
+        return id;
+    }
+
+    private void storeExport(long owner, String id, byte[] content) {
         if (owner <= 0 || content.length == 0 || content.length > MAX_BYTES) {
             throw new Unavailable();
         }
@@ -100,10 +138,8 @@ public class AiVault {
         if (used == null || used + content.length > 128L * MAX_BYTES) {
             throw new Unavailable();
         }
-        String id = UUID.randomUUID().toString();
         db.update("INSERT INTO ai_exports(id, owner, expires_at, byte_count, content) VALUES (?, ?, ?, ?, ?)",
                 id, owner, now + RETENTION, content.length, seal(content, exportContext(owner, id)));
-        return id;
     }
 
     private static String exportContext(long owner, String id) {
@@ -118,7 +154,9 @@ public class AiVault {
 
     @Scheduled(fixedDelay = 600_000)
     public void purgeExpired() {
-        db.update("DELETE FROM ai_exports WHERE expires_at <= ?", Instant.now().getEpochSecond());
+        long now = Instant.now().getEpochSecond();
+        db.update("DELETE FROM ai_exports WHERE expires_at <= ?", now);
+        db.update("DELETE FROM ai_export_offers WHERE expires_at <= ?", now);
     }
 
     public byte[] seal(byte[] clear, String binding) {

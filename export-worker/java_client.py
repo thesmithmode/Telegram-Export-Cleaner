@@ -841,41 +841,28 @@ class JavaBotClient:
 
     async def _offer_analysis(self, owner: int, message_id: int, file_path: str) -> None:
         # Optional: anything that fails here leaves delivery successful.
-        import uuid
 
         try:
             size = os.path.getsize(file_path)
             if size <= 0:
                 return
-            callback = "ai:large"
-            label = "AI analysis"
-            if size <= 2 * 1024 * 1024:
-                async def stream_file():
-                    with open(file_path, "rb") as source:
-                        while chunk := source.read(64 * 1024):
-                            yield chunk
-
-                headers = self._java_api_headers() | {
-                    "X-Export-Owner": str(owner), "Content-Type": "application/octet-stream",
-                    "Content-Length": str(size),
-                }
-                response = await self._http_client.post(
-                    f"{self.base_url}/api/internal/ai/exports",
-                    headers=headers, content=stream_file(), timeout=5,
-                )
-                if response.status_code != 200:
-                    return
-                result = response.json()
-                callback = f"ai:export:{uuid.UUID(result['id'])}"
-                label = result["label"]
+            response = await self._http_client.post(
+                f"{self.base_url}/api/internal/ai/offers",
+                headers=self._java_api_headers(),
+                json={"owner": owner, "messageId": message_id, "bytes": size},
+                timeout=5,
+            )
+            if response.status_code != 200:
+                return
+            offer = response.json()
             await self._http_client.post(
                 f"https://api.telegram.org/bot{self.bot_token}/editMessageReplyMarkup",
                 json={
                     "chat_id": owner,
                     "message_id": message_id,
                     "reply_markup": {"inline_keyboard": [[{
-                        "text": label,
-                        "callback_data": callback,
+                        "text": offer["label"],
+                        "callback_data": offer["callback"],
                     }]]},
                 },
                 timeout=5,

@@ -3,14 +3,11 @@ package com.tcleaner.ai;
 import com.tcleaner.bot.BotI18n;
 import com.tcleaner.core.BotLanguage;
 import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
-import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PostMapping;
-import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RestController;
 
-import java.io.IOException;
-import java.util.Arrays;
 import java.util.Map;
 
 @RestController
@@ -26,28 +23,23 @@ public class AiExportController {
         this.users = users;
     }
 
-    @PostMapping(path = "/api/internal/ai/exports", consumes = "application/octet-stream")
-    public ResponseEntity<Map<String, String>> register(
-            @RequestHeader("X-Export-Owner") long owner, HttpServletRequest request) {
+    public record OfferRequest(long owner, int messageId, long bytes) { }
+
+    @PostMapping(path = "/api/internal/ai/offers", consumes = "application/json")
+    public ResponseEntity<Map<String, String>> offer(@RequestBody OfferRequest request) {
         if (!vault.enabled()) {
             return ResponseEntity.notFound().build();
         }
-        if (request.getContentLengthLong() > AiVault.MAX_BYTES) {
-            return ResponseEntity.status(413).build();
+        if (request.owner() <= 0 || request.messageId() <= 0 || request.bytes() <= 0) {
+            return ResponseEntity.badRequest().build();
         }
         try {
-            byte[] data = request.getInputStream().readNBytes(AiVault.MAX_BYTES + 1);
-            try {
-                if (data.length > AiVault.MAX_BYTES) {
-                    return ResponseEntity.status(413).build();
-                }
-                BotLanguage language = users.getLanguage(owner).flatMap(BotLanguage::fromCode).orElse(BotLanguage.EN);
-                return ResponseEntity.ok(Map.of("id", vault.register(owner, data),
-                        "label", i18n.msg(language, "bot.ai.analyze")));
-            } finally {
-                Arrays.fill(data, (byte) 0);
-            }
-        } catch (IOException | RuntimeException ex) {
+            long owner = request.owner();
+            BotLanguage language = users.getLanguage(owner).flatMap(BotLanguage::fromCode).orElse(BotLanguage.EN);
+            String callback = request.bytes() > AiVault.MAX_BYTES ? "ai:large"
+                    : "ai:offer:" + vault.offer(owner, request.messageId(), (int) request.bytes());
+            return ResponseEntity.ok(Map.of("callback", callback, "label", i18n.msg(language, "bot.ai.analyze")));
+        } catch (RuntimeException ex) {
             return ResponseEntity.status(503).build();
         }
     }
