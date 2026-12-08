@@ -21,7 +21,6 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.cache.CacheManager;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
-import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
@@ -29,17 +28,12 @@ import java.time.Instant;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.redirectedUrl;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.redirectedUrlPattern;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
- * Матрица изоляции ролей — базовый enterprise-smoke для RBAC.
- * Цель: USER не должен ни прямо, ни через подмену query-параметров, ни через
- * обход URL попасть в admin-раздел или admin-API. Любая попытка → тихий
- * редирект на /dashboard/me (AccessDeniedHandler), без раскрытия существования
- * admin-страниц.
+ * Матрица доступа администратора и блокировки старых USER-сессий.
  */
 @SpringBootTest
 @AutoConfigureMockMvc
@@ -98,22 +92,22 @@ class DashboardAccessIsolationIntegrationTest {
     // ─── Публичный login ─────────────────────────────────────────────────────
 
     @Test
-    @DisplayName("GET /dashboard/login: anon=200, USER/ADMIN → landing по роли")
+    @DisplayName("GET /dashboard/login: login shell for anon/USER, overview for ADMIN")
     void loginPage() throws Exception {
         mockMvc.perform(get("/dashboard/login")).andExpect(status().isOk());
         mockMvc.perform(get("/dashboard/login").with(user(USER_42)))
-                .andExpect(redirectedUrl("/dashboard/me"));
+                .andExpect(status().isOk());
         mockMvc.perform(get("/dashboard/login").with(user(ADMIN)))
                 .andExpect(redirectedUrl("/dashboard/overview"));
     }
 
     @Test
-    @DisplayName("GET /dashboard: anon→/login, USER→/me, ADMIN→/overview")
+    @DisplayName("GET /dashboard: anon→/login, USER=403, ADMIN→/overview")
     void rootRouting() throws Exception {
         mockMvc.perform(get("/dashboard"))
                 .andExpect(redirectedUrlPattern("**/dashboard/login"));
         mockMvc.perform(get("/dashboard").with(user(USER_42)))
-                .andExpect(redirectedUrl("/dashboard/me"));
+                .andExpect(status().isForbidden());
         mockMvc.perform(get("/dashboard").with(user(ADMIN)))
                 .andExpect(redirectedUrl("/dashboard/overview"));
     }
@@ -121,7 +115,7 @@ class DashboardAccessIsolationIntegrationTest {
     // ─── Admin-страницы: USER тихо улетает на /me ────────────────────────────
 
     @Test
-    @DisplayName("USER на admin-страницах → silent redirect /dashboard/me")
+    @DisplayName("USER не видит admin-страницы")
     void userCannotReachAdminPages() throws Exception {
         for (String url : new String[]{
                 "/dashboard/overview",
@@ -131,8 +125,7 @@ class DashboardAccessIsolationIntegrationTest {
                 "/dashboard/chats",
                 "/dashboard/events"}) {
             mockMvc.perform(get(url).with(user(USER_42)))
-                    .andExpect(status().is3xxRedirection())
-                    .andExpect(redirectedUrl("/dashboard/me"));
+                    .andExpect(status().isForbidden());
         }
     }
 
@@ -188,55 +181,17 @@ class DashboardAccessIsolationIntegrationTest {
     }
 
     @Test
-    @DisplayName("USER на свои stats-эндпоинты → 200 (overview, user/own, events)")
-    void userCanReachOwnStatsEndpoints() throws Exception {
-        mockMvc.perform(get("/dashboard/api/stats/overview").with(user(USER_42)))
-                .andExpect(status().isOk());
-        mockMvc.perform(get("/dashboard/api/stats/user/42").with(user(USER_42)))
-                .andExpect(status().isOk());
-        mockMvc.perform(get("/dashboard/api/stats/recent").with(user(USER_42)))
-                .andExpect(status().isOk());
-    }
-
-    // ─── Личное API: USER видит свои данные, IDOR защищён ────────────────────
-
-    @Test
-    @DisplayName("USER → /api/me/overview — данные по своему botUserId=42")
-    void userGetsOwnMeOverview() throws Exception {
-        mockMvc.perform(get("/dashboard/api/me/overview").with(user(USER_42)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.totalExports").value(1))
-                .andExpect(jsonPath("$.totalMessages").value(100));
+    void oldUserSessionsCannotAccessPersonalRoutes() throws Exception {
+        for (String url : new String[]{"/dashboard/me", "/dashboard/about", "/dashboard/subscriptions",
+                "/dashboard/api/me", "/dashboard/api/me/overview?userId=99", "/dashboard/api/me/events",
+                "/dashboard/api/stats/overview", "/dashboard/api/stats/recent", "/dashboard/api/stats/user/42"}) {
+            mockMvc.perform(get(url).with(user(USER_42))).andExpect(status().isForbidden());
+        }
     }
 
     @Test
-    @DisplayName("IDOR: USER → /api/me/overview?userId=99 — игнорируется, возвращаются данные по 42")
-    void idorAttemptIgnored() throws Exception {
-        ResultActions r = mockMvc.perform(get("/dashboard/api/me/overview")
-                        .param("userId", "99")
-                        .with(user(USER_42)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.totalExports").value(1))
-                .andExpect(jsonPath("$.totalMessages").value(100));
-        // НЕ 9000 и НЕ 9 — чужие данные mallory (botUserId=99)
-    }
-
-    @Test
-    @DisplayName("USER → /api/me/events — только свои (1 запись), не видит чужих")
-    void userEventsScopedToSelf() throws Exception {
-        mockMvc.perform(get("/dashboard/api/me/events").with(user(USER_42)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$", org.hamcrest.Matchers.hasSize(1)))
-                .andExpect(jsonPath("$[0].taskId").value("a1"));
-    }
-
-    @Test
-    @DisplayName("/dashboard/me доступен и USER, и ADMIN")
-    void mePageAccessibleToBothRoles() throws Exception {
-        mockMvc.perform(get("/dashboard/me").with(user(USER_42)))
-                .andExpect(status().isOk());
-        mockMvc.perform(get("/dashboard/me").with(user(ADMIN)))
-                .andExpect(status().isOk());
+    void adminCanOpenMePage() throws Exception {
+        mockMvc.perform(get("/dashboard/me").with(user(ADMIN))).andExpect(status().isOk());
     }
 
     // ─── Cache-Control: HTML дашборда не должен кэшироваться ────────────────
@@ -253,8 +208,7 @@ class DashboardAccessIsolationIntegrationTest {
                 "/dashboard/users",
                 "/dashboard/chats",
                 "/dashboard/events"}) {
-            var principal = url.equals("/dashboard/me") ? USER_42 : ADMIN;
-            mockMvc.perform(get(url).with(user(principal)))
+            mockMvc.perform(get(url).with(user(ADMIN)))
                     .andExpect(status().isOk())
                     .andExpect(header().string("Cache-Control",
                             org.hamcrest.Matchers.containsString("no-store")));

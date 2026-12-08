@@ -191,4 +191,10 @@ class BotUserLocaleResolverTest {
         // не бросает exception, не пишет в SecurityContext
         assertThat(SecurityContextHolder.getContext().getAuthentication()).isNull();
     }
+
+    @Test
+    void missingLocaleFromRequestWrapperFallsBackToConfiguredDefault() {
+        var request = mock(jakarta.servlet.http.HttpServletRequest.class);
+        assertThat(resolver.resolveLocale(request)).isEqualTo(DEFAULT);
+    }
 }

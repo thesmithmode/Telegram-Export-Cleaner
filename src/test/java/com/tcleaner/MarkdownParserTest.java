@@ -439,4 +439,17 @@ class MarkdownParserTest {
             .put("type", type)
             .put("text", text);
     }
+
+    @Test
+    void handlesMissingCustomEmojiIdsAndIgnoresUnsupportedTopLevelObjects() {
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        var emoji = mapper.createObjectNode().put("type", "custom_emoji");
+        org.assertj.core.api.Assertions.assertThat(com.tcleaner.format.MarkdownParser.parseEntity(null)).isEmpty();
+        org.assertj.core.api.Assertions.assertThat(com.tcleaner.format.MarkdownParser.parseEntity(emoji))
+                .isEqualTo("[emoji]");
+        emoji.put("text", "🌿");
+        org.assertj.core.api.Assertions.assertThat(com.tcleaner.format.MarkdownParser.parseEntity(emoji))
+                .isEqualTo("🌿");
+        org.assertj.core.api.Assertions.assertThat(com.tcleaner.format.MarkdownParser.parseText(emoji)).isEmpty();
+    }
 }

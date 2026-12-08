@@ -45,6 +45,8 @@ public class TelegramAuthController {
         this.adminTelegramId = adminTelegramId;
     }
 
+    private static final String SESSION_TELEGRAM_ID = TelegramAuthController.class.getName() + ".telegramId";
+
     @PostMapping
     public String callback(@RequestParam("initData") String initData,
                            HttpServletRequest request,
@@ -52,6 +54,22 @@ public class TelegramAuthController {
         String ip = clientIp(request);
         TelegramAuthService.LoginOutcome outcome = authService.login(initData, ip, adminTelegramId);
         if (outcome.isFailure()) {
+            HttpSession session = request.getSession(false);
+            if (session != null
+                    && Long.valueOf(outcome.tgUserId()).equals(session.getAttribute(SESSION_TELEGRAM_ID))) {
+                // A verified duplicate can keep this existing session, but cannot create or rotate one.
+                writeTgUidCookie(response, outcome.tgUserId(), request.isSecure());
+                return "redirect:/dashboard/overview";
+            }
+            if (session != null) {
+                session.invalidate();
+            }
+            SecurityContextHolder.clearContext();
+            Cookie identity = new Cookie("tg_uid", "");
+            identity.setPath("/dashboard");
+            identity.setSecure(request.isSecure());
+            identity.setMaxAge(0);
+            response.addCookie(identity);
             return "redirect:/dashboard/login?error=" + outcome.errorCode();
         }
         return finalizeLogin(outcome.loginResult(), outcome.tgUserId(), request, response, ip);
@@ -79,14 +97,13 @@ public class TelegramAuthController {
         context.setAuthentication(auth);
         SecurityContextHolder.setContext(context);
         contextRepository.saveContext(context, request, response);
+        request.getSession(false).setAttribute(SESSION_TELEGRAM_ID, tgUserId);
 
         writeTgUidCookie(response, tgUserId, request.isSecure());
 
         log.info("Telegram Mini App login: tgId={} role={} user='{}' ip={}",
                 tgUserId, role, user.getUsername(), ip);
-        return role == DashboardRole.ADMIN
-                ? "redirect:/dashboard/overview"
-                : "redirect:/dashboard/me";
+        return "redirect:/dashboard/overview";
     }
 
     /**

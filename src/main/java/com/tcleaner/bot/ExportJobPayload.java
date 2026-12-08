@@ -36,6 +36,7 @@ public record ExportJobPayload(
         @JsonProperty("exclude_keywords") String excludeKeywords,
         @JsonProperty("source") String source,
         @JsonProperty("subscription_id") Long subscriptionId,
-        @JsonProperty("cancel_button_text") String cancelButtonText
+        @JsonProperty("cancel_button_text") String cancelButtonText,
+        @JsonProperty("preserve_links") Boolean preserveLinks
 ) {
 }

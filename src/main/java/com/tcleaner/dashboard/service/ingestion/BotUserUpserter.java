@@ -71,6 +71,19 @@ public class BotUserUpserter {
                 .orElse(BotLanguage.EN);
     }
 
+    @Transactional(readOnly = true)
+    public boolean preservesLinks(long botUserId) {
+        return repository.findById(botUserId).map(BotUser::isPreserveLinks).orElse(false);
+    }
+
+    @Transactional
+    public void setPreserveLinks(long botUserId, boolean preserveLinks) {
+        BotUser user = repository.findById(botUserId)
+                .orElseGet(() -> upsert(botUserId, null, null, Instant.now()));
+        user.setPreserveLinks(preserveLinks);
+        repository.save(user);
+    }
+
     @Transactional
     public void setLanguage(long botUserId, String code) {
         Instant ts = Instant.now();

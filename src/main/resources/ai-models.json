@@ -1,0 +1,35 @@
+{
+  "openai": [
+    {"id": "gpt-4.1-mini", "inputUsdPerMillion": 0.40, "outputUsdPerMillion": 1.60},
+    {"id": "gpt-4.1", "inputUsdPerMillion": 2, "outputUsdPerMillion": 8},
+    {"id": "gpt-4.1-nano", "inputUsdPerMillion": 0.10, "outputUsdPerMillion": 0.40},
+    {"id": "gpt-5-mini", "outputTokens": 8192},
+    {"id": "gpt-5", "outputTokens": 8192},
+    {"id": "gpt-5-nano", "outputTokens": 8192}
+  ],
+  "anthropic": [
+    {"id": "claude-haiku-4-5"},
+    {"id": "claude-sonnet-4-6"},
+    {"id": "claude-opus-4-6"}
+  ],
+  "google": [
+    {"id": "gemini-2.5-flash"},
+    {"id": "gemini-2.5-pro", "outputTokens": 8192},
+    {"id": "gemini-2.5-flash-lite"}
+  ],
+  "zai": [
+    {"id": "glm-4.7-flash", "inputUsdPerMillion": 0, "outputUsdPerMillion": 0, "disableThinking": true},
+    {"id": "glm-5.2", "disableThinking": true},
+    {"id": "glm-5.3", "outputTokens": 8192},
+    {"id": "glm-4.7"}
+  ],
+  "minimax": [
+    {"id": "MiniMax-M3"},
+    {"id": "MiniMax-M3.1-Flash", "outputTokens": 8192},
+    {"id": "MiniMax-M4", "outputTokens": 8192}
+  ],
+  "moonshot": [
+    {"id": "kimi-k2.6", "disableThinking": true},
+    {"id": "kimi-k2.5", "outputTokens": 8192}
+  ]
+}

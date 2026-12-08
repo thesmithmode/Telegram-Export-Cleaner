@@ -35,23 +35,16 @@ public class DashboardPageController {
         if (principal == null) {
             return "redirect:/dashboard/login";
         }
-        return landingFor(principal);
+        return "redirect:/dashboard/overview";
     }
 
     @GetMapping("/login")
     public String login(@AuthenticationPrincipal DashboardUserDetails principal, Model model) {
-        if (principal != null) {
-            return landingFor(principal);
+        if (principal != null && principal.getDashboardRole() == DashboardRole.ADMIN) {
+            return "redirect:/dashboard/overview";
         }
         model.addAttribute("botUsername", botUsername);
         return "dashboard/login";
-    }
-
-    /** ADMIN → /overview, любой другой авторизованный → /me. */
-    private String landingFor(DashboardUserDetails principal) {
-        return principal.getDashboardRole() == DashboardRole.ADMIN
-                ? "redirect:/dashboard/overview"
-                : "redirect:/dashboard/me";
     }
 
     @GetMapping("/overview")

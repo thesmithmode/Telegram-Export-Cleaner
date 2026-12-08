@@ -125,7 +125,7 @@ class SubscriptionControllerTest {
 
         mockMvc.perform(get("/dashboard/api/subscriptions")
                         .param("userId", "999")   // должен игнорироваться
-                        .with(user(USER_1)))
+                        .with(DashboardTestUsers.controllerPrincipal(USER_1)))
                 .andExpect(status().isOk())
                 .andExpect(content().contentType(MediaType.APPLICATION_JSON))
                 .andExpect(jsonPath("$[0].botUserId").value(1))
@@ -176,7 +176,7 @@ class SubscriptionControllerTest {
         when(subscriptionService.findById(20L)).thenReturn(Optional.of(foreignSub));
 
         mockMvc.perform(get("/dashboard/api/subscriptions/20")
-                        .with(user(USER_1)))
+                        .with(DashboardTestUsers.controllerPrincipal(USER_1)))
                 .andExpect(status().isNotFound());
     }
 
@@ -210,7 +210,7 @@ class SubscriptionControllerTest {
         mockMvc.perform(post("/dashboard/api/subscriptions")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(req))
-                        .with(user(USER_1)).with(csrf()))
+                        .with(DashboardTestUsers.controllerPrincipal(USER_1)).with(csrf()))
                 .andExpect(status().isCreated())
                 .andExpect(content().contentType(MediaType.APPLICATION_JSON))
                 .andExpect(jsonPath("$.id").value(10))
@@ -247,7 +247,7 @@ class SubscriptionControllerTest {
         mockMvc.perform(post("/dashboard/api/subscriptions")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(req))
-                        .with(user(USER_1)).with(csrf()))
+                        .with(DashboardTestUsers.controllerPrincipal(USER_1)).with(csrf()))
                 .andExpect(status().isConflict());
     }
 
@@ -266,7 +266,7 @@ class SubscriptionControllerTest {
         mockMvc.perform(post("/dashboard/api/subscriptions")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(req))
-                        .with(user(USER_1)).with(csrf()))
+                        .with(DashboardTestUsers.controllerPrincipal(USER_1)).with(csrf()))
                 .andExpect(status().isBadRequest());
     }
 
@@ -279,7 +279,7 @@ class SubscriptionControllerTest {
         when(subscriptionService.findById(20L)).thenReturn(Optional.of(foreignSub));
 
         mockMvc.perform(patch("/dashboard/api/subscriptions/20/pause")
-                        .with(user(USER_1)).with(csrf()))
+                        .with(DashboardTestUsers.controllerPrincipal(USER_1)).with(csrf()))
                 .andExpect(status().isNotFound());
     }
 
@@ -295,7 +295,7 @@ class SubscriptionControllerTest {
         when(chatRepository.findById(100L)).thenReturn(Optional.of(stubChat(100L)));
 
         mockMvc.perform(patch("/dashboard/api/subscriptions/10/pause")
-                        .with(user(USER_1)).with(csrf()))
+                        .with(DashboardTestUsers.controllerPrincipal(USER_1)).with(csrf()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("PAUSED"));
     }
@@ -334,7 +334,7 @@ class SubscriptionControllerTest {
         when(chatRepository.findById(100L)).thenReturn(Optional.of(stubChat(100L)));
 
         mockMvc.perform(patch("/dashboard/api/subscriptions/10/resume")
-                        .with(user(USER_1)).with(csrf()))
+                        .with(DashboardTestUsers.controllerPrincipal(USER_1)).with(csrf()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.id").value(10))
                 .andExpect(jsonPath("$.status").value("ACTIVE"));
@@ -350,7 +350,7 @@ class SubscriptionControllerTest {
                 .thenThrow(new IllegalStateException("archived subscription cannot be resumed"));
 
         mockMvc.perform(patch("/dashboard/api/subscriptions/10/resume")
-                        .with(user(USER_1)).with(csrf()))
+                        .with(DashboardTestUsers.controllerPrincipal(USER_1)).with(csrf()))
                 .andExpect(status().isConflict());
     }
 
@@ -376,7 +376,7 @@ class SubscriptionControllerTest {
         when(subscriptionService.findById(10L)).thenReturn(Optional.of(sub));
 
         mockMvc.perform(delete("/dashboard/api/subscriptions/10")
-                        .with(user(USER_1)).with(csrf()))
+                        .with(DashboardTestUsers.controllerPrincipal(USER_1)).with(csrf()))
                 .andExpect(status().isNoContent());
 
         verify(subscriptionService).delete(10L);
@@ -389,7 +389,7 @@ class SubscriptionControllerTest {
         when(subscriptionService.findById(20L)).thenReturn(Optional.of(foreignSub));
 
         mockMvc.perform(delete("/dashboard/api/subscriptions/20")
-                        .with(user(USER_1)).with(csrf()))
+                        .with(DashboardTestUsers.controllerPrincipal(USER_1)).with(csrf()))
                 .andExpect(status().isNotFound());
     }
 
@@ -399,7 +399,7 @@ class SubscriptionControllerTest {
     @DisplayName("list: USER без botUserId (unbound) → 401")
     void list_unboundUser_401() throws Exception {
         mockMvc.perform(get("/dashboard/api/subscriptions")
-                        .with(user(UNBOUND)))
+                        .with(DashboardTestUsers.controllerPrincipal(UNBOUND)))
                 .andExpect(status().isUnauthorized());
     }
 
@@ -413,7 +413,7 @@ class SubscriptionControllerTest {
         when(chatRepository.findById(100L)).thenReturn(Optional.of(stubChatWithTitle(100L, "My Chat")));
 
         mockMvc.perform(get("/dashboard/api/subscriptions/10")
-                        .with(user(USER_1)))
+                        .with(DashboardTestUsers.controllerPrincipal(USER_1)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.id").value(10))
                 .andExpect(jsonPath("$.chatDisplay").value("My Chat (100)"));
@@ -427,7 +427,7 @@ class SubscriptionControllerTest {
         when(chatRepository.findById(100L)).thenReturn(Optional.empty());
 
         mockMvc.perform(get("/dashboard/api/subscriptions/10")
-                        .with(user(USER_1)))
+                        .with(DashboardTestUsers.controllerPrincipal(USER_1)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.chatDisplay").value("100"));
     }
@@ -443,7 +443,7 @@ class SubscriptionControllerTest {
         mockMvc.perform(post("/dashboard/api/subscriptions")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(req))
-                        .with(user(USER_1)).with(csrf()))
+                        .with(DashboardTestUsers.controllerPrincipal(USER_1)).with(csrf()))
                 .andExpect(status().isBadRequest());
     }
 
@@ -456,7 +456,7 @@ class SubscriptionControllerTest {
         mockMvc.perform(post("/dashboard/api/subscriptions")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(req))
-                        .with(user(USER_1)).with(csrf()))
+                        .with(DashboardTestUsers.controllerPrincipal(USER_1)).with(csrf()))
                 .andExpect(status().isBadRequest());
 
         verifyNoInteractions(chatUpserter);
@@ -477,7 +477,7 @@ class SubscriptionControllerTest {
         mockMvc.perform(post("/dashboard/api/subscriptions")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(req))
-                        .with(user(USER_1)).with(csrf()))
+                        .with(DashboardTestUsers.controllerPrincipal(USER_1)).with(csrf()))
                 .andExpect(status().isConflict());
     }
 
@@ -490,7 +490,7 @@ class SubscriptionControllerTest {
         mockMvc.perform(post("/dashboard/api/subscriptions")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(req))
-                        .with(user(UNBOUND)).with(csrf()))
+                        .with(DashboardTestUsers.controllerPrincipal(UNBOUND)).with(csrf()))
                 .andExpect(status().isUnauthorized());
     }
 
@@ -510,7 +510,7 @@ class SubscriptionControllerTest {
         mockMvc.perform(post("/dashboard/api/subscriptions")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(req))
-                        .with(user(USER_1)).with(csrf()))
+                        .with(DashboardTestUsers.controllerPrincipal(USER_1)).with(csrf()))
                 .andExpect(status().isCreated());
 
         verify(chatUpserter).upsert(eq("valid_chat"), eq("@valid_chat"), any(), any(), any());
@@ -527,7 +527,7 @@ class SubscriptionControllerTest {
                 .thenThrow(new NoSuchElementException("subscription disappeared"));
 
         mockMvc.perform(patch("/dashboard/api/subscriptions/10/pause")
-                        .with(user(USER_1)).with(csrf()))
+                        .with(DashboardTestUsers.controllerPrincipal(USER_1)).with(csrf()))
                 .andExpect(status().isNotFound());
     }
 
@@ -540,7 +540,7 @@ class SubscriptionControllerTest {
                 .thenThrow(new NoSuchElementException("subscription disappeared"));
 
         mockMvc.perform(patch("/dashboard/api/subscriptions/10/resume")
-                        .with(user(USER_1)).with(csrf()))
+                        .with(DashboardTestUsers.controllerPrincipal(USER_1)).with(csrf()))
                 .andExpect(status().isNotFound());
     }
 
@@ -553,7 +553,7 @@ class SubscriptionControllerTest {
                 .when(subscriptionService).delete(10L);
 
         mockMvc.perform(delete("/dashboard/api/subscriptions/10")
-                        .with(user(USER_1)).with(csrf()))
+                        .with(DashboardTestUsers.controllerPrincipal(USER_1)).with(csrf()))
                 .andExpect(status().isNotFound());
     }
 
@@ -617,7 +617,7 @@ class SubscriptionControllerTest {
     void list_emptyResult_returnsEmptyArray() throws Exception {
         when(subscriptionService.listForUser(1L)).thenReturn(List.of());
 
-        mockMvc.perform(get("/dashboard/api/subscriptions").with(user(USER_1)))
+        mockMvc.perform(get("/dashboard/api/subscriptions").with(DashboardTestUsers.controllerPrincipal(USER_1)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.length()").value(0));
     }

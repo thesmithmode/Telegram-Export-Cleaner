@@ -82,11 +82,10 @@ class DashboardPageControllerTest {
     }
 
     @Test
-    @DisplayName("GET /dashboard/ (USER) — 302 на /dashboard/me")
-    void rootRedirectsUserToMe() throws Exception {
+    @DisplayName("GET /dashboard/ (USER) — 403")
+    void rootBlocksUser() throws Exception {
         mockMvc.perform(get("/dashboard/").with(user(USER)))
-                .andExpect(status().is3xxRedirection())
-                .andExpect(redirectedUrl("/dashboard/me"));
+                .andExpect(status().isForbidden());
     }
 
     @Test
@@ -98,11 +97,10 @@ class DashboardPageControllerTest {
     }
 
     @Test
-    @DisplayName("GET /dashboard/login (USER) — 302 на /dashboard/me")
-    void loginRedirectsUser() throws Exception {
+    @DisplayName("GET /dashboard/login (legacy USER) — login shell")
+    void loginShellForOldUserSession() throws Exception {
         mockMvc.perform(get("/dashboard/login").with(user(USER)))
-                .andExpect(status().is3xxRedirection())
-                .andExpect(redirectedUrl("/dashboard/me"));
+                .andExpect(status().isOk());
     }
 
     @Test
@@ -143,17 +141,16 @@ class DashboardPageControllerTest {
     }
 
     @Test
-    @DisplayName("GET /dashboard/overview (USER) — 302 на /dashboard/me (silent redirect, admin-only)")
-    void overviewRedirectsUserToMe() throws Exception {
+    @DisplayName("GET /dashboard/overview (USER) — 403")
+    void overviewBlocksUser() throws Exception {
         mockMvc.perform(get("/dashboard/overview").with(user(USER)))
-                .andExpect(status().is3xxRedirection())
-                .andExpect(redirectedUrl("/dashboard/me"));
+                .andExpect(status().isForbidden());
     }
 
     @Test
     @DisplayName("GET /dashboard/error — 200, generic error page")
     void errorPageRenders() throws Exception {
-        mockMvc.perform(get("/dashboard/error").with(user(USER)))
+        mockMvc.perform(get("/dashboard/error").with(user(ADMIN)))
                 .andExpect(status().isOk())
                 .andExpect(content().string(containsString("error-wrap")));
     }
@@ -169,11 +166,10 @@ class DashboardPageControllerTest {
     }
 
     @Test
-    @DisplayName("GET /dashboard/users (USER) — 302 silent redirect на /dashboard/me")
+    @DisplayName("GET /dashboard/users (USER) — 403")
     void usersBlockedForUser() throws Exception {
         mockMvc.perform(get("/dashboard/users").with(user(USER)))
-                .andExpect(status().is3xxRedirection())
-                .andExpect(redirectedUrl("/dashboard/me"));
+                .andExpect(status().isForbidden());
     }
 
     @Test
@@ -197,20 +193,18 @@ class DashboardPageControllerTest {
     }
 
     @Test
-    @DisplayName("GET /dashboard/user/999 (USER) — 302 silent redirect (admin-only URL)")
+    @DisplayName("GET /dashboard/user/999 (USER) — 403")
     void userDetailBlockedForUser() throws Exception {
         mockMvc.perform(get("/dashboard/user/999").with(user(USER)))
-                .andExpect(status().is3xxRedirection())
-                .andExpect(redirectedUrl("/dashboard/me"));
+                .andExpect(status().isForbidden());
     }
 
     @Test
-    @DisplayName("GET /dashboard/user/1 (USER с тем же botUserId) — 302 (admin-only URL, не даём IDOR)")
+    @DisplayName("GET /dashboard/user/1 (USER с тем же botUserId) — 403")
     void userDetailBlockedEvenForOwnIdForUser() throws Exception {
-        // Даже «свой» botUserId через admin-URL не отдаём — у USER есть только /me.
+        // Даже собственные данные USER через панель недоступны.
         mockMvc.perform(get("/dashboard/user/1").with(user(USER)))
-                .andExpect(status().is3xxRedirection())
-                .andExpect(redirectedUrl("/dashboard/me"));
+                .andExpect(status().isForbidden());
     }
 
     @Test
@@ -222,11 +216,10 @@ class DashboardPageControllerTest {
     }
 
     @Test
-    @DisplayName("GET /dashboard/user/1 (USER без botUserId) — 302 silent redirect")
+    @DisplayName("GET /dashboard/user/1 (USER без botUserId) — 403")
     void userDetailBlockedForUnboundUser() throws Exception {
         mockMvc.perform(get("/dashboard/user/1").with(user(DashboardTestUsers.unboundUser())))
-                .andExpect(status().is3xxRedirection())
-                .andExpect(redirectedUrl("/dashboard/me"));
+                .andExpect(status().isForbidden());
     }
 
     // ─── PR-12: chats / events pages ─────────────────────────────────────────
@@ -251,11 +244,10 @@ class DashboardPageControllerTest {
     }
 
     @Test
-    @DisplayName("GET /dashboard/chats (USER) — 302 silent redirect")
+    @DisplayName("GET /dashboard/chats (USER) — 403")
     void chatsBlockedForUser() throws Exception {
         mockMvc.perform(get("/dashboard/chats").with(user(USER)))
-                .andExpect(status().is3xxRedirection())
-                .andExpect(redirectedUrl("/dashboard/me"));
+                .andExpect(status().isForbidden());
     }
 
     @Test
@@ -277,10 +269,9 @@ class DashboardPageControllerTest {
     }
 
     @Test
-    @DisplayName("GET /dashboard/events (USER) — 302 silent redirect")
+    @DisplayName("GET /dashboard/events (USER) — 403")
     void eventsBlockedForUser() throws Exception {
         mockMvc.perform(get("/dashboard/events").with(user(USER)))
-                .andExpect(status().is3xxRedirection())
-                .andExpect(redirectedUrl("/dashboard/me"));
+                .andExpect(status().isForbidden());
     }
 }

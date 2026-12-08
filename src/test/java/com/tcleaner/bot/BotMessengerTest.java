@@ -44,7 +44,7 @@ class BotMessengerTest {
     private BotMessenger botMessenger;
 
     private void setupMessenger() {
-        botMessenger = new BotMessenger(mockTelegramClient);
+        botMessenger = new BotMessenger(mockTelegramClient, "synthetic");
     }
 
     @SuppressWarnings("unchecked")
@@ -53,6 +53,39 @@ class BotMessengerTest {
         when(response.getErrorCode()).thenReturn(errorCode);
         when(response.getErrorDescription()).thenReturn(description);
         return new TelegramApiRequestException("editMessageText failed", response);
+    }
+
+    @Test
+    void returnsTheIdOnlyForDeliveredMessages() throws TelegramApiException {
+        setupMessenger();
+        var sent = new Message();
+        sent.setMessageId(81);
+        when(mockTelegramClient.execute(any(SendMessage.class))).thenReturn(sent, null, sent);
+        assertEquals(81, botMessenger.sendGetId(12L, "queued"));
+        assertEquals(0, botMessenger.sendGetId(12L, "failed"));
+        assertDoesNotThrow(() -> botMessenger.send(12L, "delivered"));
+    }
+
+    @Test
+    void transientEditRejectionsLeaveTerminalUpdateEligibleForRetry() throws TelegramApiException {
+        setupMessenger();
+        var throttled = telegramRequestException(429, "try later");
+        var unavailable = telegramRequestException(503, "temporarily unavailable");
+        var redirected = telegramRequestException(302, "temporary redirect");
+        when(mockTelegramClient.execute(any(EditMessageText.class)))
+                .thenThrow(throttled, unavailable, redirected, new TelegramApiException());
+        for (int attempt = 0; attempt < 4; attempt++) {
+            org.junit.jupiter.api.Assertions.assertFalse(botMessenger.tryEditMessage(12L, 8, "done", null));
+        }
+    }
+
+    @Test
+    void actionWithoutATaskIdRunsWithoutRegisteringATaskLock() {
+        setupMessenger();
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        botMessenger.withTaskMessageLock(null, calls::incrementAndGet);
+        botMessenger.withTaskMessageLock(" ", calls::incrementAndGet);
+        assertEquals(2, calls.get());
     }
 
     @Nested
@@ -522,8 +555,26 @@ class BotMessengerTest {
             when(mockTelegramClient.execute(any(SetChatMenuButton.class)))
                     .thenThrow(new TelegramApiException("invalid url"));
 
-            assertDoesNotThrow(() -> botMessenger.setChatMenuButton("https://x.invalid", "Open"));
+            assertDoesNotThrow(() -> botMessenger.setAdminChatMenuButton(42L, "https://x.invalid"));
         }
+    }
+
+    @Test
+    @org.junit.jupiter.api.extension.ExtendWith(org.springframework.boot.test.system.OutputCaptureExtension.class)
+    void aiMessagingAndAdminMenuDoNotLeakTelegramExceptions(org.springframework.boot.test.system.CapturedOutput output)
+            throws TelegramApiException {
+        setupMessenger();
+        String fake = "synthetic-credential-and-export-fixture";
+        when(mockTelegramClient.execute(any(SendMessage.class))).thenThrow(new TelegramApiException(fake));
+        when(mockTelegramClient.execute(any(org.telegram.telegrambots.meta.api.methods.updatingmessages.DeleteMessage.class)))
+                .thenThrow(new TelegramApiException(fake));
+        botMessenger.sendSensitive(42L, fake, null);
+        botMessenger.deleteSensitiveMessage(42L, 10);
+        org.assertj.core.api.Assertions.assertThat(output.getAll()).doesNotContain(fake);
+        botMessenger.resetChatMenuButton();
+        var menu = ArgumentCaptor.forClass(SetChatMenuButton.class);
+        verify(mockTelegramClient).execute(menu.capture());
+        assertEquals(null, menu.getValue().getChatId());
     }
 
 }

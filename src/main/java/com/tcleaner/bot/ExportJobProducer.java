@@ -5,6 +5,7 @@ import com.tcleaner.dashboard.domain.ExportSource;
 import com.tcleaner.dashboard.events.StatsEventPayload;
 import com.tcleaner.dashboard.events.StatsEventType;
 import com.tcleaner.dashboard.events.StatsStreamPublisher;
+import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
@@ -30,6 +31,7 @@ public class ExportJobProducer {
     private final StringRedisTemplate redis;
     private final ObjectMapper objectMapper;
     private final String queueName;
+    private final BotUserUpserter users;
     private final ObjectProvider<StatsStreamPublisher> statsPublisherProvider;
     @Value("${dashboard.stats.stream.key:stats:events}")
     private String statsStreamKey = "stats:events";
@@ -40,11 +42,13 @@ public class ExportJobProducer {
             StringRedisTemplate redis,
             ObjectMapper objectMapper,
             @Value("${telegram.queue.name}") String queueName,
-            ObjectProvider<StatsStreamPublisher> statsPublisherProvider
+            ObjectProvider<StatsStreamPublisher> statsPublisherProvider,
+            BotUserUpserter users
     ) {
         this.redis = redis;
         this.objectMapper = objectMapper;
         this.queueName = queueName;
+        this.users = users;
         this.statsPublisherProvider = statsPublisherProvider;
     }
 
@@ -208,6 +212,7 @@ public class ExportJobProducer {
                 .keywords(keywords)
                 .excludeKeywords(excludeKeywords)
                 .cancelButtonText(cancelButtonText)
+                .preserveLinks(users.preservesLinks(userId) ? Boolean.TRUE : null)
                 .build();
 
         String json;
@@ -395,8 +400,12 @@ public class ExportJobProducer {
         }
     }
 
+    String currentExportReservation(long userId) {
+        return redis.opsForValue().get(ACTIVE_EXPORT_PREFIX + userId);
+    }
+
     public String getActiveExport(long userId) {
-        String taskId = redis.opsForValue().get(ACTIVE_EXPORT_PREFIX + userId);
+        String taskId = currentExportReservation(userId);
         if (taskId == null) {
             return null;
         }
@@ -570,7 +579,7 @@ public class ExportJobProducer {
     }
 
     public void cancelExport(long userId) {
-        String taskId = redis.opsForValue().get(ACTIVE_EXPORT_PREFIX + userId);
+        String taskId = currentExportReservation(userId);
         if (taskId == null) {
             log.warn("Нет активного экспорта для пользователя {}", userId);
             return;
@@ -619,6 +628,17 @@ public class ExportJobProducer {
      */
     public String enqueueSubscription(long userId, long userChatId, String chatIdentifier,
                                       String fromDate, String toDate, long subscriptionId) {
+        return enqueueSubscription(userId, userChatId, chatIdentifier, null, fromDate, toDate, subscriptionId);
+    }
+
+    public String enqueueSubscription(long userId, long userChatId, String chatIdentifier, Integer topicId,
+                                      String fromDate, String toDate, long subscriptionId) {
+        return enqueueSubscription(userId, userChatId, chatIdentifier, topicId, fromDate, toDate,
+                subscriptionId, false);
+    }
+
+    public String enqueueSubscription(long userId, long userChatId, String chatIdentifier, Integer topicId,
+                                      String fromDate, String toDate, long subscriptionId, boolean preserveLinks) {
         String taskId = "sub_" + UUID.randomUUID().toString().replace("-", "").substring(0, TASK_ID_LENGTH);
 
         ExportJobPayload payload = ExportJobPayload.builder()
@@ -626,10 +646,12 @@ public class ExportJobProducer {
                 .userId(userId)
                 .userChatId(userChatId)
                 .chatId(chatIdentifier)
+                .topicId(topicId)
                 .fromDate(fromDate)
                 .toDate(toDate)
                 .source(ExportSource.SUBSCRIPTION.name().toLowerCase())
                 .subscriptionId(subscriptionId)
+                .preserveLinks(preserveLinks ? Boolean.TRUE : null)
                 .build();
 
         String json;
@@ -653,6 +675,7 @@ public class ExportJobProducer {
                         .taskId(taskId)
                         .botUserId(userId)
                         .chatIdRaw(chatIdentifier)
+                        .topicId(topicId)
                         .fromDate(fromDate)
                         .toDate(toDate)
                         .status("queued")

@@ -76,7 +76,7 @@ class FeedbackControllerTest {
         when(botMessenger.trySendWithKeyboard(anyLong(), anyString(), any())).thenReturn(true);
 
         mvc.perform(post(URL)
-                        .with(user(USER_42)).with(csrf())
+                        .with(DashboardTestUsers.controllerPrincipal(USER_42)).with(csrf())
                         .contentType(APPLICATION_JSON)
                         .content("{\"message\":\"Привет, всё работает!\"}"))
                 .andExpect(status().isNoContent());
@@ -89,7 +89,7 @@ class FeedbackControllerTest {
     @DisplayName("пустое сообщение → 400 (@NotBlank)")
     void blankMessageReturns400() throws Exception {
         mvc.perform(post(URL)
-                        .with(user(USER_42)).with(csrf())
+                        .with(DashboardTestUsers.controllerPrincipal(USER_42)).with(csrf())
                         .contentType(APPLICATION_JSON)
                         .content("{\"message\":\"\"}"))
                 .andExpect(status().isBadRequest());
@@ -101,7 +101,7 @@ class FeedbackControllerTest {
     void tooLongReturns400() throws Exception {
         String tooLong = "a".repeat(2001);
         mvc.perform(post(URL)
-                        .with(user(USER_42)).with(csrf())
+                        .with(DashboardTestUsers.controllerPrincipal(USER_42)).with(csrf())
                         .contentType(APPLICATION_JSON)
                         .content("{\"message\":\"" + tooLong + "\"}"))
                 .andExpect(status().isBadRequest());
@@ -112,7 +112,7 @@ class FeedbackControllerTest {
     @DisplayName("unbound USER (botUserId=null) → 401")
     void unboundReturns401() throws Exception {
         mvc.perform(post(URL)
-                        .with(user(UNBOUND)).with(csrf())
+                        .with(DashboardTestUsers.controllerPrincipal(UNBOUND)).with(csrf())
                         .contentType(APPLICATION_JSON)
                         .content("{\"message\":\"hi\"}"))
                 .andExpect(status().isUnauthorized());
@@ -141,7 +141,7 @@ class FeedbackControllerTest {
     @DisplayName("без CSRF → 403")
     void missingCsrfReturns403() throws Exception {
         mvc.perform(post(URL)
-                        .with(user(USER_42))
+                        .with(DashboardTestUsers.controllerPrincipal(USER_42))
                         .contentType(APPLICATION_JSON)
                         .content("{\"message\":\"hi\"}"))
                 .andExpect(status().isForbidden());
@@ -152,10 +152,10 @@ class FeedbackControllerTest {
     void rateLimited() throws Exception {
         when(botMessenger.trySendWithKeyboard(anyLong(), anyString(), any())).thenReturn(true);
 
-        mvc.perform(post(URL).with(user(USER_42)).with(csrf())
+        mvc.perform(post(URL).with(DashboardTestUsers.controllerPrincipal(USER_42)).with(csrf())
                         .contentType(APPLICATION_JSON).content("{\"message\":\"m1\"}"))
                 .andExpect(status().isNoContent());
-        mvc.perform(post(URL).with(user(USER_42)).with(csrf())
+        mvc.perform(post(URL).with(DashboardTestUsers.controllerPrincipal(USER_42)).with(csrf())
                         .contentType(APPLICATION_JSON).content("{\"message\":\"m2\"}"))
                 .andExpect(status().isTooManyRequests());
 
@@ -166,12 +166,12 @@ class FeedbackControllerTest {
     void adminCanBlockAndUnblockFeedbackWithoutBlockingOtherFeatures() throws Exception {
         when(botMessenger.trySendWithKeyboard(anyLong(), anyString(), any())).thenReturn(true);
         org.assertj.core.api.Assertions.assertThat(feedback.moderate(999L, 999L, 42L, true)).isTrue();
-        mvc.perform(post(URL).with(user(USER_42)).with(csrf())
+        mvc.perform(post(URL).with(DashboardTestUsers.controllerPrincipal(USER_42)).with(csrf())
                         .contentType(APPLICATION_JSON).content("{\"message\":\"blocked\"}"))
                 .andExpect(status().isForbidden());
         verify(botMessenger, never()).trySendWithKeyboard(anyLong(), anyString(), any());
         org.assertj.core.api.Assertions.assertThat(feedback.moderate(999L, 999L, 42L, false)).isTrue();
-        mvc.perform(post(URL).with(user(USER_42)).with(csrf())
+        mvc.perform(post(URL).with(DashboardTestUsers.controllerPrincipal(USER_42)).with(csrf())
                         .contentType(APPLICATION_JSON).content("{\"message\":\"allowed\"}"))
                 .andExpect(status().isNoContent());
     }
@@ -181,12 +181,12 @@ class FeedbackControllerTest {
     void sendFailureReturns503() throws Exception {
         when(botMessenger.trySendWithKeyboard(anyLong(), anyString(), any())).thenReturn(false);
 
-        mvc.perform(post(URL).with(user(USER_42)).with(csrf())
+        mvc.perform(post(URL).with(DashboardTestUsers.controllerPrincipal(USER_42)).with(csrf())
                         .contentType(APPLICATION_JSON).content("{\"message\":\"m\"}"))
                 .andExpect(status().isServiceUnavailable());
 
         when(botMessenger.trySendWithKeyboard(anyLong(), anyString(), any())).thenReturn(true);
-        mvc.perform(post(URL).with(user(USER_42)).with(csrf())
+        mvc.perform(post(URL).with(DashboardTestUsers.controllerPrincipal(USER_42)).with(csrf())
                         .contentType(APPLICATION_JSON).content("{\"message\":\"m\"}"))
                 .andExpect(status().isNoContent());
     }
