@@ -110,7 +110,7 @@ public final class AiAnalysis {
     }
 
     public static String run(Prepared plan, Function<String, String> generate,
-                             BooleanSupplier cancelled, String sourceLabel) {
+                             BooleanSupplier cancelled, String sourceLabel, String noSourcesLabel) {
         List<String> level = new ArrayList<>();
         for (String part : plan.chunks()) {
             check(cancelled);
@@ -141,15 +141,10 @@ public final class AiAnalysis {
             match.appendReplacement(answer, replacement);
         }
         match.appendTail(answer);
+        answer.setLength(answer.toString().stripTrailing().length());
         if (refs.isEmpty()) {
-            for (int i = 0; i < plan.lines().size(); i++) {
-                if (TIMESTAMP.matcher(plan.lines().get(i)).find()) {
-                    refs.add(i + 1);
-                    break;
-                }
-            }
-        }
-        if (!refs.isEmpty()) {
+            answer.append("\n\n").append(noSourcesLabel);
+        } else {
             answer.append("\n\n").append(sourceLabel).append('\n');
             refs.stream().limit(12).forEach(n -> {
                 var date = TIMESTAMP.matcher(plan.lines().get(n - 1));
