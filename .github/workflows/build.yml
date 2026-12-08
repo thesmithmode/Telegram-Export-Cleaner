@@ -121,6 +121,9 @@ jobs:
           TELEGRAM_BOT_USERNAME: ${{ secrets.TELEGRAM_BOT_USERNAME }}
           JAVA_API_KEY: ${{ secrets.JAVA_API_KEY }}
           REDIS_PASSWORD: ${{ secrets.REDIS_PASSWORD }}
+          AI_ANALYSIS_ENABLED: ${{ vars.AI_ANALYSIS_ENABLED }}
+          AI_MASTER_KEY: ${{ secrets.AI_MASTER_KEY }}
+          AI_PREVIOUS_MASTER_KEY: ${{ secrets.AI_PREVIOUS_MASTER_KEY }}
           DONATE_TON: ${{ secrets.DONATE_TON }}
           IMAGE_TAG: ${{ github.sha }}
         run: |
@@ -157,6 +160,9 @@ jobs:
             write_env TELEGRAM_BOT_USERNAME
             write_env JAVA_API_KEY
             write_env REDIS_PASSWORD
+            write_env AI_ANALYSIS_ENABLED
+            write_env AI_MASTER_KEY
+            write_env AI_PREVIOUS_MASTER_KEY
             write_env DONATE_TON
             write_env IMAGE_TAG
           } > .env

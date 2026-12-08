@@ -156,34 +156,21 @@ class QueueConsumer:
             raise RuntimeError("Not connected to Redis")
 
         try:
-            # Atomically move job from source queue to staging queue.
-            # This closes a durability gap from BLPOP+RPUSH (job loss on worker crash
-            # between two commands).
-            # Priority: express > main > subscription.
-            source_queue = self.express_queue_name
-            dest_queue = self.staging_express_name
-            job_json = await self.redis_client.blmove(
-                source_queue, dest_queue, timeout=1, src="LEFT", dest="RIGHT"
+            claimed = await self.redis_client.eval(
+                """
+                for i = 1, #KEYS, 2 do
+                    local item = redis.call('LMOVE', KEYS[i], KEYS[i+1], 'LEFT', 'RIGHT')
+                    if item then return {KEYS[i+1], item} end
+                end
+                return nil
+                """, 6,
+                self.express_queue_name, self.staging_express_name,
+                self.queue_name, self.staging_name,
+                self.subscription_queue_name, self.staging_subscription_name,
             )
-
-            # If express queue is empty, check regular queue.
-            if not job_json:
-                source_queue = self.queue_name
-                dest_queue = self.staging_name
-                job_json = await self.redis_client.blmove(
-                    source_queue, dest_queue, timeout=2, src="LEFT", dest="RIGHT"
-                )
-
-            # If main queue is also empty, check low-priority subscription queue.
-            if not job_json:
-                source_queue = self.subscription_queue_name
-                dest_queue = self.staging_subscription_name
-                job_json = await self.redis_client.blmove(
-                    source_queue, dest_queue, timeout=2, src="LEFT", dest="RIGHT"
-                )
-
-            if not job_json:
+            if not claimed:
                 return None
+            dest_queue, job_json = claimed
 
             try:
                 job_data = json.loads(job_json)
@@ -270,9 +257,7 @@ class QueueConsumer:
             return
         try:
             meta = json.dumps({"payload": job_json, "queue": staging_queue})
-            await self.redis_client.setex(
-                f"staging:meta:{task_id}", JOB_MARKER_TTL, meta
-            )
+            await self.redis_client.set(f"staging:meta:{task_id}", meta)
         except Exception as e:
             logger.warning(f"_store_staging_payload failed ({task_id}): {e}")
 
@@ -370,6 +355,7 @@ class QueueConsumer:
             if meta is not None:
                 pipe.lrem(meta["queue"], 1, meta["payload"])
             pipe.delete(f"staging:meta:{task_id}")
+            pipe.delete(f"job:delivery-started:{task_id}")
             # Keep SET NX in the same transaction as cleanup. If another
             # finalizer already wrote the marker, the cleanup commands above are
             # still safe to repeat and the caller decides whether that is success.
@@ -635,38 +621,47 @@ class QueueConsumer:
 
         recovered = 0
         try:
-            # staging_express → express
-            while True:
-                item = await self.redis_client.lmove(
-                    self.staging_express_name, self.express_queue_name, "LEFT", "RIGHT"
-                )
-                if item is None:
-                    break
-                recovered += 1
-
-            # staging → main
-            while True:
-                item = await self.redis_client.lmove(
-                    self.staging_name, self.queue_name, "LEFT", "RIGHT"
-                )
-                if item is None:
-                    break
-                recovered += 1
-
-            # staging_subscription → subscription
-            while True:
-                item = await self.redis_client.lmove(
-                    self.staging_subscription_name, self.subscription_queue_name, "LEFT", "RIGHT"
-                )
-                if item is None:
-                    break
-                recovered += 1
-
+            for staging, ready in (
+                (self.staging_express_name, self.express_queue_name),
+                (self.staging_name, self.queue_name),
+                (self.staging_subscription_name, self.subscription_queue_name),
+            ):
+                while True:
+                    outcome = await self.redis_client.eval(
+                        """
+                        local item = redis.call('LINDEX', KEYS[1], 0)
+                        if not item then return 0 end
+                        local ok, job = pcall(cjson.decode, item)
+                        local id = ok and type(job) == 'table' and job.task_id
+                        if type(id) == 'string' then
+                            if redis.call('EXISTS', 'job:completed:' .. id, 'job:failed:' .. id) > 0 then
+                                redis.call('LPOP', KEYS[1])
+                                redis.call('DEL', 'staging:meta:' .. id, 'job:delivery-started:' .. id)
+                                redis.call('SREM', 'staging:jobs', id)
+                                return 2
+                            end
+                            if redis.call('EXISTS', 'job:delivery-started:' .. id) == 0
+                               and redis.call('TTL', 'staging:meta:' .. id) == -1 then
+                                redis.call('LMOVE', KEYS[1], KEYS[2], 'LEFT', 'RIGHT')
+                                redis.call('SREM', 'staging:jobs', id)
+                                return 1
+                            end
+                        end
+                        redis.call('LMOVE', KEYS[1], KEYS[3], 'LEFT', 'RIGHT')
+                        if type(id) == 'string' then
+                            redis.call('SREM', 'staging:jobs', id)
+                        end
+                        return 3
+                        """, 3, staging, ready, self.queue_name + "_recovery_review",
+                    )
+                    if not outcome:
+                        break
+                    if outcome == 1:
+                        recovered += 1
+                    if outcome == 3:
+                        logger.warning("Staged export preserved for delivery review (%s)", staging)
             if recovered:
-                logger.info(f"🔄 Recovered {recovered} staging jobs from previous crash")
-
-            # Cleanup stale tracking set
-            await self.redis_client.delete("staging:jobs")
+                logger.info("Recovered %d staged exports", recovered)
         except Exception as e:
             logger.error(f"Failed to recover staging jobs: {e}")
 
