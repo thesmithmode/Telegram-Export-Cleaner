@@ -277,9 +277,10 @@ class BotAiFlowTest {
         callback(OTHER, action);
         verify(messenger, never()).readExportDocument(anyString(), org.mockito.ArgumentMatchers.anyInt());
 
+        callback(OWNER, action);
+        verify(messenger, never()).readExportDocument(anyString(), org.mockito.ArgumentMatchers.anyInt());
         var msg = message(OWNER, null);
         var document = mock(Document.class);
-        when(document.getFileId()).thenReturn("fixture-document");
         when(msg.getDocument()).thenReturn(document);
         when(messenger.readExportDocument("fixture-document", bytes(EXPORT).length)).thenReturn(bytes(EXPORT));
         var query = mock(CallbackQuery.class);
@@ -287,10 +288,15 @@ class BotAiFlowTest {
         var from = msg.getFrom();
         when(query.getFrom()).thenReturn(from);
         assertThat(flow.callback(query, msg)).isTrue();
+        verify(messenger, never()).readExportDocument(anyString(), org.mockito.ArgumentMatchers.anyInt());
 
+        when(document.getFileId()).thenReturn("fixture-document");
+        assertThat(flow.callback(query, msg)).isTrue();
         verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
                 org.mockito.ArgumentMatchers.contains("API key"), any());
         assertThat(vault.export(OWNER, id)).isEqualTo(bytes(EXPORT));
+        callback(OWNER, action);
+        verify(messenger).readExportDocument("fixture-document", bytes(EXPORT).length);
         verify(adapter, never()).generate(any(), any(), anyString(), anyString());
     }
 
@@ -305,6 +311,13 @@ class BotAiFlowTest {
                 .getStatusCode().value()).isEqualTo(400);
         assertThat(controller.offer(new AiExportController.OfferRequest(-1, 10, 100))
                 .getStatusCode().value()).isEqualTo(400);
+        assertThat(controller.offer(new AiExportController.OfferRequest(OWNER, 0, 100))
+                .getStatusCode().value()).isEqualTo(400);
+        var users = mock(BotUserUpserter.class);
+        when(users.getLanguage(OWNER)).thenThrow(new IllegalStateException("synthetic DB failure"));
+        var failing = new AiExportController(vault, mock(BotI18n.class), users);
+        assertThat(failing.offer(new AiExportController.OfferRequest(OWNER, 10, 100))
+                .getStatusCode().value()).isEqualTo(503);
     }
 
     @Test
