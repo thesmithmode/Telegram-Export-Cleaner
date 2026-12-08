@@ -172,6 +172,59 @@ class AiProvidersTest {
     }
 
     @Test
+    void responseIgnoresNonTextPartsAndPreservesTextBoundaries() {
+        var providers = new AiProviders(new ObjectMapper(), request -> reply(200, """
+                {"output":[{"content":[
+                    {"type":"output_text","text":"first"},
+                    {"type":"refusal","text":"internal refusal"},
+                    {"type":"output_text","text":"second"}
+                ]}]}
+                """), "", "");
+        var adapter = providers.get("openai");
+        assertThat(adapter.generate(bytes(FAKE), adapter.models().getFirst(), "Summarize", "fixture"))
+                .isEqualTo("first\nsecond");
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+        "302 | {} | RESPONSE",
+        "200 | [] | RESPONSE",
+        "200 | {} | RESPONSE",
+        "200 | {\"base_resp\":{\"status_code\":207}} | RESPONSE",
+        "400 | {\"error\":{\"details\":[{\"reason\":\"API_KEY_INVALID\"}]}} | AUTH",
+        "400 | {} | RESPONSE"
+    })
+    void geminiRejectsInvalidWireResponsesWithSafeErrors(int status, String body, AiProviders.Error expected) {
+        var providers = new AiProviders(new ObjectMapper(), request -> reply(status, body), "", "");
+        var adapter = providers.get("google");
+        assertThatThrownBy(() -> adapter.generate(bytes(FAKE), adapter.models().getFirst(), "Summarize", "fixture"))
+                .isInstanceOfSatisfying(AiProviders.Failure.class, failure -> {
+                    assertThat(failure.error()).isEqualTo(expected);
+                    assertThat(failure).hasNoCause();
+                });
+    }
+
+    @Test
+    void customRegistrationRequiresAModelAndAllowsExplicitHttpsPort() {
+        var json = new ObjectMapper();
+        AiProviders.Transport unused = request -> { throw new AssertionError("Unexpected provider call"); };
+        var disabled = new AiProviders(json, unused, "https://example.test:443/v1", "https://not a model");
+        assertThat(disabled.adapters()).noneMatch(adapter -> AiProviders.isCustom(adapter.id()));
+        var configured = new AiProviders(json, unused, "https://example.test:443/v1", "group/model");
+        assertThat(configured.adapters().stream().filter(adapter -> AiProviders.isCustom(adapter.id())))
+                .singleElement().satisfies(adapter -> assertThat(adapter.models().getFirst().id()).isEqualTo("group/model"));
+    }
+
+    @Test
+    void detectsOpenAiServiceAccountKeyWithoutSendingItToOtherProviders() {
+        String fixture = "sk-svcacct-fixture_for_service_account";
+        assertThat(AiProviders.detect(fixture)).isEqualTo("openai");
+        assertThat(AiProviders.accepts("openai", fixture)).isTrue();
+        assertThat(AiProviders.accepts("anthropic", fixture)).isFalse();
+        assertThat(AiProviders.isCustom("moonshot")).isFalse();
+    }
+
+    @Test
     void neverSurfacesTransportExceptionMessages() {
         var providers = new AiProviders(new ObjectMapper(), request -> {
             throw new java.io.IOException(FAKE);

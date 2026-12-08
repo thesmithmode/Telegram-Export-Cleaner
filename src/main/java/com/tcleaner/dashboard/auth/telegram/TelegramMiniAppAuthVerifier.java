@@ -54,7 +54,13 @@ public class TelegramMiniAppAuthVerifier {
             throw new TelegramAuthenticationException("Невалидный hash — данные подделаны");
         }
         long now = clock.instant().getEpochSecond();
-        long age = now - data.authDate();
+        long authDate;
+        try {
+            authDate = data.authDate();
+        } catch (NumberFormatException ex) {
+            throw new TelegramAuthenticationException("Invalid auth_date");
+        }
+        long age = now - authDate;
         if (age > MAX_AGE.toSeconds() || age < -MAX_AGE.toSeconds()) {
             throw new TelegramAuthenticationException("Протухший auth_date (age=" + age + "s)");
         }

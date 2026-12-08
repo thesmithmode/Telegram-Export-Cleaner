@@ -301,6 +301,41 @@ class BotAiFlowTest {
     }
 
     @Test
+    void anEarlierDownloadCannotReplaceANewerKeyPrompt() throws Exception {
+        var response = controller.offer(new AiExportController.OfferRequest(OWNER, 10, bytes(EXPORT).length));
+        String action = response.getBody().get("callback");
+        var msg = message(OWNER, null);
+        var document = mock(Document.class);
+        when(document.getFileId()).thenReturn("delayed-document");
+        when(msg.getDocument()).thenReturn(document);
+        var started = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(messenger.readExportDocument("delayed-document", bytes(EXPORT).length)).thenAnswer(call -> {
+            started.countDown();
+            assertThat(release.await(3, TimeUnit.SECONDS)).isTrue();
+            return bytes(EXPORT);
+        });
+        var query = mock(CallbackQuery.class);
+        var owner = msg.getFrom();
+        when(query.getFrom()).thenReturn(owner);
+        when(query.getData()).thenReturn(action);
+
+        try {
+            assertThat(flow.callback(query, msg)).isTrue();
+            assertThat(started.await(2, TimeUnit.SECONDS)).isTrue();
+            callback(OWNER, "ai:add");
+            release.countDown();
+            verify(messenger, org.mockito.Mockito.after(300).never()).sendSensitive(eq(OWNER),
+                    org.mockito.ArgumentMatchers.contains("to use AI analysis on this export"), any());
+            assertThat(flow.message(message(OWNER, FAKE))).isTrue();
+            verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                    org.mockito.ArgumentMatchers.startsWith("API key saved"), isNull());
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
     void disabledVaultAndInvalidOfferMetadataFailClosed() {
         var large = new AiExportController.OfferRequest(OWNER, 10, AiVault.MAX_BYTES + 1L);
         assertThat(controller.offer(large).getBody()).containsEntry("callback", "ai:large");
@@ -800,5 +835,95 @@ class BotAiFlowTest {
 
     private static byte[] bytes(String text) {
         return text.getBytes(StandardCharsets.UTF_8);
+    }
+
+    @Test
+    void oldOrUnavailableReplyPromptDoesNotAcceptAKeyOrAnInstruction() {
+        when(messenger.askSensitiveReply(eq(OWNER), anyString())).thenReturn(0, 99);
+        callback(OWNER, "ai:add");
+        assertThat(flow.message(message(OWNER, FAKE))).isTrue();
+        verify(adapter, never()).verify(any());
+        callback(OWNER, "ai:add");
+        var wrongReply = message(OWNER, FAKE);
+        when(wrongReply.getReplyToMessage().getMessageId()).thenReturn(98);
+        assertThat(flow.message(wrongReply)).isTrue();
+        verify(adapter, never()).verify(any());
+        assertThat(flow.message(message(OWNER, "ordinary unrelated content"))).isTrue();
+        verify(adapter, never()).verify(any());
+
+        vault.save(OWNER, "openai", bytes(FAKE), true);
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        var unrelatedInstruction = message(OWNER, "ordinary message");
+        when(unrelatedInstruction.getReplyToMessage()).thenReturn(null);
+        assertThat(flow.message(unrelatedInstruction)).isFalse();
+        verify(adapter, never()).generate(any(), any(), anyString(), anyString());
+    }
+
+    @Test
+    void cancellationDuringAnExplicitProviderProbePreservesTheExistingKey() throws Exception {
+        var registry = mock(AiProviders.class);
+        var zai = mock(AiProviders.Adapter.class);
+        var priced = new AiProviders.Model("fixture-free", 28_000, java.math.BigDecimal.ZERO,
+                java.math.BigDecimal.ZERO);
+        when(zai.id()).thenReturn("zai");
+        when(zai.label()).thenReturn("Fixture GLM");
+        when(zai.models()).thenReturn(List.of(priced));
+        when(zai.verify(any())).thenReturn(AiProviders.Verification.DEFERRED);
+        when(registry.get("zai")).thenReturn(zai);
+        vault.save(OWNER, "zai", bytes("fixture-active"), true);
+        var revision = vault.credentials(OWNER).getFirst();
+        flow.shutdown();
+        flow = new BotAiFlow(vault, registry, messenger,
+                new BotI18n(new BotI18nConfig().botMessageSource()), mock(BotUserUpserter.class));
+        var started = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        org.mockito.Mockito.doAnswer(call -> {
+            started.countDown();
+            assertThat(release.await(3, TimeUnit.SECONDS)).isTrue();
+            return null;
+        }).when(zai).probe(any(), eq(priced));
+
+        try {
+            callback(OWNER, "ai:replace:zai");
+            flow.message(message(OWNER, "opaqueZai987654321.synthsuffix"));
+            verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                    org.mockito.ArgumentMatchers.contains("input USD 0, output USD 0"), any());
+            callback(OWNER, lastButton("ai:probe:"));
+            assertThat(started.await(2, TimeUnit.SECONDS)).isTrue();
+            assertThat(flow.cancelMessage(OWNER)).isTrue();
+            release.countDown();
+            verify(messenger, org.mockito.Mockito.after(300).never()).sendSensitive(eq(OWNER),
+                    org.mockito.ArgumentMatchers.startsWith("API key saved"), isNull());
+            assertThat(vault.credentials(OWNER)).containsExactly(revision);
+        } finally {
+            release.countDown();
+        }
+    }
+    @Test
+    void incompleteOrOverQuotaDocumentCannotCreateAnAnalysisConsent() {
+        var response = controller.offer(new AiExportController.OfferRequest(OWNER, 10, bytes(EXPORT).length));
+        String action = response.getBody().get("callback");
+        var message = message(OWNER, null);
+        var document = mock(Document.class);
+        when(document.getFileId()).thenReturn("fixture-document");
+        when(message.getDocument()).thenReturn(document);
+        when(messenger.readExportDocument("fixture-document", bytes(EXPORT).length))
+                .thenReturn(bytes("truncated"), bytes(EXPORT));
+        var query = mock(CallbackQuery.class);
+        var owner = message.getFrom();
+        when(query.getFrom()).thenReturn(owner);
+        when(query.getData()).thenReturn(action);
+        assertThat(flow.callback(query, message)).isTrue();
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("AI analysis or this export"), isNull());
+
+        jdbc.update("INSERT INTO ai_exports(id,owner,expires_at,byte_count,content) VALUES (?,?,?,?,?)",
+                "existing snapshots", OWNER, java.time.Instant.now().plusSeconds(120).getEpochSecond(),
+                16L * 1024 * 1024, new byte[1]);
+        assertThat(flow.callback(query, message)).isTrue();
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("The analysis storage limit"), isNull());
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ai_exports", Integer.class)).isEqualTo(1);
+        verify(adapter, never()).generate(any(), any(), anyString(), anyString());
     }
 }

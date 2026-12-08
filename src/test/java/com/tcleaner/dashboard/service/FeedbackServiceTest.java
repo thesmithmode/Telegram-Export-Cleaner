@@ -224,4 +224,32 @@ class FeedbackServiceTest {
         verify(botMessenger).trySendWithKeyboard(eq(ADMIN_TG_ID), text.capture(), any());
         assertThat(text.getValue()).endsWith("hi");
     }
+
+    @Test
+    void deliveryWithoutConfiguredBotFailsWithoutConsumingTheUsersQuota() {
+        var offline = new FeedbackService(null, botUsers, cacheManager, ADMIN_TG_ID);
+        assertThat(offline.submit(USER_TG_ID, "fixture")).isEqualTo(FeedbackService.Result.SEND_FAILED);
+        when(botMessenger.trySendWithKeyboard(anyLong(), anyString(), any())).thenReturn(true);
+        assertThat(service.submit(USER_TG_ID, "fixture")).isEqualTo(FeedbackService.Result.SENT);
+    }
+
+    @Test
+    void unconfiguredOrMissingModerationTargetsCannotAppearToSucceed() {
+        var unconfigured = new FeedbackService(botMessenger, botUsers, cacheManager, 0);
+        assertThat(unconfigured.moderate(0, 0, USER_TG_ID, true)).isFalse();
+        assertThat(service.moderate(ADMIN_TG_ID, ADMIN_TG_ID, 0, true)).isFalse();
+        assertThat(service.moderate(ADMIN_TG_ID, ADMIN_TG_ID, ADMIN_TG_ID, true)).isFalse();
+        assertThat(service.moderate(ADMIN_TG_ID, ADMIN_TG_ID, USER_TG_ID, true)).isFalse();
+        verify(botUsers).setFeedbackBlocked(USER_TG_ID, true);
+    }
+
+    @Test
+    void blankIdentityFieldsCannotMisrepresentTheFeedbackSender() {
+        when(botUsers.findById(USER_TG_ID)).thenReturn(Optional.of(user(USER_TG_ID, "  ", " ")));
+        when(botMessenger.trySendWithKeyboard(anyLong(), anyString(), any())).thenReturn(true);
+        assertThat(service.submit(USER_TG_ID, " fixture ")).isEqualTo(FeedbackService.Result.SENT);
+        var body = ArgumentCaptor.forClass(String.class);
+        verify(botMessenger).trySendWithKeyboard(eq(ADMIN_TG_ID), body.capture(), any());
+        assertThat(body.getValue()).contains("(no username) (id: 42)", "Имя: —").endsWith("fixture");
+    }
 }

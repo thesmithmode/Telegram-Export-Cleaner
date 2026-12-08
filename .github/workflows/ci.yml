@@ -59,7 +59,7 @@ jobs:
 
   zai-live-smoke:
     name: Z.ai Live Smoke
-    if: github.ref == 'refs/heads/API-key'
+    if: github.repository == 'thesmithmode/Telegram-Export-Cleaner' && github.ref == 'refs/heads/API-key'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -75,14 +75,9 @@ jobs:
           cache: 'maven'
       - name: Exercise the production Java adapter with a synthetic prompt
         env:
+          ZAI_LIVE_SMOKE: 'true'
           ZAI_API_KEY: ${{ secrets.ZAI_API_KEY }}
-        run: |
-          if [ -z "$ZAI_API_KEY" ]; then
-            echo "::notice::Live Z.ai test skipped because ZAI_API_KEY is not configured"
-            echo "Z.ai was not exercised. Configure the Actions secret ZAI_API_KEY and rerun." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          ZAI_LIVE_SMOKE=true mvn -q -Dtest=ZaiLiveSmokeTest -Djacoco.skip=true test
+        run: mvn -q -Dtest=ZaiLiveSmokeTest -Djacoco.skip=true test
 
   # ─── Python тесты (reusable workflow — единый источник истины) ───────────────
   python-tests:

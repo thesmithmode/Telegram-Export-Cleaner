@@ -145,6 +145,50 @@ class TelegramAuthControllerTest {
     }
 
     @Test
+    void malformedSignedAuthDateStillClearsExistingAdminSession() throws Exception {
+        var result = mvc.perform(post("/dashboard/login/telegram")
+                        .param("initData", buildInitData(999L, "Admin", null, 1_000_000L)))
+                .andExpect(redirectedUrl("/dashboard/overview")).andReturn();
+        var session = (org.springframework.mock.web.MockHttpSession) result.getRequest().getSession(false);
+        String signed = TelegramAuthTestUtils.buildInitData(TOKEN,
+                java.util.Map.of("auth_date", "invalid", "user", "{\"id\":999}"));
+        mvc.perform(post("/dashboard/login/telegram").session(session).param("initData", signed))
+                .andExpect(redirectedUrl("/dashboard/login?error=invalid"))
+                .andExpect(cookie().maxAge("tg_uid", 0));
+        assertThat(session.isInvalid()).isTrue();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"none", "empty", "legacy", "same", "other"})
+    void signedOwnerRotatesAnyPreexistingSession(String state) throws Exception {
+        var session = new org.springframework.mock.web.MockHttpSession();
+        var context = new org.springframework.security.core.context.SecurityContextImpl();
+        switch (state) {
+            case "none" -> { }
+            case "empty" -> session.setAttribute("SPRING_SECURITY_CONTEXT", context);
+            default -> {
+                Object principal = switch (state) {
+                    case "legacy" -> "legacy";
+                    case "same", "other" -> new com.tcleaner.dashboard.auth.DashboardUserDetails(
+                            "fixture", "", java.util.List.of(),
+                            com.tcleaner.dashboard.domain.DashboardRole.ADMIN,
+                            state.equals("same") ? 999L : 444L);
+                    default -> throw new AssertionError(state);
+                };
+                context.setAuthentication(new org.springframework.security.authentication.UsernamePasswordAuthenticationToken(
+                        principal, null, java.util.List.of()));
+                session.setAttribute("SPRING_SECURITY_CONTEXT", context);
+            }
+        }
+        var result = mvc.perform(post("/dashboard/login/telegram").session(session)
+                        .param("initData", buildInitData(999L, "Admin", null, 1_000_000L)))
+                .andExpect(redirectedUrl("/dashboard/overview"))
+                .andExpect(cookie().value("tg_uid", "999")).andReturn();
+        assertThat(session.isInvalid()).isTrue();
+        assertThat(result.getRequest().getSession(false)).isNotSameAs(session);
+    }
+
+    @Test
     void expiredAccountSwitchClearsAdminSessionEvenWithAdminIdentityCookie() throws Exception {
         var result = mvc.perform(post("/dashboard/login/telegram")
                         .param("initData", buildInitData(999L, "Admin", null, 1_000_000L)))

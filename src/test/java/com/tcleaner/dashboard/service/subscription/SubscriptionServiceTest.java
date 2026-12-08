@@ -442,4 +442,23 @@ class SubscriptionServiceTest {
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("active subscription");
     }
+
+    @Test
+    void missingClockTimeIsRejectedAndResumingAnActiveSubscriptionIsIdempotent() {
+        assertThatThrownBy(() -> subscriptionService.create(BOT_USER_ID, chatRefId, 24, null, null))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("desired_time_msk");
+        var active = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null);
+        var resumed = subscriptionService.resume(active.getId());
+        assertThat(resumed.getStatus()).isEqualTo(SubscriptionStatus.ACTIVE);
+        assertThat(resumed.getUpdatedAt()).isEqualTo(active.getUpdatedAt());
+    }
+
+    @Test
+    void workerOutcomeForADeletedSubscriptionIsSafeToAcknowledge() {
+        var sub = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null);
+        subscriptionService.delete(sub.getId());
+        assertThat(subscriptionService.recordSuccess(sub.getId())).isNull();
+        assertThat(subscriptionService.recordFailure(sub.getId())).isNull();
+        assertThat(subscriptionRepo.findById(sub.getId())).isEmpty();
+    }
 }

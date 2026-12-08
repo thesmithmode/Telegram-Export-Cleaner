@@ -61,6 +61,27 @@ class AiAnalysisTest {
     }
 
     @Test
+    void filtersEveryInvalidNumericCitationIncludingZeroAndOverflow() {
+        var plan = AiAnalysis.prepare("20261208 fixture".getBytes(StandardCharsets.UTF_8), MODEL, AiAnalysis.SUMMARY);
+        String answer = AiAnalysis.run(plan,
+                ignored -> "No evidence [L0] [L0001] [L2147483648] [L9999999999999999999999]",
+                () -> false, "Sources", "No valid sources");
+        assertThat(answer).isEqualTo("No evidence\n\nNo valid sources");
+    }
+
+    @Test
+    void chunkingPreservesMixedWidthTextAndDoesNotPretendUnknownPriceIsZero() {
+        String mixed = "é漢🌿";
+        String export = "20261208 " + mixed.repeat(13_000);
+        var model = new AiProviders.Model("fixture", 28_000, BigDecimal.ONE, null);
+        var plan = AiAnalysis.prepare(export.getBytes(StandardCharsets.UTF_8), model, AiAnalysis.SUMMARY);
+        assertThat(plan.price(model)).isNull();
+        assertThat(String.join("", plan.chunks()).replace("[L1] ", "").replace("\n", ""))
+                .isEqualTo(export);
+        assertThat(plan.chunks()).hasSizeGreaterThan(1);
+    }
+
+    @Test
     void cancellationStopsRemainingPartsAndReduction() {
         var plan = AiAnalysis.prepare(("20261208 " + "x".repeat(50) + "\n").repeat(900)
                 .getBytes(StandardCharsets.UTF_8), MODEL, AiAnalysis.SUMMARY);
@@ -71,5 +92,26 @@ class AiAnalysisTest {
             return "Partial answer [L1]";
         }, () -> calls.get() > 0, "Sources", "No valid sources")).isInstanceOf(CancellationException.class);
         assertThat(calls.get()).isEqualTo(1);
+    }
+    @Test
+    void aggregationCapsIntermediatesWithoutCuttingUnicodeCodePoints() {
+        String export = "20261208 " + "x".repeat(40_000);
+        var plan = AiAnalysis.prepare(export.getBytes(StandardCharsets.UTF_8), MODEL, AiAnalysis.SUMMARY);
+        var answer = AiAnalysis.run(plan, chunk -> {
+            if (chunk.startsWith("Merge")) {
+                assertThat(chunk).doesNotContain("❌").doesNotContain("�").contains("🌿");
+                return "Combined [L1]";
+            }
+            return "🌿".repeat(1_250) + "❌";
+        }, () -> false, "Sources", "No valid sources");
+        assertThat(answer).contains("Combined [L1]", "[L1] · 20261208");
+    }
+
+    @Test
+    void refusesWhenTheFinalBufferedPartWouldCrossThePartLimit() {
+        var model = new AiProviders.Model("fixture", 21_500, null, null);
+        String export = ("x".repeat(20_500) + "\n").repeat(101);
+        assertThatThrownBy(() -> AiAnalysis.prepare(export.getBytes(StandardCharsets.UTF_8), model, AiAnalysis.SUMMARY))
+                .isInstanceOf(AiVault.Unavailable.class);
     }
 }

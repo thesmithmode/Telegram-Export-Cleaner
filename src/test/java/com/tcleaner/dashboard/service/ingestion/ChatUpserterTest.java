@@ -78,4 +78,11 @@ class ChatUpserterTest {
 
         assertThat(chat.getChatTitle()).isEqualTo("Original");
     }
+
+    @Test
+    void blankRawReferenceFallsBackToCanonicalChatRatherThanCreatingAnEmptyReference() {
+        var chat = upserter.upsert("-100919", " ", null, null, null);
+        assertThat(chat.getChatIdRaw()).isEqualTo("-100919");
+        assertThat(chat.getCanonicalChatId()).isEqualTo("-100919");
+    }
 }

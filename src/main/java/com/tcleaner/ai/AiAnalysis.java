@@ -17,7 +17,7 @@ public final class AiAnalysis {
     private static final int MAX_PARTS = 100;
     private static final int MAP_OUTPUT_BYTES = 5_000;
     private static final int FAN_IN = 4;
-    private static final Pattern REFERENCE = Pattern.compile("\\[L([1-9][0-9]{0,8})]");
+    private static final Pattern REFERENCE = Pattern.compile("\\[L([0-9]+)]");
     private static final Pattern TIMESTAMP = Pattern.compile(
             "^\\s*(\\d{4}-\\d{2}-\\d{2}(?:[ T]\\d{2}:\\d{2}(?::\\d{2})?)?|\\d{8})\\b");
 
@@ -132,9 +132,10 @@ public final class AiAnalysis {
         var match = REFERENCE.matcher(level.getFirst());
         StringBuilder answer = new StringBuilder();
         while (match.find()) {
-            int line = Integer.parseInt(match.group(1));
+            String reference = match.group(1);
+            int line = reference.length() <= 9 && reference.charAt(0) != '0' ? Integer.parseInt(reference) : 0;
             String replacement = "";
-            if (line <= plan.lines().size()) {
+            if (line > 0 && line <= plan.lines().size()) {
                 refs.add(line);
                 replacement = match.group();
             }

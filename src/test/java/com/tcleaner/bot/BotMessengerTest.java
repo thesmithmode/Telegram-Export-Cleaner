@@ -55,6 +55,39 @@ class BotMessengerTest {
         return new TelegramApiRequestException("editMessageText failed", response);
     }
 
+    @Test
+    void returnsTheIdOnlyForDeliveredMessages() throws TelegramApiException {
+        setupMessenger();
+        var sent = new Message();
+        sent.setMessageId(81);
+        when(mockTelegramClient.execute(any(SendMessage.class))).thenReturn(sent, null, sent);
+        assertEquals(81, botMessenger.sendGetId(12L, "queued"));
+        assertEquals(0, botMessenger.sendGetId(12L, "failed"));
+        assertDoesNotThrow(() -> botMessenger.send(12L, "delivered"));
+    }
+
+    @Test
+    void transientEditRejectionsLeaveTerminalUpdateEligibleForRetry() throws TelegramApiException {
+        setupMessenger();
+        var throttled = telegramRequestException(429, "try later");
+        var unavailable = telegramRequestException(503, "temporarily unavailable");
+        var redirected = telegramRequestException(302, "temporary redirect");
+        when(mockTelegramClient.execute(any(EditMessageText.class)))
+                .thenThrow(throttled, unavailable, redirected, new TelegramApiException());
+        for (int attempt = 0; attempt < 4; attempt++) {
+            org.junit.jupiter.api.Assertions.assertFalse(botMessenger.tryEditMessage(12L, 8, "done", null));
+        }
+    }
+
+    @Test
+    void actionWithoutATaskIdRunsWithoutRegisteringATaskLock() {
+        setupMessenger();
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        botMessenger.withTaskMessageLock(null, calls::incrementAndGet);
+        botMessenger.withTaskMessageLock(" ", calls::incrementAndGet);
+        assertEquals(2, calls.get());
+    }
+
     @Nested
     @DisplayName("send()")
     class SendTests {

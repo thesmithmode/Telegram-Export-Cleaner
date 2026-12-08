@@ -132,4 +132,13 @@ class BotUserUpserterTest {
 
         assertThat(upserter.getLanguage(42L)).contains("en");
     }
+
+    @Test
+    void whitespaceDisplayNameDoesNotEraseAStoredName() {
+        Instant first = Instant.parse("2026-04-15T10:00:00Z");
+        upserter.upsert(42L, "fixture", "Fixture User", first);
+        var latest = upserter.upsert(42L, null, " ", first.plusSeconds(60));
+        assertThat(latest.getDisplayName()).isEqualTo("Fixture User");
+        assertThat(latest.getLastSeen()).isEqualTo(first.plusSeconds(60));
+    }
 }
