@@ -580,9 +580,9 @@ public class BotAiFlow {
             say(owner, "busy");
             return;
         }
-        clear(owner);
         try {
             requests.execute(() -> analyze(owner, job, flow));
+            clear(owner);
             say(owner, "queued");
         } catch (RejectedExecutionException ex) {
             jobs.remove(owner, job);
