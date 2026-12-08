@@ -153,6 +153,25 @@ class AiProvidersTest {
     }
 
     @Test
+    void zaiDefaultsToFreeFlashAndDoesNotFallBackWhenRateLimited() {
+        var calls = new AtomicInteger();
+        var providers = new AiProviders(new ObjectMapper(), request -> {
+            calls.incrementAndGet();
+            assertThat(body(request.bodyPublisher().orElseThrow())).contains("\"model\":\"glm-4.7-flash\"");
+            return reply(429, "{}");
+        }, "", "");
+        var adapter = providers.get("zai");
+        var model = adapter.models().getFirst();
+        assertThat(model.id()).isEqualTo("glm-4.7-flash");
+        assertThat(model.inputPrice()).isEqualByComparingTo("0");
+        assertThat(model.outputPrice()).isEqualByComparingTo("0");
+        assertThatThrownBy(() -> adapter.generate(bytes(FAKE), model, AiAnalysis.SUMMARY, "synthetic export"))
+                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                        failure -> assertThat(failure.error()).isEqualTo(AiProviders.Error.QUOTA));
+        assertThat(calls.get()).isEqualTo(1);
+    }
+
+    @Test
     void neverSurfacesTransportExceptionMessages() {
         var providers = new AiProviders(new ObjectMapper(), request -> {
             throw new java.io.IOException(FAKE);
