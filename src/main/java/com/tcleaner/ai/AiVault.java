@@ -22,6 +22,8 @@ import java.util.UUID;
 @Service
 public class AiVault {
     public static final int MAX_BYTES = 2 * 1024 * 1024;
+    static final long OWNER_SNAPSHOT_LIMIT = 16L * 1024 * 1024;
+    private static final long GLOBAL_SNAPSHOT_LIMIT = 256L * 1024 * 1024;
     private static final long RETENTION = Duration.ofHours(24).toSeconds();
     private static final SecureRandom RANDOM = new SecureRandom();
     private final JdbcTemplate db;
@@ -133,13 +135,19 @@ public class AiVault {
             throw new Unavailable();
         }
         long now = Instant.now().getEpochSecond();
-        Long used = db.queryForObject("SELECT COALESCE(SUM(byte_count), 0) FROM ai_exports WHERE expires_at > ?",
-                Long.class, now);
-        if (used == null || used + content.length > 128L * MAX_BYTES) {
-            throw new Unavailable();
+        int inserted = db.update("""
+                INSERT INTO ai_exports(id, owner, expires_at, byte_count, content)
+                SELECT ?, ?, ?, ?, ?
+                WHERE (
+                    SELECT COALESCE(SUM(byte_count), 0) + ? <= ?
+                       AND COALESCE(SUM(CASE WHEN owner = ? THEN byte_count ELSE 0 END), 0) + ? <= ?
+                    FROM ai_exports WHERE expires_at > ?
+                )
+                """, id, owner, now + RETENTION, content.length, seal(content, exportContext(owner, id)),
+                content.length, GLOBAL_SNAPSHOT_LIMIT, owner, content.length, OWNER_SNAPSHOT_LIMIT, now);
+        if (inserted == 0) {
+            throw new SnapshotQuotaExceeded();
         }
-        db.update("INSERT INTO ai_exports(id, owner, expires_at, byte_count, content) VALUES (?, ?, ?, ?, ?)",
-                id, owner, now + RETENTION, content.length, seal(content, exportContext(owner, id)));
     }
 
     private static String exportContext(long owner, String id) {
@@ -197,5 +205,7 @@ public class AiVault {
         }
     }
 
-    public static final class Unavailable extends RuntimeException { }
+    public static class Unavailable extends RuntimeException { }
+
+    public static final class SnapshotQuotaExceeded extends Unavailable { }
 }
