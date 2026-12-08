@@ -15,11 +15,12 @@ TEXT = ("20261208 synthetic message\n" * 10).encode()
 @pytest.mark.parametrize(
     ("case", "expected"),
     [
-        ("single", ["document", "snapshot", "offer"]),
-        ("multiple", ["document", "document", "document", "snapshot", "offer"]),
-        ("network_error", ["document", "snapshot"]),
-        ("snapshot_unavailable", ["document", "snapshot"]),
-        ("too_large", ["document", "offer"]),
+        ("single", ["document", "metadata", "offer"]),
+        ("multiple", ["document", "document", "document", "metadata", "offer"]),
+        ("network_error", ["document", "metadata"]),
+        ("metadata_unavailable", ["document", "metadata"]),
+        ("too_large", ["document", "metadata", "offer"]),
+        ("button_failed", ["document", "metadata", "offer"]),
         ("disabled", ["document"]),
         ("subscription", ["document"]),
         ("api", ["document"]),
@@ -54,24 +55,28 @@ async def test_analysis_offer_after_delivery(tmp_path, monkeypatch, caplog, case
             if case == "malformed_telegram":
                 return httpx.Response(200, json={})
             return httpx.Response(200, json={"result": {"message_id": len(calls)}})
-        if request.url.path.endswith("/api/internal/ai/exports"):
-            calls.append("snapshot")
-            assert await request.aread() == data
+        if request.url.path.endswith("/api/internal/ai/offers"):
+            calls.append("metadata")
+            assert json.loads(await request.aread()) == {
+                "owner": 42, "messageId": calls.count("document"), "bytes": len(data)
+            }
             assert request.headers["X-API-Key"] == "synthetic_internal_key"
-            assert request.headers["X-Export-Owner"] == "42"
             if case == "network_error":
                 raise OSError("the logs must not contain synthetic message or synthetic_internal_key")
-            if case == "snapshot_unavailable":
+            if case == "metadata_unavailable":
                 return httpx.Response(503)
-            return httpx.Response(200, json={"id": EXPORT_ID, "label": "Run AI analysis"})
+            return httpx.Response(200, json={
+                "callback": "ai:large" if case == "too_large" else f"ai:offer:{EXPORT_ID}",
+                "label": "Run AI analysis",
+            })
         assert request.url.path.endswith("/editMessageReplyMarkup")
-        expected_action = "ai:large" if case == "too_large" else f"ai:export:{EXPORT_ID}"
+        expected_action = "ai:large" if case == "too_large" else f"ai:offer:{EXPORT_ID}"
         calls.append("offer")
         sent = json.loads(await request.aread())
         assert sent["chat_id"] == 42
         assert sent["message_id"] == calls.count("document")
         assert sent["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == expected_action
-        return httpx.Response(200)
+        return httpx.Response(500 if case == "button_failed" else 200)
 
     client = java_client.JavaBotClient()
     await client._http_client.aclose()
@@ -96,7 +101,7 @@ async def test_empty_file_is_not_registered(tmp_path):
         await client.aclose()
 
 
-async def test_synthetic_messages_reach_delivered_document_then_analysis_snapshot(monkeypatch, tmp_path, caplog):
+async def test_synthetic_messages_reach_delivered_document_but_not_offer_metadata(monkeypatch, tmp_path, caplog):
     from models import ExportedMessage, SendResponsePayload
 
     monkeypatch.setenv("AI_ANALYSIS_ENABLED", "true")
@@ -119,12 +124,12 @@ async def test_synthetic_messages_reach_delivered_document_then_analysis_snapsho
         if route == "sendDocument":
             assert TEXT in body
             return httpx.Response(200, json={"result": {"message_id": 321}})
-        if route == "exports":
-            assert body == TEXT
-            return httpx.Response(200, json={"id": EXPORT_ID, "label": "Run AI analysis"})
+        if route == "offers":
+            assert json.loads(body) == {"owner": 42, "messageId": 321, "bytes": len(TEXT)}
+            return httpx.Response(200, json={"callback": f"ai:offer:{EXPORT_ID}", "label": "Run AI analysis"})
         offer = json.loads(body)
         assert offer["message_id"] == 321
-        assert offer["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == f"ai:export:{EXPORT_ID}"
+        assert offer["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == f"ai:offer:{EXPORT_ID}"
         return httpx.Response(200)
 
     client = java_client.JavaBotClient(max_retries=0)
@@ -132,7 +137,7 @@ async def test_synthetic_messages_reach_delivered_document_then_analysis_snapsho
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
         client._http_client = http
         assert await client.send_response(payload)
-    assert paths == ["convert", "sendDocument", "exports", "editMessageReplyMarkup"]
+    assert paths == ["convert", "sendDocument", "offers", "editMessageReplyMarkup"]
     assert not list(tmp_path.iterdir())
     assert "synthetic message" not in caplog.text
 

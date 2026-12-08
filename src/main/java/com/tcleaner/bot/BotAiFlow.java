@@ -129,6 +129,7 @@ public class BotAiFlow {
                 case "add" -> beginKey(owner, null, null);
                 case "custom" -> beginKey(owner, providers.get(args[2]).id(), null);
                 case "export" -> openExport(owner, validatedId(args[2]));
+                case "offer" -> requestSnapshot(owner, validatedId(args[2]), message);
                 case "replace" -> beginKey(owner, providers.get(args[2]).id(), null);
                 case "remove" -> removeKey(owner, args[2], validatedId(args[3]));
                 default -> {
@@ -406,6 +407,40 @@ public class BotAiFlow {
         if (flows.get(owner) == flow && !flow.expired(now.get())) {
             flow.step = Step.KEY;
             say(owner, key);
+        }
+    }
+
+    private void requestSnapshot(long owner, String id, Message message) {
+        int messageId = message.getMessageId();
+        int bytes = vault.offerSize(owner, id, messageId);
+        if (vault.hasSnapshot(owner, id)) {
+            openExport(owner, id);
+            return;
+        }
+        if (message.getDocument() == null || message.getDocument().getFileId() == null) {
+            throw new AiVault.Unavailable();
+        }
+        String fileId = message.getDocument().getFileId();
+        try {
+            requests.execute(() -> loadSnapshot(owner, id, messageId, fileId, bytes));
+        } catch (RejectedExecutionException ex) {
+            say(owner, "busy");
+        }
+    }
+
+    private void loadSnapshot(long owner, String id, int messageId, String fileId, int bytes) {
+        try {
+            byte[] content = messenger.readExportDocument(fileId, bytes);
+            try {
+                vault.materialize(owner, id, messageId, content);
+            } finally {
+                Arrays.fill(content, (byte) 0);
+            }
+            synchronized (this) {
+                openExport(owner, id);
+            }
+        } catch (RuntimeException ex) {
+            say(owner, "unavailable");
         }
     }
 
