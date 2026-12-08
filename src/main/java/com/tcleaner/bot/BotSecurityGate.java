@@ -29,6 +29,10 @@ public class BotSecurityGate {
             .expireAfterWrite(FLOOD_WINDOW)
             .build();
 
+    private final Cache<Long, AtomicInteger> subscriptionFloodCounters = Caffeine.newBuilder()
+            .expireAfterWrite(FLOOD_WINDOW)
+            .build();
+
     public BotSecurityGate(StringRedisTemplate redis) {
         this.redis = redis;
     }
@@ -44,6 +48,10 @@ public class BotSecurityGate {
 
     public boolean isAiFlooded(long userId) {
         return aiFloodCounters.get(userId, ignored -> new AtomicInteger()).incrementAndGet() > 10;
+    }
+
+    public boolean isSubscriptionFlooded(long userId) {
+        return subscriptionFloodCounters.get(userId, ignored -> new AtomicInteger()).incrementAndGet() > 10;
     }
 
     public boolean isFlooded(long userId) {

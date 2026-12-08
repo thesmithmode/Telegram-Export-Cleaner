@@ -591,6 +591,21 @@ class ExportBotTest {
     }
 
     @Test
+    void subscriptionNavigationHasItsOwnFloodBudget() {
+        var commands = mock(BotSubscriptionCommands.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "subscriptionCommands", commands);
+        when(securityGateMock.isFlooded(123L)).thenReturn(true);
+        when(securityGateMock.isSubscriptionFlooded(123L)).thenReturn(false, false, false, false, true);
+
+        for (String action : List.of("period:0", "hour:9", "minute_start:40", "minute:7", "links:on")) {
+            bot.consume(createCallbackUpdate(123L, "subs:123:" + action));
+        }
+
+        verify(commands, org.mockito.Mockito.times(4)).handleCallback(any());
+        verify(securityGateMock, never()).isFlooded(123L);
+    }
+
+    @Test
     void outdatedRangeButtonsCannotQueueWorkBeforeAChatWasChosen() {
         for (String action : List.of(ExportBot.CB_LAST_3D, ExportBot.CB_LAST_7D,
                 ExportBot.CB_LAST_30D, ExportBot.CB_BACK_TO_DATE_CHOICE)) {
