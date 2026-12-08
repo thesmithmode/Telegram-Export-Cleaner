@@ -75,4 +75,20 @@ class TelegramMiniAppLoginDataTest {
 
         assertThat(dcs).isEqualTo("auth_date=1700000000\nuser={\"id\":111}");
     }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"'\"4242\"',4242", "'\"bad\"',0", "'\" \"',0", "true,0"})
+    void parsesLegacyNumericStringsButDoesNotTrustMalformedIds(String jsonId, long expectedId) {
+        String json = "{\"id\":" + jsonId + "}";
+        String encoded = java.net.URLEncoder.encode(json, java.nio.charset.StandardCharsets.UTF_8);
+        var data = TelegramMiniAppLoginData.parse("ignored&auth_date=1000000&user=" + encoded + "&hash=abcd");
+        assertThat(data.id()).isEqualTo(expectedId);
+    }
+
+    @Test
+    void blankUserDoesNotAdoptTopLevelIdentity() {
+        var data = TelegramMiniAppLoginData.parse("ignored&user=+&id=999&hash=abcd");
+        assertThat(data.id()).isZero();
+        assertThat(data.toDataCheckString()).doesNotContain("ignored");
+    }
 }

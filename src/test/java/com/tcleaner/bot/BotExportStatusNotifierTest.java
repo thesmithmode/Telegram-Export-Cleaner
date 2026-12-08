@@ -236,6 +236,41 @@ class BotExportStatusNotifierTest {
         verify(messenger, never()).editMessage(anyLong(), anyInt(), anyString(), any());
     }
 
+    @Test
+    void announcesQueueProgressOnlyWithAValidCancellationButton() {
+        var producer = mock(ExportJobProducer.class);
+        var messenger = mock(BotMessenger.class);
+        runTaskMessageActions(messenger);
+        when(producer.isQueueProgressAllowed(42L, "fixture", 123L, 77)).thenReturn(true);
+        var notifier = new BotExportStatusNotifier(producer, messenger, new BotI18n(messageSource()),
+                mock(BotUserUpserter.class));
+
+        notifier.updateQueuePosition("fixture", 42L, 123L, 77, 3, 10, "Cancel");
+        notifier.updateQueuePosition("fixture", 42L, 123L, 77, 0, 10, "");
+        notifier.updateQueuePosition("fixture", 42L, 123L, 77, 1, 10, null);
+        var keyboard = org.mockito.ArgumentCaptor.forClass(
+                org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup.class);
+        verify(messenger).editMessage(org.mockito.ArgumentMatchers.eq(123L), org.mockito.ArgumentMatchers.eq(77),
+                org.mockito.ArgumentMatchers.contains("3/10"), keyboard.capture());
+        org.junit.jupiter.api.Assertions.assertEquals("cancel_export:fixture",
+                keyboard.getValue().getKeyboard().getFirst().getFirst().getCallbackData());
+        verify(messenger).editMessage(org.mockito.ArgumentMatchers.eq(123L), org.mockito.ArgumentMatchers.eq(77),
+                org.mockito.ArgumentMatchers.contains("начался"), org.mockito.ArgumentMatchers.isNull());
+        verify(messenger).editMessage(org.mockito.ArgumentMatchers.eq(123L), org.mockito.ArgumentMatchers.eq(77),
+                org.mockito.ArgumentMatchers.contains("1/10"), org.mockito.ArgumentMatchers.isNull());
+    }
+
+    @Test
+    void completedExportWithoutAQueueMessageNeedsNoRetry() {
+        var producer = mock(ExportJobProducer.class);
+        var messenger = mock(BotMessenger.class);
+        var notifier = new BotExportStatusNotifier(producer, messenger, new BotI18n(messageSource()),
+                mock(BotUserUpserter.class));
+        assertDoesNotThrow(() -> notifier.handle(StatsEventPayload.builder().type(StatsEventType.EXPORT_COMPLETED)
+                .taskId("fixture").build()));
+        org.mockito.Mockito.verifyNoInteractions(messenger);
+    }
+
     private static void runTaskMessageActions(BotMessenger messenger) {
         doAnswer(invocation -> {
             invocation.getArgument(1, Runnable.class).run();
