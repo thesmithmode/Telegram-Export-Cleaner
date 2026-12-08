@@ -26,7 +26,10 @@ import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -36,6 +39,7 @@ import java.util.function.Supplier;
 @ConditionalOnExpression("'${telegram.bot.token:}' != ''")
 public class BotAiFlow {
     private static final Duration TTL = Duration.ofMinutes(10);
+    private static final Duration ANALYSIS_TIMEOUT = Duration.ofMinutes(2);
     private static final String PREFIX = "ai:";
     private static final String ID_PATTERN = "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}";
 
@@ -65,13 +69,25 @@ public class BotAiFlow {
 
     private static final class Job {
         final AtomicBoolean cancelled = new AtomicBoolean();
+        final Instant deadline;
         boolean started;
+        FutureTask<Void> task;
+        ScheduledFuture<?> timeout;
+
+        Job(Instant deadline) {
+            this.deadline = deadline;
+        }
     }
+
+    private static final class AnalysisDeadlineExceeded extends RuntimeException { }
 
     private final Map<Long, Flow> flows = new ConcurrentHashMap<>();
     private final Map<Long, Job> jobs = new ConcurrentHashMap<>();
     private final ThreadPoolExecutor requests = new ThreadPoolExecutor(2, 2, 0, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(8));
+    private final ThreadPoolExecutor keyChecks = new ThreadPoolExecutor(2, 2, 0, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(8));
+    private final ScheduledThreadPoolExecutor deadlines = new ScheduledThreadPoolExecutor(1);
     private final AiVault vault;
     private final AiProviders providers;
     private final BotMessenger messenger;
@@ -93,6 +109,7 @@ public class BotAiFlow {
         this.i18n = i18n;
         this.users = users;
         this.now = now;
+        deadlines.setRemoveOnCancelPolicy(true);
     }
 
     static boolean isAiCallback(String data) {
@@ -302,7 +319,7 @@ public class BotAiFlow {
             Arrays.fill(input, (byte) 0);
         }
         try {
-            requests.execute(() -> verifyAndSave(owner, flow, provider, sealed));
+            keyChecks.execute(() -> verifyAndSave(owner, flow, provider, sealed));
             say(owner, "checking");
         } catch (RejectedExecutionException ex) {
             flow.step = Step.KEY;
@@ -371,7 +388,7 @@ public class BotAiFlow {
 
     private void dispatchProbe(long owner, Flow flow) {
         try {
-            requests.execute(() -> probeAndSave(owner, flow));
+            keyChecks.execute(() -> probeAndSave(owner, flow));
             flow.step = Step.VERIFY;
             say(owner, "checking");
         } catch (RejectedExecutionException ex) {
@@ -575,18 +592,37 @@ public class BotAiFlow {
     }
 
     private void dispatch(long owner, Flow flow) {
-        Job job = new Job();
+        Job job = new Job(now.get().plus(ANALYSIS_TIMEOUT));
         if (jobs.putIfAbsent(owner, job) != null) {
             say(owner, "busy");
             return;
         }
         try {
-            requests.execute(() -> analyze(owner, job, flow));
+            job.task = new FutureTask<>(() -> analyze(owner, job, flow), null);
+            requests.execute(job.task);
+            job.timeout = deadlines.schedule(() -> expireAnalysis(owner, job),
+                    ANALYSIS_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
             clear(owner);
             say(owner, "queued");
         } catch (RejectedExecutionException ex) {
             jobs.remove(owner, job);
             say(owner, "busy");
+        }
+    }
+
+    private synchronized void expireAnalysis(long owner, Job job) {
+        if (jobs.remove(owner, job)) {
+            requests.remove(job.task);
+            job.task.cancel(true);
+            if (!job.cancelled.getAndSet(true)) {
+                say(owner, "analysis_timeout");
+            }
+        }
+    }
+
+    private void checkDeadline(Job job) {
+        if (!job.deadline.isAfter(now.get())) {
+            throw new AnalysisDeadlineExceeded();
         }
     }
 
@@ -596,10 +632,7 @@ public class BotAiFlow {
                 if (job.cancelled.get()) {
                     return;
                 }
-                if (flow.expired(now.get())) {
-                    say(owner, "expired");
-                    return;
-                }
+                checkDeadline(job);
             }
             var plan = prepare(owner, flow, flow.instruction);
             var provider = providers.get(flow.provider);
@@ -609,10 +642,12 @@ public class BotAiFlow {
                     if (job.cancelled.get()) {
                         throw new CancellationException();
                     }
+                    checkDeadline(job);
                     key = vault.openKey(owner, flow.credential);
                     job.started = true;
                 }
                 try {
+                    checkDeadline(job);
                     String result = provider.generate(key, flow.model, flow.instruction, chunk);
                     if (result.contains(new String(key, StandardCharsets.US_ASCII))) {
                         throw new AiProviders.Failure(AiProviders.Error.RESPONSE);
@@ -624,12 +659,15 @@ public class BotAiFlow {
             }, job.cancelled::get, label(owner, "sources"));
             synchronized (this) {
                 if (!job.cancelled.get()) {
+                    checkDeadline(job);
                     vault.markVerified(owner, flow.credential);
                 }
             }
             if (!job.cancelled.get()) {
                 deliver(owner, answer);
             }
+        } catch (AnalysisDeadlineExceeded ex) {
+            reportJob(owner, job, "analysis_timeout");
         } catch (CancellationException ignored) {
             // The chat already received the cancellation result.
         } catch (AiProviders.Failure ex) {
@@ -637,7 +675,10 @@ public class BotAiFlow {
         } catch (RuntimeException ex) {
             reportJob(owner, job, "unavailable");
         } finally {
-            jobs.remove(owner, job);
+            synchronized (this) {
+                job.timeout.cancel(false);
+                jobs.remove(owner, job);
+            }
         }
     }
 
@@ -683,8 +724,10 @@ public class BotAiFlow {
     }
 
     @PreDestroy
-    void shutdown() {
+    synchronized void shutdown() {
         requests.shutdownNow();
+        keyChecks.shutdownNow();
+        deadlines.shutdownNow();
     }
 
     private void replace(long owner, Flow flow) {
