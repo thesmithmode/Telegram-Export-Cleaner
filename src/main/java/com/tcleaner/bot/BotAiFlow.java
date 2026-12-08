@@ -656,7 +656,7 @@ public class BotAiFlow {
                 } finally {
                     Arrays.fill(key, (byte) 0);
                 }
-            }, job.cancelled::get, label(owner, "sources"));
+            }, job.cancelled::get, label(owner, "sources"), label(owner, "no_sources"));
             synchronized (this) {
                 if (!job.cancelled.get()) {
                     checkDeadline(job);

@@ -29,7 +29,7 @@ class AiAnalysisTest {
         String answer = AiAnalysis.run(plan, chunk -> {
             calls.incrementAndGet();
             return "Answer [L2] [L999999]";
-        }, () -> false, "Sources");
+        }, () -> false, "Sources", "No valid sources");
         assertThat(calls.get()).isEqualTo(plan.maxCalls());
         assertThat(answer).contains("[L2] · 20261209").doesNotContain("[L999999]");
     }
@@ -47,16 +47,16 @@ class AiAnalysisTest {
     }
 
     @Test
-    void findsOriginalDatesWhenModelDoesNotCiteAndDoesNotInventMissingDates() {
+    void reportsMissingReferencesWithoutAttributingAnUncitedDate() {
         var withDate = AiAnalysis.prepare("header\n20261208 date".getBytes(StandardCharsets.UTF_8),
                 MODEL, AiAnalysis.SUMMARY);
-        assertThat(AiAnalysis.run(withDate, ignored -> "No citation", () -> false, "Sources"))
-                .contains("[L2] · 20261208");
+        assertThat(AiAnalysis.run(withDate, ignored -> "No citation", () -> false, "Sources", "No valid sources"))
+                .isEqualTo("No citation\n\nNo valid sources");
         var withoutDate = AiAnalysis.prepare("header\nno export timestamp".getBytes(StandardCharsets.UTF_8),
                 MODEL, AiAnalysis.SUMMARY);
-        assertThat(AiAnalysis.run(withoutDate, ignored -> "No citation [L888888]", () -> false, "Sources"))
-                .isEqualTo("No citation");
-        assertThat(AiAnalysis.run(withoutDate, ignored -> "No date [L2]", () -> false, "Sources"))
+        assertThat(AiAnalysis.run(withoutDate, ignored -> "No citation [L888888]", () -> false, "Sources", "No valid sources"))
+                .isEqualTo("No citation\n\nNo valid sources");
+        assertThat(AiAnalysis.run(withoutDate, ignored -> "No date [L2]", () -> false, "Sources", "No valid sources"))
                 .contains("Sources\n[L2]");
     }
 
@@ -69,7 +69,7 @@ class AiAnalysisTest {
         assertThatThrownBy(() -> AiAnalysis.run(plan, chunk -> {
             calls.incrementAndGet();
             return "Partial answer [L1]";
-        }, () -> calls.get() > 0, "Sources")).isInstanceOf(CancellationException.class);
+        }, () -> calls.get() > 0, "Sources", "No valid sources")).isInstanceOf(CancellationException.class);
         assertThat(calls.get()).isEqualTo(1);
     }
 }
