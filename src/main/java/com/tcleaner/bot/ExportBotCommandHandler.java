@@ -274,7 +274,7 @@ public class ExportBotCommandHandler {
         BotLanguage lang = resolveLanguage(userId);
         messenger.sendWithKeyboard(chatId,
                 i18n.msg(lang, "bot.settings.title"),
-                keyboards.settingsKeyboard(lang));
+                keyboards.settingsKeyboard(lang, userUpserter.preservesLinks(userId)));
     }
 
     private void handleTextInput(long chatId, long userId, String text, BotWorkAdmission admission) {

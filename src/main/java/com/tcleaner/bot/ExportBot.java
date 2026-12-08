@@ -456,6 +456,9 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
                 return;
             }
             publishBotUserSeen(callback.getFrom());
+            if (subscriptionCommands != null && subscriptionCommands.handleCallback(callback)) {
+                return;
+            }
             if (aiFlow == null || !aiFlow.callback(callback, (Message) callback.getMessage(), admission)) {
                 callbackHandler.handleCallbackSafe(callback, admission);
             }
@@ -476,10 +479,10 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
         if (message.getFrom() == null) {
             return;
         }
-        if (subscriptionCommands != null && subscriptionCommands.handle(message)) {
+        if (aiFlow != null && aiFlow.message(message)) {
             return;
         }
-        if (aiFlow != null && aiFlow.message(message)) {
+        if (subscriptionCommands != null && subscriptionCommands.handle(message)) {
             return;
         }
         if (message.hasText()) {

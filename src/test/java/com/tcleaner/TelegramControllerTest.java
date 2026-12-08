@@ -22,6 +22,7 @@ import org.springframework.test.web.servlet.MvcResult;
 import java.io.Writer;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -55,6 +56,23 @@ class TelegramControllerTest {
 
     @Autowired
     private MockMvc mockMvc;
+
+    @Test
+    void workerLinkModePassesThroughTheConversionEndpoint() throws Exception {
+        doAnswer(invocation -> {
+            invocation.getArgument(2, Writer.class).write("[guide](https://example.com/guide)");
+            return 1;
+        }).when(mockExporter).processFileStreaming(any(), any(), any(), eq(true));
+
+        MockMultipartFile file = new MockMultipartFile("file", "test.json", "application/json", "{}".getBytes());
+        MvcResult result = mockMvc.perform(multipart("/api/convert").file(file).param("preserveLinks", "true"))
+                .andExpect(request().asyncStarted())
+                .andReturn();
+
+        mockMvc.perform(asyncDispatch(result))
+                .andExpect(status().isOk())
+                .andExpect(content().string("[guide](https://example.com/guide)\n##OK##"));
+    }
 
     @Test
     @DisplayName("Успешный асинхронный стриминг")

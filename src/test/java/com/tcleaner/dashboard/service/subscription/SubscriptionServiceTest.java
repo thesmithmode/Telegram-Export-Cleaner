@@ -8,6 +8,7 @@ import com.tcleaner.dashboard.domain.SubscriptionStatus;
 import com.tcleaner.dashboard.repository.BotUserRepository;
 import com.tcleaner.dashboard.repository.ChatRepository;
 import com.tcleaner.dashboard.repository.ChatSubscriptionRepository;
+import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -40,6 +41,9 @@ class SubscriptionServiceTest {
 
     @Autowired
     private ChatRepository chatRepo;
+
+    @Autowired
+    private BotUserUpserter botUsers;
 
     @MockitoBean
     private TelegramExporter mockExporter;
@@ -98,6 +102,28 @@ class SubscriptionServiceTest {
         assertThat(sub.getLastConfirmAt()).isBetween(before, after);
         assertThat(sub.getCreatedAt()).isBetween(before, after);
         assertThat(sub.getUpdatedAt()).isBetween(before, after);
+    }
+
+    @Test
+    void updatingSubscriptionLinksDoesNotChangeTheManualSettingOrSchedule() {
+        botUsers.setPreserveLinks(BOT_USER_ID, true);
+        ChatSubscription subscription = subscriptionService.create(BOT_USER_ID, chatRefId, 72, "09:27", null);
+        assertThat(subscription.isPreserveLinks()).isFalse();
+        assertThatThrownBy(() -> subscriptionService.updateLinks(123L, subscription.getId(), true))
+                .isInstanceOf(java.util.NoSuchElementException.class);
+
+        subscriptionService.updateLinks(BOT_USER_ID, subscription.getId(), true);
+        botUsers.setPreserveLinks(BOT_USER_ID, false);
+
+        var stored = subscriptionService.findById(subscription.getId()).orElseThrow();
+        assertThat(stored.isPreserveLinks()).isTrue();
+        assertThat(stored.getPeriodHours()).isEqualTo(72);
+        assertThat(stored.getDesiredTimeMsk()).isEqualTo("09:27");
+        assertThat(botUsers.preservesLinks(BOT_USER_ID)).isFalse();
+
+        subscriptionService.archive(subscription.getId());
+        assertThatThrownBy(() -> subscriptionService.updateLinks(BOT_USER_ID, subscription.getId(), false))
+                .isInstanceOf(java.util.NoSuchElementException.class);
     }
 
     // ─── Happy path: pause ─────────────────────────────────────────────────────
