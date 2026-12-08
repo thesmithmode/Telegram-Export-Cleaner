@@ -737,7 +737,7 @@ public class BotAiFlow {
             requests.execute(job.task);
             clear(owner);
             if (job.cancelled.get()) {
-                removeQueuedAnalysis(owner, job);
+                removeQueuedAnalysis(job);
             } else {
                 say(owner, "queued");
             }
@@ -749,13 +749,15 @@ public class BotAiFlow {
     }
 
     private void expireAnalysis(long owner, Job job) {
-        if (jobs.remove(owner, job)) {
-            boolean notify = !job.cancelled.getAndSet(true);
-            requests.remove(job.task);
-            job.task.cancel(true);
-            if (notify) {
-                notices.execute(() -> say(owner, "analysis_timeout"));
-            }
+        boolean notify;
+        synchronized (job) {
+            notify = jobs.remove(owner, job) && !job.cancelled.get();
+            job.cancelled.set(true);
+        }
+        requests.remove(job.task);
+        job.task.cancel(true);
+        if (notify) {
+            notices.execute(() -> say(owner, "analysis_timeout"));
         }
     }
 
@@ -853,16 +855,17 @@ public class BotAiFlow {
                 return null;
             }
             notice = job.started ? CancelNotice.STARTED : CancelNotice.QUEUED;
+            jobs.remove(owner, job);
         }
-        removeQueuedAnalysis(owner, job);
+        // The fixed-size executor still owns any provider call already in progress.
+        removeQueuedAnalysis(job);
         return notice;
     }
 
-    private void removeQueuedAnalysis(long owner, Job job) {
+    private void removeQueuedAnalysis(Job job) {
         if (requests.remove(job.task)) {
             job.task.cancel(false);
             stopTimeout(job);
-            jobs.remove(owner, job);
         }
     }
 
