@@ -50,6 +50,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -108,20 +109,50 @@ class ExportBotTest {
     }
 
     @Test
+    void slowCancelBlacklistCheckDoesNotHoldUpTheRestOfThePollingBatch() throws Exception {
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", mock(BotAiFlow.class));
+        var checking = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var otherStarted = new CountDownLatch(1);
+        when(securityGateMock.isBlocked(51L)).thenAnswer(call -> {
+            checking.countDown();
+            assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+            return true;
+        });
+        when(securityGateMock.isBlocked(52L)).thenAnswer(call -> {
+            otherStarted.countDown();
+            return false;
+        });
+        try (var caller = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var polling = caller.submit(() -> bot.consume(List.of(
+                    createTextMessageUpdate(51L, "/cancel"), createTextMessageUpdate(52L, "/start"))));
+            try {
+                assertThat(checking.await(5, TimeUnit.SECONDS)).isTrue();
+                assertThat(otherStarted.await(2, TimeUnit.SECONDS)).isTrue();
+                polling.get(2, TimeUnit.SECONDS);
+            } finally {
+                release.countDown();
+            }
+        } finally {
+            bot.shutdownUpdates();
+        }
+    }
+
+    @Test
     void pollingCanProcessAnotherUsersCancelWhileAnAiCallbackIsWaiting() throws Exception {
         var ai = mock(BotAiFlow.class);
         org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
         var sending = new CountDownLatch(1);
         var cancelled = new CountDownLatch(1);
         var release = new CountDownLatch(1);
-        when(ai.callback(any(), any())).thenAnswer(call -> {
+        when(ai.callback(any(), any(), any())).thenAnswer(call -> {
             sending.countDown();
             assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
             return true;
         });
-        when(ai.cancelMessage(51L)).thenAnswer(call -> {
+        when(ai.stopAnalysis(51L)).thenAnswer(call -> {
             cancelled.countDown();
-            return true;
+            return BotAiFlow.CancelNotice.QUEUED;
         });
         bot.getUpdatesConsumer().consume(List.of(
                 createCallbackUpdate(42, 42, "private", "ai:add"),
@@ -143,7 +174,7 @@ class ExportBotTest {
         var cancelled = new CountDownLatch(1);
         var following = new CountDownLatch(2);
         var accepted = new java.util.concurrent.CopyOnWriteArrayList<String>();
-        when(ai.callback(any(), any())).thenAnswer(call -> {
+        when(ai.callback(any(), any(), any())).thenAnswer(call -> {
             String action = call.getArgument(0, CallbackQuery.class).getData();
             accepted.add(action);
             if ("ai:add".equals(action)) {
@@ -155,9 +186,9 @@ class ExportBotTest {
             }
             return true;
         });
-        when(ai.cancelMessage(51L)).thenAnswer(call -> {
+        when(ai.stopAnalysis(51L)).thenAnswer(call -> {
             cancelled.countDown();
-            return true;
+            return BotAiFlow.CancelNotice.QUEUED;
         });
         var batch = new java.util.ArrayList<Update>();
         for (String action : List.of("ai:add", "ai:keys", "ai:large")) {
@@ -190,7 +221,7 @@ class ExportBotTest {
         org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
         var started = new CountDownLatch(256);
         var release = new CountDownLatch(1);
-        when(ai.callback(any(), any())).thenAnswer(call -> {
+        when(ai.callback(any(), any(), any())).thenAnswer(call -> {
             started.countDown();
             assertThat(release.await(15, TimeUnit.SECONDS)).isTrue();
             return true;
@@ -213,7 +244,6 @@ class ExportBotTest {
     void priorityCancellationRequiresAnUnblockedSenderInTheirPrivateChat() {
         var ai = mock(BotAiFlow.class);
         org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
-        when(ai.cancelActiveAnalysis(anyLong(), any(Runnable.class))).thenReturn(true);
         when(securityGateMock.isBlocked(57L)).thenReturn(true);
         var wrongChat = createTextMessageUpdate(54L, "/cancel");
         wrongChat.getMessage().setChat(Chat.builder().id(-100L).type("supergroup").build());
@@ -226,10 +256,11 @@ class ExportBotTest {
                     createTextMessageUpdate(0, "/cancel"),
                     createTextMessageUpdate(51L, "/cancellation"),
                     createTextMessageUpdate(52L, null),
-                    createTextMessageUpdate(53L, "/cancel@fixture_bot"),
+                    createTextMessageUpdate(53L, "/cancel@FIXTURE_bot"),
+                    createTextMessageUpdate(59L, "/cancel@some_other_bot"),
                     wrongChat, wrongOwner, createTextMessageUpdate(57L, "/cancel"), missingChat));
-            verify(ai).cancelActiveAnalysis(eq(53L), any(Runnable.class));
-            verify(ai).cancelActiveAnalysis(anyLong(), any(Runnable.class));
+            verify(ai, org.mockito.Mockito.timeout(3000)).stopAnalysis(53L);
+            verify(ai, never()).stopAnalysis(org.mockito.ArgumentMatchers.longThat(owner -> owner != 53L));
         } finally {
             bot.shutdownUpdates();
         }
@@ -243,6 +274,119 @@ class ExportBotTest {
         } finally {
             bot.shutdownUpdates();
         }
+    }
+
+    @Test
+    void pollingCancelsAnOlderExportBeforePublicationAndAcceptsANewerOne() throws Exception {
+        bot.consume(createTextMessageUpdate(123L, "@before_cancel"));
+        var held = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        doAnswer(call -> {
+            held.countDown();
+            assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+            return null;
+        }).doNothing().when(messengerMock).answerCallback("cb_export_all");
+        try {
+            bot.consume(List.of(createCallbackUpdate(123L, ExportBot.CB_EXPORT_ALL)));
+            assertThat(held.await(5, TimeUnit.SECONDS)).isTrue();
+            bot.consume(List.of(createTextMessageUpdate(123L, "/cancel@fixture_bot"),
+                    createTextMessageUpdate(123L, "@after_cancel"),
+                    createCallbackUpdate(123L, ExportBot.CB_EXPORT_ALL)));
+            release.countDown();
+
+            verify(jobProducerMock, timeout(3000)).enqueue(eq(123L), eq(123L), eq("after_cancel"),
+                    isNull(), isNull(), isNull(), anyString());
+            verify(jobProducerMock, never()).enqueue(eq(123L), eq(123L), eq("before_cancel"),
+                    isNull(), isNull(), isNull(), anyString());
+        } finally {
+            release.countDown();
+            bot.shutdownUpdates();
+        }
+    }
+
+    @Test
+    void pollingFinalizesCancellationWhileTheInitialQueueMessageIsStillBeingSent() throws Exception {
+        bot.consume(createTextMessageUpdate(123L, "@late_reference"));
+        var sending = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var reference = new java.util.concurrent.atomic.AtomicReference<ExportJobProducer.QueueMessageRef>();
+        doAnswer(call -> {
+            sending.countDown();
+            assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+            return null;
+        }).when(messengerMock).editMessage(eq(123L), eq(777), anyString(), any());
+        when(jobProducerMock.currentExportReservation(123L)).thenReturn("export_test_id");
+        when(jobProducerMock.requestCancelIfCurrent(123L, "export_test_id")).thenReturn(
+                new ExportJobProducer.CancelRequestResult(ExportJobProducer.CancelStatus.REQUESTED, false));
+        when(jobProducerMock.isJobCancelled("export_test_id")).thenReturn(true);
+        when(jobProducerMock.getQueueMessageRef("export_test_id")).thenAnswer(call -> reference.get());
+        when(jobProducerMock.storeQueueMsgId("export_test_id", 123L, 777)).thenAnswer(call -> {
+            reference.set(new ExportJobProducer.QueueMessageRef(123L, 777));
+            return true;
+        });
+        try {
+            bot.consume(List.of(createCallbackUpdate(123L, ExportBot.CB_EXPORT_ALL)));
+            assertThat(sending.await(5, TimeUnit.SECONDS)).isTrue();
+            bot.consume(List.of(createTextMessageUpdate(123L, "/cancel")));
+            verify(jobProducerMock, timeout(3000)).completeCancelRequest(eq(123L), eq("export_test_id"), any(), eq(false));
+            assertThat(reference.get()).isNull();
+            release.countDown();
+
+            verify(messengerMock, timeout(3000)).editMessageWithoutKeyboard(123L, 777, "✅ Экспорт export_test_id отменён.");
+            verify(messengerMock, never()).sendGetId(eq(123L), contains("export_test_id"));
+            verify(jobProducerMock, never()).markQueueMessageRefFinal("export_test_id", true);
+        } finally {
+            release.countDown();
+            bot.shutdownUpdates();
+        }
+    }
+
+    @Test
+    void pollingCoalescesAdjacentCancelsButKeepsTheNextCancelAfterAnAcceptedUpdate() throws Exception {
+        var checking = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(securityGateMock.isBlocked(123L)).thenAnswer(call -> {
+            checking.countDown();
+            assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+            return false;
+        });
+        when(jobProducerMock.currentExportReservation(123L)).thenReturn("first", "second");
+        when(jobProducerMock.requestCancelIfCurrent(eq(123L), anyString())).thenReturn(
+                new ExportJobProducer.CancelRequestResult(ExportJobProducer.CancelStatus.REQUESTED, true));
+        try {
+            bot.consume(List.of(createTextMessageUpdate(123L, "/cancel"), createTextMessageUpdate(123L, "/cancel"),
+                    createTextMessageUpdate(123L, "/start"), createTextMessageUpdate(123L, "/cancel")));
+            assertThat(checking.await(5, TimeUnit.SECONDS)).isTrue();
+            release.countDown();
+
+            verify(jobProducerMock, timeout(3000)).requestCancelIfCurrent(123L, "second");
+            verify(jobProducerMock).requestCancelIfCurrent(123L, "first");
+            verify(jobProducerMock, org.mockito.Mockito.times(2)).currentExportReservation(123L);
+        } finally {
+            release.countDown();
+            bot.shutdownUpdates();
+        }
+    }
+
+    @Test
+    void ordinaryCancellationStillHonorsTheFloodWindow() {
+        when(securityGateMock.isFlooded(123L)).thenReturn(true);
+        bot.consume(createTextMessageUpdate(123L, "/cancel"));
+
+        verify(jobProducerMock, never()).currentExportReservation(123L);
+        verify(messengerMock, never()).send(eq(123L), anyString());
+    }
+
+    @Test
+    void failureSelectingTheExportDoesNotPreventTheDialogReset() {
+        bot.consume(createTextMessageUpdate(123L, "@before_cancel"));
+        when(jobProducerMock.currentExportReservation(123L)).thenThrow(new IllegalStateException("fixture"));
+        bot.consume(createTextMessageUpdate(123L, "/cancel"));
+        bot.consume(createCallbackUpdate(123L, ExportBot.CB_EXPORT_ALL));
+
+        verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString());
+        verify(messengerMock, timeout(2000)).send(123L, i18n.msg(BotLanguage.RU, "bot.error.internal"));
+        assertThat(meterRegistry.get("bot.consume.errors").counter().count()).isEqualTo(1);
     }
 
     private ExportBot buildBot(String miniAppUrl) {
@@ -262,9 +406,11 @@ class ExportBotTest {
         ObjectProvider<StatsStreamPublisher> noPublisher = mock(ObjectProvider.class);
         when(noPublisher.getIfAvailable()).thenReturn(null);
 
-        return new ExportBot("token", miniAppUrl, messengerMock, i18n,
+        var exportBot = new ExportBot("token", miniAppUrl, messengerMock, i18n,
                 noPublisher, meterRegistry, securityGateMock,
                 cmdHandler, cbHandler);
+        org.springframework.test.util.ReflectionTestUtils.setField(exportBot, "botUsername", "fixture_bot");
+        return exportBot;
     }
 
     private static ReloadableResourceBundleMessageSource newTestMessageSource() {
@@ -320,11 +466,11 @@ class ExportBotTest {
         var ai = mock(BotAiFlow.class);
         org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
         when(ai.canCancel(123L)).thenReturn(true);
-        when(ai.cancelMessage(123L)).thenReturn(true);
+        when(ai.stopAnalysis(123L)).thenReturn(BotAiFlow.CancelNotice.QUEUED);
         when(securityGateMock.isFlooded(123L)).thenReturn(true);
         bot.consume(createTextMessageUpdate(123L, "/cancel"));
-        verify(ai).cancelMessage(123L);
-        verify(jobProducerMock).getActiveExport(123L);
+        verify(ai).stopAnalysis(123L);
+        verify(jobProducerMock).currentExportReservation(123L);
         verify(messengerMock, never()).send(eq(123L), contains("нет актив"));
     }
 
@@ -424,7 +570,7 @@ class ExportBotTest {
         noSender.getMessage().setFrom(null);
         bot.consume(noSender);
 
-        verify(ai, never()).callback(any(), any());
+        verify(ai, never()).callback(any(), any(), any());
         verify(ai, never()).message(any());
         verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString());
     }
@@ -435,8 +581,8 @@ class ExportBotTest {
         org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
         bot.consume(createTextMessageUpdate(123L, "/cancel"));
         verify(ai).canCancel(123L);
-        verify(ai).cancelMessage(123L);
-        verify(jobProducerMock).getActiveExport(123L);
+        verify(ai).stopAnalysis(123L);
+        verify(jobProducerMock).currentExportReservation(123L);
     }
 
     @Test
@@ -462,7 +608,7 @@ class ExportBotTest {
     void aLateQueueConflictOrAnExpiredChatSelectionCannotStartAnotherExport() {
         var commands = (ExportBotCommandHandler)
                 org.springframework.test.util.ReflectionTestUtils.getField(bot, "commandHandler");
-        commands.startExport(123L, 123L, 0);
+        commands.startExport(123L, 123L, 0, BotWorkAdmission.IMMEDIATE);
         verify(messengerMock).send(123L, i18n.msg(BotLanguage.RU, "bot.error.session_expired"));
         bot.consume(createTextMessageUpdate(123L, "@test_chat"));
         when(jobProducerMock.getActiveExport(123L)).thenReturn("existing-task");
@@ -477,7 +623,7 @@ class ExportBotTest {
                 org.springframework.test.util.ReflectionTestUtils.getField(bot, "commandHandler");
         bot.consume(createTextMessageUpdate(123L, "@test_chat"));
         when(messengerMock.sendWithKeyboardGetId(eq(123L), anyString(), any())).thenReturn(0);
-        commands.startExport(123L, 123L, 0);
+        commands.startExport(123L, 123L, 0, BotWorkAdmission.IMMEDIATE);
         verify(jobProducerMock).markQueueMessageRefFinal("export_test_id", true);
         verify(jobProducerMock, never()).storeQueueMsgId(anyString(), anyLong(), anyInt());
     }
@@ -486,13 +632,13 @@ class ExportBotTest {
     void aiCallbacksUsePrivateChatAndSeparateRateLimitWithoutConsumingExportCallbacks() {
         var ai = mock(BotAiFlow.class);
         org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
-        when(ai.callback(any(), any())).thenReturn(true, false);
+        when(ai.callback(any(), any(), any())).thenReturn(true, false);
         when(securityGateMock.isAiFlooded(123L)).thenReturn(false, true, false);
         bot.consume(createCallbackUpdate(123L, "ai:keys"));
         bot.consume(createCallbackUpdate(123L, "ai:add"));
         bot.consume(createCallbackUpdate(123L, -100L, "supergroup", "ai:keys"));
         bot.consume(createCallbackUpdate(123L, ExportBot.CB_SETTINGS_OPEN));
-        verify(ai, org.mockito.Mockito.times(2)).callback(any(), any());
+        verify(ai, org.mockito.Mockito.times(2)).callback(any(), any(), any());
         verify(securityGateMock, org.mockito.Mockito.times(3)).isAiFlooded(123L);
         verify(securityGateMock).isFlooded(123L);
     }
@@ -793,7 +939,8 @@ class ExportBotTest {
         @Test
         @DisplayName("/cancel отменяет активный экспорт")
         void testCancelActive() {
-            when(jobProducerMock.getActiveExport(123L)).thenReturn("export_xyz");
+            when(jobProducerMock.currentExportReservation(123L)).thenReturn("export_xyz");
+            when(jobProducerMock.isQueueMessageRefFinal("export_xyz")).thenReturn(true);
             when(jobProducerMock.storeQueueMsgId("export_xyz", 123L, 43)).thenReturn(true);
             when(jobProducerMock.requestCancelIfCurrent(123L, "export_xyz"))
                     .thenReturn(new ExportJobProducer.CancelRequestResult(
@@ -804,22 +951,22 @@ class ExportBotTest {
             verify(jobProducerMock).requestCancelIfCurrent(123L, "export_xyz");
             verify(jobProducerMock).completeCancelRequest(eq(123L), eq("export_xyz"), any(), eq(false));
             verify(jobProducerMock, never()).cancelExport(123L);
-            verify(messengerMock).sendGetId(eq(123L), contains("Запрос на отмену"));
+            verify(messengerMock, timeout(2000)).sendGetId(eq(123L), contains("Запрос на отмену"));
             verify(messengerMock, never()).sendGetId(eq(123L), contains("отменён"));
-            verify(jobProducerMock).storeQueueMsgId("export_xyz", 123L, 43);
+            verify(jobProducerMock, timeout(2000)).storeQueueMsgId("export_xyz", 123L, 43);
         }
 
         @Test
         @DisplayName("/cancel во время отправки не сообщает об отмене")
         void testCancelTooLateWhileSending() {
-            when(jobProducerMock.getActiveExport(123L)).thenReturn("export_sending");
+            when(jobProducerMock.currentExportReservation(123L)).thenReturn("export_sending");
             when(jobProducerMock.requestCancelIfCurrent(123L, "export_sending"))
                     .thenReturn(new ExportJobProducer.CancelRequestResult(
                             ExportJobProducer.CancelStatus.TOO_LATE, false));
 
             bot.consume(createTextMessageUpdate(123L, "/cancel"));
 
-            verify(messengerMock).sendGetId(eq(123L), contains("результата уже началась"));
+            verify(messengerMock, timeout(2000)).sendGetId(eq(123L), contains("результата уже началась"));
             verify(messengerMock, never()).sendGetId(eq(123L), contains("Запрос на отмену"));
             verify(jobProducerMock, never()).completeCancelRequest(anyLong(), anyString(), any(), anyBoolean());
         }
@@ -827,14 +974,14 @@ class ExportBotTest {
         @Test
         @DisplayName("/cancel со старой активной отметкой сообщает, что задачи уже нет")
         void testCancelNoLongerActiveTask() {
-            when(jobProducerMock.getActiveExport(123L)).thenReturn("export_stale");
+            when(jobProducerMock.currentExportReservation(123L)).thenReturn("export_stale");
             when(jobProducerMock.requestCancelIfCurrent(123L, "export_stale"))
                     .thenReturn(new ExportJobProducer.CancelRequestResult(
                             ExportJobProducer.CancelStatus.NOT_ACTIVE, false));
 
             bot.consume(createTextMessageUpdate(123L, "/cancel"));
 
-            verify(messengerMock).sendGetId(123L, "❌ Нет активного экспорта.");
+            verify(messengerMock, timeout(2000)).sendGetId(123L, "❌ Нет активного экспорта.");
             verify(jobProducerMock, never()).completeCancelRequest(anyLong(), anyString(), any(), anyBoolean());
             verify(jobProducerMock, never()).isJobCompleted(anyString());
         }
@@ -842,20 +989,19 @@ class ExportBotTest {
         @Test
         @DisplayName("/cancel подтверждает отмену очереди только после terminal marker")
         void testQueuedCancelShowsTerminalStateAfterCompletion() {
-            when(jobProducerMock.getActiveExport(123L)).thenReturn("export_queued");
+            when(jobProducerMock.currentExportReservation(123L)).thenReturn("export_queued");
             when(jobProducerMock.getQueueMessageRef("export_queued"))
                     .thenReturn(new ExportJobProducer.QueueMessageRef(123L, 77));
             when(jobProducerMock.requestCancelIfCurrent(123L, "export_queued"))
                     .thenReturn(new ExportJobProducer.CancelRequestResult(
                             ExportJobProducer.CancelStatus.REQUESTED, true));
-            when(jobProducerMock.isJobCancelled("export_queued")).thenReturn(false, true);
+            when(jobProducerMock.isJobCancelled("export_queued")).thenReturn(true);
 
             bot.consume(createTextMessageUpdate(123L, "/cancel"));
 
+            verify(messengerMock, timeout(2000)).editMessageWithoutKeyboard(123L, 77, "✅ Экспорт export_queued отменён.");
             InOrder order = inOrder(jobProducerMock, messengerMock);
             order.verify(jobProducerMock).requestCancelIfCurrent(123L, "export_queued");
-            order.verify(messengerMock).editMessageWithoutKeyboard(123L, 77,
-                    "⏳ Запрос на отмену экспорта export_queued принят. Подтвержу, когда он остановится.");
             order.verify(jobProducerMock).completeCancelRequest(eq(123L), eq("export_queued"), any(), eq(false));
             order.verify(jobProducerMock).isJobCancelled("export_queued");
             order.verify(messengerMock).editMessageWithoutKeyboard(123L, 77, "✅ Экспорт export_queued отменён.");
@@ -864,7 +1010,7 @@ class ExportBotTest {
         @Test
         @DisplayName("/cancel сообщает об отмене, если worker уже зафиксировал её")
         void testCancelObservesWorkerFinalizedBeforeResponse() {
-            when(jobProducerMock.getActiveExport(123L)).thenReturn("export_already_stopped");
+            when(jobProducerMock.currentExportReservation(123L)).thenReturn("export_already_stopped");
             when(jobProducerMock.requestCancelIfCurrent(123L, "export_already_stopped"))
                     .thenReturn(new ExportJobProducer.CancelRequestResult(
                             ExportJobProducer.CancelStatus.REQUESTED, false));
@@ -872,16 +1018,16 @@ class ExportBotTest {
 
             bot.consume(createTextMessageUpdate(123L, "/cancel"));
 
-            verify(messengerMock).sendGetId(eq(123L), contains("✅ Экспорт export_already_stopped отменён."));
+            verify(messengerMock, timeout(2000)).sendGetId(eq(123L), contains("✅ Экспорт export_already_stopped отменён."));
             verify(messengerMock, never()).sendGetId(eq(123L), contains("Запрос на отмену"));
             verify(jobProducerMock).completeCancelRequest(
-                    eq(123L), eq("export_already_stopped"), any(), eq(true));
+                    eq(123L), eq("export_already_stopped"), any(), eq(false));
         }
 
         @Test
         @DisplayName("/cancel обновляет fallback сообщение после немедленной остановки очереди")
         void testQueuedCancelUpdatesFallbackMessageAfterCompletion() {
-            when(jobProducerMock.getActiveExport(123L)).thenReturn("export_queued_fallback");
+            when(jobProducerMock.currentExportReservation(123L)).thenReturn("export_queued_fallback");
             when(jobProducerMock.requestCancelIfCurrent(123L, "export_queued_fallback"))
                     .thenReturn(new ExportJobProducer.CancelRequestResult(
                             ExportJobProducer.CancelStatus.REQUESTED, true));
@@ -889,18 +1035,18 @@ class ExportBotTest {
 
             bot.consume(createTextMessageUpdate(123L, "/cancel"));
 
-            verify(messengerMock).sendGetId(123L,
+            verify(messengerMock, timeout(2000)).sendGetId(123L,
                     "⏳ Запрос на отмену экспорта export_queued_fallback принят. Подтвержу, когда он остановится.");
             verify(jobProducerMock).completeCancelRequest(
-                    eq(123L), eq("export_queued_fallback"), any(), eq(true));
-            verify(messengerMock).editMessageWithoutKeyboard(123L, 43,
+                    eq(123L), eq("export_queued_fallback"), any(), eq(false));
+            verify(messengerMock, timeout(2000)).editMessageWithoutKeyboard(123L, 43,
                     "✅ Экспорт export_queued_fallback отменён.");
         }
 
         @Test
         @DisplayName("/cancel не считает задачу отменённой, если terminal message не создан")
         void testQueuedCancelDoesNotClaimSuccessWithoutMessageId() {
-            when(jobProducerMock.getActiveExport(123L)).thenReturn("export_queued_no_message");
+            when(jobProducerMock.currentExportReservation(123L)).thenReturn("export_queued_no_message");
             when(jobProducerMock.requestCancelIfCurrent(123L, "export_queued_no_message"))
                     .thenReturn(new ExportJobProducer.CancelRequestResult(
                             ExportJobProducer.CancelStatus.REQUESTED, true));
@@ -909,19 +1055,21 @@ class ExportBotTest {
 
             bot.consume(createTextMessageUpdate(123L, "/cancel"));
 
+            verify(messengerMock, timeout(2000)).sendGetId(eq(123L), contains("Запрос на отмену"));
             verify(messengerMock, never()).editMessageWithoutKeyboard(anyLong(), anyInt(), contains("отменён"));
             verify(jobProducerMock).completeCancelRequest(
-                    eq(123L), eq("export_queued_no_message"), any(), eq(true));
+                    eq(123L), eq("export_queued_no_message"), any(), eq(false));
         }
 
         @Test
         @DisplayName("/cancel помечает отсутствующую ссылку финальной, если запись не удалась")
-        void testQueuedCancelMarksFailedFallbackReferenceAsFinal() {
-            when(jobProducerMock.getActiveExport(123L)).thenReturn("export_queued_store_failure");
+        void testQueuedCancelStillFinalizesWhenFallbackReferenceCannotBeStored() {
+            when(jobProducerMock.currentExportReservation(123L)).thenReturn("export_queued_store_failure");
             when(jobProducerMock.requestCancelIfCurrent(123L, "export_queued_store_failure"))
                     .thenReturn(new ExportJobProducer.CancelRequestResult(
                             ExportJobProducer.CancelStatus.REQUESTED, false));
             when(messengerMock.sendGetId(eq(123L), anyString())).thenReturn(88);
+            when(jobProducerMock.isQueueMessageRefFinal("export_queued_store_failure")).thenReturn(true);
             when(jobProducerMock.storeQueueMsgId("export_queued_store_failure", 123L, 88))
                     .thenReturn(false);
             when(jobProducerMock.isJobCancelled("export_queued_store_failure")).thenReturn(false, true);
@@ -929,8 +1077,8 @@ class ExportBotTest {
             bot.consume(createTextMessageUpdate(123L, "/cancel"));
 
             verify(jobProducerMock).completeCancelRequest(
-                    eq(123L), eq("export_queued_store_failure"), any(), eq(true));
-            verify(messengerMock).editMessageWithoutKeyboard(123L, 88,
+                    eq(123L), eq("export_queued_store_failure"), any(), eq(false));
+            verify(messengerMock, timeout(2000)).editMessageWithoutKeyboard(123L, 88,
                     "✅ Экспорт export_queued_store_failure отменён.");
         }
 
@@ -940,7 +1088,7 @@ class ExportBotTest {
             bot.consume(createTextMessageUpdate(123L, "/cancel"));
 
             verify(jobProducerMock, never()).cancelExport(anyLong());
-            verify(messengerMock).send(eq(123L), contains("Нет активного экспорта"));
+            verify(messengerMock, timeout(2000)).send(eq(123L), contains("Нет активного экспорта"));
         }
 
         @Test
