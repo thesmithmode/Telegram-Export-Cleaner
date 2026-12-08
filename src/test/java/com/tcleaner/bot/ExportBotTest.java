@@ -235,6 +235,23 @@ class ExportBotTest {
     }
 
     @Test
+    void ordinaryTelegramUpdateCreatesAnOwnedSubscriptionAndOtherUpdatesStillExport() {
+        var chats = mock(com.tcleaner.dashboard.service.ingestion.ChatUpserter.class);
+        var chat = com.tcleaner.dashboard.domain.Chat.builder().id(71L).build();
+        when(chats.upsert(eq("sample_chat"), eq("@sample_chat"), isNull(), eq("Test Chat"), any()))
+                .thenReturn(chat);
+        var commands = new BotSubscriptionCommands(subscriptionServiceMock, chats, userUpserterMock,
+                new ChatEligibilityService(), messengerMock, i18n);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "subscriptionCommands", commands);
+
+        bot.consume(createTextMessageUpdate(123L, "/subscribe @sample_chat 24 09:00"));
+        verify(subscriptionServiceMock).create(123L, 71L, 24, "09:00", null);
+
+        bot.consume(createTextMessageUpdate(123L, "@sample_chat"));
+        verify(messengerMock).sendWithKeyboard(eq(123L), contains("Чат: @sample_chat"), any());
+    }
+
+    @Test
     void aiCallbacksUsePrivateChatAndSeparateRateLimitWithoutConsumingExportCallbacks() {
         var ai = mock(BotAiFlow.class);
         org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
@@ -951,14 +968,17 @@ class ExportBotTest {
         bot.consume(createTextMessageUpdate(51L, "/feedback Synthetic feedback"));
         bot.consume(createTextMessageUpdate(51L, "/feedback Second message"));
         bot.consume(createTextMessageUpdate(52L, "/feedback Blocked message"));
+        when(messengerMock.trySendWithKeyboard(eq(999L), contains("Unavailable Telegram"), any())).thenReturn(false);
+        bot.consume(createTextMessageUpdate(53L, "/feedback Unavailable Telegram"));
         bot.consume(createTextMessageUpdate(51L, "/feedback"));
         bot.consume(createTextMessageUpdate(51L, "/feedback " + "x".repeat(2001)));
 
         verify(messengerMock).trySendWithKeyboard(eq(999L), contains("Synthetic feedback"), any());
-        verify(messengerMock).trySendWithKeyboard(eq(999L), anyString(), any());
+        verify(messengerMock, org.mockito.Mockito.times(2)).trySendWithKeyboard(eq(999L), anyString(), any());
         verify(messengerMock).send(51L, i18n.msg(BotLanguage.RU, "bot.feedback.sent"));
         verify(messengerMock).send(51L, i18n.msg(BotLanguage.RU, "bot.feedback.rate_limited"));
         verify(messengerMock).send(52L, i18n.msg(BotLanguage.RU, "bot.feedback.blocked"));
+        verify(messengerMock).send(53L, i18n.msg(BotLanguage.RU, "bot.feedback.failed"));
         verify(messengerMock, org.mockito.Mockito.times(2)).send(51L, i18n.msg(BotLanguage.RU, "bot.feedback.usage"));
     }
 
