@@ -52,18 +52,16 @@ public class TelegramAuthController {
         String ip = clientIp(request);
         TelegramAuthService.LoginOutcome outcome = authService.login(initData, ip, adminTelegramId);
         if (outcome.isFailure()) {
-            if ("forbidden".equals(outcome.errorCode())) {
-                // A verified, different Telegram account must not retain an admin WebView session.
-                HttpSession session = request.getSession(false);
-                if (session != null) {
-                    session.invalidate();
-                }
-                SecurityContextHolder.clearContext();
-                Cookie identity = new Cookie("tg_uid", "");
-                identity.setPath("/dashboard");
-                identity.setMaxAge(0);
-                response.addCookie(identity);
+            HttpSession session = request.getSession(false);
+            if (session != null) {
+                session.invalidate();
             }
+            SecurityContextHolder.clearContext();
+            Cookie identity = new Cookie("tg_uid", "");
+            identity.setPath("/dashboard");
+            identity.setSecure(request.isSecure());
+            identity.setMaxAge(0);
+            response.addCookie(identity);
             return "redirect:/dashboard/login?error=" + outcome.errorCode();
         }
         return finalizeLogin(outcome.loginResult(), outcome.tgUserId(), request, response, ip);
