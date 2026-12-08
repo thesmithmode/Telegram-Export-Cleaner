@@ -2705,3 +2705,42 @@ async def test_confirmed_telegram_upload_survives_receipt_storage_failure():
         client.delivery_receipt.assert_awaited_once_with("export_test", "out.txt", 123)
     finally:
         await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("from_date", "to_date", "complete", "expected"), [
+    ("2025-01-01", "2025-01-07", True, "Экспорт за 7 дней (2025-01-01 — 2025-01-07 UTC). В файл вошла вся доступная история."),
+    (None, None, False, "Экспорт за 7 дней"),
+])
+async def test_quick_export_caption_is_forwarded(monkeypatch, from_date, to_date, complete, expected):
+    from types import SimpleNamespace
+
+    monkeypatch.delenv("AI_ANALYSIS_ENABLED", raising=False)
+    client = JavaBotClient()
+    payload = SimpleNamespace(
+        user_id=42, user_chat_id=42, task_id="quick", period_preset="7d",
+        complete_history=complete, from_date=from_date, to_date=to_date,
+    )
+    try:
+        with patch.object(client, "_send_file_path_to_user", AsyncMock(return_value=True)) as send:
+            assert await client._deliver_export(payload, "/tmp/example", "out.txt")
+            send.assert_awaited_once_with(42, "quick", "/tmp/example", filename="out.txt", export_caption=expected)
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_invalid_receipt_body_does_not_turn_confirmed_upload_into_failure():
+    import io
+    import httpx
+
+    client = JavaBotClient()
+    client.delivery_receipt = AsyncMock()
+    ids = [99]
+    try:
+        with patch.object(client._http_client, "post", AsyncMock(return_value=httpx.Response(200, json={}))):
+            assert await client._send_single_file(42, "job", io.BytesIO(b"x"), "out.txt", "done", ids)
+        assert not ids
+        client.delivery_receipt.assert_not_awaited()
+    finally:
+        await client.aclose()

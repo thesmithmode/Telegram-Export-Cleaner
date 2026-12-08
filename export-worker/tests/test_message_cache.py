@@ -2414,3 +2414,25 @@ class TestCacheSizePragma:
             row = await cur.fetchone()
         # Negative value = KB; -8192 = 8 MB
         assert row[0] == -8192
+
+
+@pytest.mark.asyncio
+async def test_exact_cache_window_is_inclusive_and_supports_open_edges(cache):
+    from datetime import datetime, timezone
+
+    await cache.store_messages(123, [
+        _make_msg(i, date=f"2025-01-01T{i:02}:00:00") for i in range(1, 5)
+    ])
+    low = datetime(2025, 1, 1, 2, tzinfo=timezone.utc)
+    high = datetime(2025, 1, 1, 3, tzinfo=timezone.utc)
+    for bounds, ids in (
+        ((low, high), [2, 3]),
+        ((None, high), [1, 2, 3]),
+        ((low, None), [2, 3, 4]),
+    ):
+        assert [msg.id async for msg in cache.iter_messages_by_date(
+            123, None, None, exact_bounds=bounds,
+        )] == ids
+    assert await cache.count_messages_by_date(
+        123, "2025-01-01", "2025-01-01", exact_bounds=(low, high),
+    ) == 2

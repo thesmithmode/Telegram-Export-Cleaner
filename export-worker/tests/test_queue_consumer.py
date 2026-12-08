@@ -990,3 +990,32 @@ class TestStagingDurability:
         assert event["task_id"] == "export_cancelled"
         assert event["bot_user_id"] == 42
         assert event["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connected", [True, False])
+async def test_queue_consumer_factory_only_returns_connected_consumer(connected):
+    from queue_consumer import create_queue_consumer
+
+    with patch.object(QueueConsumer, "connect", AsyncMock(return_value=connected)) as connect:
+        if connected:
+            assert isinstance(await create_queue_consumer(), QueueConsumer)
+        else:
+            with pytest.raises(RuntimeError, match="Failed to connect"):
+                await create_queue_consumer()
+        connect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_staging_metadata_write_failure_does_not_drop_the_claim():
+    import json
+
+    consumer = QueueConsumer()
+    consumer.redis_client = AsyncMock()
+    payload = json.dumps({"task_id": "job", "user_id": 42, "chat_id": 100})
+    consumer.redis_client.eval.return_value = [consumer.staging_name, payload]
+    consumer.redis_client.set.side_effect = RuntimeError("Redis unavailable")
+    result = await consumer.get_job()
+    assert result.task_id == "job"
+    consumer.redis_client.sadd.assert_awaited_once_with("staging:jobs", "job")
+    consumer.redis_client.lrem.assert_not_awaited()
