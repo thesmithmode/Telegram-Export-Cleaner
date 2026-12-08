@@ -2689,3 +2689,19 @@ def test_requested_week_is_only_promoted_when_complete(complete, expected):
         None, "2026-12-02", "2026-12-08", "chat",
         period_preset="7d", complete_history=complete,
     ) == expected
+
+
+@pytest.mark.asyncio
+async def test_confirmed_telegram_upload_survives_receipt_storage_failure():
+    import io
+    import httpx
+
+    client = JavaBotClient()
+    post = AsyncMock(return_value=httpx.Response(200, json={"result": {"message_id": 123}}))
+    client.delivery_receipt = AsyncMock(side_effect=RuntimeError("Redis unavailable"))
+    try:
+        with patch.object(client._http_client, "post", post):
+            assert await client._send_single_file(42, "export_test", io.BytesIO(b"ok"), "out.txt", "done")
+        client.delivery_receipt.assert_awaited_once_with("export_test", "out.txt", 123)
+    finally:
+        await client.aclose()

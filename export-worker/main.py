@@ -755,9 +755,9 @@ class ExportWorker:
                 start, end = self._date_bounds(job)
                 # The day cache cannot guarantee an exact partial-day snapshot.
                 result = None
-                if (start is None or start.time().isoformat() == "00:00:00") and (
+                if (job.period_preset or ((start is None or start.time().isoformat() == "00:00:00") and (
                     end is None or end.time().isoformat() == "23:59:59"
-                ) and not job.limit and not job.offset_id:
+                ))) and not job.limit and not job.offset_id:
                     result = await self._export_with_date_cache(job, topic_name)
             else:
                 result = await self._export_with_id_cache(job, topic_name)
@@ -1153,14 +1153,31 @@ class ExportWorker:
             to_date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
         # Find which date ranges we're missing
+        exact = self._date_bounds(job) if job.period_preset else None
+        edges = []
+        first_full, last_full = from_date_str, to_date_str
+        if exact:
+            start, end = exact
+            if start.date() == end.date():
+                edges.append((from_date_str, to_date_str))
+                first_full, last_full = "9999-12-31", "0001-01-01"
+            else:
+                if start.time().isoformat() != "00:00:00":
+                    edges.append((from_date_str, from_date_str))
+                    first_full = (start.date() + timedelta(days=1)).isoformat()
+                if end.time().isoformat() != "23:59:59":
+                    edges.append((to_date_str, to_date_str))
+                    last_full = (end.date() - timedelta(days=1)).isoformat()
         missing = await self.message_cache.get_missing_date_ranges(
-            job.chat_id, from_date_str, to_date_str, topic_id=tid
-        )
+            job.chat_id, first_full, last_full, topic_id=tid
+        ) if first_full <= last_full else []
+        missing = sorted([*missing, *edges])
+        date_options = {"exact_bounds": exact} if exact else {}
 
         if not missing:
             # Full cache HIT — count without loading, stream without loading
             count = await self.message_cache.count_messages_by_date(
-                job.chat_id, from_date_str, to_date_str, topic_id=tid
+                job.chat_id, from_date_str, to_date_str, topic_id=tid, **date_options
             )
             logger.info(
                 f"  Cache HIT (полный) для чата {job.chat_id} "
@@ -1179,7 +1196,7 @@ class ExportWorker:
                 await tracker.finalize(count)
 
             await self.message_cache.evict_if_needed()
-            self._last_export_cache_context = {
+            self._last_export_cache_context = None if exact else {
                 "chat_id": int(job.chat_id),
                 "topic_id": tid,
                 "range_type": "date",
@@ -1188,7 +1205,7 @@ class ExportWorker:
                 "full_export": False,
             }
             return count, self.message_cache.iter_messages_by_date(
-                job.chat_id, from_date_str, to_date_str, topic_id=tid
+                job.chat_id, from_date_str, to_date_str, topic_id=tid, **date_options
             )
 
         # Partial or full miss — fetch missing date ranges from Telegram
@@ -1204,6 +1221,8 @@ class ExportWorker:
         # Получаем total для прогресса (запрашиваем у Telegram для всего диапазона)
         from_dt = datetime.fromisoformat(from_date_str + "T00:00:00+00:00")
         to_dt = datetime.fromisoformat(to_date_str + "T23:59:59+00:00")
+        if exact:
+            from_dt, to_dt = exact
         if tracker:
             await tracker.counting()
         if await self._bail_if_cancelled_after_counting(job):
@@ -1216,7 +1235,7 @@ class ExportWorker:
         )
         # Cached count at start (for progress offset)
         cached_count = await self.message_cache.count_messages_by_date(
-            job.chat_id, from_date_str, to_date_str, topic_id=tid
+            job.chat_id, from_date_str, to_date_str, topic_id=tid, **date_options
         )
 
         if tracker:
@@ -1230,6 +1249,9 @@ class ExportWorker:
             gap_from_dt = datetime.fromisoformat(gap_from + "T00:00:00+00:00")
             gap_to_dt = datetime.fromisoformat(gap_to + "T23:59:59+00:00")
 
+            if exact:
+                gap_from_dt = max(gap_from_dt, exact[0])
+                gap_to_dt = min(gap_to_dt, exact[1])
             iter_msgs = self.telegram_client.get_chat_history(
                 chat_id=job.chat_id,
                 limit=0,
@@ -1258,13 +1280,13 @@ class ExportWorker:
 
             if gap_fetched:
                 logger.info(f"  Fetched {gap_fetched} messages for [{gap_from} - {gap_to}]")
-            elif self.message_cache and self.message_cache.enabled:
+            elif (gap_from, gap_to) not in edges and self.message_cache and self.message_cache.enabled:
                 # Telegram вернул 0 сообщений — диапазон проверен, фиксируем чтобы не ходить снова
                 await self.message_cache.mark_date_range_checked(job.chat_id, gap_from, gap_to, topic_id=tid)
 
         # After storing all gaps, count final total from cache (authoritative)
         count = await self.message_cache.count_messages_by_date(
-            job.chat_id, from_date_str, to_date_str, topic_id=tid
+            job.chat_id, from_date_str, to_date_str, topic_id=tid, **date_options
         )
         logger.info(f"  Date-range export complete: {count} messages")
 
@@ -1276,7 +1298,7 @@ class ExportWorker:
             await tracker.finalize(count)
 
         await self.message_cache.evict_if_needed()
-        self._last_export_cache_context = {
+        self._last_export_cache_context = None if exact else {
             "chat_id": int(job.chat_id),
             "topic_id": tid,
             "range_type": "date",
@@ -1285,7 +1307,7 @@ class ExportWorker:
             "full_export": False,
         }
         return count, self.message_cache.iter_messages_by_date(
-            job.chat_id, from_date_str, to_date_str, topic_id=tid
+            job.chat_id, from_date_str, to_date_str, topic_id=tid, **date_options
         )
 
     async def _export_with_id_cache(
@@ -1531,7 +1553,9 @@ class ExportWorker:
         if tracker:
             await tracker.set_total(total)
 
-        use_cache = bool(self.message_cache and self.message_cache.enabled)
+        use_cache = bool(self.message_cache and self.message_cache.enabled and not (
+            (from_date or to_date) and (job.limit or job.offset_id)
+        ))
         batch: list[ExportedMessage] = []
         # Fallback list only used when cache is disabled (edge case)
         nocache_messages: list[ExportedMessage] = []

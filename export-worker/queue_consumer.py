@@ -640,8 +640,13 @@ class QueueConsumer:
                                 redis.call('SREM', 'staging:jobs', id)
                                 return 2
                             end
-                            if redis.call('EXISTS', 'job:delivery-started:' .. id) == 0
-                               and redis.call('TTL', 'staging:meta:' .. id) == -1 then
+                            local raw = redis.call('GET', 'staging:meta:' .. id)
+                            local valid, meta = pcall(cjson.decode, raw or '')
+                            local matched = valid and type(meta) == 'table'
+                                and meta.queue == KEYS[1] and meta.payload == item
+                            if matched and (redis.call('EXISTS', 'cancel_export:' .. id) == 1
+                               or (redis.call('EXISTS', 'job:delivery-started:' .. id, 'job:sending:' .. id) == 0
+                               and redis.call('TTL', 'staging:meta:' .. id) == -1)) then
                                 redis.call('LMOVE', KEYS[1], KEYS[2], 'LEFT', 'RIGHT')
                                 redis.call('SREM', 'staging:jobs', id)
                                 return 1
@@ -654,7 +659,7 @@ class QueueConsumer:
                         return 3
                         """, 3, staging, ready, self.queue_name + "_recovery_review",
                     )
-                    if not outcome:
+                    if outcome not in (1, 2, 3):
                         break
                     if outcome == 1:
                         recovered += 1

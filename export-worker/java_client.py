@@ -1130,7 +1130,10 @@ class JavaBotClient:
                     if sent_messages is not None:
                         sent_messages[:] = [message_id]
                     if self.delivery_receipt:
-                        await self.delivery_receipt(task_id, filename, message_id)
+                        try:
+                            await self.delivery_receipt(task_id, filename, message_id)
+                        except Exception:
+                            logger.warning("Telegram confirmed delivery but receipt storage failed for %s", task_id)
             return response.status_code == 200
         except Exception as e:
             logger.error(f"Telegram upload failed: {_safe_err(e)}")

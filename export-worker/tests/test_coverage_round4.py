@@ -323,7 +323,7 @@ class TestFetchAllMessagesEdges:
         w.java_client = None
         return w
 
-    async def test_invalid_from_date_swallowed_by_value_error(self):
+    async def test_invalid_date_fails_closed(self):
         """fromisoformat raises ValueError → ветки 1097-1098 и 1103-1104.
 
         ExportRequest frozen + field_validator блокирует невалидные даты на
@@ -350,9 +350,8 @@ class TestFetchAllMessagesEdges:
         fake_job.effective_topic_id = 0
         fake_job.limit = 0
         fake_job.offset_id = 0
-        result = await w._fetch_all_messages(fake_job)
-        # cache disabled → returns (count, nocache_messages_list)
-        assert result == (0, [])
+        with pytest.raises(ValueError):
+            await w._fetch_all_messages(fake_job)
 
     async def test_generic_exception_reraises_with_log(self):
         """except Exception: logger.error + raise — ветка 1174-1176."""
@@ -1190,7 +1189,7 @@ class TestQueueConsumerEdges:
 
     async def test_recover_staging_jobs_exception_swallowed(self):
         qc = self._make()
-        qc.redis_client.lmove = AsyncMock(side_effect=RuntimeError("r"))
+        qc.redis_client.eval = AsyncMock(side_effect=RuntimeError("r"))
         n = await qc.recover_staging_jobs()
         assert n == 0
 
@@ -1203,8 +1202,8 @@ class TestQueueConsumerEdges:
     async def test_recover_staging_jobs_moves_items_from_all_queues(self):
         qc = self._make()
         # 1 express, 1 main, 1 subscription, тогда delete staging:jobs
-        lmove_results = ["a", None, "b", None, "c", None]
-        qc.redis_client.lmove = AsyncMock(side_effect=lmove_results)
+        lmove_results = [1, 0, 1, 0, 1, 0]
+        qc.redis_client.eval = AsyncMock(side_effect=lmove_results)
         qc.redis_client.delete = AsyncMock()
         n = await qc.recover_staging_jobs()
         assert n == 3

@@ -281,7 +281,7 @@ class AiProvidersTest {
         var model = adapter.models().getFirst();
         assertThat(adapter.generateRecap(bytes(FAKE), model, "Find decisions", export)).isEqualTo("Found");
         assertThatThrownBy(() -> adapter.generateRecap(bytes(FAKE), model, "Find decisions",
-                "x".repeat(model.inputBudget())))
+                "x".repeat(AiVault.MAX_BYTES * 6 + 16_385)))
                 .isInstanceOfSatisfying(AiProviders.Failure.class,
                         ex -> assertThat(ex.error()).isEqualTo(AiProviders.Error.CONTEXT));
         assertThat(calls.get()).isEqualTo(1);

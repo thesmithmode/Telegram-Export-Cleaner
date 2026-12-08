@@ -1270,9 +1270,11 @@ class BotAiFlowTest {
         assertThat(lastButton("ai:model:")).endsWith(":7");
         callback(OWNER, secondPage);
         callback(OWNER, lastButton("ai:model:"));
+        String oldProbe = lastButton("ai:probe:");
         callback(OWNER, lastButton("ai:backmodels:"));
         callback(OWNER, secondPage);
         callback(OWNER, lastButton("ai:model:"));
+        callback(OWNER, oldProbe);
         verify(adapter, never()).probeRecap(any(), any());
         callback(OWNER, lastButton("ai:probe:"));
         verifySaved(OWNER);
