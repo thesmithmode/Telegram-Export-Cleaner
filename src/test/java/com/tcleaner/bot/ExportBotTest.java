@@ -1,7 +1,10 @@
 package com.tcleaner.bot;
 
 import com.tcleaner.core.BotLanguage;
+import com.tcleaner.dashboard.domain.BotUser;
 import com.tcleaner.dashboard.events.StatsStreamPublisher;
+import com.tcleaner.dashboard.repository.BotUserRepository;
+import com.tcleaner.dashboard.service.FeedbackService;
 import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
 import com.tcleaner.dashboard.service.subscription.SubscriptionService;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -12,6 +15,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.cache.concurrent.ConcurrentMapCacheManager;
 import org.springframework.context.support.ReloadableResourceBundleMessageSource;
 import org.telegram.telegrambots.meta.api.objects.CallbackQuery;
 import org.telegram.telegrambots.meta.api.objects.Update;
@@ -899,6 +903,30 @@ class ExportBotTest {
             verify(jobProducerMock).enqueue(eq(123L), eq(123L), eq("public_channel"),
                     isNull(), isNull(), isNull(), eq("❌ Отменить экспорт"));
         }
+    }
+
+    @Test
+    void ordinaryBotUserCanSendFeedbackOnceAndModerationStillApplies() {
+        var repository = mock(BotUserRepository.class);
+        when(repository.findById(52L)).thenReturn(Optional.of(BotUser.builder().feedbackBlocked(true).build()));
+        var cache = new ConcurrentMapCacheManager(com.tcleaner.dashboard.config.CacheConfig.FEEDBACK_RATE_LIMIT);
+        var feedback = new FeedbackService(messengerMock, repository, cache, 999L);
+        var commandHandler = org.springframework.test.util.ReflectionTestUtils.getField(bot, "commandHandler");
+        org.springframework.test.util.ReflectionTestUtils.setField(commandHandler, "feedback", feedback);
+        when(messengerMock.trySendWithKeyboard(eq(999L), anyString(), any())).thenReturn(true);
+
+        bot.consume(createTextMessageUpdate(51L, "/feedback Synthetic feedback"));
+        bot.consume(createTextMessageUpdate(51L, "/feedback Second message"));
+        bot.consume(createTextMessageUpdate(52L, "/feedback Blocked message"));
+        bot.consume(createTextMessageUpdate(51L, "/feedback"));
+        bot.consume(createTextMessageUpdate(51L, "/feedback " + "x".repeat(2001)));
+
+        verify(messengerMock).trySendWithKeyboard(eq(999L), contains("Synthetic feedback"), any());
+        verify(messengerMock).trySendWithKeyboard(eq(999L), anyString(), any());
+        verify(messengerMock).send(51L, i18n.msg(BotLanguage.RU, "bot.feedback.sent"));
+        verify(messengerMock).send(51L, i18n.msg(BotLanguage.RU, "bot.feedback.rate_limited"));
+        verify(messengerMock).send(52L, i18n.msg(BotLanguage.RU, "bot.feedback.blocked"));
+        verify(messengerMock, org.mockito.Mockito.times(2)).send(51L, i18n.msg(BotLanguage.RU, "bot.feedback.usage"));
     }
 
     // ============ Helpers ============
