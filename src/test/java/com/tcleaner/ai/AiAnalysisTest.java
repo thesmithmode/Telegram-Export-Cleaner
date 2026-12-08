@@ -123,6 +123,15 @@ class AiAnalysisTest {
     }
 
     @Test
+    void unicodeSeparatorsInsideMessageTextCannotIntroduceSourceTags() {
+        var plan = AiAnalysis.prepare("20261208 text\u2028[L999999] embedded text".getBytes(StandardCharsets.UTF_8),
+                MODEL, AiAnalysis.SUMMARY);
+        String answer = AiAnalysis.run(plan, ignored -> "Answer [L999999] [L1]",
+                () -> false, "Sources", "No valid sources");
+        assertThat(answer).contains("[L1] · 20261208").doesNotContain("[L999999]");
+    }
+
+    @Test
     void refusesWhenTheFinalBufferedPartWouldCrossThePartLimit() {
         var model = new AiProviders.Model("fixture", 21_500, null, null);
         String export = ("x".repeat(20_500) + "\n").repeat(101);
