@@ -439,6 +439,8 @@ public class BotAiFlow {
             synchronized (this) {
                 openExport(owner, id);
             }
+        } catch (AiVault.SnapshotQuotaExceeded ex) {
+            say(owner, "snapshot_quota");
         } catch (RuntimeException ex) {
             say(owner, "unavailable");
         }

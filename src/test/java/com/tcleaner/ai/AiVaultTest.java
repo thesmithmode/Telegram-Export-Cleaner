@@ -76,6 +76,18 @@ class AiVaultTest {
         assertThat(vault.delete(1, "zai", fresh.revision())).isTrue();
     }
 
+    @Test
+    void ownerQuotaIsIsolatedAndExpiredEntriesFreeCapacity() {
+        db.update("INSERT INTO ai_exports(id,owner,expires_at,byte_count,content) VALUES (?,?,?,?,?)",
+                "owner quota fixture", 1, Instant.now().plusSeconds(120).getEpochSecond(),
+                AiVault.OWNER_SNAPSHOT_LIMIT, FIXTURE);
+
+        assertThatThrownBy(() -> vault.register(1, FIXTURE)).isInstanceOf(AiVault.SnapshotQuotaExceeded.class);
+        assertThat(vault.export(2, vault.register(2, FIXTURE))).isEqualTo(FIXTURE);
+        db.update("UPDATE ai_exports SET expires_at = 0 WHERE id = ?", "owner quota fixture");
+        assertThat(vault.export(1, vault.register(1, FIXTURE))).isEqualTo(FIXTURE);
+    }
+
     private static String key() {
         byte[] data = new byte[32];
         new SecureRandom().nextBytes(data);
