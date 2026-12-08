@@ -659,6 +659,7 @@ public class ExportJobProducer {
                         .taskId(taskId)
                         .botUserId(userId)
                         .chatIdRaw(chatIdentifier)
+                        .topicId(topicId)
                         .fromDate(fromDate)
                         .toDate(toDate)
                         .status("queued")

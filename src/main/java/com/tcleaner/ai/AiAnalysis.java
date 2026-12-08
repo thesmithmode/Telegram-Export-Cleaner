@@ -20,7 +20,7 @@ public final class AiAnalysis {
     private static final int MAP_OUTPUT_BYTES = 5_000;
     private static final int FAN_IN = 4;
     private static final Pattern REFERENCE = Pattern.compile("\\[L([0-9]+)]");
-    private static final Pattern LINE_TAG = Pattern.compile("^\\[L([0-9]+)] ", Pattern.MULTILINE);
+    private static final Pattern LINE_TAG = Pattern.compile("^\\[L([0-9]+)] ", Pattern.MULTILINE | Pattern.UNIX_LINES);
     private static final Pattern TIMESTAMP = Pattern.compile(
             "^\\s*(\\d{4}-\\d{2}-\\d{2}(?:[ T]\\d{2}:\\d{2}(?::\\d{2})?)?|\\d{8})\\b");
 

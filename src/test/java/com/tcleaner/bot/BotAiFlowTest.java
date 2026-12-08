@@ -342,6 +342,10 @@ class BotAiFlowTest {
         } finally {
             release.countDown();
         }
+        verify(messenger, timeout(5000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.contains("API key"), any(InlineKeyboardMarkup.class));
+        verify(messenger, timeout(5000)).sendSensitive(eq(OTHER),
+                org.mockito.ArgumentMatchers.contains("API key"), any(InlineKeyboardMarkup.class));
     }
 
     private void openOfferedDocument(long owner, String fileId) {
