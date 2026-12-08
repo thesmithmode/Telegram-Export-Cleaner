@@ -35,9 +35,12 @@ public class AiExportController {
         }
         try {
             long owner = request.owner();
+            if (request.bytes() > AiVault.MAX_BYTES || vault.activeProfile(owner)
+                    .filter(p -> AiProviders.supportsRecap(p.credential().provider())).isEmpty()) {
+                return ResponseEntity.notFound().build();
+            }
             BotLanguage language = users.getLanguage(owner).flatMap(BotLanguage::fromCode).orElse(BotLanguage.EN);
-            String callback = request.bytes() > AiVault.MAX_BYTES ? "ai:large"
-                    : "ai:offer:" + vault.offer(owner, request.messageId(), (int) request.bytes());
+            String callback = "ai:offer:" + vault.offer(owner, request.messageId(), (int) request.bytes());
             return ResponseEntity.ok(Map.of("callback", callback, "label", i18n.msg(language, "bot.ai.analyze")));
         } catch (RuntimeException ex) {
             return ResponseEntity.status(503).build();

@@ -78,6 +78,38 @@ public class AiVault {
                 """, owner, provider, revision, verified ? 1 : 0, sealed);
     }
 
+    public record Profile(Credential credential, String modelId, int inputBudget) { }
+
+    public java.util.Optional<Profile> activeProfile(long owner) {
+        return db.query("""
+                SELECT c.provider, c.revision, p.model_id, p.input_budget
+                FROM ai_recap_profiles p JOIN ai_credentials c
+                  ON c.owner = p.owner AND c.provider = p.provider AND c.revision = p.revision
+                WHERE p.owner = ? AND c.verified = 1
+                """, (rs, row) -> new Profile(new Credential(rs.getString(1), rs.getString(2), true),
+                rs.getString(3), rs.getInt(4)), owner).stream().findFirst();
+    }
+
+    /** Switch the active profile only after a successful probe; roll back both writes on failure. */
+    @org.springframework.transaction.annotation.Transactional
+    public void saveProfile(long owner, String provider, byte[] key, AiProviders.Model model) {
+        save(owner, provider, key, true);
+        int updated = db.update("""
+                INSERT INTO ai_recap_profiles(owner, provider, revision, model_id, input_budget)
+                SELECT owner, provider, revision, ?, ? FROM ai_credentials WHERE owner = ? AND provider = ?
+                ON CONFLICT(owner) DO UPDATE SET provider = excluded.provider, revision = excluded.revision,
+                    model_id = excluded.model_id, input_budget = excluded.input_budget
+                """, model.id(), model.inputBudget(), owner, provider);
+        if (updated != 1) {
+            throw new Unavailable();
+        }
+    }
+
+    public void revokeVerification(long owner, Credential key) {
+        db.update("UPDATE ai_credentials SET verified = 0 WHERE owner = ? AND provider = ? AND revision = ?",
+                owner, key.provider(), key.revision());
+    }
+
     public boolean delete(long owner, String provider, String revision) {
         return db.update("DELETE FROM ai_credentials WHERE owner = ? AND provider = ? AND revision = ?",
                 owner, provider, revision) == 1;

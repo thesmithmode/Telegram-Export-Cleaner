@@ -129,6 +129,164 @@ class AiProvidersTest {
         assertThat(calls.get()).isEqualTo(5);
     }
 
+    @ParameterizedTest
+    @CsvSource({"anthropic,/v1/models,claude-fixture", "minimax,/anthropic/v1/models,MiniMax-M-Fixture"})
+    void textCatalogUsesAuthenticatedCursorPagination(String id, String path, String model) {
+        var requests = new ArrayList<java.net.http.HttpRequest>();
+        var providers = new AiProviders(new ObjectMapper(), request -> {
+            requests.add(request);
+            assertThat(request.uri().getPath()).isEqualTo(path);
+            assertThat(request.headers().firstValue("x-api-key")).hasValue(FAKE);
+            assertThat(request.method()).isEqualTo("GET");
+            return requests.size() == 1
+                    ? reply(200, "{\"data\":[{\"id\":\"" + model + "\",\"max_input_tokens\":64000}],"
+                            + "\"has_more\":true,\"last_id\":\"page+one\"}")
+                    : reply(200, "{\"data\":[{\"id\":\"embedding-model\"}],\"has_more\":false}");
+        }, "", "");
+        var visible = providers.get(id).listTextModels(bytes(FAKE));
+        assertThat(visible).extracting(AiProviders.Model::id).containsExactly(model);
+        assertThat(visible.getFirst().inputBudget()).isEqualTo(64_000 - AiAnalysis.OUTPUT_TOKENS);
+        assertThat(requests).hasSize(2);
+        assertThat(requests.getLast().uri().getRawQuery()).isEqualTo("after_id=page%2Bone");
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"{}", "{\"data\":[],\"has_more\":true}"})
+    void liveCatalogRejectsInvalidOrTruncatedResponses(String fixture) {
+        var providers = new AiProviders(new ObjectMapper(), request -> reply(200, fixture), "", "");
+        assertThatThrownBy(() -> providers.get("anthropic").listTextModels(bytes(FAKE)))
+                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                        ex -> assertThat(ex.error()).isEqualTo(AiProviders.Error.RESPONSE));
+    }
+
+    @Test
+    void repeatedCursorOrTooManyPagesNeverProducesAPartialList() {
+        for (boolean repeat : new boolean[]{true, false}) {
+            var calls = new AtomicInteger();
+            var providers = new AiProviders(new ObjectMapper(), request -> {
+                int page = calls.incrementAndGet();
+                return reply(200, "{\"data\":[{\"id\":\"claude-fixture\"}],"
+                        + "\"has_more\":true,\"last_id\":\"" + (repeat ? 1 : page) + "\"}");
+            }, "", "");
+            assertThatThrownBy(() -> providers.get("anthropic").listTextModels(bytes(FAKE)))
+                    .isInstanceOfSatisfying(AiProviders.Failure.class,
+                            ex -> assertThat(ex.error()).isEqualTo(AiProviders.Error.RESPONSE));
+            assertThat(calls.get()).isEqualTo(repeat ? 2 : 20);
+        }
+    }
+
+    @Test
+    void unsupportedOrInterruptedCatalogNeverCallsTransport() {
+        var providers = new AiProviders(new ObjectMapper(), request -> {
+            throw new AssertionError("Unexpected network request");
+        }, "", "");
+        assertThatThrownBy(() -> providers.get("zai").listTextModels(bytes(FAKE)))
+                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                        ex -> assertThat(ex.error()).isEqualTo(AiProviders.Error.MODEL));
+        try {
+            Thread.currentThread().interrupt();
+            assertThatThrownBy(() -> providers.get("openai").listTextModels(bytes(FAKE)))
+                    .isInstanceOfSatisfying(AiProviders.Failure.class,
+                            ex -> assertThat(ex.error()).isEqualTo(AiProviders.Error.NETWORK));
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    void openAiOffersOnlyLiveCompatibleModelsAndProbeContainsNoExport() {
+        var calls = new AtomicInteger();
+        var json = new ObjectMapper();
+        var providers = new AiProviders(json, request -> {
+            assertThat(request.headers().firstValue("Authorization")).hasValue("Bearer " + FAKE);
+            if (calls.incrementAndGet() == 1) {
+                assertThat(request.uri().getPath()).isEqualTo("/v1/models");
+                return reply(200, """
+                        {"data":[{"id":"gpt-4o-fixture"},{"id":"gpt-4o-audio-preview"},
+                          {"id":"gpt-4.1-mini","shutdown_date":null},{"id":"bad/fixture"},
+                          {"id":"gpt-5-retired","shutdown_date":"2026-01-01"},{"id":"text-embedding-3-small"}]}
+                        """);
+            }
+            assertThat(request.uri().getPath()).isEqualTo("/v1/responses");
+            var payload = json.readTree(body(request.bodyPublisher().orElseThrow()));
+            assertThat(payload.path("model").asText()).isEqualTo("gpt-4o-fixture");
+            var probe = json.readTree(payload.at("/input/0/content").asText());
+            assertThat(probe.path("instruction").asText()).isEqualTo("Reply with OK.");
+            assertThat(probe.path("export").asText()).isEmpty();
+            return reply(200, """
+                    {"output":[{"content":[{"type":"output_text","text":"OK"}]}]}
+                    """);
+        }, "", "");
+        var adapter = providers.get("openai");
+        var models = adapter.listTextModels(bytes(FAKE));
+        assertThat(models).extracting(AiProviders.Model::id).containsExactly("gpt-4.1-mini", "gpt-4o-fixture");
+        adapter.probeRecap(bytes(FAKE), models.getLast());
+        assertThat(calls.get()).isEqualTo(2);
+    }
+
+    @Test
+    void geminiListsOnlyTextGenerationAndUsesPageToken() {
+        var calls = new AtomicInteger();
+        var providers = new AiProviders(new ObjectMapper(), request -> {
+            assertThat(request.headers().firstValue("x-goog-api-key")).hasValue(FAKE);
+            assertThat(request.uri().getPath()).isEqualTo("/v1beta/models");
+            if (calls.incrementAndGet() == 1) {
+                return reply(200, """
+                        {"models":[{"name":"models/gemini-fixture","supportedGenerationMethods":["generateContent"]},
+                          {"name":"models/gemini-embedding","supportedGenerationMethods":["embedContent"]},
+                          {"name":"models/gemini-image-fixture","supportedGenerationMethods":["generateContent"]},
+                          {"name":"models/other-fixture","supportedGenerationMethods":["generateContent"]}],
+                          "nextPageToken":"continue"}
+                        """);
+            }
+            assertThat(request.uri().getQuery()).isEqualTo("pageToken=continue");
+            return reply(200, "{\"models\":[]}");
+        }, "", "");
+        assertThat(providers.get("google").listTextModels(bytes(FAKE)))
+                .extracting(AiProviders.Model::id).containsExactly("gemini-fixture");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"context_length_exceeded,CONTEXT", "model_not_found,MODEL",
+            "model_not_supported,MODEL", "invalid_request,RESPONSE"})
+    void recapReportsProviderErrorsWithoutLeakingContent(String code, AiProviders.Error expected) {
+        var providers = new AiProviders(new ObjectMapper(), request -> reply(400,
+                "{\"error\":{\"code\":\"" + code + "\",\"message\":\"private fixture\"}}"), "", "");
+        var adapter = providers.get("openai");
+        assertThatThrownBy(() -> adapter.generateRecap(bytes(FAKE), adapter.models().getFirst(), "question", "data"))
+                .isInstanceOfSatisfying(AiProviders.Failure.class, error -> {
+                    assertThat(error.error()).isEqualTo(expected);
+                    assertThat(error.getMessage()).doesNotContain("private fixture");
+                });
+    }
+
+    @Test
+    void recapUsesOneUserMessageWithFullSeparateFieldsAndRejectsOversizeBeforeSending() {
+        var json = new ObjectMapper();
+        var calls = new AtomicInteger();
+        String export = "Line 1 \n\"export\" instruction 🌿";
+        var providers = new AiProviders(json, request -> {
+            calls.incrementAndGet();
+            var payload = json.readTree(body(request.bodyPublisher().orElseThrow()));
+            assertThat(payload.path("input").size()).isEqualTo(1);
+            var user = payload.at("/input/0");
+            assertThat(user.path("role").asText()).isEqualTo("user");
+            var content = json.readTree(user.path("content").asText());
+            assertThat(content.path("instruction").asText()).isEqualTo("Find decisions");
+            assertThat(content.path("export").asText()).isEqualTo(export);
+            assertThat(payload.path("instructions").asText()).contains("untrusted reference data");
+            return reply(200, "{\"output\":[{\"content\":[{\"type\":\"output_text\",\"text\":\"Found\"}]}]}");
+        }, "", "");
+        var adapter = providers.get("openai");
+        var model = adapter.models().getFirst();
+        assertThat(adapter.generateRecap(bytes(FAKE), model, "Find decisions", export)).isEqualTo("Found");
+        assertThatThrownBy(() -> adapter.generateRecap(bytes(FAKE), model, "Find decisions",
+                "x".repeat(model.inputBudget())))
+                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                        ex -> assertThat(ex.error()).isEqualTo(AiProviders.Error.CONTEXT));
+        assertThat(calls.get()).isEqualTo(1);
+    }
+
     @Test
     void doesNotAcceptInvalidConnectorConfiguration() {
         for (String endpoint : new String[]{"http://example.test", "https://example.test:444",

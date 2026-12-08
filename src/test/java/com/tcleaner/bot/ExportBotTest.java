@@ -523,13 +523,13 @@ class ExportBotTest {
         var ai = mock(BotAiFlow.class);
         org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
         when(ai.isInteractive(123L)).thenReturn(true);
-        when(ai.message(any())).thenReturn(true);
+        when(ai.message(any(), any())).thenReturn(true);
         when(securityGateMock.isAiFlooded(123L)).thenReturn(false, true);
         bot.consume(createTextMessageUpdate(123L, "analyze this"));
         bot.consume(createTextMessageUpdate(123L, "ignored while flooded"));
-        verify(ai, org.mockito.Mockito.times(1)).message(any());
+        verify(ai, org.mockito.Mockito.times(1)).message(any(), any());
         when(ai.isInteractive(123L)).thenReturn(false);
-        when(ai.message(any())).thenReturn(false);
+        when(ai.message(any(), any())).thenReturn(false);
         bot.consume(createTextMessageUpdate(123L, "@test_chat"));
         verify(messengerMock).sendWithKeyboard(eq(123L), contains("Чат: @test_chat"), any());
     }
@@ -636,7 +636,7 @@ class ExportBotTest {
         bot.consume(noSender);
 
         verify(ai, never()).callback(any(), any(), any());
-        verify(ai, never()).message(any());
+        verify(ai, never()).message(any(), any());
         verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString());
     }
 

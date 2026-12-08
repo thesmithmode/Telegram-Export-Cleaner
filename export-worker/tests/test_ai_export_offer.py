@@ -19,7 +19,8 @@ TEXT = ("20261208 synthetic message\n" * 10).encode()
         ("multiple", ["document", "document", "document", "metadata", "offer"]),
         ("network_error", ["document", "metadata"]),
         ("metadata_unavailable", ["document", "metadata"]),
-        ("too_large", ["document", "metadata", "offer"]),
+        ("too_large", ["document", "metadata"]),
+        ("no_profile", ["document", "metadata"]),
         ("button_failed", ["document", "metadata", "offer"]),
         ("button_bad_request", ["document", "metadata", "offer"]),
         ("button_throttled", ["document", "metadata", "offer"]),
@@ -68,12 +69,14 @@ async def test_analysis_offer_after_delivery(tmp_path, monkeypatch, caplog, case
                 raise OSError("the logs must not contain synthetic message or synthetic_internal_key")
             if case == "metadata_unavailable":
                 return httpx.Response(503)
+            if case in {"too_large", "no_profile"}:
+                return httpx.Response(404)
             return httpx.Response(200, json={
-                "callback": "ai:large" if case == "too_large" else f"ai:offer:{EXPORT_ID}",
+                "callback": f"ai:offer:{EXPORT_ID}",
                 "label": "Run AI analysis",
             })
         assert request.url.path.endswith("/editMessageReplyMarkup")
-        expected_action = "ai:large" if case == "too_large" else f"ai:offer:{EXPORT_ID}"
+        expected_action = f"ai:offer:{EXPORT_ID}"
         calls.append("offer")
         sent = json.loads(await request.aread())
         assert sent["chat_id"] == 42
