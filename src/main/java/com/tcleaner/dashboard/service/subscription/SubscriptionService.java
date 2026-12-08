@@ -35,6 +35,12 @@ public class SubscriptionService {
     @Transactional
     public ChatSubscription create(long botUserId, long chatRefId, int periodHours,
                                    String desiredTimeMsk, Instant sinceDate) {
+        return create(botUserId, chatRefId, periodHours, desiredTimeMsk, sinceDate, false);
+    }
+
+    @Transactional
+    public ChatSubscription create(long botUserId, long chatRefId, int periodHours,
+                                   String desiredTimeMsk, Instant sinceDate, boolean preserveLinks) {
         validateSchedule(periodHours, desiredTimeMsk);
         Instant now = Instant.now();
         if (sinceDate == null) {
@@ -64,6 +70,7 @@ public class SubscriptionService {
                 .periodHours(periodHours)
                 .desiredTimeMsk(desiredTimeMsk)
                 .sinceDate(sinceDate)
+                .preserveLinks(preserveLinks)
                 .status(SubscriptionStatus.ACTIVE)
                 .consecutiveFailures(0)
                 .lastConfirmAt(now)
@@ -93,6 +100,15 @@ public class SubscriptionService {
         subscription.setPeriodHours(periodHours);
         subscription.setDesiredTimeMsk(desiredTimeMsk);
         subscription.setUpdatedAt(Instant.now());
+        return repository.save(subscription);
+    }
+
+    @Transactional
+    public ChatSubscription updateLinks(long botUserId, long id, boolean preserveLinks) {
+        ChatSubscription subscription = findOwned(botUserId, id)
+                .filter(row -> row.getStatus() != SubscriptionStatus.ARCHIVED)
+                .orElseThrow();
+        subscription.setPreserveLinks(preserveLinks);
         return repository.save(subscription);
     }
 

@@ -7,6 +7,7 @@ import signal
 import sys
 import time
 import psutil
+from contextlib import nullcontext
 from datetime import date as date_cls, datetime, timedelta, timezone
 from typing import AsyncGenerator, AsyncIterator, Awaitable, Callable, Literal, Optional
 
@@ -34,6 +35,7 @@ from redis_ops import RedisKeys, RedisOps
 from java_client import JavaBotClient, ProgressTracker, _safe_err, create_java_client
 from message_cache import MessageCache
 from models import ExportRequest, ExportedMessage, SendResponsePayload
+from linked_workspace import linked_export_workspace
 from cache_stats import build_snapshot, publish_snapshot
 
 logging.basicConfig(
@@ -843,6 +845,7 @@ class ExportWorker:
                 to_date=job.to_date,
                 keywords=job.keywords,
                 exclude_keywords=job.exclude_keywords,
+                preserve_links=job.preserve_links,
                 subscription_id=job.subscription_id,
                 user_id=job.user_id,
                 source=job.source,
@@ -861,14 +864,19 @@ class ExportWorker:
                 self._keep_result_send_claim_alive(job.task_id)
             )
         try:
-            if direct_cache_export:
-                success, direct_bytes_count = await self.java_client.send_cached_response_direct(
-                    payload,
-                    cache=self.message_cache,
-                    cache_context=self._last_export_cache_context,
-                )
-            else:
-                success = await self.java_client.send_response(payload)
+            workspace = (
+                linked_export_workspace(settings.EXPORT_TEMP_DIR)
+                if job.preserve_links else nullcontext()
+            )
+            with workspace:
+                if direct_cache_export:
+                    success, direct_bytes_count = await self.java_client.send_cached_response_direct(
+                        payload,
+                        cache=self.message_cache,
+                        cache_context=self._last_export_cache_context,
+                    )
+                else:
+                    success = await self.java_client.send_response(payload)
         finally:
             if send_keepalive:
                 send_keepalive.cancel()

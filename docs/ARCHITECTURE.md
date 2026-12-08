@@ -66,6 +66,8 @@ AI-сценарий и сбрасывает диалог обычного экс
 
 Staging: `telegram_export_*_processing` — crash-safe. Worker при старте recovery-дрейнит staging.
 
+Поле `preserve_links` фиксирует выбор на момент постановки в очередь. Ручная задача получает значение из `bot_users`, периодическая — из `chat_subscriptions`. Отсутствие поля означает обычный формат.
+
 **Управление:**
 - `active_export:{userId}` — запрет параллельного экспорта
 - `cancel_export:{taskId}` — флаг запроса отмены (проверяется каждые 200 msg + FloodWait)
@@ -90,7 +92,7 @@ Staging: `telegram_export_*_processing` — crash-safe. Worker при старт
 
 `store_messages()` обновляет сообщения, visible ranges и coverage ranges. Пустой gap после успешного Telegram-запроса фиксируется через coverage, но не добавляет фейковые сообщения.
 
-Artifact-cache не является источником истины: hit разрешен только для полного неотфильтрованного экспорта при совпадении `coverage_max_id`, `message_count` и `format_version`. Потерянный файл = miss + удаление metadata. Общий лимит artifact-cache задается `EXPORT_ARTIFACT_MAX_DISK_GB` или по умолчанию `min(5GB, 20% CACHE_MAX_DISK_GB)`.
+Artifact-cache не является источником истины: hit разрешён только для полного неотфильтрованного экспорта без встроенных ссылок при совпадении `coverage_max_id`, `message_count` и `format_version`. Потерянный файл = miss + удаление metadata. Общий лимит artifact-cache задается `EXPORT_ARTIFACT_MAX_DISK_GB` или по умолчанию `min(5GB, 20% CACHE_MAX_DISK_GB)`.
 
 LRU eviction message-cache чистит `messages`, visible ranges, coverage ranges, date ranges, artifact metadata и artifact-файлы соответствующего `(chat_id, topic_id)`.
 

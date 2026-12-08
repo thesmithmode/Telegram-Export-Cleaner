@@ -315,7 +315,8 @@ class CoverageRound5Tests {
             when(redis.opsForValue()).thenReturn(valueOps);
             when(redis.opsForList()).thenReturn(listOps);
             producer = new ExportJobProducer(redis,
-                    new ObjectMapper().registerModule(new JavaTimeModule()), "telegram_queue", publisherProvider);
+                    new ObjectMapper().registerModule(new JavaTimeModule()), "telegram_queue", publisherProvider,
+                    mock(BotUserUpserter.class));
         }
 
         @Test
@@ -498,7 +499,7 @@ class CoverageRound5Tests {
 
         @Test
         void settingsKeyboard() {
-            assertThat(kb.settingsKeyboard(BotLanguage.EN)).isNotNull();
+            assertThat(kb.settingsKeyboard(BotLanguage.EN, false)).isNotNull();
         }
 
         @Test

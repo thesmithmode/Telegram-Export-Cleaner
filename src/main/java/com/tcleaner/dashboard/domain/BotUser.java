@@ -62,6 +62,9 @@ public class BotUser {
     @Column(name = "language", length = 5)
     private String language;
 
+    @Column(name = "preserve_links", nullable = false)
+    private boolean preserveLinks;
+
     @Column(name = "feedback_blocked", nullable = false)
     private boolean feedbackBlocked;
 }
