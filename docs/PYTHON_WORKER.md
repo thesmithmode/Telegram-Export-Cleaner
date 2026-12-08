@@ -109,7 +109,7 @@ Queue-position snapshots для сообщений бота считают то�
 Обычно нужны: `TELEGRAM_SESSION_STRING`, `REDIS_HOST/PORT/DB/PASSWORD`, `JAVA_API_BASE_URL` (default `http://java-bot:8080`), `CACHE_ENABLED/DB_PATH/MAX_DISK_GB` (default 25.0), `EXPORT_ARTIFACT_CACHE_ENABLED/EXPORT_ARTIFACT_DIR/EXPORT_ARTIFACT_MIN_BYTES/EXPORT_ARTIFACT_MAX_DISK_GB`, `EXPORT_TEMP_DIR/EXPORT_MIN_FREE_DISK_MB`, `JOB_TIMEOUT/MAX_RETRIES`, `STATS_STREAM_KEY` (default `stats:events`).
 
 Воркёр атомарно выбирает первую непустую очередь в порядке express, main, subscription.
-Метаданные staging не истекают до финализации. При рестарте завершённые задачи
+Метаданные staging не истекают до финализации. Отменённые задачи с совпадающими метаданными старого формата восстанавливаются для завершения отмены, без повторного экспорта. При рестарте завершённые задачи
 удаляются из staging, а записи без надёжных метаданных или с начатой доставкой
 переносятся в очередь `<queue>_recovery_review` без автоматической пересылки.
 Подтверждённые части доступны семь дней в `job:delivery-receipts:<task_id>`.

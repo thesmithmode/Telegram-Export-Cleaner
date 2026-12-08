@@ -57,6 +57,7 @@ public class BotAiFlow {
         List<AiProviders.Model> availableModels;
         String instruction;
         int replyPromptId;
+        int probeRevision;
         volatile SnapshotDownload download;
         volatile boolean cancelled;
 
@@ -458,7 +459,7 @@ public class BotAiFlow {
                 ? label(owner, "unknown_price")
                 : label(owner, "probe_rates", model.inputPrice().toPlainString(), model.outputPrice().toPlainString());
         send(owner, label(owner, "probe_prompt", provider.label(), model.id(), price),
-                List.of(row(label(owner, "probe"), action(flow, "probe", "")),
+                List.of(row(label(owner, "probe"), action(flow, "probe", Integer.toString(++flow.probeRevision))),
                         row(label(owner, "models"), action(flow, "backmodels", ""))));
     }
 
@@ -621,9 +622,10 @@ public class BotAiFlow {
         flow.provider = profile.credential().provider();
         flow.model = providers.recapModel(profile);
         replace(owner, flow);
-        send(owner, label(owner, "instruction", providers.get(flow.provider).label(), flow.model.id()),
+        String disclosure = label(owner, "instruction", providers.get(flow.provider).label(), flow.model.id());
+        send(owner, disclosure,
                 List.of(row(label(owner, "summary"), action(flow, "summary", ""))));
-        flow.replyPromptId = messenger.askSensitiveReply(owner, label(owner, "reply_instruction"));
+        flow.replyPromptId = messenger.askSensitiveReply(owner, disclosure);
     }
 
     private static final Map<String, Step> ACTION_STAGES = Map.of(
@@ -644,7 +646,13 @@ public class BotAiFlow {
             case "summary" -> startRecap(owner, flow, "Retell it briefly in "
                     + language(owner).getLocale().getDisplayLanguage(java.util.Locale.ENGLISH)
                     + " language", admission);
-            case "probe" -> dispatchProbe(owner, flow);
+            case "probe" -> {
+                if (Integer.toString(flow.probeRevision).equals(argument)) {
+                    dispatchProbe(owner, flow);
+                } else {
+                    say(owner, "expired");
+                }
+            }
             default -> throw new AiVault.Unavailable();
         }
     }
