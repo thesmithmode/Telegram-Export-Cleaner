@@ -1,5 +1,6 @@
 package com.tcleaner.bot;
 
+import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
@@ -57,6 +58,9 @@ class ExportJobProducerTest {
     @Mock
     private ListOperations<String, String> listOps;
 
+    @Mock
+    private BotUserUpserter users;
+
     private ExportJobProducer jobProducer;
 
     @BeforeEach
@@ -67,7 +71,25 @@ class ExportJobProducerTest {
         ObjectProvider<StatsStreamPublisher> noPublisher = mock(ObjectProvider.class);
         lenient().when(noPublisher.getIfAvailable()).thenReturn(null);
         jobProducer = new ExportJobProducer(redis,
-                new ObjectMapper().registerModule(new JavaTimeModule()), "telegram_export", noPublisher);
+                new ObjectMapper().registerModule(new JavaTimeModule()), "telegram_export", noPublisher, users);
+    }
+
+    @Test
+    void manualAndSubscriptionJobsUseTheirOwnLinkSettings() {
+        when(users.preservesLinks(17L)).thenReturn(true);
+        when(valueOps.setIfAbsent(eq("active_export:17"), anyString(),
+                eq(60L), eq(TimeUnit.MINUTES))).thenReturn(true);
+
+        jobProducer.enqueue(17L, 17L, "@channel");
+        jobProducer.enqueueSubscription(17L, 17L, "@channel", null, null, null, 5L, false);
+        jobProducer.enqueueSubscription(17L, 17L, "@channel", null, null, null, 5L, true);
+
+        verify(listOps).rightPush(eq("telegram_export"), argThat(json ->
+                json.contains("\"preserve_links\":true")));
+        verify(listOps).rightPush(eq("telegram_export_subscription"), argThat(json ->
+                !json.contains("preserve_links")));
+        verify(listOps).rightPush(eq("telegram_export_subscription"), argThat(json ->
+                json.contains("\"preserve_links\":true")));
     }
 
     private List<Object> pipelineResult(boolean processing, boolean completed, boolean failed,
@@ -604,7 +626,7 @@ class ExportJobProducerTest {
             ObjectMapper mapper = new ObjectMapper();
 
             jobProducer.enqueueSubscription(
-                    userId, userChatId, "@anotherchannel",
+                    userId, userChatId, "@anotherchannel", 317,
                     "2026-02-01", "2026-02-28", subscriptionId
             );
 
@@ -614,6 +636,7 @@ class ExportJobProducerTest {
                         try {
                             Map<String, Object> parsed = mapper.readValue(json, new TypeReference<>() {});
                             return "subscription".equals(parsed.get("source"))
+                                    && Integer.valueOf(317).equals(parsed.get("topic_id"))
                                     && subscriptionId == ((Number) parsed.get("subscription_id")).longValue();
                         } catch (Exception ex) {
                             return false;
@@ -693,7 +716,8 @@ class ExportJobProducerTest {
             ObjectProvider<StatsStreamPublisher> provider = mock(ObjectProvider.class);
             lenient().when(provider.getIfAvailable()).thenReturn(publisherMock);
             producerWithPublisher = new ExportJobProducer(redis,
-                    new ObjectMapper().registerModule(new JavaTimeModule()), "telegram_export", provider);
+                    new ObjectMapper().registerModule(new JavaTimeModule()), "telegram_export", provider,
+                    mock(BotUserUpserter.class));
         }
 
         @Test
@@ -730,12 +754,12 @@ class ExportJobProducerTest {
         }
 
         @Test
-        @DisplayName("enqueueSubscription с publisher: publish вызывается, exception глотается")
+        @DisplayName("Событие запуска подписки сохраняет тему")
         void enqueueSubscriptionPublishesStats() {
             producerWithPublisher.enqueueSubscription(
-                    200L, 200L, "@statchan", "2026-01-01", "2026-01-31", 10L);
+                    200L, 200L, "@statchan", 317, "2026-01-01", "2026-01-31", 10L);
 
-            verify(publisherMock).publish(any());
+            verify(publisherMock).publish(argThat(event -> Integer.valueOf(317).equals(event.getTopicId())));
         }
 
         @Test

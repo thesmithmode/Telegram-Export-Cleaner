@@ -94,7 +94,7 @@ class DashboardMeApiControllerTest {
                         .param("period", "custom")
                         .param("from", "2026-04-08")
                         .param("to", "2026-04-15")
-                        .with(user(USER_42)))
+                        .with(DashboardTestUsers.controllerPrincipal(USER_42)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.totalExports").value(2))
                 .andExpect(jsonPath("$.totalMessages").value(300));
@@ -108,7 +108,7 @@ class DashboardMeApiControllerTest {
                         .param("from", "2026-04-08")
                         .param("to", "2026-04-15")
                         .param("userId", "999")
-                        .with(user(USER_42)))
+                        .with(DashboardTestUsers.controllerPrincipal(USER_42)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.totalExports").value(2))
                 .andExpect(jsonPath("$.totalMessages").value(300));
@@ -117,7 +117,7 @@ class DashboardMeApiControllerTest {
     @Test
     @DisplayName("USER без botUserId → пустой OverviewDto, HTTP 200")
     void overviewEmptyForUnboundUser() throws Exception {
-        mockMvc.perform(get("/dashboard/api/me/overview").with(user(UNBOUND)))
+        mockMvc.perform(get("/dashboard/api/me/overview").with(DashboardTestUsers.controllerPrincipal(UNBOUND)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.totalExports").value(0))
                 .andExpect(jsonPath("$.totalMessages").value(0))
@@ -149,7 +149,7 @@ class DashboardMeApiControllerTest {
                         .param("period", "custom")
                         .param("from", "2026-04-08")
                         .param("to", "2026-04-15")
-                        .with(user(USER_42)))
+                        .with(DashboardTestUsers.controllerPrincipal(USER_42)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[0].exportCount").value(2));
     }
@@ -157,7 +157,7 @@ class DashboardMeApiControllerTest {
     @Test
     @DisplayName("USER botUserId=null → /chats отдаёт []")
     void chatsEmptyForUnbound() throws Exception {
-        mockMvc.perform(get("/dashboard/api/me/chats").with(user(UNBOUND)))
+        mockMvc.perform(get("/dashboard/api/me/chats").with(DashboardTestUsers.controllerPrincipal(UNBOUND)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$").isArray())
                 .andExpect(jsonPath("$").isEmpty());
@@ -168,7 +168,7 @@ class DashboardMeApiControllerTest {
     @Test
     @DisplayName("USER → /events только свои 2 записи, не видит события чужого botUserId")
     void eventsScoped() throws Exception {
-        mockMvc.perform(get("/dashboard/api/me/events").with(user(USER_42)))
+        mockMvc.perform(get("/dashboard/api/me/events").with(DashboardTestUsers.controllerPrincipal(USER_42)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$", org.hamcrest.Matchers.hasSize(2)));
     }
@@ -176,7 +176,7 @@ class DashboardMeApiControllerTest {
     @Test
     @DisplayName("USER botUserId=null → /events отдаёт []")
     void eventsEmptyForUnbound() throws Exception {
-        mockMvc.perform(get("/dashboard/api/me/events").with(user(UNBOUND)))
+        mockMvc.perform(get("/dashboard/api/me/events").with(DashboardTestUsers.controllerPrincipal(UNBOUND)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$").isArray())
                 .andExpect(jsonPath("$").isEmpty());
@@ -192,7 +192,7 @@ class DashboardMeApiControllerTest {
                         .param("from", "2026-04-08")
                         .param("to", "2026-04-15")
                         .param("metric", "exports")
-                        .with(user(USER_42)))
+                        .with(DashboardTestUsers.controllerPrincipal(USER_42)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$", org.hamcrest.Matchers.hasSize(8)));
     }
@@ -206,7 +206,7 @@ class DashboardMeApiControllerTest {
                         .param("period", "custom")
                         .param("from", "2026-04-08")
                         .param("to", "2026-04-15")
-                        .with(user(USER_42)))
+                        .with(DashboardTestUsers.controllerPrincipal(USER_42)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.COMPLETED").value(2));
     }

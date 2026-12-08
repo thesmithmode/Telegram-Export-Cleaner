@@ -33,6 +33,25 @@
 4. Worker: `BLMOVE` atomically в staging → проверка доступа → нормализация chat ID → кэш hit/miss → Telegram API → JSON → `POST /api/convert`.
 5. Java форматирует → текстовый файл → пользователь в Telegram.
 
+### Порядок команды `/cancel`
+
+Telegram-обновления владельца идут в порядке приёма. У точной команды
+`/cancel` из личного чата есть резерв на 256 ожидающих решений,
+отдельный от обычной очереди. Место освобождается сразу после принятия
+решения. До 512 продолжений могут ждать своей позиции в очередях владельцев,
+включая команды, по которым решение ещё принимается. Проверка блокировки
+выполняется вне потока polling. После неё бот фиксирует позицию отмены,
+помечает текущие AI-сценарий и задачу и выбирает Redis-экспорт по текущему
+идентификатору резервации.
+Регистрация AI-анализа, допуск к запросу провайдера и постановка обычного
+экспорта сверяют эту границу. В позиции `/cancel` бот очищает помеченный
+AI-сценарий и сбрасывает диалог обычного экспорта, если Redis принял запрос
+на его отмену. Затем выполняются более поздние команды владельца.
+
+Отмена и финализация Redis выполняются до Telegram-уведомлений. Уведомление
+получает уже выбранный task ID и результат. Позднюю ссылку на сообщение
+обрабатывает протокол `queue_msg_ref_state`.
+
 ---
 
 ## Redis ключи
@@ -46,6 +65,8 @@
 | `telegram_export_subscription` | периодические подписки | 3 (низший) |
 
 Staging: `telegram_export_*_processing` — crash-safe. Worker при старте recovery-дрейнит staging.
+
+Поле `preserve_links` фиксирует выбор на момент постановки в очередь. Ручная задача получает значение из `bot_users`, периодическая — из `chat_subscriptions`. Отсутствие поля означает обычный формат.
 
 **Управление:**
 - `active_export:{userId}` — запрет параллельного экспорта
@@ -71,7 +92,7 @@ Staging: `telegram_export_*_processing` — crash-safe. Worker при старт
 
 `store_messages()` обновляет сообщения, visible ranges и coverage ranges. Пустой gap после успешного Telegram-запроса фиксируется через coverage, но не добавляет фейковые сообщения.
 
-Artifact-cache не является источником истины: hit разрешен только для полного неотфильтрованного экспорта при совпадении `coverage_max_id`, `message_count` и `format_version`. Потерянный файл = miss + удаление metadata. Общий лимит artifact-cache задается `EXPORT_ARTIFACT_MAX_DISK_GB` или по умолчанию `min(5GB, 20% CACHE_MAX_DISK_GB)`.
+Artifact-cache не является источником истины: hit разрешён только для полного неотфильтрованного экспорта без встроенных ссылок при совпадении `coverage_max_id`, `message_count` и `format_version`. Потерянный файл = miss + удаление metadata. Общий лимит artifact-cache задается `EXPORT_ARTIFACT_MAX_DISK_GB` или по умолчанию `min(5GB, 20% CACHE_MAX_DISK_GB)`.
 
 LRU eviction message-cache чистит `messages`, visible ranges, coverage ranges, date ranges, artifact metadata и artifact-файлы соответствующего `(chat_id, topic_id)`.
 
@@ -94,7 +115,7 @@ Artifact-cache намеренно вторичен. Большой txt быст�
 
 ## Periodic Subscriptions
 
-`SubscriptionScheduler` (cron 5 мин): открывает окно запуска за 5 мин до желаемого времени и enqueue в `telegram_export_subscription` только при `hasActiveProcessingJob() == false && queueLength == 0`.
+`SubscriptionScheduler` (cron 5 мин): открывает окно запуска за 5 мин до желаемого времени и enqueue в `telegram_export_subscription` только при `hasActiveProcessingJob() == false && queueLength == 0`. Для подписок на форумные темы задача передаёт `topic_id`, по которому воркер выбирает историю темы.
 
 Позиционные сообщения бота строятся только по ожидающим задачам `express` и `main`: фоновые подписки не имеют пользовательского queue-message и не должны завышать отображаемую очередь. Общая проверка idle для scheduler по-прежнему учитывает все три очереди.
 

@@ -116,4 +116,16 @@ class TelegramMiniAppAuthVerifierTest {
                 .isInstanceOf(TelegramAuthenticationException.class)
                 .hasMessageContaining("hash");
     }
+
+    @Test
+    void missingBotTokenAndBlankSignatureFailClosed() throws Exception {
+        Clock clock = Clock.fixed(Instant.ofEpochSecond(1_000_100L), ZoneOffset.UTC);
+        var disabled = new TelegramMiniAppAuthVerifier(null, clock);
+        var enabled = new TelegramMiniAppAuthVerifier(BOT_TOKEN, clock);
+        assertThatThrownBy(() -> disabled.verify(validData(1_000_000L)))
+                .isInstanceOf(TelegramAuthenticationException.class).hasMessageContaining("bot token");
+        var unsigned = TelegramMiniAppLoginData.parse("auth_date=1000000&user=%7B%22id%22%3A111%7D&hash=+");
+        assertThatThrownBy(() -> enabled.verify(unsigned))
+                .isInstanceOf(TelegramAuthenticationException.class).hasMessageContaining("hash");
+    }
 }

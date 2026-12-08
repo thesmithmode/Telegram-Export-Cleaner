@@ -314,7 +314,8 @@ class ExportJobProducerRedisIntegrationTest {
             StringRedisTemplate template, String queueName, String statsStreamKey) {
         ObjectProvider<StatsStreamPublisher> provider = mock(ObjectProvider.class);
         ExportJobProducer result = new ExportJobProducer(template,
-                new ObjectMapper().registerModule(new JavaTimeModule()), queueName, provider);
+                new ObjectMapper().registerModule(new JavaTimeModule()), queueName, provider,
+                    mock(BotUserUpserter.class));
         ReflectionTestUtils.setField(result, "statsStreamKey", statsStreamKey);
         return result;
     }

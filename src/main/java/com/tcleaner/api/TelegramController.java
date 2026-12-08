@@ -77,7 +77,8 @@ public class TelegramController {
             @RequestParam(value = "botUserId", required = false) @Positive Long botUserId,
             @RequestParam(value = "chatTitle", required = false) @Size(max = 1024) String chatTitle,
             @RequestParam(value = "messagesCount", required = false) @PositiveOrZero Long messagesCount,
-            @RequestParam(value = "subscriptionId", required = false) @Positive Long subscriptionId
+            @RequestParam(value = "subscriptionId", required = false) @Positive Long subscriptionId,
+            @RequestParam(value = "preserveLinks", defaultValue = "false") boolean preserveLinks
     ) throws IOException {
 
         if (file == null || file.isEmpty()) {
@@ -121,7 +122,11 @@ public class TelegramController {
             try {
                 try (BufferedWriter writer = new BufferedWriter(
                         new OutputStreamWriter(counting, StandardCharsets.UTF_8))) {
-                    exporter.processFileStreaming(tempFile, filter, writer);
+                    if (preserveLinks) {
+                        exporter.processFileStreaming(tempFile, filter, writer, true);
+                    } else {
+                        exporter.processFileStreaming(tempFile, filter, writer);
+                    }
                     // Sentinel ##OK## в конце стрима — единственный надёжный способ
                     // отличить truncated response от полного. HTTP 200 + headers
                     // уходят ДО фактической записи в outputStream; если stream
@@ -142,9 +147,8 @@ public class TelegramController {
             } catch (Exception e) {
                 // 200 + headers уже отправлены — клиент получает truncated output;
                 // publishFailed обязателен, иначе ExportEvent застрянет в STARTED.
-                log.error("ASYNCHRONOUS ERROR in streaming response", e);
-                failureReason[0] = e.getClass().getSimpleName()
-                        + (e.getMessage() != null ? ": " + e.getMessage() : "");
+                failureReason[0] = e.getClass().getSimpleName();
+                log.error("Export streaming failed: {}", failureReason[0]);
             } finally {
                 long bytesWritten = counting.getByteCount();
                 if (succeeded[0]) {

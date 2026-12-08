@@ -49,6 +49,9 @@ public class ChatSubscription {
     @Column(name = "desired_time_msk", nullable = false)
     private String desiredTimeMsk;
 
+    @Column(name = "preserve_links", nullable = false)
+    private boolean preserveLinks;
+
     @Column(name = "since_date", nullable = false)
     private Instant sinceDate;
 

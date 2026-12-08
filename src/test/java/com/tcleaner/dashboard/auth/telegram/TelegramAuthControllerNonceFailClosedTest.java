@@ -10,8 +10,12 @@ import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.security.web.context.SecurityContextRepository;
 
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.HashSet;
+import java.util.Locale;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
@@ -47,7 +51,7 @@ class TelegramAuthControllerNonceFailClosedTest {
                 authService, contextRepository, 999L);
 
         String initData = TelegramAuthTestUtils.buildMiniAppInitData(
-                TOKEN, 111L, "John", "johnny", 1_000_000L);
+                TOKEN, 999L, "Admin", "admin", 1_000_000L);
 
         MockHttpServletRequest request = new MockHttpServletRequest("POST", "/dashboard/login/telegram");
         request.setRemoteAddr("203.0.113.42");
@@ -79,7 +83,7 @@ class TelegramAuthControllerNonceFailClosedTest {
                 authService, contextRepository, 999L);
 
         String initData = TelegramAuthTestUtils.buildMiniAppInitData(
-                TOKEN, 111L, "John", "johnny", 1_000_000L);
+                TOKEN, 999L, "Admin", "admin", 1_000_000L);
 
         try {
             controller.callback(initData, new MockHttpServletRequest("POST", "/dashboard/login/telegram"),
@@ -107,7 +111,7 @@ class TelegramAuthControllerNonceFailClosedTest {
                 authService, contextRepository, 999L);
 
         String initData = TelegramAuthTestUtils.buildMiniAppInitData(
-                TOKEN, 111L, "John", "johnny", 1_000_000L);
+                TOKEN, 999L, "Admin", "admin", 1_000_000L);
 
         String view = controller.callback(initData,
                 new MockHttpServletRequest("POST", "/dashboard/login/telegram"),
@@ -115,5 +119,28 @@ class TelegramAuthControllerNonceFailClosedTest {
 
         assertThat(view).isEqualTo("redirect:/dashboard/login?error=invalid");
         verify(loginService, never()).loginOrCreate(any(), org.mockito.ArgumentMatchers.anyLong());
+    }
+
+    @Test
+    void equivalentSignaturesClaimSameNonceThroughInclusiveFreshnessWindow() throws Exception {
+        var verifier = new TelegramMiniAppAuthVerifier(TOKEN, FIXED_CLOCK);
+        var login = mock(TelegramLoginService.class);
+        var redis = mock(StringRedisTemplate.class);
+        @SuppressWarnings("unchecked")
+        ValueOperations<String, String> ops = mock(ValueOperations.class);
+        when(redis.opsForValue()).thenReturn(ops);
+        Set<String> stored = new HashSet<>();
+        when(ops.setIfAbsent(anyString(), eq("1"), eq(Duration.ofSeconds(601))))
+                .thenAnswer(call -> stored.add(call.getArgument(0)));
+
+        var service = new TelegramAuthService(verifier, login, redis);
+        String data = TelegramAuthTestUtils.buildMiniAppInitData(
+                TOKEN, 999L, "Admin", "admin", FIXED_CLOCK.instant().plusSeconds(300).getEpochSecond());
+        String equivalent = data.replaceFirst("hash=[a-f0-9]+",
+                "hash=" + TelegramMiniAppLoginData.parse(data).hash().toUpperCase(Locale.ROOT));
+
+        assertThat(service.login(data, "203.0.113.42", 999L).isFailure()).isFalse();
+        assertThat(service.login(equivalent, "203.0.113.42", 999L).errorCode()).isEqualTo("invalid");
+        assertThat(stored).hasSize(1);
     }
 }

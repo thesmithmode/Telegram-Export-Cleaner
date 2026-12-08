@@ -2,3 +2,8 @@
 omit =
     tests/*
     get_session.py
+
+[report]
+omit =
+    */tests/*
+    */get_session.py
