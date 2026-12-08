@@ -190,10 +190,16 @@ public class ExportBotCommandHandler {
     }
 
     private void handleCancel(long chatId, long userId) {
+        handleCancel(chatId, userId, false);
+    }
+
+    void handleCancel(long chatId, long userId, boolean silentWhenNoExport) {
         BotLanguage lang = resolveLanguage(userId);
         String activeTaskId = jobProducer.getActiveExport(userId);
         if (activeTaskId == null) {
-            messenger.send(chatId, i18n.msg(lang, "bot.cancel.no_active"));
+            if (!silentWhenNoExport) {
+                messenger.send(chatId, i18n.msg(lang, "bot.cancel.no_active"));
+            }
             return;
         }
         ExportJobProducer.QueueMessageRef message = jobProducer.getQueueMessageRef(activeTaskId);

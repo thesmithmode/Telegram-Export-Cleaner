@@ -55,6 +55,8 @@ public class BotKeyboards {
         return InlineKeyboardMarkup.builder()
                 .keyboardRow(new InlineKeyboardRow(
                         button(lang, "bot.settings.change_language", ExportBot.CB_SETTINGS_LANGUAGE)))
+                .keyboardRow(new InlineKeyboardRow(button(lang, "bot.ai.add", "ai:add")))
+                .keyboardRow(new InlineKeyboardRow(button(lang, "bot.ai.keys_title", "ai:keys")))
                 .build();
     }
 

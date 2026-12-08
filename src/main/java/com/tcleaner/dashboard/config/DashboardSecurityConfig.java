@@ -66,36 +66,7 @@ public class DashboardSecurityConfig {
                     "/dashboard/assets/**", "/dashboard/css/**",
                     "/dashboard/js/**", "/dashboard/vendor/**",
                     "/dashboard/img/**").permitAll()
-                // Admin-only: глобальные страницы и API (USER → silent redirect на /me)
-                .requestMatchers(
-                    "/dashboard/overview",
-                    "/dashboard/users", "/dashboard/user/**",
-                    "/dashboard/chats", "/dashboard/events",
-                    "/dashboard/api/stats/users",
-                    "/dashboard/api/stats/chats",
-                    "/dashboard/api/stats/timeseries",
-                    "/dashboard/api/stats/status-breakdown",
-                    "/dashboard/api/admin/**").hasRole("ADMIN")
-                // USER может видеть свои данные; IDOR-контроль — в BotUserAccessPolicy, не здесь
-                .requestMatchers(
-                    "/dashboard/api/stats/overview",
-                    "/dashboard/api/stats/user/**",
-                    "/dashboard/api/stats/recent").authenticated()
-                // Подписки: RBAC внутри SubscriptionController через BotUserAccessPolicy
-                .requestMatchers(
-                    "/dashboard/api/subscriptions",
-                    "/dashboard/api/subscriptions/**").authenticated()
-                // Страница подписок: доступна любому авторизованному (USER + ADMIN)
-                .requestMatchers("/dashboard/subscriptions").authenticated()
-                // Личный кабинет доступен любому авторизованному
-                .requestMatchers(
-                    "/dashboard/me", "/dashboard/me/**",
-                    "/dashboard/api/me", "/dashboard/api/me/**").authenticated()
-                // "О проекте" + feedback endpoint — любому аутентифицированному.
-                // POST-логика сама блокирует ADMIN/unbound.
-                .requestMatchers("/dashboard/about").authenticated()
-                .anyRequest().authenticated()
-            )
+                .anyRequest().hasRole("ADMIN"))
             .exceptionHandling(ex -> ex
                 .authenticationEntryPoint(new LoginUrlAuthenticationEntryPoint("/dashboard/login"))
                 .accessDeniedHandler(accessDeniedHandler))

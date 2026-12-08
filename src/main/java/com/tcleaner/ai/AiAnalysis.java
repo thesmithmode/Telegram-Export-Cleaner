@@ -1,0 +1,192 @@
+package com.tcleaner.ai;
+
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.concurrent.CancellationException;
+import java.util.function.BooleanSupplier;
+import java.util.function.Function;
+import java.util.regex.Pattern;
+
+public final class AiAnalysis {
+    public static final String SUMMARY = "Summarize briefly.";
+    public static final int OUTPUT_TOKENS = 1_536;
+    private static final int MAX_PARTS = 100;
+    private static final int MAP_OUTPUT_BYTES = 5_000;
+    private static final int FAN_IN = 4;
+    private static final Pattern REFERENCE = Pattern.compile("\\[L([1-9][0-9]{0,8})]");
+    private static final Pattern TIMESTAMP = Pattern.compile(
+            "^\\s*(\\d{4}-\\d{2}-\\d{2}(?:[ T]\\d{2}:\\d{2}(?::\\d{2})?)?|\\d{8})\\b");
+
+    private AiAnalysis() { }
+
+    public record Prepared(List<String> lines, List<String> chunks, int bytes, long inputUnits, int maxCalls) {
+        public String price(AiProviders.Model model) {
+            if (model.inputPrice() == null || model.outputPrice() == null) {
+                return null;
+            }
+            return model.inputPrice().multiply(BigDecimal.valueOf(inputUnits))
+                    .add(model.outputPrice().multiply(BigDecimal.valueOf((long) maxCalls * model.outputTokens())))
+                    .movePointLeft(6).setScale(4, RoundingMode.CEILING).toPlainString();
+        }
+    }
+
+    public static Prepared prepare(byte[] data, AiProviders.Model model, String instruction) {
+        List<String> lines = new String(data, StandardCharsets.UTF_8).lines().toList();
+        if (lines.isEmpty()) {
+            throw new AiVault.Unavailable();
+        }
+        int overhead = 512 + size(instruction);
+        int limit = model.inputBudget() - overhead;
+        if (limit < FAN_IN * (MAP_OUTPUT_BYTES + 32)) {
+            throw new AiVault.Unavailable();
+        }
+        List<String> parts = new ArrayList<>();
+        StringBuilder part = new StringBuilder();
+        int used = 0;
+        for (int i = 0; i < lines.size(); i++) {
+            String tag = "[L" + (i + 1) + "] ";
+            String line = lines.get(i);
+            if (size(line) + tag.length() + 1 <= limit) {
+                int weight = size(line) + tag.length() + 1;
+                if (used + weight > limit) {
+                    parts.add(part.toString());
+                    part.setLength(0);
+                    used = 0;
+                }
+                part.append(tag).append(line).append('\n');
+                used += weight;
+            } else {
+                if (!part.isEmpty()) {
+                    parts.add(part.toString());
+                    part.setLength(0);
+                    used = 0;
+                }
+                appendOversized(parts, tag, line, limit);
+            }
+            if (parts.size() > MAX_PARTS) {
+                throw new AiVault.Unavailable();
+            }
+        }
+        if (!part.isEmpty()) {
+            parts.add(part.toString());
+        }
+        if (parts.size() > MAX_PARTS) {
+            throw new AiVault.Unavailable();
+        }
+        int calls = parts.size();
+        int parents = parts.size();
+        long input = parts.stream().mapToLong(chunk -> size(chunk) + overhead).sum();
+        while (parents > 1) {
+            input += (long) parents * (MAP_OUTPUT_BYTES + 32);
+            parents = (parents + FAN_IN - 1) / FAN_IN;
+            calls += parents;
+            input += (long) parents * (overhead + 128);
+        }
+        return new Prepared(lines, List.copyOf(parts), data.length, input, calls);
+    }
+
+    private static void appendOversized(List<String> parts, String tag, String line, int limit) {
+        StringBuilder segment = new StringBuilder(tag);
+        int length = tag.length();
+        for (int pos = 0; pos < line.length();) {
+            int cp = line.codePointAt(pos);
+            int bytes = utf8(cp);
+            if (length + bytes + 1 > limit) {
+                parts.add(segment.append('\n').toString());
+                segment = new StringBuilder(tag);
+                length = tag.length();
+            }
+            segment.appendCodePoint(cp);
+            length += bytes;
+            pos += Character.charCount(cp);
+        }
+        if (length > tag.length()) {
+            parts.add(segment.append('\n').toString());
+        }
+    }
+
+    public static String run(Prepared plan, Function<String, String> generate,
+                             BooleanSupplier cancelled, String sourceLabel) {
+        List<String> level = new ArrayList<>();
+        for (String part : plan.chunks()) {
+            check(cancelled);
+            level.add(generate.apply(part));
+        }
+        while (level.size() > 1) {
+            List<String> next = new ArrayList<>();
+            for (int i = 0; i < level.size(); i += FAN_IN) {
+                check(cancelled);
+                var group = level.subList(i, Math.min(i + FAN_IN, level.size()));
+                StringBuilder combined = new StringBuilder("Merge the partial findings below.\n");
+                group.forEach(text -> combined.append(bounded(text)).append("\n\n"));
+                next.add(generate.apply(combined.toString()));
+            }
+            level = next;
+        }
+        check(cancelled);
+        var refs = new LinkedHashSet<Integer>();
+        var match = REFERENCE.matcher(level.getFirst());
+        StringBuilder answer = new StringBuilder();
+        while (match.find()) {
+            int line = Integer.parseInt(match.group(1));
+            String replacement = "";
+            if (line <= plan.lines().size()) {
+                refs.add(line);
+                replacement = match.group();
+            }
+            match.appendReplacement(answer, replacement);
+        }
+        match.appendTail(answer);
+        if (refs.isEmpty()) {
+            for (int i = 0; i < plan.lines().size(); i++) {
+                if (TIMESTAMP.matcher(plan.lines().get(i)).find()) {
+                    refs.add(i + 1);
+                    break;
+                }
+            }
+        }
+        if (!refs.isEmpty()) {
+            answer.append("\n\n").append(sourceLabel).append('\n');
+            refs.stream().limit(12).forEach(n -> {
+                var date = TIMESTAMP.matcher(plan.lines().get(n - 1));
+                answer.append("[L").append(n).append(']');
+                if (date.find()) {
+                    answer.append(" · ").append(date.group(1));
+                }
+                answer.append('\n');
+            });
+        }
+        return answer.toString().strip();
+    }
+
+    private static String bounded(String text) {
+        int pos = 0;
+        int available = MAP_OUTPUT_BYTES;
+        while (pos < text.length()) {
+            int cp = text.codePointAt(pos);
+            if ((available -= utf8(cp)) < 0) {
+                break;
+            }
+            pos += Character.charCount(cp);
+        }
+        return text.substring(0, pos);
+    }
+
+    private static void check(BooleanSupplier cancelled) {
+        if (cancelled.getAsBoolean()) {
+            throw new CancellationException();
+        }
+    }
+
+    private static int utf8(int cp) {
+        return cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
+    }
+
+    private static int size(String text) {
+        return text.getBytes(StandardCharsets.UTF_8).length;
+    }
+}
