@@ -126,7 +126,8 @@ public class ExportBot implements SpringLongPollingBot, LongPollingSingleThreadU
                 new BotCommand("/start", i18n.msg(lang, "bot.command.start")),
                 new BotCommand("/cancel", i18n.msg(lang, "bot.command.cancel")),
                 new BotCommand("/settings", i18n.msg(lang, "bot.command.settings")),
-                new BotCommand("/subscribe", i18n.msg(lang, "bot.command.subscribe"))
+                new BotCommand("/subscribe", i18n.msg(lang, "bot.command.subscribe")),
+                new BotCommand("/subscriptions", i18n.msg(lang, "bot.command.subscriptions"))
         );
     }
 
