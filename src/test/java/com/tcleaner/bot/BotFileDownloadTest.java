@@ -49,6 +49,27 @@ class BotFileDownloadTest {
         }
     }
 
+    @Test
+    void rejectsTruncatedExports() throws Exception {
+        try (var fixture = new HeldDownload()) {
+            fixture.releaseBody.countDown();
+            assertThatThrownBy(() -> fixture.messenger.readExportDocument("synthetic", 5))
+                    .isInstanceOf(AiVault.Unavailable.class);
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"503,0", "200,20"})
+    void rejectsBadStatusOrExcessiveContentLengthWithoutWaitingForTheBody(int status, int contentLength)
+            throws Exception {
+        try (var fixture = new HeldDownload(status, contentLength)) {
+            var reading = fixture.threads.submit(() -> fixture.messenger.readExportDocument("synthetic", 10));
+            assertThat(fixture.bodyStarted.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThatThrownBy(() -> reading.get(3, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(AiVault.Unavailable.class);
+        }
+    }
+
     private static final class HeldDownload implements AutoCloseable {
         final CountDownLatch bodyStarted = new CountDownLatch(1);
         final CountDownLatch httpClosed = new CountDownLatch(1);
@@ -59,6 +80,10 @@ class BotFileDownloadTest {
         final OkHttpClient http;
 
         HeldDownload() throws IOException {
+            this(200, 0);
+        }
+
+        HeldDownload(int status, int contentLength) throws IOException {
             server.setExecutor(threads);
             server.createContext("/bot", exchange -> {
                 byte[] result = """
@@ -71,10 +96,10 @@ class BotFileDownloadTest {
             });
             server.createContext("/file", exchange -> {
                 try (exchange) {
-                    exchange.sendResponseHeaders(200, 0);
+                    exchange.sendResponseHeaders(status, contentLength);
+                    bodyStarted.countDown();
                     exchange.getResponseBody().write(new byte[]{1, 2, 3});
                     exchange.getResponseBody().flush();
-                    bodyStarted.countDown();
                     if (releaseBody.await(10, TimeUnit.SECONDS)) {
                         exchange.getResponseBody().write(4);
                     }

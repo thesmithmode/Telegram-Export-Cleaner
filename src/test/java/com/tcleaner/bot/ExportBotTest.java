@@ -207,6 +207,42 @@ class ExportBotTest {
         }
     }
 
+    @Test
+    void priorityCancellationRequiresAnUnblockedSenderInTheirPrivateChat() {
+        var ai = mock(BotAiFlow.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
+        when(ai.cancelActiveAnalysis(anyLong(), any(Runnable.class))).thenReturn(true);
+        when(securityGateMock.isBlocked(57L)).thenReturn(true);
+        var wrongChat = createTextMessageUpdate(54L, "/cancel");
+        wrongChat.getMessage().setChat(Chat.builder().id(-100L).type("supergroup").build());
+        var wrongOwner = createTextMessageUpdate(55L, "/cancel");
+        wrongOwner.getMessage().setChat(Chat.builder().id(56L).type("private").build());
+        var missingChat = createTextMessageUpdate(58L, "/cancel");
+        missingChat.getMessage().setChat(null);
+        try {
+            bot.consume(List.of(
+                    createTextMessageUpdate(0, "/cancel"),
+                    createTextMessageUpdate(51L, "/cancellation"),
+                    createTextMessageUpdate(52L, null),
+                    createTextMessageUpdate(53L, "/cancel@fixture_bot"),
+                    wrongChat, wrongOwner, createTextMessageUpdate(57L, "/cancel"), missingChat));
+            verify(ai).cancelActiveAnalysis(eq(53L), any(Runnable.class));
+            verify(ai).cancelActiveAnalysis(anyLong(), any(Runnable.class));
+        } finally {
+            bot.shutdownUpdates();
+        }
+    }
+
+    @Test
+    void pollingCanDispatchCommandsWithTheAiFlowDisabled() {
+        try {
+            bot.consume(List.of(createTextMessageUpdate(51L, "/start")));
+            verify(securityGateMock, org.mockito.Mockito.timeout(3000)).isFlooded(51L);
+        } finally {
+            bot.shutdownUpdates();
+        }
+    }
+
     private ExportBot buildBot(String miniAppUrl) {
         BotKeyboards keyboards = new BotKeyboards(i18n);
         BotSessionRegistry sessionRegistry = new BotSessionRegistry();

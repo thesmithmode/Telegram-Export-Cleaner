@@ -228,7 +228,7 @@ class BotAiFlowTest {
             Message command = message(OWNER, "/cancel");
             when(command.getChat()).thenReturn(new org.telegram.telegrambots.meta.api.objects.chat.Chat(OWNER, "private"));
             cancel.setMessage(command);
-            bot.consume(List.of(cancel));
+            bot.consume(List.of(cancel, cancel));
             verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
                     org.mockito.ArgumentMatchers.startsWith("Stopped remaining analysis"), isNull());
             releaseProvider.countDown();
@@ -240,6 +240,13 @@ class BotAiFlowTest {
             releaseUpdates.countDown();
             bot.shutdownUpdates();
         }
+    }
+
+    @Test
+    void cancellationWithoutAnActiveAnalysisLeavesOtherCommandsToTheBot() {
+        Runnable followUp = mock(Runnable.class);
+        assertThat(flow.cancelActiveAnalysis(OWNER, followUp)).isFalse();
+        verify(followUp, never()).run();
     }
 
     @Test
