@@ -32,6 +32,18 @@ public final class DashboardTestUsers {
                 DashboardRole.USER, botUserId);
     }
 
+    /**
+     * Exercise retained controller behavior in isolation from the transport gate.
+     * Use real user(...) in dashboard access and login tests.
+     */
+    public static org.springframework.test.web.servlet.request.RequestPostProcessor controllerPrincipal(
+            DashboardUserDetails principal) {
+        var authentication = org.springframework.security.authentication.UsernamePasswordAuthenticationToken
+                .authenticated(principal, null, List.of(new SimpleGrantedAuthority(DashboardRole.ADMIN.authority())));
+        return org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors
+                .authentication(authentication);
+    }
+
     /** USER без привязки к bot_user_id — должен получать 403 на любой user-detail. */
     public static DashboardUserDetails unboundUser() {
         return new DashboardUserDetails(

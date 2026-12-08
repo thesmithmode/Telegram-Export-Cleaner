@@ -142,9 +142,8 @@ public class TelegramController {
             } catch (Exception e) {
                 // 200 + headers уже отправлены — клиент получает truncated output;
                 // publishFailed обязателен, иначе ExportEvent застрянет в STARTED.
-                log.error("ASYNCHRONOUS ERROR in streaming response", e);
-                failureReason[0] = e.getClass().getSimpleName()
-                        + (e.getMessage() != null ? ": " + e.getMessage() : "");
+                failureReason[0] = e.getClass().getSimpleName();
+                log.error("Export streaming failed: {}", failureReason[0]);
             } finally {
                 long bytesWritten = counting.getByteCount();
                 if (succeeded[0]) {

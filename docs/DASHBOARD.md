@@ -20,16 +20,13 @@ Ingestion: Redis Stream stats:events → StatsStreamConsumer → SQLite
 
 ## Security
 
-Три `SecurityFilterChain` (см. `*SecurityConfig`):
-- `ActuatorSecurityConfig` (HIGHEST): `/actuator/health` permitAll, остальное denyAll.
-- `dashboardFilterChain` (Order 1): `/dashboard/**`, CSRF on, stateful. Auth — только Telegram Mini App (никаких form-login/BCrypt). Admin-страницы — `hasRole('ADMIN')`.
-- `apiFilterChain` (Order 2): `/api/**`, STATELESS, CSRF off, `ApiKeyFilter` (исключение — `/api/health`).
+Веб-панель доступна только Telegram-аккаунту, заданному в `DASHBOARD_ADMIN_TG_ID`. Общую кнопку панели бот заменяет меню команд, а Mini App оставляет в меню личного чата администратора.
 
-RBAC поверх — `BotUserAccessPolicy.effectiveUserId()`.
+- `miniAppFilterChain` позволяет загрузить технический экран входа и передать подписанные Telegram `initData`. Обычным аккаунтам сессия не выдаётся.
+- `dashboardFilterChain` требует `ROLE_ADMIN` для страниц и API панели. Старые USER-сессии не дают доступа, даже по прямой ссылке. Публичны только ресурсы для входа.
+- `ActuatorSecurityConfig` и `apiFilterChain` оставляют прежние границы. `/api/**` требует `X-API-Key`, кроме `/api/health`.
 
-**Anti-IDOR:** USER, обращающийся к чужой подписке/ресурсу, получает `404`, не `403` — статус не должен раскрывать существование ID.
-
-**`tg_uid` cookie (identity-guard):** JS сравнивает с `Telegram.WebApp.initDataUnsafe.user.id`; mismatch → принудительный re-login. Закрывает переиспользование WebView в Telegram attachment menu.
+**`tg_uid` cookie (identity-guard):** JS сравнивает ID с Telegram-аккаунтом в WebView. Если в том же WebView другой подтверждённый аккаунт пытается войти, действующая админская сессия удаляется.
 
 **`EnvUserBootstrap`:** активен только при `DASHBOARD_ENABLE_BOOTSTRAP=true`. По `DASHBOARD_ADMIN_TG_ID` создаёт/апгрейдит admin'а. Дефолт `false` — иначе при рестарте бы перезатирал ручные изменения роли.
 
@@ -47,26 +44,18 @@ RBAC поверх — `BotUserAccessPolicy.effectiveUserId()`.
 
 ## REST API
 
-JSON под `/dashboard/api/**`. Cookie session (Telegram Mini App login). USER видит только свои данные; чужой `userId` → 404.
+JSON под `/dashboard/api/**` доступен только администратору после входа через Telegram Mini App. Обычным аккаунтам недоступны и старые личные маршруты.
 
-| Path | Метод | Доступ |
+| Path | Метод | Назначение |
 |---|---|---|
-| `/me` | GET | auth |
-| `/me/{overview,chats,events,timeseries,status-breakdown}` | GET | USER |
-| `/me/settings/language` | POST | USER |
-| `/stats/{overview,users,chats,timeseries,status-breakdown,recent}` | GET | ADMIN |
-| `/stats/user/{botUserId}` | GET | ADMIN |
-| `/admin/cache-metrics` | GET | ADMIN |
-| `/subscriptions` | GET | USER свои / ADMIN все |
-| `/subscriptions` | POST | только USER (для себя) |
-| `/subscriptions/{id}/{pause,resume}` | PATCH | USER свои / ADMIN любые |
-| `/subscriptions/{id}` | DELETE | USER свои / ADMIN любые |
+| `/stats/{overview,users,chats,timeseries,status-breakdown,recent}` | GET | Статистика |
+| `/stats/user/{botUserId}` | GET | Статистика пользователя |
+| `/admin/cache-metrics` | GET | Метрики кэша |
+| `/subscriptions` | GET | Просмотр всех подписок |
+| `/subscriptions/{id}/{pause,resume}` | PATCH | Управление подпиской |
+| `/subscriptions/{id}` | DELETE | Удаление подписки |
 
-**Auth:** `POST /dashboard/login/telegram` — initData → HMAC verify → session + `tg_uid`.
-
-**Query (общие):** `period=day|week|month|year|all|custom`, `from`, `to`, `userId` (ADMIN). Granularity auto: ≤31д→DAY, ≤365д→WEEK, иначе MONTH.
-
-**Subscription error codes:** 400 невалид params · 401 USER без `botUserId` · 404 не найдена либо чужая · 409 попытка POST второй ACTIVE.
+`POST /dashboard/login/telegram` проверяет HMAC, Telegram ID и защиту от повторного использования запроса. Для статистики поддерживаются `period`, `from`, `to` и `userId`; гранулярность графиков рассчитывается по диапазону дат.
 
 ## Ingestion (Redis Streams)
 

@@ -47,7 +47,7 @@ class TelegramAuthControllerNonceFailClosedTest {
                 authService, contextRepository, 999L);
 
         String initData = TelegramAuthTestUtils.buildMiniAppInitData(
-                TOKEN, 111L, "John", "johnny", 1_000_000L);
+                TOKEN, 999L, "Admin", "admin", 1_000_000L);
 
         MockHttpServletRequest request = new MockHttpServletRequest("POST", "/dashboard/login/telegram");
         request.setRemoteAddr("203.0.113.42");
@@ -79,7 +79,7 @@ class TelegramAuthControllerNonceFailClosedTest {
                 authService, contextRepository, 999L);
 
         String initData = TelegramAuthTestUtils.buildMiniAppInitData(
-                TOKEN, 111L, "John", "johnny", 1_000_000L);
+                TOKEN, 999L, "Admin", "admin", 1_000_000L);
 
         try {
             controller.callback(initData, new MockHttpServletRequest("POST", "/dashboard/login/telegram"),
@@ -107,7 +107,7 @@ class TelegramAuthControllerNonceFailClosedTest {
                 authService, contextRepository, 999L);
 
         String initData = TelegramAuthTestUtils.buildMiniAppInitData(
-                TOKEN, 111L, "John", "johnny", 1_000_000L);
+                TOKEN, 999L, "Admin", "admin", 1_000_000L);
 
         String view = controller.callback(initData,
                 new MockHttpServletRequest("POST", "/dashboard/login/telegram"),

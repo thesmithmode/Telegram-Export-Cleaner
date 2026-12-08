@@ -160,6 +160,58 @@ class ExportBotTest {
         verify(messengerMock, never()).setMyCommands(any(), eq("pt-BR"));
     }
 
+    @Test
+    void dashboardMenuIsRegisteredOnlyForAdminChat() {
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "dashboardAdmin", 42L);
+        bot.registerBotCommands();
+        verify(messengerMock).resetChatMenuButton();
+        verify(messengerMock).setAdminChatMenuButton(42L, "https://test.example.com/dashboard/mini-app");
+    }
+
+    @Test
+    void aiCancelIsAllowedThroughItsFloodWindowAndDoesNotSkipOrdinaryCancellation() {
+        var ai = mock(BotAiFlow.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
+        when(ai.canCancel(123L)).thenReturn(true);
+        when(ai.cancelMessage(123L)).thenReturn(true);
+        when(securityGateMock.isFlooded(123L)).thenReturn(true);
+        bot.consume(createTextMessageUpdate(123L, "/cancel"));
+        verify(ai).cancelMessage(123L);
+        verify(jobProducerMock).getActiveExport(123L);
+        verify(messengerMock, never()).send(eq(123L), contains("нет актив"));
+    }
+
+    @Test
+    void aiInputUsesItsOwnRateLimitAndOrdinaryExportStillReachesParser() {
+        var ai = mock(BotAiFlow.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
+        when(ai.isInteractive(123L)).thenReturn(true);
+        when(ai.message(any())).thenReturn(true);
+        when(securityGateMock.isAiFlooded(123L)).thenReturn(false, true);
+        bot.consume(createTextMessageUpdate(123L, "analyze this"));
+        bot.consume(createTextMessageUpdate(123L, "ignored while flooded"));
+        verify(ai, org.mockito.Mockito.times(1)).message(any());
+        when(ai.isInteractive(123L)).thenReturn(false);
+        when(ai.message(any())).thenReturn(false);
+        bot.consume(createTextMessageUpdate(123L, "@test_chat"));
+        verify(messengerMock).sendWithKeyboard(eq(123L), contains("Чат: @test_chat"), any());
+    }
+
+    @Test
+    void aiCallbacksUsePrivateChatAndSeparateRateLimitWithoutConsumingExportCallbacks() {
+        var ai = mock(BotAiFlow.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
+        when(ai.callback(any(), any())).thenReturn(true, false);
+        when(securityGateMock.isAiFlooded(123L)).thenReturn(false, true, false);
+        bot.consume(createCallbackUpdate(123L, "ai:keys"));
+        bot.consume(createCallbackUpdate(123L, "ai:add"));
+        bot.consume(createCallbackUpdate(123L, -100L, "supergroup", "ai:keys"));
+        bot.consume(createCallbackUpdate(123L, ExportBot.CB_SETTINGS_OPEN));
+        verify(ai, org.mockito.Mockito.times(2)).callback(any(), any());
+        verify(securityGateMock, org.mockito.Mockito.times(3)).isAiFlooded(123L);
+        verify(securityGateMock).isFlooded(123L);
+    }
+
     @Nested
     @DisplayName("Ввод идентификатора чата")
     class ChatIdentifierInput {

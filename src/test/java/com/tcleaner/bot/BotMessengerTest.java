@@ -522,8 +522,26 @@ class BotMessengerTest {
             when(mockTelegramClient.execute(any(SetChatMenuButton.class)))
                     .thenThrow(new TelegramApiException("invalid url"));
 
-            assertDoesNotThrow(() -> botMessenger.setChatMenuButton("https://x.invalid", "Open"));
+            assertDoesNotThrow(() -> botMessenger.setAdminChatMenuButton(42L, "https://x.invalid"));
         }
+    }
+
+    @Test
+    @org.junit.jupiter.api.extension.ExtendWith(org.springframework.boot.test.system.OutputCaptureExtension.class)
+    void aiMessagingAndAdminMenuDoNotLeakTelegramExceptions(org.springframework.boot.test.system.CapturedOutput output)
+            throws TelegramApiException {
+        setupMessenger();
+        String fake = "synthetic-credential-and-export-fixture";
+        when(mockTelegramClient.execute(any(SendMessage.class))).thenThrow(new TelegramApiException(fake));
+        when(mockTelegramClient.execute(any(org.telegram.telegrambots.meta.api.methods.updatingmessages.DeleteMessage.class)))
+                .thenThrow(new TelegramApiException(fake));
+        botMessenger.sendSensitive(42L, fake, null);
+        botMessenger.deleteSensitiveMessage(42L, 10);
+        org.assertj.core.api.Assertions.assertThat(output.getAll()).doesNotContain(fake);
+        botMessenger.resetChatMenuButton();
+        var menu = ArgumentCaptor.forClass(SetChatMenuButton.class);
+        verify(mockTelegramClient).execute(menu.capture());
+        assertEquals(null, menu.getValue().getChatId());
     }
 
 }

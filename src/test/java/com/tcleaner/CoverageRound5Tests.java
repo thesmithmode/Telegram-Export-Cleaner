@@ -797,7 +797,7 @@ class CoverageRound5Tests {
         void verifyFails() throws Exception {
             doThrow(new TelegramAuthenticationException("bad hmac")).when(verifier).verify(any());
             TelegramAuthService.LoginOutcome out = svc.login(
-                    "hash=abc&auth_date=1&user=%7B%22id%22%3A123%7D", "1.1.1.1", 100L);
+                    "hash=abc&auth_date=1&user=%7B%22id%22%3A100%7D", "1.1.1.1", 100L);
             assertThat(out.errorCode()).isEqualTo("invalid");
         }
 
@@ -807,7 +807,7 @@ class CoverageRound5Tests {
             doNothing().when(verifier).verify(any());
             when(valueOps.setIfAbsent(anyString(), anyString(), any(Duration.class))).thenReturn(false);
             TelegramAuthService.LoginOutcome out = svc.login(
-                    "hash=h&auth_date=1&user=%7B%22id%22%3A123%7D", "1.1.1.1", 100L);
+                    "hash=h&auth_date=1&user=%7B%22id%22%3A100%7D", "1.1.1.1", 100L);
             assertThat(out.errorCode()).isEqualTo("invalid");
         }
 
@@ -818,7 +818,7 @@ class CoverageRound5Tests {
             when(valueOps.setIfAbsent(anyString(), anyString(), any(Duration.class)))
                     .thenThrow(new RuntimeException("redis down"));
             TelegramAuthService.LoginOutcome out = svc.login(
-                    "hash=h&auth_date=1&user=%7B%22id%22%3A123%7D", "1.1.1.1", 100L);
+                    "hash=h&auth_date=1&user=%7B%22id%22%3A100%7D", "1.1.1.1", 100L);
             assertThat(out.errorCode()).isEqualTo("infra");
         }
 
@@ -838,12 +838,12 @@ class CoverageRound5Tests {
             doNothing().when(verifier).verify(any());
             when(valueOps.setIfAbsent(anyString(), anyString(), any(Duration.class))).thenReturn(true);
             DashboardUser u = DashboardUser.builder().username("bob").build();
-            TelegramLoginService.LoginResult lr = new TelegramLoginService.LoginResult(u, DashboardRole.USER);
+            TelegramLoginService.LoginResult lr = new TelegramLoginService.LoginResult(u, DashboardRole.ADMIN);
             when(loginService.loginOrCreate(any(), eq(100L))).thenReturn(lr);
             TelegramAuthService.LoginOutcome out = svc.login(
-                    "hash=h&auth_date=1&user=%7B%22id%22%3A555%7D", "1.1.1.1", 100L);
+                    "hash=h&auth_date=1&user=%7B%22id%22%3A100%7D", "1.1.1.1", 100L);
             assertThat(out.isFailure()).isFalse();
-            assertThat(out.tgUserId()).isEqualTo(555L);
+            assertThat(out.tgUserId()).isEqualTo(100L);
         }
 
         @Test

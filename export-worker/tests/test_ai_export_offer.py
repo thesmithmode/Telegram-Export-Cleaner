@@ -1,0 +1,152 @@
+"""AI offers are a best-effort, owner-bound step after normal delivery."""
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+
+import java_client
+
+EXPORT_ID = "2ee4c8dd-1a73-49fa-9b06-5a9847801acf"
+TEXT = ("20261208 synthetic message\n" * 10).encode()
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("single", ["document", "snapshot", "offer"]),
+        ("multiple", ["document", "document", "document", "snapshot", "offer"]),
+        ("network_error", ["document", "snapshot"]),
+        ("snapshot_unavailable", ["document", "snapshot"]),
+        ("too_large", ["document", "offer"]),
+        ("disabled", ["document"]),
+        ("subscription", ["document"]),
+        ("api", ["document"]),
+        ("not_owner", ["document"]),
+        ("delivery_failed", ["document"]),
+        ("malformed_telegram", ["document"]),
+    ],
+)
+async def test_analysis_offer_after_delivery(tmp_path, monkeypatch, caplog, case, expected):
+    file = tmp_path / "synthetic.txt"
+    data = TEXT if case != "too_large" else b"x" * (2 * 1024 * 1024 + 1)
+    file.write_bytes(data)
+    if case == "multiple":
+        monkeypatch.setattr(java_client, "TELEGRAM_MAX_FILE_SIZE_BYTES", 100)
+    monkeypatch.setenv("AI_ANALYSIS_ENABLED", "false" if case == "disabled" else "true")
+    monkeypatch.setattr(java_client.settings, "JAVA_API_KEY", "synthetic_internal_key")
+    payload = SimpleNamespace(
+        source="api" if case == "api" else "bot",
+        subscription_id=100 if case == "subscription" else None,
+        user_id=51 if case == "not_owner" else 42,
+        user_chat_id=42,
+        task_id="synthetic-task",
+    )
+    calls = []
+
+    async def transport(request):
+        if request.url.path.endswith("/sendDocument"):
+            calls.append("document")
+            assert b"synthetic.txt" in await request.aread()
+            if case == "delivery_failed":
+                return httpx.Response(500)
+            if case == "malformed_telegram":
+                return httpx.Response(200, json={})
+            return httpx.Response(200, json={"result": {"message_id": len(calls)}})
+        if request.url.path.endswith("/api/internal/ai/exports"):
+            calls.append("snapshot")
+            assert await request.aread() == data
+            assert request.headers["X-API-Key"] == "synthetic_internal_key"
+            assert request.headers["X-Export-Owner"] == "42"
+            if case == "network_error":
+                raise OSError("the logs must not contain synthetic message or synthetic_internal_key")
+            if case == "snapshot_unavailable":
+                return httpx.Response(503)
+            return httpx.Response(200, json={"id": EXPORT_ID, "label": "Run AI analysis"})
+        assert request.url.path.endswith("/editMessageReplyMarkup")
+        expected_action = "ai:large" if case == "too_large" else f"ai:export:{EXPORT_ID}"
+        calls.append("offer")
+        sent = json.loads(await request.aread())
+        assert sent["chat_id"] == 42
+        assert sent["message_id"] == calls.count("document")
+        assert sent["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == expected_action
+        return httpx.Response(200)
+
+    client = java_client.JavaBotClient()
+    await client._http_client.aclose()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+        client._http_client = http
+        assert await client._deliver_export(payload, str(file), "synthetic.txt") is (case != "delivery_failed")
+    assert calls == expected
+    assert "synthetic_internal_key" not in caplog.text
+    assert "synthetic message" not in caplog.text
+
+
+async def test_empty_file_is_not_registered(tmp_path):
+    file = tmp_path / "empty.txt"
+    file.touch()
+    client = java_client.JavaBotClient()
+    try:
+        post = AsyncMock()
+        client._http_client.post = post
+        await client._offer_analysis(42, 1, str(file))
+        post.assert_not_awaited()
+    finally:
+        await client.aclose()
+
+
+async def test_synthetic_messages_reach_delivered_document_then_analysis_snapshot(monkeypatch, tmp_path, caplog):
+    from models import ExportedMessage, SendResponsePayload
+
+    monkeypatch.setenv("AI_ANALYSIS_ENABLED", "true")
+    monkeypatch.setattr(java_client.settings, "JAVA_API_KEY", "synthetic_internal_key")
+    monkeypatch.setattr(java_client.settings, "EXPORT_TEMP_DIR", str(tmp_path))
+    message = ExportedMessage(id=1, date="2026-12-08T10:00:00", text="synthetic message")
+    payload = SendResponsePayload(
+        task_id="synthetic-export", status="completed", source="bot", messages=[message],
+        actual_count=1, user_chat_id=42, user_id=42, chat_username="synthetic_chat",
+    )
+    paths = []
+
+    async def transport(request):
+        route = request.url.path.rsplit("/", 1)[-1]
+        paths.append(route)
+        body = await request.aread()
+        if route == "convert":
+            assert b"synthetic message" in body
+            return httpx.Response(200, content=TEXT + b"\n##OK##")
+        if route == "sendDocument":
+            assert TEXT in body
+            return httpx.Response(200, json={"result": {"message_id": 321}})
+        if route == "exports":
+            assert body == TEXT
+            return httpx.Response(200, json={"id": EXPORT_ID, "label": "Run AI analysis"})
+        offer = json.loads(body)
+        assert offer["message_id"] == 321
+        assert offer["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == f"ai:export:{EXPORT_ID}"
+        return httpx.Response(200)
+
+    client = java_client.JavaBotClient(max_retries=0)
+    await client.aclose()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+        client._http_client = http
+        assert await client.send_response(payload)
+    assert paths == ["convert", "sendDocument", "exports", "editMessageReplyMarkup"]
+    assert not list(tmp_path.iterdir())
+    assert "synthetic message" not in caplog.text
+
+
+@pytest.mark.parametrize("status", [200, 400, 503])
+async def test_failed_conversion_keeps_response_text_out_of_logs(status, caplog, tmp_path):
+    source = tmp_path / "synthetic.json"
+    source.write_text("{}", encoding="utf-8")
+    sensitive = "synthetic-private-export-data-not-for-logs"
+    client = java_client.JavaBotClient(max_retries=0)
+    await client.aclose()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(status, content=sensitive)),
+    ) as http:
+        client._http_client = http
+        assert await client._upload_file_to_java(str(source)) is None
+    assert sensitive not in caplog.text

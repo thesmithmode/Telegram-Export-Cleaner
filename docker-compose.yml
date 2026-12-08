@@ -59,6 +59,11 @@ services:
     environment:
       - REDIS_HOST=redis
       - REDIS_PORT=6379
+      - JAVA_API_KEY=${JAVA_API_KEY}
+      - AI_MASTER_KEY=${AI_MASTER_KEY:-}
+      - AI_PREVIOUS_MASTER_KEY=${AI_PREVIOUS_MASTER_KEY:-}
+      - AI_CUSTOM_BASE_URL=${AI_CUSTOM_BASE_URL:-}
+      - AI_CUSTOM_MODEL=${AI_CUSTOM_MODEL:-}
       - REDIS_QUEUE_NAME=${REDIS_QUEUE_NAME:-telegram_export}
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
       - TELEGRAM_BOT_USERNAME=${TELEGRAM_BOT_USERNAME:-ExportCleanerBot}
@@ -126,6 +131,8 @@ services:
 
       # Java Bot API
       - JAVA_API_BASE_URL=${JAVA_API_BASE_URL:-http://java-bot:8080}
+      - JAVA_API_KEY=${JAVA_API_KEY}
+      - AI_ANALYSIS_ENABLED=${AI_ANALYSIS_ENABLED:-false}
 
       # Worker (optimized for weak server: 1 core, 3-4GB RAM)
       - WORKER_NAME=${WORKER_NAME:-export-worker-docker}

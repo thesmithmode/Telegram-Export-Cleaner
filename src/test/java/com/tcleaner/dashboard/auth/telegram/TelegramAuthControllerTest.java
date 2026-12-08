@@ -1,7 +1,6 @@
 package com.tcleaner.dashboard.auth.telegram;
 
 import com.tcleaner.core.TelegramExporter;
-import com.tcleaner.dashboard.auth.DashboardUserDetails;
 import com.tcleaner.dashboard.domain.BotUser;
 import com.tcleaner.dashboard.repository.BotUserRepository;
 import com.tcleaner.dashboard.repository.DashboardUserRepository;
@@ -113,13 +112,13 @@ class TelegramAuthControllerTest {
     @Test
     @DisplayName("login ставит readable cookie tg_uid=<user.id> (для identity-guard на клиенте)")
     void loginSetsTgUidCookie() throws Exception {
-        String initData = buildInitData(111L, "John", "johnny", 1_000_000L);
+        String initData = buildInitData(999L, "Admin", null, 1_000_000L);
 
         Cookie tgUid = mvc.perform(post("/dashboard/login/telegram")
                         .param("initData", initData))
                 .andExpect(status().is3xxRedirection())
                 .andExpect(cookie().exists("tg_uid"))
-                .andExpect(cookie().value("tg_uid", "111"))
+                .andExpect(cookie().value("tg_uid", "999"))
                 .andExpect(cookie().httpOnly("tg_uid", false))
                 .andExpect(cookie().path("tg_uid", "/dashboard"))
                 .andReturn().getResponse().getCookie("tg_uid");
@@ -129,75 +128,40 @@ class TelegramAuthControllerTest {
     }
 
     @Test
-    @DisplayName("при смене user.id cookie tg_uid обновляется на новый id")
-    void tgUidCookieUpdatedOnUserSwitch() throws Exception {
-        String initData1 = buildInitData(111L, "John", "johnny", 1_000_000L);
-        var result1 = mvc.perform(post("/dashboard/login/telegram")
-                        .param("initData", initData1))
-                .andExpect(cookie().value("tg_uid", "111"))
+    void otherTelegramAccountCannotReuseAdminWebViewSession() throws Exception {
+        var result = mvc.perform(post("/dashboard/login/telegram")
+                        .param("initData", buildInitData(999L, "Admin", null, 1_000_000L)))
+                .andExpect(cookie().value("tg_uid", "999"))
                 .andReturn();
-        var session1 = (org.springframework.mock.web.MockHttpSession)
-                result1.getRequest().getSession(false);
-
-        String initData2 = buildInitData(222L, "Stranger", null, 1_000_050L);
-        mvc.perform(post("/dashboard/login/telegram")
-                        .session(session1)
-                        .param("initData", initData2))
-                .andExpect(cookie().value("tg_uid", "222"));
+        var session = (org.springframework.mock.web.MockHttpSession) result.getRequest().getSession(false);
+        mvc.perform(post("/dashboard/login/telegram").session(session)
+                        .param("initData", buildInitData(222L, "Stranger", null, 1_000_050L)))
+                .andExpect(redirectedUrl("/dashboard/login?error=forbidden"))
+                .andExpect(cookie().maxAge("tg_uid", 0));
+        assertThat(session.isInvalid()).isTrue();
+        assertThat(dashboardUsers.findByTelegramId(222L)).isEmpty();
     }
 
     @Test
-    @DisplayName("известный бот-пользователь логинится как USER и попадает на /dashboard/me")
-    void knownBotUserLoginSucceeds() throws Exception {
+    void knownBotUserCannotLogInOrModifyTheirBotRecordThroughDashboard() throws Exception {
+        Instant firstSeen = Instant.ofEpochSecond(500_000L);
         botUsers.save(BotUser.builder().botUserId(111L).username("johnny")
-                .displayName("John").firstSeen(Instant.ofEpochSecond(500_000L))
-                .lastSeen(Instant.ofEpochSecond(500_000L))
+                .displayName("John").firstSeen(firstSeen).lastSeen(firstSeen)
                 .totalExports(0).totalMessages(0L).totalBytes(0L).build());
-
-        String initData = buildInitData(111L, "John", "johnny", 1_000_000L);
-
         mvc.perform(post("/dashboard/login/telegram")
-                        .param("initData", initData))
-                .andExpect(status().is3xxRedirection())
-                .andExpect(redirectedUrl("/dashboard/me"));
-
-        assertThat(dashboardUsers.findByTelegramId(111L))
-                .isPresent()
-                .hasValueSatisfying(u -> {
-                    assertThat(u.getRole()).isEqualTo(
-                            com.tcleaner.dashboard.domain.DashboardRole.USER);
-                    assertThat(u.getBotUserId()).isEqualTo(111L);
-                });
-        assertThat(botUsers.findById(111L))
-                .isPresent()
-                .hasValueSatisfying(b -> assertThat(b.getLastSeen())
-                        .isAfter(Instant.ofEpochSecond(500_000L)));
+                        .param("initData", buildInitData(111L, "John", "johnny", 1_000_000L)))
+                .andExpect(redirectedUrl("/dashboard/login?error=forbidden"));
+        assertThat(dashboardUsers.findByTelegramId(111L)).isEmpty();
+        assertThat(botUsers.findById(111L)).hasValueSatisfying(b -> assertThat(b.getLastSeen()).isEqualTo(firstSeen));
     }
 
     @Test
-    @DisplayName("новый TG-аккаунт (ни разу не писал боту) получает пустой личный кабинет")
-    void newUserGetsEmptyDashboard() throws Exception {
-        String initData = buildInitData(222L, "Stranger", null, 1_000_000L);
-
+    void unknownTelegramAccountCannotCreateDashboardUser() throws Exception {
         mvc.perform(post("/dashboard/login/telegram")
-                        .param("initData", initData))
-                .andExpect(status().is3xxRedirection())
-                .andExpect(redirectedUrl("/dashboard/me"));
-
-        assertThat(dashboardUsers.findByTelegramId(222L))
-                .isPresent()
-                .hasValueSatisfying(u -> {
-                    assertThat(u.getRole()).isEqualTo(
-                            com.tcleaner.dashboard.domain.DashboardRole.USER);
-                    assertThat(u.getBotUserId()).isEqualTo(222L);
-                });
-        assertThat(botUsers.findById(222L))
-                .isPresent()
-                .hasValueSatisfying(b -> {
-                    assertThat(b.getTotalExports()).isZero();
-                    assertThat(b.getTotalMessages()).isZero();
-                    assertThat(b.getTotalBytes()).isZero();
-                });
+                        .param("initData", buildInitData(222L, "Stranger", null, 1_000_000L)))
+                .andExpect(redirectedUrl("/dashboard/login?error=forbidden"));
+        assertThat(dashboardUsers.findByTelegramId(222L)).isEmpty();
+        assertThat(botUsers.findById(222L)).isEmpty();
     }
 
     @Test
@@ -228,58 +192,15 @@ class TelegramAuthControllerTest {
     }
 
     @Test
-    @DisplayName("смена user.id инвалидирует старую сессию и создаёт новую с новым principal")
-    void sessionSwitchesWhenUserIdChanges() throws Exception {
-        // Первый логин: user.id=111 (BotUser)
-        botUsers.save(BotUser.builder().botUserId(111L).username("johnny")
-                .displayName("John").firstSeen(Instant.ofEpochSecond(500_000L))
-                .lastSeen(Instant.ofEpochSecond(500_000L))
-                .totalExports(0).totalMessages(0L).totalBytes(0L).build());
-
-        String initData1 = buildInitData(111L, "John", "johnny", 1_000_000L);
-        var mvcResult1 = mvc.perform(post("/dashboard/login/telegram")
-                        .param("initData", initData1))
-                .andExpect(status().is3xxRedirection())
-                .andExpect(redirectedUrl("/dashboard/me"))
-                .andReturn();
-
-        var session1 = mvcResult1.getRequest().getSession(false);
-        assertThat(session1).isNotNull();
-
-        // Проверяем что в первой сессии principal.botUserId = 111
-        Object ctx1 = session1.getAttribute(
-                "SPRING_SECURITY_CONTEXT");
-        assertThat(ctx1).isInstanceOf(org.springframework.security.core.context.SecurityContext.class);
-        org.springframework.security.core.context.SecurityContext sc1 =
-                (org.springframework.security.core.context.SecurityContext) ctx1;
-        assertThat(sc1.getAuthentication().getPrincipal())
-                .isInstanceOf(DashboardUserDetails.class);
-        DashboardUserDetails principal1 =
-                (DashboardUserDetails) sc1.getAuthentication().getPrincipal();
-        assertThat(principal1.getBotUserId()).isEqualTo(111L);
-
-        // Второй логин: user.id=222 (новый, разный botUserId), используем сессию из первого логина
-        String initData2 = buildInitData(222L, "Stranger", null, 1_000_050L);
-        var mvcResult2 = mvc.perform(post("/dashboard/login/telegram")
-                        .session((org.springframework.mock.web.MockHttpSession) session1)
-                        .param("initData", initData2))
-                .andExpect(status().is3xxRedirection())
-                .andExpect(redirectedUrl("/dashboard/me"))
-                .andReturn();
-
-        var session2 = mvcResult2.getRequest().getSession(false);
-        assertThat(session2).isNotNull();
-
-        // Проверяем что во второй сессии principal.botUserId = 222
-        Object ctx2 = session2.getAttribute(
-                "SPRING_SECURITY_CONTEXT");
-        assertThat(ctx2).isInstanceOf(org.springframework.security.core.context.SecurityContext.class);
-        org.springframework.security.core.context.SecurityContext sc2 =
-                (org.springframework.security.core.context.SecurityContext) ctx2;
-        assertThat(sc2.getAuthentication().getPrincipal())
-                .isInstanceOf(DashboardUserDetails.class);
-        DashboardUserDetails principal2 =
-                (DashboardUserDetails) sc2.getAuthentication().getPrincipal();
-        assertThat(principal2.getBotUserId()).isEqualTo(222L);
+    void administratorReauthenticationRotatesSession() throws Exception {
+        var first = mvc.perform(post("/dashboard/login/telegram")
+                        .param("initData", buildInitData(999L, "Admin", null, 1_000_000L)))
+                .andExpect(redirectedUrl("/dashboard/overview")).andReturn();
+        var session = (org.springframework.mock.web.MockHttpSession) first.getRequest().getSession(false);
+        var second = mvc.perform(post("/dashboard/login/telegram").session(session)
+                        .param("initData", buildInitData(999L, "Admin", "renamed", 1_000_050L)))
+                .andExpect(redirectedUrl("/dashboard/overview")).andReturn();
+        assertThat(session.isInvalid()).isTrue();
+        assertThat(second.getRequest().getSession(false)).isNotSameAs(session);
     }
 }

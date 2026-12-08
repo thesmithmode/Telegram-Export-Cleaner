@@ -42,13 +42,15 @@ public class TelegramAuthService {
         if (!verify(data, clientIp)) {
             return LoginOutcome.fail("invalid");
         }
+        if (data.id() <= 0) {
+            return LoginOutcome.fail("invalid");
+        }
+        if (adminTelegramId <= 0 || data.id() != adminTelegramId) {
+            return LoginOutcome.fail("forbidden");
+        }
         String nonceResult = claimNonce(data, clientIp);
         if (nonceResult != null) {
             return LoginOutcome.fail(nonceResult);
-        }
-        if (data.id() <= 0) {
-            log.warn("Telegram Mini App login rejected: отсутствует user.id в initData ip={}", clientIp);
-            return LoginOutcome.fail("invalid");
         }
         // tgUserId передаём отдельно — DashboardUser.botUserId nullable для ADMIN,
         // controller'у нужен оригинальный Telegram ID для tg_uid cookie.

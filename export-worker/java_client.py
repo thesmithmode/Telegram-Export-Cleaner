@@ -184,9 +184,7 @@ class JavaBotClient:
                     payload.to_date,
                     payload.chat_username,
                 )
-                sent = await self._send_file_path_to_user(
-                    payload.user_chat_id, payload.task_id, cleaned_path, filename=filename
-                )
+                sent = await self._deliver_export(payload, cleaned_path, filename)
                 if not sent:
                     await self.notify_user_failure(
                         payload.user_chat_id, payload.task_id,
@@ -236,12 +234,7 @@ class JavaBotClient:
                         payload.to_date,
                         payload.chat_username,
                     )
-                    sent = await self._send_file_path_to_user(
-                        payload.user_chat_id,
-                        payload.task_id,
-                        artifact_path,
-                        filename=filename,
-                    )
+                    sent = await self._deliver_export(payload, artifact_path, filename)
                     if not sent:
                         await self.notify_user_failure(
                             payload.user_chat_id, payload.task_id,
@@ -326,9 +319,7 @@ class JavaBotClient:
                     payload.chat_username,
                 )
                 upload_started = time.monotonic()
-                sent = await self._send_file_path_to_user(
-                    payload.user_chat_id, payload.task_id, cleaned_path, filename=filename
-                )
+                sent = await self._deliver_export(payload, cleaned_path, filename)
                 logger.info(
                     "Task %s: Telegram document upload took %.3fs",
                     payload.task_id,
@@ -712,8 +703,7 @@ class JavaBotClient:
                                 keep_output = True
                                 return output_path
                         else:
-                            err = await self._read_response_preview(response)
-                            logger.error(f"Java API error {response.status_code}: {err}")
+                            logger.error("Java export API returned status %d", response.status_code)
                             if response.status_code == 400:
                                 return None
 
@@ -780,10 +770,8 @@ class JavaBotClient:
 
                 if tail != _CONVERT_SENTINEL:
                     logger.error(
-                        "Java /api/convert response truncated — sentinel missing, "
-                        "got %d bytes ending with ...%r",
+                        "Java /api/convert response truncated — sentinel missing (%d bytes)",
                         total_size,
-                        tail[-50:],
                     )
                     return None
 
@@ -798,16 +786,6 @@ class JavaBotClient:
                     os.unlink(output_path)
                 except FileNotFoundError:
                     pass
-
-    @staticmethod
-    async def _read_response_preview(response: httpx.Response, limit: int = 200) -> str:
-        body = bytearray()
-        async for chunk in response.aiter_bytes():
-            remaining = limit - len(body)
-            if remaining <= 0:
-                break
-            body.extend(chunk[:remaining])
-        return body.decode("utf-8", errors="replace")
 
     @staticmethod
     def _transform_entities(text: str, entities: list[dict]) -> list[dict]:
@@ -841,17 +819,80 @@ class JavaBotClient:
         if f_date and t_date: return f"{base}_{f_date[:10]}_{t_date[:10]}.txt"
         return f"{base}_all.txt"
 
-    async def _send_file_path_to_user(self, chat_id, task_id, file_path, filename) -> bool:
+    async def _deliver_export(self, payload, file_path, filename) -> bool:
+        owner = payload.user_id
+        ai_requested = (
+            os.environ.get("AI_ANALYSIS_ENABLED", "").lower() == "true"
+            and payload.source == "bot"
+            and payload.subscription_id is None
+            and owner is not None and owner > 0 and owner == payload.user_chat_id
+        )
+        if not ai_requested:
+            return await self._send_file_path_to_user(
+                payload.user_chat_id, payload.task_id, file_path, filename=filename
+            )
+        sent_messages: list[int] = []
+        sent = await self._send_file_path_to_user(
+            owner, payload.task_id, file_path, filename=filename, sent_messages=sent_messages
+        )
+        if sent and sent_messages:
+            await self._offer_analysis(owner, sent_messages[-1], file_path)
+        return sent
+
+    async def _offer_analysis(self, owner: int, message_id: int, file_path: str) -> None:
+        # Optional: anything that fails here leaves delivery successful.
+        import uuid
+
+        try:
+            size = os.path.getsize(file_path)
+            if size <= 0:
+                return
+            callback = "ai:large"
+            label = "AI analysis"
+            if size <= 2 * 1024 * 1024:
+                async def stream_file():
+                    with open(file_path, "rb") as source:
+                        while chunk := source.read(64 * 1024):
+                            yield chunk
+
+                headers = self._java_api_headers() | {
+                    "X-Export-Owner": str(owner), "Content-Type": "application/octet-stream",
+                    "Content-Length": str(size),
+                }
+                response = await self._http_client.post(
+                    f"{self.base_url}/api/internal/ai/exports",
+                    headers=headers, content=stream_file(), timeout=5,
+                )
+                if response.status_code != 200:
+                    return
+                result = response.json()
+                callback = f"ai:export:{uuid.UUID(result['id'])}"
+                label = result["label"]
+            await self._http_client.post(
+                f"https://api.telegram.org/bot{self.bot_token}/editMessageReplyMarkup",
+                json={
+                    "chat_id": owner,
+                    "message_id": message_id,
+                    "reply_markup": {"inline_keyboard": [[{
+                        "text": label,
+                        "callback_data": callback,
+                    }]]},
+                },
+                timeout=5,
+            )
+        except Exception:
+            logger.warning("Optional AI analysis offer was not attached")
+
+    async def _send_file_path_to_user(
+        self, chat_id, task_id, file_path, filename, sent_messages=None
+    ) -> bool:
         file_size = os.path.getsize(file_path)
+        capture = {"sent_messages": sent_messages} if sent_messages is not None else {}
 
         if file_size <= TELEGRAM_MAX_FILE_SIZE_BYTES:
             with open(file_path, "rb") as f:
                 return await self._send_single_file(
-                    chat_id,
-                    task_id,
-                    f,
-                    filename,
-                    "✅ Экспорт завершен",
+                    chat_id, task_id, f, filename, "✅ Экспорт завершен", **capture
                 )
 
         part_no = 0
@@ -860,11 +901,7 @@ class JavaBotClient:
             try:
                 with open(part_path, "rb") as f:
                     success = await self._send_single_file(
-                        chat_id,
-                        task_id,
-                        f,
-                        f"part{part_no}_{filename}",
-                        f"✅ Часть {part_no}",
+                        chat_id, task_id, f, f"part{part_no}_{filename}", f"✅ Часть {part_no}", **capture
                     )
                 if not success:
                     return False
@@ -969,7 +1006,7 @@ class JavaBotClient:
         )
 
 
-    async def _send_single_file(self, chat_id, task_id, document, filename, caption) -> bool:
+    async def _send_single_file(self, chat_id, task_id, document, filename, caption, sent_messages=None) -> bool:
         url = f"https://api.telegram.org/bot{self.bot_token}/sendDocument"
         try:
             response = await self._http_client.post(
@@ -978,6 +1015,11 @@ class JavaBotClient:
                 files={"document": (filename, document, "text/plain")},
                 timeout=self._tg_timeout,
             )
+            if response.status_code == 200 and sent_messages is not None:
+                try:
+                    sent_messages[:] = [int(response.json()["result"]["message_id"])]
+                except (ValueError, KeyError, TypeError):
+                    sent_messages.clear()
             return response.status_code == 200
         except Exception as e:
             logger.error(f"Telegram upload failed: {_safe_err(e)}")

@@ -1659,11 +1659,6 @@ class TestBuildFilename:
 @pytest.mark.asyncio
 class TestSendFileToUser:
 
-    async def test_response_preview_stops_at_limit(self):
-        response = _StreamResponse(500, chunks=[b"abc", b"def"])
-        preview = await JavaBotClient._read_response_preview(response, limit=3)
-        assert preview == "abc"
-
     async def test_transform_entities_invalid_entity_returns_original(self):
         original = [None]
         assert JavaBotClient._transform_entities("text", original) is original

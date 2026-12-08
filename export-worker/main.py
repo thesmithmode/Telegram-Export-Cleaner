@@ -845,6 +845,7 @@ class ExportWorker:
                 exclude_keywords=job.exclude_keywords,
                 subscription_id=job.subscription_id,
                 user_id=job.user_id,
+                source=job.source,
         )
         direct_cache_export = bool(
             settings.WORKER_DIRECT_CACHE_EXPORT

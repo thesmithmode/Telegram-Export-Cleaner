@@ -25,6 +25,10 @@ public class BotSecurityGate {
             .expireAfterWrite(FLOOD_WINDOW)
             .build();
 
+    private final Cache<Long, AtomicInteger> aiFloodCounters = Caffeine.newBuilder()
+            .expireAfterWrite(FLOOD_WINDOW)
+            .build();
+
     public BotSecurityGate(StringRedisTemplate redis) {
         this.redis = redis;
     }
@@ -36,6 +40,10 @@ public class BotSecurityGate {
             log.warn("Redis unavailable for blacklist check userId={}: fail-open", userId);
             return false;
         }
+    }
+
+    public boolean isAiFlooded(long userId) {
+        return aiFloodCounters.get(userId, ignored -> new AtomicInteger()).incrementAndGet() > 10;
     }
 
     public boolean isFlooded(long userId) {
