@@ -449,7 +449,7 @@ class BotSubscriptionCommands {
                     subscription.getDesiredTimeMsk(), linkValue(lang, subscription.isPreserveLinks()));
             case REVIEW -> {
                 String notice = visibleSubscriptions(flow.owner).stream()
-                        .anyMatch(row -> row.getStatus() == SubscriptionStatus.PAUSED)
+                        .filter(row -> row.getStatus() == SubscriptionStatus.PAUSED).count() == 1
                         ? i18n.msg(lang, TEXT + "paused_replace") : "";
                 yield i18n.msg(lang, key, flow.channel, i18n.msg(lang, TEXT + "period." + flow.periodIndex),
                         time(flow), linkValue(lang, flow.links), notice);

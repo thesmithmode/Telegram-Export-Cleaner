@@ -16,6 +16,8 @@ public interface ChatSubscriptionRepository extends JpaRepository<ChatSubscripti
 
     Optional<ChatSubscription> findByBotUserIdAndStatus(Long botUserId, SubscriptionStatus status);
 
+    List<ChatSubscription> findAllByBotUserIdAndStatus(Long botUserId, SubscriptionStatus status);
+
     List<ChatSubscription> findAllByBotUserId(Long botUserId);
 
     List<ChatSubscription> findAllByStatus(SubscriptionStatus status);
