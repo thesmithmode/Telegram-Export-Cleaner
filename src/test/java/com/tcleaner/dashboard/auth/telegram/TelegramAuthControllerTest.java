@@ -143,6 +143,31 @@ class TelegramAuthControllerTest {
     }
 
     @Test
+    void expiredAccountSwitchClearsAdminSessionEvenWithAdminIdentityCookie() throws Exception {
+        var result = mvc.perform(post("/dashboard/login/telegram")
+                        .param("initData", buildInitData(999L, "Admin", null, 1_000_000L)))
+                .andExpect(redirectedUrl("/dashboard/overview")).andReturn();
+        var session = (org.springframework.mock.web.MockHttpSession) result.getRequest().getSession(false);
+        mvc.perform(post("/dashboard/login/telegram").session(session).cookie(new Cookie("tg_uid", "999"))
+                        .param("initData", buildInitData(222L, "Stranger", null, 999_000L)))
+                .andExpect(redirectedUrl("/dashboard/login?error=invalid"))
+                .andExpect(cookie().maxAge("tg_uid", 0));
+        assertThat(session.isInvalid()).isTrue();
+    }
+
+    @Test
+    void claimedAdminIdentityCannotOverrideSignedTelegramId() throws Exception {
+        String signed = buildInitData(222L, "Stranger", null, 1_000_000L);
+        mvc.perform(post("/dashboard/login/telegram").cookie(new Cookie("tg_uid", "999"))
+                        .param("initData", signed))
+                .andExpect(redirectedUrl("/dashboard/login?error=forbidden"));
+        mvc.perform(post("/dashboard/login/telegram").cookie(new Cookie("tg_uid", "999"))
+                        .param("initData", signed.replace("222", "999")))
+                .andExpect(redirectedUrl("/dashboard/login?error=invalid"));
+        assertThat(dashboardUsers.findByTelegramId(999L)).isEmpty();
+    }
+
+    @Test
     void knownBotUserCannotLogInOrModifyTheirBotRecordThroughDashboard() throws Exception {
         Instant firstSeen = Instant.ofEpochSecond(500_000L);
         botUsers.save(BotUser.builder().botUserId(111L).username("johnny")
