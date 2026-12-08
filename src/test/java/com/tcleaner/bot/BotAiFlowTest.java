@@ -734,6 +734,19 @@ class BotAiFlowTest {
                 .getKeyboard().getFirst().getFirst().getCallbackData()).isEqualTo("sub_confirm:77");
     }
 
+    @Test
+    void bothOfferSizesUseTheBotLanguageForTheirButton() {
+        var users = mock(BotUserUpserter.class);
+        when(users.getLanguage(OWNER)).thenReturn(Optional.of("de"));
+        var endpoint = new AiExportController(vault, new BotI18n(new BotI18nConfig().botMessageSource()), users);
+        var standard = endpoint.offer(new AiExportController.OfferRequest(OWNER, 10, 2_048)).getBody();
+        var large = endpoint.offer(new AiExportController.OfferRequest(OWNER, 11, AiVault.MAX_BYTES + 1L)).getBody();
+
+        assertThat(standard).containsEntry("label", "KI-Analyse starten");
+        assertThat(standard.get("callback")).startsWith("ai:offer:");
+        assertThat(large).containsEntry("label", "KI-Analyse starten").containsEntry("callback", "ai:large");
+    }
+
     private String register(String content) {
         return vault.register(OWNER, bytes(content));
     }
