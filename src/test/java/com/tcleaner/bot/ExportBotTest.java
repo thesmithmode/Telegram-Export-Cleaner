@@ -601,7 +601,7 @@ class ExportBotTest {
             bot.consume(createCallbackUpdate(123L, "subs:123:" + action));
         }
 
-        verify(commands, times(4)).handleCallback(any());
+        verify(commands, org.mockito.Mockito.times(4)).handleCallback(any());
         verify(securityGateMock, never()).isFlooded(123L);
     }
 
