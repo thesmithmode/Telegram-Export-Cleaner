@@ -39,7 +39,7 @@ public class BotAiFlow {
     private static final String PREFIX = "ai:";
     private static final String ID_PATTERN = "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}";
 
-    private enum Step { KEY, ISSUER, VERIFY, PROVIDER, MODEL, CUSTOM_MODEL, INSTRUCTION, CONFIRM }
+    private enum Step { KEY, ISSUER, VERIFY, PROBE, PROVIDER, MODEL, CUSTOM_MODEL, INSTRUCTION, CONFIRM }
 
     private static final class Flow {
         final String nonce = UUID.randomUUID().toString();
@@ -315,16 +315,16 @@ public class BotAiFlow {
             }
             byte[] key = vault.open(sealed, binding(owner, flow));
             try {
-                boolean verified = providers.get(provider).verify(key) == AiProviders.Verification.VERIFIED;
+                var adapter = providers.get(provider);
+                var result = adapter.verify(key);
                 synchronized (this) {
-                    if (flows.get(owner) != flow || flow.expired(now.get())) {
+                    if (!isCurrent(owner, flow)) {
                         return;
                     }
-                    vault.save(owner, provider, key, verified);
-                    clear(owner);
-                    say(owner, verified ? "saved" : "saved_pending");
-                    if (flow.exportId != null) {
-                        openExport(owner, flow.exportId);
+                    if (result == AiProviders.Verification.DEFERRED) {
+                        offerProbe(owner, flow, adapter, sealed.clone());
+                    } else {
+                        saveVerified(owner, flow, provider, key);
                     }
                 }
             } finally {
@@ -336,6 +336,69 @@ public class BotAiFlow {
             keyFailure(owner, flow, "unavailable");
         } finally {
             Arrays.fill(sealed, (byte) 0);
+        }
+    }
+
+    private boolean isCurrent(long owner, Flow flow) {
+        return flows.get(owner) == flow && !flow.expired(now.get());
+    }
+
+    private void saveVerified(long owner, Flow flow, String provider, byte[] key) {
+        vault.save(owner, provider, key, true);
+        clear(owner);
+        say(owner, "saved");
+        if (flow.exportId != null) {
+            openExport(owner, flow.exportId);
+        }
+    }
+
+    private void offerProbe(long owner, Flow flow, AiProviders.Adapter provider, byte[] candidate) {
+        var model = provider.models().getFirst();
+        flow.provider = provider.id();
+        flow.model = model;
+        flow.pendingKey = candidate;
+        flow.step = Step.PROBE;
+        String price = model.inputPrice() == null || model.outputPrice() == null
+                ? label(owner, "unknown_price")
+                : label(owner, "probe_rates", model.inputPrice().toPlainString(), model.outputPrice().toPlainString());
+        send(owner, label(owner, "probe_prompt", provider.label(), model.id(), price),
+                List.of(row(label(owner, "probe"), action(flow, "probe", ""))));
+    }
+
+    private void dispatchProbe(long owner, Flow flow) {
+        try {
+            requests.execute(() -> probeAndSave(owner, flow));
+            flow.step = Step.VERIFY;
+            say(owner, "checking");
+        } catch (RejectedExecutionException ex) {
+            say(owner, "busy");
+        }
+    }
+
+    private void probeAndSave(long owner, Flow flow) {
+        try {
+            byte[] key;
+            synchronized (this) {
+                if (!isCurrent(owner, flow)) {
+                    return;
+                }
+                key = vault.open(flow.pendingKey, binding(owner, flow));
+                discardPending(flow);
+            }
+            try {
+                providers.get(flow.provider).probe(key, flow.model);
+                synchronized (this) {
+                    if (isCurrent(owner, flow)) {
+                        saveVerified(owner, flow, flow.provider, key);
+                    }
+                }
+            } finally {
+                Arrays.fill(key, (byte) 0);
+            }
+        } catch (AiProviders.Failure ex) {
+            keyFailure(owner, flow, "error_" + ex.error().name().toLowerCase(java.util.Locale.ROOT));
+        } catch (RuntimeException ex) {
+            keyFailure(owner, flow, "unavailable");
         }
     }
 
@@ -389,7 +452,7 @@ public class BotAiFlow {
     private static final Map<String, Step> ACTION_STAGES = Map.of(
             "issuer", Step.ISSUER, "setup", Step.PROVIDER, "pick", Step.PROVIDER,
             "models", Step.INSTRUCTION, "summary", Step.INSTRUCTION,
-            "model", Step.MODEL, "custommodel", Step.MODEL, "send", Step.CONFIRM);
+            "model", Step.MODEL, "custommodel", Step.MODEL, "send", Step.CONFIRM, "probe", Step.PROBE);
 
     private void handleAction(long owner, Flow flow, String action, String argument) {
         if (flow.step != ACTION_STAGES.get(action)) {
@@ -414,6 +477,7 @@ public class BotAiFlow {
             }
             case "summary" -> confirm(owner, flow, AiAnalysis.SUMMARY);
             case "send" -> dispatch(owner, flow);
+            case "probe" -> dispatchProbe(owner, flow);
             default -> throw new AiVault.Unavailable();
         }
     }
