@@ -241,6 +241,58 @@ class BotAiFlowTest {
         }
     }
 
+    @Test
+    void decidedCancelsWaitingBehindOtherOwnersDoNotBlockRunningAnalysisCancellation() throws Exception {
+        vault.save(OWNER, "openai", bytes(FAKE), true);
+        callback(OWNER, "ai:export:" + register(EXPORT.repeat(1_200)));
+        callback(OWNER, lastButton("ai:summary:"));
+        var analyzing = new CountDownLatch(1);
+        var releaseProvider = new CountDownLatch(1);
+        var heldUpdates = new CountDownLatch(256);
+        var releaseUpdates = new CountDownLatch(1);
+        var selected = new CountDownLatch(256);
+        when(adapter.generate(any(), any(), anyString(), anyString())).thenAnswer(call -> {
+            analyzing.countDown();
+            assertThat(releaseProvider.await(10, TimeUnit.SECONDS)).isTrue();
+            return "Answer [L1]";
+        });
+        org.mockito.Mockito.doAnswer(call -> {
+            heldUpdates.countDown();
+            assertThat(releaseUpdates.await(10, TimeUnit.SECONDS)).isTrue();
+            return null;
+        }).when(messenger).answerCallback("held");
+        var handler = mock(ExportBotCommandHandler.class);
+        when(handler.cancelCurrentExport(org.mockito.ArgumentMatchers.longThat(owner -> owner >= 1000)))
+                .thenAnswer(call -> {
+                    selected.countDown();
+                    return null;
+                });
+        var bot = pollingBot(mock(BotSecurityGate.class), handler);
+        var batch = new java.util.ArrayList<org.telegram.telegrambots.meta.api.objects.Update>();
+        for (long owner = 1000; owner < 1256; owner++) {
+            batch.add(pollingCallback(owner, "held", "ai:large"));
+            batch.add(pollingMessage(owner, "/cancel"));
+        }
+        try {
+            callback(OWNER, lastButton("ai:send:"));
+            assertThat(analyzing.await(5, TimeUnit.SECONDS)).isTrue();
+            bot.consume(batch);
+            assertThat(heldUpdates.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(selected.await(5, TimeUnit.SECONDS)).isTrue();
+
+            bot.consume(List.of(pollingMessage(OWNER, "/cancel")));
+            verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                    org.mockito.ArgumentMatchers.startsWith("Stopped remaining analysis"), isNull());
+            releaseProvider.countDown();
+            awaitAnalysisWorkers();
+            verify(adapter).generate(any(), any(), anyString(), anyString());
+        } finally {
+            releaseProvider.countDown();
+            releaseUpdates.countDown();
+            bot.shutdownUpdates();
+        }
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void pollingCancelsAnAcceptedConfirmationBeforeItCanRegisterAJob(boolean globalLimit) throws Exception {
