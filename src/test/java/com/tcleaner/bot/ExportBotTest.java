@@ -377,16 +377,60 @@ class ExportBotTest {
         verify(messengerMock, never()).send(eq(123L), anyString());
     }
 
-    @Test
-    void failureSelectingTheExportDoesNotPreventTheDialogReset() {
-        bot.consume(createTextMessageUpdate(123L, "@before_cancel"));
-        when(jobProducerMock.currentExportReservation(123L)).thenThrow(new IllegalStateException("fixture"));
-        bot.consume(createTextMessageUpdate(123L, "/cancel"));
-        bot.consume(createCallbackUpdate(123L, ExportBot.CB_EXPORT_ALL));
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.NullSource
+    @org.junit.jupiter.params.provider.EnumSource(value = ExportJobProducer.CancelStatus.class,
+            names = {"TOO_LATE", "NOT_ACTIVE"})
+    void absentOrRejectedCancellationPreservesTheSelectedChatAndDate(ExportJobProducer.CancelStatus status) {
+        beginDateRange();
+        if (status != null) {
+            when(jobProducerMock.currentExportReservation(123L)).thenReturn("previous_export");
+            when(jobProducerMock.requestCancelIfCurrent(123L, "previous_export"))
+                    .thenReturn(new ExportJobProducer.CancelRequestResult(status, false));
+        }
 
-        verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString());
+        bot.consume(createTextMessageUpdate(123L, "/cancel"));
+        finishDateRange();
+
+        verify(jobProducerMock).enqueue(eq(123L), eq(123L), eq("date_range_chat"),
+                isNull(), contains("2024-01-01"), contains("2024-12-31"), anyString());
+    }
+
+    @Test
+    void failureSelectingTheExportPreservesTheSelectedChatAndDate() {
+        beginDateRange();
+        when(jobProducerMock.currentExportReservation(123L)).thenThrow(new IllegalStateException("fixture"));
+
+        bot.consume(createTextMessageUpdate(123L, "/cancel"));
+        finishDateRange();
+
+        verify(jobProducerMock).enqueue(eq(123L), eq(123L), eq("date_range_chat"),
+                isNull(), contains("2024-01-01"), contains("2024-12-31"), anyString());
         verify(messengerMock, timeout(2000)).send(123L, i18n.msg(BotLanguage.RU, "bot.error.internal"));
         assertThat(meterRegistry.get("bot.consume.errors").counter().count()).isEqualTo(1);
+    }
+
+    @Test
+    void acceptedExportCancellationClearsTheSelectedChatAndDate() {
+        beginDateRange();
+        when(jobProducerMock.currentExportReservation(123L)).thenReturn("previous_export");
+        when(jobProducerMock.requestCancelIfCurrent(123L, "previous_export")).thenReturn(
+                new ExportJobProducer.CancelRequestResult(ExportJobProducer.CancelStatus.REQUESTED, false));
+
+        bot.consume(createTextMessageUpdate(123L, "/cancel"));
+        finishDateRange();
+
+        verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString());
+    }
+
+    private void beginDateRange() {
+        bot.consume(createTextMessageUpdate(123L, "@date_range_chat"));
+        bot.consume(createCallbackUpdate(123L, ExportBot.CB_DATE_RANGE));
+        bot.consume(createTextMessageUpdate(123L, "01.01.2024"));
+    }
+
+    private void finishDateRange() {
+        bot.consume(createTextMessageUpdate(123L, "31.12.2024"));
     }
 
     private ExportBot buildBot(String miniAppUrl) {

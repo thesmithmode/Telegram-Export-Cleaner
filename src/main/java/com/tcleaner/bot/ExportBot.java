@@ -66,7 +66,9 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
     private static final int MAX_PENDING_UPDATES = 256;
     private static final int MAX_PENDING_PER_OWNER = 16;
 
-    private static final int MAX_PENDING_CANCELS = 256;
+    private static final int MAX_PENDING_CANCEL_DECISIONS = 256;
+    // Each deferred cancel behind an ordinary update has a distinct FIFO predecessor.
+    private static final int MAX_PENDING_CANCEL_CONTINUATIONS = MAX_PENDING_UPDATES + MAX_PENDING_CANCEL_DECISIONS;
     private static final Pattern CANCEL_COMMAND = Pattern.compile("^/cancel(?:@([a-zA-Z0-9_]+))?(?:\\s|$)");
 
     private static final class PendingUpdates {
@@ -104,7 +106,8 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
             new ArrayBlockingQueue<>(16), new ThreadPoolExecutor.DiscardPolicy());
     private final Map<Long, PendingUpdates> pendingByOwner = new HashMap<>();
     private int pendingUpdates;
-    private int pendingCancels;
+    private int pendingCancelDecisions;
+    private int pendingCancelContinuations;
     private boolean stopping;
     private final Counter overloadDrops;
     private final String botToken;
@@ -218,7 +221,8 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
             if (cancel && pending != null && pending.lastWasCancel) {
                 return pending.tail;
             }
-            if (cancel ? pendingCancels >= MAX_PENDING_CANCELS
+            if (cancel ? pendingCancelDecisions >= MAX_PENDING_CANCEL_DECISIONS
+                            || pendingCancelContinuations >= MAX_PENDING_CANCEL_CONTINUATIONS
                     : pendingUpdates >= MAX_PENDING_UPDATES
                             || pending != null && pending.ordinary >= MAX_PENDING_PER_OWNER) {
                 overloadDrops.increment();
@@ -258,24 +262,27 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
     }
 
     private CompletableFuture<Void> enqueueCancel(long owner, PendingUpdates pending, long position) {
-        pendingCancels++;
+        pendingCancelDecisions++;
+        pendingCancelContinuations++;
         pending.controls++;
         boolean hasConfirmation = pending.confirmations > 0;
-        var previousControl = pending.control;
-        var decision = new CompletableFuture<CancelDecision>();
-        pending.control = decision;
-        previousControl.whenCompleteAsync((ignored, failure) -> {
+        var decision = pending.control.handleAsync((ignored, failure) -> {
             try {
                 CancelDecision result = decideCancellation(owner, pending, position, hasConfirmation);
                 if (result != null && result.analysis() != null) {
                     cancelNotices.execute(() -> notifyCancellation(owner, result, false));
                 }
-                decision.complete(result);
+                return result;
             } catch (Exception ex) {
                 recordConsumeError();
-                decision.complete(null);
+                return null;
+            } finally {
+                synchronized (pendingByOwner) {
+                    pendingCancelDecisions--;
+                }
             }
         }, updates);
+        pending.control = decision;
         // Decide early, but clear the dialog at the command's place in the owner's FIFO.
         var next = pending.tail.handle((ignored, failure) -> null)
                 .thenAcceptBothAsync(decision, (ignored, result) -> {
@@ -312,7 +319,9 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
 
     private void finishCancellation(long owner, CancelDecision decision) {
         boolean cleared = aiFlow != null && aiFlow.clearCancelledFlow(owner);
-        commandHandler.resetCancelledSession(owner);
+        if (decision.export() != null && decision.export().result().accepted()) {
+            commandHandler.resetCancelledSession(owner);
+        }
         if (decision.analysis() == null) {
             cancelNotices.execute(() -> notifyCancellation(owner, decision, cleared));
         }
@@ -361,7 +370,7 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
         synchronized (pendingByOwner) {
             var pending = pendingByOwner.get(owner);
             if (cancel) {
-                pendingCancels--;
+                pendingCancelContinuations--;
                 pending.controls--;
                 if (position == pending.sequence) {
                     pending.lastWasCancel = false;
