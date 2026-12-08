@@ -140,3 +140,7 @@ curl http://localhost:8080/actuator/health
 curl http://localhost:8080/actuator/health/liveness
 # {"status":"UP"}
 ```
+
+### Внутренний снимок для ИИ-анализа
+
+`POST /api/internal/ai/exports` — служебный вызов Python-воркера после успешной доставки ручного экспорта. Заголовки `X-API-Key`, `X-Export-Owner` и `Content-Type: application/octet-stream` обязательны. Тело — очищенный UTF-8 текст до 2 МиБ. Ответ содержит только непрозрачный `id` и локализованную подпись для кнопки. Маршрутов чтения текста и управления ключами через HTTP нет. Отключение, отказ или таймаут этого вызова не меняют результат доставки.

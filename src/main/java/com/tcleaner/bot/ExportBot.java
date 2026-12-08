@@ -62,6 +62,10 @@ public class ExportBot implements SpringLongPollingBot, LongPollingSingleThreadU
     private final BotSecurityGate securityGate;
     private final ExportBotCommandHandler commandHandler;
     private final ExportBotCallbackHandler callbackHandler;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private BotAiFlow aiFlow;
+    @Value("${dashboard.auth.admin.telegram-id:0}")
+    private long dashboardAdmin;
 
     public ExportBot(
             @Value("${telegram.bot.token}") String botToken,
@@ -109,7 +113,10 @@ public class ExportBot implements SpringLongPollingBot, LongPollingSingleThreadU
         for (BotLanguage lang : BotLanguage.allActive()) {
             messenger.setMyCommands(buildCommands(lang), lang.getTelegramApiCode());
         }
-        messenger.setChatMenuButton(miniAppUrl, "Dashboard");
+        messenger.resetChatMenuButton();
+        if (dashboardAdmin > 0) {
+            messenger.setAdminChatMenuButton(dashboardAdmin, miniAppUrl);
+        }
     }
 
     private List<BotCommand> buildCommands(BotLanguage lang) {
@@ -133,15 +140,32 @@ public class ExportBot implements SpringLongPollingBot, LongPollingSingleThreadU
     @Override
     public void consume(Update update) {
         long userId = extractUserId(update);
-        if (userId > 0 && (securityGate.isBlocked(userId) || securityGate.isFlooded(userId))) {
+        if (userId > 0 && (securityGate.isBlocked(userId) || isRateLimited(update, userId))) {
             return;
         }
         try {
             processUpdate(update);
         } catch (Exception ex) {
             consumeErrorsCounter.increment();
-            log.error("Update processing fail: {}", ex.getMessage(), ex);
+            log.error("Telegram update processing failed");
         }
+    }
+
+    private boolean isRateLimited(Update update, long owner) {
+        if (aiFlow != null && update.hasCallbackQuery()
+                && BotAiFlow.isAiCallback(update.getCallbackQuery().getData())) {
+            return securityGate.isAiFlooded(owner);
+        }
+        if (aiFlow != null && update.hasMessage()) {
+            Message message = update.getMessage();
+            if (message.hasText() && message.getText().strip().startsWith("/cancel") && aiFlow.canCancel(owner)) {
+                return false;
+            }
+            if (aiFlow.isInteractive(owner)) {
+                return securityGate.isAiFlooded(owner);
+            }
+        }
+        return securityGate.isFlooded(owner);
     }
 
     private static long extractUserId(Update update) {
@@ -162,7 +186,9 @@ public class ExportBot implements SpringLongPollingBot, LongPollingSingleThreadU
                 return;
             }
             publishBotUserSeen(callback.getFrom());
-            callbackHandler.handleCallbackSafe(callback);
+            if (aiFlow == null || !aiFlow.callback(callback, (Message) callback.getMessage())) {
+                callbackHandler.handleCallbackSafe(callback);
+            }
             return;
         }
 
@@ -177,6 +203,19 @@ public class ExportBot implements SpringLongPollingBot, LongPollingSingleThreadU
 
         publishBotUserSeen(message.getFrom());
 
+        if (message.getFrom() == null) {
+            return;
+        }
+        if (aiFlow != null && message.hasText() && message.getText().strip().startsWith("/cancel")) {
+            long owner = message.getFrom().getId();
+            if (aiFlow.cancelMessage(owner)) {
+                commandHandler.handleCancel(message.getChatId(), owner, true);
+                return;
+            }
+        }
+        if (aiFlow != null && aiFlow.message(message)) {
+            return;
+        }
         if (message.hasText()) {
             commandHandler.handleMessageText(
                     message.getChatId(), message.getFrom().getId(), message.getText().trim());

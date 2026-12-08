@@ -215,6 +215,7 @@ class SendResponsePayload(BaseModel):
     keywords: Optional[str] = Field(None, description="Keywords filter")
     exclude_keywords: Optional[str] = Field(None, description="Exclude keywords filter")
     subscription_id: Optional[int] = Field(None, description="Subscription ID for lifecycle feedback")
+    source: Optional[Literal["bot", "api", "subscription"]] = None
 
 class ExportResponse(BaseModel):
 

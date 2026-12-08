@@ -21,6 +21,8 @@ import org.telegram.telegrambots.meta.exceptions.TelegramApiRequestException;
 import org.telegram.telegrambots.meta.generics.TelegramClient;
 import org.telegram.telegrambots.meta.api.methods.menubutton.SetChatMenuButton;
 import org.telegram.telegrambots.meta.api.objects.menubutton.MenuButtonWebApp;
+import org.telegram.telegrambots.meta.api.objects.menubutton.MenuButtonCommands;
+import org.telegram.telegrambots.meta.api.methods.updatingmessages.DeleteMessage;
 import org.telegram.telegrambots.meta.api.objects.webapp.WebAppInfo;
 
 import java.io.Serializable;
@@ -251,14 +253,30 @@ public class BotMessenger {
         }
     }
 
-    public void setChatMenuButton(String url, String title) {
-        Boolean ok = executeQuietly(
-                SetChatMenuButton.builder()
-                        .menuButton(new MenuButtonWebApp(title, new WebAppInfo(url)))
-                        .build(),
-                "Не удалось установить кнопку меню", true);
-        if (Boolean.TRUE.equals(ok)) {
-            log.info("Кнопка меню установлена: {}", url);
+    public void resetChatMenuButton() {
+        executeQuietly(SetChatMenuButton.builder().menuButton(new MenuButtonCommands()).build(),
+                "Could not reset Telegram menu", true);
+    }
+
+    public void setAdminChatMenuButton(long chatId, String url) {
+        executeQuietly(SetChatMenuButton.builder().chatId(chatId)
+                        .menuButton(new MenuButtonWebApp("Dashboard", new WebAppInfo(url))).build(),
+                "Could not set admin menu", true);
+    }
+
+    public void deleteSensitiveMessage(long chatId, int messageId) {
+        try {
+            telegramClient.execute(DeleteMessage.builder().chatId(String.valueOf(chatId)).messageId(messageId).build());
+        } catch (TelegramApiException | RuntimeException ex) {
+            log.warn("Could not remove a sensitive Telegram message");
+        }
+    }
+
+    public void sendSensitive(long chatId, String text, InlineKeyboardMarkup keyboard) {
+        try {
+            telegramClient.execute(buildMessage(chatId, text).disableWebPagePreview(true).replyMarkup(keyboard).build());
+        } catch (TelegramApiException | RuntimeException ex) {
+            log.warn("Could not send an AI bot message");
         }
     }
 }
