@@ -167,6 +167,9 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
 
     private void enqueueUpdate(Update update) {
         long owner = extractUserId(update);
+        if (cancelActiveAnalysis(update, owner)) {
+            return;
+        }
         PendingUpdates pending;
         CompletableFuture<Void> next;
         synchronized (pendingByOwner) {
@@ -194,6 +197,20 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
             pendingUpdates++;
         }
         next.whenComplete((ignored, failure) -> finishUpdate(owner));
+    }
+
+    private boolean cancelActiveAnalysis(Update update, long owner) {
+        if (aiFlow == null || owner <= 0 || !update.hasMessage()) {
+            return false;
+        }
+        Message message = update.getMessage();
+        if (!message.hasText() || message.getChat() == null || !"private".equals(message.getChat().getType())
+                || !Long.valueOf(owner).equals(message.getChatId())) {
+            return false;
+        }
+        String command = message.getText().strip().split("\\s+", 2)[0];
+        return command.matches("/cancel(?:@[a-zA-Z0-9_]+)?") && !securityGate.isBlocked(owner)
+                && aiFlow.cancelActiveAnalysis(owner, () -> commandHandler.handleCancel(owner, owner, true));
     }
 
     private void finishUpdate(long owner) {

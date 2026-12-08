@@ -178,6 +178,70 @@ class BotAiFlowTest {
         assertThat(vault.export(OWNER, export)).isEqualTo(bytes(data));
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void pollingCancellationStopsProviderCallsEvenWhenTheQueueIsFull(boolean globalLimit) throws Exception {
+        vault.save(OWNER, "openai", bytes(FAKE), true);
+        callback(OWNER, "ai:export:" + register(EXPORT.repeat(1_200)));
+        callback(OWNER, lastButton("ai:summary:"));
+        var providerStarted = new CountDownLatch(1);
+        var releaseProvider = new CountDownLatch(1);
+        when(adapter.generate(any(), any(), anyString(), anyString())).thenAnswer(call -> {
+            providerStarted.countDown();
+            assertThat(releaseProvider.await(10, TimeUnit.SECONDS)).isTrue();
+            return "A response [L1]";
+        });
+        callback(OWNER, lastButton("ai:send:"));
+        assertThat(providerStarted.await(5, TimeUnit.SECONDS)).isTrue();
+        var blocked = new CountDownLatch(1);
+        var releaseUpdates = new CountDownLatch(1);
+        org.mockito.Mockito.doAnswer(call -> {
+            blocked.countDown();
+            assertThat(releaseUpdates.await(10, TimeUnit.SECONDS)).isTrue();
+            return null;
+        }).when(messenger).answerCallback("held");
+        var bot = new ExportBot("synthetic", "https://example.test/mini-app", messenger,
+                mock(BotI18n.class), mock(org.springframework.beans.factory.ObjectProvider.class),
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry(), mock(BotSecurityGate.class),
+                mock(ExportBotCommandHandler.class), mock(ExportBotCallbackHandler.class));
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", flow);
+        var batch = new java.util.ArrayList<org.telegram.telegrambots.meta.api.objects.Update>();
+        int limit = globalLimit ? 256 : 16;
+        for (int i = 0; i < limit; i++) {
+            long owner = globalLimit ? 1000L + i : OWNER;
+            var query = new CallbackQuery();
+            query.setId("held");
+            query.setData("ai:large");
+            Message source = message(owner, null);
+            var chat = new org.telegram.telegrambots.meta.api.objects.chat.Chat(owner, "private");
+            when(source.getChat()).thenReturn(chat);
+            query.setFrom(source.getFrom());
+            query.setMessage(source);
+            var update = new org.telegram.telegrambots.meta.api.objects.Update();
+            update.setCallbackQuery(query);
+            batch.add(update);
+        }
+        try {
+            bot.consume(batch);
+            assertThat(blocked.await(5, TimeUnit.SECONDS)).isTrue();
+            var cancel = new org.telegram.telegrambots.meta.api.objects.Update();
+            Message command = message(OWNER, "/cancel");
+            when(command.getChat()).thenReturn(new org.telegram.telegrambots.meta.api.objects.chat.Chat(OWNER, "private"));
+            cancel.setMessage(command);
+            bot.consume(List.of(cancel));
+            verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                    org.mockito.ArgumentMatchers.startsWith("Stopped remaining analysis"), isNull());
+            releaseProvider.countDown();
+            org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(5))
+                    .until(() -> !flow.canCancel(OWNER));
+            verify(adapter).generate(any(), any(), anyString(), anyString());
+        } finally {
+            releaseProvider.countDown();
+            releaseUpdates.countDown();
+            bot.shutdownUpdates();
+        }
+    }
+
     @Test
     void dataCannotBeSwappedBetweenOwnersAndVaultFailsClosedWithoutMaster() {
         vault.save(OWNER, "openai", bytes(FAKE), true);

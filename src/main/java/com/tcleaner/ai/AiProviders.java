@@ -41,6 +41,11 @@ public class AiProviders {
             super(error.name());
             this.error = error;
         }
+        private Failure(Error error, int status, String code) {
+            super(error.name() + " (HTTP " + status + ", Z.ai code " + code + ")");
+            this.error = error;
+        }
+
         public Error error() {
             return error;
         }
@@ -316,7 +321,8 @@ public class AiProviders {
                     throw new Failure(Error.AUTH);
                 }
                 if (code == 402 || code == 429) {
-                    throw new Failure(Error.QUOTA);
+                    throw "zai".equals(id) ? new Failure(Error.QUOTA, code, zaiErrorCode(response.body()))
+                            : new Failure(Error.QUOTA);
                 }
                 if (code == 404) {
                     throw new Failure(Error.MODEL);
@@ -338,6 +344,16 @@ public class AiProviders {
             } catch (Exception ex) {
                 throw new Failure(Error.NETWORK);
             }
+        }
+    }
+
+    private String zaiErrorCode(byte[] response) {
+        try {
+            var body = json.readTree(response);
+            String code = body == null ? "" : body.at("/error/code").asText("");
+            return code.matches("[0-9]{4}") ? code : "unknown";
+        } catch (java.io.IOException ex) {
+            return "unknown";
         }
     }
 

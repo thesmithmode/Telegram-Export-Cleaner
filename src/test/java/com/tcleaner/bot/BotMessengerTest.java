@@ -44,7 +44,7 @@ class BotMessengerTest {
     private BotMessenger botMessenger;
 
     private void setupMessenger() {
-        botMessenger = new BotMessenger(mockTelegramClient);
+        botMessenger = new BotMessenger(mockTelegramClient, "synthetic");
     }
 
     @SuppressWarnings("unchecked")
