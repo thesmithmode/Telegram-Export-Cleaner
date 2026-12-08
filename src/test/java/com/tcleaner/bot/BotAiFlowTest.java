@@ -154,7 +154,7 @@ class BotAiFlowTest {
         callback(OWNER, "ai:export:" + export);
         flow.message(message(OWNER, "What happened?"));
         String confirm = lastButton("ai:send:");
-        assertThat(flow.cancelMessage(OWNER)).isTrue();
+        assertThat(cancelFlow(flow, OWNER)).isTrue();
         callback(OWNER, confirm);
         verify(adapter, never()).generate(any(), any(), anyString(), anyString());
         callback(OWNER, "ai:export:" + export);
@@ -170,7 +170,7 @@ class BotAiFlowTest {
         });
         callback(OWNER, lastButton("ai:send:"));
         assertThat(started.await(2, TimeUnit.SECONDS)).isTrue();
-        assertThat(flow.cancelMessage(OWNER)).isTrue();
+        assertThat(cancelFlow(flow, OWNER)).isTrue();
         finish.countDown();
         verify(messenger, org.mockito.Mockito.after(300).never()).sendSensitive(eq(OWNER),
                 org.mockito.ArgumentMatchers.contains("Never deliver"), isNull());
@@ -242,11 +242,172 @@ class BotAiFlowTest {
         }
     }
 
-    @Test
-    void cancellationWithoutAnActiveAnalysisLeavesOtherCommandsToTheBot() {
-        Runnable followUp = mock(Runnable.class);
-        assertThat(flow.cancelActiveAnalysis(OWNER, followUp)).isFalse();
-        verify(followUp, never()).run();
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void pollingCancelsAnAcceptedConfirmationBeforeItCanRegisterAJob(boolean globalLimit) throws Exception {
+        vault.save(OWNER, "openai", bytes(FAKE), true);
+        String export = register(EXPORT);
+        callback(OWNER, "ai:export:" + export);
+        callback(OWNER, lastButton("ai:summary:"));
+        String confirmation = lastButton("ai:send:");
+        var held = new CountDownLatch(1);
+        var releaseOwner = new CountDownLatch(1);
+        var drained = new CountDownLatch(1);
+        var releaseOthers = new CountDownLatch(1);
+        org.mockito.Mockito.doAnswer(call -> {
+            held.countDown();
+            assertThat(releaseOwner.await(8, TimeUnit.SECONDS)).isTrue();
+            return null;
+        }).when(messenger).answerCallback("hold owner");
+        org.mockito.Mockito.doAnswer(call -> {
+            drained.countDown();
+            return null;
+        }).when(messenger).answerCallback("last");
+        org.mockito.Mockito.doAnswer(call -> {
+            assertThat(releaseOthers.await(10, TimeUnit.SECONDS)).isTrue();
+            return null;
+        }).when(messenger).answerCallback("hold another owner");
+        var bot = pollingBot(mock(BotSecurityGate.class), mock(ExportBotCommandHandler.class));
+        var batch = new java.util.ArrayList<org.telegram.telegrambots.meta.api.objects.Update>();
+        batch.add(pollingCallback(OWNER, "hold owner", "ai:large"));
+        batch.add(pollingCallback(OWNER, "confirm", confirmation));
+        int limit = globalLimit ? 256 : 16;
+        for (int i = 2; i < limit; i++) {
+            long owner = globalLimit && i < limit - 1 ? 1000L + i : OWNER;
+            batch.add(pollingCallback(owner, i == limit - 1 ? "last" : owner == OWNER ? "filler" : "hold another owner", "ai:large"));
+        }
+        batch.add(pollingMessage(OWNER, "/cancel"));
+        when(adapter.generate(any(), any(), anyString(), anyString())).thenReturn("Fresh answer [L1]");
+        try {
+            bot.consume(batch);
+            assertThat(held.await(5, TimeUnit.SECONDS)).isTrue();
+            releaseOwner.countDown();
+            assertThat(drained.await(5, TimeUnit.SECONDS)).isTrue();
+            verify(adapter, org.mockito.Mockito.after(500).never()).generate(any(), any(), anyString(), anyString());
+
+            releaseOthers.countDown();
+            bot.consume(List.of(pollingCallback(OWNER, "new export", "ai:export:" + export),
+                    pollingMessage(OWNER, "Focus on the new question")));
+            org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(3))
+                    .until(() -> !lastButton("ai:send:").equals(confirmation));
+            bot.consume(List.of(pollingCallback(OWNER, "new confirm", lastButton("ai:send:"))));
+            verify(adapter, timeout(3000)).generate(any(), any(), eq("Focus on the new question"), anyString());
+        } finally {
+            releaseOwner.countDown();
+            releaseOthers.countDown();
+            bot.shutdownUpdates();
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void pollingFinalizesTheSelectedExportIndependentlyOfNotifications(boolean saturated) throws Exception {
+        vault.save(OWNER, "openai", bytes(FAKE), true);
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:summary:"));
+        var analyzing = new CountDownLatch(1);
+        var releaseProvider = new CountDownLatch(1);
+        var notifying = new CountDownLatch(1);
+        var releaseNotice = new CountDownLatch(1);
+        var oldExportNotice = new CountDownLatch(1);
+        var fillerStarted = new CountDownLatch(2);
+        var fillersSubmitted = new CountDownLatch(18);
+        when(adapter.generate(any(), any(), anyString(), anyString())).thenAnswer(call -> {
+            analyzing.countDown();
+            assertThat(releaseProvider.await(10, TimeUnit.SECONDS)).isTrue();
+            return "Answer [L1]";
+        });
+        org.mockito.Mockito.doAnswer(call -> {
+            notifying.countDown();
+            assertThat(releaseNotice.await(10, TimeUnit.SECONDS)).isTrue();
+            return null;
+        }).when(messenger).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("Stopped remaining analysis"), isNull());
+        org.mockito.Mockito.doAnswer(call -> {
+            fillerStarted.countDown();
+            assertThat(releaseNotice.await(10, TimeUnit.SECONDS)).isTrue();
+            return null;
+        }).when(messenger).send(org.mockito.ArgumentMatchers.longThat(owner -> owner >= 1000), isNull());
+        org.mockito.Mockito.doAnswer(call -> {
+            fillersSubmitted.countDown();
+            return null;
+        }).when(messenger).answerCallback("after filler");
+        org.mockito.Mockito.doAnswer(call -> {
+            oldExportNotice.countDown();
+            call.getArgument(1, Runnable.class).run();
+            return null;
+        }).when(messenger).withTaskMessageLock(eq("old-export"), any());
+        var producer = mock(ExportJobProducer.class);
+        var active = new java.util.concurrent.atomic.AtomicReference<>("old-export");
+        when(producer.currentExportReservation(OWNER)).thenAnswer(call -> active.get());
+        var requested = new ExportJobProducer.CancelRequestResult(ExportJobProducer.CancelStatus.REQUESTED, false);
+        when(producer.requestCancelIfCurrent(eq(OWNER), anyString())).thenReturn(requested);
+        var sessions = new BotSessionRegistry();
+        var handler = new ExportBotCommandHandler(producer, messenger, mock(BotI18n.class), mock(BotKeyboards.class),
+                sessions, mock(BotUserUpserter.class), mock(QueueDisplayBuilder.class));
+        var bot = pollingBot(mock(BotSecurityGate.class), handler);
+        try {
+            if (saturated) {
+                for (long owner = 1000; owner < 1018; owner++) {
+                    bot.consume(List.of(pollingMessage(owner, "/cancel"), pollingCallback(owner, "after filler", "ai:large")));
+                }
+                assertThat(fillerStarted.await(5, TimeUnit.SECONDS)).isTrue();
+                assertThat(fillersSubmitted.await(5, TimeUnit.SECONDS)).isTrue();
+            }
+            callback(OWNER, lastButton("ai:send:"));
+            assertThat(analyzing.await(5, TimeUnit.SECONDS)).isTrue();
+            bot.consume(List.of(pollingMessage(OWNER, "/cancel")));
+            verify(producer, timeout(2000)).completeCancelRequest(eq(OWNER), eq("old-export"), eq(requested), eq(false));
+            if (!saturated) {
+                assertThat(notifying.await(5, TimeUnit.SECONDS)).isTrue();
+            }
+
+            active.set("new-export");
+            bot.consume(List.of(pollingMessage(OWNER, "@after_cancel")));
+            org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(3))
+                    .until(() -> sessions.get(OWNER).getState() == UserSession.State.AWAITING_DATE_CHOICE);
+            releaseNotice.countDown();
+            releaseProvider.countDown();
+            if (!saturated) {
+                assertThat(oldExportNotice.await(5, TimeUnit.SECONDS)).isTrue();
+            }
+            verify(producer, never()).requestCancelIfCurrent(OWNER, "new-export");
+            assertThat(sessions.get(OWNER).getState()).isEqualTo(UserSession.State.AWAITING_DATE_CHOICE);
+        } finally {
+            releaseNotice.countDown();
+            releaseProvider.countDown();
+            bot.shutdownUpdates();
+        }
+    }
+
+    private ExportBot pollingBot(BotSecurityGate securityGate, ExportBotCommandHandler handler) {
+        var bot = new ExportBot("synthetic", "https://example.test/mini-app", messenger,
+                mock(BotI18n.class), mock(org.springframework.beans.factory.ObjectProvider.class),
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry(), securityGate,
+                handler, mock(ExportBotCallbackHandler.class));
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", flow);
+        return bot;
+    }
+
+    private static org.telegram.telegrambots.meta.api.objects.Update pollingMessage(long owner, String text) {
+        var update = new org.telegram.telegrambots.meta.api.objects.Update();
+        Message source = message(owner, text);
+        when(source.getChat()).thenReturn(new org.telegram.telegrambots.meta.api.objects.chat.Chat(owner, "private"));
+        update.setMessage(source);
+        return update;
+    }
+
+    private static org.telegram.telegrambots.meta.api.objects.Update pollingCallback(long owner, String id, String data) {
+        var update = pollingMessage(owner, null);
+        Message source = update.getMessage();
+        update.setMessage(null);
+        var query = new CallbackQuery();
+        query.setId(id);
+        query.setData(data);
+        query.setFrom(source.getFrom());
+        query.setMessage(source);
+        update.setCallbackQuery(query);
+        return update;
     }
 
     @Test
@@ -445,7 +606,7 @@ class BotAiFlowTest {
         try {
             callbackForDocument(OWNER, action, "held");
             assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
-            assertThat(flow.cancelMessage(OWNER)).isTrue();
+            assertThat(cancelFlow(flow, OWNER)).isTrue();
             callbackForDocument(OWNER, action, "held");
             openOfferedDocument(OTHER, "other");
             assertThat(otherStarted.await(3, TimeUnit.SECONDS)).isTrue();
@@ -582,7 +743,7 @@ class BotAiFlowTest {
         callback(OWNER, "ai:add");
         assertThat(flow.message(message(OWNER, FAKE))).isTrue();
         assertThat(started.await(2, TimeUnit.SECONDS)).isTrue();
-        assertThat(flow.cancelMessage(OWNER)).isTrue();
+        assertThat(cancelFlow(flow, OWNER)).isTrue();
         release.countDown();
         verify(messenger, org.mockito.Mockito.after(300).never()).sendSensitive(eq(OWNER),
                 org.mockito.ArgumentMatchers.startsWith("API key saved"), isNull());
@@ -628,7 +789,7 @@ class BotAiFlowTest {
         callback(OWNER, "ai:export:not-an-export-id");
         callback(OWNER, "ai:large");
         assertThat(vault.credentials(OWNER)).isEmpty();
-        assertThat(flow.cancelMessage(OWNER)).isFalse();
+        assertThat(cancelFlow(flow, OWNER)).isFalse();
         var query = mock(CallbackQuery.class);
         assertThat(flow.callback(query, message(OWNER, null))).isFalse();
         when(query.getData()).thenReturn("ai:add");
@@ -804,14 +965,18 @@ class BotAiFlowTest {
             return null;
         }).when(messenger).sendSensitive(eq(OWNER),
                 org.mockito.ArgumentMatchers.startsWith("aaaa"), isNull());
+        var bot = pollingBot(mock(BotSecurityGate.class), mock(ExportBotCommandHandler.class));
         try {
             callback(OWNER, "ai:export:" + register(EXPORT));
             callback(OWNER, lastButton("ai:summary:"));
             callback(OWNER, lastButton("ai:send:"));
             assertThat(firstPart.await(5, TimeUnit.SECONDS)).isTrue();
-            assertThat(flow.cancelMessage(OWNER)).isTrue();
+            bot.consume(List.of(pollingMessage(OWNER, "/cancel")));
+            verify(messenger, timeout(3000)).sendSensitive(eq(OWNER),
+                    org.mockito.ArgumentMatchers.startsWith("Stopped remaining analysis"), isNull());
         } finally {
             cancelled.countDown();
+            bot.shutdownUpdates();
         }
         assertThat(delivered.await(5, TimeUnit.SECONDS)).isTrue();
         org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(5))
@@ -859,7 +1024,7 @@ class BotAiFlowTest {
             verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("queue is busy"),
                     isNull());
 
-            assertThat(flow.cancelMessage(109)).isTrue();
+            assertThat(cancelFlow(flow, 109)).isTrue();
             callback(OWNER, confirmation);
             verify(messenger).sendSensitive(eq(OWNER),
                     org.mockito.ArgumentMatchers.startsWith("Analysis queued"), isNull());
@@ -939,7 +1104,7 @@ class BotAiFlowTest {
             verify(messenger).sendSensitive(eq(OTHER), org.mockito.ArgumentMatchers.contains("queue is busy"),
                     isNull());
             for (long user = 100; user < 110; user++) {
-                assertThat(flow.cancelMessage(user)).isTrue();
+                assertThat(cancelFlow(flow, user)).isTrue();
             }
         } finally {
             release.countDown();
@@ -997,7 +1162,7 @@ class BotAiFlowTest {
             var first = pool.submit(() -> callback(OWNER, "ai:add"));
             try {
                 assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
-                assertThat(pool.submit(() -> flow.cancelMessage(OTHER)).get(3, TimeUnit.SECONDS)).isTrue();
+                assertThat(pool.submit(() -> cancelFlow(flow, OTHER)).get(3, TimeUnit.SECONDS)).isTrue();
             } finally {
                 release.countDown();
             }
@@ -1017,7 +1182,7 @@ class BotAiFlowTest {
         assertThat(flow.message(message(OWNER, "https://t.me/fixture"))).isFalse();
         assertThat(flow.message(message(OWNER, "release_notes_december_2026"))).isFalse();
         verify(messenger, never()).deleteSensitiveMessage(anyLong(), org.mockito.ArgumentMatchers.anyInt());
-        assertThat(flow.cancelMessage(OWNER)).isFalse();
+        assertThat(cancelFlow(flow, OWNER)).isFalse();
     }
 
     @org.junit.jupiter.params.ParameterizedTest
@@ -1062,6 +1227,14 @@ class BotAiFlowTest {
         assertThat(standard).containsEntry("label", "KI-Analyse starten");
         assertThat(standard.get("callback")).startsWith("ai:offer:");
         assertThat(large).containsEntry("label", "KI-Analyse starten").containsEntry("callback", "ai:large");
+    }
+
+    private static boolean cancelFlow(BotAiFlow flow, long owner) {
+        var analysis = flow.stopAnalysis(owner);
+        flow.invalidateCurrentFlow(owner);
+        boolean cleared = flow.clearCancelledFlow(owner);
+        flow.notifyCancellation(owner, analysis, cleared);
+        return analysis != null || cleared;
     }
 
     private String register(String content) {
@@ -1159,7 +1332,7 @@ class BotAiFlowTest {
                     org.mockito.ArgumentMatchers.contains("input USD 0, output USD 0"), any());
             callback(OWNER, lastButton("ai:probe:"));
             assertThat(started.await(2, TimeUnit.SECONDS)).isTrue();
-            assertThat(flow.cancelMessage(OWNER)).isTrue();
+            assertThat(cancelFlow(flow, OWNER)).isTrue();
             release.countDown();
             verify(messenger, org.mockito.Mockito.after(300).never()).sendSensitive(eq(OWNER),
                     org.mockito.ArgumentMatchers.startsWith("API key saved"), isNull());
