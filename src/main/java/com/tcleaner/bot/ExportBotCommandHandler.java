@@ -15,6 +15,8 @@ import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKe
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKeyboardRow;
 
 import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Locale;
@@ -103,6 +105,11 @@ public class ExportBotCommandHandler {
     }
 
     void startExport(long chatId, long userId, int editMessageId, BotWorkAdmission admission) {
+        startExport(chatId, userId, editMessageId, admission, null);
+    }
+
+    private void startExport(long chatId, long userId, int editMessageId, BotWorkAdmission admission,
+                             String periodPreset) {
         BotLanguage lang = resolveLanguage(userId);
         UserSession session = getSession(userId);
 
@@ -121,8 +128,11 @@ public class ExportBotCommandHandler {
         String taskId;
         String cancelButtonText = i18n.msg(lang, "bot.button.cancel_export");
         try {
-            taskId = admission.start(() -> jobProducer.enqueue(userId, chatId, targetIdentifier,
-                    session.getTopicId(), session.getFromDate(), session.getToDate(), cancelButtonText));
+            taskId = admission.start(() -> periodPreset == null
+                    ? jobProducer.enqueue(userId, chatId, targetIdentifier,
+                            session.getTopicId(), session.getFromDate(), session.getToDate(), cancelButtonText)
+                    : jobProducer.enqueue(userId, chatId, targetIdentifier, session.getTopicId(),
+                            session.getFromDate(), session.getToDate(), null, null, cancelButtonText, periodPreset));
             if (taskId == null) {
                 return;
             }
@@ -180,10 +190,12 @@ public class ExportBotCommandHandler {
 
     void startQuickRangeExport(long chatId, long userId, int messageId, int days, BotWorkAdmission admission) {
         UserSession session = getSession(userId);
-        LocalDate from = LocalDate.now().minusDays(days - 1L);
-        session.setFromDate(from.atStartOfDay().format(DateTimeFormatter.ISO_LOCAL_DATE_TIME));
-        session.setToDate(null);
-        startExport(chatId, userId, messageId, admission);
+        LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC).withNano(0);
+        LocalDateTime from = days == 1 ? now.minusHours(24)
+                : now.toLocalDate().minusDays(days - 1L).atStartOfDay();
+        session.setFromDate(from.format(DateTimeFormatter.ISO_LOCAL_DATE_TIME));
+        session.setToDate(now.format(DateTimeFormatter.ISO_LOCAL_DATE_TIME));
+        startExport(chatId, userId, messageId, admission, days == 1 ? "24h" : days + "d");
     }
 
     public boolean checkActiveExportAndNotify(long chatId, long userId, BotLanguage lang) {

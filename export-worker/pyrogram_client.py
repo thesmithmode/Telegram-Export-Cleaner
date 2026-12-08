@@ -608,6 +608,28 @@ class TelegramClient:
             logger.warning(f"Could not get message count for chat {chat_id}: {e}")
             return None
 
+    async def no_history_outside(self, chat_id, topic_id, start, end) -> bool:
+        """Check the history boundaries without scanning or using estimated counts."""
+        peer = await self.client.resolve_peer(chat_id)
+
+        async def sample(offset_date):
+            args = dict(peer=peer, offset_id=0, offset_date=offset_date, add_offset=0,
+                        limit=1, max_id=0, min_id=0, hash=0)
+            request = (functions.messages.GetHistory(**args) if topic_id is None
+                       else functions.messages.GetReplies(msg_id=topic_id, **args))
+            result = await self.client.invoke(request, retries=0, sleep_threshold=-1)
+            return result.messages
+
+        if start is not None and await sample(int(start.timestamp())):
+            return False
+        if end is not None:
+            newest = await sample(0)
+            if newest:
+                date = getattr(newest[0], "date", None)
+                if date is None or date > int(end.timestamp()):
+                    return False
+        return True
+
     async def get_date_range_count(
         self,
         chat_id: Union[int, str],

@@ -74,6 +74,7 @@ configure_httpx_logging()
 class JavaBotClient:
 
     def __init__(self, timeout: int = 3600, max_retries: int = 3):
+        self.delivery_receipt = None
         self.base_url = settings.JAVA_API_BASE_URL.rstrip("/")
         self.timeout = timeout
         self.max_retries = max_retries
@@ -192,6 +193,8 @@ class JavaBotClient:
                     payload.from_date,
                     payload.to_date,
                     payload.chat_username,
+                    period_preset=payload.period_preset,
+                    complete_history=payload.complete_history,
                 )
                 sent = await self._deliver_export(payload, cleaned_path, filename)
                 if not sent:
@@ -244,6 +247,8 @@ class JavaBotClient:
                         payload.from_date,
                         payload.to_date,
                         payload.chat_username,
+                        period_preset=payload.period_preset,
+                        complete_history=payload.complete_history,
                     )
                     sent = await self._deliver_export(payload, artifact_path, filename)
                     if not sent:
@@ -328,6 +333,8 @@ class JavaBotClient:
                     payload.from_date,
                     payload.to_date,
                     payload.chat_username,
+                    period_preset=payload.period_preset,
+                    complete_history=payload.complete_history,
                 )
                 upload_started = time.monotonic()
                 sent = await self._deliver_export(payload, cleaned_path, filename)
@@ -861,11 +868,22 @@ class JavaBotClient:
         name = re.sub(r'[^\w\s\-.]', '', name)
         return re.sub(r'\s+', '_', name.strip())[:80] or "export"
 
-    def _build_filename(self, title, f_date, t_date, username=None) -> str:
+    @staticmethod
+    def _build_filename(title, f_date, t_date, username=None, *,
+                        period_preset=None, complete_history=None) -> str:
         base_source = username or title or "export"
-        base = self._sanitize_filename(base_source)
-        if f_date and t_date: return f"{base}_{f_date[:10]}_{t_date[:10]}.txt"
-        return f"{base}_all.txt"
+        base = JavaBotClient._sanitize_filename(base_source)
+        if complete_history is True:
+            return f"{base}_all.txt"
+        if period_preset:
+            return f"{base}_{period_preset}.txt"
+        if f_date and t_date:
+            return f"{base}_{f_date[:10]}_{t_date[:10]}.txt"
+        if f_date:
+            return f"{base}_from_{f_date[:10]}.txt"
+        if t_date:
+            return f"{base}_to_{t_date[:10]}.txt"
+        return f"{base}_{'history' if complete_history is False else 'all'}.txt"
 
     async def _deliver_export(self, payload, file_path, filename) -> bool:
         owner = payload.user_id
@@ -876,15 +894,26 @@ class JavaBotClient:
             and payload.subscription_id is None
             and owner is not None and owner > 0 and owner == payload.user_chat_id
         )
+        labels = {"24h": "24 часа", "3d": "3 дня", "7d": "7 дней", "30d": "30 дней"}
+        caption = None
+        if getattr(payload, "period_preset", None):
+            caption = f"Экспорт за {labels[payload.period_preset]}"
+            if payload.from_date and payload.to_date:
+                caption += f" ({payload.from_date[:10]} — {payload.to_date[:10]} UTC)"
+            if payload.complete_history:
+                caption += ". В файл вошла вся доступная история."
+        options = {"preserve_links": True} if preserve_links else {}
+        if caption:
+            options["export_caption"] = caption
         if not ai_requested:
             return await self._send_file_path_to_user(
                 payload.user_chat_id, payload.task_id, file_path, filename=filename,
-                **({"preserve_links": True} if preserve_links else {}),
+                **options,
             )
         sent_messages: list[int] = []
         sent = await self._send_file_path_to_user(
             owner, payload.task_id, file_path, filename=filename, sent_messages=sent_messages,
-            **({"preserve_links": True} if preserve_links else {}),
+            **options,
         )
         if sent and sent_messages:
             await self._offer_analysis(owner, sent_messages[-1], file_path)
@@ -924,7 +953,7 @@ class JavaBotClient:
             logger.warning("Optional AI analysis offer was not attached")
 
     async def _send_file_path_to_user(
-        self, chat_id, task_id, file_path, filename, sent_messages=None, preserve_links=False
+        self, chat_id, task_id, file_path, filename, sent_messages=None, preserve_links=False, export_caption=None
     ) -> bool:
         file_size = os.path.getsize(file_path)
         capture = {"sent_messages": sent_messages} if sent_messages is not None else {}
@@ -932,7 +961,7 @@ class JavaBotClient:
         if file_size <= TELEGRAM_MAX_FILE_SIZE_BYTES:
             with open(file_path, "rb") as f:
                 return await self._send_single_file(
-                    chat_id, task_id, f, filename, "✅ Экспорт завершен", **capture
+                    chat_id, task_id, f, filename, export_caption or "✅ Экспорт завершен", **capture
                 )
 
         if preserve_links and not self._has_free_disk_for_write(
@@ -948,7 +977,7 @@ class JavaBotClient:
                 try:
                     with open(part_path, "rb") as f:
                         success = await self._send_single_file(
-                            chat_id, task_id, f, f"part{part_no}_{filename}", f"✅ Часть {part_no}", **capture
+                            chat_id, task_id, f, f"part{part_no}_{filename}", (f"{export_caption} · Часть {part_no}" if export_caption else f"✅ Часть {part_no}"), **capture
                         )
                     if not success:
                         return False
@@ -1091,11 +1120,17 @@ class JavaBotClient:
                 files={"document": (filename, document, "text/plain")},
                 timeout=self._tg_timeout,
             )
-            if response.status_code == 200 and sent_messages is not None:
+            if response.status_code == 200 and (sent_messages is not None or self.delivery_receipt):
                 try:
-                    sent_messages[:] = [int(response.json()["result"]["message_id"])]
+                    message_id = int(response.json()["result"]["message_id"])
                 except (ValueError, KeyError, TypeError):
-                    sent_messages.clear()
+                    if sent_messages is not None:
+                        sent_messages.clear()
+                else:
+                    if sent_messages is not None:
+                        sent_messages[:] = [message_id]
+                    if self.delivery_receipt:
+                        await self.delivery_receipt(task_id, filename, message_id)
             return response.status_code == 200
         except Exception as e:
             logger.error(f"Telegram upload failed: {_safe_err(e)}")
@@ -1338,7 +1373,12 @@ class JavaBotClient:
                     data=data,
                     timeout=self._tg_timeout,
                 )
-                return progress_message_id if resp.status_code == 200 else None
+                if resp.status_code == 200:
+                    return progress_message_id
+                if resp.status_code == 400 and "message is not modified" in resp.text.lower():
+                    return progress_message_id
+                logger.warning("Telegram rejected progress edit for %s (HTTP %s)", task_id, resp.status_code)
+                return None
             else:
                 url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
                 data = {"chat_id": user_chat_id, "text": text}

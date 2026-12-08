@@ -175,6 +175,9 @@ services:
       - TELEGRAM_BOT_USERNAME=${TELEGRAM_BOT_USERNAME}
       # Внутренний API ключ — ApiKeyFilter fail-fast без него.
       - JAVA_API_KEY=${JAVA_API_KEY}
+      - AI_ANALYSIS_ENABLED=${AI_ANALYSIS_ENABLED:-false}
+      - AI_MASTER_KEY=${AI_MASTER_KEY:-}
+      - AI_PREVIOUS_MASTER_KEY=${AI_PREVIOUS_MASTER_KEY:-}
       # Dashboard SQLite
       - DASHBOARD_DB_PATH=${DASHBOARD_DB_PATH:-/data/stats/dashboard.db}
       # Dashboard auth (Telegram Login Widget)
@@ -227,6 +230,7 @@ services:
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
       - JAVA_API_BASE_URL=http://java-bot:8080
       - JAVA_API_KEY=${JAVA_API_KEY}
+      - AI_ANALYSIS_ENABLED=${AI_ANALYSIS_ENABLED:-false}
       - REDIS_HOST=redis
       - REDIS_PORT=6379
       - REDIS_DB=0
