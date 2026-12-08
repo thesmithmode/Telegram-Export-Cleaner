@@ -1434,3 +1434,187 @@ class TestRunCacheAwareExportFallbackCancel:
             "no_cancel_fallback", job.user_id
         )
         w._cleanup_job.assert_awaited_once_with(job)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("start", "end", "full_days", "edges"), [
+    ("2025-01-01T10:00:00", "2025-01-03T11:00:00", ("2025-01-02", "2025-01-02"), 2),
+    ("2025-01-01T00:00:00", "2025-01-03T23:59:59", ("2025-01-01", "2025-01-03"), 0),
+    ("2025-01-01T10:00:00", "2025-01-01T11:00:00", None, 1),
+])
+async def test_quick_range_reuses_whole_days_without_marking_partial_days(start, end, full_days, edges):
+    w = TestExportWithDateCache()._make_worker()
+    w.message_cache.get_missing_date_ranges = AsyncMock(return_value=[])
+    w.message_cache.count_messages_by_date.return_value = 5
+    history_bounds = []
+
+    async def history(**kwargs):
+        history_bounds.append((kwargs["from_date"], kwargs["to_date"]))
+        for msg in ():
+            yield msg
+
+    w.telegram_client.get_chat_history = history
+    job = make_job(from_date=start, to_date=end, period_preset="24h")
+    bounds = w._date_bounds(job)
+    count, stream = await w._run_cache_aware_export(job, None)
+    await stream.aclose()
+    assert count == 5
+    assert len(history_bounds) == edges
+    if history_bounds:
+        assert history_bounds[0][0] == bounds[0]
+        assert history_bounds[-1][1] == bounds[1]
+    if full_days is None:
+        w.message_cache.get_missing_date_ranges.assert_not_awaited()
+    else:
+        w.message_cache.get_missing_date_ranges.assert_awaited_once_with(
+            job.chat_id, *full_days, topic_id=0,
+        )
+    w.message_cache.mark_date_range_checked.assert_not_awaited()
+    assert w.message_cache.count_messages_by_date.await_args.kwargs["exact_bounds"] == bounds
+    assert w._last_export_cache_context is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("changes", "response", "expected"), [
+    ({"limit": 1}, True, False),
+    ({"offset_id": 1}, True, False),
+    ({"keywords": "word"}, True, False),
+    ({"exclude_keywords": "word"}, True, False),
+    ({"source": "subscription"}, True, False),
+    ({}, True, True),
+    ({"period_preset": "24h"}, False, False),
+    ({}, RuntimeError("unavailable"), False),
+])
+async def test_history_label_requires_evidence(changes, response, expected):
+    w = ExportWorker()
+    w.telegram_client = AsyncMock()
+    checker = w.telegram_client.no_history_outside
+    if isinstance(response, Exception):
+        checker.side_effect = response
+    else:
+        checker.return_value = response
+    job = make_job(from_date="2025-01-01", to_date="2025-01-03", **changes)
+    assert await w._covers_history(job) is expected
+    if changes and "period_preset" not in changes:
+        checker.assert_not_awaited()
+    else:
+        start, end = w._date_bounds(job)
+        assert end.hour == 23 and end.minute == 59 and end.second == 59
+        checker.assert_awaited_once_with(job.chat_id, None, start, None if job.period_preset else end)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("topic", "responses", "with_start", "expected"), [
+    (None, [[{"date": 10}]], True, False),
+    (4, [[], [{"date": 25}]], True, False),
+    (None, [[{}]], False, False),
+    (4, [[{"date": 20}]], False, True),
+    (None, [[], []], True, True),
+])
+async def test_history_probe_checks_both_boundaries(topic, responses, with_start, expected):
+    from types import SimpleNamespace
+    from pyrogram.raw import functions, types
+
+    client = TelegramClient()
+    peer = types.InputPeerChat(chat_id=100)
+    client.client = AsyncMock()
+    client.client.resolve_peer.return_value = peer
+    client.client.invoke.side_effect = [
+        SimpleNamespace(messages=[SimpleNamespace(**m) for m in batch])
+        for batch in responses
+    ]
+    assert await client.no_history_outside(
+        100, topic, datetime.fromtimestamp(15, timezone.utc) if with_start else None,
+        datetime.fromtimestamp(20, timezone.utc),
+    ) is expected
+    requests = [item.args[0] for item in client.client.invoke.await_args_list]
+    assert all(isinstance(r, functions.messages.GetReplies if topic else functions.messages.GetHistory)
+               and r.peer == peer and r.limit == 1 for r in requests)
+    assert [r.offset_date for r in requests] == ([15, 0] if with_start else [0])[:len(responses)]
+
+
+@pytest.mark.asyncio
+async def test_delivery_receipt_records_message_and_expiry_in_one_transaction():
+    w = ExportWorker()
+    w.control_redis = MagicMock()
+    pipe = w.control_redis.pipeline.return_value.__aenter__.return_value
+    pipe.hset = MagicMock()
+    pipe.expire = MagicMock()
+    await w._record_delivery_receipt("job", "part1.txt", 46)
+    w.control_redis.pipeline.assert_called_once_with(transaction=True)
+    pipe.hset.assert_called_once_with("job:delivery-receipts:job", "part1.txt", "46")
+    pipe.expire.assert_called_once_with("job:delivery-receipts:job", 604800)
+    pipe.execute.assert_awaited_once()
+
+
+def test_reversed_date_range_is_rejected():
+    with pytest.raises(ValueError, match="Invalid export date range"):
+        ExportWorker._date_bounds(make_job(from_date="2025-01-02", to_date="2025-01-01"))
+
+
+@pytest.mark.asyncio
+async def test_limited_date_export_never_reads_broader_warm_cache():
+    w = TestExportWithDateCache()._make_worker()
+    w.message_cache.iter_messages_by_date = MagicMock()
+    w.message_cache.get_missing_date_ranges = AsyncMock()
+    w.telegram_client.get_chat_history = make_async_gen_func([make_msg(2)])
+    job = make_job(limit=1, from_date="2025-01-01T12:00:00", to_date="2025-01-31")
+    count, messages = await w._run_cache_aware_export(job, None)
+    assert count == 1
+    assert [message.id for message in messages] == [2]
+    w.message_cache.get_missing_date_ranges.assert_not_awaited()
+    w.message_cache.iter_messages_by_date.assert_not_called()
+    w.message_cache.store_messages.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_new_queue_snapshot_cancels_stale_update_in_flight():
+    w = ExportWorker()
+    w.initialize = AsyncMock(return_value=True)
+    w.cleanup = AsyncMock()
+    w.control_redis = AsyncMock()
+    w.control_redis.get.side_effect = {"queue_msg:first": "42:11", "queue_msg:second": "42:12"}.get
+    w.is_cancelled = AsyncMock(return_value=False)
+    first, second = make_job(task_id="first"), make_job(task_id="second")
+    w.queue_consumer = AsyncMock()
+    w.queue_consumer.get_job.side_effect = [first, second]
+    w.queue_consumer.get_pending_jobs.return_value = {"jobs": [], "total_count": 0}
+    w.queue_consumer.is_job_cancelled.return_value = False
+    entered, cancelled, refreshed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def transport(_chat, message_id, _position, _total, **_kwargs):
+        if message_id == 11:
+            entered.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+        else:
+            refreshed.set()
+
+    async def process(job):
+        if job is first:
+            await entered.wait()
+        else:
+            await cancelled.wait()
+            await refreshed.wait()
+            w.running = False
+
+    w.java_client = AsyncMock()
+    w.java_client.update_queue_position.side_effect = transport
+    w.process_job = process
+    await asyncio.wait_for(w.run(), timeout=5)
+    assert w.java_client.update_queue_position.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_cache_fallback_does_not_refetch_after_cancellation():
+    w = TestExportWithDateCache()._make_worker()
+    w._export_with_date_cache = AsyncMock(return_value=None)
+    w._fetch_all_messages = AsyncMock()
+    w._finalize_cancelled_job = AsyncMock()
+    w.is_cancelled = AsyncMock(return_value=True)
+    job = make_job(from_date="2025-01-01", to_date="2025-01-31")
+    assert await w._run_cache_aware_export(job, None) is None
+    w._finalize_cancelled_job.assert_awaited_once_with(job)
+    w._fetch_all_messages.assert_not_awaited()
