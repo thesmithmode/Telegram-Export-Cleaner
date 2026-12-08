@@ -568,17 +568,23 @@ class ExportBotTest {
     }
 
     @Test
-    void ordinaryTelegramUpdateCreatesAnOwnedSubscriptionAndOtherUpdatesStillExport() {
+    void subscriptionButtonsReachTheWizardWithoutConsumingOrdinaryExportLinks() {
         var chats = mock(com.tcleaner.dashboard.service.ingestion.ChatUpserter.class);
         var chat = com.tcleaner.dashboard.domain.Chat.builder().id(71L).build();
         when(chats.upsert(eq("sample_chat"), eq("@sample_chat"), isNull(), eq("Test Chat"), any()))
                 .thenReturn(chat);
-        var commands = new BotSubscriptionCommands(subscriptionServiceMock, chats, userUpserterMock,
-                new ChatEligibilityService(), messengerMock, i18n);
+        var commands = new BotSubscriptionCommands(subscriptionServiceMock, chats,
+                mock(com.tcleaner.dashboard.repository.ChatRepository.class), userUpserterMock,
+                new ChatEligibilityService(), messengerMock, i18n, new BotKeyboards(i18n));
         org.springframework.test.util.ReflectionTestUtils.setField(bot, "subscriptionCommands", commands);
 
+        bot.consume(createCallbackUpdate(123L, BotSubscriptionCommands.OPEN));
+        verify(messengerMock).sendWithKeyboardGetId(eq(123L), eq("У вас пока нет подписок."), any());
+
         bot.consume(createTextMessageUpdate(123L, "/subscribe @sample_chat 24 09:00"));
-        verify(subscriptionServiceMock).create(123L, 71L, 24, "09:00", null);
+        verify(messengerMock).sendWithKeyboardGetId(eq(123L),
+                contains("Сохранять встроенные ссылки в выгрузках по этой подписке?"), any());
+        verify(subscriptionServiceMock, never()).create(anyLong(), anyLong(), anyInt(), anyString(), any(), anyBoolean());
 
         bot.consume(createTextMessageUpdate(123L, "@sample_chat"));
         verify(messengerMock).sendWithKeyboard(eq(123L), contains("Чат: @sample_chat"), any());

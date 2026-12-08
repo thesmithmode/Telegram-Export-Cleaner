@@ -57,6 +57,7 @@ class ExportRequest(BaseModel):
     to_date: Optional[str] = Field(None, description="ISO date filter (YYYY-MM-DD, YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM:SS)")
     keywords: Optional[str] = Field(None, max_length=4096, description="Comma-separated keywords to include")
     exclude_keywords: Optional[str] = Field(None, max_length=4096, description="Comma-separated keywords to exclude")
+    preserve_links: bool = Field(default=False, description="Render Telegram URL entities as Markdown links")
     cancel_button_text: Optional[str] = Field(None, max_length=64, description="Localized cancel button label for bot exports")
     source: Optional[Literal["bot", "api", "subscription"]] = Field(
         default="bot", description="Request source: bot/api/subscription"
@@ -214,6 +215,7 @@ class SendResponsePayload(BaseModel):
     to_date: Optional[str] = Field(None, description="Date range filter end")
     keywords: Optional[str] = Field(None, description="Keywords filter")
     exclude_keywords: Optional[str] = Field(None, description="Exclude keywords filter")
+    preserve_links: bool = Field(default=False, description="Render Telegram URL entities as Markdown links")
     subscription_id: Optional[int] = Field(None, description="Subscription ID for lifecycle feedback")
     source: Optional[Literal["bot", "api", "subscription"]] = None
 
