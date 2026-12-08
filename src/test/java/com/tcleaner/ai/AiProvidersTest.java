@@ -260,6 +260,49 @@ class AiProvidersTest {
                 });
     }
 
+    @ParameterizedTest
+    @CsvSource({
+            "anthropic,Prompt is too long: synthetic fixture",
+            "openai,Maximum context length exceeded: synthetic fixture",
+            "google,Input token count exceeds the limit: synthetic fixture"
+    })
+    void recapRecognizesContextErrorsWithoutProviderSpecificCode(String provider, String detail) {
+        var json = new ObjectMapper();
+        var error = json.createObjectNode();
+        error.putObject("error").put("message", detail);
+        var providers = new AiProviders(json, request -> {
+            assertThat(request.method()).isEqualTo("POST");
+            return reply(400, error.toString());
+        }, "", "");
+        var adapter = providers.get(provider);
+        assertThatThrownBy(() -> adapter.generateRecap(bytes(FAKE), adapter.models().getFirst(), "question", "data"))
+                .isInstanceOfSatisfying(AiProviders.Failure.class, failure -> {
+                    assertThat(failure.error()).isEqualTo(AiProviders.Error.CONTEXT);
+                    assertThat(failure.getMessage()).doesNotContain(detail);
+                });
+    }
+
+    @Test
+    void payloadTooLargeIsContextErrorOnlyForGeneration() {
+        var providers = new AiProviders(new ObjectMapper(), request -> reply(413, "request too large"), "", "");
+        var adapter = providers.get("openai");
+        assertThatThrownBy(() -> adapter.generateRecap(bytes(FAKE), adapter.models().getFirst(), "question", "data"))
+                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                        failure -> assertThat(failure.error()).isEqualTo(AiProviders.Error.CONTEXT));
+        assertThatThrownBy(() -> adapter.listTextModels(bytes(FAKE)))
+                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                        failure -> assertThat(failure.error()).isEqualTo(AiProviders.Error.RESPONSE));
+    }
+
+    @Test
+    void minimaxModelDiscoveryAcceptsNewTextModelsButRejectsUnrelatedIds() {
+        var providers = new AiProviders(new ObjectMapper(), request -> reply(200, """
+                {"data":[{"id":"MiniMax-M3"},{"id":"MiniMax-M-Fixture"},{"id":"speech-fixture"}]}
+                """), "", "");
+        assertThat(providers.get("minimax").listTextModels(bytes(FAKE)))
+                .extracting(AiProviders.Model::id).containsExactly("MiniMax-M-Fixture", "MiniMax-M3");
+    }
+
     @Test
     void recapUsesOneUserMessageWithFullSeparateFieldsAndRejectsOversizeBeforeSending() {
         var json = new ObjectMapper();
