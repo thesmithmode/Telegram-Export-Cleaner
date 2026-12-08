@@ -191,7 +191,7 @@ class BotAiFlowTest {
     }
 
     @Test
-    void ambiguousKeyIsNotSentUntilIssuerIsSelectedAndCanBeSavedPending() {
+    void zaiCandidateRequiresExplicitProbeAndFailedReplacementPreservesActiveRevision() {
         var zai = mock(AiProviders.Adapter.class);
         var providers = mock(AiProviders.class);
         when(providers.get("zai")).thenReturn(zai);
@@ -199,6 +199,10 @@ class BotAiFlowTest {
         when(zai.id()).thenReturn("zai");
         when(zai.label()).thenReturn("Fixture GLM");
         when(zai.verify(any())).thenReturn(AiProviders.Verification.DEFERRED);
+        when(zai.models()).thenReturn(List.of(MODEL));
+        org.mockito.Mockito.doThrow(new AiProviders.Failure(AiProviders.Error.QUOTA)).when(zai).probe(any(), eq(MODEL));
+        vault.save(OWNER, "zai", bytes("fixture-active-key"), true);
+        var active = vault.credentials(OWNER).getFirst();
         var local = new BotAiFlow(vault, providers, messenger,
                 new BotI18n(new BotI18nConfig().botMessageSource()), mock(BotUserUpserter.class));
         try {
@@ -212,16 +216,19 @@ class BotAiFlowTest {
             assertThat(local.canCancel(OWNER)).isTrue();
             assertThat(local.message(message(OWNER, "opaqueZai987654321.synthsuffix"))).isTrue();
             verify(zai, never()).verify(any());
-            assertThat(vault.credentials(OWNER)).isEmpty();
+            assertThat(vault.credentials(OWNER)).containsExactly(active);
             when(query.getData()).thenReturn(lastButton("ai:issuer:"));
             local.callback(query, msg);
             verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
-                    org.mockito.ArgumentMatchers.startsWith("API key saved. This provider"), isNull());
-            assertThat(vault.credentials(OWNER)).singleElement().satisfies(c -> {
-                assertThat(c.provider()).isEqualTo("zai");
-                assertThat(c.verified()).isFalse();
-            });
-            assertThat(local.canCancel(OWNER)).isFalse();
+                    org.mockito.ArgumentMatchers.startsWith("Verify the new key"), any());
+            verify(zai, never()).probe(any(), any());
+            assertThat(vault.credentials(OWNER)).containsExactly(active);
+            when(query.getData()).thenReturn(lastButton("ai:probe:"));
+            local.callback(query, msg);
+            verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                    org.mockito.ArgumentMatchers.contains("quota"), isNull());
+            assertThat(vault.credentials(OWNER)).containsExactly(active);
+            assertThat(vault.openKey(OWNER, active)).isEqualTo(bytes("fixture-active-key"));
         } finally {
             local.shutdown();
         }
@@ -371,11 +378,27 @@ class BotAiFlowTest {
         flow.shutdown();
         flow = new BotAiFlow(vault, registry, messenger,
                 new BotI18n(new BotI18nConfig().botMessageSource()), mock(BotUserUpserter.class));
+        vault.save(OWNER, "c-fixture", bytes(REPLACEMENT), true);
+        var active = vault.credentials(OWNER).getFirst();
+        org.mockito.Mockito.doThrow(new AiProviders.Failure(AiProviders.Error.AUTH))
+                .doNothing().when(connection).probe(any(), eq(MODEL));
         callback(OWNER, "ai:keys");
         callback(OWNER, lastButton("ai:custom:"));
         flow.message(message(OWNER, FAKE));
         verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
-                org.mockito.ArgumentMatchers.startsWith("API key saved. This provider"), isNull());
+                org.mockito.ArgumentMatchers.startsWith("Verify the new key"), any());
+        assertThat(vault.credentials(OWNER)).containsExactly(active);
+        callback(OWNER, lastButton("ai:probe:"));
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.contains("refused this key"), isNull());
+        assertThat(vault.credentials(OWNER)).containsExactly(active);
+        assertThat(vault.openKey(OWNER, active)).isEqualTo(bytes(REPLACEMENT));
+        flow.message(message(OWNER, FAKE));
+        verify(messenger, timeout(2000).times(2)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("Verify the new key"), any());
+        callback(OWNER, lastButton("ai:probe:"));
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith("API key saved."), isNull());
+        assertThat(vault.openKey(OWNER, vault.credentials(OWNER).getFirst())).isEqualTo(bytes(FAKE));
         verify(adapter, never()).verify(any());
         callback(OWNER, "ai:export:" + register(EXPORT));
         callback(OWNER, lastButton("ai:models:"));
