@@ -731,12 +731,12 @@ class ExportJobProducerTest {
         }
 
         @Test
-        @DisplayName("enqueueSubscription с publisher: publish вызывается, exception глотается")
+        @DisplayName("Событие запуска подписки сохраняет тему")
         void enqueueSubscriptionPublishesStats() {
             producerWithPublisher.enqueueSubscription(
-                    200L, 200L, "@statchan", "2026-01-01", "2026-01-31", 10L);
+                    200L, 200L, "@statchan", 317, "2026-01-01", "2026-01-31", 10L);
 
-            verify(publisherMock).publish(any());
+            verify(publisherMock).publish(argThat(event -> Integer.valueOf(317).equals(event.getTopicId())));
         }
 
         @Test
