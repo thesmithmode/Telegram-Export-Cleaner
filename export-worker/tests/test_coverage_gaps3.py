@@ -14,6 +14,7 @@ Senior-grade тесты для достижения 90%+ покрытия unit-�
 
 from __future__ import annotations
 
+import asyncio
 import signal
 import time
 from datetime import datetime, timezone
@@ -661,20 +662,26 @@ class TestExportWithDateCache:
             await w._export_with_date_cache(job)
 
     @pytest.mark.asyncio
-    async def test_gap_generic_exception_swallowed(self):
+    async def test_gap_read_failure_does_not_return_partial_export(self):
         w = self._make_worker()
         w.message_cache.get_missing_date_ranges = AsyncMock(
             return_value=[("2025-01-01", "2025-01-31")]
         )
+        w.message_cache.count_messages_by_date.return_value = 5
+        w.message_cache.iter_messages_by_date = MagicMock()
 
         async def hist(**kwargs):
+            yield make_msg(1)
             raise RuntimeError("telegram flakes")
-            yield
+
         w.telegram_client.get_chat_history = hist
         job = make_job(from_date="2025-01-01", to_date="2025-01-31")
-        result = await w._export_with_date_cache(job)
-        assert result is not None  # swallowed
+        with pytest.raises(RuntimeError, match="telegram flakes"):
+            await w._export_with_date_cache(job)
+
         w.message_cache.mark_date_range_checked.assert_not_awaited()
+        w.message_cache.iter_messages_by_date.assert_not_called()
+        assert w._last_export_cache_context is None
 
     @pytest.mark.asyncio
     async def test_empty_gap_marks_date_range_checked(self):
@@ -759,28 +766,48 @@ class TestRunLoop:
         w.cleanup.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_happy_path_processes_job(self):
+    async def test_happy_path_processes_job_and_updates_queue_positions(self):
         w = ExportWorker()
         w.initialize = AsyncMock(return_value=True)
         w.queue_consumer = AsyncMock()
-        job = make_job()
-        calls = {"n": 0}
+        w.control_redis = AsyncMock()
+        w.java_client = AsyncMock()
+        w.is_cancelled = AsyncMock(return_value=False)
+        w.queue_consumer.is_job_cancelled = AsyncMock(return_value=False)
+        job = make_job(task_id="current")
+        pending = make_job(task_id="next", user_id=84, cancel_button_text="Cancel")
+        w.queue_consumer.get_pending_jobs.return_value = {"jobs": [pending], "total_count": 1}
+        message_refs = {"queue_msg:current": "42:11", "queue_msg:next": "84:22"}
+        w.control_redis.get.side_effect = message_refs.get
+        updates_done = asyncio.Event()
 
-        async def fake_get_job():
-            calls["n"] += 1
-            if calls["n"] == 1:
-                return job
+        async def update_position(*args, **kwargs):
+            if w.java_client.update_queue_position.await_count == 2:
+                updates_done.set()
+
+        async def process_job(_job):
+            await asyncio.wait_for(updates_done.wait(), timeout=2)
             w.running = False
-            return None
-        w.queue_consumer.get_job = fake_get_job
-        w._update_all_queue_positions = AsyncMock()
-        w.process_job = AsyncMock(return_value=True)
+            return True
+
+        w.java_client.update_queue_position.side_effect = update_position
+        w.queue_consumer.get_job.return_value = job
+        w.process_job = AsyncMock(side_effect=process_job)
         w.cleanup = AsyncMock()
 
-        with patch("main.asyncio.sleep", new=AsyncMock()):
-            await w.run()
+        await asyncio.wait_for(w.run(), timeout=5)
+
         w.process_job.assert_awaited_once_with(job)
-        w._update_all_queue_positions.assert_awaited_once()
+        w.queue_consumer.get_pending_jobs.assert_awaited_once()
+        assert w.java_client.update_queue_position.await_count == 2
+        w.java_client.update_queue_position.assert_any_await(
+            42, 11, 0, 1, task_id=job.task_id, bot_user_id=job.user_id,
+            cancel_button_text=job.cancel_button_text,
+        )
+        w.java_client.update_queue_position.assert_any_await(
+            84, 22, 1, 1, task_id=pending.task_id, bot_user_id=pending.user_id,
+            cancel_button_text=pending.cancel_button_text,
+        )
         w.cleanup.assert_awaited_once()
 
 
