@@ -412,6 +412,23 @@ class SubscriptionServiceTest {
         assertThat(reloadedOld.getStatus()).isEqualTo(SubscriptionStatus.ARCHIVED);
     }
 
+    @Test
+    void createWithMultiplePausedSubscriptionsPreservesBoth() {
+        var active = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null);
+        Instant now = Instant.now();
+        var paused = subscriptionRepo.save(ChatSubscription.builder()
+                .botUserId(BOT_USER_ID).chatRefId(chatRefId).periodHours(48).desiredTimeMsk("10:00")
+                .sinceDate(now).status(SubscriptionStatus.PAUSED).lastConfirmAt(now)
+                .createdAt(now).updatedAt(now).build());
+        subscriptionService.pause(active.getId());
+
+        var created = subscriptionService.create(BOT_USER_ID, chatRefId, 72, "11:00", null);
+
+        assertThat(created.getStatus()).isEqualTo(SubscriptionStatus.ACTIVE);
+        assertThat(subscriptionRepo.findAllByBotUserIdAndStatus(BOT_USER_ID, SubscriptionStatus.PAUSED))
+                .extracting(ChatSubscription::getId).containsExactlyInAnyOrder(active.getId(), paused.getId());
+    }
+
     // ─── Validation: resume ARCHIVED ──────────────────────────────────────────
 
     @Test
