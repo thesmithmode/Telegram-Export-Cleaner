@@ -16,7 +16,7 @@ import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
 import org.telegram.telegrambots.longpolling.interfaces.LongPollingUpdateConsumer;
 import org.telegram.telegrambots.longpolling.starter.SpringLongPollingBot;
-import org.telegram.telegrambots.longpolling.util.LongPollingSingleThreadUpdateConsumer;
+
 import org.telegram.telegrambots.meta.api.objects.CallbackQuery;
 import org.telegram.telegrambots.meta.api.objects.Update;
 import org.telegram.telegrambots.meta.api.objects.User;
@@ -25,10 +25,15 @@ import org.telegram.telegrambots.meta.api.objects.message.Message;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
 
 @Component
 @ConditionalOnExpression("'${telegram.bot.token:}' != ''")
-public class ExportBot implements SpringLongPollingBot, LongPollingSingleThreadUpdateConsumer {
+public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsumer {
 
     private static final Logger log = LoggerFactory.getLogger(ExportBot.class);
 
@@ -53,6 +58,9 @@ public class ExportBot implements SpringLongPollingBot, LongPollingSingleThreadU
             "localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]"
     );
 
+    private final ExecutorService updates = Executors.newVirtualThreadPerTaskExecutor();
+    private final ConcurrentHashMap<Long, CompletableFuture<Void>> pendingByOwner = new ConcurrentHashMap<>();
+    private final Semaphore updateSlots = new Semaphore(256);
     private final String botToken;
     private final String miniAppUrl;
     private final BotMessenger messenger;
@@ -143,6 +151,28 @@ public class ExportBot implements SpringLongPollingBot, LongPollingSingleThreadU
     }
 
     @Override
+    public void consume(List<Update> batch) {
+        for (Update update : batch) {
+            long owner = extractUserId(update);
+            updateSlots.acquireUninterruptibly();
+            CompletableFuture<Void> next = pendingByOwner.compute(owner, (id, previous) ->
+                    previous == null ? CompletableFuture.runAsync(() -> consume(update), updates)
+                            : previous.handleAsync((ignored, failure) -> {
+                                consume(update);
+                                return null;
+                            }, updates));
+            next.whenComplete((ignored, failure) -> {
+                pendingByOwner.remove(owner, next);
+                updateSlots.release();
+            });
+        }
+    }
+
+    @jakarta.annotation.PreDestroy
+    void shutdownUpdates() {
+        updates.shutdown();
+    }
+
     public void consume(Update update) {
         long userId = extractUserId(update);
         if (userId > 0 && (securityGate.isBlocked(userId) || isRateLimited(update, userId))) {

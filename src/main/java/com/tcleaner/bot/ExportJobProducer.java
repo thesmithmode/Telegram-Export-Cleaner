@@ -619,6 +619,11 @@ public class ExportJobProducer {
      */
     public String enqueueSubscription(long userId, long userChatId, String chatIdentifier,
                                       String fromDate, String toDate, long subscriptionId) {
+        return enqueueSubscription(userId, userChatId, chatIdentifier, null, fromDate, toDate, subscriptionId);
+    }
+
+    public String enqueueSubscription(long userId, long userChatId, String chatIdentifier, Integer topicId,
+                                      String fromDate, String toDate, long subscriptionId) {
         String taskId = "sub_" + UUID.randomUUID().toString().replace("-", "").substring(0, TASK_ID_LENGTH);
 
         ExportJobPayload payload = ExportJobPayload.builder()
@@ -626,6 +631,7 @@ public class ExportJobProducer {
                 .userId(userId)
                 .userChatId(userChatId)
                 .chatId(chatIdentifier)
+                .topicId(topicId)
                 .fromDate(fromDate)
                 .toDate(toDate)
                 .source(ExportSource.SUBSCRIPTION.name().toLowerCase())

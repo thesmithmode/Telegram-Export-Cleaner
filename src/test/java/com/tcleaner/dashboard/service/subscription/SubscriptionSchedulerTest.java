@@ -145,6 +145,21 @@ class SubscriptionSchedulerTest {
     }
 
     @Test
+    void savedTopicSubscriptionPreservesTheTopicWhenEnqueued() {
+        var sub = activeSub(1L, 100L, 200L, 24, mskHhMm(4),
+                Instant.now().minusSeconds(25 * 3600L), null);
+        var target = chat(200L, "@testchat");
+        target.setTopicId(317);
+        when(repository.findDueForRun(any())).thenReturn(List.of(sub));
+        when(chatRepository.findAllById(any())).thenReturn(List.of(target));
+
+        scheduler.runDueSubscriptions();
+
+        verify(jobProducer).enqueueSubscription(eq(100L), eq(100L), eq("@testchat"), eq(317),
+                anyString(), anyString(), eq(1L));
+    }
+
+    @Test
     @DisplayName("runDueSubscriptions: fromIso/toIso без наносекунд (формат YYYY-MM-DDTHH:MM:SS) — совместим с Python валидатором")
     void enqueuedDateFormatHasNoNanoseconds() {
         when(jobProducer.hasActiveProcessingJob()).thenReturn(false);

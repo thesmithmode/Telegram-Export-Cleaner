@@ -102,9 +102,24 @@ class AiAnalysisTest {
                 assertThat(chunk).doesNotContain("❌").doesNotContain("�").contains("🌿");
                 return "Combined [L1]";
             }
-            return "🌿".repeat(1_250) + "❌";
+            return "Partial [L1] " + "🌿".repeat(1_250) + "❌";
         }, () -> false, "Sources", "No valid sources");
         assertThat(answer).contains("Combined [L1]", "[L1] · 20261208");
+    }
+
+    @Test
+    void mergeCannotAttributeUncitedLinesOrCitationsFromTheWrongChunk() {
+        String export = "20261208 " + "x".repeat(26_000) + "\n20261209 " + "y".repeat(26_000)
+                + "\n20261210 final";
+        var plan = AiAnalysis.prepare(export.getBytes(StandardCharsets.UTF_8), MODEL, AiAnalysis.SUMMARY);
+        assertThat(plan.chunks().size()).isGreaterThan(1);
+        String answer = AiAnalysis.run(plan, chunk -> {
+            if (chunk.startsWith("Merge")) {
+                return "Combined [L1] [L2] [L3]";
+            }
+            return chunk.contains("[L1]") ? "Partial [L1] [L2]" : "Other partial";
+        }, () -> false, "Sources", "No valid sources");
+        assertThat(answer).contains("[L1] · 20261208").doesNotContain("[L2]", "[L3]");
     }
 
     @Test

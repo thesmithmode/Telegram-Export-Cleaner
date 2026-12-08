@@ -144,6 +144,10 @@ public class AiProviders {
                 && (token.chars().anyMatch(Character::isDigit) || token.contains("-") || token.contains("_"));
     }
 
+    public static boolean recognizableKey(String token) {
+        return looksLikeKey(token) && detect(token) != null;
+    }
+
     public static String detect(String value) {
         if (value.startsWith("sk-ant-")) {
             return "anthropic";
