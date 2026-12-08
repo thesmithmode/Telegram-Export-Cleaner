@@ -34,6 +34,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -191,8 +192,9 @@ class BotAiFlowTest {
                 .isInstanceOf(AiVault.Unavailable.class);
     }
 
-    @Test
-    void zaiCandidateRequiresExplicitProbeAndFailedReplacementPreservesActiveRevision() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = AiProviders.Error.class, names = {"QUOTA", "NETWORK"})
+    void zaiCandidateRequiresExplicitProbeAndFailedReplacementPreservesActiveRevision(AiProviders.Error failure) {
         var zai = mock(AiProviders.Adapter.class);
         var providers = mock(AiProviders.class);
         when(providers.get("zai")).thenReturn(zai);
@@ -201,7 +203,8 @@ class BotAiFlowTest {
         when(zai.label()).thenReturn("Fixture GLM");
         when(zai.verify(any())).thenReturn(AiProviders.Verification.DEFERRED);
         when(zai.models()).thenReturn(List.of(MODEL));
-        org.mockito.Mockito.doThrow(new AiProviders.Failure(AiProviders.Error.QUOTA)).when(zai).probe(any(), eq(MODEL));
+        org.mockito.Mockito.doThrow(new AiProviders.Failure(failure)).doNothing().when(zai).probe(any(), eq(MODEL));
+        when(messenger.askSensitiveReply(eq(OWNER), anyString())).thenReturn(99, 101);
         vault.save(OWNER, "zai", bytes("fixture-active-key"), true);
         var active = vault.credentials(OWNER).getFirst();
         var local = new BotAiFlow(vault, providers, messenger,
@@ -227,9 +230,22 @@ class BotAiFlowTest {
             when(query.getData()).thenReturn(lastButton("ai:probe:"));
             local.callback(query, msg);
             verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
-                    org.mockito.ArgumentMatchers.contains("quota"), isNull());
+                    org.mockito.ArgumentMatchers.contains(failure == AiProviders.Error.QUOTA ? "quota" : "Could not complete the provider request"), isNull());
             assertThat(vault.credentials(OWNER)).containsExactly(active);
             assertThat(vault.openKey(OWNER, active)).isEqualTo(bytes("fixture-active-key"));
+            verify(messenger, timeout(2000).times(2)).askSensitiveReply(eq(OWNER), anyString());
+            String replacement = "opaqueZai987654322.nextsynthetic";
+            assertThat(local.message(message(OWNER, replacement))).isFalse();
+            Message retry = message(OWNER, replacement);
+            when(retry.getReplyToMessage().getMessageId()).thenReturn(101);
+            assertThat(local.message(retry)).isTrue();
+            verify(messenger, timeout(2000).times(2)).sendSensitive(eq(OWNER),
+                    org.mockito.ArgumentMatchers.startsWith("Verify the new key"), any());
+            when(query.getData()).thenReturn(lastButton("ai:probe:"));
+            local.callback(query, msg);
+            verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                    org.mockito.ArgumentMatchers.startsWith("API key saved"), isNull());
+            assertThat(vault.openKey(OWNER, vault.credentials(OWNER).getFirst())).isEqualTo(bytes(replacement));
         } finally {
             local.shutdown();
         }
@@ -298,6 +314,51 @@ class BotAiFlowTest {
         callback(OWNER, action);
         verify(messenger).readExportDocument("fixture-document", bytes(EXPORT).length);
         verify(adapter, never()).generate(any(), any(), anyString(), anyString());
+    }
+
+    @Test
+    void repeatedOfferClicksShareTheDownloadWhileAnotherOfferCanProceed() throws Exception {
+        var firstStarted = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var otherStarted = new CountDownLatch(1);
+        when(messenger.readExportDocument(eq("first"), anyInt())).thenAnswer(call -> {
+            firstStarted.countDown();
+            assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+            return bytes(EXPORT);
+        });
+        when(messenger.readExportDocument(eq("other"), anyInt())).thenAnswer(call -> {
+            otherStarted.countDown();
+            return bytes(EXPORT);
+        });
+        try {
+            var firstOffer = controller.offer(new AiExportController.OfferRequest(OWNER, 10, bytes(EXPORT).length));
+            String action = firstOffer.getBody().get("callback");
+            callbackForDocument(OWNER, action, "first");
+            assertThat(firstStarted.await(5, TimeUnit.SECONDS)).isTrue();
+            callbackForDocument(OWNER, action, "first");
+            openOfferedDocument(OTHER, "other");
+            assertThat(otherStarted.await(3, TimeUnit.SECONDS)).isTrue();
+            verify(messenger).readExportDocument(eq("first"), anyInt());
+        } finally {
+            release.countDown();
+        }
+    }
+
+    private void openOfferedDocument(long owner, String fileId) {
+        var offer = controller.offer(new AiExportController.OfferRequest(owner, 10, bytes(EXPORT).length));
+        callbackForDocument(owner, offer.getBody().get("callback"), fileId);
+    }
+
+    private void callbackForDocument(long owner, String action, String fileId) {
+        Message msg = message(owner, null);
+        Document document = mock(Document.class);
+        when(document.getFileId()).thenReturn(fileId);
+        when(msg.getDocument()).thenReturn(document);
+        CallbackQuery query = mock(CallbackQuery.class);
+        when(query.getData()).thenReturn(action);
+        User user = msg.getFrom();
+        when(query.getFrom()).thenReturn(user);
+        assertThat(flow.callback(query, msg)).isTrue();
     }
 
     @Test
@@ -479,11 +540,11 @@ class BotAiFlowTest {
         callback(OWNER, lastButton("ai:custommodel:"));
         flow.message(message(OWNER, "https://not-a-model.test"));
         flow.message(message(OWNER, REPLACEMENT));
-        flow.message(message(OWNER, "group/model-a"));
+        flow.message(message(OWNER, "fixture_model_release_december_2026"));
         flow.message(message(OWNER, "Give me a brief account"));
         when(connection.generate(any(), any(), eq("Give me a brief account"), anyString()))
                 .thenAnswer(call -> {
-                    assertThat(((AiProviders.Model) call.getArgument(1)).id()).isEqualTo("group/model-a");
+                    assertThat(((AiProviders.Model) call.getArgument(1)).id()).isEqualTo("fixture_model_release_december_2026");
                     return FAKE;
                 });
         callback(OWNER, lastButton("ai:send:"));
@@ -509,7 +570,9 @@ class BotAiFlowTest {
 
         callback(OWNER, "ai:add");
         time.updateAndGet(t -> t.plusSeconds(601));
-        assertThat(flow.message(message(OWNER, "https://t.me/fixture"))).isFalse();
+        Message link = message(OWNER, "https://t.me/fixture");
+        when(link.getReplyToMessage()).thenReturn(null);
+        assertThat(flow.message(link)).isFalse();
         callback(OWNER, "ai:add");
         callback(OTHER, "ai:add");
         flow.expire();
@@ -589,6 +652,37 @@ class BotAiFlowTest {
     }
 
     @Test
+    void cancellingDuringTheFirstAnswerMessageStopsTheRemainingMessages() throws Exception {
+        vault.save(OWNER, "openai", bytes(FAKE), true);
+        var firstPart = new CountDownLatch(1);
+        var cancelled = new CountDownLatch(1);
+        var delivered = new CountDownLatch(1);
+        when(adapter.generate(any(), any(), anyString(), anyString()))
+                .thenReturn("a".repeat(3500) + "second piece [L1]");
+        org.mockito.Mockito.doAnswer(call -> {
+            firstPart.countDown();
+            assertThat(cancelled.await(5, TimeUnit.SECONDS)).isTrue();
+            delivered.countDown();
+            return null;
+        }).when(messenger).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("aaaa"), isNull());
+        try {
+            callback(OWNER, "ai:export:" + register(EXPORT));
+            callback(OWNER, lastButton("ai:summary:"));
+            callback(OWNER, lastButton("ai:send:"));
+            assertThat(firstPart.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(flow.cancelMessage(OWNER)).isTrue();
+        } finally {
+            cancelled.countDown();
+        }
+        assertThat(delivered.await(5, TimeUnit.SECONDS)).isTrue();
+        org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(5))
+                .until(() -> !flow.canCancel(OWNER));
+        verify(messenger, never()).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("second piece"), isNull());
+    }
+
+    @Test
     void rejectedAnalysisCanBeRetriedWithTheSameConfirmationExactlyOnce() throws Exception {
         var firstTwoStarted = new CountDownLatch(2);
         var release = new CountDownLatch(1);
@@ -627,9 +721,12 @@ class BotAiFlowTest {
             verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("queue is busy"),
                     isNull());
 
+            assertThat(flow.cancelMessage(109)).isTrue();
+            callback(OWNER, confirmation);
+            verify(messenger).sendSensitive(eq(OWNER),
+                    org.mockito.ArgumentMatchers.startsWith("Analysis queued"), isNull());
             release.countDown();
             assertThat(queueMadeSpace.await(2, TimeUnit.SECONDS)).isTrue();
-            callback(OWNER, confirmation);
             callback(OWNER, confirmation);
             verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
                     org.mockito.ArgumentMatchers.startsWith("Fixture answer"), isNull());
@@ -741,6 +838,36 @@ class BotAiFlowTest {
     }
 
     @Test
+    void replyingWithAnInstructionContainingALinkContinuesTheAnalysis() {
+        vault.save(OWNER, "openai", bytes(FAKE), true);
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        assertThat(flow.message(message(OWNER, "Compare this with https://t.me/fixture please"))).isTrue();
+        assertThat(lastButton("ai:send:")).isNotBlank();
+    }
+
+    @Test
+    void slowTelegramReplyDoesNotPreventAnotherOwnerFromCancelling() throws Exception {
+        callback(OTHER, "ai:add");
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(messenger.askSensitiveReply(eq(OWNER), anyString())).thenAnswer(call -> {
+            entered.countDown();
+            assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+            return 99;
+        });
+        try (var pool = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = pool.submit(() -> callback(OWNER, "ai:add"));
+            try {
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                assertThat(pool.submit(() -> flow.cancelMessage(OTHER)).get(3, TimeUnit.SECONDS)).isTrue();
+            } finally {
+                release.countDown();
+            }
+            first.get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
     void featureDisabledFailsClosedOnAiActionsButDoesNotConsumeExportLinks() {
         var disabled = new AiVault(jdbc, "", "");
         flow.shutdown();
@@ -750,6 +877,8 @@ class BotAiFlowTest {
         verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith("AI analysis is not enabled"),
                 isNull());
         assertThat(flow.message(message(OWNER, "https://t.me/fixture"))).isFalse();
+        assertThat(flow.message(message(OWNER, "release_notes_december_2026"))).isFalse();
+        verify(messenger, never()).deleteSensitiveMessage(anyLong(), org.mockito.ArgumentMatchers.anyInt());
         assertThat(flow.cancelMessage(OWNER)).isFalse();
     }
 
@@ -777,7 +906,9 @@ class BotAiFlowTest {
         flow = new BotAiFlow(configured, mock(AiProviders.class), messenger, i18n, users);
         callback(OWNER, "ai:add");
         assertThat(flow.isInteractive(OWNER)).isEqualTo(expected);
-        assertThat(flow.message(message(OWNER, "https://t.me/fixture"))).isFalse();
+        Message link = message(OWNER, "https://t.me/fixture");
+        when(link.getReplyToMessage()).thenReturn(null);
+        assertThat(flow.message(link)).isFalse();
         assertThat(keys.subConfirmKeyboard(com.tcleaner.core.BotLanguage.EN, 77L)
                 .getKeyboard().getFirst().getFirst().getCallbackData()).isEqualTo("sub_confirm:77");
     }

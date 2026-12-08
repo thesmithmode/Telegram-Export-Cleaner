@@ -604,7 +604,7 @@ class ExportJobProducerTest {
             ObjectMapper mapper = new ObjectMapper();
 
             jobProducer.enqueueSubscription(
-                    userId, userChatId, "@anotherchannel",
+                    userId, userChatId, "@anotherchannel", 317,
                     "2026-02-01", "2026-02-28", subscriptionId
             );
 
@@ -614,6 +614,7 @@ class ExportJobProducerTest {
                         try {
                             Map<String, Object> parsed = mapper.readValue(json, new TypeReference<>() {});
                             return "subscription".equals(parsed.get("source"))
+                                    && Integer.valueOf(317).equals(parsed.get("topic_id"))
                                     && subscriptionId == ((Number) parsed.get("subscription_id")).longValue();
                         } catch (Exception ex) {
                             return false;

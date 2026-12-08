@@ -855,7 +855,7 @@ class JavaBotClient:
             if response.status_code != 200:
                 return
             offer = response.json()
-            await self._http_client.post(
+            markup = await self._http_client.post(
                 f"https://api.telegram.org/bot{self.bot_token}/editMessageReplyMarkup",
                 json={
                     "chat_id": owner,
@@ -867,6 +867,8 @@ class JavaBotClient:
                 },
                 timeout=5,
             )
+            if markup.status_code != 200 or markup.json().get("ok") is not True:
+                logger.warning("Optional AI analysis offer was not attached (HTTP %s)", markup.status_code)
         except Exception:
             logger.warning("Optional AI analysis offer was not attached")
 

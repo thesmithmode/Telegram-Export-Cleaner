@@ -21,6 +21,9 @@ TEXT = ("20261208 synthetic message\n" * 10).encode()
         ("metadata_unavailable", ["document", "metadata"]),
         ("too_large", ["document", "metadata", "offer"]),
         ("button_failed", ["document", "metadata", "offer"]),
+        ("button_bad_request", ["document", "metadata", "offer"]),
+        ("button_throttled", ["document", "metadata", "offer"]),
+        ("button_rejected", ["document", "metadata", "offer"]),
         ("disabled", ["document"]),
         ("subscription", ["document"]),
         ("api", ["document"]),
@@ -76,7 +79,11 @@ async def test_analysis_offer_after_delivery(tmp_path, monkeypatch, caplog, case
         assert sent["chat_id"] == 42
         assert sent["message_id"] == calls.count("document")
         assert sent["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == expected_action
-        return httpx.Response(500 if case == "button_failed" else 200)
+        status = {"button_failed": 500, "button_bad_request": 400, "button_throttled": 429}.get(case, 200)
+        return httpx.Response(status, json={
+            "ok": not case.startswith("button_"),
+            "description": "private Telegram response fixture",
+        })
 
     client = java_client.JavaBotClient()
     await client._http_client.aclose()
@@ -84,6 +91,10 @@ async def test_analysis_offer_after_delivery(tmp_path, monkeypatch, caplog, case
         client._http_client = http
         assert await client._deliver_export(payload, str(file), "synthetic.txt") is (case != "delivery_failed")
     assert calls == expected
+    if case.startswith("button_"):
+        assert "Optional AI analysis offer was not attached" in caplog.text
+    assert "private Telegram response fixture" not in caplog.text
+    assert client.bot_token not in caplog.text
     assert "synthetic_internal_key" not in caplog.text
     assert "synthetic message" not in caplog.text
 
@@ -130,7 +141,7 @@ async def test_synthetic_messages_reach_delivered_document_but_not_offer_metadat
         offer = json.loads(body)
         assert offer["message_id"] == 321
         assert offer["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == f"ai:offer:{EXPORT_ID}"
-        return httpx.Response(200)
+        return httpx.Response(200, json={"ok": True})
 
     client = java_client.JavaBotClient(max_retries=0)
     await client.aclose()

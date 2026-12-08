@@ -29,6 +29,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -101,6 +103,33 @@ class ExportBotTest {
 
         i18n = new BotI18n(newTestMessageSource());
         bot = buildBot("https://test.example.com/dashboard/mini-app");
+    }
+
+    @Test
+    void pollingCanProcessAnotherUsersCancelWhileAnAiCallbackIsWaiting() throws Exception {
+        var ai = mock(BotAiFlow.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
+        var sending = new CountDownLatch(1);
+        var cancelled = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(ai.callback(any(), any())).thenAnswer(call -> {
+            sending.countDown();
+            assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+            return true;
+        });
+        when(ai.cancelMessage(51L)).thenAnswer(call -> {
+            cancelled.countDown();
+            return true;
+        });
+        bot.getUpdatesConsumer().consume(List.of(
+                createCallbackUpdate(42, 42, "private", "ai:add"),
+                createTextMessageUpdate(51, "/cancel")));
+        try {
+            assertThat(sending.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(cancelled.await(3, TimeUnit.SECONDS)).isTrue();
+        } finally {
+            release.countDown();
+        }
     }
 
     private ExportBot buildBot(String miniAppUrl) {

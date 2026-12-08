@@ -4,7 +4,9 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
+import java.util.Set;
 import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.function.BooleanSupplier;
@@ -18,6 +20,7 @@ public final class AiAnalysis {
     private static final int MAP_OUTPUT_BYTES = 5_000;
     private static final int FAN_IN = 4;
     private static final Pattern REFERENCE = Pattern.compile("\\[L([0-9]+)]");
+    private static final Pattern LINE_TAG = Pattern.compile("^\\[L([0-9]+)] ", Pattern.MULTILINE);
     private static final Pattern TIMESTAMP = Pattern.compile(
             "^\\s*(\\d{4}-\\d{2}-\\d{2}(?:[ T]\\d{2}:\\d{2}(?::\\d{2})?)?|\\d{8})\\b");
 
@@ -114,7 +117,7 @@ public final class AiAnalysis {
         List<String> level = new ArrayList<>();
         for (String part : plan.chunks()) {
             check(cancelled);
-            level.add(generate.apply(part));
+            level.add(filterReferences(generate.apply(part), references(part, LINE_TAG)));
         }
         while (level.size() > 1) {
             List<String> next = new ArrayList<>();
@@ -122,33 +125,26 @@ public final class AiAnalysis {
                 check(cancelled);
                 var group = level.subList(i, Math.min(i + FAN_IN, level.size()));
                 StringBuilder combined = new StringBuilder("Merge the partial findings below.\n");
-                group.forEach(text -> combined.append(bounded(text)).append("\n\n"));
-                next.add(generate.apply(combined.toString()));
+                Set<String> allowed = new HashSet<>();
+                for (String partial : group) {
+                    String excerpt = bounded(partial);
+                    allowed.addAll(references(excerpt, REFERENCE));
+                    combined.append(excerpt).append("\n\n");
+                }
+                next.add(filterReferences(generate.apply(combined.toString()), allowed));
             }
             level = next;
         }
         check(cancelled);
-        var refs = new LinkedHashSet<Integer>();
-        var match = REFERENCE.matcher(level.getFirst());
-        StringBuilder answer = new StringBuilder();
-        while (match.find()) {
-            String reference = match.group(1);
-            int line = reference.length() <= 9 && reference.charAt(0) != '0' ? Integer.parseInt(reference) : 0;
-            String replacement = "";
-            if (line > 0 && line <= plan.lines().size()) {
-                refs.add(line);
-                replacement = match.group();
-            }
-            match.appendReplacement(answer, replacement);
-        }
-        match.appendTail(answer);
-        answer.setLength(answer.toString().stripTrailing().length());
+        String result = level.getFirst();
+        var refs = references(result, REFERENCE);
+        StringBuilder answer = new StringBuilder(result.stripTrailing());
         if (refs.isEmpty()) {
             answer.append("\n\n").append(noSourcesLabel);
         } else {
             answer.append("\n\n").append(sourceLabel).append('\n');
             refs.stream().limit(12).forEach(n -> {
-                var date = TIMESTAMP.matcher(plan.lines().get(n - 1));
+                var date = TIMESTAMP.matcher(plan.lines().get(Integer.parseInt(n) - 1));
                 answer.append("[L").append(n).append(']');
                 if (date.find()) {
                     answer.append(" · ").append(date.group(1));
@@ -157,6 +153,19 @@ public final class AiAnalysis {
             });
         }
         return answer.toString().strip();
+    }
+
+    private static Set<String> references(String text, Pattern pattern) {
+        var ids = new LinkedHashSet<String>();
+        var matches = pattern.matcher(text);
+        while (matches.find()) {
+            ids.add(matches.group(1));
+        }
+        return ids;
+    }
+
+    private static String filterReferences(String text, Set<String> allowed) {
+        return REFERENCE.matcher(text).replaceAll(match -> allowed.contains(match.group(1)) ? match.group() : "");
     }
 
     private static String bounded(String text) {
