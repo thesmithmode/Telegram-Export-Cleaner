@@ -24,12 +24,12 @@ import org.telegram.telegrambots.meta.api.objects.commands.BotCommand;
 import org.telegram.telegrambots.meta.api.objects.message.Message;
 
 import java.time.Instant;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Semaphore;
 
 @Component
 @ConditionalOnExpression("'${telegram.bot.token:}' != ''")
@@ -58,9 +58,18 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
             "localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]"
     );
 
+    private static final int MAX_PENDING_UPDATES = 256;
+    private static final int MAX_PENDING_PER_OWNER = 16;
+
+    private static final class PendingUpdates {
+        CompletableFuture<Void> tail;
+        int count;
+    }
+
     private final ExecutorService updates = Executors.newVirtualThreadPerTaskExecutor();
-    private final ConcurrentHashMap<Long, CompletableFuture<Void>> pendingByOwner = new ConcurrentHashMap<>();
-    private final Semaphore updateSlots = new Semaphore(256);
+    private final Map<Long, PendingUpdates> pendingByOwner = new HashMap<>();
+    private int pendingUpdates;
+    private final Counter overloadDrops;
     private final String botToken;
     private final String miniAppUrl;
     private final BotMessenger messenger;
@@ -110,6 +119,7 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
         this.i18n = i18n;
         this.statsPublisherProvider = statsPublisherProvider;
         this.consumeErrorsCounter = Counter.builder("bot.consume.errors").register(meterRegistry);
+        this.overloadDrops = Counter.builder("bot.consume.overload.dropped").register(meterRegistry);
         this.securityGate = securityGate;
         this.commandHandler = commandHandler;
         this.callbackHandler = callbackHandler;
@@ -152,25 +162,54 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
 
     @Override
     public void consume(List<Update> batch) {
-        for (Update update : batch) {
-            long owner = extractUserId(update);
-            updateSlots.acquireUninterruptibly();
-            CompletableFuture<Void> next = pendingByOwner.compute(owner, (id, previous) ->
-                    previous == null ? CompletableFuture.runAsync(() -> consume(update), updates)
-                            : previous.handleAsync((ignored, failure) -> {
-                                consume(update);
-                                return null;
-                            }, updates));
-            next.whenComplete((ignored, failure) -> {
-                pendingByOwner.remove(owner, next);
-                updateSlots.release();
-            });
+        batch.forEach(this::enqueueUpdate);
+    }
+
+    private void enqueueUpdate(Update update) {
+        long owner = extractUserId(update);
+        PendingUpdates pending;
+        CompletableFuture<Void> next;
+        synchronized (pendingByOwner) {
+            if (updates.isShutdown()) {
+                return;
+            }
+            pending = pendingByOwner.get(owner);
+            if (pendingUpdates >= MAX_PENDING_UPDATES
+                    || pending != null && pending.count >= MAX_PENDING_PER_OWNER) {
+                overloadDrops.increment();
+                return;
+            }
+            if (pending == null) {
+                pending = new PendingUpdates();
+                pendingByOwner.put(owner, pending);
+                next = CompletableFuture.runAsync(() -> consume(update), updates);
+            } else {
+                next = pending.tail.handleAsync((ignored, failure) -> {
+                    consume(update);
+                    return null;
+                }, updates);
+            }
+            pending.tail = next;
+            pending.count++;
+            pendingUpdates++;
+        }
+        next.whenComplete((ignored, failure) -> finishUpdate(owner));
+    }
+
+    private void finishUpdate(long owner) {
+        synchronized (pendingByOwner) {
+            pendingUpdates--;
+            if (--pendingByOwner.get(owner).count == 0) {
+                pendingByOwner.remove(owner);
+            }
         }
     }
 
     @jakarta.annotation.PreDestroy
     void shutdownUpdates() {
-        updates.shutdown();
+        synchronized (pendingByOwner) {
+            updates.shutdown();
+        }
     }
 
     public void consume(Update update) {

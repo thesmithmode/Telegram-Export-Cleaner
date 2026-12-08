@@ -58,8 +58,7 @@ public class BotAiFlow {
         byte[] pendingKey;
         String instruction;
         int replyPromptId;
-        int offerMessageId;
-        FutureTask<Void> download;
+        SnapshotDownload download;
 
         Flow(Step step, Instant now) {
             this.step = step;
@@ -68,6 +67,32 @@ public class BotAiFlow {
 
         boolean expired(Instant now) {
             return !expiry.isAfter(now);
+        }
+    }
+
+    private final class SnapshotDownload extends FutureTask<Void> {
+        private final String offerId;
+
+        SnapshotDownload(String offerId, Runnable download) {
+            super(download, null);
+            this.offerId = offerId;
+        }
+
+        @Override
+        public void run() {
+            try {
+                super.run();
+            } finally {
+                // A cancelled FutureTask can be done while its I/O is still running.
+                snapshotDownloads.remove(offerId, this);
+            }
+        }
+
+        void cancelDownload() {
+            cancel(true);
+            if (requests.remove(this)) {
+                snapshotDownloads.remove(offerId, this);
+            }
         }
     }
 
@@ -92,6 +117,7 @@ public class BotAiFlow {
     private final Map<Long, OwnerLock> ownerLocks = new ConcurrentHashMap<>();
     private final Map<Long, Flow> flows = new ConcurrentHashMap<>();
     private final Map<Long, Job> jobs = new ConcurrentHashMap<>();
+    private final Map<String, SnapshotDownload> snapshotDownloads = new ConcurrentHashMap<>();
     private final ThreadPoolExecutor requests = new ThreadPoolExecutor(2, 2, 0, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(8));
     private final ThreadPoolExecutor keyChecks = new ThreadPoolExecutor(2, 2, 0, TimeUnit.SECONDS,
@@ -494,12 +520,14 @@ public class BotAiFlow {
 
     private void requestSnapshot(long owner, String id, Message message) {
         int messageId = message.getMessageId();
-        Flow current = flows.get(owner);
-        if (current != null && current.step == Step.LOADING && id.equals(current.exportId)
-                && current.offerMessageId == messageId && isCurrent(owner, current)) {
+        int bytes = vault.offerSize(owner, id, messageId);
+        SnapshotDownload pending = snapshotDownloads.get(id);
+        if (pending != null) {
+            if (pending.isCancelled()) {
+                say(owner, "busy");
+            }
             return;
         }
-        int bytes = vault.offerSize(owner, id, messageId);
         if (vault.hasSnapshot(owner, id)) {
             openExport(owner, id);
             return;
@@ -509,20 +537,20 @@ public class BotAiFlow {
         }
         String fileId = message.getDocument().getFileId();
         Flow loading = new Flow(Step.LOADING, now.get());
+        loading.download = new SnapshotDownload(id, () -> loadSnapshot(owner, id, messageId, fileId, bytes, loading));
+        snapshotDownloads.put(id, loading.download);
         try {
-            loading.exportId = id;
-            loading.offerMessageId = messageId;
-            loading.download = new FutureTask<>(() -> loadSnapshot(owner, id, messageId, fileId, bytes, loading), null);
             requests.execute(loading.download);
-            try {
-                replace(owner, loading);
-            } catch (RuntimeException ex) {
-                requests.remove(loading.download);
-                loading.download.cancel(false);
-                throw ex;
-            }
         } catch (RejectedExecutionException ex) {
+            snapshotDownloads.remove(id, loading.download);
             say(owner, "busy");
+            return;
+        }
+        try {
+            replace(owner, loading);
+        } catch (RuntimeException ex) {
+            loading.download.cancelDownload();
+            throw ex;
         }
     }
 
@@ -541,6 +569,7 @@ public class BotAiFlow {
                 OwnerLock ownerLock1 = lockOwner(owner);
                 try {
                     if (isCurrent(owner, loading)) {
+                        loading.download = null;
                         vault.materialize(owner, id, messageId, content);
                         openExport(owner, id);
                     }
@@ -561,6 +590,7 @@ public class BotAiFlow {
         OwnerLock lock = lockOwner(owner);
         try {
             if (isCurrent(owner, loading)) {
+                loading.download = null;
                 clear(owner);
                 say(owner, reason);
             }
@@ -854,8 +884,8 @@ public class BotAiFlow {
     private void discardFlow(Flow old) {
         if (old != null) {
             discardPending(old);
-            if (old.download != null && requests.remove(old.download)) {
-                old.download.cancel(false);
+            if (old.download != null) {
+                old.download.cancelDownload();
             }
         }
     }

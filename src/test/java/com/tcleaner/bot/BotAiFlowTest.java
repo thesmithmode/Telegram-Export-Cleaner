@@ -348,6 +348,69 @@ class BotAiFlowTest {
                 org.mockito.ArgumentMatchers.contains("API key"), any(InlineKeyboardMarkup.class));
     }
 
+    @Test
+    void cancelInterruptsDownloadAndReopeningCannotStartAnotherUntilItExits() throws Exception {
+        var started = new CountDownLatch(1);
+        var interrupted = new CountDownLatch(1);
+        var released = new java.util.concurrent.Semaphore(0);
+        var otherStarted = new CountDownLatch(1);
+        var originalContent = bytes(EXPORT);
+        when(messenger.readExportDocument(eq("held"), anyInt())).thenAnswer(call -> {
+            started.countDown();
+            try {
+                released.acquire();
+            } catch (InterruptedException ex) {
+                interrupted.countDown();
+                released.acquireUninterruptibly();
+            }
+            return originalContent;
+        });
+        when(messenger.readExportDocument(eq("other"), anyInt())).thenAnswer(call -> {
+            otherStarted.countDown();
+            return bytes(EXPORT);
+        });
+        String action = controller.offer(new AiExportController.OfferRequest(OWNER, 10, originalContent.length))
+                .getBody().get("callback");
+        try {
+            callbackForDocument(OWNER, action, "held");
+            assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(flow.cancelMessage(OWNER)).isTrue();
+            callbackForDocument(OWNER, action, "held");
+            openOfferedDocument(OTHER, "other");
+            assertThat(otherStarted.await(3, TimeUnit.SECONDS)).isTrue();
+            assertThat(interrupted.await(3, TimeUnit.SECONDS)).isTrue();
+            verify(messenger).readExportDocument(eq("held"), anyInt());
+            assertThat(flow.isInteractive(OWNER)).isFalse();
+        } finally {
+            released.release(2);
+        }
+        verify(messenger, timeout(5000)).sendSensitive(eq(OTHER),
+                org.mockito.ArgumentMatchers.contains("API key"), any(InlineKeyboardMarkup.class));
+        org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(5))
+                .until(() -> java.util.Arrays.equals(originalContent, new byte[originalContent.length]));
+        assertThat(flow.isInteractive(OWNER)).isFalse();
+        assertThatThrownBy(() -> vault.export(OWNER, action.substring("ai:offer:".length())))
+                .isInstanceOf(AiVault.Unavailable.class);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "0123456789ab0123456789ab01234567.syntheticValue42",
+            "sk-syntheticMoonshot1234567890"
+    })
+    void accidentallyPastedCredentialCannotBeConfirmedAsAnInstruction(String key) {
+        vault.save(OWNER, "openai", bytes(FAKE), true);
+        callback(OWNER, "ai:export:" + register(EXPORT));
+
+        assertThat(flow.message(message(OWNER, key))).isTrue();
+        verify(messenger).deleteSensitiveMessage(OWNER, 10);
+        assertThatThrownBy(() -> lastButton("ai:send:")).isInstanceOf(java.util.NoSuchElementException.class);
+        verify(adapter, never()).generate(any(), any(), anyString(), anyString());
+
+        assertThat(flow.message(message(OWNER, "release_notes_december_2026"))).isTrue();
+        assertThat(lastButton("ai:send:")).startsWith("ai:send:");
+    }
+
     private void openOfferedDocument(long owner, String fileId) {
         var offer = controller.offer(new AiExportController.OfferRequest(owner, 10, bytes(EXPORT).length));
         callbackForDocument(owner, offer.getBody().get("callback"), fileId);

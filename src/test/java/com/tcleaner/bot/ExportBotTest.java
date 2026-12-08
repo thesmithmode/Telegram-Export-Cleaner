@@ -61,6 +61,7 @@ class ExportBotTest {
     private SubscriptionService subscriptionServiceMock;
     private BotSecurityGate securityGateMock;
     private BotI18n i18n;
+    private SimpleMeterRegistry meterRegistry;
     private ExportBot bot;
 
     @BeforeEach
@@ -102,6 +103,7 @@ class ExportBotTest {
         });
 
         i18n = new BotI18n(newTestMessageSource());
+        meterRegistry = new SimpleMeterRegistry();
         bot = buildBot("https://test.example.com/dashboard/mini-app");
     }
 
@@ -132,6 +134,79 @@ class ExportBotTest {
         }
     }
 
+    @Test
+    void pollingOverloadFromOneOwnerLeavesRoomForAnotherOwnersCancellation() throws Exception {
+        var ai = mock(BotAiFlow.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
+        var started = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var cancelled = new CountDownLatch(1);
+        var following = new CountDownLatch(2);
+        var accepted = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        when(ai.callback(any(), any())).thenAnswer(call -> {
+            String action = call.getArgument(0, CallbackQuery.class).getData();
+            accepted.add(action);
+            if ("ai:add".equals(action)) {
+                started.countDown();
+                assertThat(release.await(15, TimeUnit.SECONDS)).isTrue();
+            }
+            if (List.of("ai:keys", "ai:large").contains(action)) {
+                following.countDown();
+            }
+            return true;
+        });
+        when(ai.cancelMessage(51L)).thenAnswer(call -> {
+            cancelled.countDown();
+            return true;
+        });
+        var batch = new java.util.ArrayList<Update>();
+        for (String action : List.of("ai:add", "ai:keys", "ai:large")) {
+            batch.add(createCallbackUpdate(42, 42, "private", action));
+        }
+        for (int i = 0; i < 300; i++) {
+            batch.add(createCallbackUpdate(42, 42, "private", "ai:flood"));
+        }
+        batch.add(createTextMessageUpdate(51, "/cancel"));
+        try (var caller = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var polling = caller.submit(() -> bot.getUpdatesConsumer().consume(batch));
+            try {
+                assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+                assertThat(cancelled.await(3, TimeUnit.SECONDS)).isTrue();
+                polling.get(3, TimeUnit.SECONDS);
+                assertThat(accepted).containsExactly("ai:add");
+            } finally {
+                release.countDown();
+            }
+            assertThat(following.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(accepted.subList(0, 3)).containsExactly("ai:add", "ai:keys", "ai:large");
+        }
+    }
+
+    @Test
+    void pollingBoundsTheTotalNumberOfAcceptedUpdatesAcrossOwners() throws Exception {
+        var ai = mock(BotAiFlow.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
+        var started = new CountDownLatch(256);
+        var release = new CountDownLatch(1);
+        when(ai.callback(any(), any())).thenAnswer(call -> {
+            started.countDown();
+            assertThat(release.await(15, TimeUnit.SECONDS)).isTrue();
+            return true;
+        });
+        var batch = new java.util.ArrayList<Update>();
+        for (long owner = 1; owner <= 257; owner++) {
+            batch.add(createCallbackUpdate(owner, owner, "private", "ai:add"));
+        }
+        try {
+            bot.getUpdatesConsumer().consume(batch);
+            assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(meterRegistry.get("bot.consume.overload.dropped").counter().count()).isEqualTo(1);
+        } finally {
+            release.countDown();
+            bot.shutdownUpdates();
+        }
+    }
+
     private ExportBot buildBot(String miniAppUrl) {
         BotKeyboards keyboards = new BotKeyboards(i18n);
         BotSessionRegistry sessionRegistry = new BotSessionRegistry();
@@ -150,7 +225,7 @@ class ExportBotTest {
         when(noPublisher.getIfAvailable()).thenReturn(null);
 
         return new ExportBot("token", miniAppUrl, messengerMock, i18n,
-                noPublisher, new SimpleMeterRegistry(), securityGateMock,
+                noPublisher, meterRegistry, securityGateMock,
                 cmdHandler, cbHandler);
     }
 
