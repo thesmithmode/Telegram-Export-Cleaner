@@ -25,11 +25,15 @@
              class="login-form__error">
             Sign-in verification failed. Please try again.
         </div>
+        <div th:if="${param.error != null and param.error[0] == 'forbidden'}"
+             class="login-form__error" role="alert">
+            This Telegram account does not have access to Dashboard.
+        </div>
         <div th:if="${param.logout != null}" class="login-form__notice">
             You have been signed out.
         </div>
 
-        <div class="login-form__widget">
+        <div class="login-form__widget" th:unless="${param.error != null and param.error[0] == 'forbidden'}">
             <p style="text-align:center;margin-bottom:16px;color:#555;font-size:15px;line-height:1.5">
                 Дашборд доступен только через Telegram.<br>
                 Откройте бота и нажмите кнопку <strong>Dashboard</strong>.
