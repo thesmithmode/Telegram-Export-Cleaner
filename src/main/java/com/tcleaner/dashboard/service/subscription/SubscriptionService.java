@@ -35,12 +35,7 @@ public class SubscriptionService {
     @Transactional
     public ChatSubscription create(long botUserId, long chatRefId, int periodHours,
                                    String desiredTimeMsk, Instant sinceDate) {
-        if (!ALLOWED_PERIODS.contains(periodHours)) {
-            throw new IllegalArgumentException("period_hours must be 24/48/72/168");
-        }
-        if (desiredTimeMsk == null || !TIME_PATTERN.matcher(desiredTimeMsk).matches()) {
-            throw new IllegalArgumentException("desired_time_msk must be HH:MM");
-        }
+        validateSchedule(periodHours, desiredTimeMsk);
         Instant now = Instant.now();
         if (sinceDate == null) {
             sinceDate = now;
@@ -84,6 +79,30 @@ public class SubscriptionService {
         log.info("Subscription created: id={} botUserId={} chatRefId={} period={}",
                 saved.getId(), botUserId, chatRefId, periodHours);
         return saved;
+    }
+
+    @Transactional(readOnly = true)
+    public Optional<ChatSubscription> findOwned(long botUserId, long id) {
+        return repository.findById(id).filter(subscription -> subscription.getBotUserId() == botUserId);
+    }
+
+    @Transactional
+    public ChatSubscription updateSchedule(long botUserId, long id, int periodHours, String desiredTimeMsk) {
+        ChatSubscription subscription = findOwned(botUserId, id).orElseThrow();
+        validateSchedule(periodHours, desiredTimeMsk);
+        subscription.setPeriodHours(periodHours);
+        subscription.setDesiredTimeMsk(desiredTimeMsk);
+        subscription.setUpdatedAt(Instant.now());
+        return repository.save(subscription);
+    }
+
+    private static void validateSchedule(int periodHours, String desiredTimeMsk) {
+        if (!ALLOWED_PERIODS.contains(periodHours)) {
+            throw new IllegalArgumentException("period_hours must be 24/48/72/168");
+        }
+        if (desiredTimeMsk == null || !TIME_PATTERN.matcher(desiredTimeMsk).matches()) {
+            throw new IllegalArgumentException("desired_time_msk must be HH:MM");
+        }
     }
 
     @Transactional
