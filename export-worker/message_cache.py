@@ -903,15 +903,21 @@ class MessageCache:
     # ------------------------------------------------------------------ #
 
     async def iter_messages_by_date(
-        self, chat_id: Union[int, str], from_date: str, to_date: str,
+        self, chat_id: Union[int, str], from_date: Optional[str], to_date: Optional[str],
         topic_id: int = 0,
+        *, exact_bounds: Optional[tuple[Optional[datetime], Optional[datetime]]] = None,
     ) -> AsyncGenerator[ExportedMessage, None]:
         if not self.enabled or self._db is None:
             return
 
         chat_id_int = int(chat_id)
-        ts_from = int(self._date_str_to_timestamp(from_date))
-        ts_to   = int(self._date_str_to_timestamp(to_date)) + 86400 - 1
+        if exact_bounds is None:
+            ts_from = int(self._date_str_to_timestamp(from_date))
+            ts_to = int(self._date_str_to_timestamp(to_date)) + 86400 - 1
+        else:
+            start, end = exact_bounds
+            ts_from = int(start.timestamp()) if start else -62135596800
+            ts_to = int(end.timestamp()) if end else 253402300799
         await self._touch(chat_id_int, topic_id)
 
         async with self._acquire_read() as rc:

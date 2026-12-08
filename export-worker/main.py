@@ -252,6 +252,13 @@ class ExportWorker:
                 )
             raise
 
+    async def _record_delivery_receipt(self, task_id: str, filename: str, message_id: int) -> None:
+        key = f"job:delivery-receipts:{task_id}"
+        async with self.control_redis.pipeline(transaction=True) as pipe:
+            pipe.hset(key, filename, str(message_id))
+            pipe.expire(key, 7 * 24 * 60 * 60)
+            await pipe.execute()
+
     async def _claim_result_send(self, job: ExportRequest) -> bool:
         """Atomically choose between an accepted cancellation and result send."""
         if not self.control_redis:
@@ -745,7 +752,13 @@ class ExportWorker:
         if self.message_cache and self.message_cache.enabled:
             cache_was_tried = True
             if has_date_filter:
-                result = await self._export_with_date_cache(job, topic_name)
+                start, end = self._date_bounds(job)
+                # The day cache cannot guarantee an exact partial-day snapshot.
+                result = None
+                if (start is None or start.time().isoformat() == "00:00:00") and (
+                    end is None or end.time().isoformat() == "23:59:59"
+                ) and not job.limit and not job.offset_id:
+                    result = await self._export_with_date_cache(job, topic_name)
             else:
                 result = await self._export_with_id_cache(job, topic_name)
             if result is not None:
@@ -788,6 +801,36 @@ class ExportWorker:
             return None
 
         return msg_count, messages_for_send
+
+    @staticmethod
+    def _date_bounds(job: ExportRequest):
+        start = ensure_utc(datetime.fromisoformat(job.from_date)) if job.from_date else None
+        end = ensure_utc(datetime.fromisoformat(job.to_date)) if job.to_date else None
+        if end is not None and len(job.to_date) == 10:
+            end += timedelta(days=1, seconds=-1)
+        if start is not None and end is not None and start > end:
+            raise ValueError("Invalid export date range")
+        return start, end
+
+    async def _covers_history(self, job: ExportRequest) -> bool:
+        if job.limit or job.offset_id or job.keywords or job.exclude_keywords:
+            return False
+        start, end = self._date_bounds(job)
+        if start is None and end is None:
+            return True
+        if job.source != "bot":
+            return False
+        # The upper bound of a quick range is its request-time snapshot.
+        excluded_after = None if job.period_preset else end
+        try:
+            return await asyncio.wait_for(
+                self.telegram_client.no_history_outside(
+                    job.chat_id, job.topic_id, start, excluded_after,
+                ),
+                timeout=2.0,
+            ) is True
+        except Exception:
+            return False
 
     async def _send_completed_result(
         self,
@@ -836,6 +879,8 @@ class ExportWorker:
         payload = SendResponsePayload(
                 task_id=job.task_id,
                 status="completed",
+                period_preset=job.period_preset,
+                complete_history=await self._covers_history(job) if msg_count else False,
                 messages=messages_for_send,
                 actual_count=msg_count,
                 user_chat_id=job.user_chat_id,
@@ -860,6 +905,7 @@ class ExportWorker:
         direct_bytes_count = None
         send_keepalive = None
         if self.control_redis:
+            await self.control_redis.set(f"job:delivery-started:{job.task_id}", job.task_id)
             send_keepalive = asyncio.create_task(
                 self._keep_result_send_claim_alive(job.task_id)
             )
@@ -990,6 +1036,7 @@ class ExportWorker:
                 **_redis_kwargs,
             )
 
+            self.java_client.delivery_receipt = self._record_delivery_receipt
             self.telegram_client.redis_client = self.control_redis
 
             logger.info("4️⃣  Initializing message cache (SQLite)...")
@@ -1195,7 +1242,6 @@ class ExportWorker:
                 is_cancelled_fn=self._make_cancel_checker(job.task_id),
             )
             gap_fetched = 0
-            gap_fetch_failed = False
             try:
                 new_count = await self._run_batch_loop(
                     job, iter_msgs, tracker, initial_count=fetched_count
@@ -1206,17 +1252,12 @@ class ExportWorker:
                 fetched_count = new_count
             except ExportCancelled:
                 raise
-            except Exception as e:
-                gap_fetch_failed = True
-                logger.warning(f"Failed fetching date gap [{gap_from} - {gap_to}]: {e}")
+            except Exception:
+                logger.warning("Failed to fetch date gap [%s - %s]", gap_from, gap_to)
+                raise
 
             if gap_fetched:
                 logger.info(f"  Fetched {gap_fetched} messages for [{gap_from} - {gap_to}]")
-            elif gap_fetch_failed:
-                logger.info(
-                    f"  Gap [{gap_from} - {gap_to}] was not marked as checked "
-                    "because Telegram fetch failed"
-                )
             elif self.message_cache and self.message_cache.enabled:
                 # Telegram вернул 0 сообщений — диапазон проверен, фиксируем чтобы не ходить снова
                 await self.message_cache.mark_date_range_checked(job.chat_id, gap_from, gap_to, topic_id=tid)
@@ -1463,21 +1504,7 @@ class ExportWorker:
         self, job: ExportRequest, topic_name: Optional[str] = None
     ) -> Optional[tuple[int, AsyncGenerator]]:
         tid = job.effective_topic_id
-        # Parse date filters
-        from_date = None
-        to_date = None
-        if job.from_date:
-            try:
-                dt = datetime.fromisoformat(job.from_date)
-                from_date = ensure_utc(dt)
-            except ValueError:
-                pass
-        if job.to_date:
-            try:
-                dt = datetime.fromisoformat(job.to_date)
-                to_date = ensure_utc(dt)
-            except ValueError:
-                pass
+        from_date, to_date = self._date_bounds(job)
 
         # Сначала start() без total, затем counting() → получение total → set_total().
         # Раньше total брали ДО start() ради одного API call, но это создавало
@@ -1578,19 +1605,11 @@ class ExportWorker:
             await tracker.finalize(count)
 
         if use_cache:
-            from_date_str = job.from_date[:10] if job.from_date else None
-            to_date_str   = job.to_date[:10]   if job.to_date   else None
-            if from_date_str and to_date_str:
-                self._last_export_cache_context = {
-                    "chat_id": int(job.chat_id),
-                    "topic_id": tid,
-                    "range_type": "date",
-                    "from_date": from_date_str,
-                    "to_date": to_date_str,
-                    "full_export": False,
-                }
-                gen = self.message_cache.iter_messages_by_date(
-                    job.chat_id, from_date_str, to_date_str, topic_id=tid
+            if from_date or to_date:
+                # A bounded request must never switch to the unrestricted ID iterator.
+                return count, self.message_cache.iter_messages_by_date(
+                    job.chat_id, None, None, topic_id=tid,
+                    exact_bounds=(from_date, to_date),
                 )
             else:
                 # No date filter: return all messages for this chat from cache
@@ -1710,6 +1729,7 @@ class ExportWorker:
             self._cache_stats_task = asyncio.create_task(self._cache_stats_loop())
 
         consecutive_errors = 0
+        queue_update = None
         max_consecutive_errors = int(getattr(settings, "MAIN_LOOP_MAX_CONSECUTIVE_ERRORS", 10))
 
         try:
@@ -1719,11 +1739,12 @@ class ExportWorker:
                     job = await self.queue_consumer.get_job()
 
                     if job:
-                        await self._update_all_queue_positions(job)
+                        if queue_update and not queue_update.done():
+                            queue_update.cancel()
+                        queue_update = asyncio.create_task(self._update_all_queue_positions(job))
                         await self.process_job(job)
                     else:
-                        # No job - should not happen with BLPOP timeout=0
-                        await asyncio.sleep(1)
+                        await asyncio.sleep(0.25)
                     consecutive_errors = 0
 
                 except asyncio.CancelledError:
@@ -1751,6 +1772,9 @@ class ExportWorker:
                     await asyncio.sleep(backoff)
 
         finally:
+            if queue_update:
+                queue_update.cancel()
+                await asyncio.gather(queue_update, return_exceptions=True)
             await self.cleanup()
 
     async def _cache_stats_loop(self) -> None:

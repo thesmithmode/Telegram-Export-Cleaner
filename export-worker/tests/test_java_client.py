@@ -1615,21 +1615,21 @@ class TestBuildFilename:
         finally:
             p.stop()
 
-    def test_only_from_date_falls_back_to_all(self):
+    def test_only_from_date_uses_boundary(self):
         _, p = _patch_settings()
         try:
             client = JavaBotClient()
             result = client._build_filename("Chat", "2025-06-01T00:00:00", None)
-            assert result == "Chat_all.txt"
+            assert result == "Chat_from_2025-06-01.txt"
         finally:
             p.stop()
 
-    def test_only_to_date_falls_back_to_all(self):
+    def test_only_to_date_uses_boundary(self):
         _, p = _patch_settings()
         try:
             client = JavaBotClient()
             result = client._build_filename("Chat", None, "2025-06-01T00:00:00")
-            assert result == "Chat_all.txt"
+            assert result == "Chat_to_2025-06-01.txt"
         finally:
             p.stop()
 
@@ -2682,3 +2682,10 @@ class TestHttpxLoggingRedaction:
         joined = "\n".join(r.getMessage() for r in caplog.records)
         assert "123456:SECRET" not in joined
         assert "/bot<REDACTED>/" in joined
+
+@pytest.mark.parametrize(("complete", "expected"), [(False, "chat_7d.txt"), (True, "chat_all.txt")])
+def test_requested_week_is_only_promoted_when_complete(complete, expected):
+    assert JavaBotClient._build_filename(
+        None, "2026-12-02", "2026-12-08", "chat",
+        period_preset="7d", complete_history=complete,
+    ) == expected
