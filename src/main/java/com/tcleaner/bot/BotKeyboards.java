@@ -20,6 +20,10 @@ import java.util.function.BooleanSupplier;
 @Component
 public class BotKeyboards {
 
+    static final String SETTINGS_LINKS_ENABLE = "settings:links:on";
+    static final String SETTINGS_LINKS_DISABLE = "settings:links:off";
+    static final String SETTINGS_BACK = "settings:back";
+
     private final BotI18n i18n;
     private final BooleanSupplier aiEnabled;
 
@@ -65,19 +69,24 @@ public class BotKeyboards {
                 .build();
     }
 
-    public InlineKeyboardMarkup settingsKeyboard(BotLanguage lang) {
+    public InlineKeyboardMarkup settingsKeyboard(BotLanguage lang, boolean preserveLinks) {
         var markup = InlineKeyboardMarkup.builder()
+                .keyboardRow(new InlineKeyboardRow(button(lang,
+                        preserveLinks ? "bot.settings.links_on" : "bot.settings.links_off",
+                        preserveLinks ? SETTINGS_LINKS_DISABLE : SETTINGS_LINKS_ENABLE)))
                 .keyboardRow(new InlineKeyboardRow(
                         button(lang, "bot.settings.change_language", ExportBot.CB_SETTINGS_LANGUAGE)));
         if (aiEnabled.getAsBoolean()) {
             markup.keyboardRow(new InlineKeyboardRow(button(lang, "bot.ai.add", "ai:add")))
                     .keyboardRow(new InlineKeyboardRow(button(lang, "bot.ai.keys_title", "ai:keys")));
         }
-        return markup.build();
+        return markup.keyboardRow(new InlineKeyboardRow(
+                button(lang, "bot.button.back", SETTINGS_BACK))).build();
     }
 
     public InlineKeyboardMarkup mainMenuKeyboard(BotLanguage lang) {
         return InlineKeyboardMarkup.builder()
+                .keyboardRow(new InlineKeyboardRow(button(lang, "bot.subui.open", BotSubscriptionCommands.OPEN)))
                 .keyboardRow(new InlineKeyboardRow(
                         button(lang, "bot.settings.title", ExportBot.CB_SETTINGS_OPEN)))
                 .build();
