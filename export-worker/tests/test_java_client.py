@@ -1215,6 +1215,7 @@ class TestDirectCachedResponse:
             ) as mock_send, patch.object(
                 client, "notify_empty_export", new_callable=AsyncMock
             ) as mock_notify:
+                mock_notify.return_value = True
                 success, bytes_count = await client.send_cached_response_direct(
                     SendResponsePayload(
                         task_id="direct_empty",
@@ -1304,6 +1305,7 @@ class TestDirectCachedResponse:
             ) as mock_notify, patch.object(
                 client, "_send_file_path_to_user", new_callable=AsyncMock
             ) as mock_send:
+                mock_notify.return_value = True
                 mock_stream.return_value = str(path)
                 success, bytes_count = await client.send_cached_response_direct(
                     SendResponsePayload(
@@ -2499,6 +2501,7 @@ class TestEmptyCleanedTextFromJava:
                  patch.object(client, "_send_file_path_to_user", new_callable=AsyncMock) as mock_send, \
                  patch.object(client, "notify_empty_export", new_callable=AsyncMock) as mock_notify_empty, \
                  patch.object(client, "notify_user_failure", new_callable=AsyncMock) as mock_notify_fail:
+                mock_notify_empty.return_value = True
                 mock_stream.return_value = _make_temp_json()
                 cleaned_path = _make_temp_text("")
                 mock_upload.return_value = cleaned_path
@@ -2530,6 +2533,7 @@ class TestEmptyCleanedTextFromJava:
                  patch.object(client, "_upload_file_to_java", new_callable=AsyncMock) as mock_upload, \
                  patch.object(client, "_send_file_path_to_user", new_callable=AsyncMock) as mock_send, \
                  patch.object(client, "notify_empty_export", new_callable=AsyncMock) as mock_notify_empty:
+                mock_notify_empty.return_value = True
                 mock_stream.return_value = _make_temp_json()
                 cleaned_path = _make_temp_text("   \n\t  \n  ")
                 mock_upload.return_value = cleaned_path
@@ -2556,6 +2560,7 @@ class TestEmptyCleanedTextFromJava:
                  patch.object(client, "_upload_file_to_java", new_callable=AsyncMock) as mock_upload, \
                  patch.object(client, "_send_file_path_to_user", new_callable=AsyncMock) as mock_send, \
                  patch.object(client, "notify_empty_export", new_callable=AsyncMock) as mock_notify_empty:
+                mock_notify_empty.return_value = True
                 mock_stream.return_value = _make_temp_json()
                 cleaned_path = _make_temp_text("\ufeff\u200b\u200d\u00a0 \n")
                 mock_upload.return_value = cleaned_path

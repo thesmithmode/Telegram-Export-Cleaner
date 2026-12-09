@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 from java_client import JavaBotClient
 from main import ExportWorker
 from message_cache import MessageCache
+from delivery_journal import DeliveryJournal
 from models import ExportRequest, ExportedMessage
 
 
@@ -190,3 +191,71 @@ async def test_empty_subscription_records_actual_telegram_outcome(
         worker.queue_consumer.mark_job_completed.assert_not_awaited()
         worker.queue_consumer.mark_job_failed.assert_awaited_once()
     post.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["empty", "converted", "direct-none", "direct-empty-file"])
+@pytest.mark.parametrize("outcome", [200, 429, "transport"])
+async def test_manual_empty_export_records_actual_telegram_outcome(
+    tmp_path, monkeypatch, route, outcome,
+):
+    """A text notification for an empty export must be accepted by Telegram
+    before the worker records delivery or completes the job.
+    """
+    worker = _make_worker()
+    client = JavaBotClient()
+    client.bot_token = "test-token"
+    worker.java_client = client
+    worker._delivery_journal = DeliveryJournal(tmp_path / "delivery.sqlite")
+    job = ExportRequest(
+        task_id=f"manual_empty_{route}",
+        user_id=123456789,
+        user_chat_id=123456789,
+        chat_id=-1001234567890,
+        limit=0,
+        offset_id=0,
+        source="bot",
+    )
+    messages = [] if route == "empty" else [
+        ExportedMessage(id=1, date="2026-04-23T12:00:00", text="row")
+    ]
+    worker._run_cache_aware_export = AsyncMock(return_value=(len(messages), messages))
+
+    post = AsyncMock()
+    if outcome == "transport":
+        post.side_effect = TimeoutError("synthetic Telegram timeout")
+    else:
+        post.return_value = httpx.Response(outcome, json={"ok": outcome == 200})
+    monkeypatch.setattr(client._http_client, "post", post)
+
+    if route == "converted":
+        empty_path = tmp_path / "converted-empty.txt"
+        empty_path.touch()
+        monkeypatch.setattr(client, "_upload_file_to_java", AsyncMock(return_value=str(empty_path)))
+    elif route.startswith("direct-"):
+        monkeypatch.setattr("main.settings.WORKER_DIRECT_CACHE_EXPORT", True)
+        worker.message_cache = MessageCache(db_path=str(tmp_path / "cache.sqlite"), enabled=True)
+        worker._last_export_direct_cache_eligible = True
+        if route == "direct-none":
+            monkeypatch.setattr(client, "_stream_messages_to_cleaned_text", AsyncMock(return_value=None))
+        else:
+            empty_path = tmp_path / "direct-empty.txt"
+            empty_path.write_text("\u200b", encoding="utf-8")
+            monkeypatch.setattr(
+                client, "_stream_messages_to_cleaned_text", AsyncMock(return_value=str(empty_path))
+            )
+
+    try:
+        await worker.process_job(job)
+    finally:
+        await client.aclose()
+
+    post.assert_awaited_once()
+    if outcome == 200:
+        worker.queue_consumer.mark_job_completed.assert_awaited_once()
+        worker.queue_consumer.mark_job_failed.assert_not_awaited()
+    else:
+        worker.queue_consumer.mark_job_completed.assert_not_awaited()
+        worker.queue_consumer.mark_job_failed.assert_awaited_once()
+    assert worker._pending_deliveries == {}
+    assert worker._delivery_journal.pending() == {}
