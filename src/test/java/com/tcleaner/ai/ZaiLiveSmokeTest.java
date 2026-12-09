@@ -15,12 +15,7 @@ class ZaiLiveSmokeTest {
 
     @Test
     void freeZaiModelRecapsSyntheticExportThroughTheBotAdapter() throws InterruptedException {
-        String configuredKey = System.getenv("ZAI_API_KEY");
-        if (configuredKey == null || configuredKey.isBlank()) {
-            System.out.println("WARNING: ZAI_API_KEY is not configured; skipping the live smoke request");
-            return;
-        }
-        byte[] key = configuredKey.getBytes(StandardCharsets.US_ASCII);
+        byte[] key = requireConfiguredKey(System.getenv("ZAI_API_KEY"));
         try {
             var provider = new AiProviders(new ObjectMapper(), "", "").get("zai");
             var model = provider.listTextModels(key).stream()
@@ -35,9 +30,7 @@ class ZaiLiveSmokeTest {
             }
             System.out.println("Z.ai synthetic recap passed for " + model.id());
         } catch (AiProviders.Failure ex) {
-            if (ex.error() == AiProviders.Error.AUTH || ex.error() == AiProviders.Error.QUOTA
-                    || ex.error() == AiProviders.Error.NETWORK || ex.error() == AiProviders.Error.TIMEOUT
-                    || ex.error() == AiProviders.Error.OVERLOAD || ex.error() == AiProviders.Error.MODEL) {
+            if (isTransientInfrastructureFailure(ex.error())) {
                 System.out.println("WARNING: Z.ai live smoke deferred after provider failure " + ex.getMessage());
             } else {
                 fail("Z.ai synthetic recap failed with " + ex.getMessage());
@@ -45,6 +38,17 @@ class ZaiLiveSmokeTest {
         } finally {
             Arrays.fill(key, (byte) 0);
         }
+    }
+
+    static byte[] requireConfiguredKey(String configuredKey) {
+        if (configuredKey == null || configuredKey.isBlank()) {
+            throw new IllegalStateException("ZAI_API_KEY is required for the Z.ai live smoke test");
+        }
+        return configuredKey.getBytes(StandardCharsets.US_ASCII);
+    }
+
+    static boolean isTransientInfrastructureFailure(AiProviders.Error error) {
+        return error == AiProviders.Error.NETWORK || error == AiProviders.Error.TIMEOUT;
     }
 
     @FunctionalInterface

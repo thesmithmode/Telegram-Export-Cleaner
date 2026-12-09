@@ -52,6 +52,16 @@ class AiShorterExportServiceTest {
     }
 
     @Test
+    void acceptsValidNumericChatAndInclusiveMetadataLimits() {
+        var boundary = metadata(123456789L, 1, 0, 0, "30d", "f".repeat(4096), "t".repeat(4096),
+                "k".repeat(4096), "e".repeat(4096), true, "R".repeat(64));
+
+        assertThat(sources.eligible(23, boundary)).isTrue();
+        assertThat(sources.eligible(23, metadata("x".repeat(256), null, null, null, null,
+                null, null, null, null, null, null))).isTrue();
+    }
+
+    @Test
     void storesMetadataEncryptedOwnerScopedAndExpiresIt() {
         String id = "12345678-1234-1234-1234-123456789abc";
         var metadata = metadata("@private_channel", 5, 800, 91, null, "from-custom", "to-custom",
