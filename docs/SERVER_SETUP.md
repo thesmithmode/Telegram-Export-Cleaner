@@ -32,7 +32,7 @@ dig +short your-domain.example.com
 # Установка Docker (официальный способ)
 curl -fsSL https://get.docker.com | sh
 sudo apt-get update
-sudo apt-get install -y sqlite3
+sudo apt-get install -y sqlite3 python3
 sudo usermod -aG docker $USER
 newgrp docker
 
@@ -116,7 +116,9 @@ curl -I https://your-domain.example.com/dashboard/login
 к Java и отправить результат пользователю ещё во время обновления.
 
 Перед заменой worker guard до 25 секунд проверяет ready и staging, оставляя
-Java и старый worker работать. При пустых очередях он кратко откладывает
+Java и старый worker работать. Он проверяет общий сегмент сети по текущим
+подключениям Docker, а не по имени сети; поддерживаются IPv4 и IPv6.
+При пустых очередях он кратко откладывает
 записи в выделенный Redis TEC (`CLIENT PAUSE … WRITE`, максимум 20 секунд),
 повторно проверяет состояние и останавливает только worker. После проверки
 отключения его Redis-клиентов записи возобновляются. До запуска нового worker
