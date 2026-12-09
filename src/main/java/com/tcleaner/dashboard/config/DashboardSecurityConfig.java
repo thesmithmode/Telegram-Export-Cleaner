@@ -52,8 +52,11 @@ public class DashboardSecurityConfig {
         http
             .securityMatcher("/dashboard/mini-app/ai-settings", "/dashboard/mini-app/api/ai/**")
             .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
-            .authorizeHttpRequests(auth -> auth.anyRequest().permitAll())
-            // These retired paths must reach MVC's missing-handler response rather than admin login.
+            .authorizeHttpRequests(auth -> auth.anyRequest().denyAll())
+            // Keep returning 404 even if a future version accidentally restores a handler.
+            .exceptionHandling(errors -> errors
+                .authenticationEntryPoint((request, response, ex) -> response.setStatus(404))
+                .accessDeniedHandler((request, response, ex) -> response.setStatus(404)))
             .csrf(csrf -> csrf.ignoringRequestMatchers("/dashboard/mini-app/ai-settings",
                     "/dashboard/mini-app/api/ai/**"));
         return http.build();
