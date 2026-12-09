@@ -423,15 +423,33 @@ jobs:
 
             # ── Запуск python-worker после того как java-bot здоров ───────────
             echo "Запускаем python-worker..."
+            # Creating without starting cannot claim any work; allow rollback on failure here.
+            if ! docker compose -f docker-compose.prod.yml --env-file .env up -d --no-deps --no-start python-worker; then
+              echo "FAIL: python-worker could not be created"
+              rollback
+              exit 1
+            fi
+            if ! CANDIDATE_WORKER_ID=$(docker inspect --format='{{.Id}}' telegram-export-worker) ||
+                [[ ! "$CANDIDATE_WORKER_ID" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "FAIL: could not identify the unstarted python-worker"
+              rollback
+              exit 1
+            fi
             CANDIDATE_WORKER_MAY_HAVE_RUN=1
-            if ! docker compose -f docker-compose.prod.yml --env-file .env up -d python-worker; then
+            if ! docker start "$CANDIDATE_WORKER_ID" >/dev/null; then
+              # A failed start command alone does not prove the container never ran.
+              # Only accept a positive stay-created signal from the exact candidate.
+              if CANDIDATE_STATE=$(docker inspect --format='{{.State.Status}} {{.State.StartedAt}}' "$CANDIDATE_WORKER_ID") &&
+                  [[ "$CANDIDATE_STATE" == 'created 0001-01-01T00:00:00Z' ]]; then
+                CANDIDATE_WORKER_MAY_HAVE_RUN=0
+              fi
               echo "FAIL: python-worker could not start"
               rollback
               exit 1
             fi
             WORKER_OK=""
             for i in $(seq 1 20); do
-              WORKER_STATUS=$(docker inspect --format='{{.State.Status}}' telegram-export-worker 2>/dev/null || echo "missing")
+              WORKER_STATUS=$(docker inspect --format='{{.State.Status}}' "$CANDIDATE_WORKER_ID" 2>/dev/null || echo "missing")
               if [ "$WORKER_STATUS" = "running" ]; then
                 WORKER_OK=1
                 echo "python-worker запущен после $((i*3)) сек"

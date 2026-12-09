@@ -157,6 +157,106 @@ class ReleaseQueueGuardTests(unittest.TestCase):
         self.assertFalse(calls)
 
 
+class WorkerStartupRollbackTests(unittest.TestCase):
+    def run_startup(self, scenario):
+        # Exercise the actual two workflow blocks with the real queue guard.
+        # Docker is stubbed so no containers can be created/stopped.
+        workflow = (SCRIPT.parent.parent / ".github/workflows/build.yml").read_text()
+        rollback = workflow.split("            rollback() {\n", 1)[1].split("\n            }", 1)[0]
+        launch = workflow.split('            echo "Запускаем python-worker..."\n', 1)[1]
+        launch = launch.split('            WORKER_OK=""', 1)[0]
+        command = "rollback() {\n" + textwrap.dedent(rollback) + "\n}\n" + textwrap.dedent(launch)
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            trace = folder / "docker-calls"
+            fake = folder / "docker"
+            fake.write_text(textwrap.dedent(r"""
+                #!/usr/bin/env bash
+                case "$1" in
+                  compose)
+                    if [[ "${IMAGE_TAG:-new}" == rollback ]]; then
+                      echo "restore old images" >> "$TRACE"
+                      exit 0
+                    fi
+                    if [[ " $* " == *" --no-start "* && "$SCENARIO" != missing ]]; then
+                      echo "create candidate" >> "$TRACE"
+                      exit 0
+                    fi
+                    exit 1
+                    ;;
+                  start)
+                    [[ "$2" == "$FIXTURE_ID" ]] || exit 99
+                    echo "start candidate" >> "$TRACE"
+                    [[ "$SCENARIO" == started ]] && exit 0 || exit 1
+                    ;;
+                  ps)
+                    printf '%s\n' 'telegram-export-java-bot candidate-java' 'telegram-export-redis existing-redis'
+                    [[ "$SCENARIO" == missing ]] || printf 'telegram-export-worker %s\n' "$FIXTURE_ID"
+                    ;;
+                  inspect)
+                    if [[ "$2" == --format=* ]]; then format="${2#--format=}"; target="$3";
+                    else format="$3"; target="$4"; fi
+                    case "$format" in
+                      '{{.Id}}') printf '%s\n' "$FIXTURE_ID" ;;
+                      '{{.State.Status}} {{.State.StartedAt}}')
+                        [[ "$target" == "$FIXTURE_ID" ]] || exit 99
+                        case "$SCENARIO" in
+                          created) echo 'created 0001-01-01T00:00:00Z' ;;
+                          previously-started) echo 'created 2026-01-01T00:00:00Z' ;;
+                          exited-busy) echo 'exited 2026-01-01T00:00:00Z' ;;
+                          unknown) exit 1 ;;
+                        esac
+                        ;;
+                      *NetworkSettings*)
+                        if [[ "$SCENARIO" == exited-busy ]]; then echo exited; else echo created; fi
+                        ;;
+                      *) exit 99 ;;
+                    esac
+                    ;;
+                  exec)
+                    case "$6" in
+                      INFO) printf 'run_id:0123456789abcdef0123456789abcdef01234567\r\n' ;;
+                      EVAL_RO) echo busy ;;
+                      *) exit 99 ;;
+                    esac
+                    ;;
+                  *) exit 99 ;;
+                esac
+            """).lstrip())
+            fake.chmod(0o700)
+            env = os.environ | {
+                "PATH": f"{folder}:{os.environ['PATH']}", "TRACE": str(trace), "SCENARIO": scenario,
+                "FIXTURE_ID": "a" * 64, "DRAIN_TIMEOUT_SECONDS": "0",
+                "PREV_JAVA_ID": "previous-java", "PREV_WORKER_ID": "previous-worker",
+            }
+            result = subprocess.run(["bash", "-ec", command], env=env, cwd=SCRIPT.parent.parent,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
+            return result, trace.read_text().splitlines() if trace.exists() else []
+
+    def test_successful_start_keeps_candidate(self):
+        result, calls = self.run_startup("started")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(calls, ["create candidate", "start candidate"], result.stdout)
+
+    def test_create_failure_restores_old_images(self):
+        result, calls = self.run_startup("missing")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(calls, ["restore old images"], result.stdout)
+
+    def test_failed_start_of_proven_never_started_candidate_restores_old_images(self):
+        result, calls = self.run_startup("created")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(calls, ["create candidate", "start candidate", "restore old images"], result.stdout)
+
+    def test_never_skips_queue_guard_when_candidate_may_have_run(self):
+        for scenario in ("previously-started", "exited-busy", "unknown"):
+            with self.subTest(scenario=scenario):
+                result, calls = self.run_startup(scenario)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(calls, ["create candidate", "start candidate"], result.stdout)
+                self.assertIn("candidate worker is not proven idle", result.stdout)
+
+
 @unittest.skipUnless(shutil.which("redis-server") and shutil.which("redis-cli"),
                      "requires Redis 7 binaries on PATH")
 class RedisFenceIntegrationTest(unittest.TestCase):

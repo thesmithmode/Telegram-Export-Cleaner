@@ -202,6 +202,36 @@ class AiProvidersTest {
         assertThat(calls.get()).isEqualTo(2);
     }
 
+    @ParameterizedTest
+    @CsvSource({"429,1305,NETWORK", "429,1113,QUOTA", "429,1302,QUOTA",
+            "400,1261,CONTEXT", "400,1211,MODEL", "400,1212,MODEL"})
+    void glmDistinguishesServiceOverloadFromAccountAndRequestErrors(int status, String code,
+                                                                     AiProviders.Error expected) {
+        var calls = new AtomicInteger();
+        var providers = new AiProviders(new ObjectMapper(), request -> {
+            calls.incrementAndGet();
+            return reply(status, "{\"error\":{\"code\":\"" + code + "\",\"message\":\"private fixture\"}}");
+        }, "", "");
+        var zai = providers.get("zai");
+        assertThatThrownBy(() -> zai.generateRecap(bytes(FAKE), zai.models().getFirst(), "question", "data"))
+                .isInstanceOfSatisfying(AiProviders.Failure.class, failure -> {
+                    assertThat(failure.error()).isEqualTo(expected);
+                    assertThat(failure.getMessage()).doesNotContain("private fixture");
+                });
+        assertThat(calls.get()).isEqualTo(1);
+    }
+
+    @Test
+    void glmDoesNotPublishTokenTruncatedTextAsACompleteRecap() {
+        var providers = new AiProviders(new ObjectMapper(), request -> reply(200, """
+                {"choices":[{"finish_reason":"length","message":{"content":"Only the beginning"}}]}
+                """), "", "");
+        var zai = providers.get("zai");
+        assertThatThrownBy(() -> zai.generateRecap(bytes(FAKE), zai.models().getFirst(), "question", "data"))
+                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                        failure -> assertThat(failure.error()).isEqualTo(AiProviders.Error.RESPONSE));
+    }
+
     @Test
     void unsupportedOrInterruptedCatalogNeverCallsTransport() {
         var providers = new AiProviders(new ObjectMapper(), request -> {

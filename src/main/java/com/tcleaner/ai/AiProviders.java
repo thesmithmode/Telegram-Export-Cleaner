@@ -421,7 +421,13 @@ public class AiProviders {
                                 appendText(output, part);
                             }
                         });
-                case CHAT -> output.append(result.path("choices").path(0).path("message").path("content").asText(""));
+                case CHAT -> {
+                    JsonNode choice = result.path("choices").path(0);
+                    if ("length".equals(choice.path("finish_reason").asText())) {
+                        throw new Failure(Error.RESPONSE);
+                    }
+                    output.append(choice.path("message").path("content").asText(""));
+                }
                 default -> throw new Failure(Error.RESPONSE);
             }
             if (output.toString().isBlank()) {
@@ -452,8 +458,13 @@ public class AiProviders {
                     throw new Failure(Error.AUTH);
                 }
                 if (code == 402 || code == 429) {
-                    throw "zai".equals(id) ? new Failure(Error.QUOTA, code, zaiErrorCode(response.body()))
-                            : new Failure(Error.QUOTA);
+                    if ("zai".equals(id)) {
+                        String reason = zaiErrorCode(response.body());
+                        // 1305 is Z.ai overload, not the user's quota/balance.
+                        throw new Failure(code == 429 && "1305".equals(reason) ? Error.NETWORK : Error.QUOTA,
+                                code, reason);
+                    }
+                    throw new Failure(Error.QUOTA);
                 }
                 if (code == 404) {
                     throw new Failure(Error.MODEL);
@@ -463,6 +474,13 @@ public class AiProviders {
                 }
                 if (code == 400 && body != null) {
                     String reason = providerErrorCode(response.body());
+                    if ("zai".equals(id)) {
+                        switch (reason) {
+                            case "1261" -> throw new Failure(Error.CONTEXT);
+                            case "1211", "1212" -> throw new Failure(Error.MODEL);
+                            default -> { /* The other 400 errors use the common parsing below. */ }
+                        }
+                    }
                     if (contextError(response.body())) {
                         throw new Failure(Error.CONTEXT);
                     }
