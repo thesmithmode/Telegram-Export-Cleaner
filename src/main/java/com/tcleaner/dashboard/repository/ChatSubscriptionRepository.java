@@ -54,4 +54,14 @@ public interface ChatSubscriptionRepository extends JpaRepository<ChatSubscripti
     int archiveUnreachableIfUnchanged(@Param("id") long id,
                                       @Param("expectedLastConfirmAt") Instant expectedLastConfirmAt,
                                       @Param("archivedAt") Instant archivedAt);
+
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query("UPDATE ChatSubscription s SET s.status = com.tcleaner.dashboard.domain.SubscriptionStatus.ARCHIVED, "
+            + "s.updatedAt = :archivedAt WHERE s.id = :id "
+            + "AND s.status = com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE "
+            + "AND s.confirmSentAt = :expectedConfirmSentAt AND s.confirmSentAt < :archiveCutoff")
+    int archiveIfStillDue(@Param("id") long id,
+                          @Param("expectedConfirmSentAt") Instant expectedConfirmSentAt,
+                          @Param("archiveCutoff") Instant archiveCutoff,
+                          @Param("archivedAt") Instant archivedAt);
 }

@@ -1,6 +1,10 @@
 package com.tcleaner.dashboard.service.subscription;
 
 import com.tcleaner.core.TelegramExporter;
+import com.tcleaner.bot.BotI18n;
+import com.tcleaner.bot.BotKeyboards;
+import com.tcleaner.bot.BotMessenger;
+import com.tcleaner.core.BotLanguage;
 import com.tcleaner.dashboard.domain.BotUser;
 import com.tcleaner.dashboard.domain.Chat;
 import com.tcleaner.dashboard.domain.ChatSubscription;
@@ -12,6 +16,8 @@ import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.data.domain.PageRequest;
@@ -24,6 +30,13 @@ import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 @SpringBootTest
 @Transactional
@@ -249,22 +262,6 @@ class SubscriptionServiceTest {
         assertThat(updated.getLastFailureAt()).isBetween(before, after);
     }
 
-    // ─── Happy path: markConfirmSent ───────────────────────────────────────────
-
-    @Test
-    @DisplayName("markConfirmSent: confirmSentAt обновляется до текущего времени")
-    void markConfirmSentUpdatesConfirmSentAt() {
-        Instant sinceDate = Instant.now().minusSeconds(3600);
-        ChatSubscription sub = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "18:00", sinceDate);
-        assertThat(sub.getConfirmSentAt()).isNull();
-
-        Instant before = Instant.now();
-        ChatSubscription updated = subscriptionService.markConfirmSent(sub.getId());
-        Instant after = Instant.now();
-
-        assertThat(updated.getConfirmSentAt()).isBetween(before, after);
-    }
-
     @Test
     @DisplayName("markConfirmSentIfUnchanged: only starts deadline for the same unconfirmed request")
     void markConfirmSentIfUnchangedUsesCompareAndSet() {
@@ -299,6 +296,47 @@ class SubscriptionServiceTest {
                 .isFalse();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    @DisplayName("archive scheduler rechecks the confirmation after finding overdue rows")
+    void schedulerArchivesOnlyIfConfirmationRemainsOverdue(boolean ownerConfirmed) {
+        ChatSubscription sub = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null);
+        Instant sentAt = Instant.now().minusSeconds(72 * 3600);
+        sub.setConfirmSentAt(sentAt);
+        subscriptionRepo.saveAndFlush(sub);
+
+        ChatSubscriptionRepository staleCandidates = mock(ChatSubscriptionRepository.class);
+        BotMessenger messenger = mock(BotMessenger.class);
+        BotI18n i18n = mock(BotI18n.class);
+        BotKeyboards keyboards = mock(BotKeyboards.class);
+        BotUserUpserter users = mock(BotUserUpserter.class);
+        when(staleCandidates.findDueForArchive(any())).thenAnswer(invocation -> {
+            List<ChatSubscription> found = subscriptionRepo.findDueForArchive(invocation.getArgument(0));
+            assertThat(found).containsExactly(sub);
+            if (ownerConfirmed) {
+                subscriptionService.confirmReceived(sub.getId());
+                subscriptionRepo.flush();
+            }
+            return found;
+        });
+        when(i18n.msg((BotLanguage) null, "bot.sub.archived")).thenReturn("Synthetic archive");
+        ConfirmationScheduler scheduler = new ConfirmationScheduler(staleCandidates, subscriptionService,
+                messenger, i18n, keyboards, users, new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+
+        scheduler.archiveUnconfirmed(Instant.now());
+
+        ChatSubscription result = subscriptionService.findById(sub.getId()).orElseThrow();
+        assertThat(result.getStatus()).isEqualTo(
+                ownerConfirmed ? SubscriptionStatus.ACTIVE : SubscriptionStatus.ARCHIVED);
+        if (ownerConfirmed) {
+            assertThat(result.getConfirmSentAt()).isNull();
+            assertThat(result.getLastConfirmAt()).isAfter(sentAt);
+            verify(messenger, times(0)).trySend(anyLong(), anyString());
+        } else {
+            verify(messenger).trySend(BOT_USER_ID, "Synthetic archive");
+        }
+    }
+
     // ─── Happy path: confirmReceived ───────────────────────────────────────────
 
     @Test
@@ -306,7 +344,7 @@ class SubscriptionServiceTest {
     void confirmReceivedUpdatesLastConfirmAtAndClearsSentAt() {
         Instant sinceDate = Instant.now().minusSeconds(3600);
         ChatSubscription sub = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "19:00", sinceDate);
-        subscriptionService.markConfirmSent(sub.getId());
+        assertThat(subscriptionService.markConfirmSentIfUnchanged(sub.getId(), sub.getLastConfirmAt())).isTrue();
 
         Instant before = Instant.now();
         ChatSubscription updated = subscriptionService.confirmReceived(sub.getId());
