@@ -247,7 +247,7 @@ public class BotAiFlow {
                 }
                 case "retry" -> recover(owner, args[2], action, admission);
                 case "another" -> recover(owner, args[2], action, admission);
-                case "otherkey" -> recover(owner, args[2], action, admission);
+                case "recovermodel", "otherkey" -> recover(owner, args[2], action, admission);
                 case "cancelrecap" -> {
                     Job job = jobs.get(owner);
                     if (job != null && job.id.equals(args[2])) {
@@ -1039,6 +1039,8 @@ public class BotAiFlow {
         replace(owner, flow);
         if ("otherkey".equals(action) || previous.isEmpty()) {
             pickRecapProfile(owner, flow);
+        } else if ("recovermodel".equals(action)) {
+            loadOneOffModels(owner, flow);
         } else if ("another".equals(action)) {
             askRecapInstruction(owner, flow);
         } else if (recovery.retryable()) {
@@ -1145,8 +1147,12 @@ public class BotAiFlow {
                     return;
                 }
                 checkActive(job);
-                deliver(owner, job, answer);
-                sendRecovery(owner, flow, null, false);
+                if (deliver(owner, job, answer)) {
+                    checkActive(job);
+                    sendRecovery(owner, flow, null, false);
+                } else {
+                    reportRetry(owner, job, flow, "unavailable");
+                }
             } finally {
                 Arrays.fill(content, (byte) 0);
                 if (key != null) {
@@ -1199,7 +1205,8 @@ public class BotAiFlow {
             }
             sendRecovery(owner, failed, message, "error_network".equals(message)
                     || "error_response".equals(message) || "analysis_timeout".equals(message)
-                    || "error_timeout".equals(message) || "error_overload".equals(message));
+                    || "error_timeout".equals(message) || "error_overload".equals(message)
+                    || "unavailable".equals(message));
         } finally {
             unlockOwner(owner, lock);
         }
@@ -1216,6 +1223,9 @@ public class BotAiFlow {
                 rows.add(row(label(owner, "another_question"), "ai:another:" + id));
             }
             rows.add(row(label(owner, "other_connection"), "ai:otherkey:" + id));
+            if ("too_large".equals(message)) {
+                rows.add(row(label(owner, "models"), "ai:recovermodel:" + id));
+            }
             if ("too_large".equals(message) && exportSources != null && exportSources.lookup(owner, flow.exportId)
                     .filter(source -> !periods(source).isEmpty()).isPresent()) {
                 rows.add(row(label(owner, "shorter_period"), "ai:smaller:" + id));
@@ -1274,15 +1284,26 @@ public class BotAiFlow {
                     .map(p -> row(i18n.msg(language(owner), periodLabel(p)), "ai:smaller:" + id + ":" + p))
                     .toList());
         } else if (periods(source).contains(period)) {
-            Instant end = bound(source.toDate(), true);
+            Instant end = bound(source.toDate(), true).truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
             String task = admission.start(() -> exportJobs.enqueueShorter(owner, owner,
                     new AiShorterExportService.Metadata(source.chatId(), source.topicId(), source.limit(), source.offsetId(),
-                            period, end.minus(Duration.ofDays(DAYS.get(period))).toString(), end.toString(),
+                            period, queueDate(end.minus(Duration.ofDays(DAYS.get(period)))), queueDate(end),
                             source.keywords(), source.excludeKeywords(), source.preserveLinks(), id)));
             if (task != null) {
-                say(owner, "shorter_queued");
+                var keyboard = InlineKeyboardMarkup.builder()
+                        .keyboardRow(row(i18n.msg(language(owner), "bot.button.cancel_export"),
+                                ExportBot.CB_CANCEL_EXPORT + ":" + task)).build();
+                int sent = messenger.sendWithKeyboardGetId(owner, label(owner, "shorter_queued"), keyboard);
+                if (sent <= 0 || !exportJobs.storeQueueMsgId(task, owner, sent)) {
+                    exportJobs.markQueueMessageRefFinal(task, true);
+                }
             }
         }
+    }
+
+    private static String queueDate(Instant instant) {
+        return java.time.format.DateTimeFormatter.ISO_LOCAL_DATE_TIME
+                .format(instant.atOffset(java.time.ZoneOffset.UTC));
     }
 
     private static void stopTimeout(Job job) {
@@ -1291,7 +1312,7 @@ public class BotAiFlow {
         }
     }
 
-    private void deliver(long owner, Job job, String answer) {
+    private boolean deliver(long owner, Job job, String answer) {
         for (int from = 0; from < answer.length();) {
             synchronized (job) {
                 checkActive(job);
@@ -1300,9 +1321,12 @@ public class BotAiFlow {
             if (end < answer.length() && Character.isHighSurrogate(answer.charAt(end - 1))) {
                 end--;
             }
-            messenger.sendSensitive(owner, answer.substring(from, end), null);
+            if (!messenger.sendSensitive(owner, answer.substring(from, end), null)) {
+                return false;
+            }
             from = end;
         }
+        return true;
     }
 
     enum CancelNotice {

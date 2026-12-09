@@ -74,6 +74,7 @@ class BotAiFlowTest {
         var users = mock(BotUserUpserter.class);
         when(users.getLanguage(anyLong())).thenReturn(Optional.of("en"));
         messenger = mock(BotMessenger.class);
+        when(messenger.sendSensitive(anyLong(), anyString(), any())).thenReturn(true);
         when(messenger.deleteSensitiveMessage(anyLong(), anyInt())).thenReturn(true);
         when(messenger.askSensitiveReply(anyLong(), anyString())).thenReturn(99);
         var i18n = new BotI18n(new BotI18nConfig().botMessageSource());
@@ -186,15 +187,26 @@ class BotAiFlowTest {
         assertThat(flow.message(message(OWNER, "Same fixture question"))).isTrue();
         verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
                 org.mockito.ArgumentMatchers.startsWith("This export does not fit"), any(InlineKeyboardMarkup.class));
-        callback(OWNER, lastButton("ai:otherkey:"));
-        callback(OWNER, lastButton("ai:pickprofile:"));
-        callback(OWNER, lastButton("ai:oncemodels:"));
+        callback(OWNER, lastButton("ai:recovermodel:"));
         verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq("Choose a model"), any(InlineKeyboardMarkup.class));
         callback(OWNER, lastButton("ai:oncemodel:"));
         callback(OWNER, lastButton("ai:resume:"));
         verify(messenger, timeout(2000)).sendSensitive(OWNER, "Alternate result", null);
         verify(adapter).generateRecap(any(), eq(alternate), eq("Same fixture question"), eq(EXPORT));
         assertThat(vault.activeProfile(OWNER).orElseThrow().modelId()).isEqualTo(MODEL.id());
+    }
+
+    @Test
+    void failedTelegramDeliveryOffersRetryInsteadOfFollowup() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT))).thenReturn("Fixture answer");
+        when(messenger.sendSensitive(OWNER, "Fixture answer", null)).thenReturn(false);
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:summary:"));
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.contains("AI analysis or this export is unavailable"), any(InlineKeyboardMarkup.class));
+        assertThat(lastButton("ai:retry:")).startsWith("ai:retry:");
+        verify(messenger, never()).sendSensitive(eq(OWNER), eq("Continue with this export"), any());
     }
 
     @Test
@@ -224,10 +236,15 @@ class BotAiFlowTest {
         callback(OWNER, smaller + ":30d");
         verify(producer, never()).enqueueShorter(anyLong(), anyLong(), any());
         var next = new com.tcleaner.ai.AiShorterExportService.Metadata("@fixture_channel", 7, 0, 0, "7d",
-                "2026-01-24T00:00:00Z", "2026-01-31T00:00:00Z", "include", "exclude", true, recovery);
+                "2026-01-24T00:00:00", "2026-01-31T00:00:00", "include", "exclude", true, recovery);
         when(producer.enqueueShorter(OWNER, OWNER, next)).thenReturn("synthetic_job");
+        when(messenger.sendWithKeyboardGetId(eq(OWNER), anyString(), any())).thenReturn(51);
+        when(producer.storeQueueMsgId("synthetic_job", OWNER, 51)).thenReturn(true);
         callback(OWNER, smaller + ":7d");
         verify(producer).enqueueShorter(OWNER, OWNER, next);
+        verify(producer).storeQueueMsgId("synthetic_job", OWNER, 51);
+        verify(messenger).sendWithKeyboardGetId(eq(OWNER), anyString(), org.mockito.ArgumentMatchers.argThat(keyboard ->
+                keyboard.getKeyboard().getFirst().getFirst().getCallbackData().equals("cancel_export:synthetic_job")));
         String shortExport = register("Short fixture");
         when(sources.lookup(OWNER, shortExport)).thenReturn(Optional.of(next));
         when(adapter.generateRecap(any(), eq(MODEL), eq("Fixture question"), eq("Short fixture")))
@@ -274,7 +291,7 @@ class BotAiFlowTest {
         String smaller = lastButton("ai:smaller:");
         callback(OWNER, smaller);
         var expected = new com.tcleaner.ai.AiShorterExportService.Metadata("@fixture_channel", 7, 0, 0, "7d",
-                "2026-01-24T23:59:59Z", "2026-01-31T23:59:59Z", null, null, true, smaller.split(":")[2]);
+                "2026-01-24T23:59:59", "2026-01-31T23:59:59", null, null, true, smaller.split(":")[2]);
         when(producer.enqueueShorter(OWNER, OWNER, expected)).thenReturn("synthetic_job");
 
         callback(OWNER, smaller + ":7d");
@@ -1340,7 +1357,7 @@ class BotAiFlowTest {
             firstPart.countDown();
             assertThat(cancelled.await(5, TimeUnit.SECONDS)).isTrue();
             delivered.countDown();
-            return null;
+            return true;
         }).when(messenger).sendSensitive(eq(OWNER),
                 org.mockito.ArgumentMatchers.startsWith("aaaa"), isNull());
         var bot = pollingBot(mock(BotSecurityGate.class), mock(ExportBotCommandHandler.class));

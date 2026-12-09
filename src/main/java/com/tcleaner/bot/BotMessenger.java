@@ -422,11 +422,13 @@ public class BotMessenger {
         }
     }
 
-    public void sendSensitive(long chatId, String text, InlineKeyboardMarkup keyboard) {
+    public boolean sendSensitive(long chatId, String text, InlineKeyboardMarkup keyboard) {
         try {
-            telegramClient.execute(buildMessage(chatId, text).disableWebPagePreview(true).replyMarkup(keyboard).build());
+            return telegramClient.execute(buildMessage(chatId, text).disableWebPagePreview(true)
+                    .replyMarkup(keyboard).build()) != null;
         } catch (TelegramApiException | RuntimeException ex) {
             log.warn("Could not send an AI bot message");
+            return false;
         }
     }
 }
