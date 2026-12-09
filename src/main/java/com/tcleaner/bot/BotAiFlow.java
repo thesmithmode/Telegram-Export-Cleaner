@@ -508,7 +508,9 @@ public class BotAiFlow {
                     return;
                 }
                 key = vault.open(flow.pendingKey, binding(owner, flow));
-                discardPending(flow);
+                if (validationAdmission == null) {
+                    discardPending(flow);
+                }
             } finally {
                 unlockOwner(owner, ownerLock0);
             }
@@ -518,10 +520,19 @@ public class BotAiFlow {
                 } else {
                     var decision = validationAdmission.acquire(owner, flow.provider);
                     if (!decision.admitted()) {
-                        keyFailure(owner, flow, "busy");
+                        probeAdmissionDenied(owner, flow);
                         return;
                     }
                     try (var lease = decision.lease()) {
+                        OwnerLock ownerLock1 = lockOwner(owner);
+                        try {
+                            if (!isCurrent(owner, flow)) {
+                                return;
+                            }
+                            discardPending(flow);
+                        } finally {
+                            unlockOwner(owner, ownerLock1);
+                        }
                         providers.get(flow.provider).probeRecap(key, flow.model);
                     }
                 }
@@ -540,6 +551,18 @@ public class BotAiFlow {
             keyFailure(owner, flow, "error_" + ex.error().name().toLowerCase(java.util.Locale.ROOT));
         } catch (RuntimeException ex) {
             keyFailure(owner, flow, "unavailable");
+        }
+    }
+
+    private void probeAdmissionDenied(long owner, Flow flow) {
+        OwnerLock lock = lockOwner(owner);
+        try {
+            if (isCurrent(owner, flow)) {
+                flow.step = Step.PROBE;
+                say(owner, "busy");
+            }
+        } finally {
+            unlockOwner(owner, lock);
         }
     }
 
