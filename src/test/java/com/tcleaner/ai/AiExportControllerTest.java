@@ -88,4 +88,16 @@ class AiExportControllerTest {
         assertThat(new AiExportController(vault, new BotI18n(new BotI18nConfig().botMessageSource()), users)
                 .shorterExport(42, "offer")).isEmpty();
     }
+    @Test
+    void legacyControllerDoesNotPretendToStoreMetadata() {
+        var i18n = new BotI18n(new BotI18nConfig().botMessageSource());
+        var legacy = new AiExportController(vault, i18n, users);
+        var withSource = new AiExportController.OfferRequest(42, 9, 100, "@fixture", 5, null, null,
+                null, null, null, null, null, null, null, "unrecognized-task-id");
+        assertThat(legacy.offer(withSource).getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        var offered = controller.offer(withSource);
+        assertThat(offered.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(offered.getBody()).containsKey("recoveryId").doesNotContainValue("unrecognized-task-id");
+    }
+
 }
