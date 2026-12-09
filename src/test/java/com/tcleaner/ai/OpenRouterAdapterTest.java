@@ -125,6 +125,97 @@ class OpenRouterAdapterTest {
                         ex -> assertThat(ex.error()).isEqualTo(AiProviders.Error.AUTH));
     }
 
+    @Test
+    void catalogKeepsMalformedPricesUnknownAndOptionalSchemaFieldsSafe() {
+        var providers = new AiProviders(new ObjectMapper(), request -> {
+            if (request.uri().getPath().endsWith("/key")) {
+                return reply(200, "{\"data\":{}}");
+            }
+            return reply(200, """
+                    {"data":[
+                      {"id":"vendor/no-architecture","context_length":8192},
+                      {"id":"vendor/no-input-modalities","architecture":{"output_modalities":["text"]},"context_length":8192},
+                      {"id":"vendor/null-modalities","architecture":{"input_modalities":null,"output_modalities":null},"context_length":8192},
+                      {"id":"vendor/empty-prices","context_length":8192,"pricing":{"prompt":"","completion":null}},
+                      {"id":"vendor/empty-modalities","architecture":{"input_modalities":[],"output_modalities":[]},"context_length":8192},
+                      {"id":"vendor/wrong-modality-type","architecture":{"output_modalities":"text"},"context_length":8192},
+                      {"id":"vendor/wrong-endpoints-type","endpoints":"/api/v1/chat/completions","context_length":8192},
+                      {"id":"vendor/malformed-prices","architecture":{"input_modalities":["text"],"output_modalities":["text"]},
+                       "context_length":8192,"pricing":{"prompt":"not-a-number","completion":"-0.000001"}},
+                      {"id":"vendor/bad-expiration","context_length":8192,"expiration_date":"tomorrow"},
+                      {"id":"vendor/invalid-id!","context_length":8192},
+                      {"id":"vendor/no-context","context_length":64}
+                    ]}
+                    """);
+        }, "", "");
+
+        var models = providers.get("openrouter").listTextModels(KEY.getBytes(StandardCharsets.US_ASCII));
+
+        assertThat(models).extracting(AiProviders.Model::id)
+                .containsExactly("openrouter/free", "vendor/empty-prices", "vendor/malformed-prices",
+                        "vendor/no-architecture", "vendor/no-input-modalities", "vendor/null-modalities");
+        var empty = models.get(1);
+        assertThat(empty.inputPrice()).isNull();
+        assertThat(empty.outputPrice()).isNull();
+        var malformed = models.get(2);
+        assertThat(malformed.inputPrice()).isNull();
+        assertThat(malformed.outputPrice()).isNull();
+        assertThat(malformed.inputBudget()).isEqualTo(8192 - AiAnalysis.OUTPUT_TOKENS);
+    }
+
+    @Test
+    void mapsOpenRouterHttpStatusesToStableProviderErrors() {
+        assertCatalogStatus(403, AiProviders.Error.AUTH);
+        assertCatalogStatus(402, AiProviders.Error.QUOTA);
+        assertCatalogStatus(429, AiProviders.Error.QUOTA);
+        assertCatalogStatus(404, AiProviders.Error.MODEL);
+        assertCatalogStatus(500, AiProviders.Error.NETWORK);
+        assertCatalogStatus(400, AiProviders.Error.RESPONSE);
+    }
+
+    @Test
+    void rejectsMalformedCatalogEnvelopeAndProviderErrorPayload() {
+        assertCatalogFailure("[]", AiProviders.Error.RESPONSE);
+        assertCatalogFailure("{\"error\":{\"message\":\"denied\"}}", AiProviders.Error.RESPONSE);
+    }
+
+    @Test
+    void mapsOversizedChatRequestToContextFailure() {
+        var providers = new AiProviders(new ObjectMapper(), request -> reply(413, "{}"), "", "");
+        var model = new AiProviders.Model("vendor/model", 8000, null, null);
+
+        assertThatThrownBy(() -> providers.get("openrouter")
+                .probeRecap(KEY.getBytes(StandardCharsets.US_ASCII), model))
+                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                        ex -> assertThat(ex.error()).isEqualTo(AiProviders.Error.CONTEXT));
+    }
+
+    private static void assertCatalogStatus(int status, AiProviders.Error expected) {
+        var providers = new AiProviders(new ObjectMapper(), request -> {
+            if (request.uri().getPath().endsWith("/key")) {
+                return reply(200, "{\"data\":{}}");
+            }
+            return reply(status, "{}");
+        }, "", "");
+        assertThatThrownBy(() -> providers.get("openrouter")
+                .listTextModels(KEY.getBytes(StandardCharsets.US_ASCII)))
+                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                        ex -> assertThat(ex.error()).isEqualTo(expected));
+    }
+
+    private static void assertCatalogFailure(String body, AiProviders.Error expected) {
+        var providers = new AiProviders(new ObjectMapper(), request -> {
+            if (request.uri().getPath().endsWith("/key")) {
+                return reply(200, "{\"data\":{}}");
+            }
+            return reply(200, body);
+        }, "", "");
+        assertThatThrownBy(() -> providers.get("openrouter")
+                .listTextModels(KEY.getBytes(StandardCharsets.US_ASCII)))
+                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                        ex -> assertThat(ex.error()).isEqualTo(expected));
+    }
+
     private static String body(HttpRequest request) throws InterruptedException {
         var publisher = request.bodyPublisher().orElseThrow();
         var data = new ArrayList<String>();

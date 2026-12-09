@@ -70,7 +70,13 @@ class AiVaultTest {
         assertThat(newSnapshot).isNotEqualTo(oldSnapshot);
         assertThat(rotating.openKey(1, credential)).isEqualTo(FIXTURE);
         assertThat(rotating.export(1, exportId)).isEqualTo(FIXTURE);
-        assertThatThrownBy(() -> new AiVault(db, nextKey, "").openKey(1, credential))
+        AiVault newOnly = new AiVault(db, nextKey, "");
+        assertThat(newOnly.openKey(1, credential)).isEqualTo(FIXTURE);
+        assertThat(newOnly.export(1, exportId)).isEqualTo(FIXTURE);
+        AiVault oldOnly = new AiVault(db, master, "");
+        assertThatThrownBy(() -> oldOnly.openKey(1, credential))
+                .isInstanceOf(AiVault.Unavailable.class);
+        assertThatThrownBy(() -> oldOnly.export(1, exportId))
                 .isInstanceOf(AiVault.Unavailable.class);
 
         AiVault.RotationResult repeated = tx.execute(status -> rotating.rewrapStoredData());
