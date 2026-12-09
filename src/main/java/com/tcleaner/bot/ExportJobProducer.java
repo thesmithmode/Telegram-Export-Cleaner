@@ -208,6 +208,26 @@ public class ExportJobProducer {
     String enqueue(long userId, long userChatId, Object chatId, Integer topicId,
                    String fromDate, String toDate, String keywords, String excludeKeywords,
                    String cancelButtonText, String periodPreset) {
+        return enqueue(userId, userChatId, chatId, topicId, fromDate, toDate, keywords,
+                excludeKeywords, cancelButtonText, periodPreset, null, null, null, null);
+    }
+
+    /** Re-enqueue the exact export selection behind an owner-bound AI recap offer. */
+    public String enqueueShorter(long owner, long userChatId, com.tcleaner.ai.AiShorterExportService.Metadata metadata) {
+        Objects.requireNonNull(metadata, "metadata");
+        if (owner <= 0 || metadata.chatId() == null) {
+            throw new IllegalArgumentException("Invalid shorter export metadata");
+        }
+        return enqueue(owner, userChatId, metadata.chatId(), metadata.topicId(), metadata.fromDate(),
+                metadata.toDate(), metadata.keywords(), metadata.excludeKeywords(), null,
+                metadata.periodPreset(), metadata.recoveryId(), metadata.limit(), metadata.offsetId(),
+                metadata.preserveLinks());
+    }
+
+    private String enqueue(long userId, long userChatId, Object chatId, Integer topicId,
+                           String fromDate, String toDate, String keywords, String excludeKeywords,
+                           String cancelButtonText, String periodPreset, String recoveryId,
+                           Integer limit, Integer offsetId, Boolean preserveLinks) {
         String taskId = "export_" + UUID.randomUUID().toString().replace("-", "").substring(0, TASK_ID_LENGTH);
 
         ExportJobPayload payload = ExportJobPayload.builder()
@@ -223,7 +243,11 @@ public class ExportJobProducer {
                 .keywords(keywords)
                 .excludeKeywords(excludeKeywords)
                 .cancelButtonText(cancelButtonText)
-                .preserveLinks(users.preservesLinks(userId) ? Boolean.TRUE : null)
+                .preserveLinks(preserveLinks != null ? preserveLinks
+                        : (users.preservesLinks(userId) ? Boolean.TRUE : null))
+                .recoveryId(recoveryId)
+                .limit(limit == null ? 0 : limit)
+                .offsetId(offsetId == null ? 0 : offsetId)
                 .build();
 
         String json;

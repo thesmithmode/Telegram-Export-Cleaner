@@ -931,6 +931,11 @@ class ExportWorker:
                 subscription_id=job.subscription_id,
                 user_id=job.user_id,
                 source=job.source,
+                chat_id=job.chat_id,
+                topic_id=job.topic_id,
+                limit=job.limit,
+                offset_id=job.offset_id,
+                recovery_id=job.recovery_id,
         )
         direct_cache_export = bool(
             settings.WORKER_DIRECT_CACHE_EXPORT

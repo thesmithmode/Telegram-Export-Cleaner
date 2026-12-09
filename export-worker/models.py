@@ -65,6 +65,7 @@ class ExportRequest(BaseModel):
         default="bot", description="Request source: bot/api/subscription"
     )
     subscription_id: Optional[int] = Field(None, description="Subscription ID for subscription-initiated exports")
+    recovery_id: Optional[str] = Field(None, max_length=64, description="Opaque AI recap continuation id")
 
     @property
     def effective_topic_id(self) -> int:
@@ -224,6 +225,11 @@ class SendResponsePayload(BaseModel):
     preserve_links: bool = Field(default=False, description="Render Telegram URL entities as Markdown links")
     subscription_id: Optional[int] = Field(None, description="Subscription ID for lifecycle feedback")
     source: Optional[Literal["bot", "api", "subscription"]] = None
+    chat_id: Optional[Union[int, str]] = None
+    topic_id: Optional[int] = None
+    limit: Optional[int] = None
+    offset_id: Optional[int] = None
+    recovery_id: Optional[str] = Field(None, max_length=64)
 
 class ExportResponse(BaseModel):
 
