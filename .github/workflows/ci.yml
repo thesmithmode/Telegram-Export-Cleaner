@@ -59,7 +59,7 @@ jobs:
 
   zai-live-smoke:
     name: Z.ai Live Smoke
-    if: github.repository == 'thesmithmode/Telegram-Export-Cleaner' && github.ref == 'refs/heads/API-key'
+    if: github.repository == 'thesmithmode/Telegram-Export-Cleaner' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/API-key')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -144,13 +144,24 @@ jobs:
   # ─── Prod compose: Redis password must not land in command/healthcheck ─────
   compose-redis-secret:
     name: Prod compose Redis secret
-    runs-on: ubuntu-latest
+    # Noble packages Redis 7, matching the production Redis major version.
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
 
       - name: Assert rendered Redis command and healthcheck omit the password
         run: ops/check-prod-compose-redis-secret.sh
+
+      - name: Test release queue guard without production access
+        run: |
+          if ! command -v redis-server redis-cli >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y redis-server
+          fi
+          command -v redis-server redis-cli
+          redis-server --version | grep -Eq 'v=7[.]'
+          python3 ops/test-release-queue-guard.py
 
   # ─── Java stack smoke test ────────────────────────────────────────────────────
   # Запускает реальный JAR (не mock-контекст) и проверяет HTTP-контракты фильтров.

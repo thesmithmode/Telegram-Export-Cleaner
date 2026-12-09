@@ -1615,21 +1615,21 @@ class TestBuildFilename:
         finally:
             p.stop()
 
-    def test_only_from_date_falls_back_to_all(self):
+    def test_only_from_date_uses_boundary(self):
         _, p = _patch_settings()
         try:
             client = JavaBotClient()
             result = client._build_filename("Chat", "2025-06-01T00:00:00", None)
-            assert result == "Chat_all.txt"
+            assert result == "Chat_from_2025-06-01.txt"
         finally:
             p.stop()
 
-    def test_only_to_date_falls_back_to_all(self):
+    def test_only_to_date_uses_boundary(self):
         _, p = _patch_settings()
         try:
             client = JavaBotClient()
             result = client._build_filename("Chat", None, "2025-06-01T00:00:00")
-            assert result == "Chat_all.txt"
+            assert result == "Chat_to_2025-06-01.txt"
         finally:
             p.stop()
 
@@ -2682,3 +2682,65 @@ class TestHttpxLoggingRedaction:
         joined = "\n".join(r.getMessage() for r in caplog.records)
         assert "123456:SECRET" not in joined
         assert "/bot<REDACTED>/" in joined
+
+@pytest.mark.parametrize(("complete", "expected"), [(False, "chat_7d.txt"), (True, "chat_all.txt")])
+def test_requested_week_is_only_promoted_when_complete(complete, expected):
+    assert JavaBotClient._build_filename(
+        None, "2026-12-02", "2026-12-08", "chat",
+        period_preset="7d", complete_history=complete,
+    ) == expected
+
+
+@pytest.mark.asyncio
+async def test_confirmed_telegram_upload_survives_receipt_storage_failure():
+    import io
+    import httpx
+
+    client = JavaBotClient()
+    post = AsyncMock(return_value=httpx.Response(200, json={"result": {"message_id": 123}}))
+    client.delivery_receipt = AsyncMock(side_effect=RuntimeError("Redis unavailable"))
+    try:
+        with patch.object(client._http_client, "post", post):
+            assert await client._send_single_file(42, "export_test", io.BytesIO(b"ok"), "out.txt", "done")
+        client.delivery_receipt.assert_awaited_once_with("export_test", "out.txt", 123)
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("from_date", "to_date", "complete", "expected"), [
+    ("2025-01-01", "2025-01-07", True, "Экспорт за 7 дней (2025-01-01 — 2025-01-07 UTC). В файл вошла вся доступная история."),
+    (None, None, False, "Экспорт за 7 дней"),
+])
+async def test_quick_export_caption_is_forwarded(monkeypatch, from_date, to_date, complete, expected):
+    from types import SimpleNamespace
+
+    monkeypatch.delenv("AI_ANALYSIS_ENABLED", raising=False)
+    client = JavaBotClient()
+    payload = SimpleNamespace(
+        user_id=42, user_chat_id=42, task_id="quick", period_preset="7d",
+        complete_history=complete, from_date=from_date, to_date=to_date,
+    )
+    try:
+        with patch.object(client, "_send_file_path_to_user", AsyncMock(return_value=True)) as send:
+            assert await client._deliver_export(payload, "/tmp/example", "out.txt")
+            send.assert_awaited_once_with(42, "quick", "/tmp/example", filename="out.txt", export_caption=expected)
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_invalid_receipt_body_does_not_turn_confirmed_upload_into_failure():
+    import io
+    import httpx
+
+    client = JavaBotClient()
+    client.delivery_receipt = AsyncMock()
+    ids = [99]
+    try:
+        with patch.object(client._http_client, "post", AsyncMock(return_value=httpx.Response(200, json={}))):
+            assert await client._send_single_file(42, "job", io.BytesIO(b"x"), "out.txt", "done", ids)
+        assert not ids
+        client.delivery_receipt.assert_not_awaited()
+    finally:
+        await client.aclose()

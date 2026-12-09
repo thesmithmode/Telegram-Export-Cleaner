@@ -111,13 +111,28 @@ curl -I https://your-domain.example.com/dashboard/login
 
 ## 5. Обновление
 
-CI/CD (GitHub Actions) автоматически пушит новые образы в GHCR при мёрдже в `main`.
-Для обновления на сервере:
-```bash
-cd $SERVER_DEPLOY_PATH
-docker compose -f docker-compose.prod.yml --env-file .env pull
-docker compose -f docker-compose.prod.yml --env-file .env up -d --remove-orphans
-```
+Используйте production workflow GitHub Actions. Не заменяйте работающий
+`python-worker` напрямую через `compose up`: старый экспорт может обратиться
+к Java и отправить результат пользователю ещё во время обновления.
+
+Перед заменой worker guard до 25 секунд проверяет ready и staging, оставляя
+Java и старый worker работать. При пустых очередях он кратко откладывает
+записи в выделенный Redis TEC (`CLIENT PAUSE … WRITE`, максимум 20 секунд),
+повторно проверяет состояние и останавливает только worker. После проверки
+отключения его Redis-клиентов записи возобновляются. До запуска нового worker
+новые задания остаются в ready. Релиз сначала проверяет Java и маршрутизацию,
+и только потом создаёт и запускает новый worker отдельными шагами. Если
+создание не прошло или точный контейнер подтверждён как ещё ни разу не
+запускавшийся, поднимаются предыдущие образы без ожидания пустой ready-очереди.
+Если кандидат мог начать обработку, откат по-прежнему требует проверки через guard.
+
+Таймаут, неполный стек, занятая очередь, неоднозначное состояние или ошибка
+первой проверки прерывают обновление без остановки сервисов. Если после
+попытки остановки состояние подтвердить не удалось, не перезапускайте старый
+worker вслепую: сначала проверьте staging и факт доставки по журналу. Guard
+не удаляет и не переигрывает задания. Откат уже запущенного нового worker
+проходит ту же проверку. Не запускайте ручной deploy или другую Redis-паузу
+параллельно с этим workflow.
 
 ## 6. Бэкапы
 
@@ -131,8 +146,7 @@ docker compose -f docker-compose.prod.yml --env-file .env up -d --remove-orphans
 
 Production pipeline запускает этот backup автоматически до первого
 `docker compose up` и прерывает deploy при любой ошибке snapshot или integrity
-check. При ручном обновлении теми же командами из раздела 5 сначала обязательно
-запустите
+check. Для отдельного ручного создания backup:
 `TELEGRAM_CLEANER_BASE="$(docker compose -f docker-compose.prod.yml --env-file .env config --environment | sed -n 's/^HOST_DATA_PATH=//p')" ./ops/backup-cache.sh`.
 
 Pipeline до и после обновления выводит read-only снимок ingestion: `XINFO GROUPS`

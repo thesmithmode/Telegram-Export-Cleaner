@@ -30,6 +30,7 @@ public record ExportJobPayload(
         @JsonProperty("topic_id") Integer topicId,
         @JsonProperty("limit") int limit,
         @JsonProperty("offset_id") int offsetId,
+        @JsonProperty("period_preset") String periodPreset,
         @JsonProperty("from_date") String fromDate,
         @JsonProperty("to_date") String toDate,
         @JsonProperty("keywords") String keywords,

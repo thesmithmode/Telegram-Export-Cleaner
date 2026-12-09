@@ -199,6 +199,13 @@ public class ExportJobProducer {
     private String enqueue(long userId, long userChatId, Object chatId, Integer topicId,
                            String fromDate, String toDate, String keywords, String excludeKeywords,
                            String cancelButtonText) {
+        return enqueue(userId, userChatId, chatId, topicId, fromDate, toDate,
+                keywords, excludeKeywords, cancelButtonText, null);
+    }
+
+    String enqueue(long userId, long userChatId, Object chatId, Integer topicId,
+                   String fromDate, String toDate, String keywords, String excludeKeywords,
+                   String cancelButtonText, String periodPreset) {
         String taskId = "export_" + UUID.randomUUID().toString().replace("-", "").substring(0, TASK_ID_LENGTH);
 
         ExportJobPayload payload = ExportJobPayload.builder()
@@ -207,6 +214,7 @@ public class ExportJobProducer {
                 .userChatId(userChatId)
                 .chatId(chatId)
                 .topicId(topicId)
+                .periodPreset(periodPreset)
                 .fromDate(fromDate)
                 .toDate(toDate)
                 .keywords(keywords)

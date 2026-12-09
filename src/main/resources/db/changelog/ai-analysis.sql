@@ -26,3 +26,12 @@ CREATE TABLE ai_export_offers (
     expires_at INTEGER NOT NULL
 );
 CREATE INDEX ai_export_offers_expiry ON ai_export_offers(expires_at);
+
+--changeset tcleaner:ai-recap-profile
+CREATE TABLE ai_recap_profiles (
+    owner INTEGER PRIMARY KEY,
+    provider TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    input_budget INTEGER NOT NULL
+);
