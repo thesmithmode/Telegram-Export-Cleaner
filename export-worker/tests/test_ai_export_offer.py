@@ -172,16 +172,20 @@ async def test_failed_conversion_keeps_response_text_out_of_logs(status, caplog,
 
 
 async def test_follow_on_offer_carries_source_and_question_reference(tmp_path):
-    from models import SendResponsePayload
+    from models import ExportRequest, SendResponsePayload
 
     file = tmp_path / "synthetic.txt"
     file.write_bytes(TEXT)
-    payload = SendResponsePayload(
-        task_id="export_abcdef0123456789", status="completed", source="bot", messages=[],
-        chat_id="@fixture_channel", topic_id=5, from_date="2026-12-01T00:00:00Z",
-        to_date="2026-12-08T00:00:00Z", period_preset="7d", keywords="fixture",
-        exclude_keywords="exclude", preserve_links=True, recovery_id=EXPORT_ID,
-    )
+    # This is the row written by ExportJobProducer for the shortened export
+    # fixture exercised by BotAiFlowTest.
+    queued = ExportRequest.model_validate_json(json.dumps({
+        "task_id": "export_abcdef0123456789", "source": "bot", "user_id": 42,
+        "user_chat_id": 42, "chat_id": "@fixture_channel", "topic_id": 7,
+        "from_date": "2026-01-24T00:00:00", "to_date": "2026-01-31T00:00:00",
+        "period_preset": "7d", "limit": 0, "offset_id": 0, "keywords": "include",
+        "exclude_keywords": "exclude", "preserve_links": True, "recovery_id": EXPORT_ID,
+    }))
+    payload = SendResponsePayload(**queued.model_dump(), status="completed", messages=[])
     client = java_client.JavaBotClient()
     try:
         post = AsyncMock(return_value=httpx.Response(404))
@@ -191,11 +195,11 @@ async def test_follow_on_offer_carries_source_and_question_reference(tmp_path):
         assert sent["taskId"] == payload.task_id
         assert sent["chatId"] == "@fixture_channel"
         assert sent["messageId"] == 17
-        assert sent["topicId"] == 5
+        assert sent["topicId"] == 7
         assert sent["periodPreset"] == "7d"
         assert sent["fromDate"] == payload.from_date
         assert sent["toDate"] == payload.to_date
-        assert sent["keywords"] == "fixture"
+        assert sent["keywords"] == "include"
         assert sent["excludeKeywords"] == "exclude"
         assert sent["preserveLinks"] is True
         assert sent["recoveryId"] == EXPORT_ID
