@@ -71,3 +71,12 @@ CREATE TABLE ai_recap_recovery (
 );
 CREATE INDEX ai_recap_recovery_expiry ON ai_recap_recovery(expires_at);
 CREATE UNIQUE INDEX ai_recap_recovery_export ON ai_recap_recovery(owner, export_id);
+
+--changeset tcleaner:ai-shorter-export-source
+CREATE TABLE ai_export_sources (
+    id TEXT PRIMARY KEY,
+    owner INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    metadata BLOB NOT NULL
+);
+CREATE INDEX ai_export_sources_expiry ON ai_export_sources(expires_at);
