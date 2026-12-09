@@ -636,6 +636,11 @@ class QueueConsumer:
                         if not item then return 0 end
                         local ok, job = pcall(cjson.decode, item)
                         local id = ok and type(job) == 'table' and job.task_id
+                        local raw = nil
+                        local matched = false
+                        local delivery_started = nil
+                        local sending = nil
+                        local processing = nil
                         if type(id) == 'string' then
                             if redis.call('EXISTS', 'job:completed:' .. id, 'job:failed:' .. id) > 0 then
                                 redis.call('LPOP', KEYS[1])
@@ -643,21 +648,71 @@ class QueueConsumer:
                                 redis.call('SREM', 'staging:jobs', id)
                                 return 2
                             end
-                            local raw = redis.call('GET', 'staging:meta:' .. id)
+                            raw = redis.call('GET', 'staging:meta:' .. id)
                             local valid, meta = pcall(cjson.decode, raw or '')
-                            local matched = valid and type(meta) == 'table'
+                            matched = valid and type(meta) == 'table'
                                 and meta.queue == KEYS[1] and meta.payload == item
-                            if matched and (redis.call('EXISTS', 'cancel_export:' .. id) == 1
-                               or (redis.call('EXISTS', 'job:delivery-started:' .. id, 'job:sending:' .. id) == 0
-                               and redis.call('TTL', 'staging:meta:' .. id) == -1)) then
+                            delivery_started = redis.call('GET', 'job:delivery-started:' .. id)
+                            sending = redis.call('GET', 'job:sending:' .. id)
+                            processing = redis.call('GET', 'job:processing:' .. id)
+                            if matched and not delivery_started and not sending
+                               and (redis.call('EXISTS', 'cancel_export:' .. id) == 1
+                               or redis.call('TTL', 'staging:meta:' .. id) == -1) then
                                 redis.call('LMOVE', KEYS[1], KEYS[2], 'LEFT', 'RIGHT')
                                 redis.call('SREM', 'staging:jobs', id)
                                 return 1
                             end
                         end
+                        local destination_type = redis.call('TYPE', KEYS[3])
+                        if type(destination_type) == 'table' then destination_type = destination_type.ok end
+                        if destination_type ~= 'none' and destination_type ~= 'list' then
+                            return redis.error_reply('WRONGTYPE recovery review queue ' .. KEYS[3])
+                        end
+                        if type(id) == 'string' then
+                            local staging_jobs_type = redis.call('TYPE', 'staging:jobs')
+                            if type(staging_jobs_type) == 'table' then
+                                staging_jobs_type = staging_jobs_type.ok
+                            end
+                            if staging_jobs_type ~= 'none' and staging_jobs_type ~= 'set' then
+                                return redis.error_reply('WRONGTYPE recovery staging set staging:jobs')
+                            end
+                        end
+                        local review_meta_key = 'recovery:review:meta:' .. KEYS[3]
+                        local review_meta_type = redis.call('TYPE', review_meta_key)
+                        if type(review_meta_type) == 'table' then review_meta_type = review_meta_type.ok end
+                        if review_meta_type ~= 'none' and review_meta_type ~= 'list' then
+                            return redis.error_reply('WRONGTYPE recovery review metadata ' .. review_meta_key)
+                        end
+                        local reason = 'unparseable_payload'
+                        if type(id) == 'string' then
+                            reason = 'missing_or_mismatched_staging_metadata'
+                            if delivery_started or sending then
+                                reason = 'delivery_may_have_started'
+                            elseif matched then
+                                reason = 'staging_metadata_lifecycle_unexpected'
+                            end
+                        end
+                        local review_record = cjson.encode({
+                            task_id = id,
+                            source_queue = KEYS[1],
+                            review_queue = KEYS[3],
+                            payload = item,
+                            staging_meta = raw,
+                            processing_marker = processing,
+                            delivery_started_marker = delivery_started,
+                            sending_marker = sending,
+                            reason = reason,
+                        })
+                        -- Record reconciliation evidence before moving the payload.
+                        -- The exact payload remains staged if the destination write
+                        -- fails; the metadata list key and destination types are
+                        -- checked above so the move cannot silently discard it.
+                        redis.call('RPUSH', review_meta_key, review_record)
                         redis.call('LMOVE', KEYS[1], KEYS[3], 'LEFT', 'RIGHT')
                         if type(id) == 'string' then
                             redis.call('SREM', 'staging:jobs', id)
+                            redis.call('DEL', 'staging:meta:' .. id,
+                                'job:processing:' .. id, 'job:delivery-started:' .. id)
                         end
                         return 3
                         """, 3, staging, ready, self.queue_name + "_recovery_review",
