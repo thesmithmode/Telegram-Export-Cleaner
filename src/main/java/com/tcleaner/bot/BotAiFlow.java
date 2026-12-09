@@ -892,6 +892,14 @@ public class BotAiFlow {
         flow.step = Step.VERIFY;
         try {
             keyChecks.execute(() -> {
+                OwnerLock startLock = lockOwner(owner);
+                try {
+                    if (!isCurrent(owner, flow)) {
+                        return;
+                    }
+                } finally {
+                    unlockOwner(owner, startLock);
+                }
                 List<AiProviders.Model> models = List.of();
                 String error = "no_models";
                 try {
