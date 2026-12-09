@@ -188,7 +188,7 @@ class BotAiFlowTest {
         callback(OWNER, lastButton("ai:otherkey:"));
         callback(OWNER, lastButton("ai:pickprofile:"));
         callback(OWNER, lastButton("ai:oncemodels:"));
-        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq(i18n.msg(com.tcleaner.core.BotLanguage.EN, "bot.ai.models")), any(InlineKeyboardMarkup.class));
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq("Choose a model"), any(InlineKeyboardMarkup.class));
         callback(OWNER, lastButton("ai:oncemodel:"));
         callback(OWNER, lastButton("ai:resume:"));
         verify(messenger, timeout(2000)).sendSensitive(OWNER, "Alternate result", null);
