@@ -74,6 +74,38 @@ class MiniAppAiSettingsControllerTest {
     }
 
     @Test
+    void rendersEachCombinationOfKnownPricesAndFreeModels() {
+        when(adapter.listTextModels(any())).thenReturn(List.of(
+                new AiProviders.Model("free", 8000, BigDecimal.ZERO, BigDecimal.ZERO),
+                new AiProviders.Model("paid", 8000, BigDecimal.ONE, BigDecimal.TEN),
+                new AiProviders.Model("input-only", 8000, BigDecimal.ONE, null),
+                new AiProviders.Model("output-only", 8000, null, BigDecimal.TEN)));
+
+        assertThat(controller.models(TOKEN, new MiniAppAiSettingsController.KeyRequest("openrouter", KEY)))
+                .containsExactly(
+                        new MiniAppAiSettingsController.ModelView("free", "0", "0", true, true),
+                        new MiniAppAiSettingsController.ModelView("paid", "1", "10", false, true),
+                        new MiniAppAiSettingsController.ModelView("input-only", "1", null, false, false),
+                        new MiniAppAiSettingsController.ModelView("output-only", null, "10", false, false));
+    }
+
+    @Test
+    void exchangesValidInitDataAndMapsProviderStatusMetadata() {
+        when(auth.exchange("signed-init-data")).thenReturn("session-token");
+        assertThat(controller.exchange(new MiniAppAiSettingsController.ExchangeRequest("signed-init-data")))
+                .isEqualTo(new MiniAppAiSettingsController.ExchangeResponse("session-token", 300));
+
+        var response = controller.providerFailure(providerFailure(AiProviders.Error.QUOTA, 429, "1302"));
+        assertThat(response.getStatusCode().value()).isEqualTo(429);
+        assertThat(response.getBody()).containsEntry("providerStatus", "429")
+                .containsEntry("providerCode", "1302");
+        assertThat(controller.providerFailure(providerFailure(AiProviders.Error.RESPONSE, 502, "private secret!")).getBody())
+                .containsEntry("providerStatus", "502").doesNotContainKey("providerCode");
+        assertThat(controller.providerFailure(providerFailure(AiProviders.Error.RESPONSE, 502, null)).getBody())
+                .containsEntry("providerStatus", "502").doesNotContainKey("providerCode");
+    }
+
+    @Test
     void persistsOnlyAfterTheSelectedModelProbeSucceeds() {
         controller.models(TOKEN, new MiniAppAiSettingsController.KeyRequest("openrouter", KEY));
         var response = controller.probeAndSave(TOKEN,
@@ -188,6 +220,37 @@ class MiniAppAiSettingsControllerTest {
     }
 
     @Test
+    void validatesModelIdAndDeleteFieldsIndependently() {
+        assertThatThrownBy(() -> controller.probeAndSave(TOKEN,
+                new MiniAppAiSettingsController.SaveRequest("openrouter", KEY, null)))
+                .isInstanceOf(RuntimeException.class);
+        assertThatThrownBy(() -> controller.delete(TOKEN,
+                new MiniAppAiSettingsController.DeleteRequest(null, "123e4567-e89b-12d3-a456-426614174000")))
+                .isInstanceOf(RuntimeException.class);
+        assertThatThrownBy(() -> controller.delete(TOKEN,
+                new MiniAppAiSettingsController.DeleteRequest("OPENROUTER", "123e4567-e89b-12d3-a456-426614174000")))
+                .isInstanceOf(RuntimeException.class);
+        assertThatThrownBy(() -> controller.delete(TOKEN,
+                new MiniAppAiSettingsController.DeleteRequest("openrouter", null)))
+                .isInstanceOf(RuntimeException.class);
+        assertThatThrownBy(() -> controller.delete(TOKEN,
+                new MiniAppAiSettingsController.DeleteRequest("openrouter", "123e4567-e89b-12d3-a456-42661417400Z")))
+                .isInstanceOf(RuntimeException.class);
+        verify(vault, never()).delete(anyLong(), anyString(), anyString());
+    }
+
+    @Test
+    void enforcesKeyByteLengthProviderAndAsciiBeforeCatalogAdmission() {
+        assertThatThrownBy(() -> controller.models(TOKEN,
+                new MiniAppAiSettingsController.KeyRequest("openrouter", null))).isInstanceOf(RuntimeException.class);
+        assertThatThrownBy(() -> controller.models(TOKEN,
+                new MiniAppAiSettingsController.KeyRequest("openrouter", KEY + "é"))).isInstanceOf(RuntimeException.class);
+        assertThatThrownBy(() -> controller.models(TOKEN,
+                new MiniAppAiSettingsController.KeyRequest("openrouter", "a".repeat(513)))).isInstanceOf(RuntimeException.class);
+        verify(admission, never()).acquire(anyLong(), anyString());
+    }
+
+    @Test
     void translatesAdmissionDecisionsAndDisabledVaultIntoSafeErrors() {
         when(admission.acquire(42L, "openrouter")).thenReturn(
                 new AiValidationAdmission.Decision(AiValidationAdmission.Status.WAIT, null));
@@ -236,5 +299,16 @@ class MiniAppAiSettingsControllerTest {
 
         assertThat(response.getStatusCode().value()).isEqualTo(404);
         verify(vault).delete(42L, "openrouter", revision);
+    }
+
+    private static AiProviders.Failure providerFailure(AiProviders.Error error, int status, String code) {
+        try {
+            var constructor = AiProviders.Failure.class.getDeclaredConstructor(
+                    AiProviders.Error.class, int.class, String.class);
+            constructor.setAccessible(true);
+            return constructor.newInstance(error, status, code);
+        } catch (ReflectiveOperationException ex) {
+            throw new AssertionError(ex);
+        }
     }
 }
