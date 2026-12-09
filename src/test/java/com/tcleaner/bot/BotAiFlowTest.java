@@ -238,6 +238,21 @@ class BotAiFlowTest {
     }
 
     @Test
+    void cancelKeyButtonOnlyCancelsItsOwnPrompt() {
+        beginSetup(OWNER);
+        String old = lastButton("ai:cancelkey:");
+        beginSetup(OWNER);
+        String current = lastButton("ai:cancelkey:");
+        callback(OTHER, current);
+        callback(OWNER, old);
+        callback(OWNER, current);
+        assertThat(flow.message(message(OWNER, FAKE))).isTrue();
+        verify(adapter, never()).listTextCatalog(any());
+        verify(adapter, never()).listTextModels(any());
+        assertThat(vault.credentials(OWNER)).isEmpty();
+    }
+
+    @Test
     void failedSecretMessageDeletionNeverValidatesOrSavesTheKey() {
         when(messenger.deleteSensitiveMessage(eq(OWNER), eq(10))).thenReturn(false);
         beginSetup(OWNER);
@@ -1012,8 +1027,10 @@ class BotAiFlowTest {
         flow.message(message(OWNER, FAKE));
         awaitModels();
         selectAndProbe(OWNER);
-        verifySaved(OWNER);
-        callback(OWNER, "ai:export:" + export);
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("API key saved"), any(InlineKeyboardMarkup.class));
+        assertThat(lastButton("ai:export:")).isEqualTo("ai:export:" + export);
+        callback(OWNER, lastButton("ai:export:"));
         when(adapter.generateRecap(any(), eq(MODEL), eq("Extract the key decisions."), eq(EXPORT)))
                 .thenReturn("Decision");
         callback(OWNER, lastButton("ai:custom:"));

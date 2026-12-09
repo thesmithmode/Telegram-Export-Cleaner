@@ -60,6 +60,7 @@ public class BotAiFlow {
         List<AiProviders.Model> availableModels;
         String instruction;
         String recoveryId;
+        String setupReturn;
         List<AiVault.Profile> choices;
         int replyPromptId;
         String expectedRevision;
@@ -235,6 +236,15 @@ public class BotAiFlow {
                 case "keys" -> showKeys(owner);
                 case "large" -> say(owner, "too_large");
                 case "add" -> chooseProvider(owner);
+                case "cancelkey" -> {
+                    Flow flow = flows.get(owner);
+                    if (flow != null && flow.exportId == null && flow.nonce.equals(args[2])) {
+                        clear(owner);
+                        say(owner, "cancelled");
+                    } else {
+                        say(owner, "expired");
+                    }
+                }
                 case "retry" -> recover(owner, args[2], action, admission);
                 case "another" -> recover(owner, args[2], action, admission);
                 case "otherkey" -> recover(owner, args[2], action, admission);
@@ -369,7 +379,12 @@ public class BotAiFlow {
     }
 
     private void chooseProvider(long owner) {
+        Flow source = flows.get(owner);
         Flow flow = new Flow(Step.PROVIDER, now.get());
+        if (source != null && source.exportId != null && source.credential == null && isCurrent(owner, source)) {
+            flow.setupReturn = source.recoveryId == null ? "ai:export:" + source.exportId
+                    : "ai:otherkey:" + source.recoveryId;
+        }
         replace(owner, flow);
         var rows = providers.adapters().stream().filter(p -> AiProviders.supportsRecap(p.id()))
                 .map(p -> row(p.label(), action(flow, "issuer", p.id()))).toList();
@@ -390,11 +405,18 @@ public class BotAiFlow {
         Flow flow = new Flow(Step.KEY, now.get());
         flow.provider = provider;
         flow.expectedRevision = expectedRevision;
+        Flow previous = flows.get(owner);
+        if (previous != null && isCurrent(owner, previous)) {
+            flow.setupReturn = previous.setupReturn;
+        }
         replace(owner, flow);
         flow.replyPromptId = messenger.askSensitiveReply(owner, label(owner, "send_key"));
         if (flow.replyPromptId <= 0) {
             clear(owner);
             say(owner, "unavailable");
+        } else {
+            send(owner, label(owner, "key_prompt_controls"),
+                    List.of(row(label(owner, "cancel_action"), "ai:cancelkey:" + flow.nonce)));
         }
     }
 
@@ -560,7 +582,11 @@ public class BotAiFlow {
             return;
         }
         clear(owner);
-        say(owner, "saved");
+        if (flow.setupReturn == null) {
+            say(owner, "saved");
+        } else {
+            send(owner, label(owner, "saved"), List.of(row(label(owner, "recap_followup"), flow.setupReturn)));
+        }
     }
 
     private void offerProbe(long owner, Flow flow, AiProviders.Model model) {
