@@ -191,6 +191,33 @@ class OpenRouterAdapterTest {
     }
 
     @Test
+    void mapsPayloadTooLargeOnCatalogProbeToResponseFailure() {
+        var providers = new AiProviders(new ObjectMapper(), request -> {
+            assertThat(request.uri().getPath()).isEqualTo("/api/v1/key");
+            return reply(413, "{}");
+        }, "", "");
+
+        assertThatThrownBy(() -> providers.get("openrouter")
+                .listTextModels(KEY.getBytes(StandardCharsets.US_ASCII)))
+                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                        ex -> assertThat(ex.error()).isEqualTo(AiProviders.Error.RESPONSE));
+    }
+
+    @Test
+    void rejectsRecapPromptsAboveTheProviderRequestLimitBeforeSending() {
+        var providers = new AiProviders(new ObjectMapper(), request -> {
+            throw new AssertionError("oversized prompts must be rejected before transport");
+        }, "", "");
+        var model = new AiProviders.Model("vendor/model", 8000, null, null);
+        String oversized = "x".repeat(AiVault.MAX_BYTES * 6 + 20_000);
+
+        assertThatThrownBy(() -> providers.get("openrouter").generateRecap(
+                KEY.getBytes(StandardCharsets.US_ASCII), model, "summarize", oversized))
+                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                        ex -> assertThat(ex.error()).isEqualTo(AiProviders.Error.CONTEXT));
+    }
+
+    @Test
     void catalogPaginatesAfterAFullPageAndStopsAtTheFirstShortPage() {
         AtomicInteger pages = new AtomicInteger();
         String repeatedModel = "{\"id\":\"vendor/paged\",\"context_length\":8192}";
