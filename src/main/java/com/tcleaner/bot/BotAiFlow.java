@@ -1,6 +1,7 @@
 package com.tcleaner.bot;
 
 import com.tcleaner.ai.AiProviders;
+import com.tcleaner.ai.AiValidationAdmission;
 import com.tcleaner.ai.AiVault;
 import com.tcleaner.core.BotLanguage;
 import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
@@ -131,22 +132,35 @@ public class BotAiFlow {
     private final BotMessenger messenger;
     private final BotI18n i18n;
     private final BotUserUpserter users;
+    private final AiValidationAdmission validationAdmission;
     private final Supplier<Instant> now;
+
+    BotAiFlow(AiVault vault, AiProviders providers, BotMessenger messenger,
+              BotI18n i18n, BotUserUpserter users) {
+        this(vault, providers, messenger, i18n, users, Instant::now, null);
+    }
 
     @org.springframework.beans.factory.annotation.Autowired
     public BotAiFlow(AiVault vault, AiProviders providers, BotMessenger messenger,
-                     BotI18n i18n, BotUserUpserter users) {
-        this(vault, providers, messenger, i18n, users, Instant::now);
+                     BotI18n i18n, BotUserUpserter users, AiValidationAdmission validationAdmission) {
+        this(vault, providers, messenger, i18n, users, Instant::now, validationAdmission);
     }
 
     BotAiFlow(AiVault vault, AiProviders providers, BotMessenger messenger,
               BotI18n i18n, BotUserUpserter users, Supplier<Instant> now) {
+        this(vault, providers, messenger, i18n, users, now, null);
+    }
+
+    private BotAiFlow(AiVault vault, AiProviders providers, BotMessenger messenger,
+              BotI18n i18n, BotUserUpserter users, Supplier<Instant> now,
+              AiValidationAdmission validationAdmission) {
         this.vault = vault;
         this.providers = providers;
         this.messenger = messenger;
         this.i18n = i18n;
         this.users = users;
         this.now = now;
+        this.validationAdmission = validationAdmission;
         deadlines.setRemoveOnCancelPolicy(true);
     }
 
@@ -412,7 +426,19 @@ public class BotAiFlow {
             byte[] key = vault.open(sealed, binding(owner, flow));
             try {
                 var adapter = providers.get(provider);
-                var models = adapter.listTextModels(key);
+                List<AiProviders.Model> models;
+                if (validationAdmission == null) {
+                    models = adapter.listTextModels(key);
+                } else {
+                    var decision = validationAdmission.acquire(owner, provider);
+                    if (!decision.admitted()) {
+                        keyFailure(owner, flow, "busy");
+                        return;
+                    }
+                    try (var lease = decision.lease()) {
+                        models = adapter.listTextModels(key);
+                    }
+                }
                 OwnerLock ownerLock1 = lockOwner(owner);
                 try {
                     if (!isCurrent(owner, flow)) {
@@ -487,7 +513,18 @@ public class BotAiFlow {
                 unlockOwner(owner, ownerLock0);
             }
             try {
-                providers.get(flow.provider).probeRecap(key, flow.model);
+                if (validationAdmission == null) {
+                    providers.get(flow.provider).probeRecap(key, flow.model);
+                } else {
+                    var decision = validationAdmission.acquire(owner, flow.provider);
+                    if (!decision.admitted()) {
+                        keyFailure(owner, flow, "busy");
+                        return;
+                    }
+                    try (var lease = decision.lease()) {
+                        providers.get(flow.provider).probeRecap(key, flow.model);
+                    }
+                }
                 OwnerLock ownerLock1 = lockOwner(owner);
                 try {
                     if (isCurrent(owner, flow)) {
