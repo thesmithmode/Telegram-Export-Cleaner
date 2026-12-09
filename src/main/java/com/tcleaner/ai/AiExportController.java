@@ -35,8 +35,7 @@ public class AiExportController {
         }
         try {
             long owner = request.owner();
-            if (request.bytes() > AiVault.MAX_BYTES || vault.activeProfile(owner)
-                    .filter(p -> AiProviders.supportsRecap(p.credential().provider())).isEmpty()) {
+            if (request.bytes() > AiVault.MAX_BYTES) {
                 return ResponseEntity.notFound().build();
             }
             BotLanguage language = users.getLanguage(owner).flatMap(BotLanguage::fromCode).orElse(BotLanguage.EN);

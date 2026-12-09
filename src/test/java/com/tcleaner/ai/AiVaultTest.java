@@ -124,6 +124,35 @@ class AiVaultTest {
     }
 
     @Test
+    void keepsIndependentConnectionsAndExplicitDefault() {
+        var model = new AiProviders.Model("fixture", 1024, null, null);
+        assertThat(vault.saveConnection(42, "openai", null, FIXTURE, model)).isTrue();
+        assertThat(vault.saveConnection(42, "openrouter", null, FIXTURE, model)).isTrue();
+        assertThat(vault.activeProfile(42).orElseThrow().credential().provider()).isEqualTo("openai");
+        assertThat(vault.profiles(42)).hasSize(2);
+        var other = vault.profiles(42).getLast().credential();
+        assertThat(vault.setDefault(44, other.provider(), other.revision())).isFalse();
+        assertThat(vault.setDefault(42, other.provider(), other.revision())).isTrue();
+        assertThat(vault.activeProfile(42).orElseThrow().credential()).isEqualTo(other);
+        assertThat(vault.delete(42, other.provider(), other.revision())).isTrue();
+        assertThat(vault.activeProfile(42)).isEmpty();
+        assertThat(vault.saveConnection(42, other.provider(), other.revision(), FIXTURE, model)).isFalse();
+    }
+
+    @Test
+    void recapRecoveryIsEncryptedScopedAndSupersedesOldButtons() {
+        var export = vault.register(42, FIXTURE);
+        var credential = new AiVault.Credential("openai", "revision", true);
+        String old = vault.rememberRecap(42, export, credential, "first fixture question", true);
+        String id = vault.rememberRecap(42, export, credential, "latest fixture question", false);
+        assertThat(vault.recovery(41, id)).isEmpty();
+        assertThat(vault.recovery(42, old)).isEmpty();
+        assertThat(vault.recovery(42, id).orElseThrow().instruction()).isEqualTo("latest fixture question");
+        assertThat(db.queryForObject("SELECT instruction FROM ai_recap_recovery WHERE id = ?",
+                byte[].class, id)).doesNotContainSequence("latest fixture question".getBytes(StandardCharsets.UTF_8));
+    }
+
+    @Test
     void legacyProfilesRetainCatalogOutputLimit() {
         vault.save(43, "openai", FIXTURE, true);
         db.update("""
