@@ -900,6 +900,9 @@ public class BotAiFlow {
         flow.instruction = recovery.instruction();
         if (previous.isPresent()) {
             useProfile(flow, previous.get());
+            if (!flow.model.id().equals(recovery.model().id())) {
+                flow.model = recovery.model();
+            }
         }
         replace(owner, flow);
         if ("otherkey".equals(action) || previous.isEmpty()) {
@@ -1071,7 +1074,7 @@ public class BotAiFlow {
 
     private void sendRecovery(long owner, Flow flow, String message, boolean retryable) {
         try {
-            String id = vault.rememberRecap(owner, flow.exportId, flow.credential, flow.instruction, retryable);
+            String id = vault.rememberRecap(owner, flow.exportId, flow.credential, flow.instruction, retryable, flow.model);
             List<InlineKeyboardRow> rows = new ArrayList<>();
             if (retryable) {
                 rows.add(row(label(owner, "retry"), "ai:retry:" + id));
