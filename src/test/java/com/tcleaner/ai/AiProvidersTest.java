@@ -42,6 +42,9 @@ class AiProvidersTest {
             assertThat(AiProviders.looksLikeKey(invalid)).isFalse();
         }
         assertThat(AiProviders.accepts("moonshot", "sk-proj-synthetic_not_a_real_key1234")).isFalse();
+        assertThat(AiProviders.accepts("openai", "sk-or-v1-fixture_openrouter_credential123456")).isFalse();
+        assertThat(AiProviders.accepts("zai", "sk-or-v1-fixture_openrouter_credential123456")).isFalse();
+        assertThat(AiProviders.accepts("openrouter", "sk-or-v1-fixture_openrouter_credential123456")).isTrue();
         assertThat(AiProviders.accepts("c-fixture-provider", "AIzaSyntheticFixture1234567890")).isTrue();
         assertThat(AiProviders.isCustom("c-fixture-provider")).isTrue();
         assertThat(AiProviders.isCustom("custom")).isTrue();
@@ -114,7 +117,7 @@ class AiProvidersTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"401,AUTH", "403,AUTH", "429,QUOTA", "402,QUOTA", "404,MODEL", "503,NETWORK", "200,RESPONSE"})
+    @CsvSource({"401,AUTH", "403,AUTH", "429,QUOTA", "402,QUOTA", "404,MODEL", "503,OVERLOAD", "200,RESPONSE"})
     void errorsNeverCarryResponseBodiesOrKeys(int status, AiProviders.Error expected) {
         var providers = new AiProviders(new ObjectMapper(), request -> reply(status, "{\"error\":\"" + FAKE + "\"}"),
                 "", "");
@@ -281,14 +284,14 @@ class AiProvidersTest {
 
         assertThatThrownBy(() -> zai.generateRecap(bytes(FAKE), model, "question", "fixture"))
                 .isInstanceOfSatisfying(AiProviders.Failure.class, failure -> {
-                    assertThat(failure.error()).isEqualTo(AiProviders.Error.NETWORK);
-                    assertThat(failure.getMessage()).isEqualTo("NETWORK (HTTP 429, Z.ai code 1305)");
+                    assertThat(failure.error()).isEqualTo(AiProviders.Error.OVERLOAD);
+                    assertThat(failure.getMessage()).isEqualTo("OVERLOAD (HTTP 429, Z.ai code 1305)");
                 });
         assertThat(calls.get()).isEqualTo(1);
     }
 
     @ParameterizedTest
-    @CsvSource({"429,1305,NETWORK", "429,1113,QUOTA", "429,1302,QUOTA", "429,1308,QUOTA", "429,1311,QUOTA",
+    @CsvSource({"429,1305,OVERLOAD", "429,1113,QUOTA", "429,1302,QUOTA", "429,1308,QUOTA", "429,1311,QUOTA",
             "400,1261,CONTEXT", "400,1211,MODEL", "400,1212,MODEL"})
     void glmDistinguishesServiceOverloadFromAccountAndRequestErrors(int status, String code,
                                                                      AiProviders.Error expected) {
