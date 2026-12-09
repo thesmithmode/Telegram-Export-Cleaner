@@ -949,6 +949,7 @@ class JavaBotClient:
                 json={"owner": owner, "messageId": message_id, "bytes": size,
                       **({
                           "chatId": payload.chat_id,
+                          "taskId": payload.task_id,
                           "topicId": payload.topic_id,
                           "limit": payload.limit,
                           "offsetId": payload.offset_id,

@@ -800,6 +800,23 @@ public class BotAiFlow {
     private static final int MODEL_PAGE_SIZE = 8;
 
     private void handleAction(long owner, Flow flow, String action, String argument, BotWorkAdmission admission) {
+        if ("oncemodels".equals(action) && flow.step == Step.RECAP_CHOICE) {
+            loadOneOffModels(owner, flow);
+            return;
+        }
+        if ("oncepage".equals(action) && flow.step == Step.MODEL && flow.exportId != null) {
+            showOneOffModels(owner, flow, Integer.parseInt(argument));
+            return;
+        }
+        if ("oncemodel".equals(action) && flow.step == Step.MODEL && flow.exportId != null) {
+            flow.model = flow.availableModels.get(Integer.parseInt(argument));
+            showRecapChoice(owner, flow);
+            return;
+        }
+        if (flow.step == Step.MODEL && flow.exportId != null) {
+            say(owner, "expired");
+            return;
+        }
         if (flow.step != ACTION_STAGES.get(action)) {
             say(owner, "expired");
             return;
@@ -817,12 +834,7 @@ public class BotAiFlow {
             case "pickprofile" -> {
                 var choice = flow.choices.get(Integer.parseInt(argument));
                 useProfile(flow, choice);
-                flow.step = Step.RECAP_CHOICE;
-                send(owner, recapDisclosure(owner, flow),
-                        flow.instruction == null
-                            ? List.of(row(label(owner, "summary"), action(flow, "summary", "")),
-                                      row(label(owner, "custom_request"), action(flow, "custom", "")))
-                            : List.of(row(label(owner, "retry"), action(flow, "resume", ""))));
+                showRecapChoice(owner, flow);
             }
             case "resume" -> startRecap(owner, flow, flow.instruction, admission);
             case "probe" -> {
@@ -836,7 +848,84 @@ public class BotAiFlow {
         }
     }
 
+    private void showRecapChoice(long owner, Flow flow) {
+        flow.step = Step.RECAP_CHOICE;
+        List<InlineKeyboardRow> rows = new ArrayList<>();
+        if (flow.instruction == null) {
+            rows.add(row(label(owner, "summary"), action(flow, "summary", "")));
+            rows.add(row(label(owner, "custom_request"), action(flow, "custom", "")));
+        } else {
+            rows.add(row(label(owner, "retry"), action(flow, "resume", "")));
+        }
+        rows.add(row(label(owner, "models"), action(flow, "oncemodels", "")));
+        send(owner, recapDisclosure(owner, flow), rows);
+    }
+
+    private void loadOneOffModels(long owner, Flow flow) {
+        if (!matchesActiveProfile(owner, flow)) {
+            say(owner, "expired");
+            return;
+        }
+        flow.step = Step.VERIFY;
+        try {
+            keyChecks.execute(() -> {
+                List<AiProviders.Model> models = List.of();
+                String error = "no_models";
+                try {
+                    byte[] key = vault.openKey(owner, flow.credential);
+                    try {
+                        var adapter = providers.get(flow.provider);
+                        if (validationAdmission == null) {
+                            models = adapter.listTextModels(key);
+                        } else {
+                            var decision = validationAdmission.acquire(owner, flow.provider);
+                            if (decision.admitted()) {
+                                try (var lease = decision.lease()) {
+                                    models = adapter.listTextCatalog(key).models();
+                                }
+                            } else {
+                                error = "busy";
+                            }
+                        }
+                    } finally {
+                        Arrays.fill(key, (byte) 0);
+                    }
+                } catch (AiProviders.Failure ex) {
+                    error = "error_" + ex.error().name().toLowerCase(java.util.Locale.ROOT);
+                } catch (RuntimeException ex) {
+                    error = "unavailable";
+                }
+                OwnerLock lock = lockOwner(owner);
+                try {
+                    if (isCurrent(owner, flow)) {
+                        if (models.isEmpty()) {
+                            say(owner, error);
+                            showRecapChoice(owner, flow);
+                        } else {
+                            flow.availableModels = models;
+                            showOneOffModels(owner, flow, 0);
+                        }
+                    }
+                } finally {
+                    unlockOwner(owner, lock);
+                }
+            });
+            say(owner, "checking");
+        } catch (RejectedExecutionException ex) {
+            say(owner, "busy");
+            showRecapChoice(owner, flow);
+        }
+    }
+
+    private void showOneOffModels(long owner, Flow flow, int page) {
+        showModelPage(owner, flow, page, "oncemodel", "oncepage");
+    }
+
     private void showModels(long owner, Flow flow, int page) {
+        showModelPage(owner, flow, page, "model", "page");
+    }
+
+    private void showModelPage(long owner, Flow flow, int page, String selectAction, String pageAction) {
         var models = flow.availableModels;
         int pages = (models.size() + MODEL_PAGE_SIZE - 1) / MODEL_PAGE_SIZE;
         if (page < 0 || page >= pages) {
@@ -845,13 +934,13 @@ public class BotAiFlow {
         flow.step = Step.MODEL;
         List<InlineKeyboardRow> rows = new ArrayList<>();
         for (int i = page * MODEL_PAGE_SIZE; i < Math.min(models.size(), (page + 1) * MODEL_PAGE_SIZE); i++) {
-            rows.add(row(telegramButtonLabel(models.get(i).id()), action(flow, "model", Integer.toString(i))));
+            rows.add(row(telegramButtonLabel(models.get(i).id()), action(flow, selectAction, Integer.toString(i))));
         }
         if (page > 0) {
-            rows.add(row(label(owner, "previous"), action(flow, "page", Integer.toString(page - 1))));
+            rows.add(row(label(owner, "previous"), action(flow, pageAction, Integer.toString(page - 1))));
         }
         if (page + 1 < pages) {
-            rows.add(row(label(owner, "next"), action(flow, "page", Integer.toString(page + 1))));
+            rows.add(row(label(owner, "next"), action(flow, pageAction, Integer.toString(page + 1))));
         }
         send(owner, label(owner, "models"), rows);
     }
