@@ -2,13 +2,12 @@ package com.tcleaner.ai;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.boot.ApplicationArguments;
-import org.springframework.boot.ApplicationRunner;
 import org.springframework.stereotype.Component;
+import org.springframework.beans.factory.SmartInitializingSingleton;
 
-/** Runs the recoverable vault rewrap before the application starts serving requests. */
+/** Runs the recoverable vault rewrap before the web server starts accepting requests. */
 @Component
-public class AiVaultRotationRunner implements ApplicationRunner {
+public class AiVaultRotationRunner implements SmartInitializingSingleton {
     private static final Logger log = LoggerFactory.getLogger(AiVaultRotationRunner.class);
 
     private final AiVault vault;
@@ -18,7 +17,7 @@ public class AiVaultRotationRunner implements ApplicationRunner {
     }
 
     @Override
-    public void run(ApplicationArguments args) {
+    public void afterSingletonsInstantiated() {
         if (!vault.previousKeyConfigured()) {
             return;
         }
