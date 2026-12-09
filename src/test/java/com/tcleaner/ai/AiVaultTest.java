@@ -6,7 +6,9 @@ import org.junit.jupiter.api.io.TempDir;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -20,15 +22,16 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class AiVaultTest {
     @TempDir Path temp;
     private JdbcTemplate db;
+    private DriverManagerDataSource dataSource;
     private String master;
     private AiVault vault;
     private static final byte[] FIXTURE = "synthetic bytes".getBytes(StandardCharsets.UTF_8);
 
     @BeforeEach
     void init() {
-        var ds = new DriverManagerDataSource("jdbc:sqlite:" + temp.resolve("vault.db"));
-        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/ai-analysis.sql")).execute(ds);
-        db = new JdbcTemplate(ds);
+        dataSource = new DriverManagerDataSource("jdbc:sqlite:" + temp.resolve("vault.db"));
+        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/ai-analysis.sql")).execute(dataSource);
+        db = new JdbcTemplate(dataSource);
         master = key();
         vault = new AiVault(db, master, "");
     }
@@ -45,6 +48,56 @@ class AiVaultTest {
         byte[] fresh = rotated.seal(FIXTURE, "owner:1");
         assertThat(new AiVault(db, next, "").open(fresh, "owner:1")).isEqualTo(FIXTURE);
         assertThatThrownBy(() -> vault.open(fresh, "owner:1")).isInstanceOf(AiVault.Unavailable.class);
+    }
+
+    @Test
+    void rotationRewrapsCredentialsAndSnapshotsAndCanBeRerun() {
+        vault.save(1, "openai", FIXTURE, true);
+        var credential = vault.credentials(1).getFirst();
+        String exportId = vault.register(1, FIXTURE);
+        byte[] oldCredential = db.queryForObject("SELECT secret FROM ai_credentials WHERE owner = 1", byte[].class);
+        byte[] oldSnapshot = db.queryForObject("SELECT content FROM ai_exports WHERE id = ?", byte[].class, exportId);
+
+        String nextKey = key();
+        AiVault rotating = new AiVault(db, nextKey, master);
+        TransactionTemplate tx = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
+        AiVault.RotationResult result = tx.execute(status -> rotating.rewrapStoredData());
+
+        assertThat(result).isEqualTo(new AiVault.RotationResult(1, 1));
+        byte[] newCredential = db.queryForObject("SELECT secret FROM ai_credentials WHERE owner = 1", byte[].class);
+        byte[] newSnapshot = db.queryForObject("SELECT content FROM ai_exports WHERE id = ?", byte[].class, exportId);
+        assertThat(newCredential).isNotEqualTo(oldCredential);
+        assertThat(newSnapshot).isNotEqualTo(oldSnapshot);
+        assertThat(rotating.openKey(1, credential)).isEqualTo(FIXTURE);
+        assertThat(rotating.export(1, exportId)).isEqualTo(FIXTURE);
+        assertThatThrownBy(() -> new AiVault(db, nextKey, "").openKey(1, credential))
+                .isInstanceOf(AiVault.Unavailable.class);
+
+        AiVault.RotationResult repeated = tx.execute(status -> rotating.rewrapStoredData());
+        assertThat(repeated).isEqualTo(new AiVault.RotationResult(0, 0));
+    }
+
+    @Test
+    void badSnapshotRollsBackEveryEarlierCredentialAndSnapshotRewrite() {
+        vault.save(1, "openai", FIXTURE, true);
+        String exportId = vault.register(1, FIXTURE);
+        byte[] oldCredential = db.queryForObject("SELECT secret FROM ai_credentials WHERE owner = 1", byte[].class);
+        byte[] oldSnapshot = db.queryForObject("SELECT content FROM ai_exports WHERE id = ?", byte[].class, exportId);
+        byte[] invalid = new byte[32];
+        db.update("INSERT INTO ai_exports(id, owner, expires_at, byte_count, content) VALUES (?, ?, ?, ?, ?)",
+                "invalid", 1, Instant.now().plusSeconds(120).getEpochSecond(), FIXTURE.length, invalid);
+
+        AiVault rotating = new AiVault(db, key(), master);
+        TransactionTemplate tx = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
+        assertThatThrownBy(() -> tx.execute(status -> rotating.rewrapStoredData()))
+                .isInstanceOf(AiVault.Unavailable.class);
+
+        assertThat(db.queryForObject("SELECT secret FROM ai_credentials WHERE owner = 1", byte[].class))
+                .isEqualTo(oldCredential);
+        assertThat(db.queryForObject("SELECT content FROM ai_exports WHERE id = ?", byte[].class, exportId))
+                .isEqualTo(oldSnapshot);
+        assertThat(vault.openKey(1, vault.credentials(1).getFirst())).isEqualTo(FIXTURE);
+        assertThat(vault.export(1, exportId)).isEqualTo(FIXTURE);
     }
 
     @Test

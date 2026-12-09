@@ -5,6 +5,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import javax.crypto.Cipher;
 import javax.crypto.spec.GCMParameterSpec;
@@ -41,7 +42,7 @@ public class AiVault {
                    @Value("${ai.analysis-enabled:false}") String flag) {
         this.db = db;
         master = "true".equalsIgnoreCase(flag) ? parse(key) : null;
-        previous = parse(previousKey);
+        previous = parsePrevious(previousKey);
     }
 
     private static SecretKeySpec parse(String setting) {
@@ -57,8 +58,140 @@ public class AiVault {
         }
     }
 
+    private static SecretKeySpec parsePrevious(String setting) {
+        if (setting == null || setting.isBlank()) {
+            return null;
+        }
+        SecretKeySpec parsed = parse(setting);
+        if (parsed == null) {
+            throw new IllegalArgumentException("AI_PREVIOUS_MASTER_KEY must be 32 random bytes encoded as Base64");
+        }
+        return parsed;
+    }
+
     public boolean enabled() {
         return master != null;
+    }
+
+    public boolean rotationConfigured() {
+        if (master == null || previous == null) {
+            return false;
+        }
+        byte[] currentBytes = master.getEncoded();
+        byte[] previousBytes = previous.getEncoded();
+        try {
+            return !Arrays.equals(currentBytes, previousBytes);
+        } finally {
+            Arrays.fill(currentBytes, (byte) 0);
+            Arrays.fill(previousBytes, (byte) 0);
+        }
+    }
+
+    public boolean previousKeyConfigured() {
+        return previous != null;
+    }
+
+    public record RotationResult(int credentialsRewrapped, int snapshotsRewrapped) {
+        public int totalRewrapped() {
+            return credentialsRewrapped + snapshotsRewrapped;
+        }
+    }
+
+    /**
+     * Re-encrypt all persisted vault data under the current key. This is safe to rerun:
+     * rows already encrypted by the current key are skipped. The transaction ensures
+     * any failure leaves every stored row at its pre-rotation ciphertext.
+     */
+    @Transactional
+    public RotationResult rewrapStoredData() {
+        if (!rotationConfigured()) {
+            throw new Unavailable();
+        }
+        int credentials = rewrapCredentials();
+        int snapshots = rewrapSnapshots();
+        return new RotationResult(credentials, snapshots);
+    }
+
+    private int rewrapCredentials() {
+        List<StoredCipher> rows = db.query("SELECT owner, provider, revision, secret FROM ai_credentials ORDER BY owner, provider",
+                (rs, row) -> new StoredCipher(rs.getLong(1), rs.getString(2), rs.getString(3),
+                        rs.getBytes(4)));
+        int changed = 0;
+        for (StoredCipher row : rows) {
+            try {
+                String binding = credentialContext(row.owner(), row.provider(), row.revision());
+                byte[] replacement = rewrap(row.sealed(), binding);
+                if (replacement != null) {
+                    try {
+                        int updated = db.update("UPDATE ai_credentials SET secret = ? "
+                                        + "WHERE owner = ? AND provider = ? AND revision = ? AND secret = ?",
+                                replacement, row.owner(), row.provider(), row.revision(), row.sealed());
+                        if (updated != 1) {
+                            throw new Unavailable();
+                        }
+                        changed++;
+                    } finally {
+                        Arrays.fill(replacement, (byte) 0);
+                    }
+                }
+            } finally {
+                Arrays.fill(row.sealed(), (byte) 0);
+            }
+        }
+        return changed;
+    }
+
+    private int rewrapSnapshots() {
+        List<StoredCipher> rows = db.query("SELECT id, owner, content FROM ai_exports ORDER BY id",
+                (rs, row) -> new StoredCipher(rs.getLong(2), rs.getString(1), null,
+                        rs.getBytes(3)));
+        int changed = 0;
+        for (StoredCipher row : rows) {
+            try {
+                String binding = exportContext(row.owner(), row.provider());
+                byte[] replacement = rewrap(row.sealed(), binding);
+                if (replacement != null) {
+                    try {
+                        int updated = db.update("UPDATE ai_exports SET content = ? "
+                                        + "WHERE id = ? AND owner = ? AND content = ?",
+                                replacement, row.provider(), row.owner(), row.sealed());
+                        if (updated != 1) {
+                            throw new Unavailable();
+                        }
+                        changed++;
+                    } finally {
+                        Arrays.fill(replacement, (byte) 0);
+                    }
+                }
+            } finally {
+                Arrays.fill(row.sealed(), (byte) 0);
+            }
+        }
+        return changed;
+    }
+
+    private record StoredCipher(long owner, String provider, String revision, byte[] sealed) { }
+
+    /** Return null for a row already encrypted by the current key. */
+    private byte[] rewrap(byte[] sealed, String binding) {
+        if (sealed == null || sealed.length < 29 || sealed[0] != 1) {
+            throw new Unavailable();
+        }
+        byte[] nonce = Arrays.copyOfRange(sealed, 1, 13);
+        byte[] body = Arrays.copyOfRange(sealed, 13, sealed.length);
+        byte[] clear;
+        try {
+            clear = crypt(Cipher.DECRYPT_MODE, master, nonce, body, binding);
+            Arrays.fill(clear, (byte) 0);
+            return null;
+        } catch (Unavailable notCurrentKey) {
+            clear = crypt(Cipher.DECRYPT_MODE, previous, nonce, body, binding);
+            try {
+                return seal(clear, binding);
+            } finally {
+                Arrays.fill(clear, (byte) 0);
+            }
+        }
     }
 
     public record Credential(String provider, String revision, boolean verified) { }
