@@ -122,7 +122,7 @@ class JavaBotClient:
                 except Exception as e:
                     logger.debug(f"aclose() on empty messages iterator raised: {e}")
             if payload.user_chat_id and self.bot_token:
-                await self.notify_empty_export(
+                return await self.notify_empty_export(
                     payload.user_chat_id,
                     payload.task_id,
                     payload.from_date,
@@ -184,7 +184,7 @@ class JavaBotClient:
                     f"instead of uploading empty document"
                 )
                 if payload.user_chat_id and self.bot_token:
-                    await self.notify_empty_export(
+                    return await self.notify_empty_export(
                         payload.user_chat_id,
                         payload.task_id,
                         payload.from_date,
@@ -303,13 +303,14 @@ class JavaBotClient:
                 payload.actual_count,
             )
             if payload.user_chat_id and self.bot_token:
-                await self.notify_empty_export(
+                delivered = await self.notify_empty_export(
                     payload.user_chat_id,
                     payload.task_id,
                     payload.from_date,
                     payload.to_date,
                     **({"language": payload.language} if payload.language else {}),
                 )
+                return delivered, 0
             return True, 0
 
         try:
@@ -329,13 +330,14 @@ class JavaBotClient:
                     payload.actual_count,
                 )
                 if payload.user_chat_id and self.bot_token:
-                    await self.notify_empty_export(
+                    delivered = await self.notify_empty_export(
                         payload.user_chat_id,
                         payload.task_id,
                         payload.from_date,
                         payload.to_date,
                         **({"language": payload.language} if payload.language else {}),
                     )
+                    return delivered, 0
                 return True, 0
 
             if payload.user_chat_id and self.bot_token:
@@ -1222,16 +1224,23 @@ class JavaBotClient:
                 continue
         return date_str
 
-    async def notify_empty_export(self, chat_id, task_id, from_date, to_date, language=None):
+    async def notify_empty_export(self, chat_id, task_id, from_date, to_date, language=None) -> bool:
         url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
         period = self._format_period(from_date, to_date, language)
         text = msg(language, "empty_with_dates", period) if period else msg(language, "empty")
         try:
-            await self._http_client.post(
+            response = await self._http_client.post(
                 url, data={"chat_id": chat_id, "text": text}, timeout=self._tg_timeout
+            )
+            if response.status_code == 200:
+                return True
+            logger.warning(
+                "Bot API rejected empty-export notification for %s: HTTP %s",
+                chat_id, response.status_code,
             )
         except Exception as e:
             logger.warning(f"Failed to notify user {chat_id} about empty export: {_safe_err(e)}")
+        return False
 
     @staticmethod
     def _format_period(from_date: Optional[str], to_date: Optional[str], language=None) -> Optional[str]:
