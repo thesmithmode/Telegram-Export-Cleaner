@@ -396,14 +396,16 @@ public class BotMessenger {
                 "Could not set admin menu", true);
     }
 
-    public void deleteSensitiveMessage(long chatId, int messageId) {
+    public boolean deleteSensitiveMessage(long chatId, int messageId) {
         if (chatId <= 0 || messageId <= 0) {
-            return;
+            return false;
         }
         try {
-            telegramClient.execute(DeleteMessage.builder().chatId(String.valueOf(chatId)).messageId(messageId).build());
+            return Boolean.TRUE.equals(telegramClient.execute(
+                    DeleteMessage.builder().chatId(String.valueOf(chatId)).messageId(messageId).build()));
         } catch (TelegramApiException | RuntimeException ex) {
             log.warn("Could not remove a sensitive Telegram message");
+            return false;
         }
     }
 
