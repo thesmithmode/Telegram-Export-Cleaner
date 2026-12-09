@@ -448,6 +448,38 @@ class BotAiFlowTest {
     }
 
     @Test
+    void allHistoryCanBeShortenedAndFailedQueueReferenceIsFinalized() {
+        var sources = mock(com.tcleaner.ai.AiShorterExportService.class);
+        var producer = mock(ExportJobProducer.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "exportSources", sources);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "exportJobs", producer);
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String id = register(EXPORT);
+        when(sources.lookup(OWNER, id)).thenReturn(Optional.of(
+                new com.tcleaner.ai.AiShorterExportService.Metadata(-123L, null, null, null,
+                        null, null, null, null, null, false, null)));
+        when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT)))
+                .thenThrow(new AiProviders.Failure(AiProviders.Error.CONTEXT));
+        when(producer.enqueueShorter(eq(OWNER), eq(OWNER), any())).thenReturn("failed_ref_fixture");
+        when(messenger.sendWithKeyboardGetId(eq(OWNER), anyString(), any())).thenReturn(51);
+
+        callback(OWNER, "ai:export:" + id);
+        callback(OWNER, lastButton("ai:summary:"));
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("This export does not fit"), any(InlineKeyboardMarkup.class));
+        String smaller = lastButton("ai:smaller:");
+        callback(OWNER, smaller);
+        callback(OWNER, lastButton(smaller + ":30d"));
+
+        var metadata = org.mockito.ArgumentCaptor.forClass(com.tcleaner.ai.AiShorterExportService.Metadata.class);
+        verify(producer).enqueueShorter(eq(OWNER), eq(OWNER), metadata.capture());
+        var bounds = metadata.getValue();
+        assertThat(java.time.Duration.between(java.time.LocalDateTime.parse(bounds.fromDate()),
+                java.time.LocalDateTime.parse(bounds.toDate()))).isEqualTo(java.time.Duration.ofDays(30));
+        verify(producer).markQueueMessageRefFinal("failed_ref_fixture", true);
+    }
+
+    @Test
     void shortenedWindowUsesExactDurationAndFormatsOffsetsAsUtcSeconds() {
         var sources = mock(com.tcleaner.ai.AiShorterExportService.class);
         var producer = mock(ExportJobProducer.class);
