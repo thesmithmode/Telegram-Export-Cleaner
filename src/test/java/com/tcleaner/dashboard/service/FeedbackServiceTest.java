@@ -104,6 +104,20 @@ class FeedbackServiceTest {
     }
 
     @Test
+    void failureWhileLoadingTheAdminsLanguageDoesNotConsumeTheSendAttempt() {
+        when(botUsers.findById(USER_TG_ID)).thenReturn(Optional.empty());
+        when(botUsers.findById(ADMIN_TG_ID))
+                .thenThrow(new IllegalStateException("Preference database unavailable"))
+                .thenReturn(Optional.empty());
+        when(botMessenger.trySendWithKeyboard(anyLong(), anyString(), any())).thenReturn(true);
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> service.submit(USER_TG_ID, "first"))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(service.submit(USER_TG_ID, "retry")).isEqualTo(FeedbackService.Result.SENT);
+        verify(botMessenger).trySendWithKeyboard(eq(ADMIN_TG_ID), anyString(), any());
+    }
+
+    @Test
     @DisplayName("без username в BotUser → (no username)")
     void fallbackWhenNoUsername() {
         when(botUsers.findById(USER_TG_ID)).thenReturn(Optional.of(user(USER_TG_ID, null, "Alice")));

@@ -86,8 +86,15 @@ public class FeedbackService {
         String username = user != null ? user.getUsername() : null;
         String displayName = user != null ? user.getDisplayName() : null;
 
-        BotLanguage adminLanguage = botUsers.findById(adminTelegramId).map(BotUser::getLanguage)
-                .flatMap(BotLanguage::fromCode).orElse(BotLanguage.EN);
+        BotLanguage adminLanguage;
+        try {
+            adminLanguage = botUsers.findById(adminTelegramId).map(BotUser::getLanguage)
+                    .flatMap(BotLanguage::fromCode).orElse(BotLanguage.EN);
+        } catch (RuntimeException ex) {
+            // Telegram was not called. This lookup must not consume the sender's reserved slot.
+            rateLimit.evict(botUserId);
+            throw ex;
+        }
         String text = format(adminLanguage, botUserId, username, displayName, rawMessage.trim());
         if (!messenger.trySendWithKeyboard(adminTelegramId, text, moderationKeyboard(adminLanguage, botUserId))) {
             // Освобождаем слот: ошибка доставки не расходует лимит пользователя.
