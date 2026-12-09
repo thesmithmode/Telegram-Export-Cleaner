@@ -494,7 +494,7 @@ class AiProvidersTest {
             var providers = new AiProviders(new ObjectMapper(), request -> {
                 throw new AssertionError("Invalid connector must not send requests");
             }, endpoint, "fixture-model");
-            assertThat(providers.adapters()).hasSize(6);
+            assertThat(providers.adapters()).hasSize(7);
             assertThatThrownBy(() -> providers.get("custom")).isInstanceOf(AiVault.Unavailable.class);
         }
     }
