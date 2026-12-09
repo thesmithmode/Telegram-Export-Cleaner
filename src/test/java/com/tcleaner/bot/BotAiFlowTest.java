@@ -107,7 +107,7 @@ class BotAiFlowTest {
         awaitModels();
         assertThat(vault.activeProfile(OWNER)).isEmpty();
         assertThat(controller.offer(new AiExportController.OfferRequest(OWNER, 10, 100))
-                .getStatusCode().value()).isEqualTo(404);
+                .getStatusCode().value()).isEqualTo(200);
         selectAndProbe(OWNER);
         verifySaved(OWNER);
         assertThat(vault.activeProfile(OTHER)).isEmpty();
@@ -210,7 +210,7 @@ class BotAiFlowTest {
     }
 
     @Test
-    void failureDoesNotReplaceNewerRecapSelection() throws Exception {
+    void failureOffersRecoveryWithoutReplacingNewerRecapSelection() throws Exception {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         var started = new CountDownLatch(1);
         var finish = new CountDownLatch(1);
@@ -228,8 +228,8 @@ class BotAiFlowTest {
             finish.countDown();
         }
         verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
-                org.mockito.ArgumentMatchers.startsWith("Could not complete the provider request"), isNull());
-        assertThatThrownBy(() -> lastButton("ai:retry:")).isInstanceOf(java.util.NoSuchElementException.class);
+                org.mockito.ArgumentMatchers.startsWith("Could not complete the provider request"), any(InlineKeyboardMarkup.class));
+        assertThat(lastButton("ai:retry:")).startsWith("ai:retry:");
         callback(OWNER, lastButton("ai:custom:"));
         verify(messenger).askSensitiveReply(eq(OWNER), anyString());
     }
@@ -243,7 +243,7 @@ class BotAiFlowTest {
         callback(OWNER, "ai:export:" + register(EXPORT));
         callback(OWNER, lastButton("ai:summary:"));
         verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
-                org.mockito.ArgumentMatchers.startsWith("The provider blocked this request"), isNull());
+                org.mockito.ArgumentMatchers.startsWith("The provider blocked this request"), any(InlineKeyboardMarkup.class));
         assertThat(vault.activeProfile(OWNER)).isPresent();
 
         awaitAnalysisWorkers();
@@ -253,7 +253,7 @@ class BotAiFlowTest {
     }
 
     @Test
-    void emptyProviderResponseOffersManualRetryButCancelledButtonDoesNotSend() {
+    void emptyProviderResponseOffersRecoveryIndependentOfInteractiveFlow() {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT)))
                 .thenThrow(new AiProviders.Failure(AiProviders.Error.RESPONSE));
@@ -263,8 +263,8 @@ class BotAiFlowTest {
                 org.mockito.ArgumentMatchers.startsWith("The provider returned"), any(InlineKeyboardMarkup.class));
         String retry = lastButton("ai:retry:");
         flow.invalidateCurrentFlow(OWNER);
-        callback(OWNER, retry);
-        assertThat(flow.clearCancelledFlow(OWNER)).isTrue();
+        assertThat(flow.clearCancelledFlow(OWNER)).isFalse();
+        callback(OTHER, retry);
         verify(adapter).generateRecap(any(), any(), anyString(), eq(EXPORT));
     }
 
@@ -283,8 +283,8 @@ class BotAiFlowTest {
         var other = new AiProviders.Model("another-fixture", 28_000, null, null);
         vault.saveProfile(OWNER, "openai", bytes(REPLACEMENT), other);
         callback(OWNER, retry);
-        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith("This action expired"),
-                isNull());
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith("Different key or model"),
+                any(InlineKeyboardMarkup.class));
         verify(adapter).generateRecap(any(), any(), anyString(), eq(EXPORT));
     }
 
@@ -930,7 +930,7 @@ class BotAiFlowTest {
     void setupEnablesCustomQuestionFromExport() {
         String export = register(EXPORT);
         callback(OWNER, "ai:export:" + export);
-        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith("The key or model"), isNull());
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith("The key or model"), any(InlineKeyboardMarkup.class));
         beginSetup(OWNER);
         flow.message(message(OWNER, FAKE));
         awaitModels();
@@ -965,8 +965,8 @@ class BotAiFlowTest {
 
     @Test
     void selectingProviderUsesOnlyItsCredentialAndShowsSafeProviderError() {
-        vault.saveProfile(OWNER, "minimax", bytes(REPLACEMENT), MODEL);
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        vault.saveProfile(OWNER, "minimax", bytes(REPLACEMENT), MODEL);
         when(adapter.generateRecap(any(), any(), anyString(), anyString())).thenAnswer(call -> {
             assertThat((byte[]) call.getArgument(0)).isEqualTo(bytes(FAKE));
             throw new AiProviders.Failure(AiProviders.Error.AUTH);
@@ -975,10 +975,10 @@ class BotAiFlowTest {
         callback(OWNER, "ai:export:" + export);
         callback(OWNER, lastButton("ai:summary:"));
         verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
-                org.mockito.ArgumentMatchers.startsWith("The key or model"), isNull());
+                org.mockito.ArgumentMatchers.startsWith("The key or model"), any(InlineKeyboardMarkup.class));
         assertThat(vault.activeProfile(OWNER)).isEmpty();
         assertThat(controller.offer(new AiExportController.OfferRequest(OWNER, 10, 100))
-                .getStatusCode().value()).isEqualTo(404);
+                .getStatusCode().value()).isEqualTo(200);
     }
 
     @Test
@@ -1220,7 +1220,7 @@ class BotAiFlowTest {
             assertThat(cancelFlow(flow, 109)).isTrue();
             callback(OWNER, confirmation);
             verify(messenger).sendSensitive(eq(OWNER),
-                    org.mockito.ArgumentMatchers.startsWith("Analysis queued"), isNull());
+                    org.mockito.ArgumentMatchers.startsWith("Analysis queued"), any(InlineKeyboardMarkup.class));
             release.countDown();
             assertThat(queueMadeSpace.await(2, TimeUnit.SECONDS)).isTrue();
             callback(OWNER, confirmation);
@@ -1272,7 +1272,7 @@ class BotAiFlowTest {
             clock.updateAndGet(time -> time.plusSeconds(121));
             release.countDown();
             verify(messenger, timeout(2000).times(3)).sendSensitive(anyLong(),
-                    org.mockito.ArgumentMatchers.contains("two-minute analysis limit"), isNull());
+                    org.mockito.ArgumentMatchers.contains("two-minute analysis limit"), any(InlineKeyboardMarkup.class));
             verify(adapter, org.mockito.Mockito.times(2)).generateRecap(any(), eq(model), anyString(), anyString());
         } finally {
             release.countDown();
@@ -1465,7 +1465,7 @@ class BotAiFlowTest {
         vault.save(OWNER, "openai", bytes(FAKE), true);
         var legacy = vault.credentials(OWNER).getFirst();
         assertThat(controller.offer(new AiExportController.OfferRequest(OWNER, 10, 100))
-                .getStatusCode().value()).isEqualTo(404);
+                .getStatusCode().value()).isEqualTo(200);
         callback(OWNER, "ai:keys");
         callback(OWNER, lastButton("ai:configure:"));
         awaitModels();
@@ -1613,15 +1613,13 @@ class BotAiFlowTest {
     }
 
     @Test
-    void legacyOfferDoesNotDownloadAfterProfileIsRemoved() {
+    void existingExportCanOfferSetupAfterProfileIsRemoved() {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
-        var offer = controller.offer(new AiExportController.OfferRequest(OWNER, 10, 100)).getBody();
         var key = vault.activeProfile(OWNER).orElseThrow().credential();
         vault.delete(OWNER, key.provider(), key.revision());
-        callbackForDocument(OWNER, offer.get("callback"), "fixture");
-        verify(messenger, never()).readExportDocument(anyString(), anyInt());
-        verify(messenger).sendSensitive(eq(OWNER),
-                org.mockito.ArgumentMatchers.startsWith("The key or model"), isNull());
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        assertThat(lastButton("ai:add")).isEqualTo("ai:add");
+        verify(adapter, never()).generateRecap(any(), any(), anyString(), anyString());
     }
 
     @Test
@@ -1637,20 +1635,20 @@ class BotAiFlowTest {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.EnumSource(value = AiProviders.Error.class, names = {"MODEL", "CONTEXT", "QUOTA"})
-    void generationFailureInvalidatesOnlyAConfirmedBrokenModel(AiProviders.Error failure) {
+    void generationFailurePreservesCredentialsAndOffersRecovery(AiProviders.Error failure) {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         when(adapter.generateRecap(any(), any(), anyString(), anyString()))
                 .thenThrow(new AiProviders.Failure(failure));
         callback(OWNER, "ai:export:" + register(EXPORT));
         callback(OWNER, lastButton("ai:summary:"));
         String message = switch (failure) {
-            case MODEL -> "The key or model";
+            case MODEL -> "The API route or model";
             case CONTEXT -> "This export does not fit";
             default -> "The provider reported a limit";
         };
         verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
-                org.mockito.ArgumentMatchers.startsWith(message), isNull());
-        assertThat(vault.activeProfile(OWNER).isEmpty()).isEqualTo(failure == AiProviders.Error.MODEL);
+                org.mockito.ArgumentMatchers.startsWith(message), any(InlineKeyboardMarkup.class));
+        assertThat(vault.activeProfile(OWNER)).isPresent();
     }
 
     @Test
