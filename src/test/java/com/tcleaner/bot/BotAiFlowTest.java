@@ -294,6 +294,42 @@ class BotAiFlowTest {
     }
 
     @Test
+    void cancelOfPendingDurableRetryIsNotDroppedByOrdinaryFloodGate() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String id = vault.rememberRecap(OWNER, register(EXPORT), vault.activeProfile(OWNER).orElseThrow().credential(),
+                "Saved question", true, MODEL);
+        var held = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var cancelled = new CountDownLatch(1);
+        var security = mock(BotSecurityGate.class);
+        when(security.isFlooded(OWNER)).thenReturn(true);
+        var handler = mock(ExportBotCommandHandler.class);
+        when(handler.cancelCurrentExport(OWNER)).thenAnswer(call -> {
+            cancelled.countDown();
+            return null;
+        });
+        org.mockito.Mockito.doAnswer(call -> {
+            held.countDown();
+            assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+            return null;
+        }).when(messenger).answerCallback("hold durable retry");
+        var bot = pollingBot(security, handler);
+        try {
+            bot.consume(List.of(pollingCallback(OWNER, "hold durable retry", "ai:large"),
+                    pollingCallback(OWNER, "retry", "ai:retry:" + id)));
+            assertThat(held.await(5, TimeUnit.SECONDS)).isTrue();
+            bot.consume(List.of(pollingMessage(OWNER, "/cancel")));
+            assertThat(cancelled.await(5, TimeUnit.SECONDS)).isTrue();
+            release.countDown();
+            verify(messenger, timeout(2000)).answerCallback("retry");
+            verify(adapter, org.mockito.Mockito.after(200).never()).generateRecap(any(), any(), anyString(), anyString());
+        } finally {
+            release.countDown();
+            bot.shutdownUpdates();
+        }
+    }
+
+    @Test
     void nonRetryableRecapDoesNotRerunWhenUserTapsAnOldRetryAction() {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT)))
