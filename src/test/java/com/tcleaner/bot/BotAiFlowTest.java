@@ -983,7 +983,8 @@ class BotAiFlowTest {
     void configuredKeySetupOpensPrivateMiniAppInsteadOfRequestingAKeyInTelegram() {
         flow.shutdown();
         String url = "https://test.example.com/dashboard/mini-app/ai-settings";
-        flow = new BotAiFlow(vault, providers, messenger, new BotI18n(new BotI18nConfig().botMessageSource()),
+        flow = new BotAiFlow(vault, mock(AiProviders.class), messenger,
+                new BotI18n(new BotI18nConfig().botMessageSource()),
                 mock(BotUserUpserter.class), validationAdmission, url);
 
         callback(OWNER, "ai:add");
