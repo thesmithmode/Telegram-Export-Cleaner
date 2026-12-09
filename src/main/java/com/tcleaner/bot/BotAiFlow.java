@@ -41,12 +41,13 @@ import java.util.function.Supplier;
 @Service
 @ConditionalOnExpression("'${telegram.bot.token:}' != ''")
 public class BotAiFlow {
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(BotAiFlow.class);
     private static final Duration TTL = Duration.ofMinutes(10);
     private static final Duration ANALYSIS_TIMEOUT = Duration.ofMinutes(2);
     private static final String PREFIX = "ai:";
     private static final String ID_PATTERN = "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}";
 
-    private enum Step { KEY, VERIFY, PROBE, LOADING, PROVIDER, MODEL, RECAP_CHOICE, INSTRUCTION, RETRY }
+    private enum Step { KEY, VERIFY, PROBE, LOADING, PROVIDER, MODEL, RECAP_CHOICE, INSTRUCTION, RETRY, RECAP_PROFILE }
 
     private static final class Flow {
         final String nonce = UUID.randomUUID().toString();
@@ -59,6 +60,8 @@ public class BotAiFlow {
         byte[] pendingKey;
         List<AiProviders.Model> availableModels;
         String instruction;
+        String recoveryId;
+        List<AiVault.Profile> choices;
         int replyPromptId;
         int probeRevision;
         volatile SnapshotDownload download;
@@ -244,6 +247,9 @@ public class BotAiFlow {
                 case "keys" -> showKeys(owner);
                 case "large" -> say(owner, "too_large");
                 case "add" -> openAiSettings(owner);
+                case "retry" -> recover(owner, args[2], action, admission);
+                case "another" -> recover(owner, args[2], action, admission);
+                case "otherkey" -> recover(owner, args[2], action, admission);
                 case "export" -> openExport(owner, validatedId(args[2]));
                 case "offer" -> requestSnapshot(owner, validatedId(args[2]), message);
                 case "replace" -> {
@@ -639,10 +645,6 @@ public class BotAiFlow {
     }
 
     private void requestSnapshot(long owner, String id, Message message) {
-        if (activeProfile(owner).isEmpty()) {
-            say(owner, "reconfigure");
-            return;
-        }
         int messageId = message.getMessageId();
         int bytes = vault.offerSize(owner, id, messageId);
         SnapshotDownload pending = snapshotDownloads.get(id);
@@ -729,23 +731,21 @@ public class BotAiFlow {
 
     private void openExport(long owner, String exportId) {
         var active = activeProfile(owner);
-        if (active.isEmpty()) {
-            say(owner, "reconfigure");
-            return;
-        }
-        var profile = active.get();
         byte[] content = vault.export(owner, exportId);
         Arrays.fill(content, (byte) 0);
         Flow flow = new Flow(Step.RECAP_CHOICE, now.get());
         flow.exportId = exportId;
-        flow.credential = profile.credential();
-        flow.provider = profile.credential().provider();
-        flow.model = providers.recapModel(profile);
         replace(owner, flow);
+        if (active.isEmpty()) {
+            pickRecapProfile(owner, flow);
+            return;
+        }
+        useProfile(flow, active.get());
         String disclosure = label(owner, "instruction", providers.get(flow.provider).label(), flow.model.id());
         send(owner, disclosure, List.of(new InlineKeyboardRow(
                 button(label(owner, "summary"), action(flow, "summary", "")),
-                button(label(owner, "custom_request"), action(flow, "custom", "")))));
+                button(label(owner, "custom_request"), action(flow, "custom", ""))),
+                row(label(owner, "other_connection"), action(flow, "pickrecap", ""))));
     }
 
     private void askRecapInstruction(long owner, Flow flow) {
@@ -760,7 +760,8 @@ public class BotAiFlow {
     private static final Map<String, Step> ACTION_STAGES = Map.of(
             "issuer", Step.PROVIDER, "page", Step.MODEL, "model", Step.MODEL,
             "backmodels", Step.PROBE, "summary", Step.RECAP_CHOICE, "custom", Step.RECAP_CHOICE,
-            "retry", Step.RETRY, "probe", Step.PROBE);
+            "pickrecap", Step.RECAP_CHOICE, "pickprofile", Step.RECAP_PROFILE,
+            "resume", Step.RECAP_CHOICE, "probe", Step.PROBE);
     private static final int MODEL_PAGE_SIZE = 8;
 
     private void handleAction(long owner, Flow flow, String action, String argument, BotWorkAdmission admission) {
@@ -777,7 +778,18 @@ public class BotAiFlow {
                     + language(owner).getLocale().getDisplayLanguage(java.util.Locale.ENGLISH)
                     + " language", admission);
             case "custom" -> askRecapInstruction(owner, flow);
-            case "retry" -> startRecap(owner, flow, flow.instruction, admission);
+            case "pickrecap" -> pickRecapProfile(owner, flow);
+            case "pickprofile" -> {
+                var choice = flow.choices.get(Integer.parseInt(argument));
+                useProfile(flow, choice);
+                flow.step = Step.RECAP_CHOICE;
+                send(owner, label(owner, "instruction", providers.get(flow.provider).label(), flow.model.id()),
+                        flow.instruction == null
+                            ? List.of(row(label(owner, "summary"), action(flow, "summary", "")),
+                                      row(label(owner, "custom_request"), action(flow, "custom", "")))
+                            : List.of(row(label(owner, "retry"), action(flow, "resume", ""))));
+            }
+            case "resume" -> startRecap(owner, flow, flow.instruction, admission);
             case "probe" -> {
                 if (Integer.toString(flow.probeRevision).equals(argument)) {
                     dispatchProbe(owner, flow);
@@ -809,9 +821,66 @@ public class BotAiFlow {
         send(owner, label(owner, "models"), rows);
     }
 
+    private void useProfile(Flow flow, AiVault.Profile profile) {
+        flow.credential = profile.credential();
+        flow.provider = profile.credential().provider();
+        flow.model = providers.recapModel(profile);
+    }
+
+    private List<AiVault.Profile> availableProfiles(long owner) {
+        return vault.profiles(owner).stream()
+                .filter(p -> AiProviders.supportsRecap(p.credential().provider())).toList();
+    }
+
+    private void pickRecapProfile(long owner, Flow flow) {
+        flow.choices = availableProfiles(owner);
+        if (flow.choices.isEmpty()) {
+            send(owner, label(owner, "reconfigure"),
+                    List.of(row(label(owner, "add"), "ai:add"),
+                            row(label(owner, "analyze"), "ai:export:" + flow.exportId)));
+            return;
+        }
+        flow.step = Step.RECAP_PROFILE;
+        List<InlineKeyboardRow> rows = new ArrayList<>();
+        for (int i = 0; i < flow.choices.size(); i++) {
+            var profile = flow.choices.get(i);
+            String title = providers.get(profile.credential().provider()).label() + " · " + profile.modelId();
+            rows.add(row(telegramButtonLabel(title), action(flow, "pickprofile", Integer.toString(i))));
+        }
+        send(owner, label(owner, "other_connection"), rows);
+    }
+
+    private void recover(long owner, String rawId, String action, BotWorkAdmission admission) {
+        var saved = vault.recovery(owner, validatedId(rawId));
+        if (saved.isEmpty()) {
+            say(owner, "expired");
+            return;
+        }
+        var recovery = saved.get();
+        var previous = availableProfiles(owner).stream().filter(p ->
+                p.credential().provider().equals(recovery.provider())
+                    && p.credential().revision().equals(recovery.revision())).findFirst();
+        Flow flow = new Flow(Step.RECAP_CHOICE, now.get());
+        flow.exportId = recovery.exportId();
+        flow.recoveryId = recovery.id();
+        flow.instruction = recovery.instruction();
+        if (previous.isPresent()) {
+            useProfile(flow, previous.get());
+        }
+        replace(owner, flow);
+        if ("otherkey".equals(action) || previous.isEmpty()) {
+            pickRecapProfile(owner, flow);
+        } else if ("another".equals(action)) {
+            askRecapInstruction(owner, flow);
+        } else if (recovery.retryable()) {
+            startRecap(owner, flow, flow.instruction, admission);
+        } else {
+            say(owner, "expired");
+        }
+    }
+
     private boolean matchesActiveProfile(long owner, Flow flow) {
-        // Saving a different model also assigns a fresh credential revision.
-        return activeProfile(owner).filter(p -> p.credential().equals(flow.credential)).isPresent();
+        return availableProfiles(owner).stream().anyMatch(p -> p.credential().equals(flow.credential));
     }
 
     private void startRecap(long owner, Flow flow, String instruction, BotWorkAdmission admission) {
@@ -836,13 +905,16 @@ public class BotAiFlow {
             return;
         }
         try {
-            job.timeout = deadlines.schedule(() -> expireAnalysis(owner, job),
+            job.timeout = deadlines.schedule(() -> expireAnalysis(owner, job, flow),
                     ANALYSIS_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
             requests.execute(job.task);
             clear(owner);
             if (job.cancelled.get()) {
                 removeQueuedAnalysis(job);
             } else {
+                if (flow.recoveryId != null) {
+                    vault.forgetRecap(owner, flow.recoveryId);
+                }
                 say(owner, "queued");
             }
         } catch (RejectedExecutionException ex) {
@@ -852,7 +924,7 @@ public class BotAiFlow {
         }
     }
 
-    private void expireAnalysis(long owner, Job job) {
+    private void expireAnalysis(long owner, Job job, Flow flow) {
         boolean notify;
         synchronized (job) {
             notify = jobs.remove(owner, job) && !job.cancelled.get();
@@ -861,7 +933,7 @@ public class BotAiFlow {
         requests.remove(job.task);
         job.task.cancel(true);
         if (notify) {
-            notices.execute(() -> say(owner, "analysis_timeout"));
+            notices.execute(() -> sendRecovery(owner, flow, "analysis_timeout", true));
         }
     }
 
@@ -875,6 +947,7 @@ public class BotAiFlow {
     }
 
     private void analyze(long owner, Job job, Flow flow, BotWorkAdmission admission) {
+        long startedAt = System.nanoTime();
         try {
             checkActive(job);
             if (!matchesActiveProfile(owner, flow)) {
@@ -903,6 +976,7 @@ public class BotAiFlow {
                 }
                 checkActive(job);
                 deliver(owner, job, answer);
+                sendRecovery(owner, flow, null, false);
             } finally {
                 Arrays.fill(content, (byte) 0);
                 if (key != null) {
@@ -910,20 +984,23 @@ public class BotAiFlow {
                 }
             }
         } catch (AnalysisDeadlineExceeded ex) {
-            reportJob(owner, job, "analysis_timeout");
+            reportRetry(owner, job, flow, "analysis_timeout");
         } catch (CancellationException ignored) {
             // The chat already received the cancellation result.
         } catch (AiProviders.Failure ex) {
-            if (ex.error() == AiProviders.Error.AUTH || ex.error() == AiProviders.Error.MODEL) {
+            LOG.info("Recap failed export={} provider={} model={} error={} status={} elapsedMs={}",
+                    flow.exportId, flow.provider, flow.model.id(), ex.error(), ex.providerStatus(),
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt));
+            if (ex.error() == AiProviders.Error.AUTH) {
                 try {
                     vault.revokeVerification(owner, flow.credential);
                 } finally {
-                    reportJob(owner, job, "reconfigure");
+                    reportRetry(owner, job, flow, "reconfigure");
                 }
             } else if (ex.error() == AiProviders.Error.NETWORK || ex.error() == AiProviders.Error.RESPONSE) {
                 reportRetry(owner, job, flow, "error_" + ex.error().name().toLowerCase(java.util.Locale.ROOT));
             } else {
-                reportJob(owner, job, ex.error() == AiProviders.Error.CONTEXT ? "too_large"
+                reportRetry(owner, job, flow, ex.error() == AiProviders.Error.CONTEXT ? "too_large"
                         : "error_" + ex.error().name().toLowerCase(java.util.Locale.ROOT));
             }
         } catch (RuntimeException ex) {
@@ -949,27 +1026,30 @@ public class BotAiFlow {
                     return;
                 }
             }
-            Flow newer = flows.get(owner);
-            if (newer != null) {
-                // Do not replace a more recent key setup or recap selection.
-                say(owner, message);
-                return;
-            }
-            Flow retry = new Flow(Step.RETRY, now.get());
-            retry.exportId = failed.exportId;
-            retry.credential = failed.credential;
-            retry.provider = failed.provider;
-            retry.model = failed.model;
-            retry.instruction = failed.instruction;
-            try {
-                replace(owner, retry);
-            } catch (AiVault.Unavailable ex) {
-                say(owner, message);
-                return;
-            }
-            send(owner, label(owner, message), List.of(row(label(owner, "retry"), action(retry, "retry", ""))));
+            sendRecovery(owner, failed, message, "error_network".equals(message)
+                    || "error_response".equals(message) || "analysis_timeout".equals(message)
+                    || "error_timeout".equals(message) || "error_overload".equals(message));
         } finally {
             unlockOwner(owner, lock);
+        }
+    }
+
+    private void sendRecovery(long owner, Flow flow, String message, boolean retryable) {
+        try {
+            String id = vault.rememberRecap(owner, flow.exportId, flow.credential, flow.instruction, retryable);
+            List<InlineKeyboardRow> rows = new ArrayList<>();
+            if (retryable) {
+                rows.add(row(label(owner, "retry"), "ai:retry:" + id));
+            }
+            if (message == null) {
+                rows.add(row(label(owner, "another_question"), "ai:another:" + id));
+            }
+            rows.add(row(label(owner, "other_connection"), "ai:otherkey:" + id));
+            send(owner, label(owner, message == null ? "recap_followup" : message), rows);
+        } catch (AiVault.Unavailable ex) {
+            if (message != null) {
+                say(owner, message);
+            }
         }
     }
 
