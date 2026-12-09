@@ -148,8 +148,9 @@ class AiVaultTest {
         assertThat(vault.recovery(41, id)).isEmpty();
         assertThat(vault.recovery(42, old)).isEmpty();
         assertThat(vault.recovery(42, id).orElseThrow().instruction()).isEqualTo("latest fixture question");
-        assertThat(db.queryForObject("SELECT instruction FROM ai_recap_recovery WHERE id = ?",
-                byte[].class, id)).doesNotContainSequence("latest fixture question".getBytes(StandardCharsets.UTF_8));
+        byte[] ciphertext = db.queryForObject("SELECT instruction FROM ai_recap_recovery WHERE id = ?",
+                byte[].class, id);
+        assertThat(new String(ciphertext, StandardCharsets.ISO_8859_1)).doesNotContain("latest fixture question");
     }
 
     @Test
