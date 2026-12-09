@@ -300,6 +300,33 @@ class BotAiFlowTest {
     }
 
     @Test
+    void shortenedWindowUsesExactDurationAndFormatsOffsetsAsUtcSeconds() {
+        var sources = mock(com.tcleaner.ai.AiShorterExportService.class);
+        var producer = mock(ExportJobProducer.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "exportSources", sources);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "exportJobs", producer);
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String id = register(EXPORT);
+        when(sources.lookup(OWNER, id)).thenReturn(Optional.of(
+                new com.tcleaner.ai.AiShorterExportService.Metadata(-123L, null, 50, 20, null,
+                        "2026-01-30T00:00:00", "2026-01-31T03:00:00.500+02:00", null, null, false, null)));
+        when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT)))
+                .thenThrow(new AiProviders.Failure(AiProviders.Error.CONTEXT));
+
+        callback(OWNER, "ai:export:" + id);
+        callback(OWNER, lastButton("ai:summary:"));
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("This export does not fit"), any(InlineKeyboardMarkup.class));
+        String smaller = lastButton("ai:smaller:");
+        callback(OWNER, smaller);
+        assertThat(lastButton(smaller + ":24h")).isEqualTo(smaller + ":24h");
+        callback(OWNER, smaller + ":24h");
+        verify(producer).enqueueShorter(OWNER, OWNER, new com.tcleaner.ai.AiShorterExportService.Metadata(
+                -123L, null, 50, 20, "24h", "2026-01-30T01:00:00", "2026-01-31T01:00:00",
+                null, null, false, smaller.split(":")[2]));
+    }
+
+    @Test
     void invalidShorterExportDateMetadataOmitsShorterAction() {
         var sources = mock(com.tcleaner.ai.AiShorterExportService.class);
         org.springframework.test.util.ReflectionTestUtils.setField(flow, "exportSources", sources);
