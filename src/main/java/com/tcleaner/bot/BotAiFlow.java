@@ -246,8 +246,20 @@ public class BotAiFlow {
                 case "add" -> openAiSettings(owner);
                 case "export" -> openExport(owner, validatedId(args[2]));
                 case "offer" -> requestSnapshot(owner, validatedId(args[2]), message);
-                case "replace" -> openAiSettings(owner);
-                case "configure" -> openAiSettings(owner);
+                case "replace" -> {
+                    if (legacyTelegramKeyFlow) {
+                        beginKey(owner, args[2]);
+                    } else {
+                        openAiSettings(owner);
+                    }
+                }
+                case "configure" -> {
+                    if (legacyTelegramKeyFlow) {
+                        configureSaved(owner, args[2], validatedId(args[3]));
+                    } else {
+                        openAiSettings(owner);
+                    }
+                }
                 case "remove" -> removeKey(owner, args[2], validatedId(args[3]));
                 default -> {
                     Flow flow = flows.get(owner);
