@@ -396,14 +396,20 @@ public class BotMessenger {
                 "Could not set admin menu", true);
     }
 
-    public void deleteSensitiveMessage(long chatId, int messageId) {
+    public boolean deleteSensitiveMessage(long chatId, int messageId) {
+        if (chatId <= 0 || messageId <= 0) {
+            return false;
+        }
         try {
-            telegramClient.execute(DeleteMessage.builder().chatId(String.valueOf(chatId)).messageId(messageId).build());
+            return Boolean.TRUE.equals(telegramClient.execute(
+                    DeleteMessage.builder().chatId(String.valueOf(chatId)).messageId(messageId).build()));
         } catch (TelegramApiException | RuntimeException ex) {
             log.warn("Could not remove a sensitive Telegram message");
+            return false;
         }
     }
 
+    /** Send a ForceReply prompt; the flow must accept only a reply to this returned message id. */
     int askSensitiveReply(long chatId, String text) {
         try {
             var reply = ForceReplyKeyboard.builder().forceReply(true).build();
@@ -416,11 +422,13 @@ public class BotMessenger {
         }
     }
 
-    public void sendSensitive(long chatId, String text, InlineKeyboardMarkup keyboard) {
+    public boolean sendSensitive(long chatId, String text, InlineKeyboardMarkup keyboard) {
         try {
-            telegramClient.execute(buildMessage(chatId, text).disableWebPagePreview(true).replyMarkup(keyboard).build());
+            return telegramClient.execute(buildMessage(chatId, text).disableWebPagePreview(true)
+                    .replyMarkup(keyboard).build()) != null;
         } catch (TelegramApiException | RuntimeException ex) {
             log.warn("Could not send an AI bot message");
+            return false;
         }
     }
 }

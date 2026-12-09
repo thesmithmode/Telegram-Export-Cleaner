@@ -124,6 +124,80 @@ class AiVaultTest {
     }
 
     @Test
+    void keepsIndependentConnectionsAndExplicitDefault() {
+        var model = new AiProviders.Model("fixture", 1024, null, null);
+        assertThat(vault.saveConnection(42, "openai", null, FIXTURE, model)).isTrue();
+        assertThat(vault.saveConnection(42, "openai", null, FIXTURE, model)).isFalse();
+        assertThat(vault.saveConnection(42, "openrouter", null, FIXTURE, model)).isTrue();
+        assertThat(vault.activeProfile(42).orElseThrow().credential().provider()).isEqualTo("openai");
+        assertThat(vault.profiles(42)).hasSize(2);
+        var other = vault.profiles(42).getLast().credential();
+        assertThat(vault.setDefault(44, other.provider(), other.revision())).isFalse();
+        assertThat(vault.setDefault(42, other.provider(), other.revision())).isTrue();
+        assertThat(vault.activeProfile(42).orElseThrow().credential()).isEqualTo(other);
+        assertThat(vault.delete(42, other.provider(), other.revision())).isTrue();
+        assertThat(vault.activeProfile(42)).isEmpty();
+        assertThat(vault.saveConnection(42, other.provider(), other.revision(), FIXTURE, model)).isFalse();
+    }
+
+    @Test
+    void recapRecoveryIsEncryptedScopedAndSupersedesOldButtons() {
+        var export = vault.register(42, FIXTURE);
+        var credential = new AiVault.Credential("openai", "revision", true);
+        var model = new AiProviders.Model("fixture", 1024, null, null);
+        String old = vault.rememberRecap(42, export, credential, "first fixture question", true, model);
+        String id = vault.rememberRecap(42, export, credential, "latest fixture question", false, model);
+        assertThat(vault.recovery(41, id)).isEmpty();
+        assertThat(vault.recovery(42, old)).isEmpty();
+        assertThat(vault.recovery(42, id).orElseThrow().instruction()).isEqualTo("latest fixture question");
+        byte[] ciphertext = db.queryForObject("SELECT instruction FROM ai_recap_recovery WHERE id = ?",
+                byte[].class, id);
+        assertThat(new String(ciphertext, StandardCharsets.ISO_8859_1)).doesNotContain("latest fixture question");
+    }
+
+    @Test
+    void shorterExportSourceIsOwnerScopedAndSurvivesRotation() {
+        var sources = new AiShorterExportService(db, new ObjectMapper(), vault);
+        var id = vault.offer(42, 17, 100);
+        var source = new AiShorterExportService.Metadata("@fixture_channel", 5, 0, 0, "7d",
+                "2026-01-01T00:00:00Z", "2026-01-08T00:00:00Z", "fixture", "exclude", true, null);
+        sources.record(42, id, source);
+        assertThat(sources.lookup(41, id)).isEmpty();
+        assertThat(sources.lookup(42, id).orElseThrow().topicId()).isEqualTo(5);
+        var next = key();
+        var rotated = new AiVault(db, next, master);
+        assertThat(rotated.rewrapStoredData().snapshotsRewrapped()).isEqualTo(1);
+        var after = new AiShorterExportService(db, new ObjectMapper(), new AiVault(db, next, ""));
+        assertThat(after.lookup(42, id).orElseThrow().keywords()).isEqualTo("fixture");
+        assertThat(after.lookup(42, id).orElseThrow().preserveLinks()).isTrue();
+    }
+
+    @Test
+    void expiredSnapshotsCannotCreateRecapRecovery() {
+        var id = vault.register(42, FIXTURE);
+        db.update("UPDATE ai_exports SET expires_at = 0 WHERE id = ?", id);
+        var credential = new AiVault.Credential("zai", "revision", true);
+        var model = new AiProviders.Model("fixture", 1024, null, null, 64, true);
+        assertThatThrownBy(() -> vault.rememberRecap(42, id, credential, "fixture", true, model))
+                .isInstanceOf(AiVault.Unavailable.class);
+    }
+
+    @Test
+    void rotationPreservesRecoveryAndDoesNotRewrapItTwice() {
+        var export = vault.register(42, FIXTURE);
+        var model = new AiProviders.Model("flash-fixture", 4096, null, null, 64, true);
+        var id = vault.rememberRecap(42, export, new AiVault.Credential("zai", "revision", true),
+                "fixture question", true, model);
+        var next = key();
+        var rotated = new AiVault(db, next, master);
+        assertThat(rotated.rewrapStoredData().snapshotsRewrapped()).isEqualTo(2);
+        assertThat(rotated.rewrapStoredData().totalRewrapped()).isZero();
+        var after = new AiVault(db, next, "");
+        assertThat(after.recovery(42, id).orElseThrow().model()).isEqualTo(model);
+        assertThat(after.recovery(42, id).orElseThrow().instruction()).isEqualTo("fixture question");
+    }
+
+    @Test
     void legacyProfilesRetainCatalogOutputLimit() {
         vault.save(43, "openai", FIXTURE, true);
         db.update("""
@@ -194,6 +268,21 @@ class AiVaultTest {
                 .isEqualTo(oldSnapshot);
         assertThat(vault.openKey(1, vault.credentials(1).getFirst())).isEqualTo(FIXTURE);
         assertThat(vault.export(1, exportId)).isEqualTo(FIXTURE);
+    }
+
+    @Test
+    void rotationRejectsShortAndUnknownVersionCiphertexts() {
+        for (byte[] malformed : new byte[][]{new byte[4], new byte[32]}) {
+            vault.save(1, "openai", FIXTURE, true);
+            if (malformed != null && malformed.length == 32) {
+                malformed[0] = 2;
+            }
+            db.update("UPDATE ai_credentials SET secret = ? WHERE owner = 1", malformed);
+
+            var rotating = new AiVault(db, key(), master);
+            assertThatThrownBy(rotating::rewrapStoredData).isInstanceOf(AiVault.Unavailable.class);
+            db.update("DELETE FROM ai_credentials WHERE owner = 1");
+        }
     }
 
     @Test

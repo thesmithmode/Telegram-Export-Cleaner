@@ -933,10 +933,10 @@ class JavaBotClient:
             **options,
         )
         if sent and sent_messages:
-            await self._offer_analysis(owner, sent_messages[-1], file_path)
+            await self._offer_analysis(owner, sent_messages[-1], file_path, payload)
         return sent
 
-    async def _offer_analysis(self, owner: int, message_id: int, file_path: str) -> None:
+    async def _offer_analysis(self, owner: int, message_id: int, file_path: str, payload=None) -> None:
         # Optional: anything that fails here leaves delivery successful.
 
         try:
@@ -946,7 +946,21 @@ class JavaBotClient:
             response = await self._http_client.post(
                 f"{self.base_url}/api/internal/ai/offers",
                 headers=self._java_api_headers(),
-                json={"owner": owner, "messageId": message_id, "bytes": size},
+                json={"owner": owner, "messageId": message_id, "bytes": size,
+                      **({
+                          "chatId": payload.chat_id,
+                          "taskId": payload.task_id,
+                          "topicId": payload.topic_id,
+                          "limit": payload.limit,
+                          "offsetId": payload.offset_id,
+                          "periodPreset": payload.period_preset,
+                          "fromDate": payload.from_date,
+                          "toDate": payload.to_date,
+                          "keywords": payload.keywords,
+                          "excludeKeywords": payload.exclude_keywords,
+                          "preserveLinks": payload.preserve_links,
+                          "recoveryId": payload.recovery_id,
+                      } if payload is not None and getattr(payload, "chat_id", None) is not None else {})},
                 timeout=5,
             )
             if response.status_code != 200:

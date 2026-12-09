@@ -169,3 +169,40 @@ async def test_failed_conversion_keeps_response_text_out_of_logs(status, caplog,
         client._http_client = http
         assert await client._upload_file_to_java(str(source)) is None
     assert sensitive not in caplog.text
+
+
+async def test_follow_on_offer_carries_source_and_question_reference(tmp_path):
+    from models import ExportRequest, SendResponsePayload
+
+    file = tmp_path / "synthetic.txt"
+    file.write_bytes(TEXT)
+    # This is the row written by ExportJobProducer for the shortened export
+    # fixture exercised by BotAiFlowTest.
+    queued = ExportRequest.model_validate_json(json.dumps({
+        "task_id": "export_abcdef0123456789", "source": "bot", "user_id": 42,
+        "user_chat_id": 42, "chat_id": "@fixture_channel", "topic_id": 7,
+        "from_date": "2026-01-24T00:00:00", "to_date": "2026-01-31T00:00:00",
+        "period_preset": "7d", "limit": 0, "offset_id": 0, "keywords": "include",
+        "exclude_keywords": "exclude", "preserve_links": True, "recovery_id": EXPORT_ID,
+    }))
+    payload = SendResponsePayload(**queued.model_dump(), status="completed", messages=[])
+    client = java_client.JavaBotClient()
+    try:
+        post = AsyncMock(return_value=httpx.Response(404))
+        client._http_client.post = post
+        await client._offer_analysis(42, 17, str(file), payload)
+        sent = post.await_args.kwargs["json"]
+        assert sent["taskId"] == payload.task_id
+        assert sent["chatId"] == "@fixture_channel"
+        assert sent["messageId"] == 17
+        assert sent["topicId"] == 7
+        assert sent["periodPreset"] == "7d"
+        assert sent["fromDate"] == payload.from_date
+        assert sent["toDate"] == payload.to_date
+        assert sent["keywords"] == "include"
+        assert sent["excludeKeywords"] == "exclude"
+        assert sent["preserveLinks"] is True
+        assert sent["recoveryId"] == EXPORT_ID
+        assert "messages" not in sent
+    finally:
+        await client.aclose()

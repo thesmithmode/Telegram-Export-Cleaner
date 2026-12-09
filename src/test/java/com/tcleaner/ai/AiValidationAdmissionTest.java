@@ -38,9 +38,26 @@ class AiValidationAdmissionTest {
 
         var decision = admission.acquire(42L, "openai");
         assertThat(decision.status()).isEqualTo(AiValidationAdmission.Status.ADMITTED);
+        assertThat(decision.admitted()).isTrue();
         decision.lease().close();
 
         verify(redis, times(2)).execute(any(RedisScript.class), anyList(), any(Object[].class));
+    }
+
+    @Test
+    void leaseReleaseFailureIsContainedByTheBoundedLeaseAndNonAdmittedDecisionsHaveNoLease() {
+        stubResult(0L);
+        var admitted = admission.acquire(42L, "openai");
+        org.mockito.Mockito.doThrow(new IllegalStateException("redis unavailable"))
+                .when(redis).execute(org.mockito.ArgumentMatchers.any(RedisScript.class), anyList(),
+                        any(Object[].class));
+
+        org.assertj.core.api.Assertions.assertThatCode(admitted.lease()::close).doesNotThrowAnyException();
+        assertThat(admitted.admitted()).isTrue();
+        stubResult(3L);
+        var saturated = admission.acquire(42L, "openai");
+        assertThat(saturated.admitted()).isFalse();
+        assertThat(saturated.lease()).isNull();
     }
 
     @Test

@@ -50,6 +50,11 @@ final class OpenRouterAdapter implements AiProviders.Adapter {
 
     @Override
     public List<AiProviders.Model> listTextModels(byte[] secret) {
+        return listTextCatalog(secret).models();
+    }
+
+    @Override
+    public AiProviders.CatalogResult listTextCatalog(byte[] secret) {
         verify(secret);
         var models = new java.util.TreeMap<String, AiProviders.Model>();
         models.put(FREE_ROUTER.id(), FREE_ROUTER);
@@ -59,7 +64,15 @@ final class OpenRouterAdapter implements AiProviders.Adapter {
                 throw new AiProviders.Failure(AiProviders.Error.NETWORK);
             }
             int offset = page * 1000;
-            JsonNode catalog = call(secret, "/models/user" + TEXT_MODELS_QUERY.formatted(offset), null);
+            JsonNode catalog;
+            try {
+                catalog = call(secret, "/models/user" + TEXT_MODELS_QUERY.formatted(offset), null);
+            } catch (AiProviders.Failure ex) {
+                if (ex.error() == AiProviders.Error.CATALOG_FORBIDDEN) {
+                    return new AiProviders.CatalogResult(List.of(), AiProviders.CatalogState.FORBIDDEN);
+                }
+                throw ex;
+            }
             JsonNode entries = catalog.path("data");
             if (!entries.isArray()) {
                 throw new AiProviders.Failure(AiProviders.Error.RESPONSE);
@@ -74,7 +87,7 @@ final class OpenRouterAdapter implements AiProviders.Adapter {
                 var result = new ArrayList<AiProviders.Model>(models.values());
                 result.sort(Comparator.comparingInt(OpenRouterAdapter::priceCategory)
                         .thenComparing(AiProviders.Model::id));
-                return List.copyOf(result);
+                return new AiProviders.CatalogResult(result, AiProviders.CatalogState.AVAILABLE);
             }
         }
         throw new AiProviders.Failure(AiProviders.Error.RESPONSE);
@@ -221,12 +234,13 @@ final class OpenRouterAdapter implements AiProviders.Adapter {
             }
             AiProviders.Reply response = transport.send(request.build());
             int status = response.status();
-            if (status == 401 || (status == 403 && !"/chat/completions".equals(route))) {
+            if (status == 401 || status == 403 && route.endsWith("/key")) {
                 throw new AiProviders.Failure(AiProviders.Error.AUTH);
             }
             if (status == 403) {
                 // Generation may be refused by model/provider policy even when the key is valid.
-                throw new AiProviders.Failure(AiProviders.Error.POLICY);
+                throw new AiProviders.Failure(route.startsWith("/models/user")
+                        ? AiProviders.Error.CATALOG_FORBIDDEN : AiProviders.Error.POLICY);
             }
             if (status == 402 || status == 429) {
                 throw new AiProviders.Failure(AiProviders.Error.QUOTA);
@@ -238,7 +252,9 @@ final class OpenRouterAdapter implements AiProviders.Adapter {
                 throw new AiProviders.Failure(AiProviders.Error.CONTEXT);
             }
             if (status < 200 || status >= 300) {
-                throw new AiProviders.Failure(status >= 500 ? AiProviders.Error.NETWORK : AiProviders.Error.RESPONSE);
+                throw new AiProviders.Failure(status == 503 || status == 529 ? AiProviders.Error.OVERLOAD
+                        : status == 504 ? AiProviders.Error.TIMEOUT
+                        : status >= 500 ? AiProviders.Error.NETWORK : AiProviders.Error.RESPONSE);
             }
             JsonNode result = json.readTree(response.body());
             if (result == null || !result.isObject() || result.hasNonNull("error")) {
@@ -250,6 +266,8 @@ final class OpenRouterAdapter implements AiProviders.Adapter {
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
             throw new AiProviders.Failure(AiProviders.Error.NETWORK);
+        } catch (java.net.http.HttpTimeoutException ex) {
+            throw new AiProviders.Failure(AiProviders.Error.TIMEOUT);
         } catch (Exception ex) {
             throw new AiProviders.Failure(AiProviders.Error.NETWORK);
         }
