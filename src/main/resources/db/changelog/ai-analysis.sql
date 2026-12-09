@@ -62,6 +62,10 @@ CREATE TABLE ai_recap_recovery (
     provider TEXT NOT NULL,
     revision TEXT NOT NULL,
     instruction BLOB NOT NULL,
+    model_id TEXT NOT NULL,
+    input_budget INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    disable_thinking INTEGER NOT NULL,
     retryable INTEGER NOT NULL,
     expires_at INTEGER NOT NULL
 );

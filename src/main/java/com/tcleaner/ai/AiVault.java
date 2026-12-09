@@ -407,24 +407,27 @@ public class AiVault {
     }
 
     public record Recovery(String id, String exportId, String provider, String revision,
-                           String instruction, boolean retryable) { }
+                           String instruction, boolean retryable, AiProviders.Model model) { }
 
     public String rememberRecap(long owner, String exportId, Credential credential, String instruction,
-                                boolean retryable) {
+                                boolean retryable, AiProviders.Model model) {
         String id = UUID.randomUUID().toString();
         byte[] plain = instruction.getBytes(java.nio.charset.StandardCharsets.UTF_8);
         try {
             byte[] encrypted = seal(plain, "recap:" + owner + ":" + id);
             int changed = db.update("""
                     INSERT INTO ai_recap_recovery(id, owner, export_id, provider, revision, instruction,
-                                                  retryable, expires_at)
-                    SELECT ?, owner, id, ?, ?, ?, ?, expires_at FROM ai_exports
+                                                  retryable, expires_at, model_id, input_budget, output_tokens, disable_thinking)
+                    SELECT ?, owner, id, ?, ?, ?, ?, expires_at, ?, ?, ?, ? FROM ai_exports
                     WHERE owner = ? AND id = ? AND expires_at > ?
                     ON CONFLICT(owner, export_id) DO UPDATE SET id = excluded.id, provider = excluded.provider,
                         revision = excluded.revision, instruction = excluded.instruction,
-                        retryable = excluded.retryable, expires_at = excluded.expires_at
+                        retryable = excluded.retryable, expires_at = excluded.expires_at, model_id = excluded.model_id,
+                        input_budget = excluded.input_budget, output_tokens = excluded.output_tokens,
+                        disable_thinking = excluded.disable_thinking
                     """, id, credential.provider(), credential.revision(), encrypted,
-                    retryable ? 1 : 0, owner, exportId, Instant.now().getEpochSecond());
+                    retryable ? 1 : 0, model.id(), model.inputBudget(), model.outputTokens(),
+                    model.disableThinking() ? 1 : 0, owner, exportId, Instant.now().getEpochSecond());
             if (changed != 1) {
                 throw new Unavailable();
             }
@@ -436,14 +439,17 @@ public class AiVault {
 
     public java.util.Optional<Recovery> recovery(long owner, String id) {
         return db.query("""
-                SELECT r.export_id, r.provider, r.revision, r.instruction, r.retryable
+                SELECT r.export_id, r.provider, r.revision, r.instruction, r.retryable, r.model_id,
+                       r.input_budget, r.output_tokens, r.disable_thinking
                 FROM ai_recap_recovery r JOIN ai_exports e ON e.owner = r.owner AND e.id = r.export_id
                 WHERE r.owner = ? AND r.id = ? AND r.expires_at > ?
                 """, (rs, row) -> {
             byte[] plain = open(rs.getBytes(4), "recap:" + owner + ":" + id);
             try {
                 return new Recovery(id, rs.getString(1), rs.getString(2), rs.getString(3),
-                        new String(plain, java.nio.charset.StandardCharsets.UTF_8), rs.getBoolean(5));
+                        new String(plain, java.nio.charset.StandardCharsets.UTF_8), rs.getBoolean(5),
+                        new AiProviders.Model(rs.getString(6), rs.getInt(7), null, null,
+                                rs.getInt(8), rs.getBoolean(9)));
             } finally {
                 Arrays.fill(plain, (byte) 0);
             }
