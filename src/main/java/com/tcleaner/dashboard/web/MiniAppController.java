@@ -13,8 +13,4 @@ public class MiniAppController {
         return "mini-app";
     }
 
-    @GetMapping("/ai-settings")
-    public String aiSettings() {
-        return "mini-app-ai-settings";
-    }
 }

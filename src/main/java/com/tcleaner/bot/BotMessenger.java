@@ -397,6 +397,9 @@ public class BotMessenger {
     }
 
     public void deleteSensitiveMessage(long chatId, int messageId) {
+        if (chatId <= 0 || messageId <= 0) {
+            return;
+        }
         try {
             telegramClient.execute(DeleteMessage.builder().chatId(String.valueOf(chatId)).messageId(messageId).build());
         } catch (TelegramApiException | RuntimeException ex) {
@@ -404,6 +407,7 @@ public class BotMessenger {
         }
     }
 
+    /** Send a ForceReply prompt; the flow must accept only a reply to this returned message id. */
     int askSensitiveReply(long chatId, String text) {
         try {
             var reply = ForceReplyKeyboard.builder().forceReply(true).build();
