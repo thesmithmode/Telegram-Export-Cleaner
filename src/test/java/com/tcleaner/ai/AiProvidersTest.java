@@ -42,6 +42,35 @@ class AiProvidersTest {
             assertThat(AiProviders.looksLikeKey(invalid)).isFalse();
         }
         assertThat(AiProviders.accepts("moonshot", "sk-proj-synthetic_not_a_real_key1234")).isFalse();
+        assertThat(AiProviders.accepts("c-fixture-provider", "AIzaSyntheticFixture1234567890")).isTrue();
+        assertThat(AiProviders.isCustom("c-fixture-provider")).isTrue();
+        assertThat(AiProviders.isCustom("custom")).isTrue();
+        assertThat(AiProviders.isCustom("openai")).isFalse();
+    }
+
+    @Test
+    void recognizesOnlyProviderPrefixesOrTheDocumentedOpaqueKeyShape() {
+        assertThat(AiProviders.recognizableKey("sk-ant-fixture_12345678901234567890")).isTrue();
+        assertThat(AiProviders.recognizableKey("sk-generic-fixture_12345678901234567890")).isTrue();
+        assertThat(AiProviders.recognizableKey("AIzaFixture_1234567890123456789012")).isTrue();
+        assertThat(AiProviders.recognizableKey("a".repeat(30) + "1f." + "b".repeat(16))).isTrue();
+        assertThat(AiProviders.recognizableKey(FAKE)).isFalse();
+        assertThat(AiProviders.recognizableKey("short")).isFalse();
+    }
+
+    @Test
+    void ignoresMalformedOptionalCustomConnectorConfiguration() {
+        for (String[] config : new String[][]{
+                {"http://example.test/v1", "fixture-model"},
+                {"https://user@example.test/v1", "fixture-model"},
+                {"https://example.test/v1?token=x", "fixture-model"},
+                {"https://example.test/v1#fragment", "fixture-model"},
+                {"https://example.test:444/v1", "fixture-model"},
+                {"https://example.test/v1", "bad model"}
+        }) {
+            var providers = new AiProviders(new ObjectMapper(), request -> reply(200, "{}"), config[0], config[1]);
+            assertThat(providers.adapters()).noneMatch(adapter -> AiProviders.isCustom(adapter.id()));
+        }
     }
 
     @ParameterizedTest

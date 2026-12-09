@@ -71,6 +71,17 @@ class AiVaultTest {
     }
 
     @Test
+    void treatsNullPreviousKeyAsUnconfiguredAndHasNoProfileWithoutCredentials() {
+        var noPrevious = new AiVault(db, master, null);
+        assertThat(noPrevious.previousKeyConfigured()).isFalse();
+        assertThat(noPrevious.rotationConfigured()).isFalse();
+        assertThat(noPrevious.activeProfile(404)).isEmpty();
+        assertThat(new AiVault(db, "invalid-base64!", "", "true").enabled()).isFalse();
+        assertThatThrownBy(() -> new AiVault(db, master, "", "false").open(new byte[0], "binding"))
+                .isInstanceOf(AiVault.Unavailable.class);
+    }
+
+    @Test
     void rotationRewrapsCredentialsAndSnapshotsAndCanBeRerun() {
         vault.save(1, "openai", FIXTURE, true);
         var credential = vault.credentials(1).getFirst();
