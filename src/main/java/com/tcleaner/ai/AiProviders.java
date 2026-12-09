@@ -462,7 +462,7 @@ public class AiProviders {
                 int code = response.status();
                 if (code == 401 || code == 403
                         || protocol == Protocol.GEMINI && code == 400 && geminiInvalidKey(response.body())) {
-                    throw new Failure(Error.AUTH);
+                    throw zaiFailure(Error.AUTH, code, response.body());
                 }
                 if (code == 402 || code == 429) {
                     if ("zai".equals(id)) {
@@ -474,36 +474,36 @@ public class AiProviders {
                     throw new Failure(Error.QUOTA);
                 }
                 if (code == 404) {
-                    throw new Failure(Error.MODEL);
+                    throw zaiFailure(Error.MODEL, code, response.body());
                 }
                 if (code == 413 && body != null) {
-                    throw new Failure(Error.CONTEXT);
+                    throw zaiFailure(Error.CONTEXT, code, response.body());
                 }
                 if (code == 400 && body != null) {
                     String reason = providerErrorCode(response.body());
                     if ("zai".equals(id)) {
                         switch (reason) {
-                            case "1261" -> throw new Failure(Error.CONTEXT);
-                            case "1211", "1212" -> throw new Failure(Error.MODEL);
+                            case "1261" -> throw zaiFailure(Error.CONTEXT, code, response.body());
+                            case "1211", "1212" -> throw zaiFailure(Error.MODEL, code, response.body());
                             default -> { /* The other 400 errors use the common parsing below. */ }
                         }
                     }
                     if (contextError(response.body())) {
-                        throw new Failure(Error.CONTEXT);
+                        throw zaiFailure(Error.CONTEXT, code, response.body());
                     }
                     if (!reason.isEmpty()) {
                         if ("model_not_found".equals(reason) || "model_not_supported".equals(reason)) {
-                            throw new Failure(Error.MODEL);
+                            throw zaiFailure(Error.MODEL, code, response.body());
                         }
                     }
                 }
                 if (code < 200 || code >= 300) {
-                    throw new Failure(code >= 500 ? Error.NETWORK : Error.RESPONSE);
+                    throw zaiFailure(code >= 500 ? Error.NETWORK : Error.RESPONSE, code, response.body());
                 }
                 JsonNode result = json.readTree(response.body());
                 if (result == null || !result.isObject() || result.hasNonNull("error")
                         || result.path("base_resp").path("status_code").asInt() != 0) {
-                    throw new Failure(Error.RESPONSE);
+                    throw zaiFailure(Error.RESPONSE, code, response.body());
                 }
                 return result;
             } catch (Failure ex) {
@@ -514,6 +514,10 @@ public class AiProviders {
             } catch (Exception ex) {
                 throw new Failure(Error.NETWORK);
             }
+        }
+
+        private Failure zaiFailure(Error error, int status, byte[] response) {
+            return "zai".equals(id) ? new Failure(error, status, zaiErrorCode(response)) : new Failure(error);
         }
     }
 
