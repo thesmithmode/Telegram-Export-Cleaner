@@ -612,7 +612,7 @@ class TestJavaClientSendResponse:
         try:
             jc = JavaBotClient(max_retries=1)
             jc._http_client = AsyncMock()
-            jc.notify_empty_export = AsyncMock()
+            jc.notify_empty_export = AsyncMock(return_value=True)
 
             class _Iter:
                 def __aiter__(self):
@@ -642,7 +642,7 @@ class TestJavaClientSendResponse:
         try:
             jc = JavaBotClient(max_retries=1)
             jc._http_client = AsyncMock()
-            jc.notify_empty_export = AsyncMock()
+            jc.notify_empty_export = AsyncMock(return_value=True)
 
             class _Iter:
                 def __aiter__(self):
