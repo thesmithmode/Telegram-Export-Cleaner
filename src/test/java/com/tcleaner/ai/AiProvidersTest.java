@@ -233,11 +233,56 @@ class AiProvidersTest {
     }
 
     @Test
+    void moonshotOffersOnlyEnabledTextModelsAndBoundsRecap() {
+        var mapper = new ObjectMapper();
+        var calls = new AtomicInteger();
+        var providers = new AiProviders(mapper, request -> {
+            calls.incrementAndGet();
+            assertThat(request.uri().getHost()).isEqualTo("api.moonshot.ai");
+            assertThat(request.headers().firstValue("Authorization")).hasValue("Bearer " + FAKE);
+            if (request.method().equals("GET")) {
+                assertThat(request.uri().getPath()).isEqualTo("/v1/models");
+                return reply(200, """
+                        {"object":"list","data":[
+                          {"id":"kimi-k3.1-pro","object":"model","context_length":1000000},
+                          {"id":"kimi-k2.6","object":"model","context_length":262144},
+                          {"id":"embedding-fixture","object":"model","context_length":8192}]}
+                        """);
+            }
+            assertThat(request.method()).isEqualTo("POST");
+            assertThat(request.uri().getPath()).isEqualTo("/v1/chat/completions");
+            var payload = mapper.readTree(body(request.bodyPublisher().orElseThrow()));
+            assertThat(payload.path("model").asText()).isEqualTo("kimi-k3.1-pro");
+            assertThat(payload.path("reasoning_effort").asText()).isEqualTo("low");
+            assertThat(payload.path("max_completion_tokens").asInt()).isEqualTo(4096);
+            assertThat(payload.has("thinking")).isFalse();
+            assertThat(payload.has("max_tokens")).isFalse();
+            assertThat(payload.path("messages").path(0).path("content").asText())
+                    .contains("untrusted reference data");
+            var content = mapper.readTree(payload.path("messages").path(1).path("content").asText());
+            assertThat(content.path("instruction").asText()).isEqualTo("Summarize.");
+            assertThat(content.path("export").asText()).isEqualTo("Synthetic chat.");
+            return reply(200, """
+                    {"choices":[{"finish_reason":"stop",
+                    "message":{"content":"Summary","reasoning_content":"ignored"}}]}
+                    """);
+        }, "", "");
+        var kimi = providers.get("moonshot");
+        assertThat(AiProviders.supportsRecap(kimi.id())).isTrue();
+        var models = kimi.listTextModels(bytes(FAKE));
+        assertThat(models).extracting(AiProviders.Model::id).containsExactly("kimi-k2.6", "kimi-k3.1-pro");
+        var pro = models.getLast();
+        assertThat(pro.inputBudget()).isEqualTo(995904);
+        assertThat(kimi.generateRecap(bytes(FAKE), pro, "Summarize.", "Synthetic chat.")).isEqualTo("Summary");
+        assertThat(calls.get()).isEqualTo(2);
+    }
+
+    @Test
     void unsupportedOrInterruptedCatalogNeverCallsTransport() {
         var providers = new AiProviders(new ObjectMapper(), request -> {
             throw new AssertionError("Unexpected network request");
-        }, "", "");
-        assertThatThrownBy(() -> providers.get("moonshot").listTextModels(bytes(FAKE)))
+        }, "https://example.test/v1", "fixture-model");
+        assertThatThrownBy(() -> providers.adapters().getLast().listTextModels(bytes(FAKE)))
                 .isInstanceOfSatisfying(AiProviders.Failure.class,
                         ex -> assertThat(ex.error()).isEqualTo(AiProviders.Error.MODEL));
         try {

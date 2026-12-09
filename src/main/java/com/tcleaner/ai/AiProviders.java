@@ -158,7 +158,7 @@ public class AiProviders {
     }
 
     public static boolean supportsRecap(String provider) {
-        return java.util.Set.of("openai", "anthropic", "google", "minimax", "zai").contains(provider);
+        return java.util.Set.of("openai", "anthropic", "google", "minimax", "zai", "moonshot").contains(provider);
     }
 
     public Model recapModel(AiVault.Profile profile) {
@@ -341,13 +341,16 @@ public class AiProviders {
                                 entry.path("supportedGenerationMethods").spliterator(), false)
                                 .anyMatch(method -> "generateContent".equals(method.asText()));
                 case "minimax" -> known != null || name.startsWith("MiniMax-M");
+                case "moonshot" -> known != null;
                 default -> false;
             };
             if (!supported) {
                 return null;
             }
             Model model = known == null ? model(name) : known;
-            int advertised = entry.path(protocol == Protocol.GEMINI ? "inputTokenLimit" : "max_input_tokens").asInt();
+            String budgetField = protocol == Protocol.GEMINI ? "inputTokenLimit"
+                    : "moonshot".equals(id) ? "context_length" : "max_input_tokens";
+            int advertised = entry.path(budgetField).asInt();
             int budget = advertised > 0 ? Math.max(1, advertised - model.outputTokens()) : model.inputBudget();
             return withBudget(model, budget);
         }
@@ -394,10 +397,14 @@ public class AiProviders {
                         "generationConfig", Map.of("maxOutputTokens", model.outputTokens())));
                 case CHAT -> {
                     var messages = List.of(Map.of("role", "system", "content", instruction), input.getFirst());
+                    boolean kimiK3 = "moonshot".equals(id) && model.id().startsWith("kimi-k3");
                     Map<String, Object> request = new java.util.LinkedHashMap<>(Map.of(
-                            "model", model.id(), "messages", messages, "max_tokens", model.outputTokens(),
+                            "model", model.id(), "messages", messages,
+                            kimiK3 ? "max_completion_tokens" : "max_tokens", model.outputTokens(),
                             "stream", false));
-                    if (model.disableThinking()) {
+                    if (kimiK3) {
+                        request.put("reasoning_effort", "low");
+                    } else if (model.disableThinking()) {
                         request.put("thinking", Map.of("type", "disabled"));
                     }
                     yield call(secret, "/chat/completions", request);

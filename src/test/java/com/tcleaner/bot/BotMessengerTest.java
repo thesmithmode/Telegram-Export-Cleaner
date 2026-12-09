@@ -549,6 +549,19 @@ class BotMessengerTest {
         }
 
         @Test
+        void selectedLanguageUsesOnlyTheOwnersChatScope() throws TelegramApiException {
+            setupMessenger();
+            var cmd = new BotCommand("/start", "Auswahl");
+            botMessenger.setChatCommands(42L, List.of(cmd));
+            var captor = ArgumentCaptor.forClass(SetMyCommands.class);
+            verify(mockTelegramClient).execute(captor.capture());
+            assertEquals(null, captor.getValue().getLanguageCode());
+            assertEquals(new org.telegram.telegrambots.meta.api.objects.commands.scope.BotCommandScopeChat("42"),
+                    captor.getValue().getScope());
+            assertEquals(List.of(cmd), captor.getValue().getCommands());
+        }
+
+        @Test
         @DisplayName("setChatMenuButton: TelegramApiException → swallow")
         void setChatMenuButtonSwallowsException() throws TelegramApiException {
             setupMessenger();

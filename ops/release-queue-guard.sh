@@ -103,7 +103,16 @@ def addresses(raw):
         network, ipv4, ipv6 = entry.split("|")
         if not network or network in result:
             raise ValueError
-        result[network] = {ip_address(ip) for ip in (ipv4, ipv6) if ip}
+        result[network] = set()
+        for version, ip in ((4, ipv4), (6, ipv6)):
+            # Docker versions backed by Go netip.Addr print this exact sentinel
+            # for a missing IPv4/IPv6 address instead of an empty string.
+            if ip in ("", "invalid IP"):
+                continue
+            parsed = ip_address(ip)
+            if parsed.version != version:
+                raise ValueError
+            result[network].add(parsed)
     return result
 
 try:

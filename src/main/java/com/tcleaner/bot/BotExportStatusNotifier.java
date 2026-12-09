@@ -99,13 +99,13 @@ public class BotExportStatusNotifier {
             }
             BotLanguage lang = userUpserter.resolveLanguage(userId);
             String text = position == 0
-                    ? "⏳ Ваш экспорт начался..."
-                    : "🕐 Вы в очереди: позиция " + position + "/" + total + ". Ожидайте...";
+                    ? i18n.msg(lang, "bot.queue.worker_started")
+                    : i18n.msg(lang, "bot.queue.worker_position", Integer.toString(position), Integer.toString(total));
             InlineKeyboardMarkup keyboard = null;
             if (cancelButtonText != null && !cancelButtonText.isBlank()) {
                 keyboard = InlineKeyboardMarkup.builder()
                         .keyboardRow(new InlineKeyboardRow(InlineKeyboardButton.builder()
-                                .text(cancelButtonText)
+                                .text(i18n.msg(lang, "bot.button.cancel_export"))
                                 .callbackData(ExportBot.CB_CANCEL_EXPORT + ":" + taskId)
                                 .build()))
                         .build();

@@ -6,6 +6,7 @@ import com.tcleaner.dashboard.events.StatsEventPayload;
 import com.tcleaner.dashboard.events.StatsEventType;
 import com.tcleaner.dashboard.events.StatsStreamPublisher;
 import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
+import com.tcleaner.core.BotLanguage;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
@@ -17,6 +18,7 @@ import org.springframework.stereotype.Service;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
@@ -212,6 +214,7 @@ public class ExportJobProducer {
                 .taskId(taskId)
                 .userId(userId)
                 .userChatId(userChatId)
+                .language(Objects.requireNonNullElse(users.resolveLanguage(userId), BotLanguage.EN).getCode())
                 .chatId(chatId)
                 .topicId(topicId)
                 .periodPreset(periodPreset)
@@ -653,6 +656,7 @@ public class ExportJobProducer {
                 .taskId(taskId)
                 .userId(userId)
                 .userChatId(userChatId)
+                .language(Objects.requireNonNullElse(users.resolveLanguage(userId), BotLanguage.EN).getCode())
                 .chatId(chatIdentifier)
                 .topicId(topicId)
                 .fromDate(fromDate)

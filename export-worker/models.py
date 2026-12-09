@@ -48,6 +48,7 @@ class ExportRequest(BaseModel):
 
     task_id: str = Field(..., min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9_-]+$", description="Unique task ID from Java")
     user_id: int = Field(..., description="Telegram user ID requesting export")
+    language: Optional[str] = Field(None, max_length=5, description="Selected bot language at enqueue time")
     user_chat_id: Optional[int] = Field(None, description="Telegram chat ID to send result back (bot sends here)")
     chat_id: Union[int, str] = Field(..., description="Telegram chat ID or username to export")
     topic_id: Optional[int] = Field(None, gt=0, description="Forum topic ID (message_thread_id) for topic-specific export")
@@ -209,6 +210,7 @@ class SendResponsePayload(BaseModel):
     actual_count: int = Field(default=0, description="Number of messages actually exported")
     error: Optional[str] = Field(None, description="Error message if status=failed")
     error_code: Optional[str] = Field(None, description="Error code for retries")
+    language: Optional[str] = Field(None, max_length=5, description="Selected bot language at enqueue time")
     user_chat_id: Optional[int] = Field(None, description="User chat ID to send result")
     user_id: Optional[int] = Field(None, description="Telegram bot user_id for stats (bot_user_id)")
     chat_title: Optional[str] = Field(None, description="Chat title for filename")

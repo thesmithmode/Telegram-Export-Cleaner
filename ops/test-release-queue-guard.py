@@ -39,6 +39,9 @@ class ReleaseQueueGuardTests(unittest.TestCase):
                       *NetworkSettings*)
                         case "${FAKE_NETWORK:-default}:${4}" in
                           unrelated:old-redis) echo 'redis-net|172.25.0.2|' ;;
+                          current-docker:old-worker) echo 'shared-net|172.24.0.5|invalid IP' ;;
+                          current-docker:old-redis) echo 'shared-net|172.24.0.2|invalid IP' ;;
+                          malformed:old-worker) echo 'shared-net|172.24.0.5|unparseable' ;;
                           dual:old-worker) echo 'shared-net|172.24.0.5|fd00::5' ;;
                           dual:old-redis) echo 'shared-net|172.24.0.2|fd00::2' ;;
                           *:old-worker) echo 'shared-net|172.24.0.5|' ;;
@@ -187,10 +190,17 @@ class ReleaseQueueGuardTests(unittest.TestCase):
                 self.assertIn("stop --time 6 old-worker", calls)
                 self.assertNotIn("start old-worker", calls)
 
-    def test_without_shared_docker_network_leaves_previous_worker_running(self):
-        result, calls = self.run_guard("idle", FAKE_NETWORK="unrelated")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertNotIn("stop --time 6 old-worker", calls)
+    def test_docker_invalid_ip_placeholder_means_no_second_address(self):
+        result, calls = self.run_guard("idle", FAKE_NETWORK="current-docker")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("stop --time 6 old-worker", calls)
+
+    def test_unrelated_or_malformed_network_leaves_previous_worker_running(self):
+        for network in ("unrelated", "malformed"):
+            with self.subTest(network=network):
+                result, calls = self.run_guard("idle", FAKE_NETWORK=network)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("stop --time 6 old-worker", calls)
 
     def test_refuses_unbounded_wait(self):
         result, calls = self.run_guard("", DRAIN_TIMEOUT_SECONDS="1800")
