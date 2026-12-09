@@ -105,6 +105,7 @@ public class BotAiFlow {
 
     private static final class Job {
         final AtomicBoolean cancelled = new AtomicBoolean();
+        final String id = UUID.randomUUID().toString();
         final Instant deadline;
         volatile boolean started;
         FutureTask<Void> task;
@@ -250,6 +251,14 @@ public class BotAiFlow {
                 case "retry" -> recover(owner, args[2], action, admission);
                 case "another" -> recover(owner, args[2], action, admission);
                 case "otherkey" -> recover(owner, args[2], action, admission);
+                case "cancelrecap" -> {
+                    Job job = jobs.get(owner);
+                    if (job != null && job.id.equals(args[2])) {
+                        notifyCancellation(owner, stopAnalysis(owner), false);
+                    } else {
+                        say(owner, "expired");
+                    }
+                }
                 case "export" -> openExport(owner, validatedId(args[2]));
                 case "offer" -> requestSnapshot(owner, validatedId(args[2]), message);
                 case "replace" -> {
@@ -925,7 +934,8 @@ public class BotAiFlow {
                 if (flow.recoveryId != null) {
                     vault.forgetRecap(owner, flow.recoveryId);
                 }
-                say(owner, "queued");
+                send(owner, label(owner, "queued"),
+                        List.of(row(label(owner, "cancel_action"), "ai:cancelrecap:" + job.id)));
             }
         } catch (RejectedExecutionException ex) {
             stopTimeout(job);
