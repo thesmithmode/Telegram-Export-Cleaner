@@ -121,13 +121,15 @@ class MiniAppAiSettingsControllerTest {
 
     @Test
     void persistsOnlyAfterTheSelectedModelProbeSucceeds() {
+        var tiny = new AiProviders.Model("vendor/tiny", 8115, BigDecimal.ZERO, BigDecimal.ZERO, 77, false);
+        when(adapter.listTextModels(any())).thenReturn(List.of(tiny));
         controller.models(TOKEN, new MiniAppAiSettingsController.KeyRequest("openrouter", KEY));
         var response = controller.probeAndSave(TOKEN,
-                new MiniAppAiSettingsController.SaveRequest("openrouter", KEY, MODEL.id()));
+                new MiniAppAiSettingsController.SaveRequest("openrouter", KEY, tiny.id()));
 
         assertThat(response.getStatusCode().value()).isEqualTo(200);
-        verify(adapter).probeRecap(any(), eq(MODEL));
-        verify(vault).saveProfile(eq(42L), eq("openrouter"), any(), eq(MODEL));
+        verify(adapter).probeRecap(any(), eq(tiny));
+        verify(vault).saveProfile(eq(42L), eq("openrouter"), any(), eq(tiny));
     }
 
     @Test

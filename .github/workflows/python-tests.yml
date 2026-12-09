@@ -57,6 +57,7 @@ jobs:
             tests/test_export_worker.py \
             tests/test_message_cache.py \
             tests/test_date_coverage_regression.py \
+            tests/test_id_cache_timeout.py \
             tests/test_queue_consumer.py \
             tests/test_pyrogram_client.py \
             tests/test_java_client.py \

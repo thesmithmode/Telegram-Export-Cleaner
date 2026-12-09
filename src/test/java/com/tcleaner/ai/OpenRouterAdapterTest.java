@@ -113,6 +113,39 @@ class OpenRouterAdapterTest {
     }
 
     @Test
+    void preservesSub128CompletionLimitForProbeAndRecap() throws Exception {
+        AtomicInteger chatCalls = new AtomicInteger();
+        var providers = new AiProviders(new ObjectMapper(), request -> {
+            if (request.uri().getPath().endsWith("/key")) {
+                return reply(200, "{\"data\":{}}");
+            }
+            if (request.uri().getPath().endsWith("/models/user")) {
+                return reply(200, """
+                        {"data":[{"id":"vendor/tiny","context_length":8192,
+                          "top_provider":{"max_completion_tokens":77},
+                          "pricing":{"prompt":"0","completion":"0"}}]}
+                        """);
+            }
+            JsonNode sent = new ObjectMapper().readTree(body(request));
+            assertThat(sent.path("model").asText()).isEqualTo("vendor/tiny");
+            assertThat(sent.path("max_tokens").asInt()).isEqualTo(77);
+            chatCalls.incrementAndGet();
+            return reply(200, """
+                    {"choices":[{"finish_reason":"stop","message":{"content":"OK"}}]}
+                    """);
+        }, "", "");
+        var provider = providers.get("openrouter");
+        var model = provider.listTextModels(KEY.getBytes(StandardCharsets.US_ASCII)).stream()
+                .filter(candidate -> candidate.id().equals("vendor/tiny")).findFirst().orElseThrow();
+
+        assertThat(model.outputTokens()).isEqualTo(77);
+        provider.probeRecap(KEY.getBytes(StandardCharsets.US_ASCII), model);
+        provider.generateRecap(KEY.getBytes(StandardCharsets.US_ASCII), model, "Summarize", "Synthetic export");
+
+        assertThat(chatCalls.get()).isEqualTo(2);
+    }
+
+    @Test
     void treatsRejectedApiKeyAsAuthenticationFailureWithoutListingModels() {
         var providers = new AiProviders(new ObjectMapper(), request -> {
             assertThat(request.uri().getPath()).isEqualTo("/api/v1/key");

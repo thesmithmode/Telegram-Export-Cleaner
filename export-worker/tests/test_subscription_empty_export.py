@@ -1,7 +1,10 @@
 
+import httpx
 import pytest
+import pytest_asyncio
 from unittest.mock import AsyncMock, MagicMock
 
+from java_client import JavaBotClient
 from main import ExportWorker
 from message_cache import MessageCache
 from models import ExportRequest, ExportedMessage
@@ -34,12 +37,12 @@ def _make_worker() -> ExportWorker:
     )
     worker.telegram_client.get_messages_count = AsyncMock(return_value=0)
     worker.java_client = AsyncMock()
-    worker.java_client.notify_subscription_empty = AsyncMock()
+    worker.java_client.notify_subscription_empty = AsyncMock(return_value=True)
     worker.java_client.send_response = AsyncMock(return_value=True)
     worker.control_redis = AsyncMock()
     worker.control_redis.get = AsyncMock(return_value=None)
     worker.control_redis.set = AsyncMock()
-    worker.control_redis.pipeline = MagicMock(return_value=AsyncMock())
+    worker.control_redis.pipeline = MagicMock(return_value=MagicMock(execute=AsyncMock()))
     worker.message_cache = MessageCache(enabled=False)
     return worker
 
@@ -73,7 +76,8 @@ class TestSubscriptionEmptyExport:
 
         # Задача должна быть помечена как завершённая, со subscription_id для recordSuccess
         worker.queue_consumer.mark_job_completed.assert_called_once_with(
-            job.task_id, bot_user_id=job.user_id, subscription_id=job.subscription_id
+            job.task_id, bot_user_id=job.user_id, subscription_id=job.subscription_id,
+            messages_count=0, bytes_count=0, retry_existing=True, job=job,
         )
 
     @pytest.mark.asyncio
@@ -151,3 +155,38 @@ class TestSubscriptionEmptyExport:
         # Передаём from_date и to_date из job
         assert call_args.args[2] == job.from_date
         assert call_args.args[3] == job.to_date
+
+
+@pytest_asyncio.fixture
+async def subscription_client():
+    client = JavaBotClient()
+    client.bot_token = "test-token"
+    yield client
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", [200, 429, "transport"])
+async def test_empty_subscription_records_actual_telegram_outcome(
+    subscription_client, outcome, monkeypatch,
+):
+    worker = _make_worker()
+    worker.java_client = subscription_client
+    job = _make_subscription_job()
+    post = AsyncMock()
+    if outcome == "transport":
+        post.side_effect = httpx.ReadError("Telegram connection dropped")
+    else:
+        post.return_value = httpx.Response(outcome, json={"ok": outcome == 200})
+    monkeypatch.setattr(subscription_client._http_client, "post", post)
+    worker._run_cache_aware_export = AsyncMock(return_value=(0, []))
+
+    await worker.process_job(job)
+
+    if outcome == 200:
+        worker.queue_consumer.mark_job_completed.assert_awaited_once()
+        worker.queue_consumer.mark_job_failed.assert_not_awaited()
+    else:
+        worker.queue_consumer.mark_job_completed.assert_not_awaited()
+        worker.queue_consumer.mark_job_failed.assert_awaited_once()
+    post.assert_awaited_once()
