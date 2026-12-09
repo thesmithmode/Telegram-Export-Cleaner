@@ -61,7 +61,7 @@ jobs:
     name: Z.ai Live Smoke
     if: github.repository == 'thesmithmode/Telegram-Export-Cleaner' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/API-key')
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 7
     permissions:
       contents: read
     steps:

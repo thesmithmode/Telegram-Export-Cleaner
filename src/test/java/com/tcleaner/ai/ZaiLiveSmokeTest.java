@@ -7,6 +7,7 @@ import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -14,7 +15,7 @@ import static org.junit.jupiter.api.Assertions.fail;
 class ZaiLiveSmokeTest {
 
     @Test
-    void freeZaiModelRecapsSyntheticExportThroughTheBotAdapter() {
+    void freeZaiModelRecapsSyntheticExportThroughTheBotAdapter() throws InterruptedException {
         String configuredKey = System.getenv("ZAI_API_KEY");
         if (configuredKey == null || configuredKey.isBlank()) {
             fail("GitHub Actions secret ZAI_API_KEY is required for the live smoke test");
@@ -27,8 +28,9 @@ class ZaiLiveSmokeTest {
                 fail("The default Z.ai model must be free to run the live smoke test");
             }
             String fixture = "TEC_GLM_SMOKE_7392";
-            String answer = provider.generateRecap(key, model, "Return the identifier from the export.",
-                    "Synthetic note: the identifier is " + fixture + ".");
+            String answer = retryOverload(() -> provider.generateRecap(key, model,
+                    "Return the identifier from the export.", "Synthetic note: the identifier is " + fixture + "."),
+                    Thread::sleep);
             if (!answer.contains(fixture)) {
                 fail("Z.ai did not return the identifier from the synthetic export");
             }
@@ -38,5 +40,29 @@ class ZaiLiveSmokeTest {
         } finally {
             Arrays.fill(key, (byte) 0);
         }
+    }
+
+    @FunctionalInterface
+    interface Sleeper {
+        void pause(long millis) throws InterruptedException;
+    }
+
+    static String retryOverload(Supplier<String> generate, Sleeper sleeper) throws InterruptedException {
+        // Only this synthetic CI request may retry, never a user's paid/private export.
+        for (long delay : new long[]{15_000, 45_000}) {
+            try {
+                return generate.get();
+            } catch (AiProviders.Failure ex) {
+                if (ex.error() != AiProviders.Error.NETWORK
+                        || !"NETWORK (HTTP 429, Z.ai code 1305)".equals(ex.getMessage())) {
+                    throw ex;
+                }
+                System.out.printf("Z.ai temporarily overloaded (1305); retrying synthetic request in %ds%n",
+                        delay / 1_000);
+                sleeper.pause(delay);
+            }
+        }
+        // The last real response is still mandatory. Persistent overload must fail the job.
+        return generate.get();
     }
 }
