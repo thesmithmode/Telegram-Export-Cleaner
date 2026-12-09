@@ -4,7 +4,6 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 
-import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.function.Supplier;
@@ -24,10 +23,9 @@ class ZaiLiveSmokeTest {
         byte[] key = configuredKey.getBytes(StandardCharsets.US_ASCII);
         try {
             var provider = new AiProviders(new ObjectMapper(), "", "").get("zai");
-            var model = provider.listTextModels(key).getFirst();
-            if (!BigDecimal.ZERO.equals(model.inputPrice()) || !BigDecimal.ZERO.equals(model.outputPrice())) {
-                fail("The default Z.ai model must be free to run the live smoke test");
-            }
+            var model = provider.listTextModels(key).stream()
+                    .filter(candidate -> candidate.id().equals("glm-4.5-flash"))
+                    .findFirst().orElseThrow(() -> new AssertionError("glm-4.5-flash is not in the model catalog"));
             String fixture = "TEC_GLM_SMOKE_7392";
             String answer = retryOverload(() -> provider.generateRecap(key, model,
                     "Return the identifier from the export.", "Synthetic note: the identifier is " + fixture + "."),
@@ -38,7 +36,8 @@ class ZaiLiveSmokeTest {
             System.out.println("Z.ai synthetic recap passed for " + model.id());
         } catch (AiProviders.Failure ex) {
             if (ex.error() == AiProviders.Error.AUTH || ex.error() == AiProviders.Error.QUOTA
-                    || ex.error() == AiProviders.Error.NETWORK || ex.error() == AiProviders.Error.MODEL) {
+                    || ex.error() == AiProviders.Error.NETWORK || ex.error() == AiProviders.Error.TIMEOUT
+                    || ex.error() == AiProviders.Error.OVERLOAD || ex.error() == AiProviders.Error.MODEL) {
                 System.out.println("WARNING: Z.ai live smoke deferred after provider failure " + ex.getMessage());
             } else {
                 fail("Z.ai synthetic recap failed with " + ex.getMessage());
@@ -59,8 +58,8 @@ class ZaiLiveSmokeTest {
             try {
                 return generate.get();
             } catch (AiProviders.Failure ex) {
-                if (ex.error() != AiProviders.Error.NETWORK
-                        || !"NETWORK (HTTP 429, Z.ai code 1305)".equals(ex.getMessage())) {
+                if (ex.error() != AiProviders.Error.OVERLOAD
+                        || !"OVERLOAD (HTTP 429, Z.ai code 1305)".equals(ex.getMessage())) {
                     throw ex;
                 }
                 System.out.printf("Z.ai temporarily overloaded (1305); retrying synthetic request in %ds%n",
