@@ -38,3 +38,45 @@ CREATE TABLE ai_recap_profiles (
 
 --changeset tcleaner:ai-recap-output-limit
 ALTER TABLE ai_recap_profiles ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0;
+
+--changeset tcleaner:ai-recap-connections
+CREATE TABLE ai_recap_connections (
+    owner INTEGER NOT NULL,
+    provider TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    input_budget INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    PRIMARY KEY (owner, provider)
+);
+INSERT INTO ai_recap_connections(owner, provider, revision, model_id, input_budget, output_tokens)
+SELECT p.owner, p.provider, p.revision, p.model_id, p.input_budget, p.output_tokens
+FROM ai_recap_profiles p JOIN ai_credentials c
+ON c.owner = p.owner AND c.provider = p.provider AND c.revision = p.revision;
+
+--changeset tcleaner:ai-recap-recovery
+CREATE TABLE ai_recap_recovery (
+    id TEXT PRIMARY KEY,
+    owner INTEGER NOT NULL,
+    export_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    instruction BLOB NOT NULL,
+    model_id TEXT NOT NULL,
+    input_budget INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    disable_thinking INTEGER NOT NULL,
+    retryable INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX ai_recap_recovery_expiry ON ai_recap_recovery(expires_at);
+CREATE UNIQUE INDEX ai_recap_recovery_export ON ai_recap_recovery(owner, export_id);
+
+--changeset tcleaner:ai-shorter-export-source
+CREATE TABLE ai_export_sources (
+    id TEXT PRIMARY KEY,
+    owner INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    metadata BLOB NOT NULL
+);
+CREATE INDEX ai_export_sources_expiry ON ai_export_sources(expires_at);

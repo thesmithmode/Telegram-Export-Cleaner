@@ -17,6 +17,24 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class ZaiLiveSmokeRetryTest {
 
     @Test
+    void requiresTheLiveSmokeSecretAndDefersOnlyTransientInfrastructureFailures() {
+        assertThatThrownBy(() -> ZaiLiveSmokeTest.requireConfiguredKey(null))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("ZAI_API_KEY");
+        assertThatThrownBy(() -> ZaiLiveSmokeTest.requireConfiguredKey("  "))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(ZaiLiveSmokeTest.requireConfiguredKey("synthetic-key")).containsExactly(
+                "synthetic-key".getBytes(StandardCharsets.US_ASCII));
+
+        assertThat(ZaiLiveSmokeTest.isTransientInfrastructureFailure(AiProviders.Error.NETWORK)).isTrue();
+        assertThat(ZaiLiveSmokeTest.isTransientInfrastructureFailure(AiProviders.Error.TIMEOUT)).isTrue();
+        assertThat(ZaiLiveSmokeTest.isTransientInfrastructureFailure(AiProviders.Error.OVERLOAD)).isFalse();
+        assertThat(ZaiLiveSmokeTest.isTransientInfrastructureFailure(AiProviders.Error.AUTH)).isFalse();
+        assertThat(ZaiLiveSmokeTest.isTransientInfrastructureFailure(AiProviders.Error.QUOTA)).isFalse();
+        assertThat(ZaiLiveSmokeTest.isTransientInfrastructureFailure(AiProviders.Error.MODEL)).isFalse();
+        assertThat(ZaiLiveSmokeTest.isTransientInfrastructureFailure(AiProviders.Error.RESPONSE)).isFalse();
+    }
+
+    @Test
     void retriesOnlyTemporaryOverloadUntilRealOutputIsReturned() throws InterruptedException {
         var calls = new AtomicInteger();
         List<Long> pauses = new ArrayList<>();

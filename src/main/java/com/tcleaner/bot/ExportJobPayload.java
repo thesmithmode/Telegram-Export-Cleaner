@@ -39,6 +39,7 @@ public record ExportJobPayload(
         @JsonProperty("subscription_id") Long subscriptionId,
         @JsonProperty("language") String language,
         @JsonProperty("cancel_button_text") String cancelButtonText,
-        @JsonProperty("preserve_links") Boolean preserveLinks
+        @JsonProperty("preserve_links") Boolean preserveLinks,
+        @JsonProperty("recovery_id") String recoveryId
 ) {
 }
