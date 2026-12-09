@@ -63,6 +63,17 @@ class MiniAppAiSettingsControllerTest {
     }
 
     @Test
+    void marksUnknownModelPricingAsNotKnown() {
+        var unpriced = new AiProviders.Model("openrouter/unpriced", 8_000, null, null);
+        when(adapter.listTextModels(any())).thenReturn(List.of(unpriced));
+
+        var models = controller.models(TOKEN, new MiniAppAiSettingsController.KeyRequest("openrouter", KEY));
+
+        assertThat(models).containsExactly(new MiniAppAiSettingsController.ModelView(
+                "openrouter/unpriced", null, null, false, false));
+    }
+
+    @Test
     void persistsOnlyAfterTheSelectedModelProbeSucceeds() {
         controller.models(TOKEN, new MiniAppAiSettingsController.KeyRequest("openrouter", KEY));
         var response = controller.probeAndSave(TOKEN,
@@ -115,5 +126,115 @@ class MiniAppAiSettingsControllerTest {
 
         assertThat(response.getStatusCode().value()).isEqualTo(204);
         verify(vault).delete(42L, "retired", revision);
+    }
+
+    @Test
+    void returnsOnlySupportedProvidersAndOwnerScopedSettings() {
+        var supported = mock(AiProviders.Adapter.class);
+        var unsupported = mock(AiProviders.Adapter.class);
+        when(supported.id()).thenReturn("openrouter");
+        when(supported.label()).thenReturn("OpenRouter");
+        when(unsupported.id()).thenReturn("custom");
+        when(providers.adapters()).thenReturn(List.of(supported, unsupported));
+
+        assertThat(controller.providers(TOKEN)).containsExactly(
+                new MiniAppAiSettingsController.ProviderView("openrouter", "OpenRouter"));
+        controller.settings(TOKEN);
+        verify(vault).activeProfile(42L);
+        verify(vault).credentials(42L);
+        verify(vault, never()).credentials(0L);
+    }
+
+    @Test
+    void mapsMissingCatalogAndUnknownModelToSafeClientErrors() {
+        var expired = controller.expiredCatalog();
+        assertThat(expired.getStatusCode().value()).isEqualTo(409);
+        assertThat(expired.getBody()).containsEntry("error", "catalog_expired");
+
+        controller.models(TOKEN, new MiniAppAiSettingsController.KeyRequest("openrouter", KEY));
+        assertThatThrownBy(() -> controller.probeAndSave(TOKEN,
+                new MiniAppAiSettingsController.SaveRequest("openrouter", KEY, "not-in-catalog")))
+                .isInstanceOf(RuntimeException.class);
+        var invalid = controller.invalidRequest();
+        assertThat(invalid.getStatusCode().value()).isEqualTo(400);
+        assertThat(invalid.getBody()).containsEntry("error", "invalid_request");
+        verify(adapter, never()).probeRecap(any(), any());
+    }
+
+    @Test
+    void rejectsUnsupportedProviderMalformedKeyAndInvalidDeleteWithoutCallingVault() {
+        assertThatThrownBy(() -> controller.models(TOKEN,
+                new MiniAppAiSettingsController.KeyRequest("custom", KEY)))
+                .isInstanceOf(RuntimeException.class);
+        assertThatThrownBy(() -> controller.models(TOKEN,
+                new MiniAppAiSettingsController.KeyRequest("openrouter", "bad")))
+                .isInstanceOf(RuntimeException.class);
+        assertThatThrownBy(() -> controller.delete(TOKEN,
+                new MiniAppAiSettingsController.DeleteRequest("openrouter", "bad-revision")))
+                .isInstanceOf(RuntimeException.class);
+        verify(vault, never()).delete(anyLong(), anyString(), anyString());
+        verify(providers, never()).get("custom");
+    }
+
+    @Test
+    void rejectsNullRequestsAndOverlongModelIds() {
+        assertThatThrownBy(() -> controller.exchange(null)).isInstanceOf(RuntimeException.class);
+        assertThatThrownBy(() -> controller.models(TOKEN, null)).isInstanceOf(RuntimeException.class);
+        assertThatThrownBy(() -> controller.probeAndSave(TOKEN, null)).isInstanceOf(RuntimeException.class);
+        assertThatThrownBy(() -> controller.probeAndSave(TOKEN,
+                new MiniAppAiSettingsController.SaveRequest("openrouter", KEY, "x".repeat(201))))
+                .isInstanceOf(RuntimeException.class);
+        assertThatThrownBy(() -> controller.delete(TOKEN, null)).isInstanceOf(RuntimeException.class);
+    }
+
+    @Test
+    void translatesAdmissionDecisionsAndDisabledVaultIntoSafeErrors() {
+        when(admission.acquire(42L, "openrouter")).thenReturn(
+                new AiValidationAdmission.Decision(AiValidationAdmission.Status.WAIT, null));
+        assertThatThrownBy(() -> controller.models(TOKEN,
+                new MiniAppAiSettingsController.KeyRequest("openrouter", KEY)))
+                .isInstanceOf(RuntimeException.class);
+
+        when(admission.acquire(42L, "openrouter")).thenReturn(
+                new AiValidationAdmission.Decision(AiValidationAdmission.Status.UNAVAILABLE, null));
+        assertThatThrownBy(() -> controller.models(TOKEN,
+                new MiniAppAiSettingsController.KeyRequest("openrouter", KEY)))
+                .isInstanceOf(MiniAppSettingsAuth.Unavailable.class);
+        verify(adapter, never()).listTextModels(any());
+
+        when(vault.enabled()).thenReturn(false);
+        assertThatThrownBy(() -> controller.settings(TOKEN))
+                .isInstanceOf(MiniAppSettingsAuth.Unavailable.class);
+    }
+
+    @Test
+    void mapsProviderFailuresWithoutLeakingUnsafeProviderCodes() {
+        var authError = controller.providerFailure(new AiProviders.Failure(AiProviders.Error.AUTH));
+        var quota = controller.providerFailure(new AiProviders.Failure(AiProviders.Error.QUOTA));
+        var model = controller.providerFailure(new AiProviders.Failure(AiProviders.Error.MODEL));
+        var network = controller.providerFailure(new AiProviders.Failure(AiProviders.Error.NETWORK));
+        var response = controller.providerFailure(new AiProviders.Failure(AiProviders.Error.RESPONSE));
+        var context = controller.providerFailure(new AiProviders.Failure(AiProviders.Error.CONTEXT));
+        assertThat(authError.getStatusCode().value()).isEqualTo(401);
+        assertThat(quota.getStatusCode().value()).isEqualTo(429);
+        assertThat(model.getStatusCode().value()).isEqualTo(400);
+        assertThat(network.getStatusCode().value()).isEqualTo(503);
+        assertThat(response.getStatusCode().value()).isEqualTo(502);
+        assertThat(context.getStatusCode().value()).isEqualTo(400);
+        assertThat(authError.getBody()).containsEntry("error", "auth");
+        assertThat(controller.unauthorized().getStatusCode().value()).isEqualTo(401);
+        assertThat(controller.unavailable().getStatusCode().value()).isEqualTo(503);
+    }
+
+    @Test
+    void returnsNotFoundWhenRequestedCredentialRevisionIsNoLongerPresent() {
+        String revision = "123e4567-e89b-12d3-a456-426614174000";
+        when(vault.delete(42L, "openrouter", revision)).thenReturn(false);
+
+        var response = controller.delete(TOKEN,
+                new MiniAppAiSettingsController.DeleteRequest("openrouter", revision));
+
+        assertThat(response.getStatusCode().value()).isEqualTo(404);
+        verify(vault).delete(42L, "openrouter", revision);
     }
 }
