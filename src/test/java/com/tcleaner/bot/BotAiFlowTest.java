@@ -2,6 +2,7 @@ package com.tcleaner.bot;
 
 import com.tcleaner.ai.AiExportController;
 import com.tcleaner.ai.AiProviders;
+import com.tcleaner.ai.AiValidationAdmission;
 import com.tcleaner.ai.AiVault;
 import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
 import org.junit.jupiter.api.AfterEach;
@@ -59,6 +60,7 @@ class BotAiFlowTest {
     private BotAiFlow flow;
     private BotMessenger messenger;
     private AiProviders.Adapter adapter;
+    private AiValidationAdmission validationAdmission;
     private AiExportController controller;
 
     @BeforeEach
@@ -83,7 +85,10 @@ class BotAiFlowTest {
         when(providers.adapters()).thenReturn(List.of(adapter));
         when(adapter.listTextModels(any(byte[].class))).thenReturn(List.of(MODEL));
         when(providers.recapModel(any())).thenAnswer(call -> fixtureModel(call.getArgument(0)));
-        flow = new BotAiFlow(vault, providers, messenger, i18n, users);
+        validationAdmission = mock(AiValidationAdmission.class);
+        when(validationAdmission.acquire(anyLong(), anyString())).thenReturn(new AiValidationAdmission.Decision(
+                AiValidationAdmission.Status.ADMITTED, () -> { }));
+        flow = new BotAiFlow(vault, providers, messenger, i18n, users, validationAdmission);
         controller = new AiExportController(vault, i18n, users);
     }
 
@@ -1436,6 +1441,35 @@ class BotAiFlowTest {
         verifySaved(OWNER);
         assertThat(vault.activeProfile(OWNER).orElseThrow().credential().revision()).isNotEqualTo(legacy.revision());
         verify(messenger, never()).askSensitiveReply(eq(OWNER), anyString());
+    }
+
+    @Test
+    void deniedSharedAdmissionPreventsTheProviderCatalogRequest() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        when(validationAdmission.acquire(OWNER, "openai")).thenReturn(
+                new AiValidationAdmission.Decision(AiValidationAdmission.Status.WAIT, null));
+
+        callback(OWNER, "ai:keys");
+        callback(OWNER, lastButton("ai:configure:"));
+
+        verify(validationAdmission, timeout(2000)).acquire(OWNER, "openai");
+        verify(adapter, never()).listTextModels(any(byte[].class));
+    }
+
+    @Test
+    void deniedSharedAdmissionPreventsTheProviderProbeAndProfileSave() {
+        beginSetup(OWNER);
+        flow.message(message(OWNER, FAKE));
+        awaitModels();
+        when(validationAdmission.acquire(OWNER, "openai")).thenReturn(
+                new AiValidationAdmission.Decision(AiValidationAdmission.Status.ADMITTED, () -> { }),
+                new AiValidationAdmission.Decision(AiValidationAdmission.Status.SATURATED, null));
+
+        selectAndProbe(OWNER);
+
+        verify(validationAdmission, timeout(2000).times(2)).acquire(OWNER, "openai");
+        verify(adapter, never()).probeRecap(any(), any());
+        assertThat(vault.activeProfile(OWNER)).isEmpty();
     }
 
     @Test
