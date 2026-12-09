@@ -166,6 +166,84 @@ class BotAiFlowTest {
     }
 
     @Test
+    void failedCustomReplyDeliveryKeepsTheOriginalChoiceCardUsable() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        when(messenger.askSensitiveReply(eq(OWNER), anyString())).thenReturn(0, 99);
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        String custom = lastButton("ai:custom:");
+        callback(OWNER, custom);
+        assertThat(flow.message(message(OWNER, "not a valid reply after delivery failed"))).isFalse();
+        callback(OWNER, custom);
+        when(adapter.generateRecap(any(), eq(MODEL), eq("Fresh request"), eq(EXPORT)))
+                .thenReturn("Delivered");
+        assertThat(flow.message(message(OWNER, "Fresh request"))).isTrue();
+        verify(messenger, timeout(2000)).sendSensitive(OWNER, "Delivered", null);
+    }
+
+    @Test
+    void cancellationStopsAFailedRequestFromOfferingRetry() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var started = new CountDownLatch(1);
+        var finish = new CountDownLatch(1);
+        when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT))).thenAnswer(call -> {
+            started.countDown();
+            assertThat(finish.await(5, TimeUnit.SECONDS)).isTrue();
+            throw new AiProviders.Failure(AiProviders.Error.NETWORK);
+        });
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:summary:"));
+        assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+        try {
+            assertThat(cancelFlow(flow, OWNER)).isTrue();
+        } finally {
+            finish.countDown();
+        }
+        awaitAnalysisWorkers();
+        assertThatThrownBy(() -> lastButton("ai:retry:")).isInstanceOf(java.util.NoSuchElementException.class);
+    }
+
+    @Test
+    void failureDoesNotReplaceNewerRecapSelection() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var started = new CountDownLatch(1);
+        var finish = new CountDownLatch(1);
+        when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT))).thenAnswer(call -> {
+            started.countDown();
+            assertThat(finish.await(5, TimeUnit.SECONDS)).isTrue();
+            throw new AiProviders.Failure(AiProviders.Error.NETWORK);
+        });
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:summary:"));
+        assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+        try {
+            callback(OWNER, "ai:export:" + register("New synthetic export"));
+        } finally {
+            finish.countDown();
+        }
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("Could not complete the provider request"), isNull());
+        assertThatThrownBy(() -> lastButton("ai:retry:")).isInstanceOf(java.util.NoSuchElementException.class);
+        callback(OWNER, lastButton("ai:custom:"));
+        verify(messenger).askSensitiveReply(eq(OWNER), anyString());
+    }
+
+    @Test
+    void emptyProviderResponseOffersManualRetryButCancelledButtonDoesNotSend() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT)))
+                .thenThrow(new AiProviders.Failure(AiProviders.Error.RESPONSE));
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:summary:"));
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("The provider returned"), any(InlineKeyboardMarkup.class));
+        String retry = lastButton("ai:retry:");
+        flow.invalidateCurrentFlow(OWNER);
+        callback(OWNER, retry);
+        assertThat(flow.clearCancelledFlow(OWNER)).isTrue();
+        verify(adapter).generateRecap(any(), any(), anyString(), eq(EXPORT));
+    }
+
+    @Test
     void manualRetryDoesNotSendIfTheModelOrCredentialHasChanged() {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT)))

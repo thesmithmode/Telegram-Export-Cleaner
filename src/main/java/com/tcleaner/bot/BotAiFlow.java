@@ -690,9 +690,8 @@ public class BotAiFlow {
     }
 
     private boolean matchesActiveProfile(long owner, Flow flow) {
-        return activeProfile(owner)
-                .filter(p -> p.credential().equals(flow.credential) && p.modelId().equals(flow.model.id()))
-                .isPresent();
+        // Saving a different model also assigns a fresh credential revision.
+        return activeProfile(owner).filter(p -> p.credential().equals(flow.credential)).isPresent();
     }
 
     private void startRecap(long owner, Flow flow, String instruction, BotWorkAdmission admission) {
@@ -825,7 +824,8 @@ public class BotAiFlow {
         OwnerLock lock = lockOwner(owner);
         try {
             synchronized (job) {
-                if (job.cancelled.get() || !jobs.remove(owner, job)) {
+                // Cancellation and timeout remove the job under the same monitor.
+                if (!jobs.remove(owner, job)) {
                     return;
                 }
             }
