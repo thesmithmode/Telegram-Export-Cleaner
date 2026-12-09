@@ -8,7 +8,6 @@ import com.tcleaner.core.BotLanguage;
 import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
 import jakarta.annotation.PreDestroy;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.telegram.telegrambots.meta.api.objects.CallbackQuery;
@@ -16,7 +15,6 @@ import org.telegram.telegrambots.meta.api.objects.message.Message;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKeyboardButton;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKeyboardRow;
-import org.telegram.telegrambots.meta.api.objects.webapp.WebAppInfo;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -64,6 +62,7 @@ public class BotAiFlow {
         String recoveryId;
         List<AiVault.Profile> choices;
         int replyPromptId;
+        String expectedRevision;
         int probeRevision;
         volatile SnapshotDownload download;
         volatile boolean cancelled;
@@ -140,8 +139,6 @@ public class BotAiFlow {
     private final BotI18n i18n;
     private final BotUserUpserter users;
     private final AiValidationAdmission validationAdmission;
-    private final String aiSettingsMiniAppUrl;
-    private final boolean legacyTelegramKeyFlow;
     private final Supplier<Instant> now;
     @org.springframework.beans.factory.annotation.Autowired
     private AiShorterExportService exportSources;
@@ -150,31 +147,23 @@ public class BotAiFlow {
 
     BotAiFlow(AiVault vault, AiProviders providers, BotMessenger messenger,
               BotI18n i18n, BotUserUpserter users) {
-        this(vault, providers, messenger, i18n, users, Instant::now, null, "", true);
+        this(vault, providers, messenger, i18n, users, Instant::now, null);
     }
 
     @org.springframework.beans.factory.annotation.Autowired
     public BotAiFlow(AiVault vault, AiProviders providers, BotMessenger messenger,
-                     BotI18n i18n, BotUserUpserter users, AiValidationAdmission validationAdmission,
-                     @Value("${dashboard.ai-settings.mini-app.url:}") String aiSettingsMiniAppUrl) {
-        this(vault, providers, messenger, i18n, users, Instant::now, validationAdmission,
-                aiSettingsMiniAppUrl, false);
-    }
-
-    BotAiFlow(AiVault vault, AiProviders providers, BotMessenger messenger,
-              BotI18n i18n, BotUserUpserter users, AiValidationAdmission validationAdmission) {
-        this(vault, providers, messenger, i18n, users, Instant::now, validationAdmission, "", true);
+                     BotI18n i18n, BotUserUpserter users, AiValidationAdmission validationAdmission) {
+        this(vault, providers, messenger, i18n, users, Instant::now, validationAdmission);
     }
 
     BotAiFlow(AiVault vault, AiProviders providers, BotMessenger messenger,
               BotI18n i18n, BotUserUpserter users, Supplier<Instant> now) {
-        this(vault, providers, messenger, i18n, users, now, null, "", true);
+        this(vault, providers, messenger, i18n, users, now, null);
     }
 
     private BotAiFlow(AiVault vault, AiProviders providers, BotMessenger messenger,
               BotI18n i18n, BotUserUpserter users, Supplier<Instant> now,
-              AiValidationAdmission validationAdmission, String aiSettingsMiniAppUrl,
-              boolean legacyTelegramKeyFlow) {
+              AiValidationAdmission validationAdmission) {
         this.vault = vault;
         this.providers = providers;
         this.messenger = messenger;
@@ -182,8 +171,6 @@ public class BotAiFlow {
         this.users = users;
         this.now = now;
         this.validationAdmission = validationAdmission;
-        this.aiSettingsMiniAppUrl = aiSettingsMiniAppUrl == null ? "" : aiSettingsMiniAppUrl;
-        this.legacyTelegramKeyFlow = legacyTelegramKeyFlow;
         deadlines.setRemoveOnCancelPolicy(true);
     }
 
@@ -244,15 +231,10 @@ public class BotAiFlow {
         try {
             String[] args = data.split(":", -1);
             String action = args[1];
-            if (!legacyTelegramKeyFlow
-                    && List.of("issuer", "key", "model", "probe", "backmodels").contains(action)) {
-                openAiSettings(owner);
-                return true;
-            }
             switch (action) {
                 case "keys" -> showKeys(owner);
                 case "large" -> say(owner, "too_large");
-                case "add" -> openAiSettings(owner);
+                case "add" -> chooseProvider(owner);
                 case "retry" -> recover(owner, args[2], action, admission);
                 case "another" -> recover(owner, args[2], action, admission);
                 case "otherkey" -> recover(owner, args[2], action, admission);
@@ -268,19 +250,12 @@ public class BotAiFlow {
                 case "export" -> openExport(owner, validatedId(args[2]));
                 case "offer" -> requestSnapshot(owner, validatedId(args[2]), message);
                 case "replace" -> {
-                    if (legacyTelegramKeyFlow) {
-                        beginKey(owner, args[2]);
-                    } else {
-                        openAiSettings(owner);
-                    }
+                    beginKey(owner, args[2], validatedId(args[3]));
                 }
                 case "configure" -> {
-                    if (legacyTelegramKeyFlow) {
-                        configureSaved(owner, args[2], validatedId(args[3]));
-                    } else {
-                        openAiSettings(owner);
-                    }
+                    configureSaved(owner, args[2], validatedId(args[3]));
                 }
+                case "default" -> setDefault(owner, args[2], validatedId(args[3]));
                 case "remove" -> removeKey(owner, args[2], validatedId(args[3]));
                 default -> {
                     Flow flow = flows.get(owner);
@@ -367,6 +342,11 @@ public class BotAiFlow {
         try {
             if (flow.step == Step.KEY) {
                 messenger.deleteSensitiveMessage(owner, message.getMessageId());
+                int promptId = flow.replyPromptId;
+                flow.replyPromptId = 0;
+                if (promptId > 0) {
+                    messenger.deleteSensitiveMessage(owner, promptId);
+                }
                 receiveKey(owner, flow, text);
             } else if (AiProviders.recognizableKey(text)) {
                 messenger.deleteSensitiveMessage(owner, message.getMessageId());
@@ -391,62 +371,56 @@ public class BotAiFlow {
     }
 
     private void beginKey(long owner, String provider) {
+        String expectedRevision = vault.credentials(owner).stream()
+                .filter(key -> key.provider().equals(provider)).map(AiVault.Credential::revision)
+                .findFirst().orElse(null);
+        beginKey(owner, provider, expectedRevision);
+    }
+
+    private void beginKey(long owner, String provider, String expectedRevision) {
         if (!AiProviders.supportsRecap(provider)) {
             throw new AiVault.Unavailable();
         }
         Flow flow = new Flow(Step.KEY, now.get());
         flow.provider = provider;
+        flow.expectedRevision = expectedRevision;
         replace(owner, flow);
         flow.replyPromptId = messenger.askSensitiveReply(owner, label(owner, "send_key"));
+        if (flow.replyPromptId <= 0) {
+            clear(owner);
+            say(owner, "unavailable");
+        }
     }
 
     private void showKeys(long owner) {
         List<InlineKeyboardRow> rows = new ArrayList<>();
-        if (legacyTelegramKeyFlow) {
-            rows.add(row(label(owner, "add"), "ai:add"));
-        } else {
-            if (aiSettingsMiniAppUrl.isBlank()) {
-                say(owner, "unavailable");
-                return;
-            }
-            rows.add(new InlineKeyboardRow(webAppButton(label(owner, "open_settings"))));
-        }
+        rows.add(row(label(owner, "add"), "ai:add"));
         var active = vault.activeProfile(owner);
+        var profiles = vault.profiles(owner);
         for (var key : vault.credentials(owner)) {
-            var remove = button(label(owner, "remove"), "ai:remove:" + key.provider() + ":" + key.revision());
-            if (!legacyTelegramKeyFlow) {
-                String provider = providers.adapters().stream().filter(p -> p.id().equals(key.provider()))
-                        .map(AiProviders.Adapter::label).findFirst().orElse(key.provider());
-                String title = active.filter(p -> p.credential().equals(key))
-                        .map(p -> provider + " · " + p.modelId()).orElse(provider);
-                rows.add(new InlineKeyboardRow(webAppButton(title), remove));
-            } else if (AiProviders.supportsRecap(key.provider())) {
+            var profile = profiles.stream().filter(p -> p.credential().equals(key)).findFirst();
+            if (AiProviders.supportsRecap(key.provider())) {
                 String provider = providers.get(key.provider()).label();
-                String title = active.filter(p -> p.credential().equals(key))
-                        .map(p -> provider + " · " + p.modelId()).orElse(provider);
-                rows.add(row(telegramButtonLabel(title + " · " + label(owner, "models")),
-                        "ai:configure:" + key.provider() + ":" + key.revision()));
+                boolean isDefault = profile.isPresent()
+                        && active.filter(p -> p.credential().equals(key)).isPresent();
+                String title = provider + profile.map(p -> " · " + p.modelId()).orElse(" · " + label(owner, "models"));
+                if (isDefault) {
+                    title += " · " + label(owner, "default_status");
+                }
+                rows.add(row(telegramButtonLabel(title), "ai:configure:" + key.provider() + ":" + key.revision()));
+                if (profile.isPresent() && !isDefault) {
+                    rows.add(row(label(owner, "make_default") + " · " + provider,
+                            "ai:default:" + key.provider() + ":" + key.revision()));
+                }
                 rows.add(new InlineKeyboardRow(
-                        button(label(owner, "replace"), "ai:replace:" + key.provider()), remove));
+                        button(label(owner, "replace"), "ai:replace:" + key.provider() + ":" + key.revision()),
+                        button(label(owner, "remove"), "ai:remove:" + key.provider() + ":" + key.revision())));
             } else {
-                rows.add(row(label(owner, "remove_retired"), remove.getCallbackData()));
+                rows.add(row(label(owner, "remove_retired"),
+                        "ai:remove:" + key.provider() + ":" + key.revision()));
             }
         }
         send(owner, label(owner, "keys_title"), rows);
-    }
-
-    private void openAiSettings(long owner) {
-        if (aiSettingsMiniAppUrl.isBlank()) {
-            if (legacyTelegramKeyFlow) {
-                chooseProvider(owner);
-            } else {
-                say(owner, "unavailable");
-            }
-            return;
-        }
-        messenger.sendSensitive(owner, label(owner, "open_settings_hint"),
-                InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
-                        webAppButton(label(owner, "open_settings")))).build());
     }
 
     private void configureSaved(long owner, String provider, String revision) {
@@ -458,14 +432,25 @@ public class BotAiFlow {
                 .findFirst().orElseThrow(AiVault.Unavailable::new);
         Flow flow = new Flow(Step.KEY, now.get());
         flow.provider = provider;
+        flow.expectedRevision = revision;
         flow.credential = key;
         replace(owner, flow);
         verify(owner, flow, provider, vault.openKey(owner, key));
     }
 
+    private void setDefault(long owner, String provider, String revision) {
+        if (vault.setDefault(owner, provider, validatedId(revision))) {
+            say(owner, "default_saved");
+        } else {
+            say(owner, "expired");
+        }
+        showKeys(owner);
+    }
+
     private void receiveKey(long owner, Flow flow, String value) {
         if (!AiProviders.accepts(flow.provider, value)) {
             say(owner, "invalid_key");
+            beginKey(owner, flow.provider, flow.expectedRevision);
             return;
         }
         verify(owner, flow, flow.provider, value.getBytes(StandardCharsets.US_ASCII));
@@ -509,7 +494,12 @@ public class BotAiFlow {
                 var adapter = providers.get(provider);
                 List<AiProviders.Model> models;
                 if (validationAdmission == null) {
-                    models = adapter.listTextModels(key);
+                    var catalog = adapter.listTextCatalog(key);
+                    if (catalog.state() == AiProviders.CatalogState.FORBIDDEN) {
+                        catalogForbidden(owner, flow);
+                        return;
+                    }
+                    models = catalog.models();
                 } else {
                     var decision = validationAdmission.acquire(owner, provider);
                     if (!decision.admitted()) {
@@ -517,7 +507,12 @@ public class BotAiFlow {
                         return;
                     }
                     try (var lease = decision.lease()) {
-                        models = adapter.listTextModels(key);
+                        var catalog = adapter.listTextCatalog(key);
+                        if (catalog.state() == AiProviders.CatalogState.FORBIDDEN) {
+                            catalogForbidden(owner, flow);
+                            return;
+                        }
+                        models = catalog.models();
                     }
                 }
                 OwnerLock ownerLock1 = lockOwner(owner);
@@ -553,7 +548,11 @@ public class BotAiFlow {
     }
 
     private void saveVerified(long owner, Flow flow, String provider, byte[] key) {
-        vault.saveProfile(owner, provider, key, flow.model);
+        if (!vault.saveConnection(owner, provider, flow.expectedRevision, key, flow.model)) {
+            clear(owner);
+            say(owner, "expired");
+            return;
+        }
         clear(owner);
         say(owner, "saved");
     }
@@ -653,6 +652,18 @@ public class BotAiFlow {
             if (isCurrent(owner, flow)) {
                 say(owner, key);
                 beginKey(owner, flow.provider);
+            }
+        } finally {
+            unlockOwner(owner, lock);
+        }
+    }
+
+    private void catalogForbidden(long owner, Flow flow) {
+        OwnerLock lock = lockOwner(owner);
+        try {
+            if (isCurrent(owner, flow)) {
+                clear(owner);
+                say(owner, "catalog_forbidden");
             }
         } finally {
             unlockOwner(owner, lock);
@@ -1035,7 +1046,8 @@ public class BotAiFlow {
                 } finally {
                     reportRetry(owner, job, flow, "reconfigure");
                 }
-            } else if (ex.error() == AiProviders.Error.NETWORK || ex.error() == AiProviders.Error.RESPONSE) {
+            } else if (ex.error() == AiProviders.Error.NETWORK || ex.error() == AiProviders.Error.TIMEOUT
+                    || ex.error() == AiProviders.Error.OVERLOAD || ex.error() == AiProviders.Error.RESPONSE) {
                 reportRetry(owner, job, flow, "error_" + ex.error().name().toLowerCase(java.util.Locale.ROOT));
             } else {
                 reportRetry(owner, job, flow, ex.error() == AiProviders.Error.CONTEXT ? "too_large"
@@ -1248,21 +1260,24 @@ public class BotAiFlow {
             if (!flows.containsKey(owner) && flows.size() >= 2_000) {
                 throw new AiVault.Unavailable();
             }
-            discardFlow(flows.put(owner, flow));
+            discardFlow(owner, flows.put(owner, flow));
         }
     }
 
     private boolean clear(long owner) {
         Flow old = flows.remove(owner);
-        discardFlow(old);
+        discardFlow(owner, old);
         return old != null;
     }
 
-    private void discardFlow(Flow old) {
+    private void discardFlow(long owner, Flow old) {
         if (old != null) {
             discardPending(old);
             if (old.download != null) {
                 old.download.cancelDownload();
+            }
+            if (old.replyPromptId > 0) {
+                messenger.deleteSensitiveMessage(owner, old.replyPromptId);
             }
         }
     }
@@ -1286,10 +1301,6 @@ public class BotAiFlow {
         return InlineKeyboardButton.builder().text(label).callbackData(action).build();
     }
 
-    private InlineKeyboardButton webAppButton(String label) {
-        return InlineKeyboardButton.builder().text(telegramButtonLabel(label))
-                .webApp(new WebAppInfo(aiSettingsMiniAppUrl)).build();
-    }
 
     private static String telegramButtonLabel(String label) {
         int length = label.codePointCount(0, label.length());
