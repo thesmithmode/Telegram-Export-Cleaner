@@ -75,21 +75,48 @@ if [[ -z "$java" || -z "$worker" || -z "$redis_container" ]]; then
   exit 1
 fi
 
-# The deployed worker has one IPv4 bridge interface. Capture the old address
-# before stopping; after stop, any blocked BLMOVE connection from it must be
-# gone before Redis admits queued producer writes again.
-if ! worker_state=$(timeout 3s docker inspect --format \
-  '{{.State.Status}} {{with index .NetworkSettings.Networks "telegram-cleaner_internal"}}{{.IPAddress}} {{.GlobalIPv6Address}}{{end}}' "$worker"); then
+# Inspect the live attachments rather than guessing a Compose network name.
+# The same project has had installations with different network names and
+# the worker may be dual-stack. Prove a direct shared network before stopping.
+if ! worker_state=$(timeout 3s docker inspect --format '{{.State.Status}}' "$worker"); then
   log "cannot inspect the previous worker"
   exit 1
 fi
-read -r status worker_ip worker_ipv6 <<<"$worker_state"
 was_running=0
-case "$status" in
+worker_addresses=
+case "$worker_state" in
   running)
     was_running=1
-    if [[ ! "$worker_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ || -n "$worker_ipv6" ]]; then
-      log "unexpected worker network configuration; refusing rollout"
+    network_format='{{range .NetworkSettings.Networks}}{{printf "%s|%s|%s\n" .NetworkID .IPAddress .GlobalIPv6Address}}{{end}}'
+    if ! worker_networks=$(timeout 3s docker inspect --format "$network_format" "$worker") ||
+       ! redis_networks=$(timeout 3s docker inspect --format "$network_format" "$redis_container"); then
+      log "could not inspect the live worker and Redis network attachments"
+      exit 1
+    fi
+    if ! worker_addresses=$(python3 - "$worker_networks" "$redis_networks" <<'PYADDR'
+import sys
+from ipaddress import ip_address
+
+def addresses(raw):
+    result = {}
+    for entry in raw.splitlines():
+        network, ipv4, ipv6 = entry.split("|")
+        if not network or network in result:
+            raise ValueError
+        result[network] = {ip_address(ip) for ip in (ipv4, ipv6) if ip}
+    return result
+
+try:
+    worker, redis = map(addresses, sys.argv[1:])
+    if not any({ip.version for ip in worker[net]} & {ip.version for ip in redis[net]}
+               for net in worker.keys() & redis.keys()):
+        raise ValueError
+    print(" ".join(sorted(str(ip) for ips in worker.values() for ip in ips)))
+except ValueError:
+    sys.exit(1)
+PYADDR
+    ); then
+      log "no verified shared worker/Redis network with usable addresses; refusing rollout"
       exit 1
     fi
     ;;
@@ -170,16 +197,50 @@ if ! timeout 10s docker stop --time 6 "$worker" >/dev/null; then
   log "could not confirm worker stopped"
   exit 1
 fi
-if [[ -n "$worker_ip" ]]; then
+if [[ -n "$worker_addresses" ]]; then
   if ! clients=$(redis CLIENT LIST TYPE NORMAL); then
     log "could not verify that the previous worker disconnected from Redis"
     exit 1
   fi
-  if [[ " $clients" == *" addr=$worker_ip:"* ]]; then
-    log "a previous worker connection is still present; refusing replacement"
+  # Treat unknown client metadata as an error, never as proof of disconnect.
+  if python3 -c '
+import sys
+from ipaddress import ip_address
+
+def normalized(host):
+    address = ip_address(host)
+    return getattr(address, "ipv4_mapped", None) or address
+
+try:
+    previous = {normalized(host) for host in sys.argv[1].split()}
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        endpoint = next(field[5:] for field in line.split() if field.startswith("addr="))
+        host, port = endpoint.rsplit(":", 1)
+        if not port.isdecimal():
+            raise ValueError
+        # The worker connects via TCP. Redis CLI can also be connected over its
+        # own Unix socket (address /path:0 in CLIENT LIST).
+        if host.startswith("/") and port == "0":
+            continue
+        if normalized(host.strip("[]")) in previous:
+            sys.exit(3)
+except (ValueError, StopIteration):
+    sys.exit(2)
+' "$worker_addresses" <<<"$clients"; then
+    :
+  else
+    client_check=$?
+    if (( client_check == 3 )); then
+      log "a previous worker connection is still present; refusing replacement"
+    else
+      log "could not interpret the Redis client list; refusing replacement"
+    fi
     exit 1
   fi
 fi
+
 if [[ $(snapshot) != idle ]] || (( SECONDS - fence_start >= 19 )); then
   log "could not verify queue ownership after worker stop; refusing rollout"
   exit 1
