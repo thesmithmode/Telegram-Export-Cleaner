@@ -194,6 +194,7 @@ class MessageCache:
         """)
         await self._migrate_schema_if_needed()
         await self._migrate_canonical_content_if_needed()
+        await self._migrate_date_coverage_if_needed()
         await self._db.commit()
         await self._cleanup_orphan_artifacts()
         # SQLite commit must happen first.  Redis hints are only routing
@@ -302,6 +303,35 @@ class MessageCache:
             FROM chat_id_ranges
             """,
             (time.time(),),
+        )
+
+    async def _migrate_date_coverage_if_needed(self) -> None:
+        """Discard legacy date coverage, which was inferred from saved messages.
+
+        Older versions treated any stored batch as proof that its edge dates were
+        complete. That is not recoverable from the rows themselves, so invalidate
+        only the date-range hints once; preserve messages, ID ranges and artifacts.
+        """
+        if self._db is None:
+            return
+        key = "date_coverage_semantics_version"
+        async with self._db.execute(
+            "SELECT value FROM cache_metadata WHERE key=?", (key,)
+        ) as cur:
+            row = await cur.fetchone()
+        if row and row[0] == "2":
+            return
+        async with self._db.execute("SELECT COUNT(*) FROM chat_date_ranges") as cur:
+            row = await cur.fetchone()
+        if row and row[0]:
+            logger.warning(
+                "Invalidating %d legacy date coverage ranges; saved messages are retained",
+                row[0],
+            )
+        await self._db.execute("DELETE FROM chat_date_ranges")
+        await self._db.execute(
+            "INSERT INTO cache_metadata(key, value) VALUES (?, '2') "
+            "ON CONFLICT(key) DO UPDATE SET value='2'", (key,)
         )
 
     async def _migrate_canonical_content_if_needed(self) -> None:
@@ -545,11 +575,6 @@ class MessageCache:
             msg_ids = sorted(m.id for m in messages)
             await self._add_range(chat_id_int, topic_id, msg_ids[0], msg_ids[-1])
             await self._add_coverage_range(chat_id_int, topic_id, msg_ids[0], msg_ids[-1])
-
-            # Merge date ranges
-            dates = sorted({self._extract_date_str(m.date) for m in messages if m.date})
-            if dates:
-                await self._add_date_range(chat_id_int, topic_id, dates[0], dates[-1])
 
             # Upsert metadata — size_bytes пересчитывается из реальных данных,
             # а не аккумулируется (иначе INSERT OR REPLACE раздувает счётчик)
@@ -991,6 +1016,7 @@ class MessageCache:
         self, chat_id: Union[int, str], from_date: str, to_date: str,
         topic_id: int = 0,
     ) -> None:
+        """Record only complete UTC calendar days from a successful history read."""
         if not self.enabled or self._db is None:
             return
         chat_id_int = int(chat_id)
@@ -1071,13 +1097,7 @@ class MessageCache:
         return merged
 
     async def _add_date_range(self, chat_id: int, topic_id: int, new_from: str, new_to: str):
-        # Два caller-path:
-        #   (a) store_messages — владеет outer-транзакцией, commit на верхнем уровне
-        #   (b) mark_date_range_checked — standalone, явный self._db.commit() сразу после
-        # В обоих случаях aiosqlite (isolation_level="") сам открывает deferred tx на
-        # первом DML — manual BEGIN IMMEDIATE = nested error. SIGKILL между DELETE
-        # и commit() в path (b) → date-range запись пропадёт, повторный fetch
-        # из Telegram (degraded, не corrupted).
+        # Caller mark_date_range_checked commits the merged full-day coverage.
         cached = await self.get_cached_date_ranges(chat_id, topic_id=topic_id)
         merged = self._merge_date_intervals(cached + [[new_from, new_to]])
         await self._db.execute(

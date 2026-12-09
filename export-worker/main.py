@@ -1243,7 +1243,10 @@ class ExportWorker:
             if cached_count and not (job.limit and job.limit > 0):
                 await tracker.seed(cached_count)
 
-        # Fetch only missing gaps from Telegram, store in cache in batches of 1000
+        # Fetch only missing gaps from Telegram, store in cache in batches of 1000.
+        # An open UTC day cannot be proven complete even if the request uses its
+        # nominal end of day. Snapshot this before fetching, not after midnight.
+        last_closed_day = (datetime.now(timezone.utc).date() - timedelta(days=1)).isoformat()
         fetched_count = cached_count
         for gap_from, gap_to in missing:
             gap_from_dt = datetime.fromisoformat(gap_from + "T00:00:00+00:00")
@@ -1262,6 +1265,7 @@ class ExportWorker:
                 on_floodwait=tracker.on_floodwait if tracker else None,
                 topic_id=job.topic_id,
                 is_cancelled_fn=self._make_cancel_checker(job.task_id),
+                require_complete=True,
             )
             gap_fetched = 0
             try:
@@ -1280,9 +1284,17 @@ class ExportWorker:
 
             if gap_fetched:
                 logger.info(f"  Fetched {gap_fetched} messages for [{gap_from} - {gap_to}]")
-            elif (gap_from, gap_to) not in edges and self.message_cache and self.message_cache.enabled:
-                # Telegram вернул 0 сообщений — диапазон проверен, фиксируем чтобы не ходить снова
-                await self.message_cache.mark_date_range_checked(job.chat_id, gap_from, gap_to, topic_id=tid)
+            # store_messages persists batches for durability, including partial
+            # batches on cancellation/errors. Only a normally exhausted, full-day
+            # request proves date coverage; partial-day edges remain deliberately
+            # uncovered because chat_date_ranges has day-level granularity.
+            if await self.is_cancelled(job.task_id):
+                return None
+            covered_to = min(gap_to, last_closed_day)
+            if (gap_from, gap_to) not in edges and gap_from <= covered_to:
+                await self.message_cache.mark_date_range_checked(
+                    job.chat_id, gap_from, covered_to, topic_id=tid
+                )
 
         # After storing all gaps, count final total from cache (authoritative)
         count = await self.message_cache.count_messages_by_date(

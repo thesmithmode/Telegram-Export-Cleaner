@@ -237,7 +237,10 @@ class TelegramClient:
         on_floodwait: Optional[FloodWaitCallback] = None,
         topic_id: Optional[int] = None,
         is_cancelled_fn: Optional[CancelCheck] = None,
+        *,
+        require_complete: bool = False,
     ) -> AsyncGenerator[ExportedMessage, None]:
+        """When proving date coverage, distinguish cancellation/errors from exhaustion."""
         if not self.is_connected:
             raise RuntimeError("Not connected to Telegram")
 
@@ -251,6 +254,7 @@ class TelegramClient:
                 from_date=from_date, to_date=to_date,
                 on_floodwait=on_floodwait,
                 is_cancelled_fn=is_cancelled_fn,
+                require_complete=require_complete,
             ):
                 yield msg
             return
@@ -308,7 +312,11 @@ class TelegramClient:
                             # Date filtering (Pyrogram iterates newest→oldest).
                             # Pyrogram may return either naive or aware datetimes depending
                             # on message type / library version, so normalize before compare.
+                            if require_complete and getattr(message, "empty", False) is True:
+                                continue  # Deleted/unavailable Telegram placeholder, not a parse error.
                             message_date = ensure_utc(getattr(message, "date", None))
+                            if require_complete and message_date is None:
+                                raise ValueError(f"History message {message.id} has no date")
                             if from_date and message_date and message_date < from_date:
                                 logger.debug(
                                     f"Reached message older than from_date "
@@ -353,7 +361,9 @@ class TelegramClient:
                             raise
                         except Exception as e:
                             logger.error(f"Error processing message {message.id}: {e}")
-                            # Skip problematic message and continue
+                            if require_complete:
+                                raise
+                            # Non-cache exports preserve best-effort behavior.
                             continue
 
                     # Iterator exhausted successfully
@@ -400,6 +410,8 @@ class TelegramClient:
                 f"🛑 Export cancelled mid-stream for chat {chat_id} "
                 f"({message_count} messages yielded before cancel)"
             )
+            if require_complete:
+                raise
             return
 
         except ChannelPrivate:
@@ -436,6 +448,8 @@ class TelegramClient:
         to_date: Optional[datetime] = None,
         on_floodwait: Optional[FloodWaitCallback] = None,
         is_cancelled_fn: Optional[CancelCheck] = None,
+        *,
+        require_complete: bool = False,
     ) -> AsyncGenerator[ExportedMessage, None]:
         """Экспорт сообщений из конкретного forum topic через raw MTProto messages.GetReplies."""
         logger.info(f"Fetching topic {topic_id} history for chat {chat_id} (limit: {limit})")
@@ -488,17 +502,28 @@ class TelegramClient:
                     users = {u.id: u for u in getattr(result, 'users', [])}
                     chats = {c.id: c for c in getattr(result, 'chats', [])}
 
+                    page_offset_id = last_offset_id
                     for raw_msg in messages:
+                        if require_complete and isinstance(raw_msg, raw_types.MessageEmpty):
+                            # Advance past expected placeholders even if this entire
+                            # page has no exportable message.
+                            if not last_offset_id or raw_msg.id < last_offset_id:
+                                last_offset_id = raw_msg.id
+                            continue
                         try:
                             parsed = await pyrogram_types.Message._parse(
                                 self.client, raw_msg, users, chats,
                             )
                         except Exception as e:
                             logger.debug(f"Failed to parse raw message: {e}")
+                            if require_complete:
+                                raise
                             continue
 
                         msg_id = parsed.id
                         if msg_id is None:
+                            if require_complete:
+                                raise ValueError("Topic history message has no ID")
                             continue
 
                         if min_id and msg_id <= min_id:
@@ -509,6 +534,8 @@ class TelegramClient:
 
                         # Date filtering (messages arrive newest→oldest)
                         message_date = ensure_utc(getattr(parsed, "date", None))
+                        if require_complete and message_date is None:
+                            raise ValueError(f"Topic history message {msg_id} has no date")
                         if from_date and message_date and message_date < from_date:
                             logger.debug(
                                 f"Reached message older than from_date "
@@ -516,6 +543,8 @@ class TelegramClient:
                             )
                             return
                         if to_date and message_date and message_date > to_date:
+                            if require_complete and (not last_offset_id or msg_id < last_offset_id):
+                                last_offset_id = msg_id
                             continue
 
                         rich_page_text = await self._get_rich_page_text(parsed)
@@ -548,6 +577,8 @@ class TelegramClient:
                     # Если вернулось меньше batch_size — значит всё
                     if len(messages) < batch_size:
                         break
+                    if require_complete and last_offset_id == page_offset_id:
+                        raise RuntimeError("Topic history pagination did not advance")
 
                     retry_count = 0
 
@@ -577,6 +608,8 @@ class TelegramClient:
                 f"🛑 Topic export cancelled mid-stream "
                 f"(chat {chat_id}, topic {topic_id})"
             )
+            if require_complete:
+                raise
             return
 
         except ChannelPrivate:
