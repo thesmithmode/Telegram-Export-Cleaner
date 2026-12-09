@@ -2006,6 +2006,37 @@ class BotAiFlowTest {
     }
 
     @Test
+    void forbiddenCatalogEndsSetupWithoutSavingTheCandidate() {
+        when(adapter.listTextCatalog(any(byte[].class))).thenReturn(new AiProviders.CatalogResult(
+                List.of(), AiProviders.CatalogState.FORBIDDEN));
+
+        beginSetup(OWNER);
+        assertThat(flow.message(message(OWNER, FAKE))).isTrue();
+
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("The provider does not allow this account to list models"), isNull());
+        verify(adapter, never()).probeRecap(any(), any());
+        assertThat(vault.credentials(OWNER)).isEmpty();
+        assertThat(flow.isInteractive(OWNER)).isFalse();
+    }
+
+    @Test
+    void durableRetryUsesTheModelSavedWithTheFailedRecap() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var savedModel = new AiProviders.Model("recovery-fixture", 24_000, null, null);
+        String recovery = vault.rememberRecap(OWNER, register(EXPORT),
+                vault.activeProfile(OWNER).orElseThrow().credential(), "Saved recovery question", true, savedModel);
+        when(adapter.generateRecap(any(), eq(savedModel), eq("Saved recovery question"), eq(EXPORT)))
+                .thenReturn("Recovered with saved model");
+
+        callback(OWNER, "ai:retry:" + recovery);
+
+        verify(messenger, timeout(2000)).sendSensitive(OWNER, "Recovered with saved model", null);
+        verify(adapter).generateRecap(any(), eq(savedModel), eq("Saved recovery question"), eq(EXPORT));
+        assertThat(vault.activeProfile(OWNER).orElseThrow().modelId()).isEqualTo(MODEL.id());
+    }
+
+    @Test
     void deniedSharedAdmissionPreventsTheProviderProbeAndProfileSave() {
         beginSetup(OWNER);
         flow.message(message(OWNER, FAKE));
