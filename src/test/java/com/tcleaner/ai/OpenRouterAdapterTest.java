@@ -190,6 +190,109 @@ class OpenRouterAdapterTest {
                         ex -> assertThat(ex.error()).isEqualTo(AiProviders.Error.CONTEXT));
     }
 
+    @Test
+    void catalogPaginatesAfterAFullPageAndStopsAtTheFirstShortPage() {
+        AtomicInteger pages = new AtomicInteger();
+        String repeatedModel = "{\"id\":\"vendor/paged\",\"context_length\":8192}";
+        String fullPage = "{\"data\":[" + (repeatedModel + ",").repeat(999) + repeatedModel + "]}";
+        var providers = new AiProviders(new ObjectMapper(), request -> {
+            if (request.uri().getPath().endsWith("/key")) {
+                return reply(200, "{\"data\":{}}");
+            }
+            int page = pages.getAndIncrement();
+            assertThat(request.uri().getRawQuery()).contains("offset=" + (page * 1000));
+            return reply(200, page == 0 ? fullPage : "{\"data\":[]}");
+        }, "", "");
+
+        var models = providers.get("openrouter").listTextModels(KEY.getBytes(StandardCharsets.US_ASCII));
+
+        assertThat(pages.get()).isEqualTo(2);
+        assertThat(models).extracting(AiProviders.Model::id).containsExactly("openrouter/free", "vendor/paged");
+    }
+
+    @Test
+    void catalogFailsClosedWhenEveryPageIsFull() {
+        AtomicInteger pages = new AtomicInteger();
+        String repeatedModel = "{\"id\":\"vendor/paged\",\"context_length\":8192}";
+        String fullPage = "{\"data\":[" + (repeatedModel + ",").repeat(999) + repeatedModel + "]}";
+        var providers = new AiProviders(new ObjectMapper(), request -> {
+            if (request.uri().getPath().endsWith("/key")) {
+                return reply(200, "{\"data\":{}}");
+            }
+            pages.incrementAndGet();
+            return reply(200, fullPage);
+        }, "", "");
+
+        assertThatThrownBy(() -> providers.get("openrouter")
+                .listTextModels(KEY.getBytes(StandardCharsets.US_ASCII)))
+                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                        ex -> assertThat(ex.error()).isEqualTo(AiProviders.Error.RESPONSE));
+        assertThat(pages.get()).isEqualTo(20);
+    }
+
+    @Test
+    void futureAndBlankExpirationDatesRemainEligible() {
+        var providers = new AiProviders(new ObjectMapper(), request -> {
+            if (request.uri().getPath().endsWith("/key")) {
+                return reply(200, "{\"data\":{}}");
+            }
+            return reply(200, """
+                    {"data":[
+                      {"id":"vendor/future","context_length":8192,"expiration_date":"2099-01-01T00:00:00Z"},
+                      {"id":"vendor/no-expiry","context_length":8192,"expiration_date":"  "}
+                    ]}
+                    """);
+        }, "", "");
+
+        var models = providers.get("openrouter").listTextModels(KEY.getBytes(StandardCharsets.US_ASCII));
+
+        assertThat(models).extracting(AiProviders.Model::id)
+                .contains("vendor/future", "vendor/no-expiry");
+    }
+
+    @Test
+    void interruptedCatalogLookupFailsAsNetworkAndPreservesInterruptStatus() {
+        var providers = new AiProviders(new ObjectMapper(), request -> reply(200, "{\"data\":{}}"), "", "");
+        Thread.currentThread().interrupt();
+        try {
+            assertThatThrownBy(() -> providers.get("openrouter")
+                    .listTextModels(KEY.getBytes(StandardCharsets.US_ASCII)))
+                    .isInstanceOfSatisfying(AiProviders.Failure.class,
+                            ex -> assertThat(ex.error()).isEqualTo(AiProviders.Error.NETWORK));
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    void recapRejectsLengthFinishAndEmptyProviderContent() {
+        for (String choice : List.of(
+                "{\"finish_reason\":\"length\",\"message\":{\"content\":\"partial\"}}",
+                "{\"finish_reason\":\"stop\",\"message\":{\"content\":\"  \"}}")) {
+            var providers = new AiProviders(new ObjectMapper(), request -> {
+                if (request.uri().getPath().endsWith("/key")) {
+                    return reply(200, "{\"data\":{}}");
+                }
+                return reply(200, "{\"choices\":[" + choice + "]}");
+            }, "", "");
+            assertThatThrownBy(() -> providers.get("openrouter").probeRecap(
+                    KEY.getBytes(StandardCharsets.US_ASCII), new AiProviders.Model("vendor/model", 8000, null, null)))
+                    .isInstanceOfSatisfying(AiProviders.Failure.class,
+                            ex -> assertThat(ex.error()).isEqualTo(AiProviders.Error.RESPONSE));
+        }
+    }
+
+    @Test
+    void rejectsSuccessfulKeyProbeWithoutAnObjectDataEnvelope() {
+        var providers = new AiProviders(new ObjectMapper(), request -> reply(200, "{\"data\":[]}"), "", "");
+
+        assertThatThrownBy(() -> providers.get("openrouter")
+                .listTextModels(KEY.getBytes(StandardCharsets.US_ASCII)))
+                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                        ex -> assertThat(ex.error()).isEqualTo(AiProviders.Error.RESPONSE));
+    }
+
     private static void assertCatalogStatus(int status, AiProviders.Error expected) {
         var providers = new AiProviders(new ObjectMapper(), request -> {
             if (request.uri().getPath().endsWith("/key")) {

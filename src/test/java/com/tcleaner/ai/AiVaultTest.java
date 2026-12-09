@@ -51,6 +51,26 @@ class AiVaultTest {
     }
 
     @Test
+    void rotationRequiresAnEnabledVaultAndDistinctValidPreviousKey() {
+        assertThat(vault.enabled()).isTrue();
+        assertThat(vault.previousKeyConfigured()).isFalse();
+        assertThat(vault.rotationConfigured()).isFalse();
+        assertThatThrownBy(vault::rewrapStoredData).isInstanceOf(AiVault.Unavailable.class);
+
+        var sameKey = new AiVault(db, master, master);
+        assertThat(sameKey.previousKeyConfigured()).isTrue();
+        assertThat(sameKey.rotationConfigured()).isFalse();
+        assertThatThrownBy(sameKey::rewrapStoredData).isInstanceOf(AiVault.Unavailable.class);
+
+        var disabled = new AiVault(db, master, master, "false");
+        assertThat(disabled.enabled()).isFalse();
+        assertThat(disabled.previousKeyConfigured()).isTrue();
+        assertThat(disabled.rotationConfigured()).isFalse();
+        assertThatThrownBy(() -> new AiVault(db, master, "not-base64!")).isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("AI_PREVIOUS_MASTER_KEY must be 32 random bytes encoded as Base64");
+    }
+
+    @Test
     void rotationRewrapsCredentialsAndSnapshotsAndCanBeRerun() {
         vault.save(1, "openai", FIXTURE, true);
         var credential = vault.credentials(1).getFirst();
