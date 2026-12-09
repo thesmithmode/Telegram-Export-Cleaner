@@ -53,6 +53,7 @@ class ExportRequest(BaseModel):
     topic_id: Optional[int] = Field(None, gt=0, description="Forum topic ID (message_thread_id) for topic-specific export")
     limit: int = Field(default=0, ge=0, le=1_000_000, description="Max messages (0=all)")
     offset_id: int = Field(default=0, description="Start from message ID")
+    period_preset: Optional[Literal["24h", "3d", "7d", "30d"]] = None
     from_date: Optional[str] = Field(None, description="ISO date filter (YYYY-MM-DD, YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM:SS)")
     to_date: Optional[str] = Field(None, description="ISO date filter (YYYY-MM-DD, YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM:SS)")
     keywords: Optional[str] = Field(None, max_length=4096, description="Comma-separated keywords to include")
@@ -204,6 +205,7 @@ class SendResponsePayload(BaseModel):
         ...,
         description="Exported messages (list or AsyncIterator)"
     )
+    complete_history: Optional[bool] = None
     actual_count: int = Field(default=0, description="Number of messages actually exported")
     error: Optional[str] = Field(None, description="Error message if status=failed")
     error_code: Optional[str] = Field(None, description="Error code for retries")
@@ -211,6 +213,7 @@ class SendResponsePayload(BaseModel):
     user_id: Optional[int] = Field(None, description="Telegram bot user_id for stats (bot_user_id)")
     chat_title: Optional[str] = Field(None, description="Chat title for filename")
     chat_username: Optional[str] = Field(None, description="Chat username for filename fallback")
+    period_preset: Optional[Literal["24h", "3d", "7d", "30d"]] = None
     from_date: Optional[str] = Field(None, description="Date range filter start")
     to_date: Optional[str] = Field(None, description="Date range filter end")
     keywords: Optional[str] = Field(None, description="Keywords filter")

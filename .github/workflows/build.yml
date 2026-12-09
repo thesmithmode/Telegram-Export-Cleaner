@@ -101,11 +101,23 @@ jobs:
   # ─── 3. Деплой на сервер ─────────────────────────────────────────────────────
   deploy:
     name: Deploy to Production
-    runs-on: ubuntu-latest
+    # Use the same Redis major for the pre-SSH guard as in production.
+    runs-on: ubuntu-24.04
     needs: docker
     timeout-minutes: 15
+    concurrency:
+      group: telegram-export-cleaner-production
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
+
+      - name: Test release queue guard
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y redis-server
+          command -v redis-server redis-cli
+          redis-server --version | grep -Eq 'v=7[.]'
+          python3 ops/test-release-queue-guard.py
 
       - name: Create production env file
         env:
@@ -121,6 +133,9 @@ jobs:
           TELEGRAM_BOT_USERNAME: ${{ secrets.TELEGRAM_BOT_USERNAME }}
           JAVA_API_KEY: ${{ secrets.JAVA_API_KEY }}
           REDIS_PASSWORD: ${{ secrets.REDIS_PASSWORD }}
+          AI_ANALYSIS_ENABLED: ${{ vars.AI_ANALYSIS_ENABLED }}
+          AI_MASTER_KEY: ${{ secrets.AI_MASTER_KEY }}
+          AI_PREVIOUS_MASTER_KEY: ${{ secrets.AI_PREVIOUS_MASTER_KEY }}
           DONATE_TON: ${{ secrets.DONATE_TON }}
           IMAGE_TAG: ${{ github.sha }}
         run: |
@@ -157,6 +172,9 @@ jobs:
             write_env TELEGRAM_BOT_USERNAME
             write_env JAVA_API_KEY
             write_env REDIS_PASSWORD
+            write_env AI_ANALYSIS_ENABLED
+            write_env AI_MASTER_KEY
+            write_env AI_PREVIOUS_MASTER_KEY
             write_env DONATE_TON
             write_env IMAGE_TAG
           } > .env
@@ -177,7 +195,7 @@ jobs:
           port: ${{ secrets.SERVER_PORT }}
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SERVER_SSH_KEY }}
-          source: docker-compose.prod.yml,.env,ops/backup-cache.sh
+          source: docker-compose.prod.yml,.env,ops/backup-cache.sh,ops/release-queue-guard.sh
           target: ${{ secrets.SERVER_DEPLOY_PATH }}/
           strip_components: 0
 
@@ -192,9 +210,13 @@ jobs:
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SERVER_SSH_KEY }}
           envs: GH_TOKEN,GH_ACTOR
+          command_timeout: 12m
           script: |
             set -euo pipefail
             cd ${{ secrets.SERVER_DEPLOY_PATH }}
+
+            exec 9>.production-deploy.lock
+            flock -n 9 || { echo "FAIL: another deployment holds the production lock"; exit 1; }
 
             # ── Внешняя сеть для Traefik (создаём idempotent) ────────────────
             # docker-compose.prod.yml объявляет traefik-proxy как external:
@@ -268,6 +290,12 @@ jobs:
             echo "Rollback checkpoint: java=${PREV_JAVA_ID:-none} worker=${PREV_WORKER_ID:-none}"
 
             rollback() {
+              if [ "$CANDIDATE_WORKER_MAY_HAVE_RUN" = "1" ]; then
+                if ! ops/release-queue-guard.sh; then
+                  echo "FAIL: candidate worker is not proven idle; not rolling back over possible in-flight work"
+                  return 1
+                fi
+              fi
               echo "Откат стека на предыдущие образы..."
               if [ -z "$PREV_JAVA_ID" ] || [ -z "$PREV_WORKER_ID" ]; then
                 echo "Rollback-точка неполная — останавливаем стек, чтобы не запускать смешанную версию"
@@ -285,7 +313,27 @@ jobs:
               echo "FAIL: image pull failed; preserving previous stack"
               exit 1
             fi
-            if ! docker compose -f docker-compose.prod.yml --env-file .env up -d --remove-orphans; then
+            chmod 700 ops/release-queue-guard.sh
+            RELEASE_GUARD_HANDOFF=$(mktemp)
+            cleanup_pre_compose() {
+              PREVIOUS_CONTAINER=$(cat "$RELEASE_GUARD_HANDOFF")
+              rm -f -- "$RELEASE_GUARD_HANDOFF"
+              if [[ "$PREVIOUS_CONTAINER" =~ ^[0-9a-f]{64}$ ]]; then
+                timeout 5s docker start "$PREVIOUS_CONTAINER" >/dev/null \
+                  || echo "FAIL: could not resume verified previous worker after interruption"
+              fi
+            }
+            trap cleanup_pre_compose EXIT
+            trap 'exit 143' TERM
+            trap 'exit 130' INT
+            trap 'exit 129' HUP
+            ops/release-queue-guard.sh >"$RELEASE_GUARD_HANDOFF"
+            CANDIDATE_WORKER_MAY_HAVE_RUN=0
+
+            # Do not let the candidate claim jobs until Java / routing pass.
+            trap - EXIT
+            rm -f -- "$RELEASE_GUARD_HANDOFF"
+            if ! docker compose -f docker-compose.prod.yml --env-file .env up -d --remove-orphans --scale python-worker=0; then
               echo "FAIL: docker compose up failed; restoring previous images"
               rollback
               exit 1
@@ -375,10 +423,33 @@ jobs:
 
             # ── Запуск python-worker после того как java-bot здоров ───────────
             echo "Запускаем python-worker..."
-            docker compose -f docker-compose.prod.yml --env-file .env up -d python-worker
+            # Creating without starting cannot claim any work; allow rollback on failure here.
+            if ! docker compose -f docker-compose.prod.yml --env-file .env up -d --no-deps --no-start python-worker; then
+              echo "FAIL: python-worker could not be created"
+              rollback
+              exit 1
+            fi
+            if ! CANDIDATE_WORKER_ID=$(docker inspect --format='{{.Id}}' telegram-export-worker) ||
+                [[ ! "$CANDIDATE_WORKER_ID" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "FAIL: could not identify the unstarted python-worker"
+              rollback
+              exit 1
+            fi
+            CANDIDATE_WORKER_MAY_HAVE_RUN=1
+            if ! docker start "$CANDIDATE_WORKER_ID" >/dev/null; then
+              # A failed start command alone does not prove the container never ran.
+              # Only accept a positive stay-created signal from the exact candidate.
+              if CANDIDATE_STATE=$(docker inspect --format='{{.State.Status}} {{.State.StartedAt}}' "$CANDIDATE_WORKER_ID") &&
+                  [[ "$CANDIDATE_STATE" == 'created 0001-01-01T00:00:00Z' ]]; then
+                CANDIDATE_WORKER_MAY_HAVE_RUN=0
+              fi
+              echo "FAIL: python-worker could not start"
+              rollback
+              exit 1
+            fi
             WORKER_OK=""
             for i in $(seq 1 20); do
-              WORKER_STATUS=$(docker inspect --format='{{.State.Status}}' telegram-export-worker 2>/dev/null || echo "missing")
+              WORKER_STATUS=$(docker inspect --format='{{.State.Status}}' "$CANDIDATE_WORKER_ID" 2>/dev/null || echo "missing")
               if [ "$WORKER_STATUS" = "running" ]; then
                 WORKER_OK=1
                 echo "python-worker запущен после $((i*3)) сек"

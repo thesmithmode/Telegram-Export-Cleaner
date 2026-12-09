@@ -476,7 +476,7 @@ class TestDeadLetterQueue:
 
     async def test_invalid_json_moves_to_dlq(self):
         mock_client = AsyncMock()
-        mock_client.blmove = AsyncMock(side_effect=[None, "not valid json {"])
+        mock_client.eval = AsyncMock(return_value=["telegram_export_processing", "not valid json {"])
         mock_client.rpush = AsyncMock(return_value=1)
         mock_client.lrem = AsyncMock(return_value=1)
 
@@ -499,7 +499,7 @@ class TestDeadLetterQueue:
     async def test_validation_error_moves_to_dlq(self):
         invalid_job = json.dumps({"task_id": "t1"})  # Missing user_id, chat_id
         mock_client = AsyncMock()
-        mock_client.blmove = AsyncMock(side_effect=[None, invalid_job])
+        mock_client.eval = AsyncMock(return_value=["telegram_export_processing", invalid_job])
         mock_client.rpush = AsyncMock(return_value=1)
         mock_client.lrem = AsyncMock(return_value=1)
 
@@ -520,7 +520,7 @@ class TestDeadLetterQueue:
     async def test_dlq_publishes_failed_event_with_task_id(self):
         invalid_job = json.dumps({"task_id": "sub_abc123"})  # Missing required fields
         mock_client = AsyncMock()
-        mock_client.blmove = AsyncMock(side_effect=[None, invalid_job])
+        mock_client.eval = AsyncMock(return_value=["telegram_export_processing", invalid_job])
         mock_client.rpush = AsyncMock(return_value=1)
         mock_client.lrem = AsyncMock(return_value=1)
         mock_client.xadd = AsyncMock(return_value=b"1-0")
@@ -539,7 +539,7 @@ class TestDeadLetterQueue:
 
     async def test_dlq_skips_failed_event_when_job_unparseable(self):
         mock_client = AsyncMock()
-        mock_client.blmove = AsyncMock(side_effect=[None, "not valid json {"])
+        mock_client.eval = AsyncMock(return_value=["telegram_export_processing", "not valid json {"])
         mock_client.rpush = AsyncMock(return_value=1)
         mock_client.lrem = AsyncMock(return_value=1)
         mock_client.xadd = AsyncMock(return_value=b"1-0")
@@ -556,7 +556,7 @@ class TestDeadLetterQueue:
             "chat_id": -1001234567890
         })
         mock_client = AsyncMock()
-        mock_client.blmove = AsyncMock(side_effect=[None, valid_job])
+        mock_client.eval = AsyncMock(return_value=["telegram_export_processing", valid_job])
         mock_client.rpush = AsyncMock()
 
         consumer = self._make_consumer(mock_client)
@@ -660,27 +660,13 @@ class TestStagingDurability:
         assert await consumer.is_job_cancelled("export_no_redis") is False
 
     @pytest.mark.asyncio
-    async def test_recovery_clears_empty_staging_tracking_without_requeueing(self):
-        mock_redis = AsyncMock()
-        mock_redis.lmove = AsyncMock(return_value=None)
-        mock_redis.delete = AsyncMock(return_value=1)
-        consumer = self._make_consumer(mock_redis)
-        consumer.express_queue_name = "telegram_export_express"
-        consumer.staging_express_name = "telegram_export_express_processing"
-        consumer.queue_name = "telegram_export"
-        consumer.staging_name = "telegram_export_processing"
-        consumer.subscription_queue_name = "telegram_export_subscription"
-        consumer.staging_subscription_name = "telegram_export_subscription_processing"
-
+    async def test_recovery_leaves_empty_queues_unchanged(self):
+        redis = AsyncMock()
+        redis.eval.return_value = 0
+        consumer = self._make_consumer(redis)
         assert await consumer.recover_staging_jobs() == 0
-
-        assert mock_redis.lmove.await_count == 3
-        assert [c.args for c in mock_redis.lmove.await_args_list] == [
-            ("telegram_export_express_processing", "telegram_export_express", "LEFT", "RIGHT"),
-            ("telegram_export_processing", "telegram_export", "LEFT", "RIGHT"),
-            ("telegram_export_subscription_processing", "telegram_export_subscription", "LEFT", "RIGHT"),
-        ]
-        mock_redis.delete.assert_awaited_once_with("staging:jobs")
+        assert redis.eval.await_count == 3
+        redis.delete.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_mark_job_cancelled_does_not_confirm_when_eval_fails_before_commit(self):
@@ -760,7 +746,7 @@ class TestStagingDurability:
             "chat_id": -1001234567890
         })
         mock_client = AsyncMock()
-        mock_client.blmove = AsyncMock(side_effect=[None, valid_job])
+        mock_client.eval = AsyncMock(return_value=["telegram_export_processing", valid_job])
         mock_client.rpush = AsyncMock()
         mock_client.sadd = AsyncMock()
         mock_client.setex = AsyncMock()
@@ -770,19 +756,12 @@ class TestStagingDurability:
 
         assert result is not None
         assert result.task_id == "task_123"
-        # Первая попытка проверяет express queue, затем регулярную queue.
-        assert mock_client.blmove.await_args_list[0].args[:2] == (
-            "telegram_export_express", "telegram_export_express_processing"
-        )
-        assert mock_client.blmove.await_args_list[1].args[:2] == (
-            "telegram_export", "telegram_export_processing"
-        )
-        # Job tracked in staging set
+        mock_client.eval.assert_awaited_once()
         mock_client.sadd.assert_called_once_with("staging:jobs", "task_123")
-        # Staging payload persisted for cleanup on completion
-        setex_calls = mock_client.setex.call_args_list
-        staging_meta_call = [c for c in setex_calls if "staging:meta:task_123" in str(c)]
-        assert len(staging_meta_call) == 1
+        key, value = mock_client.set.call_args.args
+        assert key == "staging:meta:task_123"
+        assert json.loads(value) == {"queue": "telegram_export_processing", "payload": valid_job}
+        assert not mock_client.set.call_args.kwargs
 
     @pytest.mark.asyncio
     async def test_express_job_pushes_to_express_staging(self):
@@ -792,7 +771,7 @@ class TestStagingDurability:
             "chat_id": -1001234567890
         })
         mock_client = AsyncMock()
-        mock_client.blmove = AsyncMock(side_effect=[valid_job])
+        mock_client.eval = AsyncMock(return_value=["telegram_export_express_processing", valid_job])
         mock_client.rpush = AsyncMock()
         mock_client.sadd = AsyncMock()
         mock_client.setex = AsyncMock()
@@ -801,16 +780,14 @@ class TestStagingDurability:
         result = await consumer.get_job()
 
         assert result is not None
-        mock_client.blmove.assert_awaited_once_with(
-            "telegram_export_express", "telegram_export_express_processing",
-            timeout=1, src="LEFT", dest="RIGHT"
-        )
+        mock_client.eval.assert_awaited_once()
+        assert json.loads(mock_client.set.call_args.args[1])["queue"] == "telegram_export_express_processing"
 
     @pytest.mark.asyncio
     async def test_invalid_json_goes_to_dlq_and_removed_from_staging(self):
         invalid_json = "not valid json"
         mock_client = AsyncMock()
-        mock_client.blmove = AsyncMock(side_effect=[None, invalid_json])
+        mock_client.eval = AsyncMock(return_value=["telegram_export_processing", invalid_json])
         mock_client.rpush = AsyncMock()
         mock_client.lrem = AsyncMock()
 
@@ -829,19 +806,11 @@ class TestStagingDurability:
     @pytest.mark.asyncio
     async def test_recover_staging_jobs(self):
         mock_client = AsyncMock()
-        # Три staging-очереди (express + main + subscription): для express recovery 1
-        # элемент, для main — 1, subscription пуста с первого lmove.
-        mock_client.lmove = AsyncMock(
-            side_effect=[b'{"task_id":"t1"}', None, b'{"task_id":"t2"}', None, None]
-        )
-        mock_client.delete = AsyncMock()
-
+        mock_client.eval = AsyncMock(side_effect=[1, 2, 0, 3, 0, 0])
         consumer = self._make_consumer(mock_client)
-        count = await consumer.recover_staging_jobs()
-
-        assert count == 2
-        assert mock_client.lmove.call_count == 5
-        mock_client.delete.assert_called_once_with("staging:jobs")
+        assert await consumer.recover_staging_jobs() == 1
+        assert mock_client.eval.await_count == 6
+        assert mock_client.eval.call_args.args[-1] == "telegram_export_recovery_review"
 
     @pytest.mark.asyncio
     async def test_mark_job_completed_untracks_and_removes_staging(self):
@@ -1021,3 +990,32 @@ class TestStagingDurability:
         assert event["task_id"] == "export_cancelled"
         assert event["bot_user_id"] == 42
         assert event["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connected", [True, False])
+async def test_queue_consumer_factory_only_returns_connected_consumer(connected):
+    from queue_consumer import create_queue_consumer
+
+    with patch.object(QueueConsumer, "connect", AsyncMock(return_value=connected)) as connect:
+        if connected:
+            assert isinstance(await create_queue_consumer(), QueueConsumer)
+        else:
+            with pytest.raises(RuntimeError, match="Failed to connect"):
+                await create_queue_consumer()
+        connect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_staging_metadata_write_failure_does_not_drop_the_claim():
+    import json
+
+    consumer = QueueConsumer()
+    consumer.redis_client = AsyncMock()
+    payload = json.dumps({"task_id": "job", "user_id": 42, "chat_id": 100})
+    consumer.redis_client.eval.return_value = [consumer.staging_name, payload]
+    consumer.redis_client.set.side_effect = RuntimeError("Redis unavailable")
+    result = await consumer.get_job()
+    assert result.task_id == "job"
+    consumer.redis_client.sadd.assert_awaited_once_with("staging:jobs", "job")
+    consumer.redis_client.lrem.assert_not_awaited()

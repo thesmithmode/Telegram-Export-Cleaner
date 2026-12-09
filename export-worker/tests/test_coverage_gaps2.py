@@ -330,7 +330,7 @@ class TestQueueConsumerGetJob:
     async def test_get_job_empty_queues_returns_none(self):
         c = QueueConsumer()
         c.redis_client = AsyncMock()
-        c.redis_client.blmove = AsyncMock(return_value=None)
+        c.redis_client.eval = AsyncMock(return_value=None)
         result = await c.get_job()
         assert result is None
 
@@ -339,7 +339,7 @@ class TestQueueConsumerGetJob:
         c = QueueConsumer()
         c.redis_client = AsyncMock()
         # blmove → ConnectionError
-        c.redis_client.blmove = AsyncMock(
+        c.redis_client.eval = AsyncMock(
             side_effect=redis.ConnectionError("lost")
         )
         with patch.object(c, "_reconnect", AsyncMock(return_value=True)):
@@ -351,7 +351,7 @@ class TestQueueConsumerGetJob:
     async def test_get_job_connection_error_reconnect_fails(self):
         c = QueueConsumer()
         c.redis_client = AsyncMock()
-        c.redis_client.blmove = AsyncMock(
+        c.redis_client.eval = AsyncMock(
             side_effect=redis.ConnectionError("lost")
         )
         with patch.object(c, "_reconnect", AsyncMock(return_value=False)):
@@ -362,7 +362,7 @@ class TestQueueConsumerGetJob:
     async def test_get_job_generic_exception_returns_none(self):
         c = QueueConsumer()
         c.redis_client = AsyncMock()
-        c.redis_client.blmove = AsyncMock(side_effect=RuntimeError("weird"))
+        c.redis_client.eval = AsyncMock(side_effect=RuntimeError("weird"))
         result = await c.get_job()
         assert result is None
 
@@ -628,8 +628,8 @@ class TestQueueConsumerMisc:
         c.redis_client = AsyncMock()
         # staging_express → express: 2 items, потом None
         # staging → main: 1 item, потом None
-        c.redis_client.lmove = AsyncMock(
-            side_effect=["item1", "item2", None, "item3", None]
+        c.redis_client.eval = AsyncMock(
+            side_effect=[1, 1, 0, 1, 0, 0]
         )
         c.redis_client.delete = AsyncMock()
         recovered = await c.recover_staging_jobs()
@@ -639,7 +639,7 @@ class TestQueueConsumerMisc:
     async def test_recover_staging_error_returns_zero(self):
         c = QueueConsumer()
         c.redis_client = AsyncMock()
-        c.redis_client.lmove = AsyncMock(side_effect=RuntimeError("boom"))
+        c.redis_client.eval = AsyncMock(side_effect=RuntimeError("boom"))
         assert await c.recover_staging_jobs() == 0
 
     @pytest.mark.asyncio
