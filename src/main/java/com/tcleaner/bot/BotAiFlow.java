@@ -741,7 +741,7 @@ public class BotAiFlow {
             return;
         }
         useProfile(flow, active.get());
-        String disclosure = label(owner, "instruction", providers.get(flow.provider).label(), flow.model.id());
+        String disclosure = recapDisclosure(owner, flow);
         send(owner, disclosure, List.of(new InlineKeyboardRow(
                 button(label(owner, "summary"), action(flow, "summary", "")),
                 button(label(owner, "custom_request"), action(flow, "custom", ""))),
@@ -783,7 +783,7 @@ public class BotAiFlow {
                 var choice = flow.choices.get(Integer.parseInt(argument));
                 useProfile(flow, choice);
                 flow.step = Step.RECAP_CHOICE;
-                send(owner, label(owner, "instruction", providers.get(flow.provider).label(), flow.model.id()),
+                send(owner, recapDisclosure(owner, flow),
                         flow.instruction == null
                             ? List.of(row(label(owner, "summary"), action(flow, "summary", "")),
                                       row(label(owner, "custom_request"), action(flow, "custom", "")))
@@ -821,6 +821,15 @@ public class BotAiFlow {
         send(owner, label(owner, "models"), rows);
     }
 
+    private String recapDisclosure(long owner, Flow flow) {
+        String pricing = flow.model.inputPrice() == null || flow.model.outputPrice() == null
+                ? label(owner, "unknown_price")
+                : label(owner, "probe_rates", flow.model.inputPrice().toPlainString(),
+                        flow.model.outputPrice().toPlainString());
+        return label(owner, "instruction", providers.get(flow.provider).label(), flow.model.id())
+                + "\n" + pricing;
+    }
+
     private void useProfile(Flow flow, AiVault.Profile profile) {
         flow.credential = profile.credential();
         flow.provider = profile.credential().provider();
@@ -837,7 +846,8 @@ public class BotAiFlow {
         if (flow.choices.isEmpty()) {
             send(owner, label(owner, "reconfigure"),
                     List.of(row(label(owner, "add"), "ai:add"),
-                            row(label(owner, "analyze"), "ai:export:" + flow.exportId)));
+                            row(label(owner, "analyze"), flow.recoveryId == null
+                                    ? "ai:export:" + flow.exportId : "ai:otherkey:" + flow.recoveryId)));
             return;
         }
         flow.step = Step.RECAP_PROFILE;
@@ -988,8 +998,8 @@ public class BotAiFlow {
         } catch (CancellationException ignored) {
             // The chat already received the cancellation result.
         } catch (AiProviders.Failure ex) {
-            LOG.info("Recap failed export={} provider={} model={} error={} status={} elapsedMs={}",
-                    flow.exportId, flow.provider, flow.model.id(), ex.error(), ex.providerStatus(),
+            LOG.info("Recap failed export={} provider={} model={} error={} status={} code={} elapsedMs={}",
+                    flow.exportId, flow.provider, flow.model.id(), ex.error(), ex.providerStatus(), ex.providerCode(),
                     TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt));
             if (ex.error() == AiProviders.Error.AUTH) {
                 try {
