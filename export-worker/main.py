@@ -1653,6 +1653,7 @@ class ExportWorker:
                 on_floodwait=tracker.on_floodwait if tracker else None,
                 topic_id=job.topic_id,
                 is_cancelled_fn=self._make_cancel_checker(job.task_id),
+                require_complete=True,
             ):
                 count += 1
                 min_seen_id = message.id if min_seen_id is None else min(min_seen_id, message.id)
@@ -1680,6 +1681,10 @@ class ExportWorker:
                 await self.message_cache.store_messages(job.chat_id, batch, topic_id=tid)
             raise
         except Exception as e:
+            # Keep rows already converted successfully, but do not continue into
+            # completion markers or return a successful export after a bad row.
+            if batch and use_cache:
+                await self.message_cache.store_messages(job.chat_id, batch, topic_id=tid)
             logger.error(f"❌ Export failed: {e}")
             raise
 
