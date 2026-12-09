@@ -677,6 +677,111 @@ class BotAiFlowTest {
     }
 
     @Test
+    void transientCatalogFailureRetriesTheSealedCandidateWithoutAnotherKeyMessage() {
+        var calls = new AtomicInteger();
+        org.mockito.Mockito.doAnswer(call -> {
+            if (calls.getAndIncrement() == 0) {
+                throw new AiProviders.Failure(AiProviders.Error.NETWORK);
+            }
+            return new AiProviders.CatalogResult(List.of(MODEL), AiProviders.CatalogState.AVAILABLE);
+        }).when(adapter).listTextCatalog(any(byte[].class));
+
+        beginSetup(OWNER);
+        assertThat(flow.message(message(OWNER, FAKE))).isTrue();
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("Could not complete the provider request"),
+                any(InlineKeyboardMarkup.class));
+        String retry = lastButton("ai:retrymodels:");
+        verify(messenger, org.mockito.Mockito.times(1)).askSensitiveReply(eq(OWNER), anyString());
+
+        callback(OWNER, retry);
+        callback(OWNER, retry);
+        awaitModels();
+        assertThat(calls.get()).isEqualTo(2);
+        selectAndProbe(OWNER);
+        verifySaved(OWNER);
+        assertThat(vault.openKey(OWNER, vault.credentials(OWNER).getFirst())).isEqualTo(bytes(FAKE));
+        verify(messenger, org.mockito.Mockito.times(1)).askSensitiveReply(eq(OWNER), anyString());
+    }
+
+    @Test
+    void replacementProbeFailureOffersRetryAndKeepsTheOldCredentialUntilSuccess() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var original = vault.activeProfile(OWNER).orElseThrow();
+        org.mockito.Mockito.doThrow(new AiProviders.Failure(AiProviders.Error.NETWORK)).doNothing()
+                .when(adapter).probeRecap(any(), eq(MODEL));
+
+        callback(OWNER, replaceAction(OWNER, "openai"));
+        flow.message(message(OWNER, REPLACEMENT));
+        awaitModels();
+        callback(OWNER, lastButton("ai:model:"));
+        callback(OWNER, lastButton("ai:probe:"));
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("Could not complete the provider request"),
+                any(InlineKeyboardMarkup.class));
+        String retry = lastButton("ai:retryprobe:");
+        assertThat(vault.activeProfile(OWNER)).contains(original);
+        assertThat(vault.openKey(OWNER, original.credential())).isEqualTo(bytes(FAKE));
+
+        callback(OWNER, retry);
+        callback(OWNER, retry);
+        verifySaved(OWNER);
+        var saved = vault.activeProfile(OWNER).orElseThrow();
+        assertThat(saved.credential().revision()).isNotEqualTo(original.credential().revision());
+        assertThat(vault.openKey(OWNER, saved.credential())).isEqualTo(bytes(REPLACEMENT));
+        verify(adapter, org.mockito.Mockito.times(2)).probeRecap(any(), eq(MODEL));
+    }
+
+    @Test
+    void authorizationRepromptRetainsOriginalReplacementRevision() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String originalRevision = vault.credentials(OWNER).getFirst().revision();
+        org.mockito.Mockito.doThrow(new AiProviders.Failure(AiProviders.Error.AUTH))
+                .doReturn(new AiProviders.CatalogResult(List.of(MODEL), AiProviders.CatalogState.AVAILABLE))
+                .when(adapter).listTextCatalog(any(byte[].class));
+
+        callback(OWNER, replaceAction(OWNER, "openai"));
+        flow.message(message(OWNER, REPLACEMENT));
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("The provider refused this key"), isNull());
+
+        vault.saveProfile(OWNER, "openai", bytes("sk-proj-concurrent_new_key_5678"), MODEL);
+        String concurrentRevision = vault.credentials(OWNER).getFirst().revision();
+        assertThat(concurrentRevision).isNotEqualTo(originalRevision);
+        flow.message(message(OWNER, REPLACEMENT));
+        awaitModels();
+        selectAndProbe(OWNER);
+
+        assertThat(vault.credentials(OWNER).getFirst().revision()).isEqualTo(concurrentRevision);
+        assertThat(vault.openKey(OWNER, vault.credentials(OWNER).getFirst()))
+                .isEqualTo(bytes("sk-proj-concurrent_new_key_5678"));
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("This action expired"), isNull());
+    }
+
+    @Test
+    void deletingTheDefaultDoesNotSilentlySelectAnotherCredential() {
+        var registry = (AiProviders) org.springframework.test.util.ReflectionTestUtils.getField(flow, "providers");
+        when(registry.get("minimax")).thenReturn(adapter);
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        vault.saveProfile(OWNER, "minimax", bytes(REPLACEMENT), MODEL);
+        var profiles = vault.profiles(OWNER);
+        var openai = profiles.stream().filter(p -> p.credential().provider().equals("openai"))
+                .findFirst().orElseThrow();
+        var minimax = profiles.stream().filter(p -> p.credential().provider().equals("minimax"))
+                .findFirst().orElseThrow();
+        assertThat(vault.activeProfile(OWNER).orElseThrow().credential()).isEqualTo(openai.credential());
+
+        callback(OWNER, "ai:remove:openai:" + openai.credential().revision());
+
+        assertThat(vault.activeProfile(OWNER)).isEmpty();
+        assertThat(lastButton("ai:default:minimax:")).isEqualTo(
+                "ai:default:minimax:" + minimax.credential().revision());
+        callback(OWNER, lastButton("ai:default:minimax:"));
+        assertThat(vault.activeProfile(OWNER).orElseThrow().credential()).isEqualTo(minimax.credential());
+    }
+
+    @Test
     void cancellationStopsInFlightRecapAndKeepsExportDownloadable() throws Exception {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         String data = EXPORT.repeat(1_200);
@@ -1039,7 +1144,7 @@ class BotAiFlowTest {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.EnumSource(value = AiProviders.Error.class, names = {"QUOTA", "NETWORK"})
-    void selectedModelRequiresProbeAndFailedReplacementPreservesActiveRevision(AiProviders.Error failure) {
+    void selectedModelRetryPreservesActiveRevisionAfterFailedProbe(AiProviders.Error failure) {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         var original = vault.activeProfile(OWNER).orElseThrow();
         org.mockito.Mockito.doThrow(new AiProviders.Failure(failure)).doNothing()
@@ -1050,16 +1155,14 @@ class BotAiFlowTest {
         assertThat(vault.activeProfile(OWNER)).contains(original);
         selectAndProbe(OWNER);
         verify(adapter, timeout(2000)).probeRecap(any(), eq(MODEL));
-        verify(messenger, timeout(2000).times(2)).askSensitiveReply(eq(OWNER), anyString());
         assertThat(vault.activeProfile(OWNER)).contains(original);
-
-        flow.message(message(OWNER, REPLACEMENT));
-        verify(messenger, timeout(2000).times(2)).sendSensitive(eq(OWNER),
-                eq("Choose a model"), any(InlineKeyboardMarkup.class));
-        selectAndProbe(OWNER);
+        callback(OWNER, lastButton("ai:retryprobe:"));
         verifySaved(OWNER);
         assertThat(vault.activeProfile(OWNER).orElseThrow().credential().revision())
                 .isNotEqualTo(original.credential().revision());
+        assertThat(vault.openKey(OWNER, vault.activeProfile(OWNER).orElseThrow().credential()))
+                .isEqualTo(bytes(REPLACEMENT));
+        verify(messenger, timeout(2000).times(1)).askSensitiveReply(eq(OWNER), anyString());
     }
 
     @Test
@@ -1670,16 +1773,25 @@ class BotAiFlowTest {
             beginSetup(OTHER);
             flow.message(message(OTHER, FAKE));
             verify(messenger).sendSensitive(eq(OTHER), org.mockito.ArgumentMatchers.contains("queue is busy"),
-                    isNull());
+                    any(InlineKeyboardMarkup.class));
+            String retry = lastButton("ai:retrymodels:");
             for (long user = 100; user < 110; user++) {
                 assertThat(cancelFlow(flow, user)).isTrue();
             }
+            release.countDown();
+            var checks = (java.util.concurrent.ThreadPoolExecutor)
+                    org.springframework.test.util.ReflectionTestUtils.getField(flow, "keyChecks");
+            org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(2))
+                    .until(() -> checks.getActiveCount() == 0 && checks.getQueue().isEmpty());
+            callback(OTHER, retry);
+            awaitModels();
+            assertThat(lastButton("ai:model:")).startsWith("ai:model:");
         } finally {
             release.countDown();
         }
         verify(messenger, org.mockito.Mockito.after(300).never()).sendSensitive(anyLong(),
                 org.mockito.ArgumentMatchers.startsWith("API key saved"), isNull());
-        verify(adapter, org.mockito.Mockito.times(2)).listTextModels(any());
+        verify(adapter, org.mockito.Mockito.atLeast(2)).listTextModels(any());
         assertThat(vault.credentials(OTHER)).isEmpty();
     }
 

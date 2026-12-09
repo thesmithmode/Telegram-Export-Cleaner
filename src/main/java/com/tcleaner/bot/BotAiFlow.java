@@ -46,7 +46,10 @@ public class BotAiFlow {
     private static final String PREFIX = "ai:";
     private static final String ID_PATTERN = "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}";
 
-    private enum Step { KEY, VERIFY, PROBE, LOADING, PROVIDER, MODEL, RECAP_CHOICE, INSTRUCTION, RECAP_PROFILE, RECAP_MODEL }
+    private enum Step {
+        KEY, VERIFY, CATALOG_RETRY, PROBE, LOADING, PROVIDER, MODEL, RECAP_CHOICE, INSTRUCTION,
+        RECAP_PROFILE, RECAP_MODEL
+    }
 
     private static final class Flow {
         final String nonce = UUID.randomUUID().toString();
@@ -497,13 +500,14 @@ public class BotAiFlow {
         } finally {
             Arrays.fill(input, (byte) 0);
         }
+        discardPending(flow);
+        flow.pendingKey = sealed.clone();
         try {
             keyChecks.execute(() -> loadModels(owner, flow, provider, sealed));
             say(owner, "checking");
         } catch (RejectedExecutionException ex) {
             Arrays.fill(sealed, (byte) 0);
-            flow.step = Step.KEY;
-            say(owner, "busy");
+            showCatalogRetry(owner, flow, "busy");
         }
     }
 
@@ -553,7 +557,6 @@ public class BotAiFlow {
                         say(owner, "no_models");
                     } else {
                         flow.availableModels = models;
-                        flow.pendingKey = sealed.clone();
                         showModels(owner, flow, 0);
                     }
                 } finally {
@@ -607,7 +610,7 @@ public class BotAiFlow {
             flow.step = Step.VERIFY;
             say(owner, "checking");
         } catch (RejectedExecutionException ex) {
-            say(owner, "busy");
+            showProbeRetry(owner, flow, "busy");
         }
     }
 
@@ -620,9 +623,6 @@ public class BotAiFlow {
                     return;
                 }
                 key = vault.open(flow.pendingKey, binding(owner, flow));
-                if (validationAdmission == null) {
-                    discardPending(flow);
-                }
             } finally {
                 unlockOwner(owner, ownerLock0);
             }
@@ -641,7 +641,6 @@ public class BotAiFlow {
                             if (!isCurrent(owner, flow)) {
                                 return;
                             }
-                            discardPending(flow);
                         } finally {
                             unlockOwner(owner, ownerLock1);
                         }
@@ -660,9 +659,10 @@ public class BotAiFlow {
                 Arrays.fill(key, (byte) 0);
             }
         } catch (AiProviders.Failure ex) {
-            keyFailure(owner, flow, "error_" + ex.error().name().toLowerCase(java.util.Locale.ROOT));
+            probeFailure(owner, flow, "error_" + ex.error().name().toLowerCase(java.util.Locale.ROOT),
+                    ex.error() == AiProviders.Error.AUTH);
         } catch (RuntimeException ex) {
-            keyFailure(owner, flow, "unavailable");
+            probeFailure(owner, flow, "unavailable", false);
         }
     }
 
@@ -671,7 +671,7 @@ public class BotAiFlow {
         try {
             if (isCurrent(owner, flow)) {
                 flow.step = Step.PROBE;
-                say(owner, "busy");
+                showProbeRetry(owner, flow, "busy");
             }
         } finally {
             unlockOwner(owner, lock);
@@ -682,11 +682,62 @@ public class BotAiFlow {
         OwnerLock lock = lockOwner(owner);
         try {
             if (isCurrent(owner, flow)) {
-                say(owner, key);
-                beginKey(owner, flow.provider);
+                if ("error_auth".equals(key)) {
+                    say(owner, key);
+                    beginKey(owner, flow.provider, flow.expectedRevision);
+                } else {
+                    showCatalogRetry(owner, flow, key);
+                }
             }
         } finally {
             unlockOwner(owner, lock);
+        }
+    }
+
+    private void probeFailure(long owner, Flow flow, String key, boolean authorizationFailure) {
+        OwnerLock lock = lockOwner(owner);
+        try {
+            if (isCurrent(owner, flow)) {
+                if (authorizationFailure) {
+                    say(owner, key);
+                    beginKey(owner, flow.provider, flow.expectedRevision);
+                } else {
+                    showProbeRetry(owner, flow, key);
+                }
+            }
+        } finally {
+            unlockOwner(owner, lock);
+        }
+    }
+
+    private void showCatalogRetry(long owner, Flow flow, String messageKey) {
+        flow.step = Step.CATALOG_RETRY;
+        send(owner, label(owner, messageKey), List.of(
+                row(label(owner, "retry"), action(flow, "retrymodels", "")),
+                row(label(owner, "cancel_action"), "ai:cancelkey:" + flow.nonce)));
+    }
+
+    private void showProbeRetry(long owner, Flow flow, String messageKey) {
+        flow.step = Step.PROBE;
+        send(owner, label(owner, messageKey), List.of(
+                row(label(owner, "retry"), action(flow, "retryprobe", Integer.toString(flow.probeRevision))),
+                row(label(owner, "models"), action(flow, "backmodels", ""))));
+    }
+
+    private void retryModels(long owner, Flow flow) {
+        if (flow.pendingKey == null) {
+            clear(owner);
+            say(owner, "expired");
+            return;
+        }
+        flow.step = Step.VERIFY;
+        byte[] sealed = flow.pendingKey.clone();
+        try {
+            keyChecks.execute(() -> loadModels(owner, flow, flow.provider, sealed));
+            say(owner, "checking");
+        } catch (RejectedExecutionException ex) {
+            Arrays.fill(sealed, (byte) 0);
+            showCatalogRetry(owner, flow, "busy");
         }
     }
 
@@ -830,7 +881,8 @@ public class BotAiFlow {
             Map.entry("custom", Step.RECAP_CHOICE), Map.entry("pickrecap", Step.RECAP_CHOICE),
             Map.entry("pickprofile", Step.RECAP_PROFILE), Map.entry("resume", Step.RECAP_CHOICE),
             Map.entry("probe", Step.PROBE), Map.entry("oncemodels", Step.RECAP_CHOICE),
-            Map.entry("oncepage", Step.RECAP_MODEL), Map.entry("oncemodel", Step.RECAP_MODEL));
+            Map.entry("oncepage", Step.RECAP_MODEL), Map.entry("oncemodel", Step.RECAP_MODEL),
+            Map.entry("retrymodels", Step.CATALOG_RETRY), Map.entry("retryprobe", Step.PROBE));
     private static final int MODEL_PAGE_SIZE = 8;
 
     private void handleAction(long owner, Flow flow, String action, String argument, BotWorkAdmission admission) {
@@ -861,6 +913,14 @@ public class BotAiFlow {
                 showRecapChoice(owner, flow);
             }
             case "probe" -> {
+                if (Integer.toString(flow.probeRevision).equals(argument)) {
+                    dispatchProbe(owner, flow);
+                } else {
+                    say(owner, "expired");
+                }
+            }
+            case "retrymodels" -> retryModels(owner, flow);
+            case "retryprobe" -> {
                 if (Integer.toString(flow.probeRevision).equals(argument)) {
                     dispatchProbe(owner, flow);
                 } else {
