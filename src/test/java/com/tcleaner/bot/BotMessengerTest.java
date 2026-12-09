@@ -617,6 +617,15 @@ class BotMessengerTest {
     }
 
     @Test
+    void sensitiveDeliveryRequiresAnAcknowledgedTelegramMessage() throws TelegramApiException {
+        setupMessenger();
+        when(mockTelegramClient.execute(any(SendMessage.class)))
+                .thenReturn(null, new org.telegram.telegrambots.meta.api.objects.message.Message());
+        org.junit.jupiter.api.Assertions.assertFalse(botMessenger.sendSensitive(42L, "fixture", null));
+        org.junit.jupiter.api.Assertions.assertTrue(botMessenger.sendSensitive(42L, "fixture", null));
+    }
+
+    @Test
     @org.junit.jupiter.api.extension.ExtendWith(org.springframework.boot.test.system.OutputCaptureExtension.class)
     void aiMessagingAndAdminMenuDoNotLeakTelegramExceptions(org.springframework.boot.test.system.CapturedOutput output)
             throws TelegramApiException {

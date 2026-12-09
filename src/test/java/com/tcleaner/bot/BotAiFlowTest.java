@@ -197,6 +197,83 @@ class BotAiFlowTest {
     }
 
     @Test
+    void recapCancelButtonIgnoresStaleJobsAndCancelsOnlyTheCurrentJob() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var started = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT))).thenAnswer(call -> {
+            started.countDown();
+            assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+            return "Cancelled fixture answer";
+        });
+        try {
+            callback(OWNER, "ai:export:" + register(EXPORT));
+            callback(OWNER, lastButton("ai:summary:"));
+            assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+            String current = lastButton("ai:cancelrecap:");
+            callback(OWNER, "ai:cancelrecap:old-job");
+            assertThat(flow.canCancel(OWNER)).isTrue();
+            callback(OWNER, current);
+            assertThat(flow.canCancel(OWNER)).isFalse();
+            callback(OWNER, current);
+            release.countDown();
+            awaitAnalysisWorkers();
+            verify(messenger, never()).sendSensitive(OWNER, "Cancelled fixture answer", null);
+            verify(messenger, org.mockito.Mockito.times(2)).sendSensitive(eq(OWNER),
+                    org.mockito.ArgumentMatchers.startsWith("This action expired"), isNull());
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void deadlineCancelsTheProviderCallAndKeepsTheQuestionForRetry() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var started = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(adapter.generateRecap(any(), eq(MODEL), eq("Fixture question"), eq(EXPORT)))
+                .thenAnswer(call -> {
+                    started.countDown();
+                    release.await(5, TimeUnit.SECONDS);
+                    throw new java.util.concurrent.CancellationException();
+                })
+                .thenReturn("Recap after timeout");
+        try {
+            callback(OWNER, "ai:export:" + register(EXPORT));
+            callback(OWNER, lastButton("ai:custom:"));
+            assertThat(flow.message(message(OWNER, "Fixture question"))).isTrue();
+            assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+            var deadlines = (java.util.concurrent.ScheduledThreadPoolExecutor)
+                    org.springframework.test.util.ReflectionTestUtils.getField(flow, "deadlines");
+            java.util.Objects.requireNonNull(deadlines.getQueue().peek()).run();
+
+            verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                    org.mockito.ArgumentMatchers.startsWith("The two-minute analysis limit"), any(InlineKeyboardMarkup.class));
+            callback(OWNER, lastButton("ai:retry:"));
+            verify(messenger, timeout(2000)).sendSensitive(OWNER, "Recap after timeout", null);
+            verify(adapter, org.mockito.Mockito.times(2)).generateRecap(any(), eq(MODEL),
+                    eq("Fixture question"), eq(EXPORT));
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void nonRetryableRecapDoesNotRerunWhenUserTapsAnOldRetryAction() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT)))
+                .thenThrow(new AiProviders.Failure(AiProviders.Error.CONTEXT));
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:summary:"));
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("This export does not fit"), any(InlineKeyboardMarkup.class));
+        callback(OWNER, lastButton("ai:otherkey:").replace("otherkey", "retry"));
+        verify(messenger).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("This action expired"), isNull());
+        verify(adapter).generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT));
+    }
+
+    @Test
     void failedTelegramDeliveryOffersRetryInsteadOfFollowup() {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT))).thenReturn("Fixture answer");

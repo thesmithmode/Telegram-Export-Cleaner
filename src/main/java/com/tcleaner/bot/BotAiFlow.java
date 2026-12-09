@@ -1173,9 +1173,6 @@ public class BotAiFlow {
                 } finally {
                     reportRetry(owner, job, flow, "reconfigure");
                 }
-            } else if (ex.error() == AiProviders.Error.NETWORK || ex.error() == AiProviders.Error.TIMEOUT
-                    || ex.error() == AiProviders.Error.OVERLOAD || ex.error() == AiProviders.Error.RESPONSE) {
-                reportRetry(owner, job, flow, "error_" + ex.error().name().toLowerCase(java.util.Locale.ROOT));
             } else {
                 reportRetry(owner, job, flow, ex.error() == AiProviders.Error.CONTEXT ? "too_large"
                         : "error_" + ex.error().name().toLowerCase(java.util.Locale.ROOT));
