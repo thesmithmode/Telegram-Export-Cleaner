@@ -53,6 +53,13 @@ public class BotMessenger {
         RETRYABLE_FAILURE
     }
 
+    public enum SendOutcome {
+        DELIVERED,
+        RETRYABLE_FAILURE,
+        PERMANENT_FAILURE,
+        RECIPIENT_UNREACHABLE
+    }
+
     private static final Logger log = LoggerFactory.getLogger(BotMessenger.class);
     private static final Object[] TASK_MESSAGE_LOCKS = createTaskMessageLocks();
 
@@ -192,14 +199,35 @@ public class BotMessenger {
     }
 
     public boolean trySendWithKeyboard(long chatId, String text, InlineKeyboardMarkup keyboard) {
+        return trySendWithKeyboardOutcome(chatId, text, keyboard) == SendOutcome.DELIVERED;
+    }
+
+    public SendOutcome trySendWithKeyboardOutcome(long chatId, String text, InlineKeyboardMarkup keyboard) {
         SendMessage message = buildMessage(chatId, text).replyMarkup(keyboard).build();
-        Message sent = executeQuietly(message,
-                "trySend → fail, chat " + chatId, true);
-        if (sent != null) {
-            log.debug("trySend → ok, chat {}: {} символов", chatId, text.length());
-            return true;
+        try {
+            Message sent = telegramClient.execute(message);
+            if (sent != null) {
+                log.debug("trySend → ok, chat {}: {} символов", chatId, text.length());
+                return SendOutcome.DELIVERED;
+            }
+            log.error("Telegram вернул пустой ответ при отправке в чат {}", chatId);
+            return SendOutcome.RETRYABLE_FAILURE;
+        } catch (TelegramApiException e) {
+            if (e instanceof TelegramApiRequestException requestException) {
+                Integer status = requestException.getErrorCode();
+                if (Integer.valueOf(403).equals(status)) {
+                    log.warn("Telegram отклонил отправку в чат {} (получатель недоступен): {}",
+                            chatId, e.getMessage());
+                    return SendOutcome.RECIPIENT_UNREACHABLE;
+                }
+                if (status != null && status >= 400 && status < 500 && status != 429) {
+                    log.warn("Telegram отклонил отправку в чат {}: {}", chatId, e.getMessage());
+                    return SendOutcome.PERMANENT_FAILURE;
+                }
+            }
+            log.error("Не удалось отправить сообщение в чат {}: {}", chatId, e.getMessage());
+            return SendOutcome.RETRYABLE_FAILURE;
         }
-        return false;
     }
 
     public void sendWithKeyboard(long chatId, String text, InlineKeyboardMarkup keyboard) {

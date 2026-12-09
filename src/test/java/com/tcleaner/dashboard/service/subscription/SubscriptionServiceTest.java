@@ -265,6 +265,40 @@ class SubscriptionServiceTest {
         assertThat(updated.getConfirmSentAt()).isBetween(before, after);
     }
 
+    @Test
+    @DisplayName("markConfirmSentIfUnchanged: only starts deadline for the same unconfirmed request")
+    void markConfirmSentIfUnchangedUsesCompareAndSet() {
+        ChatSubscription subscription = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "18:00",
+                Instant.now().minusSeconds(3600));
+        Instant expectedLastConfirmAt = Instant.now().minusSeconds(10L * 24 * 60 * 60);
+        subscription.setLastConfirmAt(expectedLastConfirmAt);
+        subscriptionRepo.saveAndFlush(subscription);
+
+        assertThat(subscriptionService.markConfirmSentIfUnchanged(subscription.getId(), expectedLastConfirmAt)).isTrue();
+        assertThat(subscriptionRepo.findById(subscription.getId()).orElseThrow().getConfirmSentAt()).isNotNull();
+
+        subscriptionService.confirmReceived(subscription.getId());
+        assertThat(subscriptionService.markConfirmSentIfUnchanged(subscription.getId(), expectedLastConfirmAt)).isFalse();
+        assertThat(subscriptionRepo.findById(subscription.getId()).orElseThrow().getConfirmSentAt()).isNull();
+    }
+
+    @Test
+    @DisplayName("archiveUnreachableIfUnchanged: archives only the same active due request")
+    void archiveUnreachableIfUnchangedUsesCompareAndSet() {
+        ChatSubscription subscription = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "18:00",
+                Instant.now().minusSeconds(3600));
+        Instant expectedLastConfirmAt = Instant.now().minusSeconds(10L * 24 * 60 * 60);
+        subscription.setLastConfirmAt(expectedLastConfirmAt);
+        subscriptionRepo.saveAndFlush(subscription);
+
+        assertThat(subscriptionService.archiveUnreachableIfUnchanged(subscription.getId(), expectedLastConfirmAt))
+                .isTrue();
+        assertThat(subscriptionRepo.findById(subscription.getId()).orElseThrow().getStatus())
+                .isEqualTo(SubscriptionStatus.ARCHIVED);
+        assertThat(subscriptionService.archiveUnreachableIfUnchanged(subscription.getId(), expectedLastConfirmAt))
+                .isFalse();
+    }
+
     // ─── Happy path: confirmReceived ───────────────────────────────────────────
 
     @Test

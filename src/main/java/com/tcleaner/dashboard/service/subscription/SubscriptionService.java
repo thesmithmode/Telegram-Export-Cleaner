@@ -195,6 +195,18 @@ public class SubscriptionService {
         return mutate(id, s -> s.setConfirmSentAt(Instant.now()));
     }
 
+    /** Marks a delivered confirmation only if the owner has not confirmed or changed this row meanwhile. */
+    @Transactional
+    public boolean markConfirmSentIfUnchanged(long id, Instant expectedLastConfirmAt) {
+        return repository.markConfirmSentIfUnchanged(id, expectedLastConfirmAt, Instant.now()) == 1;
+    }
+
+    /** Archives a recipient rejected as unreachable only while its due confirmation state is unchanged. */
+    @Transactional
+    public boolean archiveUnreachableIfUnchanged(long id, Instant expectedLastConfirmAt) {
+        return repository.archiveUnreachableIfUnchanged(id, expectedLastConfirmAt, Instant.now()) == 1;
+    }
+
     @Transactional
     public ChatSubscription confirmReceived(long id) {
         return mutate(id, s -> {
