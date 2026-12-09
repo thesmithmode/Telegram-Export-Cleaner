@@ -74,6 +74,8 @@ class BotAiFlowTest {
         var users = mock(BotUserUpserter.class);
         when(users.getLanguage(anyLong())).thenReturn(Optional.of("en"));
         messenger = mock(BotMessenger.class);
+        when(messenger.sendSensitive(anyLong(), anyString(), any())).thenReturn(true);
+        when(messenger.deleteSensitiveMessage(anyLong(), anyInt())).thenReturn(true);
         when(messenger.askSensitiveReply(anyLong(), anyString())).thenReturn(99);
         var i18n = new BotI18n(new BotI18nConfig().botMessageSource());
         var providers = mock(AiProviders.class);
@@ -84,6 +86,8 @@ class BotAiFlowTest {
         when(providers.get("openai")).thenReturn(adapter);
         when(providers.adapters()).thenReturn(List.of(adapter));
         when(adapter.listTextModels(any(byte[].class))).thenReturn(List.of(MODEL));
+        when(adapter.listTextCatalog(any(byte[].class))).thenAnswer(call -> new AiProviders.CatalogResult(
+                adapter.listTextModels(call.getArgument(0)), AiProviders.CatalogState.AVAILABLE));
         when(providers.recapModel(any())).thenAnswer(call -> fixtureModel(call.getArgument(0)));
         validationAdmission = mock(AiValidationAdmission.class);
         when(validationAdmission.acquire(anyLong(), anyString())).thenReturn(new AiValidationAdmission.Decision(
@@ -105,7 +109,7 @@ class BotAiFlowTest {
         awaitModels();
         assertThat(vault.activeProfile(OWNER)).isEmpty();
         assertThat(controller.offer(new AiExportController.OfferRequest(OWNER, 10, 100))
-                .getStatusCode().value()).isEqualTo(404);
+                .getStatusCode().value()).isEqualTo(200);
         selectAndProbe(OWNER);
         verifySaved(OWNER);
         assertThat(vault.activeProfile(OTHER)).isEmpty();
@@ -171,6 +175,407 @@ class BotAiFlowTest {
     }
 
     @Test
+    void canRetryTheSameExportWithAnotherModelWithoutChangingDefault() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var alternate = new AiProviders.Model("alternate-fixture", 32_000, null, null);
+        when(adapter.listTextModels(any())).thenReturn(List.of(alternate));
+        when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT)))
+                .thenThrow(new AiProviders.Failure(AiProviders.Error.CONTEXT));
+        when(adapter.generateRecap(any(), eq(alternate), anyString(), eq(EXPORT))).thenReturn("Alternate result");
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:custom:"));
+        assertThat(flow.message(message(OWNER, "Same fixture question"))).isTrue();
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("This export does not fit"), any(InlineKeyboardMarkup.class));
+        callback(OWNER, lastButton("ai:recovermodel:"));
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq("Choose a model"), any(InlineKeyboardMarkup.class));
+        callback(OWNER, lastButton("ai:oncemodel:"));
+        callback(OWNER, lastButton("ai:resume:"));
+        verify(messenger, timeout(2000)).sendSensitive(OWNER, "Alternate result", null);
+        verify(adapter).generateRecap(any(), eq(alternate), eq("Same fixture question"), eq(EXPORT));
+        assertThat(vault.activeProfile(OWNER).orElseThrow().modelId()).isEqualTo(MODEL.id());
+    }
+
+    @Test
+    void oneOffModelCatalogPaginatesAndDoesNotChangeTheDefault() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        List<AiProviders.Model> models = java.util.stream.IntStream.range(0, 9)
+                .mapToObj(index -> new AiProviders.Model("fixture-" + index, 30_000, java.math.BigDecimal.ZERO, null))
+                .toList();
+        when(adapter.listTextModels(any())).thenReturn(models);
+        when(adapter.generateRecap(any(), eq(models.getLast()), anyString(), eq(EXPORT))).thenReturn("Recap");
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:pickrecap:"));
+        callback(OWNER, lastButton("ai:pickprofile:"));
+        callback(OWNER, lastButton("ai:oncemodels:"));
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq("Choose a model"), any(InlineKeyboardMarkup.class));
+        callback(OWNER, lastButton("ai:oncepage:"));
+        assertThat(lastMarkup().getKeyboard().stream().flatMap(List::stream)
+                .map(button -> button.getText())).contains("fixture-8");
+        callback(OWNER, lastButton("ai:oncemodel:"));
+        callback(OWNER, lastButton("ai:summary:"));
+        verify(messenger, timeout(2000)).sendSensitive(OWNER, "Recap", null);
+        assertThat(vault.activeProfile(OWNER).orElseThrow().modelId()).isEqualTo(MODEL.id());
+    }
+
+    @Test
+    void revokedCredentialCannotBeUsedToBrowseOneOffModels() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:pickrecap:"));
+        callback(OWNER, lastButton("ai:pickprofile:"));
+        vault.revokeVerification(OWNER, vault.activeProfile(OWNER).orElseThrow().credential());
+        callback(OWNER, lastButton("ai:oncemodels:"));
+        verify(messenger).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("This action expired"), isNull());
+        verify(adapter, never()).listTextCatalog(any());
+    }
+
+    @Test
+    void recapCancelButtonIgnoresStaleJobsAndCancelsOnlyTheCurrentJob() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var started = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT))).thenAnswer(call -> {
+            started.countDown();
+            assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+            return "Cancelled fixture answer";
+        });
+        try {
+            callback(OWNER, "ai:export:" + register(EXPORT));
+            callback(OWNER, lastButton("ai:summary:"));
+            assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+            String current = lastButton("ai:cancelrecap:");
+            callback(OWNER, "ai:cancelrecap:old-job");
+            assertThat(flow.canCancel(OWNER)).isTrue();
+            callback(OWNER, current);
+            assertThat(flow.canCancel(OWNER)).isFalse();
+            callback(OWNER, current);
+            release.countDown();
+            awaitAnalysisWorkers();
+            verify(messenger, never()).sendSensitive(OWNER, "Cancelled fixture answer", null);
+            verify(messenger, org.mockito.Mockito.times(2)).sendSensitive(eq(OWNER),
+                    org.mockito.ArgumentMatchers.startsWith("This action expired"), isNull());
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void deadlineCancelsTheProviderCallAndKeepsTheQuestionForRetry() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var started = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(adapter.generateRecap(any(), eq(MODEL), eq("Fixture question"), eq(EXPORT)))
+                .thenAnswer(call -> {
+                    started.countDown();
+                    release.await(5, TimeUnit.SECONDS);
+                    throw new java.util.concurrent.CancellationException();
+                })
+                .thenReturn("Recap after timeout");
+        try {
+            callback(OWNER, "ai:export:" + register(EXPORT));
+            callback(OWNER, lastButton("ai:custom:"));
+            assertThat(flow.message(message(OWNER, "Fixture question"))).isTrue();
+            assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+            var deadlines = (java.util.concurrent.ScheduledThreadPoolExecutor)
+                    org.springframework.test.util.ReflectionTestUtils.getField(flow, "deadlines");
+            java.util.Objects.requireNonNull(deadlines.getQueue().peek()).run();
+
+            verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                    org.mockito.ArgumentMatchers.startsWith("The two-minute analysis limit"), any(InlineKeyboardMarkup.class));
+            callback(OWNER, lastButton("ai:retry:"));
+            verify(messenger, timeout(2000)).sendSensitive(OWNER, "Recap after timeout", null);
+            verify(adapter, org.mockito.Mockito.times(2)).generateRecap(any(), eq(MODEL),
+                    eq("Fixture question"), eq(EXPORT));
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void cancelOfPendingDurableRetryIsNotDroppedByOrdinaryFloodGate() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String id = vault.rememberRecap(OWNER, register(EXPORT), vault.activeProfile(OWNER).orElseThrow().credential(),
+                "Saved question", true, MODEL);
+        var held = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var cancelled = new CountDownLatch(1);
+        var security = mock(BotSecurityGate.class);
+        when(security.isFlooded(OWNER)).thenReturn(true);
+        var handler = mock(ExportBotCommandHandler.class);
+        when(handler.cancelCurrentExport(OWNER)).thenAnswer(call -> {
+            cancelled.countDown();
+            return null;
+        });
+        org.mockito.Mockito.doAnswer(call -> {
+            held.countDown();
+            assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+            return null;
+        }).when(messenger).answerCallback("hold durable retry");
+        var bot = pollingBot(security, handler);
+        try {
+            bot.consume(List.of(pollingCallback(OWNER, "hold durable retry", "ai:large"),
+                    pollingCallback(OWNER, "retry", "ai:retry:" + id)));
+            assertThat(held.await(5, TimeUnit.SECONDS)).isTrue();
+            bot.consume(List.of(pollingMessage(OWNER, "/cancel")));
+            assertThat(cancelled.await(5, TimeUnit.SECONDS)).isTrue();
+            release.countDown();
+            verify(messenger, timeout(2000)).answerCallback("retry");
+            verify(adapter, org.mockito.Mockito.after(200).never()).generateRecap(any(), any(), anyString(), anyString());
+        } finally {
+            release.countDown();
+            bot.shutdownUpdates();
+        }
+    }
+
+    @Test
+    void nonRetryableRecapDoesNotRerunWhenUserTapsAnOldRetryAction() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT)))
+                .thenThrow(new AiProviders.Failure(AiProviders.Error.CONTEXT));
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:summary:"));
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("This export does not fit"), any(InlineKeyboardMarkup.class));
+        callback(OWNER, lastButton("ai:otherkey:").replace("otherkey", "retry"));
+        verify(messenger).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("This action expired"), isNull());
+        verify(adapter).generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT));
+    }
+
+    @Test
+    void failedTelegramDeliveryOffersRetryInsteadOfFollowup() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT))).thenReturn("Fixture answer");
+        when(messenger.sendSensitive(OWNER, "Fixture answer", null)).thenReturn(false);
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:summary:"));
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.contains("AI analysis or this export is unavailable"), any(InlineKeyboardMarkup.class));
+        assertThat(lastButton("ai:retry:")).startsWith("ai:retry:");
+        verify(messenger, never()).sendSensitive(eq(OWNER), eq("Continue with this export"), any());
+    }
+
+    @Test
+    void shorterExportPreservesSourceAndResumesOriginalQuestion() {
+        var sources = mock(com.tcleaner.ai.AiShorterExportService.class);
+        var producer = mock(ExportJobProducer.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "exportSources", sources);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "exportJobs", producer);
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String id = register(EXPORT);
+        var source = new com.tcleaner.ai.AiShorterExportService.Metadata("@fixture_channel", 7, 0, 0, "30d",
+                "2026-01-01T00:00:00Z", "2026-01-31T00:00:00Z", "include", "exclude", true, null);
+        when(sources.lookup(OWNER, id)).thenReturn(Optional.of(source));
+        when(adapter.generateRecap(any(), eq(MODEL), eq("Fixture question"), eq(EXPORT)))
+                .thenThrow(new AiProviders.Failure(AiProviders.Error.CONTEXT));
+        callback(OWNER, "ai:export:" + id);
+        callback(OWNER, lastButton("ai:custom:"));
+        assertThat(flow.message(message(OWNER, "Fixture question"))).isTrue();
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("This export does not fit"), any(InlineKeyboardMarkup.class));
+        String smaller = lastButton("ai:smaller:");
+        String recovery = smaller.split(":")[2];
+        callback(OTHER, smaller);
+        verify(producer, never()).enqueueShorter(anyLong(), anyLong(), any());
+        callback(OWNER, smaller);
+        assertThat(lastButton(smaller + ":7d")).isEqualTo(smaller + ":7d");
+        callback(OWNER, smaller + ":30d");
+        verify(producer, never()).enqueueShorter(anyLong(), anyLong(), any());
+        var next = new com.tcleaner.ai.AiShorterExportService.Metadata("@fixture_channel", 7, 0, 0, "7d",
+                "2026-01-24T00:00:00", "2026-01-31T00:00:00", "include", "exclude", true, recovery);
+        when(producer.enqueueShorter(OWNER, OWNER, next)).thenReturn("synthetic_job");
+        when(messenger.sendWithKeyboardGetId(eq(OWNER), anyString(), any())).thenReturn(51);
+        when(producer.storeQueueMsgId("synthetic_job", OWNER, 51)).thenReturn(true);
+        callback(OWNER, smaller + ":7d");
+        verify(producer).enqueueShorter(OWNER, OWNER, next);
+        verify(producer).storeQueueMsgId("synthetic_job", OWNER, 51);
+        verify(messenger).sendWithKeyboardGetId(eq(OWNER), anyString(), org.mockito.ArgumentMatchers.argThat(keyboard ->
+                keyboard.getKeyboard().getFirst().getFirst().getCallbackData().equals("cancel_export:synthetic_job")));
+        String shortExport = register("Short fixture");
+        when(sources.lookup(OWNER, shortExport)).thenReturn(Optional.of(next));
+        when(adapter.generateRecap(any(), eq(MODEL), eq("Fixture question"), eq("Short fixture")))
+                .thenReturn("Expected fixture answer");
+        callback(OWNER, "ai:export:" + shortExport);
+        callback(OWNER, lastButton("ai:resume:"));
+        verify(messenger, timeout(2000)).sendSensitive(OWNER, "Expected fixture answer", null);
+    }
+
+    @Test
+    void cancelKeyButtonOnlyCancelsItsOwnPrompt() {
+        beginSetup(OWNER);
+        String old = lastButton("ai:cancelkey:");
+        beginSetup(OWNER);
+        String current = lastButton("ai:cancelkey:");
+        callback(OTHER, current);
+        callback(OWNER, old);
+        callback(OWNER, current);
+        assertThat(flow.message(message(OWNER, FAKE))).isTrue();
+        verify(adapter, never()).listTextCatalog(any());
+        verify(adapter, never()).listTextModels(any());
+        assertThat(vault.credentials(OWNER)).isEmpty();
+    }
+
+    @Test
+    void shorterExportAcceptsDateOnlySourceBounds() {
+        var sources = mock(com.tcleaner.ai.AiShorterExportService.class);
+        var producer = mock(ExportJobProducer.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "exportSources", sources);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "exportJobs", producer);
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String id = register(EXPORT);
+        var source = new com.tcleaner.ai.AiShorterExportService.Metadata("@fixture_channel", 7, 0, 0, null,
+                "2026-01-01", "2026-01-31", null, null, true, null);
+        when(sources.lookup(OWNER, id)).thenReturn(Optional.of(source));
+        when(adapter.generateRecap(any(), eq(MODEL), eq("Fixture question"), eq(EXPORT)))
+                .thenThrow(new AiProviders.Failure(AiProviders.Error.CONTEXT));
+
+        callback(OWNER, "ai:export:" + id);
+        callback(OWNER, lastButton("ai:custom:"));
+        assertThat(flow.message(message(OWNER, "Fixture question"))).isTrue();
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("This export does not fit"), any(InlineKeyboardMarkup.class));
+        String smaller = lastButton("ai:smaller:");
+        callback(OWNER, smaller);
+        var expected = new com.tcleaner.ai.AiShorterExportService.Metadata("@fixture_channel", 7, 0, 0, "7d",
+                "2026-01-24T23:59:59", "2026-01-31T23:59:59", null, null, true, smaller.split(":")[2]);
+        when(producer.enqueueShorter(OWNER, OWNER, expected)).thenReturn("synthetic_job");
+
+        callback(OWNER, smaller + ":7d");
+
+        verify(producer).enqueueShorter(OWNER, OWNER, expected);
+    }
+
+    @Test
+    void allHistoryCanBeShortenedAndFailedQueueReferenceIsFinalized() {
+        var sources = mock(com.tcleaner.ai.AiShorterExportService.class);
+        var producer = mock(ExportJobProducer.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "exportSources", sources);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "exportJobs", producer);
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String id = register(EXPORT);
+        when(sources.lookup(OWNER, id)).thenReturn(Optional.of(
+                new com.tcleaner.ai.AiShorterExportService.Metadata(-123L, null, null, null,
+                        null, null, null, null, null, false, null)));
+        when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT)))
+                .thenThrow(new AiProviders.Failure(AiProviders.Error.CONTEXT));
+        when(producer.enqueueShorter(eq(OWNER), eq(OWNER), any())).thenReturn("failed_ref_fixture");
+        when(messenger.sendWithKeyboardGetId(eq(OWNER), anyString(), any())).thenReturn(51);
+
+        callback(OWNER, "ai:export:" + id);
+        callback(OWNER, lastButton("ai:summary:"));
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("This export does not fit"), any(InlineKeyboardMarkup.class));
+        String smaller = lastButton("ai:smaller:");
+        callback(OWNER, smaller);
+        callback(OWNER, lastButton(smaller + ":30d"));
+
+        var metadata = org.mockito.ArgumentCaptor.forClass(com.tcleaner.ai.AiShorterExportService.Metadata.class);
+        verify(producer).enqueueShorter(eq(OWNER), eq(OWNER), metadata.capture());
+        var bounds = metadata.getValue();
+        assertThat(java.time.Duration.between(java.time.LocalDateTime.parse(bounds.fromDate()),
+                java.time.LocalDateTime.parse(bounds.toDate()))).isEqualTo(java.time.Duration.ofDays(30));
+        verify(producer).markQueueMessageRefFinal("failed_ref_fixture", true);
+    }
+
+    @Test
+    void shortenedWindowUsesExactDurationAndFormatsOffsetsAsUtcSeconds() {
+        var sources = mock(com.tcleaner.ai.AiShorterExportService.class);
+        var producer = mock(ExportJobProducer.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "exportSources", sources);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "exportJobs", producer);
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String id = register(EXPORT);
+        when(sources.lookup(OWNER, id)).thenReturn(Optional.of(
+                new com.tcleaner.ai.AiShorterExportService.Metadata(-123L, null, 50, 20, null,
+                        "2026-01-30T00:00:00", "2026-01-31T03:00:00.500+02:00", null, null, false, null)));
+        when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT)))
+                .thenThrow(new AiProviders.Failure(AiProviders.Error.CONTEXT));
+
+        callback(OWNER, "ai:export:" + id);
+        callback(OWNER, lastButton("ai:summary:"));
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("This export does not fit"), any(InlineKeyboardMarkup.class));
+        String smaller = lastButton("ai:smaller:");
+        callback(OWNER, smaller);
+        assertThat(lastButton(smaller + ":24h")).isEqualTo(smaller + ":24h");
+        callback(OWNER, smaller + ":24h");
+        verify(producer).enqueueShorter(OWNER, OWNER, new com.tcleaner.ai.AiShorterExportService.Metadata(
+                -123L, null, 50, 20, "24h", "2026-01-30T01:00:00", "2026-01-31T01:00:00",
+                null, null, false, smaller.split(":")[2]));
+    }
+
+    @Test
+    void invalidShorterExportDateMetadataOmitsShorterAction() {
+        var sources = mock(com.tcleaner.ai.AiShorterExportService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "exportSources", sources);
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String id = register(EXPORT);
+        var source = new com.tcleaner.ai.AiShorterExportService.Metadata("@fixture_channel", 7, 0, 0, null,
+                "not-a-date", "also-not-a-date", null, null, true, null);
+        when(sources.lookup(OWNER, id)).thenReturn(Optional.of(source));
+        when(adapter.generateRecap(any(), eq(MODEL), eq("Fixture question"), eq(EXPORT)))
+                .thenThrow(new AiProviders.Failure(AiProviders.Error.CONTEXT));
+
+        callback(OWNER, "ai:export:" + id);
+        callback(OWNER, lastButton("ai:custom:"));
+        assertThat(flow.message(message(OWNER, "Fixture question"))).isTrue();
+
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("This export does not fit"), any(InlineKeyboardMarkup.class));
+        assertThat(lastMarkup().getKeyboard().stream().flatMap(List::stream)
+                .map(button -> button.getCallbackData()).filter(java.util.Objects::nonNull)
+                .noneMatch(data -> data.startsWith("ai:smaller:"))).isTrue();
+    }
+
+    @Test
+    void canChooseDefaultWithButtonsWithoutAnotherProbe() {
+        var registry = (AiProviders) org.springframework.test.util.ReflectionTestUtils.getField(flow, "providers");
+        when(registry.get("minimax")).thenReturn(adapter);
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        vault.saveProfile(OWNER, "minimax", bytes(REPLACEMENT), MODEL);
+        callback(OWNER, "ai:keys");
+        String choose = lastButton("ai:default:minimax:");
+        callback(OTHER, choose);
+        assertThat(vault.activeProfile(OWNER).orElseThrow().credential().provider()).isEqualTo("openai");
+        callback(OWNER, choose);
+        assertThat(vault.activeProfile(OWNER).orElseThrow().credential().provider()).isEqualTo("minimax");
+        String stale = lastButton("ai:default:openai:");
+        vault.saveProfile(OWNER, "openai", bytes(REPLACEMENT), MODEL);
+        callback(OWNER, stale);
+        assertThat(vault.activeProfile(OWNER).orElseThrow().credential().provider()).isEqualTo("minimax");
+        verify(adapter, never()).probeRecap(any(), any());
+    }
+
+    @Test
+    void followUpUsesTheSameExportEvenAfterOpeningSettings() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn("First answer", "Follow-up answer");
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:summary:"));
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq("Continue with this export"), any(InlineKeyboardMarkup.class));
+        String follow = lastButton("ai:another:");
+        callback(OWNER, "ai:keys");
+        callback(OWNER, follow);
+        assertThat(flow.message(message(OWNER, "Second fixture question"))).isTrue();
+        verify(messenger, timeout(2000)).sendSensitive(OWNER, "Follow-up answer", null);
+        verify(adapter).generateRecap(any(), any(), eq("Second fixture question"), eq(EXPORT));
+    }
+
+    @Test
+    void failedSecretMessageDeletionNeverValidatesOrSavesTheKey() {
+        when(messenger.deleteSensitiveMessage(eq(OWNER), eq(10))).thenReturn(false);
+        beginSetup(OWNER);
+        assertThat(flow.message(message(OWNER, FAKE))).isTrue();
+        verify(messenger).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("I could not delete the key message"), any(InlineKeyboardMarkup.class));
+        verify(adapter, never()).listTextCatalog(any());
+        verify(adapter, never()).listTextModels(any());
+        assertThat(vault.credentials(OWNER)).isEmpty();
+    }
+
+    @Test
     void failedCustomReplyDeliveryKeepsTheOriginalChoiceCardUsable() {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         when(messenger.askSensitiveReply(eq(OWNER), anyString())).thenReturn(0, 99);
@@ -208,7 +613,7 @@ class BotAiFlowTest {
     }
 
     @Test
-    void failureDoesNotReplaceNewerRecapSelection() throws Exception {
+    void failureOffersRecoveryWithoutReplacingNewerRecapSelection() throws Exception {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         var started = new CountDownLatch(1);
         var finish = new CountDownLatch(1);
@@ -226,8 +631,8 @@ class BotAiFlowTest {
             finish.countDown();
         }
         verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
-                org.mockito.ArgumentMatchers.startsWith("Could not complete the provider request"), isNull());
-        assertThatThrownBy(() -> lastButton("ai:retry:")).isInstanceOf(java.util.NoSuchElementException.class);
+                org.mockito.ArgumentMatchers.startsWith("Could not complete the provider request"), any(InlineKeyboardMarkup.class));
+        assertThat(lastButton("ai:retry:")).startsWith("ai:retry:");
         callback(OWNER, lastButton("ai:custom:"));
         verify(messenger).askSensitiveReply(eq(OWNER), anyString());
     }
@@ -241,7 +646,7 @@ class BotAiFlowTest {
         callback(OWNER, "ai:export:" + register(EXPORT));
         callback(OWNER, lastButton("ai:summary:"));
         verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
-                org.mockito.ArgumentMatchers.startsWith("The provider blocked this request"), isNull());
+                org.mockito.ArgumentMatchers.startsWith("The provider blocked this request"), any(InlineKeyboardMarkup.class));
         assertThat(vault.activeProfile(OWNER)).isPresent();
 
         awaitAnalysisWorkers();
@@ -251,7 +656,7 @@ class BotAiFlowTest {
     }
 
     @Test
-    void emptyProviderResponseOffersManualRetryButCancelledButtonDoesNotSend() {
+    void emptyProviderResponseOffersRecoveryIndependentOfInteractiveFlow() {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT)))
                 .thenThrow(new AiProviders.Failure(AiProviders.Error.RESPONSE));
@@ -261,8 +666,8 @@ class BotAiFlowTest {
                 org.mockito.ArgumentMatchers.startsWith("The provider returned"), any(InlineKeyboardMarkup.class));
         String retry = lastButton("ai:retry:");
         flow.invalidateCurrentFlow(OWNER);
-        callback(OWNER, retry);
-        assertThat(flow.clearCancelledFlow(OWNER)).isTrue();
+        assertThat(flow.clearCancelledFlow(OWNER)).isFalse();
+        callback(OTHER, retry);
         verify(adapter).generateRecap(any(), any(), anyString(), eq(EXPORT));
     }
 
@@ -281,8 +686,8 @@ class BotAiFlowTest {
         var other = new AiProviders.Model("another-fixture", 28_000, null, null);
         vault.saveProfile(OWNER, "openai", bytes(REPLACEMENT), other);
         callback(OWNER, retry);
-        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith("This action expired"),
-                isNull());
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith("Different key or model"),
+                any(InlineKeyboardMarkup.class));
         verify(adapter).generateRecap(any(), any(), anyString(), eq(EXPORT));
     }
 
@@ -290,7 +695,7 @@ class BotAiFlowTest {
     void invalidReplacementLeavesOldKeyAndDeleteRevokesIt(CapturedOutput output) {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         when(adapter.listTextModels(any())).thenThrow(new AiProviders.Failure(AiProviders.Error.AUTH));
-        callback(OWNER, "ai:replace:openai");
+        callback(OWNER, replaceAction(OWNER, "openai"));
         flow.message(message(OWNER, REPLACEMENT));
         verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
                 org.mockito.ArgumentMatchers.startsWith("The provider refused"), isNull());
@@ -301,6 +706,111 @@ class BotAiFlowTest {
         callback(OWNER, "ai:remove:openai:" + old.revision());
         assertThatThrownBy(() -> vault.openKey(OWNER, old)).isInstanceOf(AiVault.Unavailable.class);
         assertThat(output.getAll()).doesNotContain(FAKE, REPLACEMENT);
+    }
+
+    @Test
+    void transientCatalogFailureRetriesTheSealedCandidateWithoutAnotherKeyMessage() {
+        var calls = new AtomicInteger();
+        org.mockito.Mockito.doAnswer(call -> {
+            if (calls.getAndIncrement() == 0) {
+                throw new AiProviders.Failure(AiProviders.Error.NETWORK);
+            }
+            return new AiProviders.CatalogResult(List.of(MODEL), AiProviders.CatalogState.AVAILABLE);
+        }).when(adapter).listTextCatalog(any(byte[].class));
+
+        beginSetup(OWNER);
+        assertThat(flow.message(message(OWNER, FAKE))).isTrue();
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("Could not complete the provider request"),
+                any(InlineKeyboardMarkup.class));
+        String retry = lastButton("ai:retrymodels:");
+        verify(messenger, org.mockito.Mockito.times(1)).askSensitiveReply(eq(OWNER), anyString());
+
+        callback(OWNER, retry);
+        callback(OWNER, retry);
+        awaitModels();
+        assertThat(calls.get()).isEqualTo(2);
+        selectAndProbe(OWNER);
+        verifySaved(OWNER);
+        assertThat(vault.openKey(OWNER, vault.credentials(OWNER).getFirst())).isEqualTo(bytes(FAKE));
+        verify(messenger, org.mockito.Mockito.times(1)).askSensitiveReply(eq(OWNER), anyString());
+    }
+
+    @Test
+    void replacementProbeFailureOffersRetryAndKeepsTheOldCredentialUntilSuccess() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var original = vault.activeProfile(OWNER).orElseThrow();
+        org.mockito.Mockito.doThrow(new AiProviders.Failure(AiProviders.Error.NETWORK)).doNothing()
+                .when(adapter).probeRecap(any(), eq(MODEL));
+
+        callback(OWNER, replaceAction(OWNER, "openai"));
+        flow.message(message(OWNER, REPLACEMENT));
+        awaitModels();
+        callback(OWNER, lastButton("ai:model:"));
+        callback(OWNER, lastButton("ai:probe:"));
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("Could not complete the provider request"),
+                any(InlineKeyboardMarkup.class));
+        String retry = lastButton("ai:retryprobe:");
+        assertThat(vault.activeProfile(OWNER)).contains(original);
+        assertThat(vault.openKey(OWNER, original.credential())).isEqualTo(bytes(FAKE));
+
+        callback(OWNER, retry);
+        callback(OWNER, retry);
+        verifySaved(OWNER);
+        var saved = vault.activeProfile(OWNER).orElseThrow();
+        assertThat(saved.credential().revision()).isNotEqualTo(original.credential().revision());
+        assertThat(vault.openKey(OWNER, saved.credential())).isEqualTo(bytes(REPLACEMENT));
+        verify(adapter, org.mockito.Mockito.times(2)).probeRecap(any(), eq(MODEL));
+    }
+
+    @Test
+    void authorizationRepromptRetainsOriginalReplacementRevision() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String originalRevision = vault.credentials(OWNER).getFirst().revision();
+        org.mockito.Mockito.doThrow(new AiProviders.Failure(AiProviders.Error.AUTH))
+                .doReturn(new AiProviders.CatalogResult(List.of(MODEL), AiProviders.CatalogState.AVAILABLE))
+                .when(adapter).listTextCatalog(any(byte[].class));
+
+        callback(OWNER, replaceAction(OWNER, "openai"));
+        flow.message(message(OWNER, REPLACEMENT));
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("The provider refused this key"), isNull());
+
+        vault.saveProfile(OWNER, "openai", bytes("sk-proj-concurrent_new_key_5678"), MODEL);
+        String concurrentRevision = vault.credentials(OWNER).getFirst().revision();
+        assertThat(concurrentRevision).isNotEqualTo(originalRevision);
+        flow.message(message(OWNER, REPLACEMENT));
+        awaitModels();
+        selectAndProbe(OWNER);
+
+        assertThat(vault.credentials(OWNER).getFirst().revision()).isEqualTo(concurrentRevision);
+        assertThat(vault.openKey(OWNER, vault.credentials(OWNER).getFirst()))
+                .isEqualTo(bytes("sk-proj-concurrent_new_key_5678"));
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("This action expired"), isNull());
+    }
+
+    @Test
+    void deletingTheDefaultDoesNotSilentlySelectAnotherCredential() {
+        var registry = (AiProviders) org.springframework.test.util.ReflectionTestUtils.getField(flow, "providers");
+        when(registry.get("minimax")).thenReturn(adapter);
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        vault.saveProfile(OWNER, "minimax", bytes(REPLACEMENT), MODEL);
+        var profiles = vault.profiles(OWNER);
+        var openai = profiles.stream().filter(p -> p.credential().provider().equals("openai"))
+                .findFirst().orElseThrow();
+        var minimax = profiles.stream().filter(p -> p.credential().provider().equals("minimax"))
+                .findFirst().orElseThrow();
+        assertThat(vault.activeProfile(OWNER).orElseThrow().credential()).isEqualTo(openai.credential());
+
+        callback(OWNER, "ai:remove:openai:" + openai.credential().revision());
+
+        assertThat(vault.activeProfile(OWNER)).isEmpty();
+        assertThat(lastButton("ai:default:minimax:")).isEqualTo(
+                "ai:default:minimax:" + minimax.credential().revision());
+        callback(OWNER, lastButton("ai:default:minimax:"));
+        assertThat(vault.activeProfile(OWNER).orElseThrow().credential()).isEqualTo(minimax.credential());
     }
 
     @Test
@@ -666,27 +1176,25 @@ class BotAiFlowTest {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.EnumSource(value = AiProviders.Error.class, names = {"QUOTA", "NETWORK"})
-    void selectedModelRequiresProbeAndFailedReplacementPreservesActiveRevision(AiProviders.Error failure) {
+    void selectedModelRetryPreservesActiveRevisionAfterFailedProbe(AiProviders.Error failure) {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         var original = vault.activeProfile(OWNER).orElseThrow();
         org.mockito.Mockito.doThrow(new AiProviders.Failure(failure)).doNothing()
                 .when(adapter).probeRecap(any(), eq(MODEL));
-        callback(OWNER, "ai:replace:openai");
+        callback(OWNER, replaceAction(OWNER, "openai"));
         flow.message(message(OWNER, REPLACEMENT));
         awaitModels();
         assertThat(vault.activeProfile(OWNER)).contains(original);
         selectAndProbe(OWNER);
         verify(adapter, timeout(2000)).probeRecap(any(), eq(MODEL));
-        verify(messenger, timeout(2000).times(2)).askSensitiveReply(eq(OWNER), anyString());
         assertThat(vault.activeProfile(OWNER)).contains(original);
-
-        flow.message(message(OWNER, REPLACEMENT));
-        verify(messenger, timeout(2000).times(2)).sendSensitive(eq(OWNER),
-                eq("Choose a model"), any(InlineKeyboardMarkup.class));
-        selectAndProbe(OWNER);
+        callback(OWNER, lastButton("ai:retryprobe:"));
         verifySaved(OWNER);
         assertThat(vault.activeProfile(OWNER).orElseThrow().credential().revision())
                 .isNotEqualTo(original.credential().revision());
+        assertThat(vault.openKey(OWNER, vault.activeProfile(OWNER).orElseThrow().credential()))
+                .isEqualTo(bytes(REPLACEMENT));
+        verify(messenger, timeout(2000).times(1)).askSensitiveReply(eq(OWNER), anyString());
     }
 
     @Test
@@ -928,13 +1436,15 @@ class BotAiFlowTest {
     void setupEnablesCustomQuestionFromExport() {
         String export = register(EXPORT);
         callback(OWNER, "ai:export:" + export);
-        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith("The key or model"), isNull());
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith("The key or model"), any(InlineKeyboardMarkup.class));
         beginSetup(OWNER);
         flow.message(message(OWNER, FAKE));
         awaitModels();
         selectAndProbe(OWNER);
-        verifySaved(OWNER);
-        callback(OWNER, "ai:export:" + export);
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("API key saved"), any(InlineKeyboardMarkup.class));
+        assertThat(lastButton("ai:export:")).isEqualTo("ai:export:" + export);
+        callback(OWNER, lastButton("ai:export:"));
         when(adapter.generateRecap(any(), eq(MODEL), eq("Extract the key decisions."), eq(EXPORT)))
                 .thenReturn("Decision");
         callback(OWNER, lastButton("ai:custom:"));
@@ -963,8 +1473,8 @@ class BotAiFlowTest {
 
     @Test
     void selectingProviderUsesOnlyItsCredentialAndShowsSafeProviderError() {
-        vault.saveProfile(OWNER, "minimax", bytes(REPLACEMENT), MODEL);
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        vault.saveProfile(OWNER, "minimax", bytes(REPLACEMENT), MODEL);
         when(adapter.generateRecap(any(), any(), anyString(), anyString())).thenAnswer(call -> {
             assertThat((byte[]) call.getArgument(0)).isEqualTo(bytes(FAKE));
             throw new AiProviders.Failure(AiProviders.Error.AUTH);
@@ -973,10 +1483,10 @@ class BotAiFlowTest {
         callback(OWNER, "ai:export:" + export);
         callback(OWNER, lastButton("ai:summary:"));
         verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
-                org.mockito.ArgumentMatchers.startsWith("The key or model"), isNull());
+                org.mockito.ArgumentMatchers.startsWith("The key or model"), any(InlineKeyboardMarkup.class));
         assertThat(vault.activeProfile(OWNER)).isEmpty();
         assertThat(controller.offer(new AiExportController.OfferRequest(OWNER, 10, 100))
-                .getStatusCode().value()).isEqualTo(404);
+                .getStatusCode().value()).isEqualTo(200);
     }
 
     @Test
@@ -998,29 +1508,15 @@ class BotAiFlowTest {
     }
 
     @Test
-    void configuredKeySetupOpensPrivateMiniAppInsteadOfRequestingAKeyInTelegram() {
-        flow.shutdown();
-        String url = "https://test.example.com/dashboard/mini-app/ai-settings";
-        flow = new BotAiFlow(vault, mock(AiProviders.class), messenger,
-                new BotI18n(new BotI18nConfig().botMessageSource()),
-                mock(BotUserUpserter.class), validationAdmission, url);
-
-        String revision = "123e4567-e89b-12d3-a456-426614174000";
-        callback(OWNER, "ai:add");
-        callback(OWNER, "ai:replace:openai");
-        callback(OWNER, "ai:configure:openai:" + revision);
-
-        var keyboard = org.mockito.ArgumentCaptor.forClass(
-                org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup.class);
-        verify(messenger, org.mockito.Mockito.times(3))
-                .sendSensitive(eq(OWNER), anyString(), keyboard.capture());
-        assertThat(keyboard.getAllValues()).hasSize(3).allSatisfy(markup -> {
-            var button = markup.getKeyboard().getFirst().getFirst();
-            assertThat(button.getWebApp().getUrl()).isEqualTo(url);
-            assertThat(button.getCallbackData()).isNull();
-        });
-        assertThat(flow.isInteractive(OWNER)).isFalse();
-        verify(messenger, never()).askSensitiveReply(anyLong(), anyString());
+    void keyIntakeUsesOneReplyAndDeletesThePromptAndKeyMessage() {
+        beginSetup(OWNER);
+        assertThat(flow.isInteractive(OWNER)).isTrue();
+        assertThat(flow.message(message(OWNER, FAKE))).isTrue();
+        verify(messenger).deleteSensitiveMessage(OWNER, 10);
+        verify(messenger).deleteSensitiveMessage(OWNER, 99);
+        verify(messenger).askSensitiveReply(eq(OWNER), anyString());
+        assertThat(flow.message(message(OWNER, FAKE))).isTrue();
+        verify(messenger, org.mockito.Mockito.times(3)).deleteSensitiveMessage(eq(OWNER), anyInt());
     }
 
     @Test
@@ -1114,7 +1610,7 @@ class BotAiFlowTest {
         assertThat(flow.message(message(OWNER, "x".repeat(2001)))).isTrue();
         assertThat(flow.message(message(OWNER, "/unknown"))).isFalse();
         assertThat(flow.message(message(OWNER, "/settings"))).isFalse();
-        callback(OWNER, "ai:replace:openai");
+        callback(OWNER, replaceAction(OWNER, "openai"));
         assertThat(flow.message(message(OWNER, "sk-ant-synthetic_not_a_real_key1234"))).isTrue();
         callback(OWNER, "ai:export:" + export);
         callback(OWNER, oldSummary);
@@ -1171,7 +1667,7 @@ class BotAiFlowTest {
             firstPart.countDown();
             assertThat(cancelled.await(5, TimeUnit.SECONDS)).isTrue();
             delivered.countDown();
-            return null;
+            return true;
         }).when(messenger).sendSensitive(eq(OWNER),
                 org.mockito.ArgumentMatchers.startsWith("aaaa"), isNull());
         var bot = pollingBot(mock(BotSecurityGate.class), mock(ExportBotCommandHandler.class));
@@ -1232,7 +1728,7 @@ class BotAiFlowTest {
             assertThat(cancelFlow(flow, 109)).isTrue();
             callback(OWNER, confirmation);
             verify(messenger).sendSensitive(eq(OWNER),
-                    org.mockito.ArgumentMatchers.startsWith("Analysis queued"), isNull());
+                    org.mockito.ArgumentMatchers.startsWith("Analysis queued"), any(InlineKeyboardMarkup.class));
             release.countDown();
             assertThat(queueMadeSpace.await(2, TimeUnit.SECONDS)).isTrue();
             callback(OWNER, confirmation);
@@ -1284,7 +1780,7 @@ class BotAiFlowTest {
             clock.updateAndGet(time -> time.plusSeconds(121));
             release.countDown();
             verify(messenger, timeout(2000).times(3)).sendSensitive(anyLong(),
-                    org.mockito.ArgumentMatchers.contains("two-minute analysis limit"), isNull());
+                    org.mockito.ArgumentMatchers.contains("two-minute analysis limit"), any(InlineKeyboardMarkup.class));
             verify(adapter, org.mockito.Mockito.times(2)).generateRecap(any(), eq(model), anyString(), anyString());
         } finally {
             release.countDown();
@@ -1309,16 +1805,25 @@ class BotAiFlowTest {
             beginSetup(OTHER);
             flow.message(message(OTHER, FAKE));
             verify(messenger).sendSensitive(eq(OTHER), org.mockito.ArgumentMatchers.contains("queue is busy"),
-                    isNull());
+                    any(InlineKeyboardMarkup.class));
+            String retry = lastButton("ai:retrymodels:");
             for (long user = 100; user < 110; user++) {
                 assertThat(cancelFlow(flow, user)).isTrue();
             }
+            release.countDown();
+            var checks = (java.util.concurrent.ThreadPoolExecutor)
+                    org.springframework.test.util.ReflectionTestUtils.getField(flow, "keyChecks");
+            org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(2))
+                    .until(() -> checks.getActiveCount() == 0 && checks.getQueue().isEmpty());
+            callback(OTHER, retry);
+            awaitModels();
+            assertThat(lastButton("ai:model:")).startsWith("ai:model:");
         } finally {
             release.countDown();
         }
         verify(messenger, org.mockito.Mockito.after(300).never()).sendSensitive(anyLong(),
                 org.mockito.ArgumentMatchers.startsWith("API key saved"), isNull());
-        verify(adapter, org.mockito.Mockito.times(2)).listTextModels(any());
+        verify(adapter, org.mockito.Mockito.atLeast(2)).listTextModels(any());
         assertThat(vault.credentials(OTHER)).isEmpty();
     }
 
@@ -1477,7 +1982,7 @@ class BotAiFlowTest {
         vault.save(OWNER, "openai", bytes(FAKE), true);
         var legacy = vault.credentials(OWNER).getFirst();
         assertThat(controller.offer(new AiExportController.OfferRequest(OWNER, 10, 100))
-                .getStatusCode().value()).isEqualTo(404);
+                .getStatusCode().value()).isEqualTo(200);
         callback(OWNER, "ai:keys");
         callback(OWNER, lastButton("ai:configure:"));
         awaitModels();
@@ -1498,6 +2003,37 @@ class BotAiFlowTest {
 
         verify(validationAdmission, timeout(2000)).acquire(OWNER, "openai");
         verify(adapter, never()).listTextModels(any(byte[].class));
+    }
+
+    @Test
+    void forbiddenCatalogEndsSetupWithoutSavingTheCandidate() {
+        when(adapter.listTextCatalog(any(byte[].class))).thenReturn(new AiProviders.CatalogResult(
+                List.of(), AiProviders.CatalogState.FORBIDDEN));
+
+        beginSetup(OWNER);
+        assertThat(flow.message(message(OWNER, FAKE))).isTrue();
+
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("The provider does not allow this account to list models"), isNull());
+        verify(adapter, never()).probeRecap(any(), any());
+        assertThat(vault.credentials(OWNER)).isEmpty();
+        assertThat(flow.isInteractive(OWNER)).isFalse();
+    }
+
+    @Test
+    void durableRetryUsesTheModelSavedWithTheFailedRecap() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var savedModel = new AiProviders.Model("recovery-fixture", 24_000, null, null);
+        String recovery = vault.rememberRecap(OWNER, register(EXPORT),
+                vault.activeProfile(OWNER).orElseThrow().credential(), "Saved recovery question", true, savedModel);
+        when(adapter.generateRecap(any(), eq(savedModel), eq("Saved recovery question"), eq(EXPORT)))
+                .thenReturn("Recovered with saved model");
+
+        callback(OWNER, "ai:retry:" + recovery);
+
+        verify(messenger, timeout(2000)).sendSensitive(OWNER, "Recovered with saved model", null);
+        verify(adapter).generateRecap(any(), eq(savedModel), eq("Saved recovery question"), eq(EXPORT));
+        assertThat(vault.activeProfile(OWNER).orElseThrow().modelId()).isEqualTo(MODEL.id());
     }
 
     @Test
@@ -1616,7 +2152,7 @@ class BotAiFlowTest {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         var original = vault.activeProfile(OWNER);
         when(adapter.listTextModels(any())).thenReturn(List.of());
-        callback(OWNER, "ai:replace:openai");
+        callback(OWNER, replaceAction(OWNER, "openai"));
         flow.message(message(OWNER, REPLACEMENT));
         verify(messenger, timeout(2000)).sendSensitive(OWNER,
                 "No compatible text models were returned for this key.", null);
@@ -1625,15 +2161,13 @@ class BotAiFlowTest {
     }
 
     @Test
-    void legacyOfferDoesNotDownloadAfterProfileIsRemoved() {
+    void existingExportCanOfferSetupAfterProfileIsRemoved() {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
-        var offer = controller.offer(new AiExportController.OfferRequest(OWNER, 10, 100)).getBody();
         var key = vault.activeProfile(OWNER).orElseThrow().credential();
         vault.delete(OWNER, key.provider(), key.revision());
-        callbackForDocument(OWNER, offer.get("callback"), "fixture");
-        verify(messenger, never()).readExportDocument(anyString(), anyInt());
-        verify(messenger).sendSensitive(eq(OWNER),
-                org.mockito.ArgumentMatchers.startsWith("The key or model"), isNull());
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        assertThat(lastButton("ai:add")).isEqualTo("ai:add");
+        verify(adapter, never()).generateRecap(any(), any(), anyString(), anyString());
     }
 
     @Test
@@ -1649,20 +2183,20 @@ class BotAiFlowTest {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.EnumSource(value = AiProviders.Error.class, names = {"MODEL", "CONTEXT", "QUOTA"})
-    void generationFailureInvalidatesOnlyAConfirmedBrokenModel(AiProviders.Error failure) {
+    void generationFailurePreservesCredentialsAndOffersRecovery(AiProviders.Error failure) {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         when(adapter.generateRecap(any(), any(), anyString(), anyString()))
                 .thenThrow(new AiProviders.Failure(failure));
         callback(OWNER, "ai:export:" + register(EXPORT));
         callback(OWNER, lastButton("ai:summary:"));
         String message = switch (failure) {
-            case MODEL -> "The key or model";
+            case MODEL -> "The API route or model";
             case CONTEXT -> "This export does not fit";
             default -> "The provider reported a limit";
         };
         verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
-                org.mockito.ArgumentMatchers.startsWith(message), isNull());
-        assertThat(vault.activeProfile(OWNER).isEmpty()).isEqualTo(failure == AiProviders.Error.MODEL);
+                org.mockito.ArgumentMatchers.startsWith(message), any(InlineKeyboardMarkup.class));
+        assertThat(vault.activeProfile(OWNER)).isPresent();
     }
 
     @Test
@@ -1736,6 +2270,20 @@ class BotAiFlowTest {
         return message;
     }
 
+    private String replaceAction(long owner, String provider) {
+        String revision = vault.credentials(owner).stream()
+                .filter(key -> key.provider().equals(provider))
+                .map(AiVault.Credential::revision).findFirst().orElseThrow();
+        return "ai:replace:" + provider + ":" + revision;
+    }
+
+    private InlineKeyboardMarkup lastMarkup() {
+        return org.mockito.Mockito.mockingDetails(messenger).getInvocations().stream()
+                .filter(call -> call.getMethod().getName().equals("sendSensitive"))
+                .map(call -> (InlineKeyboardMarkup) call.getArgument(2))
+                .filter(java.util.Objects::nonNull).reduce((a, b) -> b).orElseThrow();
+    }
+
     private String lastButton(String prefix) {
         return org.mockito.Mockito.mockingDetails(messenger).getInvocations().stream()
                 .filter(call -> call.getMethod().getName().equals("sendSensitive"))
@@ -1784,7 +2332,7 @@ class BotAiFlowTest {
             assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
             return null;
         }).when(adapter).probeRecap(any(), eq(MODEL));
-        callback(OWNER, "ai:replace:openai");
+        callback(OWNER, replaceAction(OWNER, "openai"));
         flow.message(message(OWNER, REPLACEMENT));
         awaitModels();
         selectAndProbe(OWNER);
@@ -1912,52 +2460,16 @@ class BotAiFlowTest {
     }
 
     @Test
-    void miniAppManagedCallbacksRouteToSettingsAndDisplaySavedCredentials() {
-        flow.shutdown();
-        flow = new BotAiFlow(vault, providersForSettings(), messenger,
-                new BotI18n(new BotI18nConfig().botMessageSource()), mock(BotUserUpserter.class),
-                validationAdmission, "https://example.test/ai-settings");
-
-        for (String action : List.of("ai:issuer", "ai:key", "ai:model", "ai:probe", "ai:backmodels",
-                "ai:add", "ai:replace:openai", "ai:configure:openai:revision")) {
-            callback(OWNER, action);
-        }
-        verify(messenger, org.mockito.Mockito.times(8)).sendSensitive(eq(OWNER),
-                org.mockito.ArgumentMatchers.startsWith("Add or replace your AI key"),
-                any(InlineKeyboardMarkup.class));
-        assertThat(flow.isInteractive(OWNER)).isFalse();
-
+    void savedCredentialsAreManagedByChatButtons() {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         callback(OWNER, "ai:keys");
         InlineKeyboardMarkup markup = lastMarkup();
-        assertThat(markup.getKeyboard().getFirst().getFirst().getWebApp().getUrl())
-                .isEqualTo("https://example.test/ai-settings");
         assertThat(markup.getKeyboard().stream().flatMap(List::stream)
-                .anyMatch(button -> "Fixture GPT · fixture".equals(button.getText()))).isTrue();
-
-        flow.shutdown();
-        flow = new BotAiFlow(vault, providersForSettings(), messenger,
-                new BotI18n(new BotI18nConfig().botMessageSource()), mock(BotUserUpserter.class),
-                validationAdmission, "  ");
-        callback(OWNER, "ai:keys");
-        callback(OWNER, "ai:add");
-        verify(messenger, org.mockito.Mockito.times(2)).sendSensitive(eq(OWNER),
-                org.mockito.ArgumentMatchers.startsWith("AI analysis or this export is unavailable"), isNull());
-    }
-
-    private AiProviders providersForSettings() {
-        var registry = mock(AiProviders.class);
-        when(registry.adapters()).thenReturn(List.of(adapter));
-        when(registry.get("openai")).thenReturn(adapter);
-        when(registry.recapModel(any())).thenAnswer(call -> fixtureModel(call.getArgument(0)));
-        return registry;
-    }
-
-    private InlineKeyboardMarkup lastMarkup() {
-        return org.mockito.Mockito.mockingDetails(messenger).getInvocations().stream()
-                .filter(call -> call.getMethod().getName().equals("sendSensitive"))
-                .map(call -> (InlineKeyboardMarkup) call.getArgument(2))
-                .filter(java.util.Objects::nonNull).reduce((a, b) -> b).orElseThrow();
+                .map(button -> button.getText()).anyMatch(text -> text.contains("Fixture GPT · fixture"))).isTrue();
+        assertThat(markup.getKeyboard().stream().flatMap(List::stream)
+                .allMatch(button -> button.getWebApp() == null)).isTrue();
+        assertThat(lastButton("ai:replace:openai:")).startsWith("ai:replace:openai:");
+        assertThat(lastButton("ai:remove:openai:")).startsWith("ai:remove:openai:");
     }
 
     @Test

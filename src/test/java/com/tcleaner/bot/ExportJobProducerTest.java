@@ -106,6 +106,68 @@ class ExportJobProducerTest {
                 argThat(json -> json.contains("\"language\":\"pt-BR\"")));
     }
 
+    @Test
+    void shorterExportPreservesTheOriginalSelectionInQueuedPayload() throws Exception {
+        when(valueOps.setIfAbsent(eq("active_export:17"), anyString(), eq(60L), eq(TimeUnit.MINUTES)))
+                .thenReturn(true);
+        var metadata = new com.tcleaner.ai.AiShorterExportService.Metadata("@fixture", 8, 900, 1234,
+                "30d", "2026-03-01", "2026-03-21", "include terms", "exclude terms", true, "recovery-7");
+
+        String taskId = jobProducer.enqueueShorter(17, 99, metadata);
+
+        assertTrue(taskId.startsWith("export_"));
+        var payload = new ObjectMapper().readTree(capturedQueuePayload());
+        assertEquals("@fixture", payload.path("chat_id").asText());
+        assertEquals(8, payload.path("topic_id").asInt());
+        assertEquals(900, payload.path("limit").asInt());
+        assertEquals(1234, payload.path("offset_id").asInt());
+        assertEquals("30d", payload.path("period_preset").asText());
+        assertEquals("2026-03-01", payload.path("from_date").asText());
+        assertEquals("2026-03-21", payload.path("to_date").asText());
+        assertEquals("include terms", payload.path("keywords").asText());
+        assertEquals("exclude terms", payload.path("exclude_keywords").asText());
+        assertEquals("recovery-7", payload.path("recovery_id").asText());
+        assertTrue(payload.path("preserve_links").asBoolean());
+    }
+
+    @Test
+    void shorterExportWithCachedSourceUsesExpressQueueAndPreservesExplicitFalse() throws Exception {
+        when(valueOps.setIfAbsent(eq("active_export:17"), anyString(), eq(60L), eq(TimeUnit.MINUTES)))
+                .thenReturn(true);
+        when(valueOps.get("canonical:@fixture")).thenReturn("-123");
+        when(valueOps.get("cache:ranges:-123")).thenReturn("[[1, 200]]");
+        var metadata = new com.tcleaner.ai.AiShorterExportService.Metadata("@fixture", null, null, null,
+                "24h", "2026-03-01T00:00:00", "2026-03-02T00:00:00", null, null, false, "recovery-7");
+
+        jobProducer.enqueueShorter(17, 17, metadata);
+
+        var captor = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(listOps).rightPush(eq("telegram_export_express"), captor.capture());
+        var payload = new ObjectMapper().readTree(captor.getValue());
+        assertTrue(payload.has("preserve_links"));
+        assertFalse(payload.path("preserve_links").asBoolean());
+        assertEquals(0, payload.path("offset_id").asInt());
+        assertEquals(0, payload.path("limit").asInt());
+        verify(users, never()).preservesLinks(17L);
+    }
+
+    @Test
+    void shorterExportWithoutAnOwnerOrChatDoesNotTouchRedis() {
+        var source = new com.tcleaner.ai.AiShorterExportService.Metadata("@fixture", null, null, null,
+                "24h", null, null, null, null, null, null);
+        var noChat = new com.tcleaner.ai.AiShorterExportService.Metadata(null, null, null, null,
+                "24h", null, null, null, null, null, null);
+        assertThrows(IllegalArgumentException.class, () -> jobProducer.enqueueShorter(0, 17, source));
+        assertThrows(IllegalArgumentException.class, () -> jobProducer.enqueueShorter(17, 17, noChat));
+        org.mockito.Mockito.verifyNoInteractions(redis);
+    }
+
+    private String capturedQueuePayload() {
+        var captor = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(listOps).rightPush(eq("telegram_export"), captor.capture());
+        return captor.getValue();
+    }
+
     private List<Object> pipelineResult(boolean processing, boolean completed, boolean failed,
                                         long queue, long express, boolean payload) {
         List<Object> res = new ArrayList<>();
@@ -895,6 +957,13 @@ class ExportJobProducerTest {
             when(valueOps.get("queue_msg_ref_state:export_pending")).thenReturn("pending");
 
             assertFalse(jobProducer.isQueueMessageRefFinal("export_pending"));
+        }
+
+        @Test
+        void failedInitialTelegramSendFinalizesTheAbsentQueueReference() {
+            when(valueOps.get("queue_msg_ref_state:export_failed_send")).thenReturn("missing_final");
+
+            assertTrue(jobProducer.isQueueMessageRefFinal("export_failed_send"));
         }
 
         @Test

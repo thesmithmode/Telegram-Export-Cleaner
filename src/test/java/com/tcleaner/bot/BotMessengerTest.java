@@ -8,6 +8,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.telegram.telegrambots.meta.api.methods.AnswerCallbackQuery;
+import org.telegram.telegrambots.meta.api.methods.updatingmessages.DeleteMessage;
 import org.telegram.telegrambots.meta.api.methods.commands.SetMyCommands;
 import org.telegram.telegrambots.meta.api.methods.groupadministration.GetChat;
 import org.telegram.telegrambots.meta.api.methods.menubutton.SetChatMenuButton;
@@ -119,6 +120,16 @@ class BotMessengerTest {
         botMessenger.withTaskMessageLock(null, calls::incrementAndGet);
         botMessenger.withTaskMessageLock(" ", calls::incrementAndGet);
         assertEquals(2, calls.get());
+    }
+
+    @Test
+    void sensitiveDeletionIgnoresInvalidMessageIds() throws TelegramApiException {
+        setupMessenger();
+        botMessenger.deleteSensitiveMessage(0, 8);
+        botMessenger.deleteSensitiveMessage(12, 0);
+        verify(mockTelegramClient, org.mockito.Mockito.never()).execute(any(DeleteMessage.class));
+        botMessenger.deleteSensitiveMessage(12, 8);
+        verify(mockTelegramClient).execute(any(DeleteMessage.class));
     }
 
     @Nested
@@ -603,6 +614,15 @@ class BotMessengerTest {
 
             assertDoesNotThrow(() -> botMessenger.setAdminChatMenuButton(42L, "https://x.invalid"));
         }
+    }
+
+    @Test
+    void sensitiveDeliveryRequiresAnAcknowledgedTelegramMessage() throws TelegramApiException {
+        setupMessenger();
+        when(mockTelegramClient.execute(any(SendMessage.class)))
+                .thenReturn(null, new org.telegram.telegrambots.meta.api.objects.message.Message());
+        org.junit.jupiter.api.Assertions.assertFalse(botMessenger.sendSensitive(42L, "fixture", null));
+        org.junit.jupiter.api.Assertions.assertTrue(botMessenger.sendSensitive(42L, "fixture", null));
     }
 
     @Test
