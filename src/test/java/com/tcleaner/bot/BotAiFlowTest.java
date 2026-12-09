@@ -306,6 +306,40 @@ class BotAiFlowTest {
     }
 
     @Test
+    void canChooseDefaultWithButtonsWithoutAnotherProbe() {
+        var registry = (AiProviders) org.springframework.test.util.ReflectionTestUtils.getField(flow, "providers");
+        when(registry.get("minimax")).thenReturn(adapter);
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        vault.saveProfile(OWNER, "minimax", bytes(REPLACEMENT), MODEL);
+        callback(OWNER, "ai:keys");
+        String choose = lastButton("ai:default:minimax:");
+        callback(OTHER, choose);
+        assertThat(vault.activeProfile(OWNER).orElseThrow().credential().provider()).isEqualTo("openai");
+        callback(OWNER, choose);
+        assertThat(vault.activeProfile(OWNER).orElseThrow().credential().provider()).isEqualTo("minimax");
+        String stale = lastButton("ai:default:openai:");
+        vault.saveProfile(OWNER, "openai", bytes(REPLACEMENT), MODEL);
+        callback(OWNER, stale);
+        assertThat(vault.activeProfile(OWNER).orElseThrow().credential().provider()).isEqualTo("minimax");
+        verify(adapter, never()).probeRecap(any(), any());
+    }
+
+    @Test
+    void followUpUsesTheSameExportEvenAfterOpeningSettings() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn("First answer", "Follow-up answer");
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:summary:"));
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq("Continue with this export"), any(InlineKeyboardMarkup.class));
+        String follow = lastButton("ai:another:");
+        callback(OWNER, "ai:keys");
+        callback(OWNER, follow);
+        assertThat(flow.message(message(OWNER, "Second fixture question"))).isTrue();
+        verify(messenger, timeout(2000)).sendSensitive(OWNER, "Follow-up answer", null);
+        verify(adapter).generateRecap(any(), any(), eq("Second fixture question"), eq(EXPORT));
+    }
+
+    @Test
     void failedSecretMessageDeletionNeverValidatesOrSavesTheKey() {
         when(messenger.deleteSensitiveMessage(eq(OWNER), eq(10))).thenReturn(false);
         beginSetup(OWNER);
