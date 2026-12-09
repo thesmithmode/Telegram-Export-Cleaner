@@ -106,6 +106,36 @@ class ExportJobProducerTest {
                 argThat(json -> json.contains("\"language\":\"pt-BR\"")));
     }
 
+    @Test
+    void shorterExportPreservesTheOriginalSelectionInQueuedPayload() throws Exception {
+        when(valueOps.setIfAbsent(eq("active_export:17"), anyString(), eq(60L), eq(TimeUnit.MINUTES)))
+                .thenReturn(true);
+        var metadata = new com.tcleaner.ai.AiShorterExportService.Metadata("@fixture", 8, 900, 1234,
+                "30d", "2026-03-01", "2026-03-21", "include terms", "exclude terms", true, "recovery-7");
+
+        String taskId = jobProducer.enqueueShorter(17, 99, metadata);
+
+        assertTrue(taskId.startsWith("export_"));
+        var payload = new ObjectMapper().readTree(capturedQueuePayload());
+        assertEquals("@fixture", payload.path("chat_id").asText());
+        assertEquals(8, payload.path("topic_id").asInt());
+        assertEquals(900, payload.path("limit").asInt());
+        assertEquals(1234, payload.path("offset_id").asInt());
+        assertEquals("30d", payload.path("period_preset").asText());
+        assertEquals("2026-03-01", payload.path("from_date").asText());
+        assertEquals("2026-03-21", payload.path("to_date").asText());
+        assertEquals("include terms", payload.path("keywords").asText());
+        assertEquals("exclude terms", payload.path("exclude_keywords").asText());
+        assertEquals("recovery-7", payload.path("recovery_id").asText());
+        assertTrue(payload.path("preserve_links").asBoolean());
+    }
+
+    private String capturedQueuePayload() {
+        var captor = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(listOps).rightPush(eq("telegram_export"), captor.capture());
+        return captor.getValue();
+    }
+
     private List<Object> pipelineResult(boolean processing, boolean completed, boolean failed,
                                         long queue, long express, boolean payload) {
         List<Object> res = new ArrayList<>();
