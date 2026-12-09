@@ -169,3 +169,36 @@ async def test_failed_conversion_keeps_response_text_out_of_logs(status, caplog,
         client._http_client = http
         assert await client._upload_file_to_java(str(source)) is None
     assert sensitive not in caplog.text
+
+
+async def test_follow_on_offer_carries_source_and_question_reference(tmp_path):
+    from models import SendResponsePayload
+
+    file = tmp_path / "synthetic.txt"
+    file.write_bytes(TEXT)
+    payload = SendResponsePayload(
+        task_id="export_abcdef0123456789", status="completed", source="bot", messages=[],
+        chat_id="@fixture_channel", topic_id=5, from_date="2026-12-01T00:00:00Z",
+        to_date="2026-12-08T00:00:00Z", period_preset="7d", keywords="fixture",
+        exclude_keywords="exclude", preserve_links=True, recovery_id=EXPORT_ID,
+    )
+    client = java_client.JavaBotClient()
+    try:
+        post = AsyncMock(return_value=httpx.Response(404))
+        client._http_client.post = post
+        await client._offer_analysis(42, 17, str(file), payload)
+        sent = post.await_args.kwargs["json"]
+        assert sent["taskId"] == payload.task_id
+        assert sent["chatId"] == "@fixture_channel"
+        assert sent["messageId"] == 17
+        assert sent["topicId"] == 5
+        assert sent["periodPreset"] == "7d"
+        assert sent["fromDate"] == payload.from_date
+        assert sent["toDate"] == payload.to_date
+        assert sent["keywords"] == "fixture"
+        assert sent["excludeKeywords"] == "exclude"
+        assert sent["preserveLinks"] is True
+        assert sent["recoveryId"] == EXPORT_ID
+        assert "messages" not in sent
+    finally:
+        await client.aclose()
