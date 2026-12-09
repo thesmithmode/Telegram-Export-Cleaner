@@ -35,8 +35,8 @@ import java.util.UUID;
  *       (например, неверный payload или токен) остаются due для повтора/исправления.</li>
  *   <li><b>archiveUnconfirmed</b> — находит ACTIVE-подписки, у которых
  *       {@code confirmSentAt} старше 48 часов (пользователь не ответил),
- *       переводит их в статус ARCHIVED через {@link SubscriptionService#archive(long)}
- *       и уведомляет пользователя об архивировании.</li>
+ *       переводит в статус ARCHIVED только если тот же запрос всё ещё просрочен,
+ *       затем уведомляет пользователя об архивировании.</li>
  * </ol>
  *
  * <p>Ошибка при обработке одной подписки не прерывает обработку остальных —
@@ -158,7 +158,7 @@ public class ConfirmationScheduler {
      *
      * <p>Для каждой подходящей подписки:
      * <ol>
-     *   <li>Вызывает {@link SubscriptionService#archive(long)}.</li>
+     *   <li>Архивирует только если тот же запрос подтверждения всё ещё просрочен.</li>
      *   <li>Резолвит язык пользователя.</li>
      *   <li>Отправляет уведомление об архивировании через {@link BotMessenger#trySend}.</li>
      * </ol>
@@ -166,10 +166,14 @@ public class ConfirmationScheduler {
      * @param now текущий момент времени (передаётся из {@link #tick()})
      */
     void archiveUnconfirmed(Instant now) {
-        List<ChatSubscription> due = repository.findDueForArchive(now.minus(ARCHIVE_THRESHOLD));
+        Instant archiveCutoff = now.minus(ARCHIVE_THRESHOLD);
+        List<ChatSubscription> due = repository.findDueForArchive(archiveCutoff);
         for (ChatSubscription sub : due) {
             try {
-                subscriptionService.archive(sub.getId());
+                if (!subscriptionService.archiveIfStillDue(sub.getId(), sub.getConfirmSentAt(), archiveCutoff)) {
+                    log.info("Subscription {} confirmation changed before archive", sub.getId());
+                    continue;
+                }
                 BotLanguage lang = resolveLang(sub.getBotUserId());
                 messenger.trySend(sub.getBotUserId(), i18n.msg(lang, "bot.sub.archived"));
                 log.info("Subscription {} archived after 48h without confirmation", sub.getId());

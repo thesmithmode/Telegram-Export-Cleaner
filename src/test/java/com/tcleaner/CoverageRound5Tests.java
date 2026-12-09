@@ -649,7 +649,7 @@ class CoverageRound5Tests {
         }
 
         @Test
-        @DisplayName("sendConfirmationPrompts: успешный путь → отправлено + markConfirmSent")
+        @DisplayName("sendConfirmationPrompts: успешный путь → отправлено + условное сохранение времени")
         void promptsOk() {
             ChatSubscription s = ChatSubscription.builder().id(3L).botUserId(12L).build();
             when(repo.findDueForConfirmation(any())).thenReturn(List.of(s));
@@ -666,7 +666,7 @@ class CoverageRound5Tests {
         void archiveFails() {
             ChatSubscription s = ChatSubscription.builder().id(4L).botUserId(13L).build();
             when(repo.findDueForArchive(any())).thenReturn(List.of(s));
-            doThrow(new RuntimeException("err")).when(svc).archive(eq(4L));
+            doThrow(new RuntimeException("err")).when(svc).archiveIfStillDue(eq(4L), isNull(), any());
             sched.tick();
         }
 
@@ -675,8 +675,9 @@ class CoverageRound5Tests {
         void archiveOk() {
             ChatSubscription s = ChatSubscription.builder().id(5L).botUserId(14L).build();
             when(repo.findDueForArchive(any())).thenReturn(List.of(s));
+            when(svc.archiveIfStillDue(eq(5L), isNull(), any())).thenReturn(true);
             sched.tick();
-            verify(svc).archive(5L);
+            verify(svc).archiveIfStillDue(eq(5L), isNull(), any());
             verify(messenger).trySend(eq(14L), anyString());
         }
     }
