@@ -405,6 +405,21 @@ class OpenRouterAdapterTest {
     }
 
     @Test
+    void acceptsChatEndpointAfterOtherAdvertisedEndpoint() {
+        var providers = new AiProviders(new ObjectMapper(), request -> {
+            if (request.uri().getPath().endsWith("/key")) {
+                return reply(200, "{\"data\":{}}");
+            }
+            return reply(200, "{\"data\":[{\"id\":\"vendor/multi-endpoint\","
+                    + "\"context_length\":8192,\"endpoints\":[\"/api/v1/responses\","
+                    + "\"/api/v1/chat/completions\"]}]}");
+        }, "", "");
+
+        assertThat(providers.get("openrouter").listTextModels(KEY.getBytes(StandardCharsets.US_ASCII)))
+                .extracting(AiProviders.Model::id).contains("vendor/multi-endpoint");
+    }
+
+    @Test
     void interruptedCatalogLookupFailsAsNetworkAndPreservesInterruptStatus() {
         var providers = new AiProviders(new ObjectMapper(), request -> reply(200, "{\"data\":{}}"), "", "");
         Thread.currentThread().interrupt();

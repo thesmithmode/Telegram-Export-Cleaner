@@ -271,6 +271,21 @@ class AiVaultTest {
     }
 
     @Test
+    void rotationRejectsShortAndUnknownVersionCiphertexts() {
+        for (byte[] malformed : new byte[][]{new byte[4], new byte[32]}) {
+            vault.save(1, "openai", FIXTURE, true);
+            if (malformed != null && malformed.length == 32) {
+                malformed[0] = 2;
+            }
+            db.update("UPDATE ai_credentials SET secret = ? WHERE owner = 1", malformed);
+
+            var rotating = new AiVault(db, key(), master);
+            assertThatThrownBy(rotating::rewrapStoredData).isInstanceOf(AiVault.Unavailable.class);
+            db.update("DELETE FROM ai_credentials WHERE owner = 1");
+        }
+    }
+
+    @Test
     void rejectsTamperingInvalidFormatAndQuota() {
         assertThatThrownBy(() -> vault.open(new byte[5], "binding")).isInstanceOf(AiVault.Unavailable.class);
         assertThatThrownBy(() -> vault.open(new byte[32], "binding")).isInstanceOf(AiVault.Unavailable.class);
