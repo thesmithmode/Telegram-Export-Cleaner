@@ -198,6 +198,46 @@ class BotAiFlowTest {
     }
 
     @Test
+    void shorterExportPreservesSourceAndResumesOriginalQuestion() {
+        var sources = mock(com.tcleaner.ai.AiShorterExportService.class);
+        var producer = mock(ExportJobProducer.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "exportSources", sources);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "exportJobs", producer);
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String id = register(EXPORT);
+        var source = new com.tcleaner.ai.AiShorterExportService.Metadata("@fixture_channel", 7, 0, 0, "30d",
+                "2026-01-01T00:00:00Z", "2026-01-31T00:00:00Z", "include", "exclude", true, null);
+        when(sources.lookup(OWNER, id)).thenReturn(Optional.of(source));
+        when(adapter.generateRecap(any(), eq(MODEL), eq("Fixture question"), eq(EXPORT)))
+                .thenThrow(new AiProviders.Failure(AiProviders.Error.CONTEXT));
+        callback(OWNER, "ai:export:" + id);
+        callback(OWNER, lastButton("ai:custom:"));
+        assertThat(flow.message(message(OWNER, "Fixture question"))).isTrue();
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("This export does not fit"), any(InlineKeyboardMarkup.class));
+        String smaller = lastButton("ai:smaller:");
+        String recovery = smaller.split(":")[2];
+        callback(OTHER, smaller);
+        verify(producer, never()).enqueueShorter(anyLong(), anyLong(), any());
+        callback(OWNER, smaller);
+        assertThat(lastButton(smaller + ":7d")).isEqualTo(smaller + ":7d");
+        callback(OWNER, smaller + ":30d");
+        verify(producer, never()).enqueueShorter(anyLong(), anyLong(), any());
+        var next = new com.tcleaner.ai.AiShorterExportService.Metadata("@fixture_channel", 7, 0, 0, "7d",
+                "2026-01-24T00:00:00Z", "2026-01-31T00:00:00Z", "include", "exclude", true, recovery);
+        when(producer.enqueueShorter(OWNER, OWNER, next)).thenReturn("synthetic_job");
+        callback(OWNER, smaller + ":7d");
+        verify(producer).enqueueShorter(OWNER, OWNER, next);
+        String shortExport = register("Short fixture");
+        when(sources.lookup(OWNER, shortExport)).thenReturn(Optional.of(next));
+        when(adapter.generateRecap(any(), eq(MODEL), eq("Fixture question"), eq("Short fixture")))
+                .thenReturn("Expected fixture answer");
+        callback(OWNER, "ai:export:" + shortExport);
+        callback(OWNER, lastButton("ai:resume:"));
+        verify(messenger, timeout(2000)).sendSensitive(OWNER, "Expected fixture answer", null);
+    }
+
+    @Test
     void failedSecretMessageDeletionNeverValidatesOrSavesTheKey() {
         when(messenger.deleteSensitiveMessage(eq(OWNER), eq(10))).thenReturn(false);
         beginSetup(OWNER);
