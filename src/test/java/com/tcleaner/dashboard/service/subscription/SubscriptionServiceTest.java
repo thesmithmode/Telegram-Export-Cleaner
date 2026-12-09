@@ -18,6 +18,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import jakarta.persistence.EntityManager;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.data.domain.PageRequest;
@@ -54,6 +55,9 @@ class SubscriptionServiceTest {
 
     @Autowired
     private ChatRepository chatRepo;
+
+    @Autowired
+    private EntityManager entityManager;
 
     @Autowired
     private BotUserUpserter botUsers;
@@ -270,9 +274,12 @@ class SubscriptionServiceTest {
         Instant expectedLastConfirmAt = Instant.now().minusSeconds(10L * 24 * 60 * 60);
         subscription.setLastConfirmAt(expectedLastConfirmAt);
         subscriptionRepo.saveAndFlush(subscription);
+        long versionBefore = subscriptionRepo.findById(subscription.getId()).orElseThrow().getVersion();
 
         assertThat(subscriptionService.markConfirmSentIfUnchanged(subscription.getId(), expectedLastConfirmAt)).isTrue();
-        assertThat(subscriptionRepo.findById(subscription.getId()).orElseThrow().getConfirmSentAt()).isNotNull();
+        ChatSubscription marked = subscriptionRepo.findById(subscription.getId()).orElseThrow();
+        assertThat(marked.getConfirmSentAt()).isNotNull();
+        assertThat(marked.getVersion()).isEqualTo(versionBefore + 1);
 
         subscriptionService.confirmReceived(subscription.getId());
         assertThat(subscriptionService.markConfirmSentIfUnchanged(subscription.getId(), expectedLastConfirmAt)).isFalse();
@@ -287,11 +294,14 @@ class SubscriptionServiceTest {
         Instant expectedLastConfirmAt = Instant.now().minusSeconds(10L * 24 * 60 * 60);
         subscription.setLastConfirmAt(expectedLastConfirmAt);
         subscriptionRepo.saveAndFlush(subscription);
+        long versionBefore = subscriptionRepo.findById(subscription.getId()).orElseThrow().getVersion();
 
         assertThat(subscriptionService.archiveUnreachableIfUnchanged(subscription.getId(), expectedLastConfirmAt))
                 .isTrue();
         assertThat(subscriptionRepo.findById(subscription.getId()).orElseThrow().getStatus())
                 .isEqualTo(SubscriptionStatus.ARCHIVED);
+        assertThat(subscriptionRepo.findById(subscription.getId()).orElseThrow().getVersion())
+                .isEqualTo(versionBefore + 1);
         assertThat(subscriptionService.archiveUnreachableIfUnchanged(subscription.getId(), expectedLastConfirmAt))
                 .isFalse();
     }
@@ -304,6 +314,7 @@ class SubscriptionServiceTest {
         Instant sentAt = Instant.now().minusSeconds(72 * 3600);
         sub.setConfirmSentAt(sentAt);
         subscriptionRepo.saveAndFlush(sub);
+        long versionBefore = sub.getVersion();
 
         ChatSubscriptionRepository staleCandidates = mock(ChatSubscriptionRepository.class);
         BotMessenger messenger = mock(BotMessenger.class);
@@ -314,8 +325,10 @@ class SubscriptionServiceTest {
             List<ChatSubscription> found = subscriptionRepo.findDueForArchive(invocation.getArgument(0));
             assertThat(found).containsExactly(sub);
             if (ownerConfirmed) {
+                entityManager.detach(found.get(0));
                 subscriptionService.confirmReceived(sub.getId());
                 subscriptionRepo.flush();
+                assertThat(found.get(0).getConfirmSentAt()).isEqualTo(sentAt);
             }
             return found;
         });
@@ -331,8 +344,10 @@ class SubscriptionServiceTest {
         if (ownerConfirmed) {
             assertThat(result.getConfirmSentAt()).isNull();
             assertThat(result.getLastConfirmAt()).isAfter(sentAt);
+            assertThat(result.getVersion()).isEqualTo(versionBefore + 1);
             verify(messenger, times(0)).trySend(anyLong(), anyString());
         } else {
+            assertThat(result.getVersion()).isEqualTo(versionBefore + 1);
             verify(messenger).trySend(BOT_USER_ID, "Synthetic archive");
         }
     }
