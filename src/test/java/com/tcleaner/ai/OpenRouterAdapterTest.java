@@ -222,6 +222,8 @@ class OpenRouterAdapterTest {
                       {"id":"vendor/empty-prices","context_length":8192,"pricing":{"prompt":"","completion":null}},
                       {"id":"vendor/empty-modalities","architecture":{"input_modalities":[],"output_modalities":[]},"context_length":8192},
                       {"id":"vendor/wrong-modality-type","architecture":{"output_modalities":"text"},"context_length":8192},
+                      {"id":"vendor/image-input-only","architecture":{"input_modalities":["image"],
+                       "output_modalities":["text"]},"context_length":8192},
                       {"id":"vendor/wrong-endpoints-type","endpoints":"/api/v1/chat/completions","context_length":8192},
                       {"id":"vendor/malformed-prices","architecture":{"input_modalities":["text"],"output_modalities":["text"]},
                        "context_length":8192,"pricing":{"prompt":"not-a-number","completion":"-0.000001"}},
@@ -244,6 +246,29 @@ class OpenRouterAdapterTest {
         assertThat(malformed.inputPrice()).isNull();
         assertThat(malformed.outputPrice()).isNull();
         assertThat(malformed.inputBudget()).isEqualTo(8192 - AiAnalysis.OUTPUT_TOKENS);
+    }
+
+    @Test
+    void catalogOrdersModelsWithPartiallyFreePricesAfterFullyFreeModels() {
+        var providers = new AiProviders(new ObjectMapper(), request -> {
+            if (request.uri().getPath().endsWith("/key")) {
+                return reply(200, "{\"data\":{}}");
+            }
+            return reply(200, """
+                    {"data":[
+                      {"id":"vendor/zero-input","context_length":8192,
+                       "pricing":{"prompt":"0","completion":"0.000001"}},
+                      {"id":"vendor/zero-output","context_length":8192,
+                       "pricing":{"prompt":"0.000001","completion":"0"}},
+                      {"id":"vendor/fully-free","context_length":8192,"pricing":{"prompt":"0","completion":"0"}}
+                    ]}
+                    """);
+        }, "", "");
+
+        var models = providers.get("openrouter").listTextModels(KEY.getBytes(StandardCharsets.US_ASCII));
+
+        assertThat(models).extracting(AiProviders.Model::id).containsExactly(
+                "openrouter/free", "vendor/fully-free", "vendor/zero-input", "vendor/zero-output");
     }
 
     @Test
