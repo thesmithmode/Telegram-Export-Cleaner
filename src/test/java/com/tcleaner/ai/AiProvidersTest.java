@@ -176,11 +176,38 @@ class AiProvidersTest {
     }
 
     @Test
+    void zaiExposesCatalogWithoutNetworkAndUsesChatRecapProtocol() {
+        var calls = new AtomicInteger();
+        var json = new ObjectMapper();
+        var providers = new AiProviders(json, request -> {
+            int call = calls.incrementAndGet();
+            assertThat(request.uri().toString()).isEqualTo("https://api.z.ai/api/paas/v4/chat/completions");
+            assertThat(request.method()).isEqualTo("POST");
+            assertThat(request.headers().firstValue("Authorization")).hasValue("Bearer " + FAKE);
+            var body = json.readTree(body(request.bodyPublisher().orElseThrow()));
+            assertThat(body.path("model").asText()).isEqualTo("glm-4.7-flash");
+            assertThat(body.at("/thinking/type").asText()).isEqualTo("disabled");
+            var user = json.readTree(body.at("/messages/1/content").asText());
+            assertThat(user.path("export").asText()).isEqualTo(call == 1 ? "" : "synthetic note");
+            assertThat(user.path("instruction").asText()).isEqualTo(call == 1 ? "Reply with OK." : "Summarize");
+            return reply(200, "{\"choices\":[{\"message\":{\"content\":\"Answer\",\"reasoning_content\":\"private\"}}]}");
+        }, "", "");
+        var zai = providers.get("zai");
+        assertThat(AiProviders.supportsRecap(zai.id())).isTrue();
+        var model = zai.listTextModels(bytes(FAKE)).getFirst();
+        assertThat(model.id()).isEqualTo("glm-4.7-flash");
+        assertThat(calls.get()).isZero();
+        zai.probeRecap(bytes(FAKE), model);
+        assertThat(zai.generateRecap(bytes(FAKE), model, "Summarize", "synthetic note")).isEqualTo("Answer");
+        assertThat(calls.get()).isEqualTo(2);
+    }
+
+    @Test
     void unsupportedOrInterruptedCatalogNeverCallsTransport() {
         var providers = new AiProviders(new ObjectMapper(), request -> {
             throw new AssertionError("Unexpected network request");
         }, "", "");
-        assertThatThrownBy(() -> providers.get("zai").listTextModels(bytes(FAKE)))
+        assertThatThrownBy(() -> providers.get("moonshot").listTextModels(bytes(FAKE)))
                 .isInstanceOfSatisfying(AiProviders.Failure.class,
                         ex -> assertThat(ex.error()).isEqualTo(AiProviders.Error.MODEL));
         try {
