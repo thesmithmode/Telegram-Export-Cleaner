@@ -43,7 +43,7 @@ public class BotAiFlow {
     private static final String PREFIX = "ai:";
     private static final String ID_PATTERN = "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}";
 
-    private enum Step { KEY, VERIFY, PROBE, LOADING, PROVIDER, MODEL, INSTRUCTION }
+    private enum Step { KEY, VERIFY, PROBE, LOADING, PROVIDER, MODEL, RECAP_CHOICE, INSTRUCTION, RETRY }
 
     private static final class Flow {
         final String nonce = UUID.randomUUID().toString();
@@ -218,7 +218,7 @@ public class BotAiFlow {
                 case "remove" -> removeKey(owner, args[2], validatedId(args[3]));
                 default -> {
                     Flow flow = flows.get(owner);
-                    if (flow == null || flow.expired(now.get()) || !flow.nonce.equals(args[2])) {
+                    if (flow == null || flow.cancelled || flow.expired(now.get()) || !flow.nonce.equals(args[2])) {
                         say(owner, "expired");
                     } else {
                         String arg = args.length == 4 ? args[3] : "";
@@ -616,21 +616,31 @@ public class BotAiFlow {
         var profile = active.get();
         byte[] content = vault.export(owner, exportId);
         Arrays.fill(content, (byte) 0);
-        Flow flow = new Flow(Step.INSTRUCTION, now.get());
+        Flow flow = new Flow(Step.RECAP_CHOICE, now.get());
         flow.exportId = exportId;
         flow.credential = profile.credential();
         flow.provider = profile.credential().provider();
         flow.model = providers.recapModel(profile);
         replace(owner, flow);
         String disclosure = label(owner, "instruction", providers.get(flow.provider).label(), flow.model.id());
-        send(owner, disclosure,
-                List.of(row(label(owner, "summary"), action(flow, "summary", ""))));
-        flow.replyPromptId = messenger.askSensitiveReply(owner, disclosure);
+        send(owner, disclosure, List.of(new InlineKeyboardRow(
+                button(label(owner, "summary"), action(flow, "summary", "")),
+                button(label(owner, "custom_request"), action(flow, "custom", "")))));
+    }
+
+    private void askRecapInstruction(long owner, Flow flow) {
+        flow.replyPromptId = messenger.askSensitiveReply(owner, label(owner, "reply_instruction"));
+        if (flow.replyPromptId <= 0) {
+            say(owner, "unavailable");
+            return;
+        }
+        flow.step = Step.INSTRUCTION;
     }
 
     private static final Map<String, Step> ACTION_STAGES = Map.of(
             "issuer", Step.PROVIDER, "page", Step.MODEL, "model", Step.MODEL,
-            "backmodels", Step.PROBE, "summary", Step.INSTRUCTION, "probe", Step.PROBE);
+            "backmodels", Step.PROBE, "summary", Step.RECAP_CHOICE, "custom", Step.RECAP_CHOICE,
+            "retry", Step.RETRY, "probe", Step.PROBE);
     private static final int MODEL_PAGE_SIZE = 8;
 
     private void handleAction(long owner, Flow flow, String action, String argument, BotWorkAdmission admission) {
@@ -646,6 +656,8 @@ public class BotAiFlow {
             case "summary" -> startRecap(owner, flow, "Retell it briefly in "
                     + language(owner).getLocale().getDisplayLanguage(java.util.Locale.ENGLISH)
                     + " language", admission);
+            case "custom" -> askRecapInstruction(owner, flow);
+            case "retry" -> startRecap(owner, flow, flow.instruction, admission);
             case "probe" -> {
                 if (Integer.toString(flow.probeRevision).equals(argument)) {
                     dispatchProbe(owner, flow);
@@ -677,8 +689,14 @@ public class BotAiFlow {
         send(owner, label(owner, "models"), rows);
     }
 
+    private boolean matchesActiveProfile(long owner, Flow flow) {
+        return activeProfile(owner)
+                .filter(p -> p.credential().equals(flow.credential) && p.modelId().equals(flow.model.id()))
+                .isPresent();
+    }
+
     private void startRecap(long owner, Flow flow, String instruction, BotWorkAdmission admission) {
-        if (activeProfile(owner).filter(p -> p.credential().equals(flow.credential)).isEmpty()) {
+        if (!matchesActiveProfile(owner, flow)) {
             clear(owner);
             say(owner, "expired");
             return;
@@ -740,7 +758,7 @@ public class BotAiFlow {
     private void analyze(long owner, Job job, Flow flow, BotWorkAdmission admission) {
         try {
             checkActive(job);
-            if (activeProfile(owner).filter(p -> p.credential().equals(flow.credential)).isEmpty()) {
+            if (!matchesActiveProfile(owner, flow)) {
                 reportJob(owner, job, "expired");
                 return;
             }
@@ -761,7 +779,8 @@ public class BotAiFlow {
                 String answer = provider.generateRecap(key, flow.model, flow.instruction,
                         new String(content, StandardCharsets.UTF_8));
                 if (answer.contains(new String(key, StandardCharsets.US_ASCII))) {
-                    throw new AiProviders.Failure(AiProviders.Error.RESPONSE);
+                    reportJob(owner, job, "error_response");
+                    return;
                 }
                 checkActive(job);
                 deliver(owner, job, answer);
@@ -782,6 +801,8 @@ public class BotAiFlow {
                 } finally {
                     reportJob(owner, job, "reconfigure");
                 }
+            } else if (ex.error() == AiProviders.Error.NETWORK || ex.error() == AiProviders.Error.RESPONSE) {
+                reportRetry(owner, job, flow, "error_" + ex.error().name().toLowerCase(java.util.Locale.ROOT));
             } else {
                 reportJob(owner, job, ex.error() == AiProviders.Error.CONTEXT ? "too_large"
                         : "error_" + ex.error().name().toLowerCase(java.util.Locale.ROOT));
@@ -797,6 +818,38 @@ public class BotAiFlow {
     private void reportJob(long owner, Job job, String message) {
         if (!job.cancelled.get() && jobs.remove(owner, job)) {
             say(owner, message);
+        }
+    }
+
+    private void reportRetry(long owner, Job job, Flow failed, String message) {
+        OwnerLock lock = lockOwner(owner);
+        try {
+            synchronized (job) {
+                if (job.cancelled.get() || !jobs.remove(owner, job)) {
+                    return;
+                }
+            }
+            Flow newer = flows.get(owner);
+            if (newer != null) {
+                // Do not replace a more recent key setup or recap selection.
+                say(owner, message);
+                return;
+            }
+            Flow retry = new Flow(Step.RETRY, now.get());
+            retry.exportId = failed.exportId;
+            retry.credential = failed.credential;
+            retry.provider = failed.provider;
+            retry.model = failed.model;
+            retry.instruction = failed.instruction;
+            try {
+                replace(owner, retry);
+            } catch (AiVault.Unavailable ex) {
+                say(owner, message);
+                return;
+            }
+            send(owner, label(owner, message), List.of(row(label(owner, "retry"), action(retry, "retry", ""))));
+        } finally {
+            unlockOwner(owner, lock);
         }
     }
 
