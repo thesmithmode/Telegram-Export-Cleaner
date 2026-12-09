@@ -1462,7 +1462,6 @@ class BotAiFlowTest {
         flow.message(message(OWNER, FAKE));
         awaitModels();
         when(validationAdmission.acquire(OWNER, "openai")).thenReturn(
-                new AiValidationAdmission.Decision(AiValidationAdmission.Status.ADMITTED, () -> { }),
                 new AiValidationAdmission.Decision(AiValidationAdmission.Status.SATURATED, null));
 
         selectAndProbe(OWNER);
