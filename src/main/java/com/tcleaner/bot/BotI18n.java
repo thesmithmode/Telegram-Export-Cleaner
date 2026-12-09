@@ -8,6 +8,9 @@ import org.springframework.context.MessageSource;
 import org.springframework.context.NoSuchMessageException;
 import org.springframework.stereotype.Component;
 
+import org.telegram.telegrambots.meta.api.objects.commands.BotCommand;
+
+import java.util.List;
 import java.util.Locale;
 
 /**
@@ -40,6 +43,17 @@ public class BotI18n {
             log.warn("Отсутствует i18n-ключ: key={} locale={}", key, resolved);
             return key;
         }
+    }
+
+    List<BotCommand> commands(BotLanguage lang) {
+        return List.of(
+                new BotCommand("/start", msg(lang, "bot.command.start")),
+                new BotCommand("/cancel", msg(lang, "bot.command.cancel")),
+                new BotCommand("/settings", msg(lang, "bot.command.settings")),
+                new BotCommand("/subscribe", msg(lang, "bot.command.subscribe")),
+                new BotCommand("/subscriptions", msg(lang, "bot.command.subscriptions")),
+                new BotCommand("/feedback", msg(lang, "bot.command.feedback"))
+        );
     }
 
     /**

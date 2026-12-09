@@ -1284,7 +1284,7 @@ class ExportBotTest {
 
             verify(messengerMock).editMessage(
                     eq(123L), anyInt(),
-                    contains("Please choose your language"),
+                    contains("Выберите язык"),
                     any(InlineKeyboardMarkup.class));
         }
 
@@ -1404,7 +1404,7 @@ class ExportBotTest {
         var repository = mock(BotUserRepository.class);
         when(repository.findById(52L)).thenReturn(Optional.of(BotUser.builder().feedbackBlocked(true).build()));
         var cache = new ConcurrentMapCacheManager(com.tcleaner.dashboard.config.CacheConfig.FEEDBACK_RATE_LIMIT);
-        var feedback = new FeedbackService(messengerMock, repository, cache, 999L);
+        var feedback = new FeedbackService(messengerMock, repository, cache, i18n, 999L);
         var commandHandler = org.springframework.test.util.ReflectionTestUtils.getField(bot, "commandHandler");
         org.springframework.test.util.ReflectionTestUtils.setField(commandHandler, "feedback", feedback);
         when(messengerMock.trySendWithKeyboard(eq(999L), anyString(), any())).thenReturn(true);

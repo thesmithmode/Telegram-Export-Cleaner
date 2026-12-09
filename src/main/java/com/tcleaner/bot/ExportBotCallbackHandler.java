@@ -111,7 +111,7 @@ public class ExportBotCallbackHandler {
         }
         if (ExportBot.CB_SETTINGS_LANGUAGE.equals(data)) {
             messenger.editMessage(chatId, messageId,
-                    i18n.msg(BotLanguage.EN, "bot.start.choose_language"),
+                    i18n.msg(resolveLanguage(userId), "bot.start.choose_language"),
                     keyboards.languageChoiceKeyboard());
             return;
         }
@@ -249,8 +249,8 @@ public class ExportBotCallbackHandler {
         }
         if (feedbackService.moderate(userId, chatId, targetId, blocked)) {
             // Keep the original feedback and both explicit actions: old messages remain usable.
-            messenger.send(chatId, "Обратная связь для пользователя " + targetId
-                    + (blocked ? " запрещена." : " разрешена."));
+            messenger.send(chatId, i18n.msg(resolveLanguage(userId),
+                    blocked ? "bot.feedback.admin.blocked" : "bot.feedback.admin.unblocked", Long.toString(targetId)));
         }
     }
 
@@ -311,6 +311,9 @@ public class ExportBotCallbackHandler {
             return;
         }
         log.info("Пользователь {} выбрал язык: {}", userId, picked.getCode());
+        if (chatId == userId) {
+            messenger.setChatCommands(chatId, i18n.commands(picked));
+        }
         messenger.editMessage(chatId, messageId,
                 i18n.msg(picked, "bot.start.help"),
                 keyboards.mainMenuKeyboard(picked));
