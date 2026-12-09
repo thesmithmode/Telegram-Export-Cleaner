@@ -3,6 +3,7 @@ package com.tcleaner.dashboard.repository;
 import com.tcleaner.dashboard.domain.ChatSubscription;
 import com.tcleaner.dashboard.domain.SubscriptionStatus;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
@@ -36,4 +37,21 @@ public interface ChatSubscriptionRepository extends JpaRepository<ChatSubscripti
             + "WHERE s.status = com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE "
             + "AND s.confirmSentAt IS NOT NULL AND s.confirmSentAt < :archiveCutoff")
     List<ChatSubscription> findDueForArchive(@Param("archiveCutoff") Instant archiveCutoff);
+
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query("UPDATE ChatSubscription s SET s.confirmSentAt = :sentAt, s.updatedAt = :sentAt "
+            + "WHERE s.id = :id AND s.status = com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE "
+            + "AND s.lastConfirmAt = :expectedLastConfirmAt AND s.confirmSentAt IS NULL")
+    int markConfirmSentIfUnchanged(@Param("id") long id,
+                                  @Param("expectedLastConfirmAt") Instant expectedLastConfirmAt,
+                                  @Param("sentAt") Instant sentAt);
+
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query("UPDATE ChatSubscription s SET s.status = com.tcleaner.dashboard.domain.SubscriptionStatus.ARCHIVED, "
+            + "s.updatedAt = :archivedAt WHERE s.id = :id "
+            + "AND s.status = com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE "
+            + "AND s.lastConfirmAt = :expectedLastConfirmAt AND s.confirmSentAt IS NULL")
+    int archiveUnreachableIfUnchanged(@Param("id") long id,
+                                      @Param("expectedLastConfirmAt") Instant expectedLastConfirmAt,
+                                      @Param("archivedAt") Instant archivedAt);
 }
