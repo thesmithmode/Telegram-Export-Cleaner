@@ -130,6 +130,37 @@ class ExportJobProducerTest {
         assertTrue(payload.path("preserve_links").asBoolean());
     }
 
+    @Test
+    void shorterExportWithCachedSourceUsesExpressQueueAndPreservesExplicitFalse() throws Exception {
+        when(valueOps.setIfAbsent(eq("active_export:17"), anyString(), eq(60L), eq(TimeUnit.MINUTES)))
+                .thenReturn(true);
+        when(valueOps.get("cache:ranges:@fixture")).thenReturn("[[1, 200]]");
+        var metadata = new com.tcleaner.ai.AiShorterExportService.Metadata("@fixture", null, null, null,
+                "24h", "2026-03-01T00:00:00", "2026-03-02T00:00:00", null, null, false, "recovery-7");
+
+        jobProducer.enqueueShorter(17, 17, metadata);
+
+        var captor = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(listOps).rightPush(eq("telegram_export_express"), captor.capture());
+        var payload = new ObjectMapper().readTree(captor.getValue());
+        assertTrue(payload.has("preserve_links"));
+        assertFalse(payload.path("preserve_links").asBoolean());
+        assertEquals(0, payload.path("offset_id").asInt());
+        assertEquals(0, payload.path("limit").asInt());
+        verify(users, never()).preservesLinks(17L);
+    }
+
+    @Test
+    void shorterExportWithoutAnOwnerOrChatDoesNotTouchRedis() {
+        var source = new com.tcleaner.ai.AiShorterExportService.Metadata("@fixture", null, null, null,
+                "24h", null, null, null, null, null, null);
+        var noChat = new com.tcleaner.ai.AiShorterExportService.Metadata(null, null, null, null,
+                "24h", null, null, null, null, null, null);
+        assertThrows(IllegalArgumentException.class, () -> jobProducer.enqueueShorter(0, 17, source));
+        assertThrows(IllegalArgumentException.class, () -> jobProducer.enqueueShorter(17, 17, noChat));
+        org.mockito.Mockito.verifyNoInteractions(redis);
+    }
+
     private String capturedQueuePayload() {
         var captor = org.mockito.ArgumentCaptor.forClass(String.class);
         verify(listOps).rightPush(eq("telegram_export"), captor.capture());
@@ -925,6 +956,13 @@ class ExportJobProducerTest {
             when(valueOps.get("queue_msg_ref_state:export_pending")).thenReturn("pending");
 
             assertFalse(jobProducer.isQueueMessageRefFinal("export_pending"));
+        }
+
+        @Test
+        void failedInitialTelegramSendFinalizesTheAbsentQueueReference() {
+            when(valueOps.get("queue_msg_ref_state:export_failed_send")).thenReturn("missing_final");
+
+            assertTrue(jobProducer.isQueueMessageRefFinal("export_failed_send"));
         }
 
         @Test
