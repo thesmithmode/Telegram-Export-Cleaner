@@ -143,8 +143,9 @@ class AiVaultTest {
     void recapRecoveryIsEncryptedScopedAndSupersedesOldButtons() {
         var export = vault.register(42, FIXTURE);
         var credential = new AiVault.Credential("openai", "revision", true);
-        String old = vault.rememberRecap(42, export, credential, "first fixture question", true);
-        String id = vault.rememberRecap(42, export, credential, "latest fixture question", false);
+        var model = new AiProviders.Model("fixture", 1024, null, null);
+        String old = vault.rememberRecap(42, export, credential, "first fixture question", true, model);
+        String id = vault.rememberRecap(42, export, credential, "latest fixture question", false, model);
         assertThat(vault.recovery(41, id)).isEmpty();
         assertThat(vault.recovery(42, old)).isEmpty();
         assertThat(vault.recovery(42, id).orElseThrow().instruction()).isEqualTo("latest fixture question");
