@@ -3,6 +3,7 @@ package com.tcleaner.bot;
 import com.tcleaner.ai.AiProviders;
 import com.tcleaner.ai.AiValidationAdmission;
 import com.tcleaner.ai.AiVault;
+import com.tcleaner.ai.AiShorterExportService;
 import com.tcleaner.core.BotLanguage;
 import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
 import jakarta.annotation.PreDestroy;
@@ -142,6 +143,10 @@ public class BotAiFlow {
     private final String aiSettingsMiniAppUrl;
     private final boolean legacyTelegramKeyFlow;
     private final Supplier<Instant> now;
+    @org.springframework.beans.factory.annotation.Autowired
+    private AiShorterExportService exportSources;
+    @org.springframework.beans.factory.annotation.Autowired
+    private ExportJobProducer exportJobs;
 
     BotAiFlow(AiVault vault, AiProviders providers, BotMessenger messenger,
               BotI18n i18n, BotUserUpserter users) {
@@ -259,6 +264,7 @@ public class BotAiFlow {
                         say(owner, "expired");
                     }
                 }
+                case "smaller" -> smaller(owner, validatedId(args[2]), args.length == 4 ? args[3] : null, admission);
                 case "export" -> openExport(owner, validatedId(args[2]));
                 case "offer" -> requestSnapshot(owner, validatedId(args[2]), message);
                 case "replace" -> {
@@ -744,6 +750,10 @@ public class BotAiFlow {
         Arrays.fill(content, (byte) 0);
         Flow flow = new Flow(Step.RECAP_CHOICE, now.get());
         flow.exportId = exportId;
+        if (exportSources != null) {
+            exportSources.lookup(owner, exportId).map(AiShorterExportService.Metadata::recoveryId)
+                    .flatMap(id -> vault.recovery(owner, id)).ifPresent(parent -> flow.instruction = parent.instruction());
+        }
         replace(owner, flow);
         if (active.isEmpty()) {
             pickRecapProfile(owner, flow);
@@ -751,6 +761,11 @@ public class BotAiFlow {
         }
         useProfile(flow, active.get());
         String disclosure = recapDisclosure(owner, flow);
+        if (flow.instruction != null) {
+            send(owner, disclosure, List.of(row(label(owner, "recap_followup"), action(flow, "resume", "")),
+                    row(label(owner, "other_connection"), action(flow, "pickrecap", ""))));
+            return;
+        }
         send(owner, disclosure, List.of(new InlineKeyboardRow(
                 button(label(owner, "summary"), action(flow, "summary", "")),
                 button(label(owner, "custom_request"), action(flow, "custom", ""))),
@@ -1065,10 +1080,61 @@ public class BotAiFlow {
                 rows.add(row(label(owner, "another_question"), "ai:another:" + id));
             }
             rows.add(row(label(owner, "other_connection"), "ai:otherkey:" + id));
+            if ("too_large".equals(message) && exportSources != null && exportSources.lookup(owner, flow.exportId)
+                    .filter(source -> !periods(source).isEmpty()).isPresent()) {
+                rows.add(row(label(owner, "shorter_period"), "ai:smaller:" + id));
+            }
             send(owner, label(owner, message == null ? "recap_followup" : message), rows);
         } catch (AiVault.Unavailable ex) {
             if (message != null) {
                 say(owner, message);
+            }
+        }
+    }
+
+    private static final Map<String, Integer> DAYS = Map.of("24h", 1, "3d", 3, "7d", 7, "30d", 30);
+
+    private Instant bound(String value, boolean end) {
+        if (value == null) {
+            return now.get();
+        }
+        if (value.length() == 10) {
+            var day = java.time.LocalDate.parse(value).atStartOfDay();
+            return (end ? day.plusDays(1).minusSeconds(1) : day).toInstant(java.time.ZoneOffset.UTC);
+        }
+        try {
+            return java.time.OffsetDateTime.parse(value).toInstant();
+        } catch (java.time.format.DateTimeParseException ex) {
+            return java.time.LocalDateTime.parse(value).toInstant(java.time.ZoneOffset.UTC);
+        }
+    }
+
+    private List<String> periods(AiShorterExportService.Metadata source) {
+        try {
+            long days = source.periodPreset() != null ? DAYS.getOrDefault(source.periodPreset(), 0)
+                    : source.fromDate() == null ? Long.MAX_VALUE
+                    : Duration.between(bound(source.fromDate(), false), bound(source.toDate(), true)).toDays();
+            return List.of("24h", "3d", "7d", "30d").stream().filter(p -> DAYS.get(p) < days).toList();
+        } catch (java.time.DateTimeException ex) {
+            return List.of();
+        }
+    }
+
+    private void smaller(long owner, String id, String period, BotWorkAdmission admission) {
+        var recovery = vault.recovery(owner, id).orElseThrow(AiVault.Unavailable::new);
+        var source = exportSources.lookup(owner, recovery.exportId()).orElseThrow(AiVault.Unavailable::new);
+        if (period == null) {
+            send(owner, label(owner, "shorter_period"), periods(source).stream()
+                    .map(p -> row(i18n.msg(language(owner), "bot.button.last_" + p), "ai:smaller:" + id + ":" + p))
+                    .toList());
+        } else if (periods(source).contains(period)) {
+            Instant end = bound(source.toDate(), true);
+            String task = admission.start(() -> exportJobs.enqueueShorter(owner, owner,
+                    new AiShorterExportService.Metadata(source.chatId(), source.topicId(), source.limit(), source.offsetId(),
+                            period, end.minus(Duration.ofDays(DAYS.get(period))).toString(), end.toString(),
+                            source.keywords(), source.excludeKeywords(), source.preserveLinks(), id)));
+            if (task != null) {
+                say(owner, "shorter_queued");
             }
         }
     }
