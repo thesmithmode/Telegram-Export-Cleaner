@@ -46,7 +46,7 @@ public class BotAiFlow {
     private static final String PREFIX = "ai:";
     private static final String ID_PATTERN = "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}";
 
-    private enum Step { KEY, VERIFY, PROBE, LOADING, PROVIDER, MODEL, RECAP_CHOICE, INSTRUCTION, RETRY, RECAP_PROFILE }
+    private enum Step { KEY, VERIFY, PROBE, LOADING, PROVIDER, MODEL, RECAP_CHOICE, INSTRUCTION, RECAP_PROFILE, RECAP_MODEL }
 
     private static final class Flow {
         final String nonce = UUID.randomUUID().toString();
@@ -824,31 +824,16 @@ public class BotAiFlow {
         flow.step = Step.INSTRUCTION;
     }
 
-    private static final Map<String, Step> ACTION_STAGES = Map.of(
-            "issuer", Step.PROVIDER, "page", Step.MODEL, "model", Step.MODEL,
-            "backmodels", Step.PROBE, "summary", Step.RECAP_CHOICE, "custom", Step.RECAP_CHOICE,
-            "pickrecap", Step.RECAP_CHOICE, "pickprofile", Step.RECAP_PROFILE,
-            "resume", Step.RECAP_CHOICE, "probe", Step.PROBE);
+    private static final Map<String, Step> ACTION_STAGES = Map.ofEntries(
+            Map.entry("issuer", Step.PROVIDER), Map.entry("page", Step.MODEL), Map.entry("model", Step.MODEL),
+            Map.entry("backmodels", Step.PROBE), Map.entry("summary", Step.RECAP_CHOICE),
+            Map.entry("custom", Step.RECAP_CHOICE), Map.entry("pickrecap", Step.RECAP_CHOICE),
+            Map.entry("pickprofile", Step.RECAP_PROFILE), Map.entry("resume", Step.RECAP_CHOICE),
+            Map.entry("probe", Step.PROBE), Map.entry("oncemodels", Step.RECAP_CHOICE),
+            Map.entry("oncepage", Step.RECAP_MODEL), Map.entry("oncemodel", Step.RECAP_MODEL));
     private static final int MODEL_PAGE_SIZE = 8;
 
     private void handleAction(long owner, Flow flow, String action, String argument, BotWorkAdmission admission) {
-        if ("oncemodels".equals(action) && flow.step == Step.RECAP_CHOICE) {
-            loadOneOffModels(owner, flow);
-            return;
-        }
-        if ("oncepage".equals(action) && flow.step == Step.MODEL && flow.exportId != null) {
-            showOneOffModels(owner, flow, Integer.parseInt(argument));
-            return;
-        }
-        if ("oncemodel".equals(action) && flow.step == Step.MODEL && flow.exportId != null) {
-            flow.model = flow.availableModels.get(Integer.parseInt(argument));
-            showRecapChoice(owner, flow);
-            return;
-        }
-        if (flow.step == Step.MODEL && flow.exportId != null) {
-            say(owner, "expired");
-            return;
-        }
         if (flow.step != ACTION_STAGES.get(action)) {
             say(owner, "expired");
             return;
@@ -869,6 +854,12 @@ public class BotAiFlow {
                 showRecapChoice(owner, flow);
             }
             case "resume" -> startRecap(owner, flow, flow.instruction, admission);
+            case "oncemodels" -> loadOneOffModels(owner, flow);
+            case "oncepage" -> showOneOffModels(owner, flow, Integer.parseInt(argument));
+            case "oncemodel" -> {
+                flow.model = flow.availableModels.get(Integer.parseInt(argument));
+                showRecapChoice(owner, flow);
+            }
             case "probe" -> {
                 if (Integer.toString(flow.probeRevision).equals(argument)) {
                     dispatchProbe(owner, flow);
@@ -950,10 +941,12 @@ public class BotAiFlow {
     }
 
     private void showOneOffModels(long owner, Flow flow, int page) {
+        flow.step = Step.RECAP_MODEL;
         showModelPage(owner, flow, page, "oncemodel", "oncepage");
     }
 
     private void showModels(long owner, Flow flow, int page) {
+        flow.step = Step.MODEL;
         showModelPage(owner, flow, page, "model", "page");
     }
 
@@ -963,7 +956,6 @@ public class BotAiFlow {
         if (page < 0 || page >= pages) {
             throw new AiVault.Unavailable();
         }
-        flow.step = Step.MODEL;
         List<InlineKeyboardRow> rows = new ArrayList<>();
         for (int i = page * MODEL_PAGE_SIZE; i < Math.min(models.size(), (page + 1) * MODEL_PAGE_SIZE); i++) {
             rows.add(row(telegramButtonLabel(models.get(i).id()), action(flow, selectAction, Integer.toString(i))));
