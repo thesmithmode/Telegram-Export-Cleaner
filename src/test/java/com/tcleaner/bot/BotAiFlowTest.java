@@ -197,6 +197,41 @@ class BotAiFlowTest {
     }
 
     @Test
+    void oneOffModelCatalogPaginatesAndDoesNotChangeTheDefault() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        List<AiProviders.Model> models = java.util.stream.IntStream.range(0, 9)
+                .mapToObj(index -> new AiProviders.Model("fixture-" + index, 30_000, java.math.BigDecimal.ZERO, null))
+                .toList();
+        when(adapter.listTextModels(any())).thenReturn(models);
+        when(adapter.generateRecap(any(), eq(models.getLast()), anyString(), eq(EXPORT))).thenReturn("Recap");
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:pickrecap:"));
+        callback(OWNER, lastButton("ai:pickprofile:"));
+        callback(OWNER, lastButton("ai:oncemodels:"));
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq("Choose a model"), any(InlineKeyboardMarkup.class));
+        callback(OWNER, lastButton("ai:oncepage:"));
+        assertThat(lastMarkup().getKeyboard().stream().flatMap(List::stream)
+                .map(button -> button.getText())).contains("fixture-8");
+        callback(OWNER, lastButton("ai:oncemodel:"));
+        callback(OWNER, lastButton("ai:summary:"));
+        verify(messenger, timeout(2000)).sendSensitive(OWNER, "Recap", null);
+        assertThat(vault.activeProfile(OWNER).orElseThrow().modelId()).isEqualTo(MODEL.id());
+    }
+
+    @Test
+    void revokedCredentialCannotBeUsedToBrowseOneOffModels() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:pickrecap:"));
+        callback(OWNER, lastButton("ai:pickprofile:"));
+        vault.revokeVerification(OWNER, vault.activeProfile(OWNER).orElseThrow().credential());
+        callback(OWNER, lastButton("ai:oncemodels:"));
+        verify(messenger).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("This action expired"), isNull());
+        verify(adapter, never()).listTextCatalog(any());
+    }
+
+    @Test
     void recapCancelButtonIgnoresStaleJobsAndCancelsOnlyTheCurrentJob() throws Exception {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         var started = new CountDownLatch(1);
