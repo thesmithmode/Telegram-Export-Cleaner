@@ -8,6 +8,7 @@ error swallowing.
 import asyncio
 import os
 import tempfile
+import httpx
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -73,7 +74,7 @@ class TestNotifySubscriptionEmpty:
     async def test_exception_swallowed(self):
         client, patcher = _make_client()
         try:
-            client._http_client.post.side_effect = RuntimeError("network down")
+            client._http_client.post.side_effect = httpx.ReadError("network down")
             # не пробрасывает
             await client.notify_subscription_empty(
                 chat_id=102, chat_label="@y",

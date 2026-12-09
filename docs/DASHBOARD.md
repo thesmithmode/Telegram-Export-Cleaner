@@ -64,6 +64,10 @@ JSON под `/dashboard/api/**` доступен только администр
 
 Stream `stats:events`, JSON в поле `payload` (`StatsEventPayload`). Consumer-group `dashboard-writer`. При старте группа создаётся с Redis `MKSTREAM`, поэтому пустой Redis не блокирует ingestion первого события. Идемпотентность — UNIQUE `task_id` в `export_events`.
 
+Конвертация через `/api/convert` публикует размер текста. Терминальный статус
+ручного экспорта и итерации подписки публикует воркёр по результату доставки.
+Поздние события о начале задачи и размере текста сохраняют терминальный статус.
+
 ACK-стратегия (`StatsStreamConsumer`): poison (битый JSON, пустой payload) → ACK; transient (DB/Redis/downstream) → no ACK → at-least-once retry. Runtime-retry адресно забирает из PEL только упавший `RecordId`; после рестарта один постраничный recovery-проход подбирает весь оставшийся хвост, не давая первой падающей batch заблокировать более новые события. Постоянного polling всего PEL нет.
 
 Для `export.cancelled` отсутствие ссылки на сообщение остаётся retryable, пока ссылка может появиться. Если Java атомарно завершила queued-отмену и отметила `queue_message_ref_final`, notifier пропускает недоступное сообщение, чтобы выполнить ingestion и ACK; временные ошибки Telegram по-прежнему оставляют событие в PEL.

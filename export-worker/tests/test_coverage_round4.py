@@ -57,20 +57,7 @@ def make_job(**overrides) -> ExportRequest:
 
 def _bare_worker() -> ExportWorker:
     """Bare worker без подключений — все клиенты заглушаем тестом."""
-    w = ExportWorker.__new__(ExportWorker)
-    w.telegram_client = None
-    w.queue_consumer = None
-    w.java_client = None
-    w.message_cache = None
-    w.control_redis = None
-    w._redis_pool = None
-    w.running = False
-    w.jobs_processed = 0
-    w.jobs_failed = 0
-    w._cache_stats_task = None
-    w._pending_cancel_finalizations = {}
-    w._cancel_finalization_retry_task = None
-    return w
+    return ExportWorker()
 
 
 def _wire_common(w: ExportWorker) -> ExportWorker:
@@ -82,7 +69,7 @@ def _wire_common(w: ExportWorker) -> ExportWorker:
     w.queue_consumer.mark_job_processing = AsyncMock(return_value=True)
     w.java_client = AsyncMock()
     w.java_client.send_response = AsyncMock(return_value=True)
-    w.java_client.notify_subscription_empty = AsyncMock()
+    w.java_client.notify_subscription_empty = AsyncMock(return_value=True)
     w.java_client.notify_user_failure = AsyncMock()
     w.telegram_client = AsyncMock()
     w.control_redis = AsyncMock()
@@ -381,9 +368,7 @@ class TestSendCompletedResult:
         w.log_memory_usage = MagicMock()
         return w
 
-    async def test_subscription_empty_without_user_chat_id_still_marks_completed(self):
-        """job.source=subscription, msg_count=0, user_chat_id=None →
-        notify_subscription_empty НЕ вызывается, но mark_job_completed да."""
+    async def test_subscription_empty_without_recipient_fails(self):
         w = self._make()
         job = make_job(
             source="subscription", subscription_id=7,
@@ -392,8 +377,9 @@ class TestSendCompletedResult:
         await w._send_completed_result(job, msg_count=0, messages_for_send=[],
                                        chat_info={"title": "T"})
         w.java_client.notify_subscription_empty.assert_not_called()
-        w.queue_consumer.mark_job_completed.assert_awaited()
-        assert w.jobs_processed == 1
+        w.queue_consumer.mark_job_completed.assert_not_awaited()
+        w.queue_consumer.mark_job_failed.assert_awaited_once()
+        assert w.jobs_failed == 1
 
     async def test_zero_messages_non_subscription_logs_but_calls_java(self):
         """msg_count=0, source=bot → java_client.send_response вызывается всё равно."""
@@ -1163,21 +1149,6 @@ class TestQueueConsumerEdges:
         qc.redis_client = None
         result = await qc._finalize_job("t1", "k", "v")
         assert result is False
-
-    async def test_publish_completed_event_with_subscription(self):
-        qc = self._make()
-        qc.redis_client.xadd = AsyncMock()
-        with patch("queue_consumer.settings") as s:
-            s.STATS_STREAM_KEY = "stats:events"
-            await qc._publish_completed_event("t1", bot_user_id=42, subscription_id=7)
-        qc.redis_client.xadd.assert_awaited_once()
-
-    async def test_publish_completed_event_exception_swallowed(self):
-        qc = self._make()
-        qc.redis_client.xadd = AsyncMock(side_effect=RuntimeError("r"))
-        with patch("queue_consumer.settings") as s:
-            s.STATS_STREAM_KEY = "stats:events"
-            await qc._publish_completed_event("t1", bot_user_id=1)
 
     async def test_publish_failed_event_with_all_fields(self):
         qc = self._make()

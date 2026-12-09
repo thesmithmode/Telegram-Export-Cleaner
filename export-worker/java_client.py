@@ -173,9 +173,11 @@ class JavaBotClient:
             return False
 
         try:
+            payload.converted_bytes = os.path.getsize(cleaned_path)
             # Защита от невидимых non-whitespace символов (BOM, ZWSP, ZWJ, форматирование):
             # Java-фильтр пропускает их, Telegram отклоняет sendDocument с пустым телом.
             if await self._file_is_effectively_empty(cleaned_path):
+                payload.converted_bytes = 0
                 logger.info(
                     f"ℹ️ Task {payload.task_id}: Java returned empty text "
                     f"(actual_count={payload.actual_count}) — notifying user "
@@ -1187,8 +1189,8 @@ class JavaBotClient:
 
     async def notify_subscription_empty(
         self, chat_id: int, chat_label: str, from_date: Optional[str], to_date: Optional[str], language=None,
-    ) -> None:
-        """Уведомить пользователя об итерации подписки без новых сообщений."""
+    ) -> bool:
+        """Return whether Telegram accepted the empty-subscription notification."""
         url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
         from_str = self._format_date_human(from_date)
         to_str = self._format_date_human(to_date)
@@ -1197,13 +1199,15 @@ class JavaBotClient:
             response = await self._http_client.post(
                 url, data={"chat_id": chat_id, "text": text}, timeout=self._tg_timeout
             )
-            if response.status_code != 200:
-                logger.warning(
-                    f"Bot API rejected subscription notification for {chat_id}: "
-                    f"{response.status_code} {response.text[:200]}"
-                )
-        except Exception as e:
-            logger.warning(f"Failed to notify user {chat_id} about empty subscription: {_safe_err(e)}")
+            if response.status_code == 200:
+                return True
+            logger.warning(
+                "Bot API rejected subscription notification for %s: HTTP %s",
+                chat_id, response.status_code,
+            )
+        except httpx.RequestError as e:
+            logger.warning("Failed to notify user %s about empty subscription: %s", chat_id, _safe_err(e))
+        return False
 
     @staticmethod
     def _format_date_human(date_str: Optional[str]) -> str:

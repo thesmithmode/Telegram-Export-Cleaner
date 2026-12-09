@@ -82,7 +82,7 @@ public class AiProviders {
 
         default void probeRecap(byte[] secret, Model model) {
             Model shortReply = new Model(model.id(), model.inputBudget(), model.inputPrice(),
-                    model.outputPrice(), 128, model.disableThinking());
+                    model.outputPrice(), Math.min(128, model.outputTokens()), model.disableThinking());
             generateRecap(secret, shortReply, "Reply with OK.", "");
         }
 
