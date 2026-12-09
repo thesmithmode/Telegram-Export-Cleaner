@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-    <title>Настройки ИИ</title>
+    <title id="documentTitle">Настройки ИИ</title>
     <script src="https://telegram.org/js/telegram-web-app.js" defer></script>
     <style>
         :root { color-scheme: light dark; }
@@ -31,6 +31,13 @@
         .model-head { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
         .model-id { font-weight: 650; overflow-wrap: anywhere; }
         .default { color: var(--tg-theme-link-color, #2481cc); white-space: nowrap; font-size: 12px; }
+        .free-badge { color: #087b35; background: #d9f4e3; border-radius: 999px;
+            padding: 2px 9px; white-space: nowrap; font-size: 12px; font-weight: 700; }
+        #modelFilters { display: flex; gap: 8px; margin-top: 12px; }
+        #modelFilters button { min-height: 36px; }
+        #modelFilters button[aria-pressed="false"] { background: transparent; color: var(--tg-theme-button-color, #2481cc);
+            border: 1px solid var(--tg-theme-button-color, #2481cc); }
+        #modelFilters button:disabled { opacity: .58; cursor: not-allowed; }
         .price { font-size: 13px; }
         .credential { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
         .credential button { min-height: 36px; background: transparent; color: var(--tg-theme-destructive-text-color, #c33); }
@@ -40,22 +47,27 @@
 </head>
 <body>
 <main id="app">
-    <h1>Настройки ИИ</h1>
-    <p class="muted">Ваш API-ключ отправляется напрямую на сервер и хранится в зашифрованном виде. В Telegram он не отправляется.</p>
-    <section class="panel" aria-label="Добавить API-ключ">
-        <label for="provider">Провайдер</label>
+    <h1 id="pageTitle">Настройки ИИ</h1>
+    <p id="intro" class="muted">Ваш API-ключ отправляется напрямую на сервер и хранится в зашифрованном виде. В Telegram он не отправляется.</p>
+    <section id="formSection" class="panel" aria-label="Добавить API-ключ">
+        <label id="providerLabel" for="provider">Провайдер</label>
         <select id="provider"></select>
-        <label for="key">API-ключ</label>
+        <label id="keyLabel" for="key">API-ключ</label>
         <input id="key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"
                placeholder="Вставьте ключ провайдера" maxlength="512">
         <button id="loadModels" class="primary" type="button">Найти модели</button>
-        <label for="search">Фильтр моделей</label>
+        <label id="searchLabel" for="search">Фильтр моделей</label>
         <input id="search" type="search" autocomplete="off" placeholder="Поиск по названию">
+        <div id="modelFilters" hidden>
+            <button id="freeFilter" type="button" aria-pressed="true">Бесплатные</button>
+            <button id="allFilter" type="button" aria-pressed="false">Все модели</button>
+        </div>
+        <p id="noFreeModels" class="empty" hidden></p>
         <div id="models" aria-live="polite"></div>
     </section>
     <p id="status" role="status" aria-live="polite">Подключение к Telegram…</p>
     <section>
-        <h2>Сохранённые подключения</h2>
+        <h2 id="credentialsHeading">Сохранённые подключения</h2>
         <div id="credentials" class="panel"><span class="empty">Загрузка…</span></div>
     </section>
 </main>
