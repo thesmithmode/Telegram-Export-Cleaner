@@ -81,7 +81,8 @@ class ReleaseQueueGuardTests(unittest.TestCase):
                               true) echo 'id=123 addr=172.24.0.5:45361 cmd=blmove' ;;
                               ipv6) echo 'id=123 addr=[fd00:0:0:0:0:0:0:5]:45361 cmd=blmove' ;;
                               mapped) echo 'id=123 addr=[::ffff:172.24.0.5]:45361 cmd=blmove' ;;
-                              absent) echo 'id=123 addr=172.24.0.55:45361 cmd=blmove' ;;
+                              absent) printf '%s\n' 'id=123 addr=172.24.0.55:45361 cmd=blmove' \
+                                                    'id=124 addr=/tmp/redis.sock:0 cmd=client|list' ;;
                             esac ;;
                         esac
                         ;;
@@ -339,7 +340,14 @@ class RedisFenceIntegrationTest(unittest.TestCase):
                 case "$1" in
                   ps) printf '%s\n' 'telegram-export-java-bot old-java' \
                           'telegram-export-worker old-worker' 'telegram-export-redis old-redis' ;;
-                  inspect) echo 'running 172.24.0.5' ;;
+                  inspect)
+                    case "$3:$4" in
+                      '{{.State.Status}}:old-worker') echo running ;;
+                      *NetworkSettings*:old-worker) echo 'shared-net|172.24.0.5|' ;;
+                      *NetworkSettings*:old-redis) echo 'shared-net|172.24.0.2|' ;;
+                      *) exit 99 ;;
+                    esac
+                    ;;
                   exec) shift 3; exec redis-cli -s "$TEST_REDIS_SOCKET" "$@" ;;
                   stop)
                     touch "$TEST_STOP_STARTED"

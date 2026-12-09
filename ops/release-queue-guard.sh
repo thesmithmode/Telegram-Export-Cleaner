@@ -220,6 +220,10 @@ try:
         host, port = endpoint.rsplit(":", 1)
         if not port.isdecimal():
             raise ValueError
+        # The worker connects via TCP. Redis CLI can also be connected over its
+        # own Unix socket (address /path:0 in CLIENT LIST).
+        if host.startswith("/") and port == "0":
+            continue
         if normalized(host.strip("[]")) in previous:
             sys.exit(3)
 except (ValueError, StopIteration):
