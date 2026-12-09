@@ -133,7 +133,10 @@ async def test_confirmed_delivery_is_finalized_after_redis_recovers(
             recovery.assert_awaited_once()
             await resumed.message_cache.close()
         else:
-            await resumed._resume_confirmed_deliveries()
+            resumed.initialize = AsyncMock(return_value=True)
+            resumed.cleanup = AsyncMock()
+            resumed.queue_consumer.get_job = AsyncMock(side_effect=asyncio.CancelledError)
+            await resumed.run()
         await resumed._resume_confirmed_deliveries()
         assert await redis.exists(f"job:completed:{job.task_id}")
         assert not await redis.exists(f"job:delivery-started:{job.task_id}")

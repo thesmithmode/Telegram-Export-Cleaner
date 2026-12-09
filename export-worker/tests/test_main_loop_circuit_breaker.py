@@ -27,16 +27,9 @@ def _build_worker_with_failing_queue(error_count: int) -> ExportWorker:
     """ExportWorker, у которого initialize() = True и queue_consumer.get_job
     кидает RuntimeError бесконечно. Управление через mock'и, без реального Redis.
     """
-    worker = ExportWorker.__new__(ExportWorker)
-    worker.running = False
-    worker.worker_id = "test-worker"
+    worker = ExportWorker()
     worker.queue_consumer = MagicMock()
     worker.queue_consumer.get_job = AsyncMock(side_effect=RuntimeError("simulated upstream failure"))
-    worker.message_cache = None
-    worker.control_redis = None
-    worker._cache_stats_task = None
-    worker._pending_cancel_finalizations = {}
-    worker._cancel_finalization_retry_task = None
     worker.cleanup = AsyncMock()
     worker.initialize = AsyncMock(return_value=True)
     worker._update_all_queue_positions = AsyncMock()
