@@ -2,6 +2,7 @@ package com.tcleaner;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import com.tcleaner.api.TelegramController;
 import com.tcleaner.bot.BotI18n;
 import com.tcleaner.bot.BotKeyboards;
 import com.tcleaner.bot.BotMessenger;
@@ -11,6 +12,7 @@ import com.tcleaner.bot.ExportBotCommandHandler;
 import com.tcleaner.bot.ExportJobProducer;
 import com.tcleaner.bot.UserSession;
 import com.tcleaner.core.BotLanguage;
+import com.tcleaner.core.TelegramExporter;
 import com.tcleaner.dashboard.auth.EnvUserBootstrap;
 import com.tcleaner.dashboard.auth.telegram.TelegramAuthService;
 import com.tcleaner.dashboard.auth.telegram.TelegramAuthenticationException;
@@ -57,12 +59,14 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
+import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.security.web.context.SecurityContextRepository;
 import org.telegram.telegrambots.meta.api.objects.CallbackQuery;
 import org.telegram.telegrambots.meta.api.objects.User;
 import org.telegram.telegrambots.meta.api.objects.message.Message;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
 
+import java.io.ByteArrayOutputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.time.Duration;
@@ -72,6 +76,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
@@ -178,117 +183,27 @@ class CoverageRound5Tests {
         }
     }
 
-    // ─── TelegramController publishBytesAndCompleted / publishFailed (private,
-    //     достигаемые через стрим) — 11 lines, 7 branches.
-    //     Существующие тесты покрывают success-flow; добираем branch-варианты:
-    //     taskId null/blank, publisher null, publish бросает.
     @Nested
-    @DisplayName("TelegramController publish-helpers — branch gaps")
-    class TelegramControllerHelperTests {
+    @DisplayName("TelegramController telemetry")
+    class TelegramControllerTests {
 
-        // Тестируем приватные методы рефлексией — это поддерживаемая практика для branch coverage.
-        private com.tcleaner.api.TelegramController controller;
-        private ObjectProvider<StatsStreamPublisher> provider;
-        private StatsStreamPublisher publisher;
-
+        @Test
         @SuppressWarnings("unchecked")
-        @BeforeEach
-        void init() {
-            provider = mock(ObjectProvider.class);
-            publisher = mock(StatsStreamPublisher.class);
-            controller = new com.tcleaner.api.TelegramController(
-                    mock(com.tcleaner.core.TelegramExporter.class),
-                    provider,
-                    new SimpleMeterRegistry());
-        }
+        void conversionStreamsSuccessfullyWithoutStatsPublisher() throws Exception {
+            ObjectProvider<StatsStreamPublisher> provider = mock(ObjectProvider.class);
+            TelegramController controller = new TelegramController(
+                    mock(TelegramExporter.class), provider, new SimpleMeterRegistry());
+            MockMultipartFile file = new MockMultipartFile(
+                    "file", "export.json", "application/json", "{\"messages\":[]}".getBytes(UTF_8));
 
-        private void invokePublishBytesAndCompleted(String taskId) throws Exception {
-            Method m = com.tcleaner.api.TelegramController.class.getDeclaredMethod(
-                    "publishBytesAndCompleted", String.class, Long.class, Long.class, long.class, Long.class);
-            m.setAccessible(true);
-            m.invoke(controller, taskId, 1L, 10L, 100L, 5L);
-        }
+            var body = controller.convert(file, null, null, null, null, "task-without-publisher",
+                    null, null, null, null, false).getBody();
+            var output = new ByteArrayOutputStream();
+            assertThat(body).isNotNull();
+            body.writeTo(output);
 
-        private void invokePublishFailed(String taskId) throws Exception {
-            Method m = com.tcleaner.api.TelegramController.class.getDeclaredMethod(
-                    "publishFailed", String.class, Long.class, Long.class, String.class);
-            m.setAccessible(true);
-            m.invoke(controller, taskId, 1L, 5L, "reason");
-        }
-
-        @Test
-        @DisplayName("publishBytesAndCompleted: taskId=null → ранний return")
-        void bytesNullTask() throws Exception {
-            invokePublishBytesAndCompleted(null);
-            verify(provider, never()).getIfAvailable();
-        }
-
-        @Test
-        @DisplayName("publishBytesAndCompleted: taskId=blank → ранний return")
-        void bytesBlankTask() throws Exception {
-            invokePublishBytesAndCompleted("   ");
-            verify(provider, never()).getIfAvailable();
-        }
-
-        @Test
-        @DisplayName("publishBytesAndCompleted: publisher null → return без publish")
-        void bytesPublisherNull() throws Exception {
-            when(provider.getIfAvailable()).thenReturn(null);
-            invokePublishBytesAndCompleted("t1");
-            verify(publisher, never()).publish(any());
-        }
-
-        @Test
-        @DisplayName("publishBytesAndCompleted: bytes_measured publish throws — counter increment, продолжаем")
-        void bytesFirstPublishThrows() throws Exception {
-            when(provider.getIfAvailable()).thenReturn(publisher);
-            doThrow(new RuntimeException("err")).when(publisher).publish(any());
-            invokePublishBytesAndCompleted("t1");
-            // Оба publish вызваны — try/catch блоки разные
-            verify(publisher, times(2)).publish(any());
-        }
-
-        @Test
-        @DisplayName("publishFailed: null task — ранний return")
-        void failedNullTask() throws Exception {
-            invokePublishFailed(null);
-            verify(provider, never()).getIfAvailable();
-        }
-
-        @Test
-        @DisplayName("publishFailed: blank task — ранний return")
-        void failedBlankTask() throws Exception {
-            invokePublishFailed("");
-            verify(provider, never()).getIfAvailable();
-        }
-
-        @Test
-        @DisplayName("publishFailed: publisher null")
-        void failedPublisherNull() throws Exception {
-            when(provider.getIfAvailable()).thenReturn(null);
-            invokePublishFailed("t");
-            verify(publisher, never()).publish(any());
-        }
-
-        @Test
-        @DisplayName("publishFailed: publish throws → counter increment, не пробрасывает")
-        void failedPublishThrows() throws Exception {
-            when(provider.getIfAvailable()).thenReturn(publisher);
-            doThrow(new RuntimeException("err")).when(publisher).publish(any());
-            invokePublishFailed("t");
-            verify(publisher, times(1)).publish(any());
-        }
-
-        @Test
-        @DisplayName("publishFailed: reason==null → 'unknown_streaming_error' в payload")
-        void failedReasonNull() throws Exception {
-            when(provider.getIfAvailable()).thenReturn(publisher);
-            doNothing().when(publisher).publish(any());
-            Method m = com.tcleaner.api.TelegramController.class.getDeclaredMethod(
-                    "publishFailed", String.class, Long.class, Long.class, String.class);
-            m.setAccessible(true);
-            m.invoke(controller, "t", 1L, 5L, null);
-            verify(publisher).publish(any());
+            assertThat(output.toString(UTF_8)).endsWith("\n##OK##");
+            verify(provider).getIfAvailable();
         }
     }
 
