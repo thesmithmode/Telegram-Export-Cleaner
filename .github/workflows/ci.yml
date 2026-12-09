@@ -152,6 +152,15 @@ jobs:
       - name: Assert rendered Redis command and healthcheck omit the password
         run: ops/check-prod-compose-redis-secret.sh
 
+      - name: Test release queue guard without production access
+        run: |
+          if ! command -v redis-server redis-cli >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y redis-server
+          fi
+          command -v redis-server redis-cli
+          python3 ops/test-release-queue-guard.py
+
   # ─── Java stack smoke test ────────────────────────────────────────────────────
   # Запускает реальный JAR (не mock-контекст) и проверяет HTTP-контракты фильтров.
   # Закрывает gap: unit-тесты с Mockito не могут гарантировать, что фильтры

@@ -826,9 +826,45 @@ class BotAiFlowTest {
     }
 
     @Test
+    void zaiCanBeConfiguredAndRecapsTheSelectedExport() {
+        var glm = new AiProviders.Model("glm-4.7-flash", 28_000,
+                java.math.BigDecimal.ZERO, java.math.BigDecimal.ZERO);
+        String glmKey = "SyntheticGLM1234567890123456.suffix77";
+        var registry = mock(AiProviders.class);
+        when(registry.adapters()).thenReturn(List.of(adapter));
+        when(registry.get("zai")).thenReturn(adapter);
+        when(registry.recapModel(any())).thenReturn(glm);
+        when(adapter.id()).thenReturn("zai");
+        when(adapter.label()).thenReturn("Z.ai / GLM");
+        when(adapter.listTextModels(any())).thenReturn(List.of(glm));
+        when(adapter.generateRecap(any(), eq(glm), anyString(), eq(EXPORT))).thenReturn("GLM recap fixture");
+        var users = mock(BotUserUpserter.class);
+        when(users.getLanguage(anyLong())).thenReturn(Optional.of("en"));
+        flow.shutdown();
+        flow = new BotAiFlow(vault, registry, messenger, new BotI18n(new BotI18nConfig().botMessageSource()), users);
+
+        beginSetup(OWNER);
+        flow.message(message(OWNER, glmKey));
+        awaitModels();
+        assertThat(vault.activeProfile(OWNER)).isEmpty();
+        selectAndProbe(OWNER);
+        verifySaved(OWNER);
+        var profile = vault.activeProfile(OWNER).orElseThrow();
+        assertThat(profile.credential().provider()).isEqualTo("zai");
+        assertThat(profile.modelId()).isEqualTo("glm-4.7-flash");
+        assertThat(vault.openKey(OWNER, profile.credential())).isEqualTo(bytes(glmKey));
+        assertThat(jdbc.queryForObject("SELECT secret FROM ai_credentials", byte[].class)).isNotEqualTo(bytes(glmKey));
+
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:summary:"));
+        verify(messenger, timeout(2000)).sendSensitive(OWNER, "GLM recap fixture", null);
+        verify(adapter).generateRecap(any(), eq(glm), anyString(), eq(EXPORT));
+    }
+
+    @Test
     void unsupportedProvidersCannotStartSetup() {
         callback(OWNER, "ai:custom:c-fixture");
-        callback(OWNER, "ai:replace:zai");
+        callback(OWNER, "ai:replace:moonshot");
         flow.message(message(OWNER, FAKE));
         verify(adapter, never()).listTextModels(any());
         assertThat(vault.activeProfile(OWNER)).isEmpty();

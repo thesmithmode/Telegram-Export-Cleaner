@@ -158,7 +158,7 @@ public class AiProviders {
     }
 
     public static boolean supportsRecap(String provider) {
-        return java.util.Set.of("openai", "anthropic", "google", "minimax").contains(provider);
+        return java.util.Set.of("openai", "anthropic", "google", "minimax", "zai").contains(provider);
     }
 
     public Model recapModel(AiVault.Profile profile) {
@@ -280,6 +280,12 @@ public class AiProviders {
         public List<Model> listTextModels(byte[] secret) {
             if (!supportsRecap(id)) {
                 throw new Failure(Error.MODEL);
+            }
+            if ("zai".equals(id)) {
+                // Z.ai does not document a compatible model-list endpoint. Keep the
+                // curated catalog order (free first); the chosen model is probed
+                // with the supplied key before the bot stores a verified profile.
+                return models;
             }
             var selected = new java.util.TreeMap<String, Model>();
             var cursors = new java.util.HashSet<String>();
