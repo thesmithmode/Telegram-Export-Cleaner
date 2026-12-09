@@ -218,7 +218,7 @@ class OpenRouterAdapterTest {
                     {"data":[
                       {"id":"vendor/no-architecture","context_length":8192},
                       {"id":"vendor/no-input-modalities","architecture":{"output_modalities":["text"]},"context_length":8192},
-                      {"id":"vendor/null-modalities","architecture":{"input_modalities":null,"output_modalities":null},"context_length":8192},
+                      {"id":"vendor/null-modalities","architecture":{"input_modalities":null,"output_modalities":null},"endpoints":null,"context_length":8192},
                       {"id":"vendor/empty-prices","context_length":8192,"pricing":{"prompt":"","completion":null}},
                       {"id":"vendor/empty-modalities","architecture":{"input_modalities":[],"output_modalities":[]},"context_length":8192},
                       {"id":"vendor/wrong-modality-type","architecture":{"output_modalities":"text"},"context_length":8192},
@@ -284,6 +284,7 @@ class OpenRouterAdapterTest {
         assertCatalogStatus(503, AiProviders.Error.OVERLOAD);
         assertCatalogStatus(504, AiProviders.Error.TIMEOUT);
         assertCatalogStatus(400, AiProviders.Error.RESPONSE);
+        assertCatalogStatus(101, AiProviders.Error.RESPONSE);
     }
 
     @org.junit.jupiter.params.ParameterizedTest
@@ -303,6 +304,7 @@ class OpenRouterAdapterTest {
     @Test
     void rejectsMalformedCatalogEnvelopeAndProviderErrorPayload() {
         assertCatalogFailure("[]", AiProviders.Error.RESPONSE);
+        assertCatalogFailure("{\"data\":{}}", AiProviders.Error.RESPONSE);
         assertCatalogFailure("{\"error\":{\"message\":\"denied\"}}", AiProviders.Error.RESPONSE);
     }
 
