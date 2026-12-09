@@ -1810,4 +1810,86 @@ class BotAiFlowTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ai_exports", Integer.class)).isEqualTo(1);
         verify(adapter, never()).generateRecap(any(), any(), anyString(), anyString());
     }
+
+    @Test
+    void callbackAndMessageGuardsRejectForeignUpdatesAndMalformedActions() {
+        assertThat(BotAiFlow.isAiCallback(null)).isFalse();
+        assertThat(BotAiFlow.isAiCallback("sub:confirm")).isFalse();
+        assertThat(BotAiFlow.isAiCallback("ai:keys")).isTrue();
+        assertThat(flow.canCancel(OWNER)).isFalse();
+
+        var plain = mock(CallbackQuery.class);
+        when(plain.getData()).thenReturn("sub:confirm");
+        assertThat(flow.callback(plain, message(OWNER, null))).isFalse();
+        verify(messenger, never()).answerCallback(anyString());
+
+        var zeroOwner = mock(CallbackQuery.class);
+        when(zeroOwner.getData()).thenReturn("ai:keys");
+        when(zeroOwner.getId()).thenReturn("zero");
+        var zeroUser = mock(User.class);
+        when(zeroUser.getId()).thenReturn(0L);
+        when(zeroOwner.getFrom()).thenReturn(zeroUser);
+        assertThat(flow.callback(zeroOwner, message(OWNER, null))).isTrue();
+        verify(messenger).answerCallback("zero");
+        verify(messenger, never()).sendSensitive(eq(0L), anyString(), any());
+
+        var foreign = mock(CallbackQuery.class);
+        when(foreign.getData()).thenReturn("ai:keys");
+        when(foreign.getId()).thenReturn("foreign");
+        User foreignUser = mock(User.class);
+        when(foreignUser.getId()).thenReturn(OWNER);
+        when(foreign.getFrom()).thenReturn(foreignUser);
+        assertThat(flow.callback(foreign, message(OTHER, null))).isTrue();
+        verify(messenger).answerCallback("foreign");
+        verify(messenger, never()).sendSensitive(eq(OWNER), anyString(), any());
+
+        var malformed = mock(CallbackQuery.class);
+        when(malformed.getData()).thenReturn("ai:remove");
+        when(malformed.getId()).thenReturn("malformed");
+        when(malformed.getFrom()).thenReturn(foreignUser);
+        assertThat(flow.callback(malformed, message(OWNER, null))).isTrue();
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith("AI analysis"), isNull());
+
+        assertThat(flow.message(mock(Message.class))).isFalse();
+        Message foreignMessage = message(OWNER, "ordinary text");
+        when(foreignMessage.getChatId()).thenReturn(OTHER);
+        assertThat(flow.message(foreignMessage)).isFalse();
+    }
+
+    @Test
+    void expiredKeyReplyIsDeletedAndClearsTheInteractiveFlow() {
+        var time = new java.util.concurrent.atomic.AtomicReference<>(java.time.Instant.now());
+        var registry = mock(AiProviders.class);
+        when(registry.adapters()).thenReturn(List.of(adapter));
+        when(registry.get("openai")).thenReturn(adapter);
+        flow.shutdown();
+        flow = new BotAiFlow(vault, registry, messenger,
+                new BotI18n(new BotI18nConfig().botMessageSource()), mock(BotUserUpserter.class), time::get);
+        beginSetup(OWNER);
+        assertThat(flow.canCancel(OWNER)).isTrue();
+
+        time.updateAndGet(t -> t.plusSeconds(601));
+        Message reply = message(OWNER, FAKE);
+        assertThat(flow.message(reply)).isTrue();
+        verify(messenger).deleteSensitiveMessage(OWNER, 10);
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith("This action expired"), isNull());
+        verify(adapter, never()).listTextModels(any());
+        assertThat(flow.isInteractive(OWNER)).isFalse();
+        assertThat(flow.canCancel(OWNER)).isFalse();
+    }
+
+    @Test
+    void incompleteProviderRatesUseTheUnknownPriceLabel() {
+        var incompletePrice = new AiProviders.Model("fixture-partial-price", 28_000,
+                java.math.BigDecimal.ONE, null);
+        when(adapter.listTextModels(any())).thenReturn(List.of(incompletePrice));
+        beginSetup(OWNER);
+        flow.message(message(OWNER, FAKE));
+        awaitModels();
+        callback(OWNER, lastButton("ai:model:"));
+
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("Unknown"),
+                any(InlineKeyboardMarkup.class));
+        assertThat(lastButton("ai:probe:")).startsWith("ai:probe:");
+    }
 }
