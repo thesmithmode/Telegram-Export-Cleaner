@@ -101,7 +101,8 @@ jobs:
   # ─── 3. Деплой на сервер ─────────────────────────────────────────────────────
   deploy:
     name: Deploy to Production
-    runs-on: ubuntu-latest
+    # Use the same Redis major for the pre-SSH guard as in production.
+    runs-on: ubuntu-24.04
     needs: docker
     timeout-minutes: 15
     concurrency:
@@ -115,6 +116,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y redis-server
           command -v redis-server redis-cli
+          redis-server --version | grep -Eq 'v=7[.]'
           python3 ops/test-release-queue-guard.py
 
       - name: Create production env file
