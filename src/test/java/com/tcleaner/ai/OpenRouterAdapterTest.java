@@ -173,6 +173,20 @@ class OpenRouterAdapterTest {
         assertCatalogStatus(400, AiProviders.Error.RESPONSE);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"401,AUTH", "403,POLICY"})
+    void generationPolicyDenialIsRecoverableButInvalidKeyStillMeansAuthenticationFailure(
+            int status, AiProviders.Error expected) {
+        var providers = new AiProviders(new ObjectMapper(), request -> reply(status,
+                "{\"error\":{\"message\":\"synthetic generation policy denial\"}}"), "", "");
+        var model = new AiProviders.Model("vendor/model:free", 8000, null, null);
+
+        assertThatThrownBy(() -> providers.get("openrouter")
+                .generateRecap(KEY.getBytes(StandardCharsets.US_ASCII), model, "Summarize", "Synthetic export"))
+                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                        ex -> assertThat(ex.error()).isEqualTo(expected));
+    }
+
     @Test
     void rejectsMalformedCatalogEnvelopeAndProviderErrorPayload() {
         assertCatalogFailure("[]", AiProviders.Error.RESPONSE);

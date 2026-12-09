@@ -33,7 +33,7 @@ public class AiProviders {
 
     public enum Verification { VERIFIED, DEFERRED }
 
-    public enum Error { AUTH, QUOTA, MODEL, NETWORK, RESPONSE, CONTEXT }
+    public enum Error { AUTH, QUOTA, MODEL, NETWORK, RESPONSE, CONTEXT, POLICY }
 
     public static final class Failure extends RuntimeException {
         private final Error error;
@@ -180,13 +180,19 @@ public class AiProviders {
     public Model recapModel(AiVault.Profile profile) {
         return get(profile.credential().provider()).models().stream()
                 .filter(model -> model.id().equals(profile.modelId()))
-                .map(model -> withBudget(model, profile.inputBudget()))
-                .findFirst().orElseGet(() -> withBudget(model(profile.modelId()), profile.inputBudget()));
+                .map(model -> withBudget(model, profile.inputBudget(), profile.outputTokens()))
+                .findFirst().orElseGet(() -> withBudget(model(profile.modelId()),
+                        profile.inputBudget(), profile.outputTokens()));
     }
 
     private static Model withBudget(Model model, int budget) {
         return new Model(model.id(), budget, model.inputPrice(), model.outputPrice(),
                 model.outputTokens(), model.disableThinking());
+    }
+
+    private static Model withBudget(Model model, int budget, int outputTokens) {
+        return new Model(model.id(), budget, model.inputPrice(), model.outputPrice(),
+                outputTokens > 0 ? outputTokens : model.outputTokens(), model.disableThinking());
     }
 
     public static boolean looksLikeKey(String token) {

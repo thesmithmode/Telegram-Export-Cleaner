@@ -15,6 +15,9 @@
     const noFreeModels = document.getElementById('noFreeModels');
     let sessionToken = null;
     let modelRows = [];
+    let savedRevision = null;
+    let currentCatalog = null;
+    let settingsRequest = 0;
     let activeModelFilter = 'free';
 
     const tg = window.Telegram && window.Telegram.WebApp;
@@ -32,7 +35,9 @@
         wait: 'Wait a few seconds before the next validation.',
         saturated: 'Too many keys are being checked right now. Try again later.',
         cooldown: 'Checks were paused after repeated requests. Try again later.',
+        credential_changed: 'This connection changed. Reopen settings and choose it again.',
         catalog_expired: 'The model list expired. Select “Find models” again; your key is still in the field.',
+        policy: 'The provider blocked this request under its policies.',
         auth: 'The session or key could not be verified. Check it and open this page from Telegram.',
         quota: 'The provider rejected the request because of the account limit.',
         model: 'The provider does not support this model.',
@@ -48,7 +53,9 @@
         wait: 'Подождите несколько секунд перед следующей проверкой.',
         saturated: 'Сейчас проверяют слишком много ключей. Повторите позже.',
         cooldown: 'Слишком частые проверки временно приостановлены. Повторите позже.',
+        credential_changed: 'Подключение изменилось. Откройте настройки заново и выберите его снова.',
         catalog_expired: 'Список моделей устарел. Нажмите «Найти модели» ещё раз; ключ остался в поле.',
+        policy: 'Провайдер заблокировал этот запрос по своим правилам.',
         auth: 'Не удалось подтвердить сессию или ключ. Проверьте ввод и откройте приложение из Telegram.',
         quota: 'Провайдер отклонил запрос из-за лимита аккаунта.',
         model: 'Провайдер не поддерживает эту модель.',
@@ -81,9 +88,10 @@
             });
             if (!response.ok) throw new Error('auth');
             sessionToken = (await response.json()).token;
-            await Promise.all([loadProviders(), loadCredentials()]);
-            setStatus(t('Введите ключ и выберите модель. Нажатие «Проверить и сохранить» выполнит один тестовый запрос.',
-                'Enter your key and choose a model. “Probe and save” sends one test request.'));
+            await loadProviders();
+            await loadCredentials();
+            setStatus(t('Добавьте ключ или выберите сохранённое подключение. «Проверить и сохранить» отправит один тестовый запрос.',
+                'Add a key or select a saved connection. “Probe and save” sends one test request.'));
         } catch (error) {
             showError(error);
         }
@@ -92,8 +100,8 @@
     async function api(path, options) {
         const headers = Object.assign({ 'X-Mini-App-Session': sessionToken }, options.headers || {});
         const response = await fetch('/dashboard/mini-app/api/ai/' + path, Object.assign({
-            credentials: 'omit', cache: 'no-store', headers
-        }, options));
+            credentials: 'omit', cache: 'no-store'
+        }, options, { headers: headers }));
         if (!response.ok) {
             let body = {};
             try { body = await response.json(); } catch (_) { /* no body */ }
@@ -120,7 +128,9 @@
     }
 
     async function loadCredentials() {
+        const request = ++settingsRequest;
         const settings = await api('settings', { method: 'GET' });
+        if (request !== settingsRequest) return;
         credentialsRoot.replaceChildren();
         if (!settings.credentials.length) {
             credentialsRoot.textContent = t('Пока нет сохранённых ключей.', 'No saved connections yet.');
@@ -137,56 +147,93 @@
             label.textContent = (provider ? provider.textContent : credential.provider) + active;
             const remove = document.createElement('button');
             remove.type = 'button';
+            remove.className = 'remove-credential';
             remove.textContent = t('Удалить', 'Delete');
             remove.addEventListener('click', function () { deleteCredential(credential); });
-            row.append(label, remove);
+            const edit = document.createElement('button');
+            edit.type = 'button';
+            edit.textContent = t('Сменить модель', 'Change model');
+            edit.addEventListener('click', function () {
+                providerSelect.value = credential.provider;
+                keyInput.value = '';
+                savedRevision = credential.revision;
+                loadModels();
+            });
+            row.append(label);
+            if (provider) row.append(edit);
+            row.append(remove);
             credentialsRoot.appendChild(row);
         });
     }
 
-    loadButton.addEventListener('click', function () { loadModels(0); });
+    loadButton.addEventListener('click', loadModels);
 
-    async function loadModels(waitRetries) {
+    function clearCatalog() {
+        currentCatalog = null;
         modelsRoot.replaceChildren();
         modelFilters.hidden = true;
         noFreeModels.hidden = true;
         modelRows = [];
+        loadButton.disabled = false;
+    }
+
+    function resetFormSelection() {
+        savedRevision = null;
+        clearCatalog();
+        setStatus('');
+    }
+
+    function catalogIsCurrent(catalog) {
+        return currentCatalog === catalog && providerSelect.value === catalog.provider
+            && keyInput.value === (catalog.key || '') && savedRevision === (catalog.revision || null);
+    }
+
+    function loadModels() {
+        clearCatalog();
         const provider = providerSelect.value;
         const key = keyInput.value;
-        if (!key) { setStatus(t('Введите API-ключ.', 'Enter an API key.')); return; }
+        if (!key && !savedRevision) {
+            setStatus(t('Введите API-ключ.', 'Enter an API key.'));
+            return;
+        }
+        const catalog = savedRevision ? { provider, revision: savedRevision } : { provider, key };
+        currentCatalog = catalog;
+        return requestModels(catalog, 0);
+    }
+
+    async function requestModels(catalog, waitRetries) {
+        if (!catalogIsCurrent(catalog)) return;
         loadButton.disabled = true;
         setStatus(t('Загружаю список доступных моделей…', 'Loading available models…'));
         try {
             const models = await api('models', {
                 method: 'POST', headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ provider: provider, key: key })
+                body: JSON.stringify(catalog)
             });
-            renderModels(models);
+            if (!catalogIsCurrent(catalog)) return;
+            renderModels(models, catalog);
             setStatus(models.length ? t('Выберите модель. Цена указана на каждой строке.',
-                'Choose a model. Each row shows its price.') : t('Для этого ключа модели не найдены.',
-                'No models were found for this key.'));
+                'Choose a model. Each row shows its price.') : t('Модели для этого подключения не найдены.',
+                'No models were found for this connection.'));
         } catch (error) {
+            if (!catalogIsCurrent(catalog)) return;
             if (error.message === 'wait' && waitRetries < 3) {
-                await countdown(loadButton, 5);
-                return await loadModels(waitRetries + 1);
+                await countdown(catalog);
+                return await requestModels(catalog, waitRetries + 1);
             }
             showError(error);
         } finally {
-            loadButton.disabled = false;
+            if (catalogIsCurrent(catalog)) loadButton.disabled = false;
         }
     }
 
-    providerSelect.addEventListener('change', function () {
-        modelsRoot.replaceChildren();
-        modelFilters.hidden = true;
-        noFreeModels.hidden = true;
-        modelRows = [];
-    });
+    providerSelect.addEventListener('change', resetFormSelection);
+    keyInput.addEventListener('input', resetFormSelection);
     searchInput.addEventListener('input', filterModels);
     freeFilterButton.addEventListener('click', function () { setModelFilter('free'); });
     allFilterButton.addEventListener('click', function () { setModelFilter('all'); });
 
-    function renderModels(models) {
+    function renderModels(models, catalog) {
         modelRows = [];
         modelsRoot.replaceChildren();
         const sorted = models.slice().sort(function (left, right) {
@@ -230,7 +277,7 @@
             const save = document.createElement('button');
             save.type = 'button';
             save.textContent = t('Проверить и сохранить', 'Probe and save');
-            save.addEventListener('click', function () { probeAndSave(model, save); });
+            save.addEventListener('click', function () { probeAndSave(catalog, model, save, 0); });
             card.append(head, price, save);
             modelsRoot.appendChild(card);
             modelRows.push({ element: card, model: model });
@@ -273,28 +320,29 @@
         });
     }
 
-    async function probeAndSave(model, button, waitRetries) {
-        waitRetries = waitRetries || 0;
-        const key = keyInput.value;
-        if (!key) { setStatus(t('Ключ остался в поле. Введите его и повторите.',
-            'Your key is still in the field. Enter it and try again.')); return; }
+    async function probeAndSave(catalog, model, button, waitRetries) {
+        if (!catalogIsCurrent(catalog)) return;
         button.disabled = true;
         setStatus(t('Проверяю выбранную модель одним коротким запросом…',
             'Testing the selected model with one short request…'));
         try {
             await api('save', {
                 method: 'POST', headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ provider: providerSelect.value, key: key, modelId: model.id })
+                body: JSON.stringify(Object.assign({ modelId: model.id }, catalog))
             });
+            if (!catalogIsCurrent(catalog)) {
+                await loadCredentials();
+                return;
+            }
             keyInput.value = '';
-            modelsRoot.replaceChildren();
-            modelRows = [];
+            resetFormSelection();
+            setStatus(t('Проверка прошла. Модель сохранена.', 'Probe passed. The model was saved.'));
             await loadCredentials();
-            setStatus(t('Проверка прошла. Ключ сохранён.', 'Probe passed. The key was saved.'));
         } catch (error) {
+            if (!catalogIsCurrent(catalog)) return;
             if (error.message === 'wait' && waitRetries < 3) {
-                await countdown(button, 5);
-                return await probeAndSave(model, button, waitRetries + 1);
+                await countdown(catalog);
+                return await probeAndSave(catalog, model, button, waitRetries + 1);
             }
             showError(error);
         } finally {
@@ -314,6 +362,7 @@
     }
 
     async function deleteCredentialConfirmed(credential) {
+        if (savedRevision === credential.revision) resetFormSelection();
         setStatus(t('Удаляю подключение…', 'Deleting connection…'));
         try {
             await api('credential', {
@@ -340,9 +389,8 @@
         setStatus(value);
     }
 
-    async function countdown(button, seconds) {
-        button.disabled = true;
-        for (let remaining = seconds; remaining > 0; remaining--) {
+    async function countdown(catalog) {
+        for (let remaining = 5; remaining > 0 && catalogIsCurrent(catalog); remaining--) {
             setStatus(t('Провайдер ограничивает частоту проверок. Повтор через ' + remaining + ' с…',
                 'The provider limits request frequency. Retrying in ' + remaining + 's…'));
             await new Promise(function (resolve) { window.setTimeout(resolve, 1000); });

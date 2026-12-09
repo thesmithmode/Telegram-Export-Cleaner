@@ -6,8 +6,20 @@ import com.tcleaner.ai.AiVault;
 import com.tcleaner.dashboard.auth.telegram.MiniAppSettingsAuth;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
+import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.Base64;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -16,11 +28,13 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 
 class MiniAppAiSettingsControllerTest {
     private static final String TOKEN = "A".repeat(43);
@@ -273,6 +287,9 @@ class MiniAppAiSettingsControllerTest {
     @Test
     void mapsProviderFailuresWithoutLeakingUnsafeProviderCodes() {
         var authError = controller.providerFailure(new AiProviders.Failure(AiProviders.Error.AUTH));
+        var policy = controller.providerFailure(new AiProviders.Failure(AiProviders.Error.POLICY));
+        assertThat(policy.getStatusCode().value()).isEqualTo(403);
+        assertThat(policy.getBody()).containsEntry("error", "policy");
         var quota = controller.providerFailure(new AiProviders.Failure(AiProviders.Error.QUOTA));
         var model = controller.providerFailure(new AiProviders.Failure(AiProviders.Error.MODEL));
         var network = controller.providerFailure(new AiProviders.Failure(AiProviders.Error.NETWORK));
@@ -299,6 +316,67 @@ class MiniAppAiSettingsControllerTest {
 
         assertThat(response.getStatusCode().value()).isEqualTo(404);
         verify(vault).delete(42L, "openrouter", revision);
+    }
+
+    @Test
+    void changesSavedModelOnlyAfterProbeAndRejectsStaleOrForeignRevisions(
+            @TempDir Path temp) throws Exception {
+        var ds = new DriverManagerDataSource(
+                "jdbc:sqlite:" + temp.resolve("saved.db"));
+        new ResourceDatabasePopulator(
+                new ClassPathResource("db/changelog/ai-analysis.sql")).execute(ds);
+        var savedVault = new AiVault(new JdbcTemplate(ds),
+                Base64.getEncoder().encodeToString(new byte[32]), "");
+        var old = new AiProviders.Model("test/old", 8000, null, null);
+        byte[] key = KEY.getBytes(StandardCharsets.US_ASCII);
+        savedVault.saveProfile(42L, "openrouter", key, old);
+        savedVault.saveProfile(43L, "openrouter", key, old);
+        var revision = savedVault.activeProfile(42L).orElseThrow().credential().revision();
+        var foreign = savedVault.activeProfile(43L).orElseThrow().credential().revision();
+        var web = MockMvcBuilders.standaloneSetup(
+                new MiniAppAiSettingsController(auth, savedVault, providers, admission)).build();
+
+        assertThat(savedRequest(web, "models", "bad-revision", "").getStatus()).isEqualTo(400);
+        assertThat(savedRequest(web, "models", foreign, "").getStatus()).isEqualTo(409);
+        verify(adapter, never()).listTextModels(any());
+        var models = savedRequest(web, "models", revision, "");
+        assertThat(models.getStatus()).isEqualTo(200);
+        assertThat(models.getContentAsString()).contains(MODEL.id()).doesNotContain(KEY);
+
+        var modelField = ",\"modelId\":\"" + MODEL.id() + "\"";
+        doThrow(new AiProviders.Failure(AiProviders.Error.MODEL)).doNothing()
+                .when(adapter).probeRecap(any(), eq(MODEL));
+        assertThat(savedRequest(web, "save", revision, modelField).getStatus()).isEqualTo(400);
+        assertThat(savedVault.activeProfile(42L).orElseThrow().modelId()).isEqualTo(old.id());
+
+        assertThat(savedRequest(web, "save", revision, modelField).getStatus()).isEqualTo(200);
+        var updated = savedVault.activeProfile(42L).orElseThrow();
+        assertThat(updated.modelId()).isEqualTo(MODEL.id());
+        assertThat(updated.credential().revision()).isNotEqualTo(revision);
+        assertThat(savedVault.openKey(42L, updated.credential())).isEqualTo(key);
+        assertThat(savedRequest(web, "save", revision, modelField).getStatus()).isEqualTo(409);
+        assertThat(savedVault.activeProfile(43L).orElseThrow().modelId()).isEqualTo(old.id());
+
+        String updatedRevision = updated.credential().revision();
+        assertThat(savedRequest(web, "models", updatedRevision, "").getStatus()).isEqualTo(200);
+        doAnswer(call -> {
+            savedVault.saveProfile(42L, "openrouter", key, old);
+            return null;
+        }).when(adapter).probeRecap(any(), eq(MODEL));
+        var conflict = savedRequest(web, "save", updatedRevision, modelField);
+        assertThat(conflict.getStatus()).isEqualTo(409);
+        assertThat(conflict.getContentAsString()).contains("credential_changed");
+        assertThat(savedVault.activeProfile(42L).orElseThrow().modelId()).isEqualTo(old.id());
+    }
+
+    private static MockHttpServletResponse savedRequest(
+            MockMvc web, String path, String revision, String fields)
+            throws Exception {
+        return web.perform(post("/dashboard/mini-app/api/ai/" + path)
+                .header("X-Mini-App-Session", TOKEN)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"provider\":\"openrouter\",\"key\":\"\",\"revision\":\"" + revision + "\"" + fields + "}"))
+                .andReturn().getResponse();
     }
 
     private static AiProviders.Failure providerFailure(AiProviders.Error error, int status, String code) {

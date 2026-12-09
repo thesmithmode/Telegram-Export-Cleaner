@@ -211,31 +211,53 @@ public class AiVault {
                 """, owner, provider, revision, verified ? 1 : 0, sealed);
     }
 
-    public record Profile(Credential credential, String modelId, int inputBudget) { }
+    public record Profile(Credential credential, String modelId, int inputBudget, int outputTokens) { }
 
     public java.util.Optional<Profile> activeProfile(long owner) {
         return db.query("""
-                SELECT c.provider, c.revision, p.model_id, p.input_budget
+                SELECT c.provider, c.revision, p.model_id, p.input_budget, p.output_tokens
                 FROM ai_recap_profiles p JOIN ai_credentials c
                   ON c.owner = p.owner AND c.provider = p.provider AND c.revision = p.revision
                 WHERE p.owner = ? AND c.verified = 1
                 """, (rs, row) -> new Profile(new Credential(rs.getString(1), rs.getString(2), true),
-                rs.getString(3), rs.getInt(4)), owner).stream().findFirst();
+                rs.getString(3), rs.getInt(4), rs.getInt(5)), owner).stream().findFirst();
     }
 
     /** Switch the active profile only after a successful probe; roll back both writes on failure. */
     @org.springframework.transaction.annotation.Transactional
     public void saveProfile(long owner, String provider, byte[] key, AiProviders.Model model) {
         save(owner, provider, key, true);
+        writeProfile(owner, provider, model);
+    }
+
+    private void writeProfile(long owner, String provider, AiProviders.Model model) {
         int updated = db.update("""
-                INSERT INTO ai_recap_profiles(owner, provider, revision, model_id, input_budget)
-                SELECT owner, provider, revision, ?, ? FROM ai_credentials WHERE owner = ? AND provider = ?
+                INSERT INTO ai_recap_profiles(owner, provider, revision, model_id, input_budget, output_tokens)
+                SELECT owner, provider, revision, ?, ?, ? FROM ai_credentials WHERE owner = ? AND provider = ?
                 ON CONFLICT(owner) DO UPDATE SET provider = excluded.provider, revision = excluded.revision,
-                    model_id = excluded.model_id, input_budget = excluded.input_budget
-                """, model.id(), model.inputBudget(), owner, provider);
+                    model_id = excluded.model_id, input_budget = excluded.input_budget,
+                    output_tokens = excluded.output_tokens
+                """, model.id(), model.inputBudget(), model.outputTokens(), owner, provider);
         if (updated != 1) {
             throw new Unavailable();
         }
+    }
+
+    /** Replace a saved profile only if the probed credential is still current. */
+    @org.springframework.transaction.annotation.Transactional
+    public boolean updateProfile(long owner, String provider, String expectedRevision, byte[] key,
+                                 AiProviders.Model model) {
+        String revision = UUID.randomUUID().toString();
+        byte[] sealed = seal(key, credentialContext(owner, provider, revision));
+        int updated = db.update("""
+                UPDATE ai_credentials SET revision = ?, verified = 1, secret = ?
+                WHERE owner = ? AND provider = ? AND revision = ?
+                """, revision, sealed, owner, provider, expectedRevision);
+        if (updated != 1) {
+            return false;
+        }
+        writeProfile(owner, provider, model);
+        return true;
     }
 
     public void revokeVerification(long owner, Credential key) {
@@ -254,9 +276,13 @@ public class AiVault {
     }
 
     public byte[] openKey(long owner, Credential key) {
+        return openKey(owner, key.provider(), key.revision()).orElseThrow(Unavailable::new);
+    }
+
+    public java.util.Optional<byte[]> openKey(long owner, String provider, String revision) {
         return db.query("SELECT secret FROM ai_credentials WHERE owner = ? AND provider = ? AND revision = ?",
-                (rs, row) -> open(rs.getBytes(1), credentialContext(owner, key.provider(), key.revision())),
-                owner, key.provider(), key.revision()).stream().findFirst().orElseThrow(Unavailable::new);
+                (rs, row) -> open(rs.getBytes(1), credentialContext(owner, provider, revision)),
+                owner, provider, revision).stream().findFirst();
     }
 
     private static String credentialContext(long owner, String provider, String revision) {
