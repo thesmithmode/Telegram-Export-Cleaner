@@ -123,4 +123,4 @@ Artifact-cache намеренно вторичен. Большой txt быст�
 
 **UTC range:** `fromIso`/`toIso` в UTC (`LocalDateTime.ofInstant(now, UTC).truncatedTo(SECONDS)`). Python `ensure_utc` трактует naive datetime как UTC; МСК без offset → 3 последних часа выпадают из выборки.
 
-Lifecycle: `ACTIVE` ↔ `PAUSED` (2 failure подряд или вручную) → `ARCHIVED` (нет confirm 48 ч).
+Подписка переходит между `ACTIVE` и `PAUSED` после двух ошибок подряд или вручную. Планировщик переводит активную подписку в `ARCHIVED`, если доставленный запрос подтверждения остаётся без ответа 48 часов или Telegram отклонил отправку с HTTP 403.

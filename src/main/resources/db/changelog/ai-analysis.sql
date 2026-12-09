@@ -35,3 +35,6 @@ CREATE TABLE ai_recap_profiles (
     model_id TEXT NOT NULL,
     input_budget INTEGER NOT NULL
 );
+
+--changeset tcleaner:ai-recap-output-limit
+ALTER TABLE ai_recap_profiles ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0;

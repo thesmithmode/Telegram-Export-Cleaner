@@ -20,9 +20,10 @@ Ingestion: Redis Stream stats:events → StatsStreamConsumer → SQLite
 
 ## Security
 
-Веб-панель доступна только Telegram-аккаунту, заданному в `DASHBOARD_ADMIN_TG_ID`. Общую кнопку панели бот заменяет меню команд, а Mini App оставляет в меню личного чата администратора.
+Веб-панель статистики доступна только Telegram-аккаунту, заданному в `DASHBOARD_ADMIN_TG_ID`. Общую кнопку панели бот заменяет меню команд, а администраторскую Mini App оставляет в меню личного чата. Отдельная публичная страница `/dashboard/mini-app/ai-settings` нужна пользователям для личных AI-ключей; она не даёт доступ к панели.
 
 - `miniAppFilterChain` позволяет загрузить технический экран входа и передать подписанные Telegram `initData`. Обычным аккаунтам сессия не выдаётся.
+- AI-настройки используют отдельную stateless цепочку `/dashboard/mini-app/api/**`: одноразовый signed `initData` exchange с HMAC, пятиминутным возрастом и Redis replay guard выдаёт случайный bearer на пять минут. В API нет admin-сессии; owner ID извлекается только из проверенных Telegram-данных. Ключ принимается только в HTTPS body и не сохраняется браузером.
 - `dashboardFilterChain` требует `ROLE_ADMIN` для страниц и API панели. Старые USER-сессии не дают доступа, даже по прямой ссылке. Публичны только ресурсы для входа.
 - `ActuatorSecurityConfig` и `apiFilterChain` оставляют прежние границы. `/api/**` требует `X-API-Key`, кроме `/api/health`.
 
@@ -37,7 +38,7 @@ Ingestion: Redis Stream stats:events → StatsStreamConsumer → SQLite
 - **Уникальность активной:** на пользователя одна подписка ACTIVE-или-PAUSED (partial unique index `uk_subscriptions_one_active_per_user`). При создании новой PAUSED auto-архивируется (смена чата без ручного удаления).
 - **Цель экспорта:** подписку можно создать только по публичному `@username` или `https://t.me/...`; произвольные числовые Telegram ID не принимаются.
 - **Окно запуска:** для повторных экспортов открывается за 5 мин до `desired_time_msk` и остаётся открытым до конца суток (catch-up если воркер был занят); окно первого запуска заканчивается через 6 ч после желаемого времени. Период повторного запуска считается от последнего success/run/failure и разрешается за 5 мин до его окончания.
-- **Confirmation:** раз в 7 дней бот спрашивает актуальность; нет ответа 48 ч → ARCHIVED.
+- **Подтверждение.** Через 7 дней бот спрашивает, нужна ли подписка. Она архивируется, если на доставленный запрос не ответили за 48 часов или Telegram отклонил отправку с HTTP 403.
 - **Auto-pause:** 2 подряд failure → PAUSED.
 - **Anti-duplicate:** `recordRunStarted` зовётся ДО `enqueueSubscription` — иначе крэш между шагами привёл бы к повторному выстрелу подписки в следующем тике.
 - **UTC range:** Java усекает `Instant.now()` до секунд (`truncatedTo(SECONDS)`), форматирует `ISO_LOCAL_DATE_TIME` в UTC. Python worker трактует naive datetime как UTC; нс или МСК → DLQ.
@@ -45,6 +46,8 @@ Ingestion: Redis Stream stats:events → StatsStreamConsumer → SQLite
 ## REST API
 
 JSON под `/dashboard/api/**` доступен только администратору после входа через Telegram Mini App. Обычным аккаунтам недоступны и старые личные маршруты.
+
+Пользовательские настройки AI под `/dashboard/mini-app/api/ai/**` имеют отдельную авторизацию и разрешают только список провайдеров/моделей, свой профиль и операции с собственными ключами. Новое подключение шифруется и становится активным только после успешного probe выбранной модели. Модель сохранённого подключения можно сменить в Mini App без повторного ввода ключа.
 
 | Path | Метод | Назначение |
 |---|---|---|
@@ -60,6 +63,10 @@ JSON под `/dashboard/api/**` доступен только администр
 ## Ingestion (Redis Streams)
 
 Stream `stats:events`, JSON в поле `payload` (`StatsEventPayload`). Consumer-group `dashboard-writer`. При старте группа создаётся с Redis `MKSTREAM`, поэтому пустой Redis не блокирует ingestion первого события. Идемпотентность — UNIQUE `task_id` в `export_events`.
+
+Конвертация через `/api/convert` публикует размер текста. Терминальный статус
+ручного экспорта и итерации подписки публикует воркёр по результату доставки.
+Поздние события о начале задачи и размере текста сохраняют терминальный статус.
 
 ACK-стратегия (`StatsStreamConsumer`): poison (битый JSON, пустой payload) → ACK; transient (DB/Redis/downstream) → no ACK → at-least-once retry. Runtime-retry адресно забирает из PEL только упавший `RecordId`; после рестарта один постраничный recovery-проход подбирает весь оставшийся хвост, не давая первой падающей batch заблокировать более новые события. Постоянного polling всего PEL нет.
 

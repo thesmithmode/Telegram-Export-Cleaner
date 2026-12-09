@@ -26,6 +26,41 @@ for i=1,6 do
     if redis.call("LLEN", KEYS[i]) > 0 then return "busy" end
 end
 if redis.call("SCARD", KEYS[7]) > 0 then return "busy" end
+local legacy_review_cache = {}
+local function legacy_review_contains(id)
+    -- Older workers moved ambiguous payloads to a review list without clearing
+    -- staging metadata. Accept those stale markers only when the exact payload
+    -- is still in the corresponding review queue. Never hide a live send claim.
+    if legacy_review_cache[id] ~= nil then return legacy_review_cache[id] end
+    local function reject()
+        legacy_review_cache[id] = false
+        return false
+    end
+    if redis.call("EXISTS", "job:sending:" .. id) > 0 then return reject() end
+    local raw = redis.call("GET", "staging:meta:" .. id)
+    if not raw then return reject() end
+    local valid, meta = pcall(cjson.decode, raw)
+    if not valid or type(meta) ~= "table"
+        or type(meta.queue) ~= "string" or type(meta.payload) ~= "string" then
+        return reject()
+    end
+    local payload_ok, payload = pcall(cjson.decode, meta.payload)
+    if not payload_ok or type(payload) ~= "table" or payload.task_id ~= id then
+        return reject()
+    end
+    local review_queue
+    if meta.queue ~= KEYS[4] and meta.queue ~= KEYS[5]
+        and meta.queue ~= KEYS[6] then return reject() end
+    -- Recovery stores all ambiguous lanes in the shared review queue. Bound
+    -- exact membership checks so an unbounded manual-review backlog fails
+    -- closed instead of extending the release fence indefinitely.
+    review_queue = KEYS[8]
+    if redis.call("LLEN", review_queue) > 1024 then return reject() end
+    local found = redis.pcall("LPOS", review_queue, meta.payload)
+    if type(found) == "table" and found.err then return reject() end
+    legacy_review_cache[id] = found ~= false and found ~= nil
+    return legacy_review_cache[id]
+end
 -- The six lists and staging set cover normal jobs and a BLMOVE not yet
 -- acknowledged by the worker. Check orphaned send/ownership markers too, with
 -- a strict ceiling: cursor not completed within this cap means unknown.
@@ -34,18 +69,22 @@ local cursor = "0"
 for i=1,40 do
     local page = redis.call("SCAN", cursor, "COUNT", 256)
     for _, key in ipairs(page[2]) do
-        if key:match("^staging:meta:") or key:match("^job:processing:")
-            or key:match("^job:sending:") or key:match("^job:delivery%-started:") then
+        if key:match("^job:sending:") then
             return "busy"
         end
+        local id = key:match("^staging:meta:(.+)$")
+            or key:match("^job:processing:(.+)$")
+            or key:match("^job:delivery%-started:(.+)$")
+        if id and not legacy_review_contains(id) then return "busy" end
     end
     cursor = page[1]
     if cursor == "0" then return "idle" end
 end
 return "unknown"
-' 7 telegram_export telegram_export_express telegram_export_subscription \
+' 8 telegram_export telegram_export_express telegram_export_subscription \
     telegram_export_processing telegram_export_express_processing \
-    telegram_export_subscription_processing staging:jobs "$redis_id") || {
+    telegram_export_subscription_processing staging:jobs \
+    telegram_export_recovery_review "$redis_id") || {
     log "Redis snapshot failed (connection, authentication, ACL, or invalid queue type)"
     return 1
   }

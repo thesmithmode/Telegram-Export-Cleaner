@@ -8,6 +8,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
@@ -41,6 +42,35 @@ class AiProvidersTest {
             assertThat(AiProviders.looksLikeKey(invalid)).isFalse();
         }
         assertThat(AiProviders.accepts("moonshot", "sk-proj-synthetic_not_a_real_key1234")).isFalse();
+        assertThat(AiProviders.accepts("c-fixture-provider", "AIzaSyntheticFixture1234567890")).isTrue();
+        assertThat(AiProviders.isCustom("c-fixture-provider")).isTrue();
+        assertThat(AiProviders.isCustom("custom")).isTrue();
+        assertThat(AiProviders.isCustom("openai")).isFalse();
+    }
+
+    @Test
+    void recognizesOnlyProviderPrefixesOrTheDocumentedOpaqueKeyShape() {
+        assertThat(AiProviders.recognizableKey("sk-ant-fixture_12345678901234567890")).isTrue();
+        assertThat(AiProviders.recognizableKey("sk-generic-fixture_12345678901234567890")).isTrue();
+        assertThat(AiProviders.recognizableKey("AIzaFixture_1234567890123456789012")).isTrue();
+        assertThat(AiProviders.recognizableKey("a".repeat(30) + "1f." + "b".repeat(16))).isTrue();
+        assertThat(AiProviders.recognizableKey(FAKE)).isFalse();
+        assertThat(AiProviders.recognizableKey("short")).isFalse();
+    }
+
+    @Test
+    void ignoresMalformedOptionalCustomConnectorConfiguration() {
+        for (String[] config : new String[][]{
+                {"http://example.test/v1", "fixture-model"},
+                {"https://user@example.test/v1", "fixture-model"},
+                {"https://example.test/v1?token=x", "fixture-model"},
+                {"https://example.test/v1#fragment", "fixture-model"},
+                {"https://example.test:444/v1", "fixture-model"},
+                {"https://example.test/v1", "bad model"}
+        }) {
+            var providers = new AiProviders(new ObjectMapper(), request -> reply(200, "{}"), config[0], config[1]);
+            assertThat(providers.adapters()).noneMatch(adapter -> AiProviders.isCustom(adapter.id()));
+        }
     }
 
     @ParameterizedTest
@@ -93,6 +123,8 @@ class AiProvidersTest {
                     assertThat(error.error()).isEqualTo(expected);
                     assertThat(error).hasNoCause();
                     assertThat(error.getMessage()).doesNotContain(FAKE);
+                    assertThat(error.providerStatus()).isNull();
+                    assertThat(error.providerCode()).isNull();
                 });
     }
 
@@ -107,6 +139,8 @@ class AiProvidersTest {
                     assertThat(failure.error()).isEqualTo(AiProviders.Error.QUOTA);
                     assertThat(failure).hasNoCause()
                             .hasMessage("QUOTA (HTTP " + status + ", Z.ai code " + safeCode + ")");
+                    assertThat(failure.providerStatus()).isEqualTo(status);
+                    assertThat(failure.providerCode()).isEqualTo(safeCode);
                 });
     }
 
@@ -202,8 +236,59 @@ class AiProvidersTest {
         assertThat(calls.get()).isEqualTo(2);
     }
 
+    @Test
+    void glmCatalogIncludesTheCurrentFreeModelsAndDoesNotSendUnsupportedThinkingOverrides() {
+        var json = new ObjectMapper();
+        var calls = new AtomicInteger();
+        var providers = new AiProviders(json, request -> {
+            calls.incrementAndGet();
+            var payload = json.readTree(body(request.bodyPublisher().orElseThrow()));
+            assertThat(payload.path("model").asText()).isIn("glm-4.5-flash", "glm-4.6v-flash");
+            assertThat(payload.path("stream").asBoolean()).isFalse();
+            assertThat(payload.path("max_tokens").asInt()).isPositive();
+            assertThat(payload.has("thinking")).isFalse();
+            return reply(200, "{\"choices\":[{\"message\":{\"content\":\"OK\"}}]}");
+        }, "", "");
+        var zai = providers.get("zai");
+        var models = zai.listTextModels(bytes(FAKE));
+
+        assertThat(models).filteredOn(model -> model.id().equals("glm-4.5-flash")
+                        || model.id().equals("glm-4.6v-flash"))
+                .extracting(AiProviders.Model::id).containsExactly("glm-4.6v-flash", "glm-4.5-flash");
+        for (String id : List.of("glm-4.6v-flash", "glm-4.5-flash")) {
+            var model = models.stream().filter(candidate -> candidate.id().equals(id)).findFirst().orElseThrow();
+            assertThat(model.inputPrice()).isEqualByComparingTo("0");
+            assertThat(model.outputPrice()).isEqualByComparingTo("0");
+            assertThat(zai.generateRecap(bytes(FAKE), model, "question", "fixture")).isEqualTo("OK");
+        }
+        assertThat(calls.get()).isEqualTo(2);
+    }
+
     @ParameterizedTest
-    @CsvSource({"429,1305,NETWORK", "429,1113,QUOTA", "429,1302,QUOTA",
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"glm-4.7-flash", "glm-4.6v-flash", "glm-4.5-flash"})
+    void glmOverloadNeverSwitchesAwayFromTheSelectedModel(String selectedModel) {
+        var calls = new AtomicInteger();
+        var providers = new AiProviders(new ObjectMapper(), request -> {
+            calls.incrementAndGet();
+            assertThat(request.uri().getPath()).isEqualTo("/api/paas/v4/chat/completions");
+            var payload = new ObjectMapper().readTree(body(request.bodyPublisher().orElseThrow()));
+            assertThat(payload.path("model").asText()).isEqualTo(selectedModel);
+            return reply(429, "{\"error\":{\"code\":1305,\"message\":\"temporarily overloaded\"}}");
+        }, "", "");
+        var zai = providers.get("zai");
+        var model = zai.models().stream().filter(candidate -> candidate.id().equals(selectedModel))
+                .findFirst().orElseThrow();
+
+        assertThatThrownBy(() -> zai.generateRecap(bytes(FAKE), model, "question", "fixture"))
+                .isInstanceOfSatisfying(AiProviders.Failure.class, failure -> {
+                    assertThat(failure.error()).isEqualTo(AiProviders.Error.NETWORK);
+                    assertThat(failure.getMessage()).isEqualTo("NETWORK (HTTP 429, Z.ai code 1305)");
+                });
+        assertThat(calls.get()).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"429,1305,NETWORK", "429,1113,QUOTA", "429,1302,QUOTA", "429,1308,QUOTA", "429,1311,QUOTA",
             "400,1261,CONTEXT", "400,1211,MODEL", "400,1212,MODEL"})
     void glmDistinguishesServiceOverloadFromAccountAndRequestErrors(int status, String code,
                                                                      AiProviders.Error expected) {
@@ -217,6 +302,10 @@ class AiProvidersTest {
                 .isInstanceOfSatisfying(AiProviders.Failure.class, failure -> {
                     assertThat(failure.error()).isEqualTo(expected);
                     assertThat(failure.getMessage()).doesNotContain("private fixture");
+                    assertThat(failure.getMessage()).isEqualTo(
+                            expected + " (HTTP " + status + ", Z.ai code " + code + ")");
+                    assertThat(failure.providerStatus()).isEqualTo(status);
+                    assertThat(failure.providerCode()).isEqualTo(code);
                 });
         assertThat(calls.get()).isEqualTo(1);
     }
@@ -440,7 +529,7 @@ class AiProvidersTest {
             var providers = new AiProviders(new ObjectMapper(), request -> {
                 throw new AssertionError("Invalid connector must not send requests");
             }, endpoint, "fixture-model");
-            assertThat(providers.adapters()).hasSize(6);
+            assertThat(providers.adapters()).hasSize(7);
             assertThatThrownBy(() -> providers.get("custom")).isInstanceOf(AiVault.Unavailable.class);
         }
     }

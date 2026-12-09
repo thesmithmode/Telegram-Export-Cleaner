@@ -1,14 +1,19 @@
 
 import asyncio
+import json
 
+import fakeredis.aioredis
 import pytest
+from redis.exceptions import ConnectionError as RedisConnectionError
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
+from delivery_journal import DeliveryJournal
 from main import ExportWorker
 from java_client import ProgressTracker
 from message_cache import MessageCache
 from models import ExportRequest, ExportedMessage
 from pyrogram_client import ExportCancelled
+from queue_consumer import QueueConsumer
 
 def _make_mock_java_client():
     client = AsyncMock()
@@ -32,6 +37,120 @@ def _assert_queue_message_ref_state_written(worker, task_id):
     assert message_refs[-1].kwargs.get("ex") == 24 * 60 * 60
     assert states[-1].args[1] == "stored"
     assert states[-1].kwargs.get("ex") == 7 * 24 * 60 * 60
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("committed", [False, True], ids=["before-exec", "lost-exec-reply"])
+@pytest.mark.parametrize("restart", [False, True], ids=["live-retry", "restart"])
+async def test_confirmed_delivery_is_finalized_after_redis_recovers(
+    tmp_path, monkeypatch, committed, restart,
+):
+    journal_path = tmp_path / "delivery-finalizations.db"
+    monkeypatch.setattr("main.settings.CACHE_DB_PATH", str(tmp_path / "messages.db"))
+    job = ExportRequest(task_id="confirmed-send", user_id=42, user_chat_id=42, chat_id=100)
+    queue = QueueConsumer()
+    # fakeredis 2.21 predates the EOF probe in redis-py's RESP2 parser.
+    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
+    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+    queue.redis_client = redis
+    worker = ExportWorker()
+    worker._delivery_journal = DeliveryJournal(journal_path)
+    worker.queue_consumer = queue
+    worker.java_client = AsyncMock()
+    worker.java_client.send_response.return_value = True
+    worker._claim_result_send = AsyncMock(return_value=True)
+    worker._covers_history = AsyncMock(return_value=True)
+    worker._setup_processing = AsyncMock(return_value=False)
+    worker._verify_and_normalize_chat = AsyncMock(return_value=(True, job, {}, None))
+    worker._run_cache_aware_export = AsyncMock(return_value=(1, []))
+    worker._cleanup_job = AsyncMock()
+
+    payload = job.model_dump_json()
+    await redis.rpush(queue.staging_name, payload)
+    await redis.sadd("staging:jobs", job.task_id)
+    await redis.set(f"staging:meta:{job.task_id}", json.dumps({
+        "queue": queue.staging_name, "payload": payload,
+    }))
+    await redis.set(f"job:delivery-started:{job.task_id}", job.task_id)
+    original_pipeline = redis.pipeline
+    unavailable = True
+    exec_attempted = False
+
+    def pipeline(*args, **kwargs):
+        nonlocal exec_attempted
+        pipe = original_pipeline(*args, **kwargs)
+        execute = pipe.execute
+
+        async def execute_with_disconnect(*execute_args, **execute_kwargs):
+            nonlocal exec_attempted
+            if unavailable:
+                if committed and not exec_attempted:
+                    await execute(*execute_args, **execute_kwargs)
+                exec_attempted = True
+                raise RedisConnectionError("synthetic disconnect")
+            return await execute(*execute_args, **execute_kwargs)
+
+        pipe.execute = execute_with_disconnect
+        return pipe
+
+    real_get = redis.get
+
+    async def get(key, *args, **kwargs):
+        if unavailable and exec_attempted:
+            raise RedisConnectionError("synthetic disconnect")
+        return await real_get(key, *args, **kwargs)
+
+    monkeypatch.setattr(redis, "pipeline", pipeline)
+    monkeypatch.setattr(redis, "get", get)
+    try:
+        assert await worker.process_job(job) is True
+        assert exec_attempted
+        assert worker.jobs_processed == 0
+        worker._cleanup_job.assert_not_awaited()
+
+        # Verify the simulated failure happened on the intended side of EXEC.
+        assert bool(await redis.exists(f"job:completed:{job.task_id}")) is committed
+        assert bool(await redis.llen(queue.staging_name)) is not committed
+
+        unavailable = False
+        resumed = worker
+        if restart:
+            resumed = ExportWorker()
+            resumed._cleanup_job = AsyncMock()
+
+            async def recover_staging():
+                assert await redis.llen(queue.staging_name) == 0
+                return 0
+
+            with (
+                patch.object(queue, "recover_staging_jobs", side_effect=recover_staging) as recovery,
+                patch("main.create_queue_consumer", AsyncMock(return_value=queue)),
+                patch("main.create_telegram_client", AsyncMock()),
+                patch("main.create_java_client", AsyncMock(return_value=worker.java_client)),
+                patch("main.aioredis.Redis", return_value=redis),
+            ):
+                assert await resumed.initialize()
+            recovery.assert_awaited_once()
+            await resumed.message_cache.close()
+        else:
+            resumed.initialize = AsyncMock(return_value=True)
+            resumed.cleanup = AsyncMock()
+            resumed.queue_consumer.get_job = AsyncMock(side_effect=asyncio.CancelledError)
+            await resumed.run()
+        await resumed._resume_confirmed_deliveries()
+        assert await redis.exists(f"job:completed:{job.task_id}")
+        assert not await redis.exists(f"job:delivery-started:{job.task_id}")
+        assert await redis.llen(queue.staging_name) == 0
+        events = await redis.xrange("stats:events")
+        assert [json.loads(fields["payload"])["type"] for _, fields in events] == [
+            "export.completed"
+        ]
+        worker.java_client.send_response.assert_awaited_once()
+        resumed._cleanup_job.assert_awaited_once()
+        assert resumed.jobs_processed == 1
+        assert resumed._delivery_journal.pending() == {}
+    finally:
+        await redis.aclose()
 
 
 class TestQueueMessageReferencePersistence:
@@ -318,7 +437,8 @@ class TestCountCancellation:
 class TestExportWorkerInitialization:
 
     @pytest.mark.asyncio
-    async def test_initialize_success(self):
+    async def test_initialize_success(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("main.settings.CACHE_DB_PATH", str(tmp_path / "messages.db"))
         worker = ExportWorker()
 
         # Mock the component creation
@@ -699,6 +819,44 @@ class TestThreePathCaching:
 
         yield worker
         await worker.message_cache.close()
+
+    @pytest.mark.asyncio
+    async def test_oversized_topic_is_evicted_only_after_result_is_written(self, worker_with_cache):
+        worker = worker_with_cache
+        chat_id, topic_id = 555104, 7
+        job = ExportRequest(task_id="oversized_topic", user_id=1, user_chat_id=1,
+                            chat_id=chat_id, topic_id=topic_id, limit=0)
+        cache = worker.message_cache
+        await cache.store_messages(chat_id, [
+            ExportedMessage(id=i, date="2025-01-01T10:00:00", text=f"Synthetic row {i}")
+            for i in (7, 8)
+        ], topic_id=topic_id)
+        cache.max_disk_bytes = 1
+
+        async def empty_history(*args, **kwargs):
+            for item in ():
+                yield item
+
+        worker.telegram_client.get_chat_history = empty_history
+        worker.telegram_client.verify_and_get_info = AsyncMock(
+            return_value=(True, {"id": chat_id, "title": "Forum", "type": "supergroup"}, None)
+        )
+        worker.telegram_client.get_topic_name = AsyncMock(return_value="Topic")
+        worker.telegram_client.get_messages_count = AsyncMock(return_value=2)
+        output = cache.db_path + ".txt"
+
+        async def write_result(payload):
+            with open(output, "w", encoding="utf-8") as file:
+                async for message in payload.messages:
+                    file.write(f"{message.text}\n")
+            return True
+
+        worker.java_client.send_response.side_effect = write_result
+        with patch("main.settings.WORKER_DIRECT_CACHE_EXPORT", False):
+            assert await worker.process_job(job) is True
+        with open(output, encoding="utf-8") as file:
+            assert file.read().splitlines() == ["Synthetic row 7", "Synthetic row 8"]
+        assert await cache.count_messages(chat_id, 0, 100, topic_id=topic_id) == 0
 
     @pytest.mark.asyncio
     async def test_date_hit_does_not_call_telegram_history(self, worker_with_cache):

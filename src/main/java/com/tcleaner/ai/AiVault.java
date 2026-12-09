@@ -5,6 +5,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import javax.crypto.Cipher;
 import javax.crypto.spec.GCMParameterSpec;
@@ -41,7 +42,7 @@ public class AiVault {
                    @Value("${ai.analysis-enabled:false}") String flag) {
         this.db = db;
         master = "true".equalsIgnoreCase(flag) ? parse(key) : null;
-        previous = parse(previousKey);
+        previous = parsePrevious(previousKey);
     }
 
     private static SecretKeySpec parse(String setting) {
@@ -57,8 +58,140 @@ public class AiVault {
         }
     }
 
+    private static SecretKeySpec parsePrevious(String setting) {
+        if (setting == null || setting.isBlank()) {
+            return null;
+        }
+        SecretKeySpec parsed = parse(setting);
+        if (parsed == null) {
+            throw new IllegalArgumentException("AI_PREVIOUS_MASTER_KEY must be 32 random bytes encoded as Base64");
+        }
+        return parsed;
+    }
+
     public boolean enabled() {
         return master != null;
+    }
+
+    public boolean rotationConfigured() {
+        if (master == null || previous == null) {
+            return false;
+        }
+        byte[] currentBytes = master.getEncoded();
+        byte[] previousBytes = previous.getEncoded();
+        try {
+            return !Arrays.equals(currentBytes, previousBytes);
+        } finally {
+            Arrays.fill(currentBytes, (byte) 0);
+            Arrays.fill(previousBytes, (byte) 0);
+        }
+    }
+
+    public boolean previousKeyConfigured() {
+        return previous != null;
+    }
+
+    public record RotationResult(int credentialsRewrapped, int snapshotsRewrapped) {
+        public int totalRewrapped() {
+            return credentialsRewrapped + snapshotsRewrapped;
+        }
+    }
+
+    /**
+     * Re-encrypt all persisted vault data under the current key. This is safe to rerun:
+     * rows already encrypted by the current key are skipped. The transaction ensures
+     * any failure leaves every stored row at its pre-rotation ciphertext.
+     */
+    @Transactional
+    public RotationResult rewrapStoredData() {
+        if (!rotationConfigured()) {
+            throw new Unavailable();
+        }
+        int credentials = rewrapCredentials();
+        int snapshots = rewrapSnapshots();
+        return new RotationResult(credentials, snapshots);
+    }
+
+    private int rewrapCredentials() {
+        List<StoredCipher> rows = db.query("SELECT owner, provider, revision, secret FROM ai_credentials ORDER BY owner, provider",
+                (rs, row) -> new StoredCipher(rs.getLong(1), rs.getString(2), rs.getString(3),
+                        rs.getBytes(4)));
+        int changed = 0;
+        for (StoredCipher row : rows) {
+            try {
+                String binding = credentialContext(row.owner(), row.provider(), row.revision());
+                byte[] replacement = rewrap(row.sealed(), binding);
+                if (replacement != null) {
+                    try {
+                        int updated = db.update("UPDATE ai_credentials SET secret = ? "
+                                        + "WHERE owner = ? AND provider = ? AND revision = ? AND secret = ?",
+                                replacement, row.owner(), row.provider(), row.revision(), row.sealed());
+                        if (updated != 1) {
+                            throw new Unavailable();
+                        }
+                        changed++;
+                    } finally {
+                        Arrays.fill(replacement, (byte) 0);
+                    }
+                }
+            } finally {
+                Arrays.fill(row.sealed(), (byte) 0);
+            }
+        }
+        return changed;
+    }
+
+    private int rewrapSnapshots() {
+        List<StoredCipher> rows = db.query("SELECT id, owner, content FROM ai_exports ORDER BY id",
+                (rs, row) -> new StoredCipher(rs.getLong(2), rs.getString(1), null,
+                        rs.getBytes(3)));
+        int changed = 0;
+        for (StoredCipher row : rows) {
+            try {
+                String binding = exportContext(row.owner(), row.provider());
+                byte[] replacement = rewrap(row.sealed(), binding);
+                if (replacement != null) {
+                    try {
+                        int updated = db.update("UPDATE ai_exports SET content = ? "
+                                        + "WHERE id = ? AND owner = ? AND content = ?",
+                                replacement, row.provider(), row.owner(), row.sealed());
+                        if (updated != 1) {
+                            throw new Unavailable();
+                        }
+                        changed++;
+                    } finally {
+                        Arrays.fill(replacement, (byte) 0);
+                    }
+                }
+            } finally {
+                Arrays.fill(row.sealed(), (byte) 0);
+            }
+        }
+        return changed;
+    }
+
+    private record StoredCipher(long owner, String provider, String revision, byte[] sealed) { }
+
+    /** Return null for a row already encrypted by the current key. */
+    private byte[] rewrap(byte[] sealed, String binding) {
+        if (sealed == null || sealed.length < 29 || sealed[0] != 1) {
+            throw new Unavailable();
+        }
+        byte[] nonce = Arrays.copyOfRange(sealed, 1, 13);
+        byte[] body = Arrays.copyOfRange(sealed, 13, sealed.length);
+        byte[] clear;
+        try {
+            clear = crypt(Cipher.DECRYPT_MODE, master, nonce, body, binding);
+            Arrays.fill(clear, (byte) 0);
+            return null;
+        } catch (Unavailable notCurrentKey) {
+            clear = crypt(Cipher.DECRYPT_MODE, previous, nonce, body, binding);
+            try {
+                return seal(clear, binding);
+            } finally {
+                Arrays.fill(clear, (byte) 0);
+            }
+        }
     }
 
     public record Credential(String provider, String revision, boolean verified) { }
@@ -78,31 +211,53 @@ public class AiVault {
                 """, owner, provider, revision, verified ? 1 : 0, sealed);
     }
 
-    public record Profile(Credential credential, String modelId, int inputBudget) { }
+    public record Profile(Credential credential, String modelId, int inputBudget, int outputTokens) { }
 
     public java.util.Optional<Profile> activeProfile(long owner) {
         return db.query("""
-                SELECT c.provider, c.revision, p.model_id, p.input_budget
+                SELECT c.provider, c.revision, p.model_id, p.input_budget, p.output_tokens
                 FROM ai_recap_profiles p JOIN ai_credentials c
                   ON c.owner = p.owner AND c.provider = p.provider AND c.revision = p.revision
                 WHERE p.owner = ? AND c.verified = 1
                 """, (rs, row) -> new Profile(new Credential(rs.getString(1), rs.getString(2), true),
-                rs.getString(3), rs.getInt(4)), owner).stream().findFirst();
+                rs.getString(3), rs.getInt(4), rs.getInt(5)), owner).stream().findFirst();
     }
 
     /** Switch the active profile only after a successful probe; roll back both writes on failure. */
     @org.springframework.transaction.annotation.Transactional
     public void saveProfile(long owner, String provider, byte[] key, AiProviders.Model model) {
         save(owner, provider, key, true);
+        writeProfile(owner, provider, model);
+    }
+
+    private void writeProfile(long owner, String provider, AiProviders.Model model) {
         int updated = db.update("""
-                INSERT INTO ai_recap_profiles(owner, provider, revision, model_id, input_budget)
-                SELECT owner, provider, revision, ?, ? FROM ai_credentials WHERE owner = ? AND provider = ?
+                INSERT INTO ai_recap_profiles(owner, provider, revision, model_id, input_budget, output_tokens)
+                SELECT owner, provider, revision, ?, ?, ? FROM ai_credentials WHERE owner = ? AND provider = ?
                 ON CONFLICT(owner) DO UPDATE SET provider = excluded.provider, revision = excluded.revision,
-                    model_id = excluded.model_id, input_budget = excluded.input_budget
-                """, model.id(), model.inputBudget(), owner, provider);
+                    model_id = excluded.model_id, input_budget = excluded.input_budget,
+                    output_tokens = excluded.output_tokens
+                """, model.id(), model.inputBudget(), model.outputTokens(), owner, provider);
         if (updated != 1) {
             throw new Unavailable();
         }
+    }
+
+    /** Replace a saved profile only if the probed credential is still current. */
+    @org.springframework.transaction.annotation.Transactional
+    public boolean updateProfile(long owner, String provider, String expectedRevision, byte[] key,
+                                 AiProviders.Model model) {
+        String revision = UUID.randomUUID().toString();
+        byte[] sealed = seal(key, credentialContext(owner, provider, revision));
+        int updated = db.update("""
+                UPDATE ai_credentials SET revision = ?, verified = 1, secret = ?
+                WHERE owner = ? AND provider = ? AND revision = ?
+                """, revision, sealed, owner, provider, expectedRevision);
+        if (updated != 1) {
+            return false;
+        }
+        writeProfile(owner, provider, model);
+        return true;
     }
 
     public void revokeVerification(long owner, Credential key) {
@@ -121,9 +276,13 @@ public class AiVault {
     }
 
     public byte[] openKey(long owner, Credential key) {
+        return openKey(owner, key.provider(), key.revision()).orElseThrow(Unavailable::new);
+    }
+
+    public java.util.Optional<byte[]> openKey(long owner, String provider, String revision) {
         return db.query("SELECT secret FROM ai_credentials WHERE owner = ? AND provider = ? AND revision = ?",
-                (rs, row) -> open(rs.getBytes(1), credentialContext(owner, key.provider(), key.revision())),
-                owner, key.provider(), key.revision()).stream().findFirst().orElseThrow(Unavailable::new);
+                (rs, row) -> open(rs.getBytes(1), credentialContext(owner, provider, revision)),
+                owner, provider, revision).stream().findFirst();
     }
 
     private static String credentialContext(long owner, String provider, String revision) {

@@ -943,10 +943,12 @@ class TestStagingDurability:
         })
         mock_client = AsyncMock()
         mock_client.get = AsyncMock(return_value=staging_meta)
-        mock_client.xadd = AsyncMock(return_value=b"1-0")
-
         mock_pipe = MagicMock()
-        mock_pipe.execute = AsyncMock(return_value=[1, 1, 1, 1, True])
+        mock_pipe.__aenter__ = AsyncMock(return_value=mock_pipe)
+        mock_pipe.__aexit__ = AsyncMock(return_value=None)
+        mock_pipe.watch = AsyncMock()
+        mock_pipe.get = AsyncMock(side_effect=[None, staging_meta])
+        mock_pipe.execute = AsyncMock(return_value=[1, 1, 1, 1, True, b"1-0"])
         mock_client.pipeline = MagicMock(return_value=mock_pipe)
 
         with patch('queue_consumer.settings') as mock_settings:
@@ -963,9 +965,9 @@ class TestStagingDurability:
         result = await consumer.mark_job_completed("task_999", bot_user_id=42)
 
         assert result is True
-        mock_client.xadd.assert_called_once()
-        xadd_args = mock_client.xadd.call_args
-        payload_str = xadd_args.kwargs.get("fields", xadd_args.args[1] if len(xadd_args.args) > 1 else {}).get("payload", "{}")
+        mock_pipe.xadd.assert_called_once()
+        mock_pipe.execute.assert_awaited_once()
+        payload_str = mock_pipe.xadd.call_args.args[1]["payload"]
         event = _json.loads(payload_str)
         assert event["type"] == "export.completed"
         assert event["task_id"] == "task_999"

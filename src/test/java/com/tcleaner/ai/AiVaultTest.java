@@ -1,18 +1,27 @@
 package com.tcleaner.ai;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
+import org.springframework.transaction.support.TransactionTemplate;
 
+import java.net.http.HttpRequest;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.SecureRandom;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Flow;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -20,15 +29,16 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class AiVaultTest {
     @TempDir Path temp;
     private JdbcTemplate db;
+    private DriverManagerDataSource dataSource;
     private String master;
     private AiVault vault;
     private static final byte[] FIXTURE = "synthetic bytes".getBytes(StandardCharsets.UTF_8);
 
     @BeforeEach
     void init() {
-        var ds = new DriverManagerDataSource("jdbc:sqlite:" + temp.resolve("vault.db"));
-        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/ai-analysis.sql")).execute(ds);
-        db = new JdbcTemplate(ds);
+        dataSource = new DriverManagerDataSource("jdbc:sqlite:" + temp.resolve("vault.db"));
+        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/ai-analysis.sql")).execute(dataSource);
+        db = new JdbcTemplate(dataSource);
         master = key();
         vault = new AiVault(db, master, "");
     }
@@ -45,6 +55,145 @@ class AiVaultTest {
         byte[] fresh = rotated.seal(FIXTURE, "owner:1");
         assertThat(new AiVault(db, next, "").open(fresh, "owner:1")).isEqualTo(FIXTURE);
         assertThatThrownBy(() -> vault.open(fresh, "owner:1")).isInstanceOf(AiVault.Unavailable.class);
+    }
+
+    @Test
+    void rotationRequiresAnEnabledVaultAndDistinctValidPreviousKey() {
+        assertThat(vault.enabled()).isTrue();
+        assertThat(vault.previousKeyConfigured()).isFalse();
+        assertThat(vault.rotationConfigured()).isFalse();
+        assertThatThrownBy(vault::rewrapStoredData).isInstanceOf(AiVault.Unavailable.class);
+
+        var sameKey = new AiVault(db, master, master);
+        assertThat(sameKey.previousKeyConfigured()).isTrue();
+        assertThat(sameKey.rotationConfigured()).isFalse();
+        assertThatThrownBy(sameKey::rewrapStoredData).isInstanceOf(AiVault.Unavailable.class);
+
+        var disabled = new AiVault(db, master, master, "false");
+        assertThat(disabled.enabled()).isFalse();
+        assertThat(disabled.previousKeyConfigured()).isTrue();
+        assertThat(disabled.rotationConfigured()).isFalse();
+        assertThatThrownBy(() -> new AiVault(db, master, "not-base64!")).isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("AI_PREVIOUS_MASTER_KEY must be 32 random bytes encoded as Base64");
+    }
+
+    @Test
+    void treatsNullPreviousKeyAsUnconfiguredAndHasNoProfileWithoutCredentials() {
+        var noPrevious = new AiVault(db, master, null);
+        assertThat(noPrevious.previousKeyConfigured()).isFalse();
+        assertThat(noPrevious.rotationConfigured()).isFalse();
+        assertThat(noPrevious.activeProfile(404)).isEmpty();
+        assertThat(new AiVault(db, "invalid-base64!", "", "true").enabled()).isFalse();
+        assertThatThrownBy(() -> new AiVault(db, master, "", "false").open(new byte[0], "binding"))
+                .isInstanceOf(AiVault.Unavailable.class);
+    }
+
+    @Test
+    void persistsSelectedOutputLimitAndUsesItForOpenRouterRecap() throws Exception {
+        int outputLimit = 777;
+        var requests = new java.util.ArrayList<HttpRequest>();
+        var providers = new AiProviders(new ObjectMapper(), request -> {
+            if (request.uri().getPath().endsWith("/key")) {
+                return new AiProviders.Reply(200, "{\"data\":{}}".getBytes(StandardCharsets.UTF_8));
+            }
+            if (request.uri().getPath().endsWith("/models/user")) {
+                return new AiProviders.Reply(200, ("{\"data\":[{\"id\":\"vendor/dynamic:free\","
+                        + "\"context_length\":12345,\"architecture\":{\"input_modalities\":[\"text\"],"
+                        + "\"output_modalities\":[\"text\"]},\"endpoints\":[\"/api/v1/chat/completions\"],"
+                        + "\"top_provider\":{\"max_completion_tokens\":" + outputLimit + "}}]}")
+                        .getBytes(StandardCharsets.UTF_8));
+            }
+            requests.add(request);
+            return new AiProviders.Reply(200, "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"ok\"}}]}"
+                    .getBytes(StandardCharsets.UTF_8));
+        }, "", "");
+
+        var selected = providers.get("openrouter").listTextModels(FIXTURE).stream()
+                .filter(model -> model.id().equals("vendor/dynamic:free")).findFirst().orElseThrow();
+        assertThat(selected.outputTokens()).isEqualTo(outputLimit);
+        vault.saveProfile(42, "openrouter", FIXTURE, selected);
+        var profile = vault.activeProfile(42).orElseThrow();
+        var recapModel = providers.recapModel(profile);
+
+        assertThat(recapModel.outputTokens()).isEqualTo(outputLimit);
+        assertThat(providers.get("openrouter").generateRecap(FIXTURE, recapModel, "Summarize", "synthetic export"))
+                .isEqualTo("ok");
+        assertThat(requests).hasSize(1);
+        assertThat(new ObjectMapper().readTree(body(requests.getFirst())).path("max_tokens").asInt())
+                .isEqualTo(outputLimit);
+    }
+
+    @Test
+    void legacyProfilesRetainCatalogOutputLimit() {
+        vault.save(43, "openai", FIXTURE, true);
+        db.update("""
+                INSERT INTO ai_recap_profiles(owner, provider, revision, model_id, input_budget)
+                SELECT owner, provider, revision, 'gpt-5', 64_000 FROM ai_credentials
+                WHERE owner = ? AND provider = 'openai'
+                """, 43);
+
+        var profile = vault.activeProfile(43).orElseThrow();
+        var providers = new AiProviders(new ObjectMapper(), request -> {
+            throw new AssertionError("legacy profile reconstruction should not send a request");
+        }, "", "");
+
+        assertThat(providers.recapModel(profile).outputTokens()).isEqualTo(8_192);
+    }
+
+    @Test
+    void rotationRewrapsCredentialsAndSnapshotsAndCanBeRerun() {
+        vault.save(1, "openai", FIXTURE, true);
+        var credential = vault.credentials(1).getFirst();
+        String exportId = vault.register(1, FIXTURE);
+        byte[] oldCredential = db.queryForObject("SELECT secret FROM ai_credentials WHERE owner = 1", byte[].class);
+        byte[] oldSnapshot = db.queryForObject("SELECT content FROM ai_exports WHERE id = ?", byte[].class, exportId);
+
+        String nextKey = key();
+        AiVault rotating = new AiVault(db, nextKey, master);
+        TransactionTemplate tx = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
+        AiVault.RotationResult result = tx.execute(status -> rotating.rewrapStoredData());
+
+        assertThat(result).isEqualTo(new AiVault.RotationResult(1, 1));
+        byte[] newCredential = db.queryForObject("SELECT secret FROM ai_credentials WHERE owner = 1", byte[].class);
+        byte[] newSnapshot = db.queryForObject("SELECT content FROM ai_exports WHERE id = ?", byte[].class, exportId);
+        assertThat(newCredential).isNotEqualTo(oldCredential);
+        assertThat(newSnapshot).isNotEqualTo(oldSnapshot);
+        assertThat(rotating.openKey(1, credential)).isEqualTo(FIXTURE);
+        assertThat(rotating.export(1, exportId)).isEqualTo(FIXTURE);
+        AiVault newOnly = new AiVault(db, nextKey, "");
+        assertThat(newOnly.openKey(1, credential)).isEqualTo(FIXTURE);
+        assertThat(newOnly.export(1, exportId)).isEqualTo(FIXTURE);
+        AiVault oldOnly = new AiVault(db, master, "");
+        assertThatThrownBy(() -> oldOnly.openKey(1, credential))
+                .isInstanceOf(AiVault.Unavailable.class);
+        assertThatThrownBy(() -> oldOnly.export(1, exportId))
+                .isInstanceOf(AiVault.Unavailable.class);
+
+        AiVault.RotationResult repeated = tx.execute(status -> rotating.rewrapStoredData());
+        assertThat(repeated).isEqualTo(new AiVault.RotationResult(0, 0));
+    }
+
+    @Test
+    void badSnapshotRollsBackEveryEarlierCredentialAndSnapshotRewrite() {
+        vault.save(1, "openai", FIXTURE, true);
+        String exportId = vault.register(1, FIXTURE);
+        byte[] oldCredential = db.queryForObject("SELECT secret FROM ai_credentials WHERE owner = 1", byte[].class);
+        byte[] oldSnapshot = db.queryForObject("SELECT content FROM ai_exports WHERE id = ?", byte[].class, exportId);
+        byte[] invalid = new byte[32];
+        db.update("INSERT INTO ai_exports(id, owner, expires_at, byte_count, content) VALUES (?, ?, ?, ?, ?)",
+                "invalid", 1, Instant.now().plusSeconds(120).getEpochSecond(), FIXTURE.length, invalid);
+
+        AiVault rotating = new AiVault(db, key(), master);
+        TransactionTemplate tx = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
+        assertThatThrownBy(() -> tx.execute(status -> rotating.rewrapStoredData()))
+                .isInstanceOf(AiVault.Unavailable.class);
+
+        assertThat(db.queryForObject("SELECT secret FROM ai_credentials WHERE owner = 1", byte[].class))
+                .isEqualTo(oldCredential);
+        assertThat(db.queryForObject("SELECT content FROM ai_exports WHERE id = ?", byte[].class, exportId))
+                .isEqualTo(oldSnapshot);
+        assertThat(vault.openKey(1, vault.credentials(1).getFirst())).isEqualTo(FIXTURE);
+        assertThat(vault.export(1, exportId)).isEqualTo(FIXTURE);
     }
 
     @Test
@@ -118,5 +267,32 @@ class AiVaultTest {
         byte[] data = new byte[32];
         new SecureRandom().nextBytes(data);
         return Base64.getEncoder().encodeToString(data);
+    }
+
+    private static byte[] body(HttpRequest request) throws Exception {
+        var publisher = request.bodyPublisher().orElseThrow();
+        var bytes = new java.io.ByteArrayOutputStream();
+        var done = new CountDownLatch(1);
+        var failure = new AtomicReference<Throwable>();
+        publisher.subscribe(new Flow.Subscriber<ByteBuffer>() {
+            private Flow.Subscription subscription;
+            @Override public void onSubscribe(Flow.Subscription value) {
+                subscription = value;
+                value.request(Long.MAX_VALUE);
+            }
+            @Override public void onNext(ByteBuffer item) {
+                byte[] chunk = new byte[item.remaining()];
+                item.get(chunk);
+                bytes.writeBytes(chunk);
+            }
+            @Override public void onError(Throwable error) {
+                failure.set(error);
+                done.countDown();
+            }
+            @Override public void onComplete() { done.countDown(); }
+        });
+        if (!done.await(5, TimeUnit.SECONDS)) throw new AssertionError("request body timed out");
+        if (failure.get() != null) throw new AssertionError("request body failed", failure.get());
+        return bytes.toByteArray();
     }
 }

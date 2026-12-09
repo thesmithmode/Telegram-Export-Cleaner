@@ -347,18 +347,8 @@ class QueueConsumer:
                     )
                     return False
 
-            # transaction=True — частичный fail оставил бы job в несогласованном
-            # состоянии (processing удалён, staging ещё числит → перезапуск завершённой).
             pipe = self.redis_client.pipeline(transaction=True)
-            pipe.delete(f"job:processing:{task_id}")
-            pipe.srem("staging:jobs", task_id)
-            if meta is not None:
-                pipe.lrem(meta["queue"], 1, meta["payload"])
-            pipe.delete(f"staging:meta:{task_id}")
-            pipe.delete(f"job:delivery-started:{task_id}")
-            # Keep SET NX in the same transaction as cleanup. If another
-            # finalizer already wrote the marker, the cleanup commands above are
-            # still safe to repeat and the caller decides whether that is success.
+            self._queue_terminal_cleanup(pipe, task_id, meta)
             pipe.set(terminal_key, terminal_value, nx=True, ex=JOB_MARKER_TTL)
             results = await pipe.execute()
             claimed = bool(results and results[-1])
@@ -378,6 +368,15 @@ class QueueConsumer:
         except Exception as e:
             logger.error(f"_finalize_job failed for {task_id}: {e}")
             return False
+
+    @staticmethod
+    def _queue_terminal_cleanup(pipe, task_id: str, meta: Optional[dict]) -> None:
+        pipe.delete(f"job:processing:{task_id}")
+        pipe.srem("staging:jobs", task_id)
+        if meta is not None:
+            pipe.lrem(meta["queue"], 1, meta["payload"])
+        pipe.delete(f"staging:meta:{task_id}")
+        pipe.delete(f"job:delivery-started:{task_id}")
 
     async def mark_job_cancelled(self, task_id: str, bot_user_id: int) -> bool:
         """Atomically finalize cancellation and persist its user-facing stream event."""
@@ -452,64 +451,65 @@ class QueueConsumer:
             logger.warning("Could not check cancellation marker for %s: %s", task_id, e)
             return False
 
+    @staticmethod
+    def _delivery_event_context(job: Optional[ExportRequest]) -> dict:
+        if job is None:
+            return {}
+        return {"chat_id_raw": str(job.chat_id), "topic_id": job.topic_id, "source": job.source}
+
     async def mark_job_completed(self, task_id: str,
                                   bot_user_id: Optional[int] = None,
                                   subscription_id: Optional[int] = None,
                                   messages_count: Optional[int] = None,
                                   bytes_count: Optional[int] = None,
-                                  *, retry_existing: bool = False) -> bool:
-        ok = await self._finalize_job(
-            task_id,
-            terminal_key=f"job:completed:{task_id}",
-            terminal_value=str(datetime.now().isoformat()),
-            retry_existing_terminal=retry_existing,
-        )
-        if ok:
-            logger.debug(f"Marked job completed: {task_id}")
-            if (
-                subscription_id is not None
-                or bot_user_id is not None
-                or messages_count is not None
-                or bytes_count is not None
-            ):
-                await self._publish_completed_event(
-                    task_id,
-                    bot_user_id,
-                    subscription_id,
-                    messages_count,
-                    bytes_count,
-                )
-        return ok
-
-    async def _publish_completed_event(self, task_id: str,
-                                        bot_user_id: Optional[int],
-                                        subscription_id: Optional[int] = None,
-                                        messages_count: Optional[int] = None,
-                                        bytes_count: Optional[int] = None) -> None:
-        """XADD export.completed в stats:events — обновляет статус в дашборде."""
-        try:
-            event_data: dict = {
-                "type": "export.completed",
-                "task_id": task_id,
-                "status": "completed",
-                "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            }
-            if subscription_id is not None:
-                event_data["subscription_id"] = subscription_id
-            if bot_user_id is not None:
-                event_data["bot_user_id"] = bot_user_id
-            if messages_count is not None:
-                event_data["messages_count"] = messages_count
-            if bytes_count is not None:
-                event_data["bytes_count"] = bytes_count
-            await self.redis_client.xadd(
-                settings.STATS_STREAM_KEY,
-                {"payload": json.dumps(event_data)},
-                maxlen=100_000,
-                approximate=True,
+                                  *, retry_existing: bool = False,
+                                  job: Optional[ExportRequest] = None) -> bool:
+        metrics = {
+            "bot_user_id": bot_user_id,
+            "subscription_id": subscription_id,
+            "messages_count": messages_count,
+            "bytes_count": bytes_count,
+        }
+        terminal_key = f"job:completed:{task_id}"
+        ts = datetime.now(timezone.utc)
+        event = {key: value for key, value in metrics.items() if value is not None}
+        if not event:
+            return await self._finalize_job(
+                task_id, terminal_key, ts.isoformat(),
+                retry_existing_terminal=retry_existing,
             )
+
+        event.update(self._delivery_event_context(job))
+        event.update(type="export.completed", task_id=task_id, status="completed",
+                     ts=ts.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        if not self.redis_client:
+            return False
+        meta_key = f"staging:meta:{task_id}"
+        try:
+            async with self.redis_client.pipeline(transaction=True) as pipe:
+                await pipe.watch(terminal_key, meta_key)
+                if await pipe.get(terminal_key):
+                    # An earlier EXEC committed both the marker and the stream event.
+                    return retry_existing
+                raw = await pipe.get(meta_key)
+                meta = json.loads(raw) if raw else None
+                if raw and (
+                    not isinstance(meta, dict)
+                    or not isinstance(meta.get("queue"), str)
+                    or not isinstance(meta.get("payload"), str)
+                ):
+                    raise ValueError("staging metadata needs string queue and payload")
+                pipe.multi()
+                self._queue_terminal_cleanup(pipe, task_id, meta)
+                # Retain this marker for the same window as the delivery receipts.
+                pipe.set(terminal_key, ts.isoformat(), ex=QUEUE_MSG_REF_STATE_TTL_SECONDS)
+                pipe.xadd(settings.STATS_STREAM_KEY, {"payload": json.dumps(event)},
+                          maxlen=100_000, approximate=True)
+                await pipe.execute()
+            return True
         except Exception as e:
-            logger.debug(f"stats completed-xadd failed for {task_id}: {e}")
+            logger.warning("Could not finalize confirmed delivery %s: %s", task_id, e)
+            return False
 
     async def publish_cancelled_event(self, task_id: str, bot_user_id: int) -> None:
         """Publish cancellation only after the worker has finalized the task."""
@@ -533,7 +533,8 @@ class QueueConsumer:
 
     async def mark_job_failed(self, task_id: str, error: str,
                               subscription_id: Optional[int] = None,
-                              bot_user_id: Optional[int] = None) -> bool:
+                              bot_user_id: Optional[int] = None,
+                              *, job: Optional[ExportRequest] = None) -> bool:
         ok = await self._finalize_job(
             task_id,
             terminal_key=f"job:failed:{task_id}",
@@ -544,12 +545,13 @@ class QueueConsumer:
         )
         if ok:
             logger.debug(f"Marked job failed: {task_id}")
-            await self._publish_failed_event(task_id, error, subscription_id, bot_user_id)
+            await self._publish_failed_event(task_id, error, subscription_id, bot_user_id, job=job)
         return ok
 
     async def _publish_failed_event(self, task_id: str, error: str,
                                     subscription_id: Optional[int] = None,
-                                    bot_user_id: Optional[int] = None) -> None:
+                                    bot_user_id: Optional[int] = None,
+                                    *, job: Optional[ExportRequest] = None) -> None:
         """XADD export.failed в stats:events. Ошибки здесь не должны ронять основной flow."""
         try:
             event_data: dict = {
@@ -563,6 +565,7 @@ class QueueConsumer:
                 event_data["subscription_id"] = subscription_id
             if bot_user_id is not None:
                 event_data["bot_user_id"] = bot_user_id
+            event_data.update(self._delivery_event_context(job))
             payload = json.dumps(event_data)
             await self.redis_client.xadd(
                 settings.STATS_STREAM_KEY,
@@ -633,6 +636,11 @@ class QueueConsumer:
                         if not item then return 0 end
                         local ok, job = pcall(cjson.decode, item)
                         local id = ok and type(job) == 'table' and job.task_id
+                        local raw = nil
+                        local matched = false
+                        local delivery_started = nil
+                        local sending = nil
+                        local processing = nil
                         if type(id) == 'string' then
                             if redis.call('EXISTS', 'job:completed:' .. id, 'job:failed:' .. id) > 0 then
                                 redis.call('LPOP', KEYS[1])
@@ -640,21 +648,71 @@ class QueueConsumer:
                                 redis.call('SREM', 'staging:jobs', id)
                                 return 2
                             end
-                            local raw = redis.call('GET', 'staging:meta:' .. id)
+                            raw = redis.call('GET', 'staging:meta:' .. id)
                             local valid, meta = pcall(cjson.decode, raw or '')
-                            local matched = valid and type(meta) == 'table'
+                            matched = valid and type(meta) == 'table'
                                 and meta.queue == KEYS[1] and meta.payload == item
-                            if matched and (redis.call('EXISTS', 'cancel_export:' .. id) == 1
-                               or (redis.call('EXISTS', 'job:delivery-started:' .. id, 'job:sending:' .. id) == 0
-                               and redis.call('TTL', 'staging:meta:' .. id) == -1)) then
+                            delivery_started = redis.call('GET', 'job:delivery-started:' .. id)
+                            sending = redis.call('GET', 'job:sending:' .. id)
+                            processing = redis.call('GET', 'job:processing:' .. id)
+                            if matched and not delivery_started and not sending
+                               and (redis.call('EXISTS', 'cancel_export:' .. id) == 1
+                               or redis.call('TTL', 'staging:meta:' .. id) == -1) then
                                 redis.call('LMOVE', KEYS[1], KEYS[2], 'LEFT', 'RIGHT')
                                 redis.call('SREM', 'staging:jobs', id)
                                 return 1
                             end
                         end
+                        local destination_type = redis.call('TYPE', KEYS[3])
+                        if type(destination_type) == 'table' then destination_type = destination_type.ok end
+                        if destination_type ~= 'none' and destination_type ~= 'list' then
+                            return redis.error_reply('WRONGTYPE recovery review queue ' .. KEYS[3])
+                        end
+                        if type(id) == 'string' then
+                            local staging_jobs_type = redis.call('TYPE', 'staging:jobs')
+                            if type(staging_jobs_type) == 'table' then
+                                staging_jobs_type = staging_jobs_type.ok
+                            end
+                            if staging_jobs_type ~= 'none' and staging_jobs_type ~= 'set' then
+                                return redis.error_reply('WRONGTYPE recovery staging set staging:jobs')
+                            end
+                        end
+                        local review_meta_key = 'recovery:review:meta:' .. KEYS[3]
+                        local review_meta_type = redis.call('TYPE', review_meta_key)
+                        if type(review_meta_type) == 'table' then review_meta_type = review_meta_type.ok end
+                        if review_meta_type ~= 'none' and review_meta_type ~= 'list' then
+                            return redis.error_reply('WRONGTYPE recovery review metadata ' .. review_meta_key)
+                        end
+                        local reason = 'unparseable_payload'
+                        if type(id) == 'string' then
+                            reason = 'missing_or_mismatched_staging_metadata'
+                            if delivery_started or sending then
+                                reason = 'delivery_may_have_started'
+                            elseif matched then
+                                reason = 'staging_metadata_lifecycle_unexpected'
+                            end
+                        end
+                        local review_record = cjson.encode({
+                            task_id = id,
+                            source_queue = KEYS[1],
+                            review_queue = KEYS[3],
+                            payload = item,
+                            staging_meta = raw,
+                            processing_marker = processing,
+                            delivery_started_marker = delivery_started,
+                            sending_marker = sending,
+                            reason = reason,
+                        })
+                        -- Record reconciliation evidence before moving the payload.
+                        -- The exact payload remains staged if the destination write
+                        -- fails; the metadata list key and destination types are
+                        -- checked above so the move cannot silently discard it.
+                        redis.call('RPUSH', review_meta_key, review_record)
                         redis.call('LMOVE', KEYS[1], KEYS[3], 'LEFT', 'RIGHT')
                         if type(id) == 'string' then
                             redis.call('SREM', 'staging:jobs', id)
+                            redis.call('DEL', 'staging:meta:' .. id,
+                                'job:processing:' .. id, 'job:delivery-started:' .. id)
                         end
                         return 3
                         """, 3, staging, ready, self.queue_name + "_recovery_review",

@@ -1,11 +1,13 @@
 package com.tcleaner.bot;
 
 import com.tcleaner.ai.AiProviders;
+import com.tcleaner.ai.AiValidationAdmission;
 import com.tcleaner.ai.AiVault;
 import com.tcleaner.core.BotLanguage;
 import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
 import jakarta.annotation.PreDestroy;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.telegram.telegrambots.meta.api.objects.CallbackQuery;
@@ -13,6 +15,7 @@ import org.telegram.telegrambots.meta.api.objects.message.Message;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKeyboardButton;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKeyboardRow;
+import org.telegram.telegrambots.meta.api.objects.webapp.WebAppInfo;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -43,7 +46,7 @@ public class BotAiFlow {
     private static final String PREFIX = "ai:";
     private static final String ID_PATTERN = "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}";
 
-    private enum Step { KEY, VERIFY, PROBE, LOADING, PROVIDER, MODEL, INSTRUCTION }
+    private enum Step { KEY, VERIFY, PROBE, LOADING, PROVIDER, MODEL, RECAP_CHOICE, INSTRUCTION, RETRY }
 
     private static final class Flow {
         final String nonce = UUID.randomUUID().toString();
@@ -131,22 +134,47 @@ public class BotAiFlow {
     private final BotMessenger messenger;
     private final BotI18n i18n;
     private final BotUserUpserter users;
+    private final AiValidationAdmission validationAdmission;
+    private final String aiSettingsMiniAppUrl;
+    private final boolean legacyTelegramKeyFlow;
     private final Supplier<Instant> now;
+
+    BotAiFlow(AiVault vault, AiProviders providers, BotMessenger messenger,
+              BotI18n i18n, BotUserUpserter users) {
+        this(vault, providers, messenger, i18n, users, Instant::now, null, "", true);
+    }
 
     @org.springframework.beans.factory.annotation.Autowired
     public BotAiFlow(AiVault vault, AiProviders providers, BotMessenger messenger,
-                     BotI18n i18n, BotUserUpserter users) {
-        this(vault, providers, messenger, i18n, users, Instant::now);
+                     BotI18n i18n, BotUserUpserter users, AiValidationAdmission validationAdmission,
+                     @Value("${dashboard.ai-settings.mini-app.url:}") String aiSettingsMiniAppUrl) {
+        this(vault, providers, messenger, i18n, users, Instant::now, validationAdmission,
+                aiSettingsMiniAppUrl, false);
+    }
+
+    BotAiFlow(AiVault vault, AiProviders providers, BotMessenger messenger,
+              BotI18n i18n, BotUserUpserter users, AiValidationAdmission validationAdmission) {
+        this(vault, providers, messenger, i18n, users, Instant::now, validationAdmission, "", true);
     }
 
     BotAiFlow(AiVault vault, AiProviders providers, BotMessenger messenger,
               BotI18n i18n, BotUserUpserter users, Supplier<Instant> now) {
+        this(vault, providers, messenger, i18n, users, now, null, "", true);
+    }
+
+    private BotAiFlow(AiVault vault, AiProviders providers, BotMessenger messenger,
+              BotI18n i18n, BotUserUpserter users, Supplier<Instant> now,
+              AiValidationAdmission validationAdmission, String aiSettingsMiniAppUrl,
+              boolean legacyTelegramKeyFlow) {
         this.vault = vault;
         this.providers = providers;
         this.messenger = messenger;
         this.i18n = i18n;
         this.users = users;
         this.now = now;
+        this.validationAdmission = validationAdmission;
+        this.aiSettingsMiniAppUrl = aiSettingsMiniAppUrl == null ? "" : aiSettingsMiniAppUrl;
+        this.legacyTelegramKeyFlow = legacyTelegramKeyFlow;
         deadlines.setRemoveOnCancelPolicy(true);
     }
 
@@ -207,18 +235,35 @@ public class BotAiFlow {
         try {
             String[] args = data.split(":", -1);
             String action = args[1];
+            if (!legacyTelegramKeyFlow
+                    && List.of("issuer", "key", "model", "probe", "backmodels").contains(action)) {
+                openAiSettings(owner);
+                return true;
+            }
             switch (action) {
                 case "keys" -> showKeys(owner);
                 case "large" -> say(owner, "too_large");
-                case "add" -> chooseProvider(owner);
+                case "add" -> openAiSettings(owner);
                 case "export" -> openExport(owner, validatedId(args[2]));
                 case "offer" -> requestSnapshot(owner, validatedId(args[2]), message);
-                case "replace" -> beginKey(owner, args[2]);
-                case "configure" -> configureSaved(owner, args[2], validatedId(args[3]));
+                case "replace" -> {
+                    if (legacyTelegramKeyFlow) {
+                        beginKey(owner, args[2]);
+                    } else {
+                        openAiSettings(owner);
+                    }
+                }
+                case "configure" -> {
+                    if (legacyTelegramKeyFlow) {
+                        configureSaved(owner, args[2], validatedId(args[3]));
+                    } else {
+                        openAiSettings(owner);
+                    }
+                }
                 case "remove" -> removeKey(owner, args[2], validatedId(args[3]));
                 default -> {
                     Flow flow = flows.get(owner);
-                    if (flow == null || flow.expired(now.get()) || !flow.nonce.equals(args[2])) {
+                    if (flow == null || flow.cancelled || flow.expired(now.get()) || !flow.nonce.equals(args[2])) {
                         say(owner, "expired");
                     } else {
                         String arg = args.length == 4 ? args[3] : "";
@@ -336,22 +381,51 @@ public class BotAiFlow {
 
     private void showKeys(long owner) {
         List<InlineKeyboardRow> rows = new ArrayList<>();
-        rows.add(row(label(owner, "add"), "ai:add"));
+        if (legacyTelegramKeyFlow) {
+            rows.add(row(label(owner, "add"), "ai:add"));
+        } else {
+            if (aiSettingsMiniAppUrl.isBlank()) {
+                say(owner, "unavailable");
+                return;
+            }
+            rows.add(new InlineKeyboardRow(webAppButton(label(owner, "open_settings"))));
+        }
         var active = vault.activeProfile(owner);
         for (var key : vault.credentials(owner)) {
             var remove = button(label(owner, "remove"), "ai:remove:" + key.provider() + ":" + key.revision());
-            if (AiProviders.supportsRecap(key.provider())) {
+            if (!legacyTelegramKeyFlow) {
+                String provider = providers.adapters().stream().filter(p -> p.id().equals(key.provider()))
+                        .map(AiProviders.Adapter::label).findFirst().orElse(key.provider());
+                String title = active.filter(p -> p.credential().equals(key))
+                        .map(p -> provider + " · " + p.modelId()).orElse(provider);
+                rows.add(new InlineKeyboardRow(webAppButton(title), remove));
+            } else if (AiProviders.supportsRecap(key.provider())) {
                 String provider = providers.get(key.provider()).label();
                 String title = active.filter(p -> p.credential().equals(key))
                         .map(p -> provider + " · " + p.modelId()).orElse(provider);
-                rows.add(row(title + " · " + label(owner, "models"),
+                rows.add(row(telegramButtonLabel(title + " · " + label(owner, "models")),
                         "ai:configure:" + key.provider() + ":" + key.revision()));
-                rows.add(new InlineKeyboardRow(button(label(owner, "replace"), "ai:replace:" + key.provider()), remove));
+                rows.add(new InlineKeyboardRow(
+                        button(label(owner, "replace"), "ai:replace:" + key.provider()), remove));
             } else {
                 rows.add(row(label(owner, "remove_retired"), remove.getCallbackData()));
             }
         }
         send(owner, label(owner, "keys_title"), rows);
+    }
+
+    private void openAiSettings(long owner) {
+        if (aiSettingsMiniAppUrl.isBlank()) {
+            if (legacyTelegramKeyFlow) {
+                chooseProvider(owner);
+            } else {
+                say(owner, "unavailable");
+            }
+            return;
+        }
+        messenger.sendSensitive(owner, label(owner, "open_settings_hint"),
+                InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
+                        webAppButton(label(owner, "open_settings")))).build());
     }
 
     private void configureSaved(long owner, String provider, String revision) {
@@ -412,7 +486,19 @@ public class BotAiFlow {
             byte[] key = vault.open(sealed, binding(owner, flow));
             try {
                 var adapter = providers.get(provider);
-                var models = adapter.listTextModels(key);
+                List<AiProviders.Model> models;
+                if (validationAdmission == null) {
+                    models = adapter.listTextModels(key);
+                } else {
+                    var decision = validationAdmission.acquire(owner, provider);
+                    if (!decision.admitted()) {
+                        keyFailure(owner, flow, "busy");
+                        return;
+                    }
+                    try (var lease = decision.lease()) {
+                        models = adapter.listTextModels(key);
+                    }
+                }
                 OwnerLock ownerLock1 = lockOwner(owner);
                 try {
                     if (!isCurrent(owner, flow)) {
@@ -482,12 +568,34 @@ public class BotAiFlow {
                     return;
                 }
                 key = vault.open(flow.pendingKey, binding(owner, flow));
-                discardPending(flow);
+                if (validationAdmission == null) {
+                    discardPending(flow);
+                }
             } finally {
                 unlockOwner(owner, ownerLock0);
             }
             try {
-                providers.get(flow.provider).probeRecap(key, flow.model);
+                if (validationAdmission == null) {
+                    providers.get(flow.provider).probeRecap(key, flow.model);
+                } else {
+                    var decision = validationAdmission.acquire(owner, flow.provider);
+                    if (!decision.admitted()) {
+                        probeAdmissionDenied(owner, flow);
+                        return;
+                    }
+                    try (var lease = decision.lease()) {
+                        OwnerLock ownerLock1 = lockOwner(owner);
+                        try {
+                            if (!isCurrent(owner, flow)) {
+                                return;
+                            }
+                            discardPending(flow);
+                        } finally {
+                            unlockOwner(owner, ownerLock1);
+                        }
+                        providers.get(flow.provider).probeRecap(key, flow.model);
+                    }
+                }
                 OwnerLock ownerLock1 = lockOwner(owner);
                 try {
                     if (isCurrent(owner, flow)) {
@@ -503,6 +611,18 @@ public class BotAiFlow {
             keyFailure(owner, flow, "error_" + ex.error().name().toLowerCase(java.util.Locale.ROOT));
         } catch (RuntimeException ex) {
             keyFailure(owner, flow, "unavailable");
+        }
+    }
+
+    private void probeAdmissionDenied(long owner, Flow flow) {
+        OwnerLock lock = lockOwner(owner);
+        try {
+            if (isCurrent(owner, flow)) {
+                flow.step = Step.PROBE;
+                say(owner, "busy");
+            }
+        } finally {
+            unlockOwner(owner, lock);
         }
     }
 
@@ -616,21 +736,31 @@ public class BotAiFlow {
         var profile = active.get();
         byte[] content = vault.export(owner, exportId);
         Arrays.fill(content, (byte) 0);
-        Flow flow = new Flow(Step.INSTRUCTION, now.get());
+        Flow flow = new Flow(Step.RECAP_CHOICE, now.get());
         flow.exportId = exportId;
         flow.credential = profile.credential();
         flow.provider = profile.credential().provider();
         flow.model = providers.recapModel(profile);
         replace(owner, flow);
         String disclosure = label(owner, "instruction", providers.get(flow.provider).label(), flow.model.id());
-        send(owner, disclosure,
-                List.of(row(label(owner, "summary"), action(flow, "summary", ""))));
-        flow.replyPromptId = messenger.askSensitiveReply(owner, disclosure);
+        send(owner, disclosure, List.of(new InlineKeyboardRow(
+                button(label(owner, "summary"), action(flow, "summary", "")),
+                button(label(owner, "custom_request"), action(flow, "custom", "")))));
+    }
+
+    private void askRecapInstruction(long owner, Flow flow) {
+        flow.replyPromptId = messenger.askSensitiveReply(owner, label(owner, "reply_instruction"));
+        if (flow.replyPromptId <= 0) {
+            say(owner, "unavailable");
+            return;
+        }
+        flow.step = Step.INSTRUCTION;
     }
 
     private static final Map<String, Step> ACTION_STAGES = Map.of(
             "issuer", Step.PROVIDER, "page", Step.MODEL, "model", Step.MODEL,
-            "backmodels", Step.PROBE, "summary", Step.INSTRUCTION, "probe", Step.PROBE);
+            "backmodels", Step.PROBE, "summary", Step.RECAP_CHOICE, "custom", Step.RECAP_CHOICE,
+            "retry", Step.RETRY, "probe", Step.PROBE);
     private static final int MODEL_PAGE_SIZE = 8;
 
     private void handleAction(long owner, Flow flow, String action, String argument, BotWorkAdmission admission) {
@@ -646,6 +776,8 @@ public class BotAiFlow {
             case "summary" -> startRecap(owner, flow, "Retell it briefly in "
                     + language(owner).getLocale().getDisplayLanguage(java.util.Locale.ENGLISH)
                     + " language", admission);
+            case "custom" -> askRecapInstruction(owner, flow);
+            case "retry" -> startRecap(owner, flow, flow.instruction, admission);
             case "probe" -> {
                 if (Integer.toString(flow.probeRevision).equals(argument)) {
                     dispatchProbe(owner, flow);
@@ -666,7 +798,7 @@ public class BotAiFlow {
         flow.step = Step.MODEL;
         List<InlineKeyboardRow> rows = new ArrayList<>();
         for (int i = page * MODEL_PAGE_SIZE; i < Math.min(models.size(), (page + 1) * MODEL_PAGE_SIZE); i++) {
-            rows.add(row(models.get(i).id(), action(flow, "model", Integer.toString(i))));
+            rows.add(row(telegramButtonLabel(models.get(i).id()), action(flow, "model", Integer.toString(i))));
         }
         if (page > 0) {
             rows.add(row(label(owner, "previous"), action(flow, "page", Integer.toString(page - 1))));
@@ -677,8 +809,13 @@ public class BotAiFlow {
         send(owner, label(owner, "models"), rows);
     }
 
+    private boolean matchesActiveProfile(long owner, Flow flow) {
+        // Saving a different model also assigns a fresh credential revision.
+        return activeProfile(owner).filter(p -> p.credential().equals(flow.credential)).isPresent();
+    }
+
     private void startRecap(long owner, Flow flow, String instruction, BotWorkAdmission admission) {
-        if (activeProfile(owner).filter(p -> p.credential().equals(flow.credential)).isEmpty()) {
+        if (!matchesActiveProfile(owner, flow)) {
             clear(owner);
             say(owner, "expired");
             return;
@@ -740,7 +877,7 @@ public class BotAiFlow {
     private void analyze(long owner, Job job, Flow flow, BotWorkAdmission admission) {
         try {
             checkActive(job);
-            if (activeProfile(owner).filter(p -> p.credential().equals(flow.credential)).isEmpty()) {
+            if (!matchesActiveProfile(owner, flow)) {
                 reportJob(owner, job, "expired");
                 return;
             }
@@ -761,7 +898,8 @@ public class BotAiFlow {
                 String answer = provider.generateRecap(key, flow.model, flow.instruction,
                         new String(content, StandardCharsets.UTF_8));
                 if (answer.contains(new String(key, StandardCharsets.US_ASCII))) {
-                    throw new AiProviders.Failure(AiProviders.Error.RESPONSE);
+                    reportJob(owner, job, "error_response");
+                    return;
                 }
                 checkActive(job);
                 deliver(owner, job, answer);
@@ -782,6 +920,8 @@ public class BotAiFlow {
                 } finally {
                     reportJob(owner, job, "reconfigure");
                 }
+            } else if (ex.error() == AiProviders.Error.NETWORK || ex.error() == AiProviders.Error.RESPONSE) {
+                reportRetry(owner, job, flow, "error_" + ex.error().name().toLowerCase(java.util.Locale.ROOT));
             } else {
                 reportJob(owner, job, ex.error() == AiProviders.Error.CONTEXT ? "too_large"
                         : "error_" + ex.error().name().toLowerCase(java.util.Locale.ROOT));
@@ -797,6 +937,39 @@ public class BotAiFlow {
     private void reportJob(long owner, Job job, String message) {
         if (!job.cancelled.get() && jobs.remove(owner, job)) {
             say(owner, message);
+        }
+    }
+
+    private void reportRetry(long owner, Job job, Flow failed, String message) {
+        OwnerLock lock = lockOwner(owner);
+        try {
+            synchronized (job) {
+                // Cancellation and timeout remove the job under the same monitor.
+                if (!jobs.remove(owner, job)) {
+                    return;
+                }
+            }
+            Flow newer = flows.get(owner);
+            if (newer != null) {
+                // Do not replace a more recent key setup or recap selection.
+                say(owner, message);
+                return;
+            }
+            Flow retry = new Flow(Step.RETRY, now.get());
+            retry.exportId = failed.exportId;
+            retry.credential = failed.credential;
+            retry.provider = failed.provider;
+            retry.model = failed.model;
+            retry.instruction = failed.instruction;
+            try {
+                replace(owner, retry);
+            } catch (AiVault.Unavailable ex) {
+                say(owner, message);
+                return;
+            }
+            send(owner, label(owner, message), List.of(row(label(owner, "retry"), action(retry, "retry", ""))));
+        } finally {
+            unlockOwner(owner, lock);
         }
     }
 
@@ -942,6 +1115,23 @@ public class BotAiFlow {
 
     private static InlineKeyboardButton button(String label, String action) {
         return InlineKeyboardButton.builder().text(label).callbackData(action).build();
+    }
+
+    private InlineKeyboardButton webAppButton(String label) {
+        return InlineKeyboardButton.builder().text(telegramButtonLabel(label))
+                .webApp(new WebAppInfo(aiSettingsMiniAppUrl)).build();
+    }
+
+    private static String telegramButtonLabel(String label) {
+        int length = label.codePointCount(0, label.length());
+        if (length <= 64) {
+            return label;
+        }
+        int left = 47;
+        int right = 16;
+        int leftEnd = label.offsetByCodePoints(0, left);
+        int rightStart = label.offsetByCodePoints(0, length - right);
+        return label.substring(0, leftEnd) + "…" + label.substring(rightStart);
     }
 
     private void say(long owner, String key) {

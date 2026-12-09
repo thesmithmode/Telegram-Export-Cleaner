@@ -9,6 +9,7 @@ import time
 import psutil
 from contextlib import nullcontext
 from datetime import date as date_cls, datetime, timedelta, timezone
+from pathlib import Path
 from typing import AsyncGenerator, AsyncIterator, Awaitable, Callable, Literal, Optional
 
 StageType = Literal["start", "count", "fetch", "convert", "send"]
@@ -34,6 +35,7 @@ from queue_consumer import (
 from redis_ops import RedisKeys, RedisOps
 from java_client import JavaBotClient, ProgressTracker, _safe_err, create_java_client
 from message_cache import MessageCache
+from delivery_journal import DeliveryJournal
 from models import ExportRequest, ExportedMessage, SendResponsePayload
 from linked_workspace import linked_export_workspace
 from cache_stats import build_snapshot, publish_snapshot
@@ -77,6 +79,9 @@ class ExportWorker:
         self._deferred_cancellations: set[asyncio.Task] = set()
         self._pending_cancel_finalizations: dict[str, ExportRequest] = {}
         self._cancel_finalization_retry_task: Optional[asyncio.Task] = None
+        self._delivery_journal: Optional[DeliveryJournal] = None
+        self._pending_deliveries: dict[str, dict] = {}
+        self._next_delivery_retry = 0.0
 
     @property
     def _redis_ops(self) -> RedisOps:
@@ -835,6 +840,50 @@ class ExportWorker:
         except Exception:
             return False
 
+    def _remember_confirmed_delivery(
+        self, job: ExportRequest, messages_count: int, bytes_count: Optional[int],
+    ) -> dict:
+        receipt = {
+            "job": job.model_dump(include={
+                "task_id", "user_id", "chat_id", "topic_id", "source", "subscription_id",
+            }),
+            "messages_count": messages_count,
+            "bytes_count": bytes_count,
+        }
+        self._pending_deliveries[job.task_id] = receipt
+        if self._delivery_journal:
+            try:
+                self._delivery_journal.store(job.task_id, receipt)
+            except Exception:
+                logger.exception("Could not persist confirmed delivery %s locally", job.task_id)
+        return receipt
+
+    async def _commit_confirmed_delivery(self, job: ExportRequest, receipt: dict) -> bool:
+        try:
+            finalized = await self.queue_consumer.mark_job_completed(
+                job.task_id, bot_user_id=job.user_id, subscription_id=job.subscription_id,
+                messages_count=receipt["messages_count"], bytes_count=receipt["bytes_count"],
+                retry_existing=True, job=job,
+            )
+            if not finalized:
+                logger.warning("Confirmed delivery %s is awaiting Redis finalization", job.task_id)
+                return False
+            await self._cleanup_job(job)
+            if self._delivery_journal:
+                self._delivery_journal.remove(job.task_id)
+        except Exception:
+            logger.exception("Could not clean up confirmed delivery %s", job.task_id)
+            return False
+        self._pending_deliveries.pop(job.task_id, None)
+        self.jobs_processed += 1
+        self.log_memory_usage("JOB_DONE")
+        return True
+
+    async def _resume_confirmed_deliveries(self) -> None:
+        for receipt in list(self._pending_deliveries.values()):
+            job = ExportRequest.model_validate(receipt["job"])
+            await self._commit_confirmed_delivery(job, receipt)
+
     async def _send_completed_result(
         self,
         job: ExportRequest,
@@ -846,24 +895,7 @@ class ExportWorker:
         chat_title = chat_info.get('title') if chat_info else None
         chat_username = chat_info.get('username') if chat_info else None
 
-        # Subscription empty-export: вместо файла отправляем текстовое уведомление
-        if job.source == "subscription" and msg_count == 0:
-            logger.info(
-                f"ℹ️ Job {job.task_id} (subscription): 0 messages — "
-                f"sending text notification, skipping file send"
-            )
-            if job.user_chat_id:
-                chat_label = chat_title or chat_username or str(job.chat_id)
-                await self.java_client.notify_subscription_empty(
-                    job.user_chat_id, chat_label, job.from_date, job.to_date,
-                    **({"language": job.language} if job.language else {}),
-                )
-            await self.queue_consumer.mark_job_completed(
-                job.task_id, bot_user_id=job.user_id, subscription_id=job.subscription_id
-            )
-            await self._cleanup_job(job)
-            self.jobs_processed += 1
-            return True
+        empty_subscription = job.source == "subscription" and msg_count == 0
 
         if msg_count == 0:
             logger.info(
@@ -908,6 +940,7 @@ class ExportWorker:
             and msg_count > 0
         )
         direct_bytes_count = None
+        receipt = None
         send_keepalive = None
         if self.control_redis:
             await self.control_redis.set(f"job:delivery-started:{job.task_id}", job.task_id)
@@ -920,7 +953,14 @@ class ExportWorker:
                 if job.preserve_links else nullcontext()
             )
             with workspace:
-                if direct_cache_export:
+                if empty_subscription:
+                    success = bool(job.user_chat_id) and await self.java_client.notify_subscription_empty(
+                        job.user_chat_id, chat_title or chat_username or str(job.chat_id),
+                        job.from_date, job.to_date,
+                        **({"language": job.language} if job.language else {}),
+                    )
+                    payload.converted_bytes = 0
+                elif direct_cache_export:
                     success, direct_bytes_count = await self.java_client.send_cached_response_direct(
                         payload,
                         cache=self.message_cache,
@@ -928,34 +968,35 @@ class ExportWorker:
                     )
                 else:
                     success = await self.java_client.send_response(payload)
+                if success:
+                    receipt = self._remember_confirmed_delivery(
+                        job, msg_count,
+                        direct_bytes_count if direct_cache_export else payload.converted_bytes,
+                    )
         finally:
             if send_keepalive:
                 send_keepalive.cancel()
                 await asyncio.gather(send_keepalive, return_exceptions=True)
 
-        if success:
-            logger.info(f"✅ Job {job.task_id} completed ({msg_count} messages)")
-            # Для 0-message экспортов Java не вызывается (/api/convert пропускается),
-            # поэтому TelegramController не публикует export.completed в stats:events.
-            # Передаём bot_user_id чтобы queue_consumer сам опубликовал событие
-            # и дашборд сменил статус QUEUED → COMPLETED.
-            bot_user_id_for_event = job.user_id if (msg_count == 0 or direct_cache_export) else None
-            await self.queue_consumer.mark_job_completed(
-                job.task_id,
-                bot_user_id=bot_user_id_for_event,
-                subscription_id=job.subscription_id,
-                messages_count=msg_count if direct_cache_export else None,
-                bytes_count=direct_bytes_count if direct_cache_export else None,
-            )
-            self.jobs_processed += 1
-            self.log_memory_usage("JOB_DONE")
-        else:
-            error = "Failed to send response to Java Bot"
-            logger.error(f"❌ {error}")
-            await self.queue_consumer.mark_job_failed(job.task_id, error, job.subscription_id, job.user_id)
-            self.jobs_failed += 1
-            self.log_memory_usage("JOB_FAILED")
+        if receipt is not None:
+            logger.info("Telegram accepted export %s (%d messages)", job.task_id, msg_count)
+            return await self._commit_confirmed_delivery(job, receipt)
+
+        failure = (
+            "Telegram did not confirm the empty subscription notification"
+            if empty_subscription else "Failed to deliver export"
+        )
+        await self._record_delivery_failure(job, failure)
         return True
+
+    async def _record_delivery_failure(self, job: ExportRequest, error: str) -> None:
+        logger.error("Export %s: %s", job.task_id, error)
+        await self.queue_consumer.mark_job_failed(
+            job.task_id, error, job.subscription_id, job.user_id, job=job,
+        )
+        self.jobs_failed += 1
+        self.log_memory_usage("JOB_FAILED")
+        await self._cleanup_job(job)
 
     async def _handle_unexpected_error(self, job: ExportRequest, e: Exception) -> None:
         """Полный обработчик Exception: send_response → fallback notify_user_failure → mark_failed."""
@@ -1020,16 +1061,6 @@ class ExportWorker:
             logger.info("1️⃣  Connecting to Redis queue...")
             self.queue_consumer = await create_queue_consumer()
 
-            recovered = await self.queue_consumer.recover_staging_jobs()
-            if recovered:
-                logger.info(f"  Recovered {recovered} orphaned jobs — they will be reprocessed")
-
-            logger.info("2️⃣  Connecting to Telegram API...")
-            self.telegram_client = await create_telegram_client()
-
-            logger.info("3️⃣  Connecting to Java Bot API...")
-            self.java_client = await create_java_client()
-
             # два отдельных клиента — разные decode_responses
             _redis_kwargs = dict(
                 host=settings.REDIS_HOST,
@@ -1044,6 +1075,22 @@ class ExportWorker:
                 decode_responses=True,
                 **_redis_kwargs,
             )
+
+            journal_path = Path(settings.CACHE_DB_PATH).with_name("delivery-finalizations.db")
+            self._delivery_journal = DeliveryJournal(journal_path)
+            self._pending_deliveries.update(self._delivery_journal.pending())
+            await self._resume_confirmed_deliveries()
+            if self._pending_deliveries:
+                raise RuntimeError("Unable to finalize confirmed deliveries before staging recovery")
+            recovered = await self.queue_consumer.recover_staging_jobs()
+            if recovered:
+                logger.info("Recovered %d orphaned jobs for reprocessing", recovered)
+
+            logger.info("2️⃣  Connecting to Telegram API...")
+            self.telegram_client = await create_telegram_client()
+
+            logger.info("3️⃣  Connecting to Java Bot API...")
+            self.java_client = await create_java_client()
 
             self.java_client.delivery_receipt = self._record_delivery_receipt
             self.telegram_client.redis_client = self.control_redis
@@ -1088,22 +1135,22 @@ class ExportWorker:
             if not access_ok:
                 return True
 
-            export_result = await self._run_cache_aware_export(job, topic_name)
-            if export_result is None:
-                if await self.is_cancelled(job.task_id):
-                    await self._finalize_cancelled_job(job)
-                else:
-                    await self._cleanup_job(job)
-                return True
-            msg_count, messages_for_send = export_result
-
-            result_sent = await self._send_completed_result(
-                job, msg_count, messages_for_send, chat_info
+            cache_scope = (
+                self.message_cache.protect_export(job.chat_id, job.effective_topic_id)
+                if self.message_cache and self.message_cache.enabled else nullcontext()
             )
-            if not result_sent:
+            async with cache_scope:
+                export_result = await self._run_cache_aware_export(job, topic_name)
+                if export_result is None:
+                    if await self.is_cancelled(job.task_id):
+                        await self._finalize_cancelled_job(job)
+                    else:
+                        await self._cleanup_job(job)
+                    return True
+                msg_count, messages_for_send = export_result
+
+                await self._send_completed_result(job, msg_count, messages_for_send, chat_info)
                 return True
-            await self._cleanup_job(job)
-            return True
 
         except _ExportCancellationDeferred:
             logger.warning(
@@ -1412,6 +1459,7 @@ class ExportWorker:
             on_floodwait=tracker.on_floodwait if tracker else None,
             topic_id=job.topic_id,
             is_cancelled_fn=self._make_cancel_checker(job.task_id),
+            require_complete=True,
         )
         try:
             new_count = await self._run_batch_loop(
@@ -1426,6 +1474,7 @@ class ExportWorker:
             raise
         except Exception as e:
             logger.warning(f"Failed fetching new messages above cache: {e}")
+            raise
 
         if fresh_count:
             logger.info(f"  Fetched {fresh_count} new messages above cache max {cache_max_id}")
@@ -1447,23 +1496,25 @@ class ExportWorker:
                 on_floodwait=tracker.on_floodwait if tracker else None,
                 topic_id=job.topic_id,
                 is_cancelled_fn=self._make_cancel_checker(job.task_id),
+                require_complete=True,
             )
-            gap_count = 0
             try:
                 new_count = await self._run_batch_loop(
                     job, iter_gap, tracker, initial_count=fetched_count
                 )
                 if new_count is None:
                     return None
-                gap_count = new_count - fetched_count
-                fetched_count = new_count
-                await self.message_cache.mark_id_range_checked(
-                    job.chat_id, gap_low, gap_high, topic_id=tid
-                )
             except ExportCancelled:
                 raise
             except Exception as e:
                 logger.warning(f"Failed fetching gap [{gap_low}-{gap_high}]: {e}")
+                raise
+
+            gap_count = new_count - fetched_count
+            fetched_count = new_count
+            await self.message_cache.mark_id_range_checked(
+                job.chat_id, gap_low, gap_high, topic_id=tid
+            )
 
             if gap_count:
                 logger.info(f"  Filled gap [{gap_low}-{gap_high}]: {gap_count} messages")
@@ -1485,23 +1536,25 @@ class ExportWorker:
                     on_floodwait=tracker.on_floodwait if tracker else None,
                     topic_id=job.topic_id,
                     is_cancelled_fn=self._make_cancel_checker(job.task_id),
+                    require_complete=True,
                 )
-                older_count = 0
                 try:
                     new_count = await self._run_batch_loop(
                         job, iter_older, tracker, initial_count=fetched_count
                     )
                     if new_count is None:
                         return None
-                    older_count = new_count - fetched_count
-                    fetched_count = new_count
-                    await self.message_cache.mark_id_range_checked(
-                        job.chat_id, 1, cache_min_id - 1, topic_id=tid
-                    )
                 except ExportCancelled:
                     raise
                 except Exception as e:
                     logger.warning(f"Failed fetching older messages below cache min {cache_min_id}: {e}")
+                    raise
+
+                older_count = new_count - fetched_count
+                fetched_count = new_count
+                await self.message_cache.mark_id_range_checked(
+                    job.chat_id, 1, cache_min_id - 1, topic_id=tid
+                )
 
                 if older_count:
                     logger.info(f"  Fetched {older_count} older messages below cache min {cache_min_id}")
@@ -1600,6 +1653,7 @@ class ExportWorker:
                 on_floodwait=tracker.on_floodwait if tracker else None,
                 topic_id=job.topic_id,
                 is_cancelled_fn=self._make_cancel_checker(job.task_id),
+                require_complete=True,
             ):
                 count += 1
                 min_seen_id = message.id if min_seen_id is None else min(min_seen_id, message.id)
@@ -1627,6 +1681,10 @@ class ExportWorker:
                 await self.message_cache.store_messages(job.chat_id, batch, topic_id=tid)
             raise
         except Exception as e:
+            # Keep rows already converted successfully, but do not continue into
+            # completion markers or return a successful export after a bad row.
+            if batch and use_cache:
+                await self.message_cache.store_messages(job.chat_id, batch, topic_id=tid)
             logger.error(f"❌ Export failed: {e}")
             raise
 
@@ -1781,6 +1839,10 @@ class ExportWorker:
         try:
             while self.running:
                 try:
+                    if self._pending_deliveries and time.monotonic() >= self._next_delivery_retry:
+                        self._next_delivery_retry = time.monotonic() + 5.0
+                        await self._resume_confirmed_deliveries()
+
                     # Get next job (blocking)
                     job = await self.queue_consumer.get_job()
 

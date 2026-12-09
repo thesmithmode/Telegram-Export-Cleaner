@@ -23,7 +23,8 @@ public class DashboardSecurityConfig {
     @Order(1)
     public SecurityFilterChain miniAppFilterChain(HttpSecurity http) throws Exception {
         http
-            .securityMatcher("/dashboard/mini-app", "/dashboard/login/telegram")
+            .securityMatcher("/dashboard/mini-app", "/dashboard/mini-app/ai-settings",
+                    "/dashboard/login/telegram")
             .headers(headers -> headers
                 // X-Frame-Options не поддерживает allowlist — только DENY или SAMEORIGIN.
                 // Ослабляем framing только для Telegram Mini App entry/auth routes, где
@@ -48,6 +49,23 @@ public class DashboardSecurityConfig {
 
     @Bean
     @Order(2)
+    public SecurityFilterChain miniAppAiApiFilterChain(HttpSecurity http) throws Exception {
+        http
+            .securityMatcher("/dashboard/mini-app/api/**")
+            .headers(headers -> headers
+                .frameOptions(frame -> frame.deny())
+                .cacheControl(Customizer.withDefaults())
+                .contentSecurityPolicy(csp -> csp.policyDirectives(dashboardCsp("frame-ancestors 'none'")))
+            )
+            .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+            .authorizeHttpRequests(auth -> auth.anyRequest().permitAll())
+            // API requests use a short-lived high-entropy bearer issued after a one-use signed initData exchange.
+            .csrf(csrf -> csrf.ignoringRequestMatchers("/dashboard/mini-app/api/**"));
+        return http.build();
+    }
+
+    @Bean
+    @Order(3)
     public SecurityFilterChain dashboardFilterChain(HttpSecurity http,
                                                      DashboardAccessDeniedHandler accessDeniedHandler) throws Exception {
         http

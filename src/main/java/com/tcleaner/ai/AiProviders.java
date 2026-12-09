@@ -33,21 +33,35 @@ public class AiProviders {
 
     public enum Verification { VERIFIED, DEFERRED }
 
-    public enum Error { AUTH, QUOTA, MODEL, NETWORK, RESPONSE, CONTEXT }
+    public enum Error { AUTH, QUOTA, MODEL, NETWORK, RESPONSE, CONTEXT, POLICY }
 
     public static final class Failure extends RuntimeException {
         private final Error error;
+        private final Integer providerStatus;
+        private final String providerCode;
         public Failure(Error error) {
             super(error.name());
             this.error = error;
+            this.providerStatus = null;
+            this.providerCode = null;
         }
         private Failure(Error error, int status, String code) {
             super(error.name() + " (HTTP " + status + ", Z.ai code " + code + ")");
             this.error = error;
+            this.providerStatus = status;
+            this.providerCode = code;
         }
 
         public Error error() {
             return error;
+        }
+
+        public Integer providerStatus() {
+            return providerStatus;
+        }
+
+        public String providerCode() {
+            return providerCode;
         }
     }
 
@@ -68,7 +82,7 @@ public class AiProviders {
 
         default void probeRecap(byte[] secret, Model model) {
             Model shortReply = new Model(model.id(), model.inputBudget(), model.inputPrice(),
-                    model.outputPrice(), 128, model.disableThinking());
+                    model.outputPrice(), Math.min(128, model.outputTokens()), model.disableThinking());
             generateRecap(secret, shortReply, "Reply with OK.", "");
         }
 
@@ -115,7 +129,8 @@ public class AiProviders {
                 new HttpAdapter("minimax", "MiniMax", "https://api.minimax.io/anthropic/v1", Protocol.MESSAGES,
                         catalogModels(catalog, "minimax")),
                 new HttpAdapter("moonshot", "Moonshot / Kimi", "https://api.moonshot.ai/v1", Protocol.CHAT,
-                        catalogModels(catalog, "moonshot"))));
+                        catalogModels(catalog, "moonshot")),
+                new OpenRouterAdapter(json, transport)));
         if (!customBase.isBlank() && customModel.matches("[a-zA-Z0-9._:/-]{1,120}")) {
             try {
                 URI uri = URI.create(customBase);
@@ -158,19 +173,26 @@ public class AiProviders {
     }
 
     public static boolean supportsRecap(String provider) {
-        return java.util.Set.of("openai", "anthropic", "google", "minimax", "zai", "moonshot").contains(provider);
+        return java.util.Set.of("openai", "anthropic", "google", "minimax", "zai", "moonshot", "openrouter")
+                .contains(provider);
     }
 
     public Model recapModel(AiVault.Profile profile) {
         return get(profile.credential().provider()).models().stream()
                 .filter(model -> model.id().equals(profile.modelId()))
-                .map(model -> withBudget(model, profile.inputBudget()))
-                .findFirst().orElseGet(() -> withBudget(model(profile.modelId()), profile.inputBudget()));
+                .map(model -> withBudget(model, profile.inputBudget(), profile.outputTokens()))
+                .findFirst().orElseGet(() -> withBudget(model(profile.modelId()),
+                        profile.inputBudget(), profile.outputTokens()));
     }
 
     private static Model withBudget(Model model, int budget) {
         return new Model(model.id(), budget, model.inputPrice(), model.outputPrice(),
                 model.outputTokens(), model.disableThinking());
+    }
+
+    private static Model withBudget(Model model, int budget, int outputTokens) {
+        return new Model(model.id(), budget, model.inputPrice(), model.outputPrice(),
+                outputTokens > 0 ? outputTokens : model.outputTokens(), model.disableThinking());
     }
 
     public static boolean looksLikeKey(String token) {
@@ -462,7 +484,7 @@ public class AiProviders {
                 int code = response.status();
                 if (code == 401 || code == 403
                         || protocol == Protocol.GEMINI && code == 400 && geminiInvalidKey(response.body())) {
-                    throw new Failure(Error.AUTH);
+                    throw zaiFailure(Error.AUTH, code, response.body());
                 }
                 if (code == 402 || code == 429) {
                     if ("zai".equals(id)) {
@@ -474,36 +496,36 @@ public class AiProviders {
                     throw new Failure(Error.QUOTA);
                 }
                 if (code == 404) {
-                    throw new Failure(Error.MODEL);
+                    throw zaiFailure(Error.MODEL, code, response.body());
                 }
                 if (code == 413 && body != null) {
-                    throw new Failure(Error.CONTEXT);
+                    throw zaiFailure(Error.CONTEXT, code, response.body());
                 }
                 if (code == 400 && body != null) {
                     String reason = providerErrorCode(response.body());
                     if ("zai".equals(id)) {
                         switch (reason) {
-                            case "1261" -> throw new Failure(Error.CONTEXT);
-                            case "1211", "1212" -> throw new Failure(Error.MODEL);
+                            case "1261" -> throw zaiFailure(Error.CONTEXT, code, response.body());
+                            case "1211", "1212" -> throw zaiFailure(Error.MODEL, code, response.body());
                             default -> { /* The other 400 errors use the common parsing below. */ }
                         }
                     }
                     if (contextError(response.body())) {
-                        throw new Failure(Error.CONTEXT);
+                        throw zaiFailure(Error.CONTEXT, code, response.body());
                     }
                     if (!reason.isEmpty()) {
                         if ("model_not_found".equals(reason) || "model_not_supported".equals(reason)) {
-                            throw new Failure(Error.MODEL);
+                            throw zaiFailure(Error.MODEL, code, response.body());
                         }
                     }
                 }
                 if (code < 200 || code >= 300) {
-                    throw new Failure(code >= 500 ? Error.NETWORK : Error.RESPONSE);
+                    throw zaiFailure(code >= 500 ? Error.NETWORK : Error.RESPONSE, code, response.body());
                 }
                 JsonNode result = json.readTree(response.body());
                 if (result == null || !result.isObject() || result.hasNonNull("error")
                         || result.path("base_resp").path("status_code").asInt() != 0) {
-                    throw new Failure(Error.RESPONSE);
+                    throw zaiFailure(Error.RESPONSE, code, response.body());
                 }
                 return result;
             } catch (Failure ex) {
@@ -514,6 +536,10 @@ public class AiProviders {
             } catch (Exception ex) {
                 throw new Failure(Error.NETWORK);
             }
+        }
+
+        private Failure zaiFailure(Error error, int status, byte[] response) {
+            return "zai".equals(id) ? new Failure(error, status, zaiErrorCode(response)) : new Failure(error);
         }
     }
 
