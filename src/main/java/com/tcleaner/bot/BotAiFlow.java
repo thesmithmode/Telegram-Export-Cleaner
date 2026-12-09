@@ -341,11 +341,17 @@ public class BotAiFlow {
         }
         try {
             if (flow.step == Step.KEY) {
-                messenger.deleteSensitiveMessage(owner, message.getMessageId());
+                boolean removed = messenger.deleteSensitiveMessage(owner, message.getMessageId());
                 int promptId = flow.replyPromptId;
                 flow.replyPromptId = 0;
                 if (promptId > 0) {
                     messenger.deleteSensitiveMessage(owner, promptId);
+                }
+                if (!removed) {
+                    clear(owner);
+                    send(owner, label(owner, "delete_key_message_failed"),
+                            List.of(row(label(owner, "add"), "ai:add")));
+                    return true;
                 }
                 receiveKey(owner, flow, text);
             } else if (AiProviders.recognizableKey(text)) {
@@ -1224,12 +1230,22 @@ public class BotAiFlow {
         }
     }
 
+    private static String periodLabel(String period) {
+        return switch (period) {
+            case "24h" -> "bot.button.last_24h";
+            case "3d" -> "bot.button.last_3d";
+            case "7d" -> "bot.button.last_7d";
+            case "30d" -> "bot.button.last_30d";
+            default -> throw new AiVault.Unavailable();
+        };
+    }
+
     private void smaller(long owner, String id, String period, BotWorkAdmission admission) {
         var recovery = vault.recovery(owner, id).orElseThrow(AiVault.Unavailable::new);
         var source = exportSources.lookup(owner, recovery.exportId()).orElseThrow(AiVault.Unavailable::new);
         if (period == null) {
             send(owner, label(owner, "shorter_period"), periods(source).stream()
-                    .map(p -> row(i18n.msg(language(owner), "bot.button.last_" + p), "ai:smaller:" + id + ":" + p))
+                    .map(p -> row(i18n.msg(language(owner), periodLabel(p)), "ai:smaller:" + id + ":" + p))
                     .toList());
         } else if (periods(source).contains(period)) {
             Instant end = bound(source.toDate(), true);

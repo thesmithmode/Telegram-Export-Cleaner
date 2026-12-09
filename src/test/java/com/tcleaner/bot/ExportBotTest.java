@@ -546,7 +546,10 @@ class ExportBotTest {
         var flow = new BotAiFlow(vault, providers, messengerMock, i18n, userUpserterMock);
         org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", flow);
         try {
-            bot.consume(createCallbackUpdate(123L, "ai:replace:openai"));
+            String revision = "00000000-0000-0000-0000-000000000001";
+            when(vault.credentials(123L)).thenReturn(List.of(new com.tcleaner.ai.AiVault.Credential("openai", revision, true)));
+            when(messengerMock.deleteSensitiveMessage(eq(123L), anyInt())).thenReturn(true);
+            bot.consume(createCallbackUpdate(123L, "ai:replace:openai:" + revision));
             var link = createTextMessageUpdate(123L, "https://t.me/test_chat");
             bot.consume(link);
             verify(messengerMock).sendWithKeyboard(eq(123L), contains("Чат: @test_chat"), any());

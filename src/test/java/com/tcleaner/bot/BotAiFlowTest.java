@@ -74,6 +74,7 @@ class BotAiFlowTest {
         var users = mock(BotUserUpserter.class);
         when(users.getLanguage(anyLong())).thenReturn(Optional.of("en"));
         messenger = mock(BotMessenger.class);
+        when(messenger.deleteSensitiveMessage(anyLong(), anyInt())).thenReturn(true);
         when(messenger.askSensitiveReply(anyLong(), anyString())).thenReturn(99);
         var i18n = new BotI18n(new BotI18nConfig().botMessageSource());
         var providers = mock(AiProviders.class);
@@ -194,6 +195,18 @@ class BotAiFlowTest {
         verify(messenger, timeout(2000)).sendSensitive(OWNER, "Alternate result", null);
         verify(adapter).generateRecap(any(), eq(alternate), eq("Same fixture question"), eq(EXPORT));
         assertThat(vault.activeProfile(OWNER).orElseThrow().modelId()).isEqualTo(MODEL.id());
+    }
+
+    @Test
+    void failedSecretMessageDeletionNeverValidatesOrSavesTheKey() {
+        when(messenger.deleteSensitiveMessage(eq(OWNER), eq(10))).thenReturn(false);
+        beginSetup(OWNER);
+        assertThat(flow.message(message(OWNER, FAKE))).isTrue();
+        verify(messenger).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("I could not delete the key message"), any(InlineKeyboardMarkup.class));
+        verify(adapter, never()).listTextCatalog(any());
+        verify(adapter, never()).listTextModels(any());
+        assertThat(vault.credentials(OWNER)).isEmpty();
     }
 
     @Test
