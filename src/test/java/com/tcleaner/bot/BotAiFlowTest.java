@@ -1892,4 +1892,82 @@ class BotAiFlowTest {
                 any(InlineKeyboardMarkup.class));
         assertThat(lastButton("ai:probe:")).startsWith("ai:probe:");
     }
+
+    @Test
+    void miniAppManagedCallbacksRouteToSettingsAndDisplaySavedCredentials() {
+        flow.shutdown();
+        flow = new BotAiFlow(vault, providersForSettings(), messenger,
+                new BotI18n(new BotI18nConfig().botMessageSource()), mock(BotUserUpserter.class),
+                validationAdmission, "https://example.test/ai-settings");
+
+        for (String action : List.of("ai:issuer", "ai:key", "ai:model", "ai:probe", "ai:backmodels",
+                "ai:add", "ai:replace:openai", "ai:configure:openai:revision")) {
+            callback(OWNER, action);
+        }
+        verify(messenger, org.mockito.Mockito.times(8)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("Add or replace your AI key"),
+                any(InlineKeyboardMarkup.class));
+        assertThat(flow.isInteractive(OWNER)).isFalse();
+
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        callback(OWNER, "ai:keys");
+        InlineKeyboardMarkup markup = lastMarkup();
+        assertThat(markup.getKeyboard().getFirst().getFirst().getWebApp().getUrl())
+                .isEqualTo("https://example.test/ai-settings");
+        assertThat(markup.getKeyboard().stream().flatMap(List::stream)
+                .anyMatch(button -> "Fixture GPT · fixture".equals(button.getText()))).isTrue();
+
+        flow.shutdown();
+        flow = new BotAiFlow(vault, providersForSettings(), messenger,
+                new BotI18n(new BotI18nConfig().botMessageSource()), mock(BotUserUpserter.class),
+                validationAdmission, "  ");
+        callback(OWNER, "ai:keys");
+        callback(OWNER, "ai:add");
+        verify(messenger, org.mockito.Mockito.times(2)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("AI analysis or this export is unavailable"), isNull());
+    }
+
+    private AiProviders providersForSettings() {
+        var registry = mock(AiProviders.class);
+        when(registry.adapters()).thenReturn(List.of(adapter));
+        when(registry.get("openai")).thenReturn(adapter);
+        when(registry.recapModel(any())).thenAnswer(call -> fixtureModel(call.getArgument(0)));
+        return registry;
+    }
+
+    private InlineKeyboardMarkup lastMarkup() {
+        return org.mockito.Mockito.mockingDetails(messenger).getInvocations().stream()
+                .filter(call -> call.getMethod().getName().equals("sendSensitive"))
+                .map(call -> (InlineKeyboardMarkup) call.getArgument(2))
+                .filter(java.util.Objects::nonNull).reduce((a, b) -> b).orElseThrow();
+    }
+
+    @Test
+    void unsupportedLegacyProviderActionsAndWrongStageAreRejected() {
+        beginSetup(OWNER);
+        String nonce = lastButton("ai:issuer:").split(":")[2];
+        callback(OWNER, "ai:summary:" + nonce);
+        callback(OWNER, "ai:replace:unknown-provider");
+        callback(OWNER, "ai:configure:unknown-provider:00000000-0000-0000-0000-000000000001");
+
+        verify(messenger).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("This action expired"), isNull());
+        verify(messenger, org.mockito.Mockito.times(2)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("AI analysis or this export is unavailable"), isNull());
+        verify(adapter, never()).listTextModels(any());
+    }
+
+    @Test
+    void longModelButtonLabelsAreShortenedByCodePoint() {
+        var longName = "🙂fixture".repeat(10);
+        var model = new AiProviders.Model(longName, 28_000, null, null);
+        when(adapter.listTextModels(any())).thenReturn(List.of(model));
+        beginSetup(OWNER);
+        flow.message(message(OWNER, FAKE));
+        awaitModels();
+
+        String label = lastMarkup().getKeyboard().getFirst().getFirst().getText();
+        assertThat(label).contains("…").doesNotContain(longName);
+        assertThat(label.codePointCount(0, label.length())).isEqualTo(64);
+    }
 }
