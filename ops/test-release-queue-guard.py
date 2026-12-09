@@ -31,7 +31,23 @@ class ReleaseQueueGuardTests(unittest.TestCase):
                     echo "telegram-export-redis old-redis"
                     ;;
                   inspect)
-                    echo "running 172.24.0.5"
+                    case "$3" in
+                      '{{.State.Status}}') echo running ;;
+                      *telegram-cleaner_internal*)
+                        if [[ "${FAKE_NETWORK:-default}" == default ]]; then echo "running 172.24.0.5"; else echo running; fi
+                        ;;
+                      *NetworkSettings*)
+                        case "${FAKE_NETWORK:-default}:${4}" in
+                          unrelated:old-redis) echo 'redis-net|172.25.0.2|' ;;
+                          dual:old-worker) echo 'shared-net|172.24.0.5|fd00::5' ;;
+                          dual:old-redis) echo 'shared-net|172.24.0.2|fd00::2' ;;
+                          *:old-worker) echo 'shared-net|172.24.0.5|' ;;
+                          *:old-redis) echo 'shared-net|172.24.0.2|' ;;
+                          *) exit 99 ;;
+                        esac
+                        ;;
+                      *) exit 99 ;;
+                    esac
                     ;;
                   exec)
                     [[ "$2 $3 $4 $5" == 'telegram-export-redis redis-cli -e --raw' ]] || exit 99
@@ -61,9 +77,12 @@ class ReleaseQueueGuardTests(unittest.TestCase):
                             [[ "${FAKE_UNPAUSE_ERROR:-}" != true ]] || exit 1
                             echo OK ;;
                           LIST)
-                            if [[ "${FAKE_OLD_CLIENT:-}" == true ]]; then
-                              echo 'id=123 addr=172.24.0.5:45361 cmd=blmove'
-                            fi ;;
+                            case "${FAKE_OLD_CLIENT:-}" in
+                              true) echo 'id=123 addr=172.24.0.5:45361 cmd=blmove' ;;
+                              ipv6) echo 'id=123 addr=[fd00:0:0:0:0:0:0:5]:45361 cmd=blmove' ;;
+                              mapped) echo 'id=123 addr=[::ffff:172.24.0.5]:45361 cmd=blmove' ;;
+                              absent) echo 'id=123 addr=172.24.0.55:45361 cmd=blmove' ;;
+                            esac ;;
                         esac
                         ;;
                     esac
@@ -151,6 +170,27 @@ class ReleaseQueueGuardTests(unittest.TestCase):
                 self.assertEqual(result.returncode, expected, result.stdout)
                 self.assertFalse(calls)
 
+    def test_legacy_network_name_and_ipv6_do_not_block_verified_rollout(self):
+        for network in ("legacy", "dual"):
+            with self.subTest(network=network):
+                result, calls = self.run_guard("idle", FAKE_NETWORK=network, FAKE_OLD_CLIENT="absent")
+                self.assertEqual(result.returncode, 0, result.stdout)
+                self.assertIn("stop --time 6 old-worker", calls)
+
+    def test_protects_old_worker_connections_even_when_redis_reformats_address(self):
+        for addr in ("ipv6", "mapped"):
+            with self.subTest(addr=addr):
+                result, calls = self.run_guard("idle", FAKE_NETWORK="dual", FAKE_OLD_CLIENT=addr)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("a previous worker connection is still present", result.stdout)
+                self.assertIn("stop --time 6 old-worker", calls)
+                self.assertNotIn("start old-worker", calls)
+
+    def test_without_shared_docker_network_leaves_previous_worker_running(self):
+        result, calls = self.run_guard("idle", FAKE_NETWORK="unrelated")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("stop --time 6 old-worker", calls)
+
     def test_refuses_unbounded_wait(self):
         result, calls = self.run_guard("", DRAIN_TIMEOUT_SECONDS="1800")
         self.assertEqual(result.returncode, 2)
@@ -198,6 +238,8 @@ class WorkerStartupRollbackTests(unittest.TestCase):
                     else format="$3"; target="$4"; fi
                     case "$format" in
                       '{{.Id}}') printf '%s\n' "$FIXTURE_ID" ;;
+                      '{{.State.Status}}')
+                        if [[ "$SCENARIO" == exited-busy ]]; then echo exited; else echo created; fi ;;
                       '{{.State.Status}} {{.State.StartedAt}}')
                         [[ "$target" == "$FIXTURE_ID" ]] || exit 99
                         case "$SCENARIO" in
