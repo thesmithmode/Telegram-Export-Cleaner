@@ -44,4 +44,12 @@ class MiniAppControllerTest {
                 .andExpect(status().isNotFound());
     }
 
+    @Test
+    @org.springframework.security.test.context.support.WithMockUser
+    void retiredAiSettingsCannotBePostedEvenWhenSignedIn() throws Exception {
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                        .post("/dashboard/mini-app/api/ai/settings").contentType("application/json").content("{}"))
+                .andExpect(status().isNotFound());
+    }
+
 }
