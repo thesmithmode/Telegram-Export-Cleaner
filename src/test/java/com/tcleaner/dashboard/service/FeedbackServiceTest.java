@@ -33,6 +33,9 @@ import static org.mockito.Mockito.when;
 @DisplayName("FeedbackService")
 class FeedbackServiceTest {
 
+    private final com.tcleaner.bot.BotI18n i18n =
+            new com.tcleaner.bot.BotI18n(new com.tcleaner.bot.BotI18nConfig().botMessageSource());
+
     private static final long ADMIN_TG_ID = 1000L;
     private static final long USER_TG_ID = 42L;
 
@@ -57,7 +60,7 @@ class FeedbackServiceTest {
                 Caffeine.newBuilder().ticker(ticker::get)
                         .expireAfterWrite(5, TimeUnit.MINUTES).maximumSize(100).build());
         this.cacheManager = mgr;
-        this.service = new FeedbackService(botMessenger, botUsers, cacheManager, ADMIN_TG_ID);
+        this.service = new FeedbackService(botMessenger, botUsers, cacheManager, i18n, ADMIN_TG_ID);
     }
 
     @Test
@@ -140,7 +143,7 @@ class FeedbackServiceTest {
 
     @Test
     void notificationIncludesBothActionsForTheSender() {
-        var keyboard = FeedbackService.moderationKeyboard(USER_TG_ID);
+        var keyboard = service.moderationKeyboard(com.tcleaner.core.BotLanguage.EN, USER_TG_ID);
         assertThat(keyboard.getKeyboard().get(0).get(0).getCallbackData()).isEqualTo("feedback:block:42");
         assertThat(keyboard.getKeyboard().get(1).get(0).getCallbackData()).isEqualTo("feedback:unblock:42");
     }
@@ -227,7 +230,7 @@ class FeedbackServiceTest {
 
     @Test
     void deliveryWithoutConfiguredBotFailsWithoutConsumingTheUsersQuota() {
-        var offline = new FeedbackService(null, botUsers, cacheManager, ADMIN_TG_ID);
+        var offline = new FeedbackService(null, botUsers, cacheManager, i18n, ADMIN_TG_ID);
         assertThat(offline.submit(USER_TG_ID, "fixture")).isEqualTo(FeedbackService.Result.SEND_FAILED);
         when(botMessenger.trySendWithKeyboard(anyLong(), anyString(), any())).thenReturn(true);
         assertThat(service.submit(USER_TG_ID, "fixture")).isEqualTo(FeedbackService.Result.SENT);
@@ -235,7 +238,7 @@ class FeedbackServiceTest {
 
     @Test
     void unconfiguredOrMissingModerationTargetsCannotAppearToSucceed() {
-        var unconfigured = new FeedbackService(botMessenger, botUsers, cacheManager, 0);
+        var unconfigured = new FeedbackService(botMessenger, botUsers, cacheManager, i18n, 0);
         assertThat(unconfigured.moderate(0, 0, USER_TG_ID, true)).isFalse();
         assertThat(service.moderate(ADMIN_TG_ID, ADMIN_TG_ID, 0, true)).isFalse();
         assertThat(service.moderate(ADMIN_TG_ID, ADMIN_TG_ID, ADMIN_TG_ID, true)).isFalse();
@@ -250,6 +253,6 @@ class FeedbackServiceTest {
         assertThat(service.submit(USER_TG_ID, " fixture ")).isEqualTo(FeedbackService.Result.SENT);
         var body = ArgumentCaptor.forClass(String.class);
         verify(botMessenger).trySendWithKeyboard(eq(ADMIN_TG_ID), body.capture(), any());
-        assertThat(body.getValue()).contains("(no username) (id: 42)", "Имя: —").endsWith("fixture");
+        assertThat(body.getValue()).contains("(no username) (ID: 42)", "Name: —").endsWith("fixture");
     }
 }

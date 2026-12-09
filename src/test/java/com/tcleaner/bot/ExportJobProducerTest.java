@@ -92,6 +92,20 @@ class ExportJobProducerTest {
                 json.contains("\"preserve_links\":true")));
     }
 
+    @Test
+    void selectedLanguageTravelsWithInteractiveAndSubscriptionJobs() {
+        when(users.resolveLanguage(17L)).thenReturn(com.tcleaner.core.BotLanguage.PT_BR);
+        when(valueOps.setIfAbsent(eq("active_export:17"), anyString(),
+                eq(60L), eq(TimeUnit.MINUTES))).thenReturn(true);
+
+        jobProducer.enqueue(17L, 17L, "@channel");
+        jobProducer.enqueueSubscription(17L, 17L, "@channel", null, null, null, 5L, false);
+
+        verify(listOps).rightPush(eq("telegram_export"), argThat(json -> json.contains("\"language\":\"pt-BR\"")));
+        verify(listOps).rightPush(eq("telegram_export_subscription"),
+                argThat(json -> json.contains("\"language\":\"pt-BR\"")));
+    }
+
     private List<Object> pipelineResult(boolean processing, boolean completed, boolean failed,
                                         long queue, long express, boolean payload) {
         List<Object> res = new ArrayList<>();

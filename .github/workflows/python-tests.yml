@@ -60,6 +60,7 @@ jobs:
             tests/test_queue_consumer.py \
             tests/test_pyrogram_client.py \
             tests/test_java_client.py \
+            tests/test_worker_localization.py \
             tests/test_preserve_links.py \
             tests/test_ai_export_offer.py \
             tests/test_coverage_gaps.py \

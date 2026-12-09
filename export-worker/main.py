@@ -373,6 +373,7 @@ class ExportWorker:
                 job.user_chat_id, job.task_id, topic_name=topic_name,
                 progress_message_id=message_id,
                 cancel_button_text=job.cancel_button_text,
+                **({"language": job.language} if job.language else {}),
                 cancelled_fn=lambda: self.is_cancelled(job.task_id),
             )
         return None
@@ -625,6 +626,7 @@ class ExportWorker:
             logger.error(f"❌ {error} (reason: {error_reason})")
             await self.java_client.send_response(
                 SendResponsePayload(
+                    language=job.language,
                     task_id=job.task_id,
                     status="failed",
                     messages=[],
@@ -680,6 +682,7 @@ class ExportWorker:
                 )
                 await self.java_client.send_response(
                     SendResponsePayload(
+                        language=job.language,
                         task_id=job.task_id,
                         status="failed",
                         messages=[],
@@ -852,7 +855,8 @@ class ExportWorker:
             if job.user_chat_id:
                 chat_label = chat_title or chat_username or str(job.chat_id)
                 await self.java_client.notify_subscription_empty(
-                    job.user_chat_id, chat_label, job.from_date, job.to_date
+                    job.user_chat_id, chat_label, job.from_date, job.to_date,
+                    **({"language": job.language} if job.language else {}),
                 )
             await self.queue_consumer.mark_job_completed(
                 job.task_id, bot_user_id=job.user_id, subscription_id=job.subscription_id
@@ -877,6 +881,7 @@ class ExportWorker:
             raise RuntimeError(f"Could not claim result-send stage for {job.task_id}")
 
         payload = SendResponsePayload(
+                language=job.language,
                 task_id=job.task_id,
                 status="completed",
                 period_preset=job.period_preset,
@@ -965,10 +970,12 @@ class ExportWorker:
             try:
                 await self.java_client.send_response(
                     SendResponsePayload(
+                        language=job.language,
                         task_id=job.task_id,
                         status="failed",
                         messages=[],
                         error=error_text,
+                        error_code="TIMEOUT" if isinstance(e, TimeoutError) else None,
                         user_chat_id=job.user_chat_id,
                     )
                 )
@@ -984,7 +991,9 @@ class ExportWorker:
         if not notified_via_send_response and self.java_client and job.user_chat_id:
             try:
                 await self.java_client.notify_user_failure(
-                    job.user_chat_id, job.task_id, error_text
+                    job.user_chat_id, job.task_id, error_text,
+                    error_code="TIMEOUT" if isinstance(e, TimeoutError) else None,
+                    **({"language": job.language} if job.language else {}),
                 )
             except Exception as fallback_err:
                 logger.error(
@@ -1748,6 +1757,7 @@ class ExportWorker:
                 task_id=job.task_id,
                 bot_user_id=job.user_id,
                 cancel_button_text=job.cancel_button_text,
+                **({"language": job.language} if job.language else {}),
             )
         else:
             # Keep the helper convenient for existing callers that only have a task id.
