@@ -1470,6 +1470,7 @@ class BotAiFlowTest {
         verify(validationAdmission, timeout(2000).times(2)).acquire(OWNER, "openai");
         verify(adapter, never()).probeRecap(any(), any());
         assertThat(vault.activeProfile(OWNER)).isEmpty();
+        assertThat(flow.isInteractive(OWNER)).isTrue();
     }
 
     @Test
