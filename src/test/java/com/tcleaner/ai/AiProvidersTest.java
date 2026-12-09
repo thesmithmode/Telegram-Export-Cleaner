@@ -94,6 +94,8 @@ class AiProvidersTest {
                     assertThat(error.error()).isEqualTo(expected);
                     assertThat(error).hasNoCause();
                     assertThat(error.getMessage()).doesNotContain(FAKE);
+                    assertThat(error.providerStatus()).isNull();
+                    assertThat(error.providerCode()).isNull();
                 });
     }
 
@@ -108,6 +110,8 @@ class AiProvidersTest {
                     assertThat(failure.error()).isEqualTo(AiProviders.Error.QUOTA);
                     assertThat(failure).hasNoCause()
                             .hasMessage("QUOTA (HTTP " + status + ", Z.ai code " + safeCode + ")");
+                    assertThat(failure.providerStatus()).isEqualTo(status);
+                    assertThat(failure.providerCode()).isEqualTo(safeCode);
                 });
     }
 
@@ -271,6 +275,8 @@ class AiProvidersTest {
                     assertThat(failure.getMessage()).doesNotContain("private fixture");
                     assertThat(failure.getMessage()).isEqualTo(
                             expected + " (HTTP " + status + ", Z.ai code " + code + ")");
+                    assertThat(failure.providerStatus()).isEqualTo(status);
+                    assertThat(failure.providerCode()).isEqualTo(code);
                 });
         assertThat(calls.get()).isEqualTo(1);
     }

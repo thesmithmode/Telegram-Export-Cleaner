@@ -37,17 +37,31 @@ public class AiProviders {
 
     public static final class Failure extends RuntimeException {
         private final Error error;
+        private final Integer providerStatus;
+        private final String providerCode;
         public Failure(Error error) {
             super(error.name());
             this.error = error;
+            this.providerStatus = null;
+            this.providerCode = null;
         }
         private Failure(Error error, int status, String code) {
             super(error.name() + " (HTTP " + status + ", Z.ai code " + code + ")");
             this.error = error;
+            this.providerStatus = status;
+            this.providerCode = code;
         }
 
         public Error error() {
             return error;
+        }
+
+        public Integer providerStatus() {
+            return providerStatus;
+        }
+
+        public String providerCode() {
+            return providerCode;
         }
     }
 

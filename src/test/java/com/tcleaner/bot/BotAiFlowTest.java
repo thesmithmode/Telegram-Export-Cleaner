@@ -980,6 +980,25 @@ class BotAiFlowTest {
     }
 
     @Test
+    void configuredKeySetupOpensPrivateMiniAppInsteadOfRequestingAKeyInTelegram() {
+        flow.shutdown();
+        String url = "https://test.example.com/dashboard/mini-app/ai-settings";
+        flow = new BotAiFlow(vault, providers, messenger, new BotI18n(new BotI18nConfig().botMessageSource()),
+                mock(BotUserUpserter.class), validationAdmission, url);
+
+        callback(OWNER, "ai:add");
+
+        var keyboard = org.mockito.ArgumentCaptor.forClass(
+                org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup.class);
+        verify(messenger).sendSensitive(eq(OWNER), anyString(), keyboard.capture());
+        var button = keyboard.getValue().getKeyboard().getFirst().getFirst();
+        assertThat(button.getWebApp().getUrl()).isEqualTo(url);
+        assertThat(button.getCallbackData()).isNull();
+        assertThat(flow.isInteractive(OWNER)).isFalse();
+        verify(messenger, never()).askSensitiveReply(anyLong(), anyString());
+    }
+
+    @Test
     void zaiCanBeConfiguredAndRecapsTheSelectedExport() {
         var glm = new AiProviders.Model("glm-4.7-flash", 28_000,
                 java.math.BigDecimal.ZERO, java.math.BigDecimal.ZERO);
