@@ -144,7 +144,8 @@ jobs:
   # ─── Prod compose: Redis password must not land in command/healthcheck ─────
   compose-redis-secret:
     name: Prod compose Redis secret
-    runs-on: ubuntu-latest
+    # Noble packages Redis 7, matching the production Redis major version.
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
@@ -159,6 +160,7 @@ jobs:
             sudo apt-get install -y redis-server
           fi
           command -v redis-server redis-cli
+          redis-server --version | grep -Eq 'v=7[.]'
           python3 ops/test-release-queue-guard.py
 
   # ─── Java stack smoke test ────────────────────────────────────────────────────
