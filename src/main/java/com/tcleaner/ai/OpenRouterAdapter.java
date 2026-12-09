@@ -221,8 +221,12 @@ final class OpenRouterAdapter implements AiProviders.Adapter {
             }
             AiProviders.Reply response = transport.send(request.build());
             int status = response.status();
-            if (status == 401 || status == 403) {
+            if (status == 401 || (status == 403 && !"/chat/completions".equals(route))) {
                 throw new AiProviders.Failure(AiProviders.Error.AUTH);
+            }
+            if (status == 403) {
+                // Generation may be refused by model/provider policy even when the key is valid.
+                throw new AiProviders.Failure(AiProviders.Error.POLICY);
             }
             if (status == 402 || status == 429) {
                 throw new AiProviders.Failure(AiProviders.Error.QUOTA);

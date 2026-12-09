@@ -1,5 +1,6 @@
 package com.tcleaner.ai;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -10,11 +11,17 @@ import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.net.http.HttpRequest;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.SecureRandom;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Flow;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -79,6 +86,58 @@ class AiVaultTest {
         assertThat(new AiVault(db, "invalid-base64!", "", "true").enabled()).isFalse();
         assertThatThrownBy(() -> new AiVault(db, master, "", "false").open(new byte[0], "binding"))
                 .isInstanceOf(AiVault.Unavailable.class);
+    }
+
+    @Test
+    void persistsSelectedOutputLimitAndUsesItForOpenRouterRecap() throws Exception {
+        int outputLimit = 777;
+        var requests = new java.util.ArrayList<HttpRequest>();
+        var providers = new AiProviders(new ObjectMapper(), request -> {
+            if (request.uri().getPath().endsWith("/key")) {
+                return new AiProviders.Reply(200, "{\"data\":{}}".getBytes(StandardCharsets.UTF_8));
+            }
+            if (request.uri().getPath().endsWith("/models/user")) {
+                return new AiProviders.Reply(200, ("{\"data\":[{\"id\":\"vendor/dynamic:free\","
+                        + "\"context_length\":12345,\"architecture\":{\"input_modalities\":[\"text\"],"
+                        + "\"output_modalities\":[\"text\"]},\"endpoints\":[\"/api/v1/chat/completions\"],"
+                        + "\"top_provider\":{\"max_completion_tokens\":" + outputLimit + "}}]}")
+                        .getBytes(StandardCharsets.UTF_8));
+            }
+            requests.add(request);
+            return new AiProviders.Reply(200, "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"ok\"}}]}"
+                    .getBytes(StandardCharsets.UTF_8));
+        }, "", "");
+
+        var selected = providers.get("openrouter").listTextModels(FIXTURE).stream()
+                .filter(model -> model.id().equals("vendor/dynamic:free")).findFirst().orElseThrow();
+        assertThat(selected.outputTokens()).isEqualTo(outputLimit);
+        vault.saveProfile(42, "openrouter", FIXTURE, selected);
+        var profile = vault.activeProfile(42).orElseThrow();
+        var recapModel = providers.recapModel(profile);
+
+        assertThat(recapModel.outputTokens()).isEqualTo(outputLimit);
+        assertThat(providers.get("openrouter").generateRecap(FIXTURE, recapModel, "Summarize", "synthetic export"))
+                .isEqualTo("ok");
+        assertThat(requests).hasSize(1);
+        assertThat(new ObjectMapper().readTree(body(requests.getFirst())).path("max_tokens").asInt())
+                .isEqualTo(outputLimit);
+    }
+
+    @Test
+    void legacyProfilesRetainCatalogOutputLimit() {
+        vault.save(43, "openai", FIXTURE, true);
+        db.update("""
+                INSERT INTO ai_recap_profiles(owner, provider, revision, model_id, input_budget)
+                SELECT owner, provider, revision, 'gpt-5', 64_000 FROM ai_credentials
+                WHERE owner = ? AND provider = 'openai'
+                """, 43);
+
+        var profile = vault.activeProfile(43).orElseThrow();
+        var providers = new AiProviders(new ObjectMapper(), request -> {
+            throw new AssertionError("legacy profile reconstruction should not send a request");
+        }, "", "");
+
+        assertThat(providers.recapModel(profile).outputTokens()).isEqualTo(8_192);
     }
 
     @Test
@@ -208,5 +267,32 @@ class AiVaultTest {
         byte[] data = new byte[32];
         new SecureRandom().nextBytes(data);
         return Base64.getEncoder().encodeToString(data);
+    }
+
+    private static byte[] body(HttpRequest request) throws Exception {
+        var publisher = request.bodyPublisher().orElseThrow();
+        var bytes = new java.io.ByteArrayOutputStream();
+        var done = new CountDownLatch(1);
+        var failure = new AtomicReference<Throwable>();
+        publisher.subscribe(new Flow.Subscriber<ByteBuffer>() {
+            private Flow.Subscription subscription;
+            @Override public void onSubscribe(Flow.Subscription value) {
+                subscription = value;
+                value.request(Long.MAX_VALUE);
+            }
+            @Override public void onNext(ByteBuffer item) {
+                byte[] chunk = new byte[item.remaining()];
+                item.get(chunk);
+                bytes.writeBytes(chunk);
+            }
+            @Override public void onError(Throwable error) {
+                failure.set(error);
+                done.countDown();
+            }
+            @Override public void onComplete() { done.countDown(); }
+        });
+        if (!done.await(5, TimeUnit.SECONDS)) throw new AssertionError("request body timed out");
+        if (failure.get() != null) throw new AssertionError("request body failed", failure.get());
+        return bytes.toByteArray();
     }
 }
