@@ -57,4 +57,12 @@ class MiniAppControllerTest {
                         .header("X-Mini-App-Session", "invalid-token"))
                 .andExpect(status().isUnauthorized());
     }
+
+    @Test
+    @DisplayName("Mini App AI API rejects a missing session header as unauthorized")
+    void aiSettingsApiRejectsMissingSessionHeader() throws Exception {
+        when(miniAppSettingsAuth.owner(null)).thenThrow(new MiniAppSettingsAuth.Unauthorized());
+        mockMvc.perform(get("/dashboard/mini-app/api/ai/settings"))
+                .andExpect(status().isUnauthorized());
+    }
 }

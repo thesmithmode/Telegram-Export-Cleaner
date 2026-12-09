@@ -64,7 +64,7 @@ public class MiniAppAiSettingsController {
     }
 
     @GetMapping("/providers")
-    public List<ProviderView> providers(@RequestHeader("X-Mini-App-Session") String token) {
+    public List<ProviderView> providers(@RequestHeader(value = "X-Mini-App-Session", required = false) String token) {
         owner(token);
         requireAiEnabled();
         return providers.adapters().stream().filter(adapter -> AiProviders.supportsRecap(adapter.id()))
@@ -72,7 +72,7 @@ public class MiniAppAiSettingsController {
     }
 
     @GetMapping("/settings")
-    public SettingsView settings(@RequestHeader("X-Mini-App-Session") String token) {
+    public SettingsView settings(@RequestHeader(value = "X-Mini-App-Session", required = false) String token) {
         long owner = owner(token);
         requireAiEnabled();
         var active = vault.activeProfile(owner);
@@ -82,7 +82,7 @@ public class MiniAppAiSettingsController {
     }
 
     @PostMapping("/models")
-    public List<ModelView> models(@RequestHeader("X-Mini-App-Session") String token,
+    public List<ModelView> models(@RequestHeader(value = "X-Mini-App-Session", required = false) String token,
                                   @RequestBody KeyRequest request) {
         long owner = owner(token);
         requireAiEnabled();
@@ -109,7 +109,7 @@ public class MiniAppAiSettingsController {
 
     @PostMapping("/save")
     public ResponseEntity<Map<String, String>> probeAndSave(
-            @RequestHeader("X-Mini-App-Session") String token,
+            @RequestHeader(value = "X-Mini-App-Session", required = false) String token,
             @RequestBody SaveRequest request) {
         long owner = owner(token);
         requireAiEnabled();
@@ -144,7 +144,7 @@ public class MiniAppAiSettingsController {
     }
 
     @DeleteMapping("/credential")
-    public ResponseEntity<Void> delete(@RequestHeader("X-Mini-App-Session") String token,
+    public ResponseEntity<Void> delete(@RequestHeader(value = "X-Mini-App-Session", required = false) String token,
                                        @RequestBody DeleteRequest request) {
         long owner = owner(token);
         if (request == null || !validProvider(request.provider()) || request.revision() == null

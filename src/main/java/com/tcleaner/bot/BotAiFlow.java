@@ -162,13 +162,6 @@ public class BotAiFlow {
         this(vault, providers, messenger, i18n, users, now, null, "", true);
     }
 
-    BotAiFlow(AiVault vault, AiProviders providers, BotMessenger messenger,
-              BotI18n i18n, BotUserUpserter users, AiValidationAdmission validationAdmission,
-              String aiSettingsMiniAppUrl) {
-        this(vault, providers, messenger, i18n, users, Instant::now, validationAdmission,
-                aiSettingsMiniAppUrl, false);
-    }
-
     private BotAiFlow(AiVault vault, AiProviders providers, BotMessenger messenger,
               BotI18n i18n, BotUserUpserter users, Supplier<Instant> now,
               AiValidationAdmission validationAdmission, String aiSettingsMiniAppUrl,
