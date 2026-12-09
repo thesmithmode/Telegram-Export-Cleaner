@@ -39,7 +39,8 @@ public interface ChatSubscriptionRepository extends JpaRepository<ChatSubscripti
     List<ChatSubscription> findDueForArchive(@Param("archiveCutoff") Instant archiveCutoff);
 
     @Modifying(clearAutomatically = true, flushAutomatically = true)
-    @Query("UPDATE ChatSubscription s SET s.confirmSentAt = :sentAt, s.updatedAt = :sentAt "
+    @Query("UPDATE ChatSubscription s SET s.confirmSentAt = :sentAt, s.updatedAt = :sentAt, "
+            + "s.version = s.version + 1 "
             + "WHERE s.id = :id AND s.status = com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE "
             + "AND s.lastConfirmAt = :expectedLastConfirmAt AND s.confirmSentAt IS NULL")
     int markConfirmSentIfUnchanged(@Param("id") long id,
@@ -48,7 +49,7 @@ public interface ChatSubscriptionRepository extends JpaRepository<ChatSubscripti
 
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query("UPDATE ChatSubscription s SET s.status = com.tcleaner.dashboard.domain.SubscriptionStatus.ARCHIVED, "
-            + "s.updatedAt = :archivedAt WHERE s.id = :id "
+            + "s.updatedAt = :archivedAt, s.version = s.version + 1 WHERE s.id = :id "
             + "AND s.status = com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE "
             + "AND s.lastConfirmAt = :expectedLastConfirmAt AND s.confirmSentAt IS NULL")
     int archiveUnreachableIfUnchanged(@Param("id") long id,
@@ -57,7 +58,7 @@ public interface ChatSubscriptionRepository extends JpaRepository<ChatSubscripti
 
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query("UPDATE ChatSubscription s SET s.status = com.tcleaner.dashboard.domain.SubscriptionStatus.ARCHIVED, "
-            + "s.updatedAt = :archivedAt WHERE s.id = :id "
+            + "s.updatedAt = :archivedAt, s.version = s.version + 1 WHERE s.id = :id "
             + "AND s.status = com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE "
             + "AND s.confirmSentAt = :expectedConfirmSentAt AND s.confirmSentAt < :archiveCutoff")
     int archiveIfStillDue(@Param("id") long id,
