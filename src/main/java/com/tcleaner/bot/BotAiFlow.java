@@ -1257,10 +1257,14 @@ public class BotAiFlow {
 
     private List<String> periods(AiShorterExportService.Metadata source) {
         try {
-            long days = source.periodPreset() != null ? DAYS.getOrDefault(source.periodPreset(), 0)
-                    : source.fromDate() == null ? Long.MAX_VALUE
-                    : Duration.between(bound(source.fromDate(), false), bound(source.toDate(), true)).toDays();
-            return List.of("24h", "3d", "7d", "30d").stream().filter(p -> DAYS.get(p) < days).toList();
+            List<String> choices = List.of("24h", "3d", "7d", "30d");
+            if (source.periodPreset() == null && source.fromDate() == null) {
+                return choices;
+            }
+            Duration sourceDuration = source.periodPreset() != null
+                    ? Duration.ofDays(DAYS.getOrDefault(source.periodPreset(), 0))
+                    : Duration.between(bound(source.fromDate(), false), bound(source.toDate(), true));
+            return choices.stream().filter(p -> Duration.ofDays(DAYS.get(p)).compareTo(sourceDuration) < 0).toList();
         } catch (java.time.DateTimeException ex) {
             return List.of();
         }
