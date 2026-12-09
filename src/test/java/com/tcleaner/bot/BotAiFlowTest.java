@@ -253,6 +253,59 @@ class BotAiFlowTest {
     }
 
     @Test
+    void shorterExportAcceptsDateOnlySourceBounds() {
+        var sources = mock(com.tcleaner.ai.AiShorterExportService.class);
+        var producer = mock(ExportJobProducer.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "exportSources", sources);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "exportJobs", producer);
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String id = register(EXPORT);
+        var source = new com.tcleaner.ai.AiShorterExportService.Metadata("@fixture_channel", 7, 0, 0, null,
+                "2026-01-01", "2026-01-31", null, null, true, null);
+        when(sources.lookup(OWNER, id)).thenReturn(Optional.of(source));
+        when(adapter.generateRecap(any(), eq(MODEL), eq("Fixture question"), eq(EXPORT)))
+                .thenThrow(new AiProviders.Failure(AiProviders.Error.CONTEXT));
+
+        callback(OWNER, "ai:export:" + id);
+        callback(OWNER, lastButton("ai:custom:"));
+        assertThat(flow.message(message(OWNER, "Fixture question"))).isTrue();
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("This export does not fit"), any(InlineKeyboardMarkup.class));
+        String smaller = lastButton("ai:smaller:");
+        callback(OWNER, smaller);
+        var expected = new com.tcleaner.ai.AiShorterExportService.Metadata("@fixture_channel", 7, 0, 0, "7d",
+                "2026-01-24T23:59:59Z", "2026-01-31T23:59:59Z", null, null, true, smaller.split(":")[2]);
+        when(producer.enqueueShorter(OWNER, OWNER, expected)).thenReturn("synthetic_job");
+
+        callback(OWNER, smaller + ":7d");
+
+        verify(producer).enqueueShorter(OWNER, OWNER, expected);
+    }
+
+    @Test
+    void invalidShorterExportDateMetadataOmitsShorterAction() {
+        var sources = mock(com.tcleaner.ai.AiShorterExportService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "exportSources", sources);
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String id = register(EXPORT);
+        var source = new com.tcleaner.ai.AiShorterExportService.Metadata("@fixture_channel", 7, 0, 0, null,
+                "not-a-date", "also-not-a-date", null, null, true, null);
+        when(sources.lookup(OWNER, id)).thenReturn(Optional.of(source));
+        when(adapter.generateRecap(any(), eq(MODEL), eq("Fixture question"), eq(EXPORT)))
+                .thenThrow(new AiProviders.Failure(AiProviders.Error.CONTEXT));
+
+        callback(OWNER, "ai:export:" + id);
+        callback(OWNER, lastButton("ai:custom:"));
+        assertThat(flow.message(message(OWNER, "Fixture question"))).isTrue();
+
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("This export does not fit"), any(InlineKeyboardMarkup.class));
+        assertThat(lastMarkup().getKeyboard().stream().flatMap(List::stream)
+                .map(button -> button.getCallbackData()).filter(java.util.Objects::nonNull)
+                .noneMatch(data -> data.startsWith("ai:smaller:"))).isTrue();
+    }
+
+    @Test
     void failedSecretMessageDeletionNeverValidatesOrSavesTheKey() {
         when(messenger.deleteSensitiveMessage(eq(OWNER), eq(10))).thenReturn(false);
         beginSetup(OWNER);
