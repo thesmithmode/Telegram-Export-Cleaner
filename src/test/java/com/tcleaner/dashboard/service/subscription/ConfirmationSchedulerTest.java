@@ -81,12 +81,11 @@ class ConfirmationSchedulerTest {
 
         verify(messenger, never()).sendWithKeyboard(anyLong(), anyString(), any());
         verify(messenger, never()).trySend(anyLong(), anyString());
-        verify(subscriptionService, never()).markConfirmSent(anyLong());
-        verify(subscriptionService, never()).archive(anyLong());
+        verify(subscriptionService, never()).archiveIfStillDue(anyLong(), any(), any());
     }
 
     @Test
-    @DisplayName("sendConfirmationPrompts: для найденных подписок отправляет сообщение + markConfirmSent")
+    @DisplayName("sendConfirmationPrompts: для найденных подписок отправляет сообщение и фиксирует его условно")
     void sendConfirmationPrompts_foundSubscriptions_sendsMessageAndMarksConfirmSent() {
         ChatSubscription sub1 = sub(SUB_ID_1, BOT_USER_ID_1);
         ChatSubscription sub2 = sub(SUB_ID_2, BOT_USER_ID_2);
@@ -249,17 +248,19 @@ class ConfirmationSchedulerTest {
     }
 
     @Test
-    @DisplayName("archiveUnconfirmed: archive + уведомление пользователя")
+    @DisplayName("archiveUnconfirmed: условный archive + уведомление пользователя")
     void archiveUnconfirmed_foundSubscriptions_archivesAndNotifiesUser() {
         ChatSubscription sub1 = sub(SUB_ID_1, BOT_USER_ID_1);
+        sub1.setConfirmSentAt(Instant.now().minusSeconds(72 * 3600));
         when(repository.findDueForArchive(any())).thenReturn(List.of(sub1));
+        when(subscriptionService.archiveIfStillDue(eq(SUB_ID_1), any(), any())).thenReturn(true);
 
         when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.RU);
         when(i18n.msg(eq(BotLanguage.RU), eq("bot.sub.archived"))).thenReturn("Подписка архивирована");
 
         scheduler.archiveUnconfirmed(Instant.now());
 
-        verify(subscriptionService).archive(SUB_ID_1);
+        verify(subscriptionService).archiveIfStillDue(eq(SUB_ID_1), any(), any());
         verify(messenger).trySend(BOT_USER_ID_1, "Подписка архивирована");
     }
 
@@ -268,10 +269,13 @@ class ConfirmationSchedulerTest {
     void archiveUnconfirmed_archiveThrows_notificationNotSentButContinues() {
         ChatSubscription sub1 = sub(SUB_ID_1, BOT_USER_ID_1);
         ChatSubscription sub2 = sub(SUB_ID_2, BOT_USER_ID_2);
+        sub1.setConfirmSentAt(Instant.now().minusSeconds(72 * 3600));
+        sub2.setConfirmSentAt(Instant.now().minusSeconds(72 * 3600));
         when(repository.findDueForArchive(any())).thenReturn(List.of(sub1, sub2));
 
         doThrow(new RuntimeException("db error"))
-                .when(subscriptionService).archive(SUB_ID_1);
+                .when(subscriptionService).archiveIfStillDue(eq(SUB_ID_1), any(), any());
+        when(subscriptionService.archiveIfStillDue(eq(SUB_ID_2), any(), any())).thenReturn(true);
 
         when(userUpserter.resolveLanguage(BOT_USER_ID_2)).thenReturn(BotLanguage.RU);
         when(i18n.msg(eq(BotLanguage.RU), eq("bot.sub.archived"))).thenReturn("Подписка архивирована");
@@ -281,7 +285,7 @@ class ConfirmationSchedulerTest {
         // sub1: archive бросил исключение — уведомление не должно быть отправлено
         verify(messenger, never()).trySend(eq(BOT_USER_ID_1), anyString());
         // sub2: обработана успешно
-        verify(subscriptionService).archive(SUB_ID_2);
+        verify(subscriptionService).archiveIfStillDue(eq(SUB_ID_2), any(), any());
         verify(messenger).trySend(BOT_USER_ID_2, "Подписка архивирована");
     }
 

@@ -190,15 +190,16 @@ public class SubscriptionService {
         });
     }
 
-    @Transactional
-    public ChatSubscription markConfirmSent(long id) {
-        return mutate(id, s -> s.setConfirmSentAt(Instant.now()));
-    }
-
     /** Marks a delivered confirmation only if the owner has not confirmed or changed this row meanwhile. */
     @Transactional
     public boolean markConfirmSentIfUnchanged(long id, Instant expectedLastConfirmAt) {
         return repository.markConfirmSentIfUnchanged(id, expectedLastConfirmAt, Instant.now()) == 1;
+    }
+
+    /** Archives a subscription only if its same active confirmation is still overdue. */
+    @Transactional
+    public boolean archiveIfStillDue(long id, Instant expectedConfirmSentAt, Instant archiveCutoff) {
+        return repository.archiveIfStillDue(id, expectedConfirmSentAt, archiveCutoff, Instant.now()) == 1;
     }
 
     /** Archives a recipient rejected as unreachable only while its due confirmation state is unchanged. */
@@ -236,7 +237,7 @@ public class SubscriptionService {
     }
 
     // Find → mutate → bump updatedAt → save. Бросает NoSuchElement если нет —
-    // для API-эндпоинтов (pause/archive/markConfirmSent/etc.), где удалённая
+    // для API-эндпоинтов (pause/archive/etc.), где удалённая
     // подписка должна вернуть 404, а не молчаливое no-op.
     private ChatSubscription mutate(long id, Consumer<ChatSubscription> mutator) {
         ChatSubscription subscription = findExistingById(id);
