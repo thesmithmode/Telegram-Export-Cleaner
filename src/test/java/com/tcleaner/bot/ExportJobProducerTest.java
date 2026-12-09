@@ -134,7 +134,8 @@ class ExportJobProducerTest {
     void shorterExportWithCachedSourceUsesExpressQueueAndPreservesExplicitFalse() throws Exception {
         when(valueOps.setIfAbsent(eq("active_export:17"), anyString(), eq(60L), eq(TimeUnit.MINUTES)))
                 .thenReturn(true);
-        when(valueOps.get("cache:ranges:@fixture")).thenReturn("[[1, 200]]");
+        when(valueOps.get("canonical:@fixture")).thenReturn("-123");
+        when(valueOps.get("cache:ranges:-123")).thenReturn("[[1, 200]]");
         var metadata = new com.tcleaner.ai.AiShorterExportService.Metadata("@fixture", null, null, null,
                 "24h", "2026-03-01T00:00:00", "2026-03-02T00:00:00", null, null, false, "recovery-7");
 
