@@ -363,6 +363,7 @@ class TestExportWithIdCache:
         w.message_cache.evict_if_needed = AsyncMock()
         w.message_cache.count_messages = AsyncMock(return_value=0)
         w.message_cache.get_coverage_ranges = AsyncMock(return_value=[])
+        w.message_cache.mark_id_range_checked = AsyncMock()
 
         async def _iter(*a, **kw):
             if False:
@@ -437,7 +438,7 @@ class TestExportWithIdCache:
         w.message_cache.store_messages.assert_awaited()
 
     @pytest.mark.asyncio
-    async def test_step2_gap_generic_exception_swallowed(self):
+    async def test_step2_gap_generic_exception_propagates(self):
         w = self._make_worker()
         w.message_cache.get_cached_ranges = AsyncMock(return_value=[(100, 200)])
         w.message_cache.get_missing_ranges = AsyncMock(return_value=[(50, 99)])
@@ -448,8 +449,8 @@ class TestExportWithIdCache:
             if False:
                 yield
         w.telegram_client.get_chat_history = hist
-        result = await w._export_with_id_cache(make_job(limit=0))
-        assert result is not None  # exception SWALLOWED
+        with pytest.raises(RuntimeError, match="telegram flakes"):
+            await w._export_with_id_cache(make_job(limit=0))
 
     @pytest.mark.asyncio
     async def test_step3_fetches_older_messages(self):
@@ -517,7 +518,7 @@ class TestExportWithIdCache:
             await w._export_with_id_cache(make_job(limit=0))
 
     @pytest.mark.asyncio
-    async def test_step3_older_generic_exception_swallowed(self):
+    async def test_step3_older_generic_exception_propagates(self):
         w = self._make_worker()
         w.message_cache.get_cached_ranges = AsyncMock(return_value=[(100, 200)])
         w.message_cache.get_missing_ranges = AsyncMock(return_value=[])
@@ -528,8 +529,8 @@ class TestExportWithIdCache:
             if False:
                 yield
         w.telegram_client.get_chat_history = hist
-        result = await w._export_with_id_cache(make_job(limit=0))
-        assert result is not None  # swallowed
+        with pytest.raises(RuntimeError, match="boom"):
+            await w._export_with_id_cache(make_job(limit=0))
 
     @pytest.mark.asyncio
     async def test_cancel_before_finalize_returns_none(self):

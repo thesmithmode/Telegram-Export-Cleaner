@@ -313,6 +313,151 @@ class WorkerStartupRollbackTests(unittest.TestCase):
 @unittest.skipUnless(shutil.which("redis-server") and shutil.which("redis-cli"),
                      "requires Redis 7 binaries on PATH")
 class RedisFenceIntegrationTest(unittest.TestCase):
+    def test_legacy_review_markers_are_ignored_but_live_sending_still_blocks(self):
+        # A reviewed payload from the previous worker may still have the
+        # staging markers that the old recovery path forgot to clear. It is
+        # safe to account for those markers only when metadata points to the
+        # exact payload in the matching review list. A live sending claim must
+        # continue to block even when the payload is under review.
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            socket = folder / "redis.sock"
+            config = folder / "redis.conf"
+            config.write_text(f'port 0\nunixsocket {socket}\nsave ""\n'
+                              'appendonly no\n')
+            cli = [shutil.which("redis-cli"), "-e", "--raw", "-s", str(socket)]
+            server = subprocess.Popen([shutil.which("redis-server"), str(config)],
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                      text=True)
+            children = [server]
+            self.addCleanup(self.stop_children, children)
+            self.wait_until(lambda: socket.exists() or server.poll() is not None)
+            if server.poll() is not None:
+                self.fail(server.communicate()[0])
+
+            def command(*args):
+                return subprocess.check_output(cli + list(args), text=True, timeout=3).strip()
+
+            self.assertEqual(command("PING"), "PONG")
+            # Run the production recovery Lua against this isolated Redis
+            # without importing worker dependencies (this ops harness also runs
+            # in deploy CI, which installs only Redis binaries). An ambiguous,
+            # potentially delivered payload must move to review with its
+            # original metadata retained, while stale blocking markers clear.
+            import ast
+            import json
+
+            worker_source = SCRIPT.parent.parent / "export-worker/queue_consumer.py"
+            tree = ast.parse(worker_source.read_text())
+            recovery = next(node for node in ast.walk(tree)
+                            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                            and node.name == "recover_staging_jobs")
+            recovery_lua = next(node.args[0].value for node in ast.walk(recovery)
+                                if isinstance(node, ast.Call)
+                                and isinstance(node.func, ast.Attribute)
+                                and node.func.attr == "eval"
+                                and node.args
+                                and isinstance(node.args[0], ast.Constant)
+                                and isinstance(node.args[0].value, str))
+            payload_json = '{"task_id":"recovered-ambiguous"}'
+            old_meta = json.dumps({"queue": "telegram_export_processing",
+                                   "payload": payload_json})
+            command("RPUSH", "telegram_export_processing", payload_json)
+            command("SADD", "staging:jobs", "recovered-ambiguous")
+            command("SET", "staging:meta:recovered-ambiguous", old_meta)
+            command("SET", "job:processing:recovered-ambiguous", "stale")
+            command("SET", "job:delivery-started:recovered-ambiguous",
+                    "recovered-ambiguous")
+            self.assertEqual(command("EVAL", recovery_lua, "3",
+                                     "telegram_export_processing", "telegram_export",
+                                     "telegram_export_recovery_review"), "3")
+            self.assertEqual(command("LRANGE", "telegram_export_recovery_review",
+                                     "0", "-1"), payload_json)
+            review_records = command("LRANGE",
+                                     "recovery:review:meta:telegram_export_recovery_review",
+                                     "0", "-1").splitlines()
+            self.assertEqual(len(review_records), 1)
+            review_meta = json.loads(review_records[0])
+            self.assertEqual(review_meta["payload"], payload_json)
+            self.assertEqual(review_meta["staging_meta"], old_meta)
+            self.assertEqual(command("EXISTS", "staging:meta:recovered-ambiguous",
+                                     "job:processing:recovered-ambiguous",
+                                     "job:delivery-started:recovered-ambiguous"), "0")
+
+            # Simulate the former recovery's on-disk state to prove the guard
+            # can distinguish it safely from unrelated or active work.
+            for task_id, staging in [
+                ("reviewed-legacy", "telegram_export_processing"),
+                ("reviewed-express", "telegram_export_express_processing"),
+                ("reviewed-subscription", "telegram_export_subscription_processing"),
+            ]:
+                payload = json.dumps({"task_id": task_id}, separators=(",", ":"))
+                command("RPUSH", "telegram_export_recovery_review", payload)
+                command("SET", f"staging:meta:{task_id}",
+                        json.dumps({"queue": staging, "payload": payload}, separators=(",", ":")))
+                command("SET", f"job:processing:{task_id}", "stale")
+                command("SET", f"job:delivery-started:{task_id}", task_id)
+
+            fake = folder / "docker"
+            fake.write_text(textwrap.dedent(r"""
+                #!/usr/bin/env bash
+                case "$1" in
+                  ps) printf '%s\n' 'telegram-export-java-bot old-java' \
+                          'telegram-export-worker old-worker' 'telegram-export-redis old-redis' ;;
+                  inspect)
+                    case "$3:$4" in
+                      '{{.State.Status}}:old-worker') echo running ;;
+                      *NetworkSettings*:old-worker) echo 'shared-net|172.24.0.5|' ;;
+                      *NetworkSettings*:old-redis) echo 'shared-net|172.24.0.2|' ;;
+                      *) exit 99 ;;
+                    esac
+                    ;;
+                  exec) shift 3; exec redis-cli -s "$TEST_REDIS_SOCKET" "$@" ;;
+                  stop) echo "$*" >> "$TEST_LOG" ;;
+                  *) exit 99 ;;
+                esac
+            """).lstrip())
+            fake.chmod(0o755)
+            guard_env = os.environ | {
+                "PATH": f"{work}:{os.environ['PATH']}",
+                "DRAIN_TIMEOUT_SECONDS": "0",
+                "TEST_REDIS_SOCKET": str(socket),
+                "TEST_LOG": str(folder / "calls"),
+            }
+            result = subprocess.run([str(SCRIPT)], env=guard_env, text=True,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    timeout=5)
+            self.assertEqual(result.returncode, 0, result.stdout)
+
+            # The same legacy markers still block when the review payload does
+            # not match, so unrelated work cannot be hidden behind a review.
+            command("SET", "staging:meta:unrelated",
+                    '{"queue":"telegram_export_processing","payload":"{\\"task_id\\":\\"unrelated\\"}"}')
+            result = subprocess.run([str(SCRIPT)], env=guard_env, text=True,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    timeout=5)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+
+            command("DEL", "staging:meta:unrelated")
+            active_payload = '{"task_id":"active-send"}'
+            command("RPUSH", "telegram_export_processing", active_payload)
+            command("SADD", "staging:jobs", "active-send")
+            active_meta = json.dumps({"queue": "telegram_export_processing",
+                                      "payload": active_payload})
+            command("SET", "staging:meta:active-send", active_meta)
+            command("SET", "job:processing:active-send", "active")
+            command("SET", "job:delivery-started:active-send", "active-send")
+            command("SET", "job:sending:active-send", "active-send")
+            self.assertEqual(command("EVAL", recovery_lua, "3",
+                                     "telegram_export_processing", "telegram_export",
+                                     "telegram_export_recovery_review"), "3")
+            self.assertEqual(command("EXISTS", "job:sending:active-send"), "1")
+            self.assertEqual(command("EXISTS", "job:delivery-started:active-send"), "0")
+            result = subprocess.run([str(SCRIPT)], env=guard_env, text=True,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    timeout=5)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+
     def test_fence_holds_enqueue_until_old_blocking_claim_is_disconnected(self):
         # Private Unix socket, database and synthetic credentials; no container,
         # network endpoint, or existing Redis instance is used.

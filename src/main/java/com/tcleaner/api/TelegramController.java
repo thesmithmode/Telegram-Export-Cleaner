@@ -102,23 +102,8 @@ public class TelegramController {
             throw e;
         }
 
-        final String capturedTaskId = taskId;
-        final Long capturedBotUserId = botUserId;
-        final Long capturedMessages = messagesCount;
-        final Long capturedSubscriptionId = subscriptionId;
-
         StreamingResponseBody responseBody = outputStream -> {
             CountingOutputStream counting = new CountingOutputStream(outputStream);
-            boolean[] succeeded = {false};
-            String[] failureReason = {null};
-            // Размер sentinel в байтах — учтён в counting, но НЕ часть payload юзера.
-            // bytesWritten для analytics вычитает sentinel ниже.
-            final int SENTINEL_BYTES = SENTINEL.getBytes(StandardCharsets.UTF_8).length;
-            // succeeded[0]=true ставится ПОСЛЕ try-with-resources close() —
-            // если BufferedWriter.close() (последний flush в OutputStream)
-            // выкинет IOException, мы не должны опубликовать EXPORT_COMPLETED.
-            // Раньше succeeded=true стоял внутри try {} → close() throw
-            // ловился catch, но finally видел true и публиковал completed.
             try {
                 try (BufferedWriter writer = new BufferedWriter(
                         new OutputStreamWriter(counting, StandardCharsets.UTF_8))) {
@@ -127,41 +112,15 @@ public class TelegramController {
                     } else {
                         exporter.processFileStreaming(tempFile, filter, writer);
                     }
-                    // Sentinel ##OK## в конце стрима — единственный надёжный способ
-                    // отличить truncated response от полного. HTTP 200 + headers
-                    // уходят ДО фактической записи в outputStream; если stream
-                    // оборвётся в середине (timeout, broken pipe, exception в
-                    // processFileStreaming), клиент всё равно увидит status=200 и
-                    // частичный body. Python java_client проверяет endswith и
-                    // strip'ает sentinel перед использованием контента.
-                    //
-                    // Trade-off: при network truncate после publish'а — Python
-                    // ретраит, COMPLETED публикуется повторно (~двойной счётчик
-                    // для редкого task_id). Это допустимо: окно узкое (post-flush
-                    // до полного TCP-ACK), и net-benefit > silent bad-files.
+                    // Python checks the sentinel because HTTP headers may already be sent
+                    // when streaming fails.
                     writer.write(SENTINEL);
-                    writer.flush();
                 }
-                // close() прошёл успешно — payload реально доставлен.
-                succeeded[0] = true;
+                long sentinelBytes = SENTINEL.getBytes(StandardCharsets.UTF_8).length;
+                publishBytesMeasured(taskId, counting.getByteCount() - sentinelBytes);
             } catch (Exception e) {
-                // 200 + headers уже отправлены — клиент получает truncated output;
-                // publishFailed обязателен, иначе ExportEvent застрянет в STARTED.
-                failureReason[0] = e.getClass().getSimpleName();
-                log.error("Export streaming failed: {}", failureReason[0]);
+                log.error("Export streaming failed: {}", e.getClass().getSimpleName());
             } finally {
-                long bytesWritten = counting.getByteCount();
-                if (succeeded[0]) {
-                    // Sentinel — служебный маркер, не часть user-видимого payload.
-                    // Вычитаем его из метрики, чтобы EXPORT_BYTES_MEASURED == размер,
-                    // который реально получает пользователь после strip'а.
-                    long payloadBytes = Math.max(0L, bytesWritten - SENTINEL_BYTES);
-                    publishBytesAndCompleted(capturedTaskId, capturedBotUserId,
-                            capturedMessages, payloadBytes, capturedSubscriptionId);
-                } else {
-                    publishFailed(capturedTaskId, capturedBotUserId,
-                            capturedSubscriptionId, failureReason[0]);
-                }
                 try {
                     Files.deleteIfExists(tempFile);
                 } catch (IOException ex) {
@@ -176,9 +135,7 @@ public class TelegramController {
                 .body(responseBody);
     }
 
-    private void publishBytesAndCompleted(String taskId, Long botUserId,
-                                          Long messagesCount, long bytesWritten,
-                                          Long subscriptionId) {
+    private void publishBytesMeasured(String taskId, long bytesWritten) {
         if (taskId == null || taskId.isBlank()) {
             return;
         }
@@ -186,58 +143,16 @@ public class TelegramController {
         if (publisher == null) {
             return;
         }
-        Instant now = Instant.now();
         try {
             publisher.publish(StatsEventPayload.builder()
                     .type(StatsEventType.EXPORT_BYTES_MEASURED)
                     .taskId(taskId)
                     .bytesCount(bytesWritten)
-                    .ts(now)
-                    .build());
-        } catch (Exception ex) {
-            publishErrorsCounter.increment();
-            log.error("bytes_measured не опубликовано taskId={}: {}", taskId, ex.getMessage(), ex);
-        }
-        try {
-            publisher.publish(StatsEventPayload.builder()
-                    .type(StatsEventType.EXPORT_COMPLETED)
-                    .taskId(taskId)
-                    .botUserId(botUserId)
-                    .messagesCount(messagesCount)
-                    .bytesCount(bytesWritten)
-                    .subscriptionId(subscriptionId)
-                    .status("completed")
-                    .source("bot")
-                    .ts(now)
-                    .build());
-        } catch (Exception ex) {
-            publishErrorsCounter.increment();
-            log.error("export.completed не опубликовано taskId={}: {}", taskId, ex.getMessage(), ex);
-        }
-    }
-
-    private void publishFailed(String taskId, Long botUserId, Long subscriptionId, String reason) {
-        if (taskId == null || taskId.isBlank()) {
-            return;
-        }
-        StatsStreamPublisher publisher = statsPublisherProvider.getIfAvailable();
-        if (publisher == null) {
-            return;
-        }
-        try {
-            publisher.publish(StatsEventPayload.builder()
-                    .type(StatsEventType.EXPORT_FAILED)
-                    .taskId(taskId)
-                    .botUserId(botUserId)
-                    .subscriptionId(subscriptionId)
-                    .status("failed")
-                    .source("bot")
-                    .error(reason != null ? reason : "unknown_streaming_error")
                     .ts(Instant.now())
                     .build());
         } catch (Exception ex) {
             publishErrorsCounter.increment();
-            log.error("export.failed не опубликовано taskId={}: {}", taskId, ex.getMessage(), ex);
+            log.error("bytes_measured не опубликовано taskId={}: {}", taskId, ex.getMessage(), ex);
         }
     }
 

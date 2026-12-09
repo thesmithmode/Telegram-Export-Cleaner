@@ -93,6 +93,8 @@ class MessageCache:
         # Per-chat asyncio.Lock: разделяет write contention между чатами. На N=4
         # concurrent jobs +29% throughput; при N=1 overhead ~ноль (один Lock на чат).
         self._chat_locks: dict = {}
+        self._eviction_lock = asyncio.Lock()
+        self._active_exports: dict[tuple[int, int], int] = {}
         # Optional Redis-клиент для публикации cache:ranges:{chat_id}. Java
         # ExportJobProducer.isLikelyCached читает этот ключ и направляет
         # повторные экспорты в Express queue. Без публикации Express ветка
@@ -1469,10 +1471,33 @@ class MessageCache:
             (time.time(), chat_id, topic_id),
         )
 
+    @asynccontextmanager
+    async def protect_export(self, chat_id: int, topic_id: int):
+        """Keep the live export's rows available until its lazy reader is done."""
+        key = (int(chat_id), topic_id)
+        async with self._eviction_lock:
+            self._active_exports[key] = self._active_exports.get(key, 0) + 1
+        try:
+            yield
+        finally:
+            remaining = self._active_exports[key] - 1
+            if remaining:
+                self._active_exports[key] = remaining
+            else:
+                del self._active_exports[key]
+
+        # A failed fetch keeps its partial batches for the next run. On success
+        # the file has been read, so this topic is eligible for eviction again.
+        try:
+            await self.evict_if_needed()
+        except Exception:
+            logger.warning("Post-export cache eviction failed", exc_info=True)
+
     async def evict_if_needed(self, max_retries: int = 3) -> int:
         for attempt in range(max_retries):
             try:
-                return await self._evict_impl()
+                async with self._eviction_lock:
+                    return await self._evict_impl()
             except aiosqlite.OperationalError as exc:
                 msg = str(exc).lower()
                 if "locked" not in msg and "busy" not in msg:
@@ -1541,6 +1566,8 @@ class MessageCache:
             for chat_id, topic_id, size in candidates:
                 if total_with_artifacts <= target:
                     break
+                if (chat_id, topic_id) in self._active_exports:
+                    continue
                 async with self._db.execute(
                     "SELECT file_path, file_size FROM export_artifacts"
                     " WHERE chat_id=? AND topic_id=?",
