@@ -987,14 +987,20 @@ class BotAiFlowTest {
                 new BotI18n(new BotI18nConfig().botMessageSource()),
                 mock(BotUserUpserter.class), validationAdmission, url);
 
+        String revision = "123e4567-e89b-12d3-a456-426614174000";
         callback(OWNER, "ai:add");
+        callback(OWNER, "ai:replace:openai");
+        callback(OWNER, "ai:configure:openai:" + revision);
 
         var keyboard = org.mockito.ArgumentCaptor.forClass(
                 org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup.class);
-        verify(messenger).sendSensitive(eq(OWNER), anyString(), keyboard.capture());
-        var button = keyboard.getValue().getKeyboard().getFirst().getFirst();
-        assertThat(button.getWebApp().getUrl()).isEqualTo(url);
-        assertThat(button.getCallbackData()).isNull();
+        verify(messenger, org.mockito.Mockito.times(3))
+                .sendSensitive(eq(OWNER), anyString(), keyboard.capture());
+        assertThat(keyboard.getAllValues()).hasSize(3).allSatisfy(markup -> {
+            var button = markup.getKeyboard().getFirst().getFirst();
+            assertThat(button.getWebApp().getUrl()).isEqualTo(url);
+            assertThat(button.getCallbackData()).isNull();
+        });
         assertThat(flow.isInteractive(OWNER)).isFalse();
         verify(messenger, never()).askSensitiveReply(anyLong(), anyString());
     }
