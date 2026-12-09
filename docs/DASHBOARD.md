@@ -38,7 +38,7 @@ Ingestion: Redis Stream stats:events → StatsStreamConsumer → SQLite
 - **Уникальность активной:** на пользователя одна подписка ACTIVE-или-PAUSED (partial unique index `uk_subscriptions_one_active_per_user`). При создании новой PAUSED auto-архивируется (смена чата без ручного удаления).
 - **Цель экспорта:** подписку можно создать только по публичному `@username` или `https://t.me/...`; произвольные числовые Telegram ID не принимаются.
 - **Окно запуска:** для повторных экспортов открывается за 5 мин до `desired_time_msk` и остаётся открытым до конца суток (catch-up если воркер был занят); окно первого запуска заканчивается через 6 ч после желаемого времени. Период повторного запуска считается от последнего success/run/failure и разрешается за 5 мин до его окончания.
-- **Confirmation:** раз в 7 дней бот спрашивает актуальность; нет ответа 48 ч → ARCHIVED.
+- **Подтверждение.** Через 7 дней бот спрашивает, нужна ли подписка. Она архивируется, если на доставленный запрос не ответили за 48 часов или Telegram отклонил отправку с HTTP 403.
 - **Auto-pause:** 2 подряд failure → PAUSED.
 - **Anti-duplicate:** `recordRunStarted` зовётся ДО `enqueueSubscription` — иначе крэш между шагами привёл бы к повторному выстрелу подписки в следующем тике.
 - **UTC range:** Java усекает `Instant.now()` до секунд (`truncatedTo(SECONDS)`), форматирует `ISO_LOCAL_DATE_TIME` в UTC. Python worker трактует naive datetime как UTC; нс или МСК → DLQ.
