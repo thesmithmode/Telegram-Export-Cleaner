@@ -344,7 +344,7 @@ public class BotAiFlow {
                 String provider = providers.get(key.provider()).label();
                 String title = active.filter(p -> p.credential().equals(key))
                         .map(p -> provider + " · " + p.modelId()).orElse(provider);
-                rows.add(row(title + " · " + label(owner, "models"),
+                rows.add(row(telegramButtonLabel(title + " · " + label(owner, "models")),
                         "ai:configure:" + key.provider() + ":" + key.revision()));
                 rows.add(new InlineKeyboardRow(button(label(owner, "replace"), "ai:replace:" + key.provider()), remove));
             } else {
@@ -678,7 +678,7 @@ public class BotAiFlow {
         flow.step = Step.MODEL;
         List<InlineKeyboardRow> rows = new ArrayList<>();
         for (int i = page * MODEL_PAGE_SIZE; i < Math.min(models.size(), (page + 1) * MODEL_PAGE_SIZE); i++) {
-            rows.add(row(models.get(i).id(), action(flow, "model", Integer.toString(i))));
+            rows.add(row(telegramButtonLabel(models.get(i).id()), action(flow, "model", Integer.toString(i))));
         }
         if (page > 0) {
             rows.add(row(label(owner, "previous"), action(flow, "page", Integer.toString(page - 1))));
@@ -995,6 +995,18 @@ public class BotAiFlow {
 
     private static InlineKeyboardButton button(String label, String action) {
         return InlineKeyboardButton.builder().text(label).callbackData(action).build();
+    }
+
+    private static String telegramButtonLabel(String label) {
+        int length = label.codePointCount(0, label.length());
+        if (length <= 64) {
+            return label;
+        }
+        int left = 47;
+        int right = 16;
+        int leftEnd = label.offsetByCodePoints(0, left);
+        int rightStart = label.offsetByCodePoints(0, length - right);
+        return label.substring(0, leftEnd) + "…" + label.substring(rightStart);
     }
 
     private void say(long owner, String key) {

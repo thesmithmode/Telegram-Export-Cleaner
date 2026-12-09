@@ -115,7 +115,8 @@ public class AiProviders {
                 new HttpAdapter("minimax", "MiniMax", "https://api.minimax.io/anthropic/v1", Protocol.MESSAGES,
                         catalogModels(catalog, "minimax")),
                 new HttpAdapter("moonshot", "Moonshot / Kimi", "https://api.moonshot.ai/v1", Protocol.CHAT,
-                        catalogModels(catalog, "moonshot"))));
+                        catalogModels(catalog, "moonshot")),
+                new OpenRouterAdapter(json, transport)));
         if (!customBase.isBlank() && customModel.matches("[a-zA-Z0-9._:/-]{1,120}")) {
             try {
                 URI uri = URI.create(customBase);
@@ -158,7 +159,8 @@ public class AiProviders {
     }
 
     public static boolean supportsRecap(String provider) {
-        return java.util.Set.of("openai", "anthropic", "google", "minimax", "zai", "moonshot").contains(provider);
+        return java.util.Set.of("openai", "anthropic", "google", "minimax", "zai", "moonshot", "openrouter")
+                .contains(provider);
     }
 
     public Model recapModel(AiVault.Profile profile) {
