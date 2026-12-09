@@ -127,6 +127,7 @@ class AiVaultTest {
     void keepsIndependentConnectionsAndExplicitDefault() {
         var model = new AiProviders.Model("fixture", 1024, null, null);
         assertThat(vault.saveConnection(42, "openai", null, FIXTURE, model)).isTrue();
+        assertThat(vault.saveConnection(42, "openai", null, FIXTURE, model)).isFalse();
         assertThat(vault.saveConnection(42, "openrouter", null, FIXTURE, model)).isTrue();
         assertThat(vault.activeProfile(42).orElseThrow().credential().provider()).isEqualTo("openai");
         assertThat(vault.profiles(42)).hasSize(2);
@@ -169,6 +170,31 @@ class AiVaultTest {
         var after = new AiShorterExportService(db, new ObjectMapper(), new AiVault(db, next, ""));
         assertThat(after.lookup(42, id).orElseThrow().keywords()).isEqualTo("fixture");
         assertThat(after.lookup(42, id).orElseThrow().preserveLinks()).isTrue();
+    }
+
+    @Test
+    void expiredSnapshotsCannotCreateRecapRecovery() {
+        var id = vault.register(42, FIXTURE);
+        db.update("UPDATE ai_exports SET expires_at = 0 WHERE id = ?", id);
+        var credential = new AiVault.Credential("zai", "revision", true);
+        var model = new AiProviders.Model("fixture", 1024, null, null, 64, true);
+        assertThatThrownBy(() -> vault.rememberRecap(42, id, credential, "fixture", true, model))
+                .isInstanceOf(AiVault.Unavailable.class);
+    }
+
+    @Test
+    void rotationPreservesRecoveryAndDoesNotRewrapItTwice() {
+        var export = vault.register(42, FIXTURE);
+        var model = new AiProviders.Model("flash-fixture", 4096, null, null, 64, true);
+        var id = vault.rememberRecap(42, export, new AiVault.Credential("zai", "revision", true),
+                "fixture question", true, model);
+        var next = key();
+        var rotated = new AiVault(db, next, master);
+        assertThat(rotated.rewrapStoredData().snapshotsRewrapped()).isEqualTo(2);
+        assertThat(rotated.rewrapStoredData().totalRewrapped()).isZero();
+        var after = new AiVault(db, next, "");
+        assertThat(after.recovery(42, id).orElseThrow().model()).isEqualTo(model);
+        assertThat(after.recovery(42, id).orElseThrow().instruction()).isEqualTo("fixture question");
     }
 
     @Test
