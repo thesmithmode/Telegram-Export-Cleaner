@@ -131,6 +131,43 @@ class AiProvidersTest {
                 });
     }
 
+    @Test
+    void mapsGeminiInvalidKeyAndRequestBodyFailuresWithoutLeakingProviderText() {
+        var invalidKey = new AiProviders(new ObjectMapper(), request -> reply(400,
+                "{\"error\":{\"details\":[{\"reason\":\"API_KEY_INVALID\"}]}}"), "", "");
+        assertThatThrownBy(() -> invalidKey.get("google").verify(bytes(FAKE)))
+                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                        ex -> assertThat(ex.error()).isEqualTo(AiProviders.Error.AUTH));
+
+        assertGenerationError(413, "{}", AiProviders.Error.CONTEXT);
+        assertGenerationError(400, "{\"error\":{\"code\":\"context_length_exceeded\"}}",
+                AiProviders.Error.CONTEXT);
+        assertGenerationError(400, "{\"error\":{\"code\":\"model_not_found\"}}",
+                AiProviders.Error.MODEL);
+        assertGenerationError(400, "{\"error\":{\"message\":\"prompt is too long\"}}",
+                AiProviders.Error.CONTEXT);
+    }
+
+    @Test
+    void googleCatalogRequiresGenerationMethodAndUsesAdvertisedInputLimit() {
+        var providers = new AiProviders(new ObjectMapper(), request -> reply(200,
+                "{\"models\":["
+                        + "{\"name\":\"models/gemini-fixture\",\"inputTokenLimit\":4096},"
+                        + "{\"name\":\"models/gemini-text-fixture\",\"inputTokenLimit\":4096,"
+                        + "\"supportedGenerationMethods\":[\"generateContent\"]}]}"), "", "");
+        var models = providers.get("google").listTextModels(bytes(FAKE));
+        assertThat(models).extracting(AiProviders.Model::id).containsExactly("gemini-text-fixture");
+        assertThat(models.getFirst().inputBudget()).isEqualTo(4096 - AiAnalysis.OUTPUT_TOKENS);
+    }
+
+    private static void assertGenerationError(int status, String body, AiProviders.Error expected) {
+        var providers = new AiProviders(new ObjectMapper(), request -> reply(status, body), "", "");
+        assertThatThrownBy(() -> providers.get("openai").generateRecap(bytes(FAKE),
+                new AiProviders.Model("fixture", 1024, null, null), "Reply", "fixture"))
+                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                        failure -> assertThat(failure.error()).isEqualTo(expected));
+    }
+
     @ParameterizedTest
     @CsvSource({"429,1302,1302", "402,private-fixture,unknown"})
     void zaiProbeReportsOnlyTheStatusAndNumericProviderCode(int status, String code, String safeCode) {
