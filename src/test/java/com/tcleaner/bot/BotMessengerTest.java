@@ -48,7 +48,7 @@ class BotMessengerTest {
     }
 
     @SuppressWarnings("unchecked")
-    private static TelegramApiRequestException telegramRequestException(int errorCode, String description) {
+    private static TelegramApiRequestException telegramRequestException(Integer errorCode, String description) {
         ApiResponse<?> response = mock(ApiResponse.class);
         when(response.getErrorCode()).thenReturn(errorCode);
         when(response.getErrorDescription()).thenReturn(description);
@@ -77,6 +77,39 @@ class BotMessengerTest {
         for (int attempt = 0; attempt < 4; attempt++) {
             org.junit.jupiter.api.Assertions.assertFalse(botMessenger.tryEditMessage(12L, 8, "done", null));
         }
+    }
+
+    @Test
+    void confirmationSendOutcomesSeparateDeliveryAndTelegramRejections() throws TelegramApiException {
+        setupMessenger();
+        var delivered = new org.telegram.telegrambots.meta.api.objects.message.Message();
+        var throttled = telegramRequestException(429, "try later");
+        var badRequest = telegramRequestException(400, "bad request");
+        var unauthorized = telegramRequestException(401, "unauthorized");
+        var unknownStatus = telegramRequestException(null, "unknown request error");
+        var blocked = telegramRequestException(403, "bot was blocked by the user");
+        when(mockTelegramClient.execute(any(SendMessage.class)))
+                .thenReturn(delivered)
+                .thenReturn(null)
+                .thenThrow(throttled, badRequest, unauthorized, unknownStatus, blocked)
+                .thenThrow(new TelegramApiException("network down"));
+
+        assertEquals(BotMessenger.SendOutcome.DELIVERED,
+                botMessenger.trySendWithKeyboardOutcome(12L, "confirm", null));
+        assertEquals(BotMessenger.SendOutcome.RETRYABLE_FAILURE,
+                botMessenger.trySendWithKeyboardOutcome(12L, "confirm", null));
+        assertEquals(BotMessenger.SendOutcome.RETRYABLE_FAILURE,
+                botMessenger.trySendWithKeyboardOutcome(12L, "confirm", null));
+        assertEquals(BotMessenger.SendOutcome.PERMANENT_FAILURE,
+                botMessenger.trySendWithKeyboardOutcome(12L, "confirm", null));
+        assertEquals(BotMessenger.SendOutcome.PERMANENT_FAILURE,
+                botMessenger.trySendWithKeyboardOutcome(12L, "confirm", null));
+        assertEquals(BotMessenger.SendOutcome.RETRYABLE_FAILURE,
+                botMessenger.trySendWithKeyboardOutcome(12L, "confirm", null));
+        assertEquals(BotMessenger.SendOutcome.RECIPIENT_UNREACHABLE,
+                botMessenger.trySendWithKeyboardOutcome(12L, "confirm", null));
+        assertEquals(BotMessenger.SendOutcome.RETRYABLE_FAILURE,
+                botMessenger.trySendWithKeyboardOutcome(12L, "confirm", null));
     }
 
     @Test

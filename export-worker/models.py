@@ -206,6 +206,7 @@ class SendResponsePayload(BaseModel):
         ...,
         description="Exported messages (list or AsyncIterator)"
     )
+    converted_bytes: Optional[int] = None
     complete_history: Optional[bool] = None
     actual_count: int = Field(default=0, description="Number of messages actually exported")
     error: Optional[str] = Field(None, description="Error message if status=failed")
