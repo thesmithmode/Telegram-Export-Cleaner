@@ -1,6 +1,8 @@
 package com.tcleaner.dashboard.service;
 
+import com.tcleaner.bot.BotI18n;
 import com.tcleaner.bot.BotMessenger;
+import com.tcleaner.core.BotLanguage;
 import com.tcleaner.dashboard.domain.BotUser;
 import com.tcleaner.dashboard.repository.BotUserRepository;
 import org.slf4j.Logger;
@@ -41,15 +43,18 @@ public class FeedbackService {
     private final BotUserRepository botUsers;
     private final Cache rateLimit;
     private final long adminTelegramId;
+    private final BotI18n i18n;
 
     // Optional BotMessenger: без токена бота сервис живёт и отдаёт 503,
     // вместо отказа всего application context.
     public FeedbackService(@Autowired(required = false) @Nullable BotMessenger messenger,
                            BotUserRepository botUsers,
                            CacheManager cacheManager,
+                           BotI18n i18n,
                            @Value("${dashboard.auth.admin.telegram-id}") long adminTelegramId) {
         this.messenger = messenger;
         this.botUsers = botUsers;
+        this.i18n = i18n;
         this.rateLimit = Objects.requireNonNull(
                 cacheManager.getCache(FEEDBACK_RATE_LIMIT),
                 "cache " + FEEDBACK_RATE_LIMIT + " is not configured (see CacheConfig)");
@@ -81,8 +86,10 @@ public class FeedbackService {
         String username = user != null ? user.getUsername() : null;
         String displayName = user != null ? user.getDisplayName() : null;
 
-        String text = format(botUserId, username, displayName, rawMessage.trim());
-        if (!messenger.trySendWithKeyboard(adminTelegramId, text, moderationKeyboard(botUserId))) {
+        BotLanguage adminLanguage = botUsers.findById(adminTelegramId).map(BotUser::getLanguage)
+                .flatMap(BotLanguage::fromCode).orElse(BotLanguage.EN);
+        String text = format(adminLanguage, botUserId, username, displayName, rawMessage.trim());
+        if (!messenger.trySendWithKeyboard(adminTelegramId, text, moderationKeyboard(adminLanguage, botUserId))) {
             // Освобождаем слот: ошибка доставки не расходует лимит пользователя.
             rateLimit.evict(botUserId);
             log.warn("Feedback SEND_FAILED: TG API failure для botUserId={}", botUserId);
@@ -102,25 +109,24 @@ public class FeedbackService {
         return botUsers.setFeedbackBlocked(targetId, blocked) == 1;
     }
 
-    public static InlineKeyboardMarkup moderationKeyboard(long userId) {
+    InlineKeyboardMarkup moderationKeyboard(BotLanguage language, long userId) {
         return InlineKeyboardMarkup.builder()
                 .keyboardRow(new InlineKeyboardRow(InlineKeyboardButton.builder()
-                        .text("🚫 Запретить обратную связь")
+                        .text(i18n.msg(language, "bot.feedback.admin.block_button"))
                         .callbackData(BLOCK_PREFIX + userId).build()))
                 .keyboardRow(new InlineKeyboardRow(InlineKeyboardButton.builder()
-                        .text("✅ Разрешить обратную связь")
+                        .text(i18n.msg(language, "bot.feedback.admin.unblock_button"))
                         .callbackData(UNBLOCK_PREFIX + userId).build()))
                 .build();
     }
 
     // Plain-text: отправка идёт без parse_mode, поэтому Markdown/HTML спецсимволы
     // в message не интерпретируются — injection в TG невозможен.
-    private static String format(long botUserId, String username, String displayName, String message) {
-        String handle = (username == null || username.isBlank()) ? "(no username)" : "@" + username;
+    private String format(BotLanguage language, long botUserId, String username, String displayName,
+                          String message) {
+        String handle = (username == null || username.isBlank())
+                ? i18n.msg(language, "bot.feedback.admin.unnamed") : "@" + username;
         String name = (displayName == null || displayName.isBlank()) ? "—" : displayName;
-        return "📨 Обратная связь\n"
-                + "От: " + handle + " (id: " + botUserId + ")\n"
-                + "Имя: " + name + "\n\n"
-                + message;
+        return i18n.msg(language, "bot.feedback.admin.notification", handle, Long.toString(botUserId), name, message);
     }
 }

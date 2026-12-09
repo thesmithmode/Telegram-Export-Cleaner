@@ -22,6 +22,7 @@ import org.telegram.telegrambots.meta.api.methods.updatingmessages.EditMessageRe
 import org.telegram.telegrambots.meta.api.objects.chat.ChatFullInfo;
 import org.telegram.telegrambots.meta.api.objects.commands.BotCommand;
 import org.telegram.telegrambots.meta.api.objects.message.Message;
+import org.telegram.telegrambots.meta.api.objects.commands.scope.BotCommandScopeChat;
 import org.telegram.telegrambots.meta.api.objects.commands.scope.BotCommandScopeDefault;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.ForceReplyKeyboard;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
@@ -347,6 +348,13 @@ public class BotMessenger {
             log.info("Telegram slash-команды зарегистрированы ({}): lang={}",
                     commands.size(), languageCode != null ? languageCode : "default");
         }
+    }
+
+    void setChatCommands(long chatId, List<BotCommand> commands) {
+        executeQuietly(SetMyCommands.builder()
+                .commands(commands)
+                .scope(new BotCommandScopeChat(Long.toString(chatId)))
+                .build(), "Could not apply selected command language", true);
     }
 
     public void resetChatMenuButton() {

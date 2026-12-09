@@ -25,6 +25,24 @@ import static org.mockito.Mockito.when;
 class BotExportStatusNotifierTest {
 
     @Test
+    void queueProgressUsesTheOwnersLanguageForBothMessageAndButton() {
+        var producer = mock(ExportJobProducer.class);
+        var messenger = mock(BotMessenger.class);
+        runTaskMessageActions(messenger);
+        var users = mock(BotUserUpserter.class);
+        when(producer.isQueueProgressAllowed(42L, "fixture", 42L, 7)).thenReturn(true);
+        when(users.resolveLanguage(42L)).thenReturn(BotLanguage.DE);
+        var i18n = new BotI18n(messageSource());
+        var notifier = new BotExportStatusNotifier(producer, messenger, i18n, users);
+
+        notifier.updateQueuePosition("fixture", 42L, 42L, 7, 2, 4, "old label from worker");
+        verify(messenger).editMessage(org.mockito.ArgumentMatchers.eq(42L), org.mockito.ArgumentMatchers.eq(7),
+                org.mockito.ArgumentMatchers.eq("🕐 Du bist in der Warteschlange: Platz 2/4. Bitte warten…"),
+                org.mockito.ArgumentMatchers.argThat(keyboard -> keyboard.getKeyboard().getFirst().getFirst()
+                        .getText().equals(i18n.msg(BotLanguage.DE, "bot.button.cancel_export"))));
+    }
+
+    @Test
     void cancellationEditsTaskMessageOnlyAfterTerminalEvent() {
         ExportJobProducer producer = mock(ExportJobProducer.class);
         BotMessenger messenger = mock(BotMessenger.class);
@@ -254,8 +272,10 @@ class BotExportStatusNotifierTest {
                 org.mockito.ArgumentMatchers.contains("3/10"), keyboard.capture());
         org.junit.jupiter.api.Assertions.assertEquals("cancel_export:fixture",
                 keyboard.getValue().getKeyboard().getFirst().getFirst().getCallbackData());
+        org.junit.jupiter.api.Assertions.assertEquals("❌ Cancel export",
+                keyboard.getValue().getKeyboard().getFirst().getFirst().getText());
         verify(messenger).editMessage(org.mockito.ArgumentMatchers.eq(123L), org.mockito.ArgumentMatchers.eq(77),
-                org.mockito.ArgumentMatchers.contains("начался"), org.mockito.ArgumentMatchers.isNull());
+                org.mockito.ArgumentMatchers.eq("⏳ Your export has started…"), org.mockito.ArgumentMatchers.isNull());
         verify(messenger).editMessage(org.mockito.ArgumentMatchers.eq(123L), org.mockito.ArgumentMatchers.eq(77),
                 org.mockito.ArgumentMatchers.contains("1/10"), org.mockito.ArgumentMatchers.isNull());
     }

@@ -1866,7 +1866,7 @@ class TestSendFileToUser:
 
 @pytest.mark.asyncio
 class TestNotifyUserFailure:
-    async def test_sends_failure_message_with_task_id_and_reason(self):
+    async def test_sends_localized_failure_and_task_id_without_raw_error(self):
         client, p = _make_client()
         try:
             client._http_client.post = AsyncMock(return_value=MagicMock(status_code=200))
@@ -1878,7 +1878,8 @@ class TestNotifyUserFailure:
             data = call_args[1]["data"]
             assert data["chat_id"] == 123
             assert "task_1" in data["text"]
-            assert "Chat not accessible" in data["text"]
+            assert "Не удалось завершить экспорт" in data["text"]
+            assert "Chat not accessible" not in data["text"]
         finally:
             p.stop()
 

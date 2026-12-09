@@ -170,26 +170,15 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
 
     @EventListener(ApplicationReadyEvent.class)
     void registerBotCommands() {
-        List<BotCommand> defaultCommands = buildCommands(BotLanguage.EN);
+        List<BotCommand> defaultCommands = i18n.commands(BotLanguage.EN);
         messenger.setMyCommands(defaultCommands, null);
         for (BotLanguage lang : BotLanguage.allActive()) {
-            messenger.setMyCommands(buildCommands(lang), lang.getTelegramApiCode());
+            messenger.setMyCommands(i18n.commands(lang), lang.getTelegramApiCode());
         }
         messenger.resetChatMenuButton();
         if (dashboardAdmin > 0) {
             messenger.setAdminChatMenuButton(dashboardAdmin, miniAppUrl);
         }
-    }
-
-    private List<BotCommand> buildCommands(BotLanguage lang) {
-        return List.of(
-                new BotCommand("/start", i18n.msg(lang, "bot.command.start")),
-                new BotCommand("/cancel", i18n.msg(lang, "bot.command.cancel")),
-                new BotCommand("/settings", i18n.msg(lang, "bot.command.settings")),
-                new BotCommand("/subscribe", i18n.msg(lang, "bot.command.subscribe")),
-                new BotCommand("/subscriptions", i18n.msg(lang, "bot.command.subscriptions")),
-                new BotCommand("/feedback", i18n.msg(lang, "bot.command.feedback"))
-        );
     }
 
     @Override

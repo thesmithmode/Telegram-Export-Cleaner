@@ -92,6 +92,13 @@ class BotUserUpserterTest {
         assertThat(user.getFirstSeen()).isBetween(before, after);
     }
 
+    @Test
+    void recordingASeenUserDoesNotOverwriteTheChosenLanguageInTheDatabase() {
+        upserter.setLanguage(42L, "pt-BR");
+        upserter.upsert(42L, "alice", "Alice", Instant.now());
+        assertThat(upserter.resolveLanguage(42L)).isEqualTo(com.tcleaner.core.BotLanguage.PT_BR);
+    }
+
     // ─── language ──────────────────────────────────────────────────────────
 
     @Test
