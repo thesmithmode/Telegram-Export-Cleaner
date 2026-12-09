@@ -233,6 +233,24 @@ class BotAiFlowTest {
     }
 
     @Test
+    void policyDenialExplainsTheRefusalAndKeepsTheVerifiedProfile() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT)))
+                .thenThrow(new AiProviders.Failure(AiProviders.Error.POLICY))
+                .thenReturn("Allowed recap");
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:summary:"));
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("The provider blocked this request"), isNull());
+        assertThat(vault.activeProfile(OWNER)).isPresent();
+
+        awaitAnalysisWorkers();
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:summary:"));
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq("Allowed recap"), isNull());
+    }
+
+    @Test
     void emptyProviderResponseOffersManualRetryButCancelledButtonDoesNotSend() {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT)))

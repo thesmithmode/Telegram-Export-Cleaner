@@ -47,8 +47,16 @@ public class MiniAppAiSettingsController {
 
     public record ExchangeRequest(String initData) { }
     public record ExchangeResponse(String token, long expiresInSeconds) { }
-    public record KeyRequest(String provider, String key) { }
-    public record SaveRequest(String provider, String key, String modelId) { }
+    public record KeyRequest(String provider, String key, String revision) {
+        public KeyRequest(String provider, String key) {
+            this(provider, key, null);
+        }
+    }
+    public record SaveRequest(String provider, String key, String modelId, String revision) {
+        public SaveRequest(String provider, String key, String modelId) {
+            this(provider, key, modelId, null);
+        }
+    }
     public record DeleteRequest(String provider, String revision) { }
     public record ProviderView(String id, String label) { }
     public record ModelView(String id, String inputUsdPerMillion, String outputUsdPerMillion,
@@ -90,9 +98,9 @@ public class MiniAppAiSettingsController {
             throw new InvalidRequest();
         }
         var adapter = supportedAdapter(request.provider());
-        byte[] key = keyBytes(request.provider(), request.key());
-        String catalogKey = catalogKey(token, adapter.id(), key);
+        byte[] key = connectionKey(owner, adapter.id(), request.key(), request.revision());
         try {
+            String catalogKey = catalogKey(token, adapter.id(), request.revision(), key);
             var decision = admission.acquire(owner, adapter.id());
             if (!decision.admitted()) {
                 throw admissionDenied(decision.status());
@@ -117,9 +125,9 @@ public class MiniAppAiSettingsController {
             throw new InvalidRequest();
         }
         var adapter = supportedAdapter(request.provider());
-        byte[] key = keyBytes(request.provider(), request.key());
-        String catalogKey = catalogKey(token, adapter.id(), key);
+        byte[] key = connectionKey(owner, adapter.id(), request.key(), request.revision());
         try {
+            String catalogKey = catalogKey(token, adapter.id(), request.revision(), key);
             List<AiProviders.Model> catalog = modelCatalogs.getIfPresent(catalogKey);
             if (catalog == null) {
                 throw new ExpiredCatalog();
@@ -134,7 +142,11 @@ public class MiniAppAiSettingsController {
                         .orElseThrow(() -> new InvalidModel());
                 adapter.probeRecap(key, selected);
                 // The old credential and active profile are replaced only after the selected model answers.
-                vault.saveProfile(owner, adapter.id(), key, selected);
+                if (request.revision() == null) {
+                    vault.saveProfile(owner, adapter.id(), key, selected);
+                } else if (!vault.updateProfile(owner, adapter.id(), request.revision(), key, selected)) {
+                    throw new CredentialChanged();
+                }
                 modelCatalogs.invalidate(catalogKey);
             }
             return ResponseEntity.ok(Map.of("status", "saved"));
@@ -147,8 +159,7 @@ public class MiniAppAiSettingsController {
     public ResponseEntity<Void> delete(@RequestHeader(value = "X-Mini-App-Session", required = false) String token,
                                        @RequestBody DeleteRequest request) {
         long owner = owner(token);
-        if (request == null || !validProvider(request.provider()) || request.revision() == null
-                || !request.revision().matches("[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")) {
+        if (request == null || !validProvider(request.provider()) || !validRevision(request.revision())) {
             throw new InvalidRequest();
         }
         return vault.delete(owner, request.provider(), request.revision())
@@ -174,6 +185,7 @@ public class MiniAppAiSettingsController {
     ResponseEntity<Map<String, String>> providerFailure(AiProviders.Failure failure) {
         HttpStatus status = switch (failure.error()) {
             case AUTH -> HttpStatus.UNAUTHORIZED;
+            case POLICY -> HttpStatus.FORBIDDEN;
             case QUOTA -> HttpStatus.TOO_MANY_REQUESTS;
             case MODEL, CONTEXT -> HttpStatus.BAD_REQUEST;
             case NETWORK -> HttpStatus.SERVICE_UNAVAILABLE;
@@ -200,6 +212,11 @@ public class MiniAppAiSettingsController {
         return error(HttpStatus.CONFLICT, "catalog_expired");
     }
 
+    @ExceptionHandler(CredentialChanged.class)
+    ResponseEntity<Map<String, String>> credentialChanged() {
+        return error(HttpStatus.CONFLICT, "credential_changed");
+    }
+
     private long owner(String token) {
         return auth.owner(token);
     }
@@ -224,13 +241,17 @@ public class MiniAppAiSettingsController {
         return new Busy(status.name().toLowerCase(java.util.Locale.ROOT));
     }
 
-    private static String catalogKey(String session, String provider, byte[] key) {
+    private static String catalogKey(String session, String provider, String revision, byte[] key) {
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             digest.update(session.getBytes(StandardCharsets.US_ASCII));
             digest.update((byte) 0);
             digest.update(provider.getBytes(StandardCharsets.US_ASCII));
             digest.update((byte) 0);
+            if (revision != null) {
+                digest.update(revision.getBytes(StandardCharsets.US_ASCII));
+                digest.update((byte) 0);
+            }
             return Base64.getUrlEncoder().withoutPadding().encodeToString(digest.digest(key));
         } catch (NoSuchAlgorithmException ex) {
             throw new IllegalStateException("SHA-256 is unavailable", ex);
@@ -243,6 +264,20 @@ public class MiniAppAiSettingsController {
 
     private static boolean validProvider(String id) {
         return id != null && id.matches("[a-z0-9-]{1,32}");
+    }
+
+    private static boolean validRevision(String revision) {
+        return revision != null && revision.matches("[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}");
+    }
+
+    private byte[] connectionKey(long owner, String provider, String value, String revision) {
+        if (revision == null) {
+            return keyBytes(provider, value);
+        }
+        if (!validRevision(revision) || (value != null && !value.isEmpty())) {
+            throw new InvalidRequest();
+        }
+        return vault.openKey(owner, provider, revision).orElseThrow(CredentialChanged::new);
     }
 
     private static byte[] keyBytes(String provider, String value) {
@@ -273,5 +308,6 @@ public class MiniAppAiSettingsController {
     }
     private static final class InvalidModel extends RuntimeException { }
     private static final class InvalidRequest extends RuntimeException { }
+    private static final class CredentialChanged extends RuntimeException { }
     private static final class ExpiredCatalog extends RuntimeException { }
 }

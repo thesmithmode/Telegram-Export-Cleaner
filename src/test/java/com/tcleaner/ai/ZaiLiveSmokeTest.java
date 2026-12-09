@@ -68,7 +68,7 @@ class ZaiLiveSmokeTest {
                 sleeper.pause(delay);
             }
         }
-        // The last real response is still mandatory. Persistent overload must fail the job.
+        // The smoke test logs a warning if the final attempt is still overloaded.
         return generate.get();
     }
 }

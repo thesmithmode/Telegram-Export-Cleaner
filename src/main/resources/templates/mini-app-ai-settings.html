@@ -39,8 +39,10 @@
             border: 1px solid var(--tg-theme-button-color, #2481cc); }
         #modelFilters button:disabled { opacity: .58; cursor: not-allowed; }
         .price { font-size: 13px; }
-        .credential { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
-        .credential button { min-height: 36px; background: transparent; color: var(--tg-theme-destructive-text-color, #c33); }
+        .credential { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+        .credential span { flex: 1 1 100%; overflow-wrap: anywhere; }
+        .credential button { min-height: 36px; }
+        .credential .remove-credential { background: transparent; color: var(--tg-theme-destructive-text-color, #c33); }
         .empty { color: var(--tg-theme-hint-color, #697586); }
         .fallback { text-align: center; padding-top: 18vh; }
     </style>
