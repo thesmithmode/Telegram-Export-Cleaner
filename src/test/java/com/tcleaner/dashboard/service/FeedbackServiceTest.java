@@ -82,6 +82,28 @@ class FeedbackServiceTest {
     }
 
     @Test
+    void moderationUsesTheRecipientsLanguageNotTheSenders() {
+        var sender = user(USER_TG_ID, null, "Alice");
+        sender.setLanguage("ru");
+        var admin = user(ADMIN_TG_ID, "admin", "Admin");
+        admin.setLanguage("es");
+        when(botUsers.findById(USER_TG_ID)).thenReturn(Optional.of(sender));
+        when(botUsers.findById(ADMIN_TG_ID)).thenReturn(Optional.of(admin));
+        when(botMessenger.trySendWithKeyboard(anyLong(), anyString(), any())).thenReturn(true);
+
+        assertThat(service.submit(USER_TG_ID, "fixture")).isEqualTo(FeedbackService.Result.SENT);
+        var text = ArgumentCaptor.forClass(String.class);
+        var keyboard = ArgumentCaptor.forClass(
+                org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup.class);
+        verify(botMessenger).trySendWithKeyboard(eq(ADMIN_TG_ID), text.capture(), keyboard.capture());
+        assertThat(text.getValue()).contains("📨 Comentario", "(sin nombre de usuario)", "fixture");
+        assertThat(keyboard.getValue().getKeyboard().getFirst().getFirst().getText())
+                .isEqualTo("🚫 Bloquear comentarios");
+        assertThat(keyboard.getValue().getKeyboard().getLast().getFirst().getText())
+                .isEqualTo("✅ Permitir comentarios");
+    }
+
+    @Test
     @DisplayName("без username в BotUser → (no username)")
     void fallbackWhenNoUsername() {
         when(botUsers.findById(USER_TG_ID)).thenReturn(Optional.of(user(USER_TG_ID, null, "Alice")));
