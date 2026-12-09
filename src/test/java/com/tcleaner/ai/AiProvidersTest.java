@@ -117,7 +117,7 @@ class AiProvidersTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"401,AUTH", "403,AUTH", "429,QUOTA", "402,QUOTA", "404,MODEL", "503,OVERLOAD", "200,RESPONSE"})
+    @CsvSource({"401,AUTH", "403,AUTH", "429,QUOTA", "402,QUOTA", "404,MODEL", "503,OVERLOAD", "504,TIMEOUT", "502,NETWORK", "400,RESPONSE", "200,RESPONSE"})
     void errorsNeverCarryResponseBodiesOrKeys(int status, AiProviders.Error expected) {
         var providers = new AiProviders(new ObjectMapper(), request -> reply(status, "{\"error\":\"" + FAKE + "\"}"),
                 "", "");
