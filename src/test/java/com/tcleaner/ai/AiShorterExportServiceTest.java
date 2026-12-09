@@ -89,6 +89,32 @@ class AiShorterExportServiceTest {
         assertThat(sources.lookup(42, id).orElseThrow().recoveryId()).isEqualTo(id);
     }
 
+    @Test
+    void lookupRejectsMissingArgumentsAndUnreadableStoredMetadata() {
+        String id = "12345678-1234-1234-1234-123456789abc";
+        assertThat(sources.lookup(0, id)).isEmpty();
+        assertThat(sources.lookup(42, null)).isEmpty();
+
+        byte[] invalidJson = vault.seal("not-json".getBytes(StandardCharsets.UTF_8),
+                "shorter-export:42:" + id);
+        db.update("INSERT INTO ai_export_sources(id, owner, expires_at, metadata) VALUES (?, ?, ?, ?)",
+                id, 42, java.time.Instant.now().getEpochSecond() + 60, invalidJson);
+        assertThatThrownBy(() -> sources.lookup(42, id))
+                .isInstanceOf(AiVault.Unavailable.class);
+    }
+
+    @Test
+    void rejectsNullChatAndInvalidRecoveryIdentifierAndInvalidRecordMetadata() {
+        assertThat(sources.eligible(23, metadata(null, null, null, null,
+                null, null, null, null, null, null, null))).isFalse();
+        assertThat(sources.eligible(23, metadata("@fixture", null, null, null,
+                null, null, null, null, null, null, "bad id"))).isFalse();
+        String id = "12345678-1234-1234-1234-123456789abc";
+        assertThatThrownBy(() -> sources.record(42, id,
+                metadata("@fixture", null, -1, null, null, null, null, null, null, null, null)))
+                .isInstanceOf(AiVault.Unavailable.class);
+    }
+
     private static AiShorterExportService.Metadata metadata(Object chat, Integer topic, Integer limit,
             Integer offset, String preset, String from, String to, String keywords, String excluded,
             Boolean preserve, String recovery) {
