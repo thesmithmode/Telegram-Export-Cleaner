@@ -715,6 +715,7 @@ class TestThreePathCaching:
             for i in range(1, 11)
         ]
         await worker.message_cache.store_messages(CHAT_ID, prefilled)
+        await worker.message_cache.mark_date_range_checked(CHAT_ID, "2025-01-01", "2025-01-10")
 
         # Спец-флаг: если вдруг вызван — тест провалится
         history_calls: list[dict] = []
@@ -773,6 +774,8 @@ class TestThreePathCaching:
         ]
         await worker.message_cache.store_messages(CHAT_ID, part1)
         await worker.message_cache.store_messages(CHAT_ID, part2)
+        await worker.message_cache.mark_date_range_checked(CHAT_ID, "2025-02-01", "2025-02-05")
+        await worker.message_cache.mark_date_range_checked(CHAT_ID, "2025-02-11", "2025-02-15")
 
         # Трекер gap-запросов
         history_calls: list[dict] = []

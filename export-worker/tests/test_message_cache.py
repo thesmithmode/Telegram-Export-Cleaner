@@ -1515,51 +1515,33 @@ class TestDateRanges:
         assert ranges == []
 
     @pytest.mark.asyncio
-    async def test_get_cached_date_ranges_after_store(self, cache):
+    async def test_store_does_not_prove_date_coverage(self, cache):
         msgs = [
             _make_msg(1, date="2025-01-05T10:00:00"),
             _make_msg(2, date="2025-01-06T15:00:00"),
         ]
         await cache.store_messages(123, msgs)
         ranges = await cache.get_cached_date_ranges(123)
-        assert ranges == [["2025-01-05", "2025-01-06"]]
+        assert ranges == []
 
     @pytest.mark.asyncio
     async def test_date_ranges_merge_adjacent(self, cache):
-        await cache.store_messages(123, [
-            _make_msg(1, date="2025-01-05T10:00:00"),
-            _make_msg(2, date="2025-01-06T10:00:00"),
-        ])
-        await cache.store_messages(123, [
-            _make_msg(3, date="2025-01-07T10:00:00"),
-            _make_msg(4, date="2025-01-08T10:00:00"),
-        ])
+        await cache.mark_date_range_checked(123, "2025-01-05", "2025-01-06")
+        await cache.mark_date_range_checked(123, "2025-01-07", "2025-01-08")
         ranges = await cache.get_cached_date_ranges(123)
         assert ranges == [["2025-01-05", "2025-01-08"]]
 
     @pytest.mark.asyncio
     async def test_date_ranges_disjoint(self, cache):
-        await cache.store_messages(123, [
-            _make_msg(1, date="2025-01-01T10:00:00"),
-            _make_msg(2, date="2025-01-03T10:00:00"),
-        ])
-        await cache.store_messages(123, [
-            _make_msg(3, date="2025-01-10T10:00:00"),
-            _make_msg(4, date="2025-01-12T10:00:00"),
-        ])
+        await cache.mark_date_range_checked(123, "2025-01-01", "2025-01-03")
+        await cache.mark_date_range_checked(123, "2025-01-10", "2025-01-12")
         ranges = await cache.get_cached_date_ranges(123)
         assert ranges == [["2025-01-01", "2025-01-03"], ["2025-01-10", "2025-01-12"]]
 
     @pytest.mark.asyncio
     async def test_date_ranges_overlapping(self, cache):
-        await cache.store_messages(123, [
-            _make_msg(1, date="2025-01-01T10:00:00"),
-            _make_msg(2, date="2025-01-08T10:00:00"),
-        ])
-        await cache.store_messages(123, [
-            _make_msg(3, date="2025-01-05T10:00:00"),
-            _make_msg(4, date="2025-01-12T10:00:00"),
-        ])
+        await cache.mark_date_range_checked(123, "2025-01-01", "2025-01-08")
+        await cache.mark_date_range_checked(123, "2025-01-05", "2025-01-12")
         ranges = await cache.get_cached_date_ranges(123)
         assert ranges == [["2025-01-01", "2025-01-12"]]
 
@@ -1572,32 +1554,20 @@ class TestMissingDateRanges:
 
     @pytest.mark.asyncio
     async def test_get_missing_date_ranges_partial(self, cache):
-        await cache.store_messages(123, [
-            _make_msg(1, date="2025-01-01T10:00:00"),
-            _make_msg(2, date="2025-01-08T10:00:00"),
-        ])
+        await cache.mark_date_range_checked(123, "2025-01-01", "2025-01-08")
         missing = await cache.get_missing_date_ranges(123, "2025-01-01", "2025-01-15")
         assert missing == [("2025-01-09", "2025-01-15")]
 
     @pytest.mark.asyncio
     async def test_get_missing_date_ranges_full_cache(self, cache):
-        await cache.store_messages(123, [
-            _make_msg(1, date="2025-01-01T10:00:00"),
-            _make_msg(2, date="2025-01-15T10:00:00"),
-        ])
+        await cache.mark_date_range_checked(123, "2025-01-01", "2025-01-15")
         missing = await cache.get_missing_date_ranges(123, "2025-01-01", "2025-01-15")
         assert missing == []
 
     @pytest.mark.asyncio
     async def test_get_missing_date_ranges_multiple_gaps(self, cache):
-        await cache.store_messages(123, [
-            _make_msg(1, date="2025-01-01T10:00:00"),
-            _make_msg(2, date="2025-01-08T10:00:00"),
-        ])
-        await cache.store_messages(123, [
-            _make_msg(3, date="2025-01-11T10:00:00"),
-            _make_msg(4, date="2025-01-13T10:00:00"),
-        ])
+        await cache.mark_date_range_checked(123, "2025-01-01", "2025-01-08")
+        await cache.mark_date_range_checked(123, "2025-01-11", "2025-01-13")
         missing = await cache.get_missing_date_ranges(123, "2025-01-01", "2025-01-15")
         assert missing == [("2025-01-09", "2025-01-10"), ("2025-01-14", "2025-01-15")]
 
@@ -1614,6 +1584,7 @@ class TestVasyaPetyaKolyaScenario:
             _make_msg(13, date="2025-01-13T10:00:00"),
         ]
         await cache.store_messages(CHAT_A, vasya_msgs)
+        await cache.mark_date_range_checked(CHAT_A, "2025-01-11", "2025-01-13")
 
         # Petya: Jan 1-8
         petya_msgs = [
@@ -1621,6 +1592,7 @@ class TestVasyaPetyaKolyaScenario:
             for i in range(1, 9)
         ]
         await cache.store_messages(CHAT_A, petya_msgs)
+        await cache.mark_date_range_checked(CHAT_A, "2025-01-01", "2025-01-08")
 
         # Verify cached date ranges: [Jan 1-8] and [Jan 11-13]
         date_ranges = await cache.get_cached_date_ranges(CHAT_A)
@@ -1638,6 +1610,8 @@ class TestVasyaPetyaKolyaScenario:
             _make_msg(15, date="2025-01-15T10:00:00"),
         ]
         await cache.store_messages(CHAT_A, kolya_fresh)
+        for start, end in missing:
+            await cache.mark_date_range_checked(CHAT_A, start, end)
 
         # Get cached messages for full range
         cached = await cache.get_messages_by_date(CHAT_A, "2025-01-01", "2025-01-15")
@@ -1697,26 +1671,6 @@ class TestStoreMessagesAtomicity:
         assert date_ranges == []
 
     @pytest.mark.asyncio
-    async def test_failure_after_date_range_rolls_back_everything(
-        self, cache, monkeypatch
-    ):
-        CHAT = 888
-        messages = _make_messages([10, 11, 12])
-
-        async def failing_add_date_range(chat_id, topic_id, new_from, new_to):
-            raise RuntimeError("simulated crash during _add_date_range")
-
-        monkeypatch.setattr(cache, "_add_date_range", failing_add_date_range)
-
-        with pytest.raises(RuntimeError, match="simulated crash"):
-            await cache.store_messages(CHAT, messages)
-
-        # Ничего не должно остаться: ни сообщений, ни id_ranges, ни date_ranges
-        assert await cache.get_messages(CHAT, 0, 1_000_000) == []
-        assert await cache.get_cached_ranges(CHAT) == []
-        assert await cache.get_cached_date_ranges(CHAT) == []
-
-    @pytest.mark.asyncio
     async def test_successful_store_commits_everything_in_one_transaction(
         self, cache
     ):
@@ -1733,8 +1687,8 @@ class TestStoreMessagesAtomicity:
         assert len(await cache.get_messages(CHAT, 1, 3)) == 3
         # ID ranges
         assert await cache.get_cached_ranges(CHAT) == [[1, 3]]
-        # Date ranges
-        assert await cache.get_cached_date_ranges(CHAT) == [["2025-03-01", "2025-03-03"]]
+        # Coverage is explicitly separate from batch storage.
+        assert await cache.get_cached_date_ranges(CHAT) == []
         # Meta populated (LRU tracking)
         async with cache._db.execute(
             "SELECT msg_count, size_bytes FROM chat_meta WHERE chat_id=?", (CHAT,)
@@ -1786,11 +1740,7 @@ class TestMarkDateRangeChecked:
 
     @pytest.mark.asyncio
     async def test_merges_with_existing_date_ranges(self, cache):
-        msgs = [
-            _make_msg(1, date="2025-01-01T10:00:00"),
-            _make_msg(2, date="2025-01-03T10:00:00"),
-        ]
-        await cache.store_messages(123, msgs)
+        await cache.mark_date_range_checked(123, "2025-01-01", "2025-01-03")
 
         # mark смежный диапазон Jan 4-6
         await cache.mark_date_range_checked(123, "2025-01-04", "2025-01-06")
@@ -2414,3 +2364,25 @@ class TestCacheSizePragma:
             row = await cur.fetchone()
         # Negative value = KB; -8192 = 8 MB
         assert row[0] == -8192
+
+
+@pytest.mark.asyncio
+async def test_exact_cache_window_is_inclusive_and_supports_open_edges(cache):
+    from datetime import datetime, timezone
+
+    await cache.store_messages(123, [
+        _make_msg(i, date=f"2025-01-01T{i:02}:00:00") for i in range(1, 5)
+    ])
+    low = datetime(2025, 1, 1, 2, tzinfo=timezone.utc)
+    high = datetime(2025, 1, 1, 3, tzinfo=timezone.utc)
+    for bounds, ids in (
+        ((low, high), [2, 3]),
+        ((None, high), [1, 2, 3]),
+        ((low, None), [2, 3, 4]),
+    ):
+        assert [msg.id async for msg in cache.iter_messages_by_date(
+            123, None, None, exact_bounds=bounds,
+        )] == ids
+    assert await cache.count_messages_by_date(
+        123, "2025-01-01", "2025-01-01", exact_bounds=(low, high),
+    ) == 2

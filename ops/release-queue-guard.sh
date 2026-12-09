@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+# Stop only the old Python worker, and only while Redis cannot grant new claims.
+# Keep Java available for live worker /api/convert calls throughout the drain.
+set -euo pipefail
+
+DRAIN_TIMEOUT_SECONDS=${DRAIN_TIMEOUT_SECONDS:-25}
+[[ "$DRAIN_TIMEOUT_SECONDS" =~ ^([0-9]|[1-5][0-9]|60)$ ]] || {
+  echo "release-queue-guard: drain timeout must be 0..60 seconds" >&2
+  exit 2
+}
+
+log() { printf '%s\n' "release-queue-guard: $*" >&2; }
+
+# Compose sets REDISCLI_AUTH in the live Redis container. Do not fetch, pass or
+# print it. -e and exact reply checks make authentication/ACL errors fail closed.
+redis() {
+  timeout 3s docker exec telegram-export-redis redis-cli -e --raw "$@" 2>/dev/null
+}
+
+snapshot() {
+  local result
+  result=$(redis EVAL_RO '
+local current = string.match(redis.call("INFO", "server"), "run_id:([0-9a-f]+)")
+if not current or current ~= ARGV[1] then return "unknown" end
+for i=1,6 do
+    if redis.call("LLEN", KEYS[i]) > 0 then return "busy" end
+end
+if redis.call("SCARD", KEYS[7]) > 0 then return "busy" end
+-- The six lists and staging set cover normal jobs and a BLMOVE not yet
+-- acknowledged by the worker. Check orphaned send/ownership markers too, with
+-- a strict ceiling: cursor not completed within this cap means unknown.
+if redis.call("DBSIZE") > 8192 then return "unknown" end
+local cursor = "0"
+for i=1,40 do
+    local page = redis.call("SCAN", cursor, "COUNT", 256)
+    for _, key in ipairs(page[2]) do
+        if key:match("^staging:meta:") or key:match("^job:processing:")
+            or key:match("^job:sending:") or key:match("^job:delivery%-started:") then
+            return "busy"
+        end
+    end
+    cursor = page[1]
+    if cursor == "0" then return "idle" end
+end
+return "unknown"
+' 7 telegram_export telegram_export_express telegram_export_subscription \
+    telegram_export_processing telegram_export_express_processing \
+    telegram_export_subscription_processing staging:jobs "$redis_id") || {
+    log "Redis snapshot failed (connection, authentication, ACL, or invalid queue type)"
+    return 1
+  }
+  case "$result" in
+    idle|busy) printf '%s\n' "$result" ;;
+    *) log "Redis state could not be verified within the snapshot bounds"; return 1 ;;
+  esac
+}
+
+# Query succeeded + all three absent is distinct from a Docker daemon error
+# or an incomplete stack. Match exact names from docker-compose.prod.yml.
+if ! containers=$(timeout 3s docker ps -a --no-trunc --format '{{.Names}} {{.ID}}'); then
+  log "cannot inspect the current deployment"
+  exit 1
+fi
+lookup() { awk -v name="$1" '$1 == name {print $2}' <<<"$containers"; }
+
+java=$(lookup telegram-export-java-bot)
+worker=$(lookup telegram-export-worker)
+redis_container=$(lookup telegram-export-redis)
+if [[ -z "$java$worker$redis_container" ]]; then
+  log "no prior application containers; first install needs no drain"
+  exit 0
+fi
+if [[ -z "$java" || -z "$worker" || -z "$redis_container" ]]; then
+  log "incomplete prior stack; refusing rollout without changing services"
+  exit 1
+fi
+
+# The deployed worker has one IPv4 bridge interface. Capture the old address
+# before stopping; after stop, any blocked BLMOVE connection from it must be
+# gone before Redis admits queued producer writes again.
+if ! worker_state=$(timeout 3s docker inspect --format \
+  '{{.State.Status}} {{with index .NetworkSettings.Networks "telegram-cleaner_internal"}}{{.IPAddress}} {{.GlobalIPv6Address}}{{end}}' "$worker"); then
+  log "cannot inspect the previous worker"
+  exit 1
+fi
+read -r status worker_ip worker_ipv6 <<<"$worker_state"
+was_running=0
+case "$status" in
+  running)
+    was_running=1
+    if [[ ! "$worker_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ || -n "$worker_ipv6" ]]; then
+      log "unexpected worker network configuration; refusing rollout"
+      exit 1
+    fi
+    ;;
+  exited) ;;
+  *) log "previous worker is not running or cleanly stopped; refusing rollout"; exit 1 ;;
+esac
+
+if ! info=$(redis INFO server); then
+  log "cannot verify the live Redis server"
+  exit 1
+fi
+redis_id=$(sed -n 's/^run_id:\([0-9a-f]*\)\r\{0,1\}$/\1/p' <<<"$info")
+if [[ ! "$redis_id" =~ ^[0-9a-f]{40}$ ]]; then
+  log "cannot verify the live Redis server identity"
+  exit 1
+fi
+
+deadline=$((SECONDS + DRAIN_TIMEOUT_SECONDS))
+while :; do
+  state=$(snapshot) || exit 1
+  if [[ "$state" == idle ]]; then break; fi
+  if (( SECONDS >= deadline )); then
+    log "queue is busy or requires delivery review; existing services left running"
+    exit 1
+  fi
+  sleep 1
+done
+
+fence=0
+stop_attempted=0
+safe_to_restart=0
+restore_on_error() {
+  local status=$?
+  trap - EXIT
+  if (( fence )); then
+    if [[ $(redis CLIENT UNPAUSE) != OK ]]; then
+      log "could not unpause Redis; the write fence has a 20-second expiry"
+    fi
+  fi
+  if (( status != 0 && stop_attempted && was_running )); then
+    if (( safe_to_restart )); then
+      if ! timeout 5s docker start "$worker" >/dev/null; then
+        log "could not restart the exact previous worker"
+      fi
+    else
+      log "worker stop/ownership could not be verified; refusing to auto-restart or replay work"
+    fi
+  fi
+  exit "$status"
+}
+trap restore_on_error EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 129' HUP
+
+# Redis WRITE mode defers both producers' writes and BLMOVE while allowing
+# EVAL_RO verification. Recheck after the fence in case a producer/claim raced
+# the first probe. A lease is preferable to leaving a stopped Java on SSH loss.
+fence_start=$SECONDS
+if [[ $(redis CLIENT PAUSE 20000 WRITE) != OK ]]; then
+  log "could not acquire the temporary Redis write fence; refusing rollout"
+  exit 1
+fi
+fence=1
+if [[ $(snapshot) != idle ]]; then
+  log "work appeared before the release fence; existing services left running"
+  exit 1
+fi
+
+# Budget stop and post-stop verification inside the 20-second fence. Do not
+# stop if acquisition/verification already consumed most of its safety margin.
+if (( SECONDS - fence_start > 6 )); then
+  log "not enough Redis fence time to stop the worker safely"
+  exit 1
+fi
+stop_attempted=1
+if ! timeout 10s docker stop --time 6 "$worker" >/dev/null; then
+  log "could not confirm worker stopped"
+  exit 1
+fi
+if [[ -n "$worker_ip" ]]; then
+  if ! clients=$(redis CLIENT LIST TYPE NORMAL); then
+    log "could not verify that the previous worker disconnected from Redis"
+    exit 1
+  fi
+  if [[ " $clients" == *" addr=$worker_ip:"* ]]; then
+    log "a previous worker connection is still present; refusing replacement"
+    exit 1
+  fi
+fi
+if [[ $(snapshot) != idle ]] || (( SECONDS - fence_start >= 19 )); then
+  log "could not verify queue ownership after worker stop; refusing rollout"
+  exit 1
+fi
+safe_to_restart=1
+if [[ $(redis CLIENT UNPAUSE) != OK ]]; then
+  log "could not release the Redis write fence immediately; refusing rollout"
+  exit 1
+fi
+fence=0
+log "old worker stopped while queue ownership was empty; Java intake remains available"
+# Stdout is the verified, unchanged container identity for the release's
+# pre-Compose interruption handler; first install leaves it empty.
+if (( was_running )); then printf '%s\n' "$worker"; fi
