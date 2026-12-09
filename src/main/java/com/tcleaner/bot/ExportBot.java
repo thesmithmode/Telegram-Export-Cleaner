@@ -350,7 +350,8 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
     private static boolean isAnalysisConfirmation(Update update) {
         if (update.hasCallbackQuery()) {
             String data = update.getCallbackQuery().getData();
-            return data != null && data.startsWith("ai:summary:");
+            return data != null && (data.startsWith("ai:summary:") || data.startsWith("ai:resume:")
+                    || data.startsWith("ai:retry:") || data.startsWith("ai:smaller:"));
         }
         return update.hasMessage() && update.getMessage().hasText()
                 && update.getMessage().getReplyToMessage() != null
