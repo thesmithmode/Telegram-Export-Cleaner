@@ -47,6 +47,23 @@ class AiAnalysisTest {
     }
 
     @Test
+    void doesNotQuoteACostIfOnlyTheOutputPriceIsKnown() {
+        var model = new AiProviders.Model("fixture", 28_000, null, BigDecimal.ONE);
+        var plan = AiAnalysis.prepare("20261208 fixture".getBytes(StandardCharsets.UTF_8), model, AiAnalysis.SUMMARY);
+        assertThat(plan.price(model)).isNull();
+    }
+
+    @Test
+    void ignoresInvalidNumericTagsEvenInPreparedChunks() {
+        var plan = new AiAnalysis.Prepared(java.util.List.of("20261208 fixture"),
+                java.util.List.of("[L0001] padded\n[L1234567890] too long\n[L2] out of range\n[L1] actual line"),
+                50, 100, 1);
+        String answer = AiAnalysis.run(plan, ignored -> "Actual [L1] [L0001] [L1234567890] [L2]",
+                () -> false, "Sources", "No valid sources");
+        assertThat(answer).contains("[L1] · 20261208").doesNotContain("[L0001]", "[L1234567890]", "[L2]");
+    }
+
+    @Test
     void reportsMissingReferencesWithoutAttributingAnUncitedDate() {
         var withDate = AiAnalysis.prepare("header\n20261208 date".getBytes(StandardCharsets.UTF_8),
                 MODEL, AiAnalysis.SUMMARY);

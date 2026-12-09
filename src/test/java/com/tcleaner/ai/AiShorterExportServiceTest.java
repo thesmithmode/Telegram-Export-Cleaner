@@ -52,6 +52,20 @@ class AiShorterExportServiceTest {
     }
 
     @Test
+    void rejectsOversizeMetadataBeforeItIsStored() {
+        String oversize = "x".repeat(4097);
+        String id = "12345678-1234-1234-1234-123456789abc";
+        for (var invalid : java.util.List.of(
+                metadata("@fixture", null, null, null, null, oversize, null, null, null, null, null),
+                metadata("@fixture", null, null, null, null, null, oversize, null, null, null, null),
+                metadata("@fixture", null, null, null, null, null, null, null, oversize, null, null))) {
+            assertThat(sources.eligible(23, invalid)).isFalse();
+            assertThatThrownBy(() -> sources.record(23, id, invalid)).isInstanceOf(AiVault.Unavailable.class);
+        }
+        assertThat(sources.lookup(23, id)).isEmpty();
+    }
+
+    @Test
     void acceptsValidNumericChatAndInclusiveMetadataLimits() {
         var boundary = metadata(123456789L, 1, 0, 0, "30d", "f".repeat(4096), "t".repeat(4096),
                 "k".repeat(4096), "e".repeat(4096), true, "R".repeat(64));
