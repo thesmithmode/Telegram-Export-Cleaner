@@ -70,9 +70,10 @@ class MiniAppSettingsAuthTest {
         assertThatThrownBy(() -> auth.exchange(null)).isInstanceOf(MiniAppSettingsAuth.Unauthorized.class);
         assertThatThrownBy(() -> auth.exchange("x".repeat(4097)))
                 .isInstanceOf(MiniAppSettingsAuth.Unauthorized.class);
+        verify(verifier, never()).verify(org.mockito.ArgumentMatchers.any(TelegramMiniAppLoginData.class));
         assertThatThrownBy(() -> auth.exchange("not-init-data"))
                 .isInstanceOf(MiniAppSettingsAuth.Unauthorized.class);
-        verify(verifier, never()).verify(org.mockito.ArgumentMatchers.any(TelegramMiniAppLoginData.class));
+        verify(verifier).verify(org.mockito.ArgumentMatchers.any(TelegramMiniAppLoginData.class));
 
         doThrow(new IllegalArgumentException("invalid signature"))
                 .when(verifier).verify(org.mockito.ArgumentMatchers.any(TelegramMiniAppLoginData.class));
