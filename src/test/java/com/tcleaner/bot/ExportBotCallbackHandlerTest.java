@@ -164,6 +164,27 @@ class ExportBotCallbackHandlerTest {
         verify(messengerMock).editMessage(eq(owner), eq(10), eq(i18n.msg(lang, "bot.start.choose_language")), any());
     }
 
+    @Test
+    void selectingLanguageNeverChangesTheCommandMenuOfAnotherChat() {
+        CallbackQuery callback = makeCallback(9L, ExportBot.CB_LANG_PREFIX + "de");
+        ((Message) callback.getMessage()).setChat(Chat.builder().id(88L).type("private").build());
+        handler.handleCallbackSafe(callback);
+
+        verify(userUpserterMock).setLanguage(9L, "de");
+        verify(messengerMock, never()).setChatCommands(anyLong(), any());
+    }
+
+    @Test
+    void openingStartNeverChangesTheCommandMenuOfAnotherChat() {
+        when(userUpserterMock.getLanguage(9L)).thenReturn(Optional.of("de"));
+        var i18n = new BotI18n(newTestMessageSource());
+        var commands = new ExportBotCommandHandler(jobProducerMock, messengerMock, i18n,
+                new BotKeyboards(i18n), sessionRegistry, userUpserterMock, new QueueDisplayBuilder(i18n));
+        commands.handleMessageText(88L, 9L, "/start", BotWorkAdmission.IMMEDIATE);
+        verify(messengerMock, never()).setChatCommands(anyLong(), any());
+        verify(messengerMock).sendWithKeyboard(eq(88L), eq(i18n.msg(BotLanguage.DE, "bot.start.help")), any());
+    }
+
     private static ReloadableResourceBundleMessageSource newTestMessageSource() {
         ReloadableResourceBundleMessageSource src = new ReloadableResourceBundleMessageSource();
         src.setBasename("classpath:bot_messages");
