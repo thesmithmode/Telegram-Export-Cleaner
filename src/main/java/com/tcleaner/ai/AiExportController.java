@@ -13,6 +13,7 @@ import java.util.Map;
 
 @RestController
 public class AiExportController {
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(AiExportController.class);
     private final AiVault vault;
 
     private final BotI18n i18n;
@@ -35,9 +36,9 @@ public class AiExportController {
     public record OfferRequest(long owner, int messageId, long bytes, Object chatId, Integer topicId,
                                Integer limit, Integer offsetId, String periodPreset, String fromDate,
                                String toDate, String keywords, String excludeKeywords,
-                               Boolean preserveLinks, String recoveryId) {
+                               Boolean preserveLinks, String recoveryId, String taskId) {
         public OfferRequest(long owner, int messageId, long bytes) {
-            this(owner, messageId, bytes, null, null, null, null, null, null, null, null, null, null, null);
+            this(owner, messageId, bytes, null, null, null, null, null, null, null, null, null, null, null, null);
         }
     }
 
@@ -65,6 +66,9 @@ public class AiExportController {
             String offerId = vault.offer(owner, request.messageId(), (int) request.bytes());
             if (request.chatId() != null) {
                 shorterExports.record(owner, offerId, metadata);
+            }
+            if (request.taskId() != null && request.taskId().matches("export_[a-f0-9]{16}")) {
+                LOG.info("Recap offer exportTask={} snapshot={} bytes={}", request.taskId(), offerId, request.bytes());
             }
             String callback = "ai:offer:" + offerId;
             return ResponseEntity.ok(Map.of("callback", callback, "label", i18n.msg(language, "bot.ai.analyze"),
