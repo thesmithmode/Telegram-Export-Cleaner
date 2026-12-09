@@ -55,6 +55,24 @@ class AiValidationAdmissionTest {
         verify(redis, times(1)).execute(any(RedisScript.class), anyList(), any(Object[].class));
     }
 
+    @Test
+    void invalidAccountsAndProvidersFailClosedBeforeRedis() {
+        assertThat(admission.acquire(0L, "openai").status()).isEqualTo(AiValidationAdmission.Status.UNAVAILABLE);
+        assertThat(admission.acquire(-1L, "openai").status()).isEqualTo(AiValidationAdmission.Status.UNAVAILABLE);
+        assertThat(admission.acquire(42L, null).status()).isEqualTo(AiValidationAdmission.Status.UNAVAILABLE);
+        assertThat(admission.acquire(42L, "UpperCase").status()).isEqualTo(AiValidationAdmission.Status.UNAVAILABLE);
+        assertThat(admission.acquire(42L, "provider-that-is-far-too-long-to-be-valid-for-the-admission-key")
+                .status()).isEqualTo(AiValidationAdmission.Status.UNAVAILABLE);
+        verify(redis, times(0)).execute(any(RedisScript.class), anyList(), any(Object[].class));
+    }
+
+    @Test
+    void nullAndUnknownScriptResultsFailClosed() {
+        assertThat(admission.acquire(42L, "openai").status()).isEqualTo(AiValidationAdmission.Status.UNAVAILABLE);
+        stubResult(99L);
+        assertThat(admission.acquire(42L, "openai").status()).isEqualTo(AiValidationAdmission.Status.UNAVAILABLE);
+    }
+
     private void assertStatus(long scriptResult, AiValidationAdmission.Status expected) {
         stubResult(scriptResult);
         assertThat(admission.acquire(42L, "openai").status()).isEqualTo(expected);
