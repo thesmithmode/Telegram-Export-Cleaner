@@ -108,7 +108,9 @@ public class AiVault {
             throw new Unavailable();
         }
         int credentials = rewrapCredentials();
-        int snapshots = rewrapSnapshots() + rewrapShorterSources();
+        int snapshots = rewrapSnapshots()
+                + rewrapTransient("ai_export_sources", "metadata", "shorter-export")
+                + rewrapTransient("ai_recap_recovery", "instruction", "recap");
         return new RotationResult(credentials, snapshots);
     }
 
@@ -170,18 +172,18 @@ public class AiVault {
         return changed;
     }
 
-    private int rewrapShorterSources() {
-        List<StoredCipher> rows = db.query("SELECT id, owner, metadata FROM ai_export_sources ORDER BY id",
+    private int rewrapTransient(String table, String column, String purpose) {
+        List<StoredCipher> rows = db.query("SELECT id, owner, " + column + " FROM " + table + " ORDER BY id",
                 (rs, row) -> new StoredCipher(rs.getLong(2), rs.getString(1), null, rs.getBytes(3)));
         int changed = 0;
         for (StoredCipher row : rows) {
             try {
-                String binding = "shorter-export:" + row.owner() + ":" + row.provider();
+                String binding = purpose + ":" + row.owner() + ":" + row.provider();
                 byte[] replacement = rewrap(row.sealed(), binding);
                 if (replacement != null) {
                     try {
-                        int updated = db.update("UPDATE ai_export_sources SET metadata = ? "
-                                        + "WHERE id = ? AND owner = ? AND metadata = ?",
+                        int updated = db.update("UPDATE " + table + " SET " + column + " = ? "
+                                        + "WHERE id = ? AND owner = ? AND " + column + " = ?",
                                 replacement, row.provider(), row.owner(), row.sealed());
                         if (updated != 1) {
                             throw new Unavailable();

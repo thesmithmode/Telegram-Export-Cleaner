@@ -173,6 +173,30 @@ class BotAiFlowTest {
     }
 
     @Test
+    void canRetryTheSameExportWithAnotherModelWithoutChangingDefault() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var alternate = new AiProviders.Model("alternate-fixture", 32_000, null, null);
+        when(adapter.listTextModels(any())).thenReturn(List.of(alternate));
+        when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT)))
+                .thenThrow(new AiProviders.Failure(AiProviders.Error.CONTEXT));
+        when(adapter.generateRecap(any(), eq(alternate), anyString(), eq(EXPORT))).thenReturn("Alternate result");
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:custom:"));
+        assertThat(flow.message(message(OWNER, "Same fixture question"))).isTrue();
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("This export does not fit"), any(InlineKeyboardMarkup.class));
+        callback(OWNER, lastButton("ai:otherkey:"));
+        callback(OWNER, lastButton("ai:pickprofile:"));
+        callback(OWNER, lastButton("ai:oncemodels:"));
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq(i18n.msg(com.tcleaner.core.BotLanguage.EN, "bot.ai.models")), any(InlineKeyboardMarkup.class));
+        callback(OWNER, lastButton("ai:oncemodel:"));
+        callback(OWNER, lastButton("ai:resume:"));
+        verify(messenger, timeout(2000)).sendSensitive(OWNER, "Alternate result", null);
+        verify(adapter).generateRecap(any(), eq(alternate), eq("Same fixture question"), eq(EXPORT));
+        assertThat(vault.activeProfile(OWNER).orElseThrow().modelId()).isEqualTo(MODEL.id());
+    }
+
+    @Test
     void failedCustomReplyDeliveryKeepsTheOriginalChoiceCardUsable() {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         when(messenger.askSensitiveReply(eq(OWNER), anyString())).thenReturn(0, 99);
@@ -1727,6 +1751,13 @@ class BotAiFlowTest {
                 .filter(key -> key.provider().equals(provider))
                 .map(AiVault.Credential::revision).findFirst().orElseThrow();
         return "ai:replace:" + provider + ":" + revision;
+    }
+
+    private InlineKeyboardMarkup lastMarkup() {
+        return org.mockito.Mockito.mockingDetails(messenger).getInvocations().stream()
+                .filter(call -> call.getMethod().getName().equals("sendSensitive"))
+                .map(call -> (InlineKeyboardMarkup) call.getArgument(2))
+                .filter(java.util.Objects::nonNull).reduce((a, b) -> b).orElseThrow();
     }
 
     private String lastButton(String prefix) {

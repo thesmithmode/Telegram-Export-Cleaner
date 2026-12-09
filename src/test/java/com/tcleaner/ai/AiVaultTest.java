@@ -155,6 +155,23 @@ class AiVaultTest {
     }
 
     @Test
+    void shorterExportSourceIsOwnerScopedAndSurvivesRotation() {
+        var sources = new AiShorterExportService(db, new ObjectMapper(), vault);
+        var id = vault.offer(42, 17, 100);
+        var source = new AiShorterExportService.Metadata("@fixture_channel", 5, 0, 0, "7d",
+                "2026-01-01T00:00:00Z", "2026-01-08T00:00:00Z", "fixture", "exclude", true, null);
+        sources.record(42, id, source);
+        assertThat(sources.lookup(41, id)).isEmpty();
+        assertThat(sources.lookup(42, id).orElseThrow().topicId()).isEqualTo(5);
+        var next = key();
+        var rotated = new AiVault(db, next, master);
+        assertThat(rotated.rewrapStoredData().snapshotsRewrapped()).isEqualTo(1);
+        var after = new AiShorterExportService(db, new ObjectMapper(), new AiVault(db, next, ""));
+        assertThat(after.lookup(42, id).orElseThrow().keywords()).isEqualTo("fixture");
+        assertThat(after.lookup(42, id).orElseThrow().preserveLinks()).isTrue();
+    }
+
+    @Test
     void legacyProfilesRetainCatalogOutputLimit() {
         vault.save(43, "openai", FIXTURE, true);
         db.update("""
