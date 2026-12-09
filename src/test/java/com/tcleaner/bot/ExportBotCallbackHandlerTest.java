@@ -126,6 +126,65 @@ class ExportBotCallbackHandlerTest {
                 markup.getKeyboard().getFirst().getFirst().getText().equals("🔗 Встроенные ссылки: выкл.")));
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(BotLanguage.class)
+    void selectingAFlagControlsLaterFeedbackSettingsAndButtons(BotLanguage lang) {
+        long owner = 42L;
+        var repo = mock(com.tcleaner.dashboard.repository.BotUserRepository.class);
+        var stored = new java.util.concurrent.atomic.AtomicReference<com.tcleaner.dashboard.domain.BotUser>();
+        when(repo.findById(owner)).thenAnswer(invocation -> Optional.ofNullable(stored.get()));
+        when(repo.save(any())).thenAnswer(invocation -> {
+            com.tcleaner.dashboard.domain.BotUser user = invocation.getArgument(0);
+            stored.set(user);
+            return user;
+        });
+        var users = new BotUserUpserter(repo);
+        var i18n = new BotI18n(newTestMessageSource());
+        var keyboards = new BotKeyboards(i18n);
+        var commands = new ExportBotCommandHandler(
+                jobProducerMock, messengerMock, i18n, keyboards, sessionRegistry, users, new QueueDisplayBuilder(i18n));
+        var callbacks = new ExportBotCallbackHandler(jobProducerMock, messengerMock, i18n,
+                keyboards, sessionRegistry, users, subscriptionServiceMock, commands, feedbackServiceMock);
+
+        callbacks.handleCallbackSafe(makeCallback(owner, ExportBot.CB_LANG_PREFIX + lang.getCode()));
+        users.upsert(owner, "example", "Example", java.time.Instant.now());
+        // Build a fresh resolver for the next update rather than remembering the flag in the handler.
+        assertEquals(lang, new BotUserUpserter(repo).resolveLanguage(owner));
+        commands.handleMessageText(owner, owner, "/feedback", BotWorkAdmission.IMMEDIATE);
+        commands.handleMessageText(owner, owner, "/settings", BotWorkAdmission.IMMEDIATE);
+        callbacks.handleCallbackSafe(makeCallback(owner, ExportBot.CB_SETTINGS_LANGUAGE));
+
+        verify(messengerMock).send(owner, i18n.msg(lang, "bot.feedback.usage"));
+        verify(messengerMock).setChatCommands(eq(owner), argThat(items ->
+                items.stream().anyMatch(cmd -> "/feedback".equals(cmd.getCommand())
+                        && cmd.getDescription().equals(i18n.msg(lang, "bot.command.feedback")))));
+        verify(messengerMock).sendWithKeyboard(eq(owner), eq(i18n.msg(lang, "bot.settings.title")), argThat(markup ->
+                markup.getKeyboard().stream().flatMap(java.util.Collection::stream)
+                        .anyMatch(button -> button.getText().equals(i18n.msg(lang, "bot.settings.change_language")))));
+        verify(messengerMock).editMessage(eq(owner), eq(10), eq(i18n.msg(lang, "bot.start.choose_language")), any());
+    }
+
+    @Test
+    void selectingLanguageNeverChangesTheCommandMenuOfAnotherChat() {
+        CallbackQuery callback = makeCallback(9L, ExportBot.CB_LANG_PREFIX + "de");
+        ((Message) callback.getMessage()).setChat(Chat.builder().id(88L).type("private").build());
+        handler.handleCallbackSafe(callback);
+
+        verify(userUpserterMock).setLanguage(9L, "de");
+        verify(messengerMock, never()).setChatCommands(anyLong(), any());
+    }
+
+    @Test
+    void openingStartNeverChangesTheCommandMenuOfAnotherChat() {
+        when(userUpserterMock.getLanguage(9L)).thenReturn(Optional.of("de"));
+        var i18n = new BotI18n(newTestMessageSource());
+        var commands = new ExportBotCommandHandler(jobProducerMock, messengerMock, i18n,
+                new BotKeyboards(i18n), sessionRegistry, userUpserterMock, new QueueDisplayBuilder(i18n));
+        commands.handleMessageText(88L, 9L, "/start", BotWorkAdmission.IMMEDIATE);
+        verify(messengerMock, never()).setChatCommands(anyLong(), any());
+        verify(messengerMock).sendWithKeyboard(eq(88L), eq(i18n.msg(BotLanguage.DE, "bot.start.help")), any());
+    }
+
     private static ReloadableResourceBundleMessageSource newTestMessageSource() {
         ReloadableResourceBundleMessageSource src = new ReloadableResourceBundleMessageSource();
         src.setBasename("classpath:bot_messages");

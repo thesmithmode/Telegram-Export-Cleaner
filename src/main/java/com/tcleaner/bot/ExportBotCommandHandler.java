@@ -218,6 +218,9 @@ public class ExportBotCommandHandler {
                     keyboards.languageChoiceKeyboard());
             return;
         }
+        if (chatId == userId) {
+            messenger.setChatCommands(chatId, i18n.commands(stored));
+        }
         messenger.sendWithKeyboard(chatId,
                 i18n.msg(stored, "bot.start.help"),
                 keyboards.mainMenuKeyboard(stored));

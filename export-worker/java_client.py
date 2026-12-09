@@ -14,6 +14,7 @@ from typing import Optional, Union, AsyncIterator, Callable, Awaitable
 
 import httpx
 
+from worker_i18n import msg
 from config import settings
 from models import ExportedMessage, SendResponsePayload
 from linked_workspace import current_linked_workspace
@@ -100,7 +101,8 @@ class JavaBotClient:
         if payload.status == "failed":
             if payload.error and payload.user_chat_id and self.bot_token:
                 await self.notify_user_failure(
-                    payload.user_chat_id, payload.task_id, payload.error, payload.error_code
+                    payload.user_chat_id, payload.task_id, payload.error, payload.error_code,
+                    **({"language": payload.language} if payload.language else {}),
                 )
             return True
 
@@ -125,6 +127,7 @@ class JavaBotClient:
                     payload.task_id,
                     payload.from_date,
                     payload.to_date,
+                    **({"language": payload.language} if payload.language else {}),
                 )
             return True
 
@@ -164,7 +167,8 @@ class JavaBotClient:
             logger.error(f"❌ Java API processing failed for task {payload.task_id}")
             if payload.user_chat_id and self.bot_token:
                 await self.notify_user_failure(
-                    payload.user_chat_id, payload.task_id, "Processing service unavailable"
+                    payload.user_chat_id, payload.task_id, "Processing service unavailable", "UNAVAILABLE",
+                    **({"language": payload.language} if payload.language else {}),
                 )
             return False
 
@@ -183,6 +187,7 @@ class JavaBotClient:
                         payload.task_id,
                         payload.from_date,
                         payload.to_date,
+                        **({"language": payload.language} if payload.language else {}),
                     )
                 return True
 
@@ -200,7 +205,8 @@ class JavaBotClient:
                 if not sent:
                     await self.notify_user_failure(
                         payload.user_chat_id, payload.task_id,
-                        "Не удалось отправить файл. Попробуйте снова."
+                        "Не удалось отправить файл. Попробуйте снова.", "UPLOAD_FAILED",
+                        **({"language": payload.language} if payload.language else {}),
                     )
                     return False
 
@@ -254,7 +260,8 @@ class JavaBotClient:
                     if not sent:
                         await self.notify_user_failure(
                             payload.user_chat_id, payload.task_id,
-                            "Не удалось отправить файл. Попробуйте снова."
+                            "Не удалось отправить файл. Попробуйте снова.", "UPLOAD_FAILED",
+                            **({"language": payload.language} if payload.language else {}),
                         )
                         return False, artifact_size
                 logger.info(
@@ -299,6 +306,7 @@ class JavaBotClient:
                     payload.task_id,
                     payload.from_date,
                     payload.to_date,
+                    **({"language": payload.language} if payload.language else {}),
                 )
             return True, 0
 
@@ -324,6 +332,7 @@ class JavaBotClient:
                         payload.task_id,
                         payload.from_date,
                         payload.to_date,
+                        **({"language": payload.language} if payload.language else {}),
                     )
                 return True, 0
 
@@ -346,7 +355,8 @@ class JavaBotClient:
                 if not sent:
                     await self.notify_user_failure(
                         payload.user_chat_id, payload.task_id,
-                        "Не удалось отправить файл. Попробуйте снова."
+                        "Не удалось отправить файл. Попробуйте снова.", "UPLOAD_FAILED",
+                        **({"language": payload.language} if payload.language else {}),
                     )
                     return False, bytes_count
             if artifact_eligible:
@@ -894,17 +904,20 @@ class JavaBotClient:
             and payload.subscription_id is None
             and owner is not None and owner > 0 and owner == payload.user_chat_id
         )
-        labels = {"24h": "24 часа", "3d": "3 дня", "7d": "7 дней", "30d": "30 дней"}
+        labels = {"24h": "hours24", "3d": "days3", "7d": "days7", "30d": "days30"}
+        language = getattr(payload, "language", None)
         caption = None
         if getattr(payload, "period_preset", None):
-            caption = f"Экспорт за {labels[payload.period_preset]}"
+            caption = msg(language, "period", msg(language, labels[payload.period_preset]))
             if payload.from_date and payload.to_date:
                 caption += f" ({payload.from_date[:10]} — {payload.to_date[:10]} UTC)"
             if payload.complete_history:
-                caption += ". В файл вошла вся доступная история."
+                caption += ". " + msg(language, "whole")
         options = {"preserve_links": True} if preserve_links else {}
         if caption:
             options["export_caption"] = caption
+        if language:
+            options["language"] = language
         if not ai_requested:
             return await self._send_file_path_to_user(
                 payload.user_chat_id, payload.task_id, file_path, filename=filename,
@@ -953,7 +966,8 @@ class JavaBotClient:
             logger.warning("Optional AI analysis offer was not attached")
 
     async def _send_file_path_to_user(
-        self, chat_id, task_id, file_path, filename, sent_messages=None, preserve_links=False, export_caption=None
+        self, chat_id, task_id, file_path, filename, sent_messages=None, preserve_links=False,
+        export_caption=None, language=None,
     ) -> bool:
         file_size = os.path.getsize(file_path)
         capture = {"sent_messages": sent_messages} if sent_messages is not None else {}
@@ -961,7 +975,7 @@ class JavaBotClient:
         if file_size <= TELEGRAM_MAX_FILE_SIZE_BYTES:
             with open(file_path, "rb") as f:
                 return await self._send_single_file(
-                    chat_id, task_id, f, filename, export_caption or "✅ Экспорт завершен", **capture
+                    chat_id, task_id, f, filename, export_caption or msg(language, "complete"), **capture
                 )
 
         if preserve_links and not self._has_free_disk_for_write(
@@ -976,8 +990,10 @@ class JavaBotClient:
                 part_no += 1
                 try:
                     with open(part_path, "rb") as f:
+                        label = msg(language, "part", part_no)
+                        part_caption = f"{export_caption} · {label}" if export_caption else f"✅ {label}"
                         success = await self._send_single_file(
-                            chat_id, task_id, f, f"part{part_no}_{filename}", (f"{export_caption} · Часть {part_no}" if export_caption else f"✅ Часть {part_no}"), **capture
+                            chat_id, task_id, f, f"part{part_no}_{filename}", part_caption, **capture
                         )
                     if not success:
                         return False
@@ -1147,12 +1163,21 @@ class JavaBotClient:
             logger.debug("Java API connectivity check failed: %s", e)
             return False
 
-    async def notify_user_failure(self, chat_id, task_id, error, error_code=None):
+    async def notify_user_failure(self, chat_id, task_id, error, error_code=None, language=None):
         url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
-        if error_code == "PRIVATE_CHAT_FORBIDDEN":
-            text = "⛔ Экспорт приватных чатов, личных диалогов и приватных каналов недоступен"
-        else:
-            text = f"❌ Export failed (task {task_id})\n\nReason: {error}"
+        # Provider details are diagnostic data, often untranslated or sensitive.
+        # Map the known codes to localized public explanations instead of echoing the failure.
+        key = {
+            "PRIVATE_CHAT_FORBIDDEN": "private", "CHANNEL_PRIVATE": "private",
+            "PUBLIC_CHAT_REQUIRED": "private", "CHAT_PRIVATE": "private",
+            "UNAVAILABLE": "unavailable", "SESSION_INVALID": "unavailable",
+            "UPLOAD_FAILED": "upload_failed", "TIMEOUT": "timeout",
+            "RATE_LIMIT": "rate_limit", "FLOOD_RESTRICTED": "rate_limit",
+            "USERNAME_NOT_FOUND": "not_found",
+            "ADMIN_REQUIRED": "forbidden", "CHAT_ADMIN_REQUIRED": "forbidden",
+            "CHAT_NOT_ACCESSIBLE": "forbidden",
+        }.get(error_code, "failure")
+        text = msg(language, key, task_id)
         try:
             await self._http_client.post(
                 url, data={"chat_id": chat_id, "text": text}, timeout=self._tg_timeout
@@ -1161,16 +1186,13 @@ class JavaBotClient:
             logger.warning(f"Failed to notify user {chat_id} about failure: {_safe_err(e)}")
 
     async def notify_subscription_empty(
-        self, chat_id: int, chat_label: str, from_date: Optional[str], to_date: Optional[str]
+        self, chat_id: int, chat_label: str, from_date: Optional[str], to_date: Optional[str], language=None,
     ) -> None:
         """Уведомить пользователя об итерации подписки без новых сообщений."""
         url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
         from_str = self._format_date_human(from_date)
         to_str = self._format_date_human(to_date)
-        text = (
-            f"ℹ️ Итерация подписки по чату {chat_label} выполнена. "
-            f"Новых сообщений в окне {from_str} → {to_str} нет."
-        )
+        text = msg(language, "subscription_empty", chat_label, from_str, to_str)
         try:
             response = await self._http_client.post(
                 url, data={"chat_id": chat_id, "text": text}, timeout=self._tg_timeout
@@ -1196,21 +1218,10 @@ class JavaBotClient:
                 continue
         return date_str
 
-    async def notify_empty_export(self, chat_id, task_id, from_date, to_date):
+    async def notify_empty_export(self, chat_id, task_id, from_date, to_date, language=None):
         url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
-        period = self._format_period(from_date, to_date)
-        if period:
-            text = (
-                f"ℹ️ За {period} в чате не найдено ни одного сообщения.\n"
-                f"Попробуйте расширить диапазон дат или выбрать другой чат."
-            )
-        else:
-            # Экспорт без date-фильтра: префикс «За выбранный период» звучит
-            # коряво — убираем его, сообщение короче и честнее.
-            text = (
-                "ℹ️ В чате не найдено ни одного сообщения.\n"
-                "Возможно, стоит выбрать другой чат."
-            )
+        period = self._format_period(from_date, to_date, language)
+        text = msg(language, "empty_with_dates", period) if period else msg(language, "empty")
         try:
             await self._http_client.post(
                 url, data={"chat_id": chat_id, "text": text}, timeout=self._tg_timeout
@@ -1219,28 +1230,29 @@ class JavaBotClient:
             logger.warning(f"Failed to notify user {chat_id} about empty export: {_safe_err(e)}")
 
     @staticmethod
-    def _format_period(from_date: Optional[str], to_date: Optional[str]) -> Optional[str]:
+    def _format_period(from_date: Optional[str], to_date: Optional[str], language=None) -> Optional[str]:
         # NOTE: _format_date_human существует рядом и тоже форматирует даты, но с
         # точностью до HH:MM UTC. Здесь намеренно используется [:10] (только дата)
         # для компактного текста "За период X — Y". Объединять не стоит: контракты разные.
         if from_date and to_date:
-            return f"период {from_date[:10]} — {to_date[:10]}"
+            return msg(language, "period_between", from_date[:10], to_date[:10])
         if from_date:
-            return f"период с {from_date[:10]}"
+            return msg(language, "period_from", from_date[:10])
         if to_date:
-            return f"период до {to_date[:10]}"
+            return msg(language, "period_to", to_date[:10])
         return None
 
     def create_progress_tracker(self, user_chat_id: int, task_id: str,
                                 topic_name: Optional[str] = None,
                                 progress_message_id: Optional[int] = None,
                                 cancel_button_text: Optional[str] = None,
-                                cancelled_fn: Optional[Callable[[], Awaitable[bool]]] = None):
+                                cancelled_fn: Optional[Callable[[], Awaitable[bool]]] = None,
+                                language=None):
         return ProgressTracker(
             self, user_chat_id, task_id, topic_name=topic_name,
             progress_message_id=progress_message_id,
             cancel_button_text=cancel_button_text,
-            cancelled_fn=cancelled_fn,
+            cancelled_fn=cancelled_fn, language=language,
         )
 
     @staticmethod
@@ -1263,15 +1275,11 @@ class JavaBotClient:
         task_id: str = "",
         cancel_button_text: Optional[str] = None,
         bot_user_id: Optional[int] = None,
+        language=None,
     ) -> None:
         if task_id and bot_user_id is not None:
             if not self.bot_token:
                 return
-            text = (
-                "⏳ Ваш экспорт начался..."
-                if position == 0
-                else f"🕐 Вы в очереди: позиция {position}/{total}. Ожидайте..."
-            )
             data = {
                 "taskId": task_id,
                 "userId": bot_user_id,
@@ -1298,9 +1306,9 @@ class JavaBotClient:
             return
 
         if position == 0:
-            text = "⏳ Ваш экспорт начался..."
+            text = msg(language, "queue_started")
         else:
-            text = f"🕐 Вы в очереди: позиция {position}/{total}. Ожидайте..."
+            text = msg(language, "queued", position, total)
 
         try:
             url = f"https://api.telegram.org/bot{self.bot_token}/editMessageText"
@@ -1341,24 +1349,25 @@ class JavaBotClient:
         eta_text: Optional[str] = None,
         topic_name: Optional[str] = None,
         cancel_button_text: Optional[str] = None,
+        language=None,
     ):
         if counting:
-            text = "🔢 Определяю количество сообщений..."
+            text = msg(language, "counting")
         elif total is not None:
             # total может быть 0 (Telegram ещё не посчитал) — показываем 0% вместо спиннера.
             # "N из M" вместо "N/M" чтобы Telegram не превращал в ссылку на телефон.
             display_count = min(message_count, total) if total > 0 else message_count
             pct = min(message_count * 100 // total, 100) if total > 0 else 0
             bar = self._build_progress_bar(pct)
-            text = f"📊 {bar} {pct}% ({display_count} из {total})"
+            text = msg(language, "progress", bar, pct, display_count, total)
             if eta_text:
                 text += f"   ~{eta_text}"
         elif started:
-            text = "⏳ Экспорт начался..."
+            text = msg(language, "started")
         else:
-            text = f"📊 Экспортировано {message_count}..."
+            text = msg(language, "read", message_count)
         if topic_name:
-            text += f"\nТопик: {topic_name}"
+            text += "\n" + msg(language, "topic", topic_name)
 
         keyboard = self._cancel_keyboard(task_id, cancel_button_text)
         try:
@@ -1405,30 +1414,31 @@ _PROGRESS_MIN_INTERVAL_SEC = 3.0  # hard anti-spam: never faster than this betwe
 _ETA_MIN_ELAPSED_SEC = 5.0        # skip ETA while rate estimate is still noisy
 _ETA_MIN_FRESH_COUNT = 100        # same: require some headcount before trusting rate
 
-def _format_eta(seconds: float) -> Optional[str]:
+def _format_eta(seconds: float, language=None) -> Optional[str]:
     if seconds <= 0:
         return None
     sec = int(seconds)
     if sec < 60:
-        return f"{sec} сек"
+        return msg(language, "seconds", sec)
     if sec < 3600:
-        return f"{sec // 60} мин"
+        return msg(language, "minutes", sec // 60)
     hours = sec // 3600
     mins = (sec % 3600) // 60
-    return f"{hours} ч {mins} мин" if mins else f"{hours} ч"
+    return msg(language, "hours_minutes", hours, mins) if mins else msg(language, "hours", hours)
 
 class ProgressTracker:
 
     def __init__(self, client, user_chat_id, task_id, topic_name: Optional[str] = None,
                  progress_message_id: Optional[int] = None,
                  cancel_button_text: Optional[str] = None,
-                 cancelled_fn: Optional[Callable[[], Awaitable[bool]]] = None):
+                 cancelled_fn: Optional[Callable[[], Awaitable[bool]]] = None, language=None):
         self._client = client
         self._user_chat_id = user_chat_id
         self._task_id = task_id
         self._topic_name = topic_name
         self._message_id: Optional[int] = progress_message_id
         self._cancel_button_text = cancel_button_text
+        self._language = language
         self._cancelled_fn = cancelled_fn
         self._total: Optional[int] = None
         self._last_reported_pct = 0
@@ -1443,6 +1453,8 @@ class ProgressTracker:
         # message or restore its inline button while the worker is stopping.
         if self._cancelled_fn and await self._cancelled_fn():
             return self._message_id
+        if self._language:
+            kwargs["language"] = self._language
         return await self._client.send_progress_update(*args, **kwargs)
 
     def _raise_total_to_observed(self, count: int) -> None:
@@ -1559,7 +1571,7 @@ class ProgressTracker:
             rate = fresh / elapsed  # messages per second in this session
             if rate > 0:
                 remaining = self._total - count
-                eta_text = _format_eta(remaining / rate)
+                eta_text = _format_eta(remaining / rate, self._language)
 
         mid = await self._send_progress_update(
             self._user_chat_id,
@@ -1601,7 +1613,7 @@ class ProgressTracker:
             message_count=self._last_count,
             total=self._total,
             progress_message_id=self._message_id,
-            eta_text=f"⏳ Telegram: ожидание ~{wait_seconds}с",
+            eta_text=msg(self._language, "telegram_wait", wait_seconds),
             topic_name=self._topic_name,
             cancel_button_text=self._cancel_button_text,
         )
