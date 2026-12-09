@@ -30,7 +30,9 @@ import java.util.UUID;
  *   <li><b>sendConfirmationPrompts</b> — находит ACTIVE-подписки, у которых
  *       {@code lastConfirmAt} старше 7 дней и {@code confirmSentAt == NULL},
  *       отправляет пользователю сообщение с inline-кнопкой подтверждения
- *       и вызывает {@link SubscriptionService#markConfirmSent(long)}.</li>
+ *       начинает 48-часовой срок только после доставки; недоступный адресат архивируется
+ *       сразу при неизменном состоянии подтверждения. Временные ошибки и ошибки запроса
+ *       (например, неверный payload или токен) остаются due для повтора/исправления.</li>
  *   <li><b>archiveUnconfirmed</b> — находит ACTIVE-подписки, у которых
  *       {@code confirmSentAt} старше 48 часов (пользователь не ответил),
  *       переводит их в статус ARCHIVED через {@link SubscriptionService#archive(long)}
@@ -106,7 +108,8 @@ public class ConfirmationScheduler {
      * <ol>
      *   <li>Резолвит язык пользователя.</li>
      *   <li>Отправляет сообщение с inline-кнопкой подтверждения.</li>
-     *   <li>Вызывает {@link SubscriptionService#markConfirmSent(long)}.</li>
+     *   <li>После доставки запускает timeout; временные сбои остаются due, а Telegram 403
+     *       архивирует недоступного адресата только при неизменном состоянии строки.</li>
      * </ol>
      *
      * @param now текущий момент времени (передаётся из {@link #tick()})
@@ -114,22 +117,34 @@ public class ConfirmationScheduler {
     void sendConfirmationPrompts(Instant now) {
         List<ChatSubscription> due = repository.findDueForConfirmation(now.minus(CONFIRM_THRESHOLD));
         for (ChatSubscription sub : due) {
-            // markConfirmSent вызываем ДО отправки: если пользователь заблокировал бота,
-            // мы всё равно выходим из due-списка и через 48 часов подписка архивируется
-            // естественным timeout'ом. Без этого подписка висела бы в выборке вечно.
-            try {
-                subscriptionService.markConfirmSent(sub.getId());
-            } catch (Exception e) {
-                errorsCounter.increment();
-                log.error("Failed to markConfirmSent for subscription {}: {}", sub.getId(), e.getMessage(), e);
-                continue;
-            }
             try {
                 BotLanguage lang = resolveLang(sub.getBotUserId());
                 InlineKeyboardMarkup kb = keyboards.subConfirmKeyboard(lang, sub.getId());
-                messenger.sendWithKeyboard(sub.getBotUserId(),
+                BotMessenger.SendOutcome outcome = messenger.trySendWithKeyboardOutcome(sub.getBotUserId(),
                         i18n.msg(lang, "bot.sub.confirm.request"), kb);
-                log.info("Confirmation prompt sent for subscription {}", sub.getId());
+                switch (outcome) {
+                    case DELIVERED -> {
+                        if (subscriptionService.markConfirmSentIfUnchanged(sub.getId(), sub.getLastConfirmAt())) {
+                            log.info("Confirmation prompt sent for subscription {}", sub.getId());
+                        } else {
+                            log.info("Confirmation state changed while sending prompt for subscription {}", sub.getId());
+                        }
+                    }
+                    case RECIPIENT_UNREACHABLE -> {
+                        if (subscriptionService.archiveUnreachableIfUnchanged(sub.getId(), sub.getLastConfirmAt())) {
+                            log.info("Archived subscription {} after Telegram rejected its recipient", sub.getId());
+                        }
+                    }
+                    case RETRYABLE_FAILURE -> {
+                        errorsCounter.increment();
+                        log.warn("Confirmation delivery for subscription {} will be retried", sub.getId());
+                    }
+                    case PERMANENT_FAILURE -> {
+                        errorsCounter.increment();
+                        log.error("Permanent Telegram request failure for subscription {}; leaving confirmation due",
+                                sub.getId());
+                    }
+                }
             } catch (Exception e) {
                 errorsCounter.increment();
                 log.error("Failed to send confirmation for subscription {}: {}", sub.getId(), e.getMessage(), e);

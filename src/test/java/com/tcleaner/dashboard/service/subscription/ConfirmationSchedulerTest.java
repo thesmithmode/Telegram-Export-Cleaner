@@ -15,6 +15,11 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
+import org.telegram.telegrambots.meta.api.methods.send.SendMessage;
+import org.telegram.telegrambots.meta.api.objects.ApiResponse;
+import org.telegram.telegrambots.meta.api.objects.message.Message;
+import org.telegram.telegrambots.meta.exceptions.TelegramApiRequestException;
+import org.telegram.telegrambots.meta.generics.TelegramClient;
 
 import java.time.Instant;
 import java.util.List;
@@ -60,6 +65,7 @@ class ConfirmationSchedulerTest {
         return ChatSubscription.builder()
                 .id(id)
                 .botUserId(botUserId)
+                .lastConfirmAt(Instant.now().minusSeconds(10L * 24 * 60 * 60))
                 .build();
     }
 
@@ -85,6 +91,8 @@ class ConfirmationSchedulerTest {
         ChatSubscription sub1 = sub(SUB_ID_1, BOT_USER_ID_1);
         ChatSubscription sub2 = sub(SUB_ID_2, BOT_USER_ID_2);
         when(repository.findDueForConfirmation(any())).thenReturn(List.of(sub1, sub2));
+        successfulConfirmationSend();
+        when(subscriptionService.markConfirmSentIfUnchanged(anyLong(), any())).thenReturn(true);
 
         InlineKeyboardMarkup kb = mock(InlineKeyboardMarkup.class);
         when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.RU);
@@ -95,15 +103,15 @@ class ConfirmationSchedulerTest {
 
         scheduler.sendConfirmationPrompts(Instant.now());
 
-        verify(messenger).sendWithKeyboard(BOT_USER_ID_1, "Подтвердите подписку", kb);
-        verify(messenger).sendWithKeyboard(BOT_USER_ID_2, "Подтвердите подписку", kb);
-        verify(subscriptionService).markConfirmSent(SUB_ID_1);
-        verify(subscriptionService).markConfirmSent(SUB_ID_2);
+        verify(messenger).trySendWithKeyboardOutcome(BOT_USER_ID_1, "Подтвердите подписку", kb);
+        verify(messenger).trySendWithKeyboardOutcome(BOT_USER_ID_2, "Подтвердите подписку", kb);
+        verify(subscriptionService).markConfirmSentIfUnchanged(SUB_ID_1, sub1.getLastConfirmAt());
+        verify(subscriptionService).markConfirmSentIfUnchanged(SUB_ID_2, sub2.getLastConfirmAt());
     }
 
     @Test
-    @DisplayName("sendConfirmationPrompts: exception в messenger → markConfirmSent ВСЁ РАВНО вызван (защита от infinite loop у заблокированных пользователей)")
-    void sendConfirmationPrompts_messengerThrows_markConfirmSentStillCalled() {
+    @DisplayName("sendConfirmationPrompts: exception в messenger оставляет confirmation due")
+    void sendConfirmationPrompts_messengerThrows_leavesConfirmationDue() {
         ChatSubscription sub1 = sub(SUB_ID_1, BOT_USER_ID_1);
         ChatSubscription sub2 = sub(SUB_ID_2, BOT_USER_ID_2);
         when(repository.findDueForConfirmation(any())).thenReturn(List.of(sub1, sub2));
@@ -116,16 +124,128 @@ class ConfirmationSchedulerTest {
         when(i18n.msg(eq(BotLanguage.RU), eq("bot.sub.confirm.request"))).thenReturn("Подтвердите подписку");
 
         doThrow(new RuntimeException("boom"))
-                .when(messenger).sendWithKeyboard(eq(BOT_USER_ID_1), anyString(), any());
+                .when(messenger).trySendWithKeyboardOutcome(eq(BOT_USER_ID_1), anyString(), any());
+        when(messenger.trySendWithKeyboardOutcome(eq(BOT_USER_ID_2), anyString(), any()))
+                .thenReturn(BotMessenger.SendOutcome.DELIVERED);
+        when(subscriptionService.markConfirmSentIfUnchanged(anyLong(), any())).thenReturn(true);
 
         scheduler.sendConfirmationPrompts(Instant.now());
 
-        // markConfirmSent вызывается ДО отправки — оба sub помечены (иначе заблокированный юзер
-        // висел бы вечно в due-списке). Через 48 часов без ответа ARCHIVED естественным timeout.
-        verify(subscriptionService).markConfirmSent(SUB_ID_1);
-        verify(subscriptionService).markConfirmSent(SUB_ID_2);
-        // sub2: обработана успешно (отправка не упала)
-        verify(messenger).sendWithKeyboard(BOT_USER_ID_2, "Подтвердите подписку", kb);
+        verify(subscriptionService, never()).markConfirmSentIfUnchanged(eq(SUB_ID_1), any());
+        verify(subscriptionService).markConfirmSentIfUnchanged(eq(SUB_ID_2), any());
+        verify(messenger).trySendWithKeyboardOutcome(BOT_USER_ID_2, "Подтвердите подписку", kb);
+    }
+
+    @Test
+    @DisplayName("временный отказ Telegram оставляет confirmation due и не запускает archive deadline")
+    void temporaryTelegramFailureLeavesConfirmationDue() throws Exception {
+        TelegramClient telegram = mock(TelegramClient.class);
+        TelegramApiRequestException refusal = telegramFailure(429);
+        when(telegram.execute(any(SendMessage.class))).thenThrow(refusal);
+        ConfirmationScheduler schedulerWithTelegram = schedulerWithTelegram(telegram);
+        when(repository.findDueForConfirmation(any())).thenReturn(List.of(sub(SUB_ID_1, BOT_USER_ID_1)));
+        when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.RU);
+        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_1)))
+                .thenReturn(mock(InlineKeyboardMarkup.class));
+        when(i18n.msg(eq(BotLanguage.RU), eq("bot.sub.confirm.request"))).thenReturn("confirm");
+
+        schedulerWithTelegram.sendConfirmationPrompts(Instant.now());
+
+        verify(subscriptionService, never()).markConfirmSentIfUnchanged(eq(SUB_ID_1), any());
+    }
+
+    @Test
+    @DisplayName("успешная отправка confirmation запускает archive deadline")
+    void successfulTelegramDeliveryStartsArchiveDeadline() throws Exception {
+        TelegramClient telegram = mock(TelegramClient.class);
+        when(telegram.execute(any(SendMessage.class))).thenReturn(new Message());
+        ConfirmationScheduler schedulerWithTelegram = schedulerWithTelegram(telegram);
+        when(repository.findDueForConfirmation(any())).thenReturn(List.of(sub(SUB_ID_1, BOT_USER_ID_1)));
+        when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.RU);
+        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_1)))
+                .thenReturn(mock(InlineKeyboardMarkup.class));
+        when(i18n.msg(eq(BotLanguage.RU), eq("bot.sub.confirm.request"))).thenReturn("confirm");
+
+        schedulerWithTelegram.sendConfirmationPrompts(Instant.now());
+
+        verify(subscriptionService).markConfirmSentIfUnchanged(eq(SUB_ID_1), any());
+    }
+
+    @Test
+    @DisplayName("успешная отправка не восстанавливает deadline, если подтверждение изменилось во время доставки")
+    void successfulDeliveryDoesNotRestoreChangedConfirmationState() throws Exception {
+        TelegramClient telegram = mock(TelegramClient.class);
+        when(telegram.execute(any(SendMessage.class))).thenReturn(new Message());
+        ConfirmationScheduler schedulerWithTelegram = schedulerWithTelegram(telegram);
+        ChatSubscription subscription = sub(SUB_ID_1, BOT_USER_ID_1);
+        when(repository.findDueForConfirmation(any())).thenReturn(List.of(subscription));
+        when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.RU);
+        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_1)))
+                .thenReturn(mock(InlineKeyboardMarkup.class));
+        when(i18n.msg(eq(BotLanguage.RU), eq("bot.sub.confirm.request"))).thenReturn("confirm");
+        when(subscriptionService.markConfirmSentIfUnchanged(SUB_ID_1, subscription.getLastConfirmAt()))
+                .thenReturn(false);
+
+        schedulerWithTelegram.sendConfirmationPrompts(Instant.now());
+
+        verify(subscriptionService).markConfirmSentIfUnchanged(SUB_ID_1, subscription.getLastConfirmAt());
+        verify(subscriptionService, never()).archiveUnreachableIfUnchanged(eq(SUB_ID_1), any());
+    }
+
+    @Test
+    @DisplayName("403 от Telegram архивирует недоступного получателя сразу")
+    void blockedTelegramRecipientIsArchivedImmediately() throws Exception {
+        TelegramClient telegram = mock(TelegramClient.class);
+        TelegramApiRequestException refusal = telegramFailure(403);
+        when(telegram.execute(any(SendMessage.class))).thenThrow(refusal);
+        ConfirmationScheduler schedulerWithTelegram = schedulerWithTelegram(telegram);
+        when(repository.findDueForConfirmation(any())).thenReturn(List.of(sub(SUB_ID_1, BOT_USER_ID_1)));
+        when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.RU);
+        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_1)))
+                .thenReturn(mock(InlineKeyboardMarkup.class));
+        when(i18n.msg(eq(BotLanguage.RU), eq("bot.sub.confirm.request"))).thenReturn("confirm");
+
+        schedulerWithTelegram.sendConfirmationPrompts(Instant.now());
+
+        verify(subscriptionService, never()).markConfirmSentIfUnchanged(eq(SUB_ID_1), any());
+        verify(subscriptionService).archiveUnreachableIfUnchanged(eq(SUB_ID_1), any());
+    }
+
+    @Test
+    @DisplayName("400 от Telegram не архивирует адресата и не запускает confirmation deadline")
+    void permanentRequestErrorLeavesConfirmationDue() throws Exception {
+        TelegramClient telegram = mock(TelegramClient.class);
+        TelegramApiRequestException refusal = telegramFailure(400);
+        when(telegram.execute(any(SendMessage.class))).thenThrow(refusal);
+        ConfirmationScheduler schedulerWithTelegram = schedulerWithTelegram(telegram);
+        when(repository.findDueForConfirmation(any())).thenReturn(List.of(sub(SUB_ID_1, BOT_USER_ID_1)));
+        when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.RU);
+        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_1)))
+                .thenReturn(mock(InlineKeyboardMarkup.class));
+        when(i18n.msg(eq(BotLanguage.RU), eq("bot.sub.confirm.request"))).thenReturn("confirm");
+
+        schedulerWithTelegram.sendConfirmationPrompts(Instant.now());
+
+        verify(subscriptionService, never()).markConfirmSentIfUnchanged(eq(SUB_ID_1), any());
+        verify(subscriptionService, never()).archiveUnreachableIfUnchanged(eq(SUB_ID_1), any());
+    }
+
+    private ConfirmationScheduler schedulerWithTelegram(TelegramClient telegram) {
+        return new ConfirmationScheduler(repository, subscriptionService,
+                new BotMessenger(telegram, "synthetic"), i18n, keyboards, userUpserter,
+                new SimpleMeterRegistry());
+    }
+
+    private void successfulConfirmationSend() {
+        when(messenger.trySendWithKeyboardOutcome(anyLong(), anyString(), any()))
+                .thenReturn(BotMessenger.SendOutcome.DELIVERED);
+    }
+
+    private static TelegramApiRequestException telegramFailure(int status) {
+        ApiResponse<?> response = mock(ApiResponse.class);
+        when(response.getErrorCode()).thenReturn(status);
+        when(response.getErrorDescription()).thenReturn("synthetic refusal");
+        return new TelegramApiRequestException("synthetic failure", response);
     }
 
     @Test
@@ -171,6 +291,8 @@ class ConfirmationSchedulerTest {
         ChatSubscription subWithRu = sub(SUB_ID_1, BOT_USER_ID_1);
         ChatSubscription subWithNoLang = sub(SUB_ID_2, BOT_USER_ID_2);
         when(repository.findDueForConfirmation(any())).thenReturn(List.of(subWithRu, subWithNoLang));
+        successfulConfirmationSend();
+        when(subscriptionService.markConfirmSentIfUnchanged(anyLong(), any())).thenReturn(true);
 
         InlineKeyboardMarkup kb = mock(InlineKeyboardMarkup.class);
         when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.RU);
@@ -184,9 +306,9 @@ class ConfirmationSchedulerTest {
 
         // Для sub1 использован RU
         verify(keyboards).subConfirmKeyboard(BotLanguage.RU, SUB_ID_1);
-        verify(messenger).sendWithKeyboard(BOT_USER_ID_1, "ru-text", kb);
+        verify(messenger).trySendWithKeyboardOutcome(BOT_USER_ID_1, "ru-text", kb);
         // Для sub2 использован EN (fallback)
         verify(keyboards).subConfirmKeyboard(BotLanguage.EN, SUB_ID_2);
-        verify(messenger).sendWithKeyboard(BOT_USER_ID_2, "en-text", kb);
+        verify(messenger).trySendWithKeyboardOutcome(BOT_USER_ID_2, "en-text", kb);
     }
 }

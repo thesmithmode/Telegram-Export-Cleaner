@@ -84,6 +84,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doAnswer;
@@ -626,13 +627,15 @@ class CoverageRound5Tests {
         }
 
         @Test
-        @DisplayName("sendConfirmationPrompts: markConfirmSent бросает → continue")
+        @DisplayName("sendConfirmationPrompts: compare-and-set бросает → swallow")
         void promptsMarkSentFails() {
             ChatSubscription s = ChatSubscription.builder().id(1L).botUserId(10L).build();
             when(repo.findDueForConfirmation(any())).thenReturn(List.of(s));
-            doThrow(new RuntimeException("err")).when(svc).markConfirmSent(eq(1L));
+            when(messenger.trySendWithKeyboardOutcome(anyLong(), anyString(), any()))
+                    .thenReturn(BotMessenger.SendOutcome.DELIVERED);
+            doThrow(new RuntimeException("err")).when(svc).markConfirmSentIfUnchanged(eq(1L), isNull());
             sched.tick();
-            verify(messenger, never()).sendWithKeyboard(anyLong(), anyString(), any());
+            verify(messenger).trySendWithKeyboardOutcome(anyLong(), anyString(), any());
         }
 
         @Test
@@ -640,7 +643,8 @@ class CoverageRound5Tests {
         void promptsSendFails() {
             ChatSubscription s = ChatSubscription.builder().id(2L).botUserId(11L).build();
             when(repo.findDueForConfirmation(any())).thenReturn(List.of(s));
-            doThrow(new RuntimeException("send fail")).when(messenger).sendWithKeyboard(anyLong(), anyString(), any());
+            doThrow(new RuntimeException("send fail")).when(messenger)
+                    .trySendWithKeyboardOutcome(anyLong(), anyString(), any());
             sched.tick();
         }
 
@@ -649,9 +653,12 @@ class CoverageRound5Tests {
         void promptsOk() {
             ChatSubscription s = ChatSubscription.builder().id(3L).botUserId(12L).build();
             when(repo.findDueForConfirmation(any())).thenReturn(List.of(s));
+            when(messenger.trySendWithKeyboardOutcome(anyLong(), anyString(), any()))
+                    .thenReturn(BotMessenger.SendOutcome.DELIVERED);
+            when(svc.markConfirmSentIfUnchanged(eq(3L), isNull())).thenReturn(true);
             sched.tick();
-            verify(svc).markConfirmSent(3L);
-            verify(messenger).sendWithKeyboard(eq(12L), anyString(), any());
+            verify(svc).markConfirmSentIfUnchanged(eq(3L), isNull());
+            verify(messenger).trySendWithKeyboardOutcome(eq(12L), anyString(), any());
         }
 
         @Test
