@@ -26,6 +26,10 @@ secrets:
     environment: REDIS_PASSWORD
   telegram_session_string:
     environment: TELEGRAM_SESSION_STRING
+  ai_master_key:
+    environment: AI_MASTER_KEY
+  ai_previous_master_key:
+    environment: AI_PREVIOUS_MASTER_KEY
 
 services:
   # ===========================================================================
@@ -195,8 +199,6 @@ services:
       - TELEGRAM_BOT_USERNAME=${TELEGRAM_BOT_USERNAME}
       # Внутренний API ключ — ApiKeyFilter fail-fast без него.
       - AI_ANALYSIS_ENABLED=${AI_ANALYSIS_ENABLED:-false}
-      - AI_MASTER_KEY=${AI_MASTER_KEY:-}
-      - AI_PREVIOUS_MASTER_KEY=${AI_PREVIOUS_MASTER_KEY:-}
       # Dashboard SQLite
       - DASHBOARD_DB_PATH=${DASHBOARD_DB_PATH:-/data/stats/dashboard.db}
       # Dashboard auth (Telegram Login Widget)
@@ -212,6 +214,16 @@ services:
       # TON-адрес для секции "Поддержать" на /dashboard/about. Пусто → секция скрыта.
       - DONATE_TON=${DONATE_TON:-}
     secrets:
+      - source: ai_master_key
+        target: AI_MASTER_KEY
+        uid: "100"
+        gid: "101"
+        mode: 0400
+      - source: ai_previous_master_key
+        target: AI_PREVIOUS_MASTER_KEY
+        uid: "100"
+        gid: "101"
+        mode: 0400
       - source: java_api_key
         target: JAVA_API_KEY
         uid: "100"
@@ -353,6 +365,17 @@ services:
     # Config.Cmd nor redis-server argv contains the password. Re-enter the
     # official entrypoint with redis-server first so it chowns /data and drops
     # privileges before Redis opens AOF/RDB files.
+    security_opt:
+      - no-new-privileges:true
+    # The official entrypoint needs filesystem traversal/chown and uid/gid
+    # switching to take ownership of the persistent volume before dropping root.
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - SETGID
+      - SETUID
     tmpfs:
       - /run/redis:rw,nosuid,nodev,noexec,size=1m
     secrets:

@@ -31,6 +31,8 @@ TELEGRAM_BOT_TOKEN=DUMMY_BOT_TOKEN
 TELEGRAM_API_ID=12345
 TELEGRAM_API_HASH=DUMMY_TELEGRAM_HASH
 TELEGRAM_SESSION_STRING=DUMMY_SESSION_STRING
+AI_MASTER_KEY=
+AI_PREVIOUS_MASTER_KEY=
 EOF
 
 compose -f "$COMPOSE_FILE" --env-file "$tmp/env" --project-directory "$ROOT" config --format json >"$tmp/rendered.json"
@@ -105,7 +107,7 @@ if not any(str(entry).startswith("/run/redis:") for entry in tmpfs):
     sys.exit(1)
 
 for service_name, expected_secrets in {
-    "java-bot": {"JAVA_API_KEY", "TELEGRAM_BOT_TOKEN", "REDIS_PASSWORD"},
+    "java-bot": {"JAVA_API_KEY", "TELEGRAM_BOT_TOKEN", "REDIS_PASSWORD", "AI_MASTER_KEY", "AI_PREVIOUS_MASTER_KEY"},
     "python-worker": {
         "JAVA_API_KEY", "TELEGRAM_BOT_TOKEN", "REDIS_PASSWORD",
         "TELEGRAM_API_ID", "TELEGRAM_API_HASH", "TELEGRAM_SESSION_STRING",
