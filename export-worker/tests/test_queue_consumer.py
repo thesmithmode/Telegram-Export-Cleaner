@@ -822,10 +822,10 @@ class TestStagingDurability:
         consumer = self._make_consumer(mock_client)
         assert await consumer.recover_staging_jobs() == 1
         assert mock_client.eval.await_count == 6
-        assert mock_client.eval.call_args.args[-2] == "telegram_export_recovery_review"
+        assert mock_client.eval.call_args.args[4] == "telegram_export_recovery_review"
         script_args = mock_client.eval.call_args.args
         recovery_script = script_args[0]
-        assert script_args[-1] == "3"
+        assert script_args[5:] == ("3", 1000, 30 * 24 * 60 * 60)
         assert "staging:recovery-attempts:" in recovery_script
         assert "max_recovery_attempts_exceeded" in recovery_script
         # A delivery-started/sending marker must still route the job to review,
