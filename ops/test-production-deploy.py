@@ -55,6 +55,10 @@ class ProductionComposeTests(unittest.TestCase):
                     echo '{"services":{"java-bot":{"image":"example:old"},"redis":{"image":"redis:7"}}}'
                   fi
                 fi
+                if [[ "$1" == "inspect" && "$*" == *"{{.Id}}"* ]]; then
+                  printf '%064d\n' 0
+                  exit 0
+                fi
                 if [[ "$1 $2" == "image inspect" ]]; then
                   echo 'sha256:expected'
                   exit 0
@@ -111,6 +115,19 @@ class ProductionComposeTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("Docker Compose 2.39.4 or newer is required", result.stdout)
                 self.assertFalse(any("config --quiet" in call for call in calls))
+
+    def test_worker_starts_through_compose_to_inject_env_secrets(self):
+        result, calls, _ = self.run_function(
+            f"deployment_start_candidate_worker {'0' * 64} candidate_compose")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertTrue(any(" start python-worker" in call for call in calls))
+        self.assertFalse(any(call.split()[-2:] == ["start", "0" * 64] for call in calls))
+
+    def test_worker_start_refuses_an_unexpected_container_id(self):
+        result, calls, _ = self.run_function(
+            f"deployment_start_candidate_worker {'1' * 64} candidate_compose")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(any(" start python-worker" in call for call in calls))
 
     def test_invalid_candidate_fails_quiet_validation_without_mutation(self):
         result, _, files = self.run_function(":", fail_candidate=True)
