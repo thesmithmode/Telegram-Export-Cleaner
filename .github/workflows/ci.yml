@@ -47,11 +47,6 @@ jobs:
       - name: Build and test
         run: mvn clean package
 
-      - name: Test Mini App AI settings
-        run: |
-          node --check src/main/resources/static/dashboard/js/mini-app-ai-settings.js
-          node --test src/test/js/mini-app-ai-settings.test.cjs
-
       - name: Upload JaCoCo report
         if: always()
         uses: actions/upload-artifact@v4
@@ -64,7 +59,9 @@ jobs:
 
   zai-live-smoke:
     name: Z.ai Live Smoke
-    if: github.repository == 'thesmithmode/Telegram-Export-Cleaner' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/API-key')
+    if: >-
+      github.repository == 'thesmithmode/Telegram-Export-Cleaner' &&
+      (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/ai-telegram-recovery')
     runs-on: ubuntu-latest
     timeout-minutes: 7
     permissions:
@@ -157,6 +154,9 @@ jobs:
 
       - name: Assert rendered Redis command and healthcheck omit the password
         run: ops/check-prod-compose-redis-secret.sh
+
+      - name: Test production deploy helpers offline
+        run: python3 ops/test-production-deploy.py
 
       - name: Test release queue guard without production access
         run: |

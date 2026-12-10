@@ -4,16 +4,16 @@ import com.tcleaner.core.TelegramExporter;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.security.test.context.support.WithMockUser;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.redirectedUrl;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.cookie;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.redirectedUrlPattern;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
@@ -38,7 +38,7 @@ class DashboardSecurityIntegrationTest {
     void unauthenticatedDashboardRedirectsToLogin() throws Exception {
         mockMvc.perform(get("/dashboard/overview"))
                 .andExpect(status().is3xxRedirection())
-                .andExpect(redirectedUrlPattern("**/dashboard/login"));
+                .andExpect(redirectedUrl("/dashboard/login"));
     }
 
     @Test
@@ -109,7 +109,11 @@ class DashboardSecurityIntegrationTest {
     void dashboardCspContainsTelegramOrg() throws Exception {
         mockMvc.perform(get("/dashboard/login"))
                 .andExpect(header().string("Content-Security-Policy",
-                        org.hamcrest.Matchers.containsString("https://telegram.org")));
+                        org.hamcrest.Matchers.containsString("https://telegram.org")))
+                .andExpect(header().string("Content-Security-Policy",
+                        org.hamcrest.Matchers.containsString("style-src 'self';")))
+                .andExpect(header().string("Content-Security-Policy",
+                        org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString("'unsafe-inline'"))));
     }
 
     @Test

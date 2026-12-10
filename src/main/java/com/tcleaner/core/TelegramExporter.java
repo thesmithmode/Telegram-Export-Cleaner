@@ -9,6 +9,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.Writer;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -57,12 +58,18 @@ public class TelegramExporter {
             throws IOException {
         log.debug("Streaming-обработка файла: {}", inputPath);
         validateInputFile(inputPath);
+        try (InputStream input = Files.newInputStream(inputPath)) {
+            return processStream(input, filter, out, preserveLinks);
+        }
+    }
 
+    public int processStream(InputStream input, MessageFilter filter, Writer out, boolean preserveLinks)
+            throws IOException {
         int written = 0;
-        try (JsonParser parser = objectMapper.getFactory().createParser(inputPath.toFile())) {
+        try (JsonParser parser = objectMapper.getFactory().createParser(input)) {
             // Ищем поле "messages" на верхнем уровне
-            if (!advanceToMessagesArray(parser, inputPath)) {
-                log.warn("В файле отсутствует массив messages: {}", inputPath);
+            if (!advanceToMessagesArray(parser)) {
+                log.warn("В экспорте отсутствует массив messages");
                 return 0;
             }
 
@@ -91,11 +98,11 @@ public class TelegramExporter {
             throw new TelegramExporterException("INVALID_JSON", "Невалидный JSON", ex);
         }
 
-        log.info("Streaming: записано {} строк из файла {}", written, inputPath.getFileName());
+        log.info("Streaming: записано {} строк", written);
         return written;
     }
 
-    private boolean advanceToMessagesArray(JsonParser parser, Path inputPath) throws IOException {
+    private boolean advanceToMessagesArray(JsonParser parser) throws IOException {
         JsonToken token = parser.nextToken();
         if (!JsonToken.START_OBJECT.equals(token)) {
             // root.get("messages") на non-object root всегда возвращает null.
@@ -110,7 +117,7 @@ public class TelegramExporter {
                 if (JsonToken.START_ARRAY.equals(valueToken)) {
                     return true;
                 }
-                log.warn("Поле messages не является массивом в файле: {}", inputPath);
+                log.warn("Поле messages не является массивом в экспорте");
             }
 
             // Пропуск nested objects/arrays не ищет в них случайное поле

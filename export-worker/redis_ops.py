@@ -108,6 +108,19 @@ class RedisOps:
             getattr(self._log, on_error_level)(f"redis compare-delete failed (key={key}): {e}")
             return False
 
+    async def safe_expire_if_value(self, key: str, expected_value: str, seconds: int) -> None:
+        """Renew a lease without recreating it or touching a new owner."""
+        if self._client is None:
+            return
+        script = (
+            "if redis.call('GET', KEYS[1]) == ARGV[1] "
+            "then return redis.call('EXPIRE', KEYS[1], ARGV[2]) else return 0 end"
+        )
+        try:
+            await self._client.eval(script, 1, key, expected_value, seconds)
+        except Exception as e:
+            self._log.debug("redis compare-expire failed (key=%s): %s", key, e)
+
     async def safe_expire(
         self,
         key: str,
