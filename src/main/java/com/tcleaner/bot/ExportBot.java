@@ -202,8 +202,12 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
             }
             pollingAcknowledgements.register(batch);
             for (Update update : batch) {
-                enqueueUpdate(update).whenComplete((ignored, failure) ->
-                        pollingAcknowledgements.finished(update.getUpdateId()));
+                // Telegram's 100-update window must advance as soon as the
+                // update has been admitted to the in-memory owner queue.
+                // The queue preserves per-owner order; completion is not the
+                // acknowledgement boundary.
+                enqueueUpdate(update);
+                pollingAcknowledgements.finished(update.getUpdateId());
             }
         }
     }

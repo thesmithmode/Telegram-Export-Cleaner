@@ -203,6 +203,47 @@ class ExportBotTest {
     }
 
     @Test
+    void pollingAdmitsTheNextTelegramPageWhileTheOldestHandlerIsStalled() throws Exception {
+        var ai = mock(BotAiFlow.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
+        var oldestStarted = new CountDownLatch(1);
+        var releaseOldest = new CountDownLatch(1);
+        var laterStarted = new CountDownLatch(1);
+        when(ai.callback(any(), any(), any())).thenAnswer(call -> {
+            CallbackQuery callback = call.getArgument(0, CallbackQuery.class);
+            if (callback.getFrom().getId() == 1001L) {
+                oldestStarted.countDown();
+                assertThat(releaseOldest.await(15, TimeUnit.SECONDS)).isTrue();
+            } else if (callback.getFrom().getId() == 1101L) {
+                laterStarted.countDown();
+            }
+            return true;
+        });
+
+        var firstPage = new java.util.ArrayList<Update>();
+        for (int id = 1; id <= 100; id++) {
+            Update update = createCallbackUpdate(1000L + id, "ai:add");
+            update.setUpdateId(id);
+            firstPage.add(update);
+        }
+        Update later = createCallbackUpdate(1101L, "ai:add");
+        later.setUpdateId(101);
+        try {
+            bot.getUpdatesConsumer().consume(firstPage);
+            assertThat(oldestStarted.await(5, TimeUnit.SECONDS)).isTrue();
+
+            // This is the generator path used by BotSession for its next
+            // request. Admission must advance the offset despite handler 1.
+            assertThat(bot.nextUpdatesRequest(100).getOffset()).isEqualTo(101);
+            bot.getUpdatesConsumer().consume(List.of(later));
+            assertThat(laterStarted.await(5, TimeUnit.SECONDS)).isTrue();
+        } finally {
+            releaseOldest.countDown();
+            bot.shutdownUpdates();
+        }
+    }
+
+    @Test
     void pollingOverloadFromOneOwnerLeavesRoomForAnotherOwnersCancellation() throws Exception {
         var ai = mock(BotAiFlow.class);
         org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
