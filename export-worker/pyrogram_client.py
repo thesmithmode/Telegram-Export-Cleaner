@@ -441,6 +441,7 @@ class TelegramClient:
     _DIALOG_SYNC_WINDOW = 3600
     _NUMERIC_MISS_TTL = 600
     _MAX_SKIPPED_MESSAGE_RATIO: float = 0.05
+    _MAX_TOPIC_REFETCH_BATCHES: int = 50
 
     def __init__(self):
         self.session_path = Path("session")
@@ -1033,6 +1034,7 @@ class TelegramClient:
             seen_message_ids: set[int] = set()
             seen_message_order: deque = deque()
             batch_size = 100
+            refetch_batches = [0]
 
             retry_count = 0
             while True:
@@ -1080,7 +1082,10 @@ class TelegramClient:
                     chats = {c.id: c for c in getattr(result, 'chats', [])}
 
                     page_offset_id = last_offset_id
-                    for raw_msg in messages:
+                    parsed_page = await self._parse_topic_page_with_refetch(
+                        chat_id, messages, users, chats, refetch_batches
+                    )
+                    for raw_msg, parsed, parse_error in parsed_page:
                         # GetReplies is newest→oldest. Advance across records
                         # that cannot be exported too, otherwise a page made
                         # entirely of placeholders/filtered records is fetched
@@ -1093,9 +1098,10 @@ class TelegramClient:
                                 last_offset_id = raw_id
                             continue
                         try:
-                            parsed = await self._parse_topic_message_with_refetch(
-                                chat_id, raw_msg, users, chats,
-                            )
+                            if parse_error is not None:
+                                raise parse_error
+                            if parsed is None:
+                                raise ValueError("Topic history message could not be parsed")
                         except _FLOOD_WAIT_ERRORS:
                             raise
                         except Exception as e:
@@ -1229,55 +1235,67 @@ class TelegramClient:
             )
             raise
 
-    async def _parse_topic_message_with_refetch(
-        self,
-        chat_id: Union[int, str],
-        raw_message,
-        users: dict,
-        chats: dict,
+    async def _parse_topic_page_with_refetch(
+        self, chat_id: Union[int, str], raw_messages, users: dict, chats: dict,
+        refetch_batches: list[int],
     ):
-        """Parse one raw topic message, reloading it once by ID on failure.
+        """Parse one raw page and repair its failures with at most one RPC.
 
-        ``messages.GetReplies`` already gives the peer context for parsing, but
-        a malformed or partial raw object can still fail ``Message._parse``.
-        A peer-scoped ``get_messages`` fetch can repair transient response
-        omissions. The attempt count is fixed at one and FloodWait is allowed
-        to escape to the enclosing pagination retry loop. If both parses fail,
-        the original error is raised so strict exports cannot appear complete.
+        Results stay aligned to the original raw page. A replacement is
+        accepted only for its requested ID and peer; missing/wrong records
+        retain their original parse exception for the caller's strictness
+        policy. FloodWait escapes so pagination resumes at the last finalized
+        message.
         """
-        try:
-            return await pyrogram_types.Message._parse(
-                self.client, raw_message, users, chats,
-            )
-        except ExportCancelled:
-            raise
-        except _FLOOD_WAIT_ERRORS:
-            raise
-        except Exception as original_error:
-            message_id = getattr(raw_message, "id", None)
-            if not isinstance(message_id, int) or message_id <= 0:
-                raise
-
+        parsed = [None] * len(raw_messages)
+        errors = [None] * len(raw_messages)
+        failed_ids = []
+        for index, raw_message in enumerate(raw_messages):
+            if isinstance(raw_message, raw_types.MessageEmpty):
+                continue
             try:
-                refreshed = await self.client.get_messages(chat_id, message_id)
+                parsed[index] = await pyrogram_types.Message._parse(
+                    self.client, raw_message, users, chats
+                )
             except ExportCancelled:
                 raise
             except _FLOOD_WAIT_ERRORS:
                 raise
-            except Exception as refetch_error:
-                logger.debug(
-                    "Unable to refetch topic message %s from chat %s (%s)",
-                    message_id,
-                    chat_id,
-                    type(refetch_error).__name__,
-                )
-                raise original_error from refetch_error
+            except Exception as exc:
+                errors[index] = exc
+                message_id = getattr(raw_message, "id", None)
+                if isinstance(message_id, int) and message_id > 0:
+                    failed_ids.append((index, message_id))
 
-            if isinstance(refreshed, (list, tuple)) or not self._refetched_message_matches(
-                chat_id, message_id, refreshed
-            ):
-                raise original_error
-            return refreshed
+        if failed_ids and refetch_batches[0] < self._MAX_TOPIC_REFETCH_BATCHES:
+            ids = [message_id for _, message_id in failed_ids]
+            # Count attempts, including a request that ends in FloodWait, so
+            # retries cannot exceed the per-job RPC budget.
+            refetch_batches[0] += 1
+            try:
+                refreshed = await self.client.get_messages(chat_id, ids)
+            except ExportCancelled:
+                raise
+            except _FLOOD_WAIT_ERRORS:
+                raise
+            except Exception:
+                refreshed = []
+            if not isinstance(refreshed, (list, tuple)):
+                refreshed = [refreshed]
+            by_id = {}
+            for message in refreshed:
+                message_id = getattr(message, "id", None)
+                if message_id in ids and self._refetched_message_matches(
+                    chat_id, message_id, message
+                ):
+                    by_id[message_id] = message
+            for index, message_id in failed_ids:
+                replacement = by_id.get(message_id)
+                if replacement is not None:
+                    parsed[index] = replacement
+                    errors[index] = None
+
+        return list(zip(raw_messages, parsed, errors))
 
 
     async def get_chat_messages_count(self, chat_id: Union[int, str]) -> Optional[int]:
