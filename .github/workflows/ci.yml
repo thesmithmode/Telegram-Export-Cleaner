@@ -169,7 +169,7 @@ jobs:
           python3 ops/test-release-queue-guard.py
 
   java-production-image-smoke:
-    name: Java Production Image Smoke
+    name: Production Java and Worker Image Smoke
     runs-on: ubuntu-24.04
     timeout-minutes: 18
     permissions:
@@ -187,8 +187,18 @@ jobs:
           tags: ghcr.io/thesmithmode/telegram-export-cleaner:ci-smoke
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - name: Start exact Java image under production Compose
-        run: bash ops/check-java-production-image.sh ci-smoke
+      - name: Build Python image for Compose smoke
+        uses: docker/build-push-action@v6
+        with:
+          context: ./export-worker
+          file: export-worker/Dockerfile
+          build-contexts: redis-scripts=./src/main/resources/redis
+          load: true
+          tags: ghcr.io/thesmithmode/telegram-export-python-worker:ci-smoke
+          cache-from: type=gha,scope=tec-worker
+          cache-to: type=gha,mode=max,scope=tec-worker
+      - name: Start exact Java and Python images under production Compose
+        run: bash ops/check-java-production-image.sh ci-smoke with-worker
 
   # ─── Java stack smoke test ────────────────────────────────────────────────────
   # Запускает реальный JAR (не mock-контекст) и проверяет HTTP-контракты фильтров.
