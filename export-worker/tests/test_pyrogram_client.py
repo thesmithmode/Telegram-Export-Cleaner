@@ -651,6 +651,33 @@ class TestTelegramClientFloodWait:
         TelegramClient._global_flood_until = 0
 
     @pytest.mark.asyncio
+    async def test_premium_flood_respects_the_server_seconds(self, monkeypatch):
+        import pyrogram_client
+
+        class PremiumWaitFixture(Exception):
+            seconds = 123
+
+        premium_wait = pyrogram_client.FloodPremiumWait
+        if premium_wait is FloodWait:
+            premium_wait = PremiumWaitFixture
+            monkeypatch.setattr(pyrogram_client, "_FLOOD_WAIT_ERRORS", (FloodWait, premium_wait))
+            error = premium_wait()
+        else:
+            error = premium_wait(123)
+        client = TelegramClient.__new__(TelegramClient)
+        client.client = AsyncMock()
+        client._invoke_wrapped = False
+        client._wait_for_global_floodwait = AsyncMock()
+        client._record_global_floodwait = AsyncMock()
+        client.client.invoke.side_effect = error
+        client._install_global_floodwait_guard()
+
+        with pytest.raises(premium_wait):
+            await client.client.invoke("query")
+
+        client._record_global_floodwait.assert_awaited_once_with(123)
+
+    @pytest.mark.asyncio
     async def test_global_floodwait_deadline_delays_next_rpc(self):
         client = TelegramClient.__new__(TelegramClient)
         client.redis_client = None
