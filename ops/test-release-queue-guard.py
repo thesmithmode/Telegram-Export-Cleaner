@@ -415,6 +415,7 @@ class RedisFenceIntegrationTest(unittest.TestCase):
             command("SET", "job:processing:recovered-ambiguous", "stale")
             command("SET", "job:delivery-started:recovered-ambiguous",
                     "recovered-ambiguous")
+            command("SET", "staging:recovery-attempts:recovered-ambiguous", "2")
             self.assertEqual(command("EVAL", recovery_lua, "3",
                                      "telegram_export_processing", "telegram_export",
                                      "telegram_export_recovery_review", "3", "1000", "2592000"), "3")
@@ -429,7 +430,19 @@ class RedisFenceIntegrationTest(unittest.TestCase):
             self.assertEqual(review_meta["staging_meta"], old_meta)
             self.assertEqual(command("EXISTS", "staging:meta:recovered-ambiguous",
                                      "job:processing:recovered-ambiguous",
-                                     "job:delivery-started:recovered-ambiguous"), "0")
+                                     "job:delivery-started:recovered-ambiguous",
+                                     "staging:recovery-attempts:recovered-ambiguous"), "0")
+
+            # Evict the first review record. Its evidence markers must remain
+            # gone, not leak when the bounded review list drops the record.
+            second = '{"task_id":"recovered-unmatched"}'
+            command("RPUSH", "telegram_export_processing", second)
+            self.assertEqual(command("EVAL", recovery_lua, "3",
+                                     "telegram_export_processing", "telegram_export",
+                                     "telegram_export_recovery_review", "3", "1", "2592000"), "3")
+            self.assertEqual(command("LRANGE", "telegram_export_recovery_review", "0", "-1"), second)
+            self.assertEqual(command("EXISTS", "job:delivery-started:recovered-ambiguous",
+                                     "staging:recovery-attempts:recovered-ambiguous"), "0")
 
             # Simulate the former recovery's on-disk state to prove the guard
             # can distinguish it safely from unrelated or active work.
