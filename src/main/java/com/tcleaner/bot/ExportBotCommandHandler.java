@@ -253,6 +253,10 @@ public class ExportBotCommandHandler {
         messenger.send(owner, i18n.msg(resolveLanguage(owner), "bot.error.internal"));
     }
 
+    void notifyExportServiceUnavailable(long owner) {
+        messenger.send(owner, i18n.msg(resolveLanguage(owner), "bot.error.export_unavailable"));
+    }
+
     void notifyExportCancellation(long owner, ExportCancellation cancellation, boolean silentWhenNoExport) {
         if (cancellation == null && silentWhenNoExport) {
             return;

@@ -109,6 +109,18 @@ class ExportBotTest {
     }
 
     @Test
+    void blacklistOutageNotifiesPrivateChatWithoutAdmittingExport() {
+        when(securityGateMock.isBlocked(57L)).thenReturn(true);
+        when(securityGateMock.claimBlacklistUnavailableNotice()).thenReturn(true);
+
+        bot.consume(createTextMessageUpdate(57L, "@chat"));
+
+        verify(messengerMock, timeout(2000)).send(
+                57L, i18n.msg(BotLanguage.RU, "bot.error.export_unavailable"));
+        verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString());
+    }
+
+    @Test
     void slowCancelBlacklistCheckDoesNotHoldUpTheRestOfThePollingBatch() throws Exception {
         org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", mock(BotAiFlow.class));
         var checking = new CountDownLatch(1);
