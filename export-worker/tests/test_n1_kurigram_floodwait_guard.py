@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 from pyrogram.errors import FloodWait
 from pyrogram.raw.functions import Ping
+from pyrogram.raw.functions.messages import GetHistory
 from pyrogram.session import Session
 
 from pyrogram_client import (
@@ -98,6 +99,44 @@ async def test_cancel_context_is_reset_before_yield_and_on_early_close():
     assert _ACTIVE_CANCEL_CHECK.get() is None
     await iterator.aclose()
     assert _ACTIVE_CANCEL_CHECK.get() is None
+
+
+@pytest.mark.asyncio
+async def test_history_pages_are_paced_only_after_first_thirty(monkeypatch):
+    client = TelegramClient.__new__(TelegramClient)
+    call_times = []
+    fake_clock = [0.0]
+
+    async def send_page(*args, **kwargs):
+        call_times.append(fake_clock[0])
+
+    original_invoke = AsyncMock(side_effect=send_page)
+    client.client = SimpleNamespace(invoke=original_invoke)
+    client.redis_client = None
+    client._invoke_wrapped = False
+    client._wait_for_global_floodwait = AsyncMock()
+    client._install_global_floodwait_guard()
+    waits = []
+
+    async def record_wait(seconds, **kwargs):
+        waits.append(seconds)
+        fake_clock[0] += seconds
+
+    monkeypatch.setattr("pyrogram_client.cancellable_floodwait_sleep", record_wait)
+    query = GetHistory(peer=None, offset_id=0, offset_date=0, add_offset=0,
+                       limit=100, max_id=0, min_id=0, hash=0)
+
+    async def pages():
+        for _ in range(50):
+            await client.client.invoke(query)
+            yield None
+
+    async for _ in _iterate_with_cancel_check(pages(), None):
+        pass
+
+    assert waits == [1.0] * 20
+    assert call_times == [0.0] * 30 + list(range(1, 21))
+    assert original_invoke.await_count == 50
 
 
 @pytest.mark.asyncio
