@@ -105,7 +105,7 @@ jobs:
     # Use the same Redis major for the pre-SSH guard as in production.
     runs-on: ubuntu-24.04
     needs: docker
-    timeout-minutes: 15
+    timeout-minutes: 22
     concurrency:
       group: telegram-export-cleaner-production
       cancel-in-progress: false
@@ -196,8 +196,8 @@ jobs:
           port: ${{ secrets.SERVER_PORT }}
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SERVER_SSH_KEY }}
-          source: docker-compose.prod.yml,.env,ops/backup-cache.sh,ops/release-queue-guard.sh
-          target: ${{ secrets.SERVER_DEPLOY_PATH }}/
+          source: docker-compose.prod.yml,.env,ops/backup-cache.sh,ops/release-queue-guard.sh,ops/production-compose.sh
+          target: ${{ secrets.SERVER_DEPLOY_PATH }}/.deploy-${{ github.run_id }}-${{ github.run_attempt }}/
           strip_components: 0
 
       - name: SSH Deploy
@@ -211,13 +211,24 @@ jobs:
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SERVER_SSH_KEY }}
           envs: GH_TOKEN,GH_ACTOR
-          command_timeout: 12m
+          command_timeout: 20m
           script: |
             set -euo pipefail
             cd ${{ secrets.SERVER_DEPLOY_PATH }}
 
+            DEPLOY_ROOT=$(pwd -P)
+            DEPLOY_CANDIDATE="$DEPLOY_ROOT/.deploy-${{ github.run_id }}-${{ github.run_attempt }}"
+            chmod 700 "$DEPLOY_CANDIDATE"
+            chmod 600 "$DEPLOY_CANDIDATE/.env"
+
             exec 9>.production-deploy.lock
             flock -n 9 || { echo "FAIL: another deployment holds the production lock"; exit 1; }
+
+            # shellcheck source=ops/production-compose.sh
+            source "$DEPLOY_CANDIDATE/ops/production-compose.sh"
+            deployment_preflight
+            BACKUP_SCRIPT="$DEPLOY_CANDIDATE/ops/backup-cache.sh"
+            RELEASE_GUARD="$DEPLOY_CANDIDATE/ops/release-queue-guard.sh"
 
             # ── Внешняя сеть для Traefik (создаём idempotent) ────────────────
             # docker-compose.prod.yml объявляет traefik-proxy как external:
@@ -225,17 +236,10 @@ jobs:
             docker network inspect traefik-proxy >/dev/null 2>&1 \
               || docker network create traefik-proxy
 
-            # .env is generated on the GitHub runner and copied with scp so
-            # secrets are not interpolated into this remote shell script.
-            chmod 600 .env
-
-            # A worker release may bump the canonical cache content version and
-            # deliberately invalidate messages/ranges/artifacts on startup.  The
-            # first compose up below can start python-worker as soon as java-bot is
-            # healthy, so the backup must be completed before any image is pulled
-            # or container is recreated.  A missing DB is valid on first deploy;
-            # every other backup error is fatal under set -e.
-            HOST_DATA_PATH=$(docker compose -f docker-compose.prod.yml --env-file .env \
+            # A worker release may invalidate cached history on startup.
+            # Finish the backup before pulling or recreating containers.
+            # A missing DB is valid on first deploy.
+            HOST_DATA_PATH=$(candidate_compose \
               config --environment | sed -n 's/^HOST_DATA_PATH=//p')
             case "$HOST_DATA_PATH" in
               /*) ;;
@@ -272,8 +276,8 @@ jobs:
               fi
             }
             stats_snapshot before-deploy
-            chmod 700 ops/backup-cache.sh
-            TELEGRAM_CLEANER_BASE="$HOST_DATA_PATH" ops/backup-cache.sh
+            chmod 700 "$BACKUP_SCRIPT"
+            TELEGRAM_CLEANER_BASE="$HOST_DATA_PATH" "$BACKUP_SCRIPT"
 
             echo "$GH_TOKEN" | docker login ghcr.io -u "$GH_ACTOR" --password-stdin
 
@@ -290,7 +294,7 @@ jobs:
             JAVA_IMG=ghcr.io/${{ github.repository_owner }}/telegram-export-cleaner
             WORKER_IMG=ghcr.io/${{ github.repository_owner }}/telegram-export-python-worker
 
-            DEPLOY_IMAGE_TAG=$(docker compose -f docker-compose.prod.yml --env-file .env \
+            DEPLOY_IMAGE_TAG=$(candidate_compose \
               config --environment | sed -n 's/^IMAGE_TAG=//p')
             if [ -z "$DEPLOY_IMAGE_TAG" ]; then
               echo "FAIL: IMAGE_TAG отсутствует в .env"
@@ -299,6 +303,16 @@ jobs:
 
             PREV_JAVA_ID=$(docker inspect --format='{{.Image}}' telegram-export-java-bot 2>/dev/null || echo "")
             PREV_WORKER_ID=$(docker inspect --format='{{.Image}}' telegram-export-worker 2>/dev/null || echo "")
+            if [[ -n "$PREV_JAVA_ID" || -n "$PREV_WORKER_ID" ]]; then
+              if [[ -z "$PREV_JAVA_ID" || -z "$PREV_WORKER_ID" ]] ||
+                 ! previous_image_matches java-bot "$PREV_JAVA_ID" ||
+                 ! previous_image_matches python-worker "$PREV_WORKER_ID" ||
+                 ! IMAGE_TAG=rollback previous_compose config --quiet >/dev/null 2>&1; then
+                echo "FAIL: previous release is not a valid rollback checkpoint"
+                exit 1
+              fi
+            fi
+
             # if-форма обязательна под `set -e`: `[ -n "" ] && cmd` exit 1 уронит скрипт.
             if [ -n "$PREV_JAVA_ID" ];   then docker tag "$PREV_JAVA_ID"   "$JAVA_IMG:rollback";   fi
             if [ -n "$PREV_WORKER_ID" ]; then docker tag "$PREV_WORKER_ID" "$WORKER_IMG:rollback"; fi
@@ -306,7 +320,7 @@ jobs:
 
             rollback() {
               if [ "$CANDIDATE_WORKER_MAY_HAVE_RUN" = "1" ]; then
-                if ! ops/release-queue-guard.sh; then
+                if ! "$RELEASE_GUARD"; then
                   echo "FAIL: candidate worker is not proven idle; not rolling back over possible in-flight work"
                   return 1
                 fi
@@ -314,21 +328,21 @@ jobs:
               echo "Откат стека на предыдущие образы..."
               if [ -z "$PREV_JAVA_ID" ] || [ -z "$PREV_WORKER_ID" ]; then
                 echo "Rollback-точка неполная — останавливаем стек, чтобы не запускать смешанную версию"
-                docker compose -f docker-compose.prod.yml --env-file .env down || true
+                candidate_compose down || true
                 return
               fi
 
-              IMAGE_TAG=rollback docker compose -f docker-compose.prod.yml --env-file .env \
-                up -d --force-recreate --remove-orphans
+              IMAGE_TAG=rollback previous_compose \
+                up -d --force-recreate --remove-orphans --wait --wait-timeout 90
             }
 
             # If pull/up fails, restore the previous running images instead of leaving
             # a partially updated stack. Keep explicit health-check rollbacks below.
-            if ! docker compose -f docker-compose.prod.yml --env-file .env pull; then
+            if ! candidate_compose pull; then
               echo "FAIL: image pull failed; preserving previous stack"
               exit 1
             fi
-            chmod 700 ops/release-queue-guard.sh
+            chmod 700 "$RELEASE_GUARD"
             RELEASE_GUARD_HANDOFF=$(mktemp)
             cleanup_pre_compose() {
               PREVIOUS_CONTAINER=$(cat "$RELEASE_GUARD_HANDOFF")
@@ -342,13 +356,13 @@ jobs:
             trap 'exit 143' TERM
             trap 'exit 130' INT
             trap 'exit 129' HUP
-            ops/release-queue-guard.sh >"$RELEASE_GUARD_HANDOFF"
+            "$RELEASE_GUARD" >"$RELEASE_GUARD_HANDOFF"
             CANDIDATE_WORKER_MAY_HAVE_RUN=0
 
             # Do not let the candidate claim jobs until Java / routing pass.
             trap - EXIT
             rm -f -- "$RELEASE_GUARD_HANDOFF"
-            if ! docker compose -f docker-compose.prod.yml --env-file .env up -d --remove-orphans --scale python-worker=0; then
+            if ! candidate_compose up -d --remove-orphans --scale python-worker=0; then
               echo "FAIL: docker compose up failed; restoring previous images"
               rollback
               exit 1
@@ -368,11 +382,11 @@ jobs:
             if [ -z "$HEALTH_OK" ]; then
               echo "FAIL: /api/health не отвечает 90 сек — деплой сломан"
               echo "--- docker ps ---"
-              docker compose -f docker-compose.prod.yml ps
+              candidate_compose ps || true
               echo "--- java-bot logs (tail 100) ---"
-              docker compose -f docker-compose.prod.yml logs --tail=100 java-bot || true
+              candidate_compose logs --tail=100 java-bot || true
               echo "--- python-worker logs (tail 50) ---"
-              docker compose -f docker-compose.prod.yml logs --tail=50 python-worker || true
+              candidate_compose logs --tail=50 python-worker || true
               rollback
               exit 1
             fi
@@ -384,13 +398,13 @@ jobs:
             echo "=== TRAEFIK ROUTING DIAGNOSTICS ==="
 
             echo "--- docker compose ps ---"
-            docker compose -f docker-compose.prod.yml ps
+            candidate_compose ps || true
 
             echo "--- socket-proxy logs (tail 30) ---"
-            docker compose -f docker-compose.prod.yml logs --tail=30 socket-proxy || true
+            candidate_compose logs --tail=30 socket-proxy || true
 
             echo "--- traefik logs (tail 50) ---"
-            docker compose -f docker-compose.prod.yml logs --tail=50 traefik || true
+            candidate_compose logs --tail=50 traefik || true
 
             echo "--- socket-proxy reachability from traefik container ---"
             # Проверяем: может ли Traefik говорить с socket-proxy на порту 2375
@@ -408,8 +422,8 @@ jobs:
             echo "--- real Traefik HTTP smoke test (through routing, NOT bypass) ---"
             # Значение разбирает сам Docker Compose: dotenv-кавычки снимаются,
             # а секреты не исполняются как shell-код и не печатаются в лог.
-            DOMAIN=$(docker compose -f docker-compose.prod.yml --env-file .env \
-              config --environment | sed -n 's/^TRAEFIK_DASHBOARD_DOMAIN=//p')
+            DOMAIN=$(candidate_compose \
+              config --environment | sed -n 's/^TRAEFIK_DASHBOARD_DOMAIN=//p' || true)
             case "$DOMAIN" in
               ""|*[!A-Za-z0-9.-]*)
                 echo "FAIL: TRAEFIK_DASHBOARD_DOMAIN отсутствует или не является hostname"
@@ -426,7 +440,7 @@ jobs:
               if [ "$HTTP_CODE" != "200" ] && [ "$HTTP_CODE" != "302" ] && [ "$HTTP_CODE" != "301" ]; then
                 echo "FAIL: Traefik smoke test вернул $HTTP_CODE — routing не работает"
                 echo "--- traefik logs (extended, tail 100) ---"
-                docker compose -f docker-compose.prod.yml logs --tail=100 traefik || true
+                candidate_compose logs --tail=100 traefik || true
                 rollback
                 exit 1
               fi
@@ -439,7 +453,7 @@ jobs:
             # ── Запуск python-worker после того как java-bot здоров ───────────
             echo "Запускаем python-worker..."
             # Creating without starting cannot claim any work; allow rollback on failure here.
-            if ! docker compose -f docker-compose.prod.yml --env-file .env up -d --no-deps --no-start python-worker; then
+            if ! candidate_compose up -d --no-deps --no-start python-worker; then
               echo "FAIL: python-worker could not be created"
               rollback
               exit 1
@@ -463,22 +477,28 @@ jobs:
               exit 1
             fi
             WORKER_OK=""
-            for i in $(seq 1 20); do
-              WORKER_STATUS=$(docker inspect --format='{{.State.Status}}' "$CANDIDATE_WORKER_ID" 2>/dev/null || echo "missing")
-              if [ "$WORKER_STATUS" = "running" ]; then
+            # Match the worker image startup grace for SQLite cache migrations.
+            for i in $(seq 1 200); do
+              WORKER_STATUS=$(docker inspect --format='{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$CANDIDATE_WORKER_ID" 2>/dev/null || echo "missing")
+              if [ "$WORKER_STATUS" = "healthy" ]; then
                 WORKER_OK=1
-                echo "python-worker запущен после $((i*3)) сек"
+                echo "python-worker healthy after $((i*3)) seconds"
                 break
               fi
               sleep 3
             done
             if [ -z "$WORKER_OK" ]; then
-              echo "FAIL: python-worker не запустился за 60 сек"
-              docker compose -f docker-compose.prod.yml logs --tail=50 python-worker || true
+              echo "FAIL: python-worker did not become healthy within 10 minutes"
+              candidate_compose logs --tail=50 python-worker || true
               rollback
               exit 1
             fi
 
+            if ! deployment_promote; then
+              echo "FAIL: could not record active release"
+              rollback
+              exit 1
+            fi
             stats_snapshot after-deploy
 
             # Clean up only our project images (avoid deleting other containers on server).
