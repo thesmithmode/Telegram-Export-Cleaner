@@ -215,6 +215,35 @@ class ExportBotTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "ai:summary:fixture", "ai:resume:fixture", "ai:retry:fixture", "ai:smaller:fixture"
+    })
+    void analysisConfirmationIsDispatchedThroughThePrivateCallbackFlow(String data) {
+        var ai = mock(BotAiFlow.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
+        when(ai.callback(any(), any(), any())).thenReturn(true);
+
+        bot.consume(createCallbackUpdate(42L, data));
+
+        verify(ai).callback(any(), any(), any());
+        verify(securityGateMock).isAiFlooded(42L);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"/start", "my instructions"})
+    void replyGoesThroughTheAiFlowWithoutChangingItsText(String text) {
+        var ai = mock(BotAiFlow.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
+        when(ai.message(any(), any())).thenReturn(true);
+        var update = createTextMessageUpdate(42L, text);
+        update.getMessage().setReplyToMessage(new Message());
+
+        bot.consume(update);
+
+        verify(ai).message(eq(update.getMessage()), any());
+    }
+
     @Test
     void pollingBoundsTheTotalNumberOfAcceptedUpdatesAcrossOwners() throws Exception {
         var ai = mock(BotAiFlow.class);
