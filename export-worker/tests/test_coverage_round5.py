@@ -62,7 +62,7 @@ def make_job(**overrides) -> ExportRequest:
 
 
 def _bare_worker() -> ExportWorker:
-    w = ExportWorker.__new__(ExportWorker)
+    w = ExportWorker()
     w.telegram_client = None
     w.queue_consumer = None
     w.java_client = None

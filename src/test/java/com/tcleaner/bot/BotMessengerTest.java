@@ -76,6 +76,26 @@ class BotMessengerTest {
     }
 
     @Test
+    void queueEditsUseDroppableBackgroundAdmission() throws TelegramApiException {
+        setupMessenger();
+        var redis = mock(org.springframework.data.redis.core.StringRedisTemplate.class);
+        var keys = List.of("{tec-bot-api}:global", "{tec-bot-api}:chat:42", "{tec-bot-api}:background");
+        when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class),
+                org.mockito.ArgumentMatchers.eq(keys), org.mockito.ArgumentMatchers.eq("background")))
+                .thenReturn(200L, null, 0L)
+                .thenThrow(new org.springframework.dao.DataAccessResourceFailureException("fixture"));
+        var outbound = new BotMessenger(mockTelegramClient, "synthetic", redis);
+
+        outbound.editQueuePosition(42, 3, "busy", null);
+        outbound.editQueuePosition(42, 3, "unknown", null);
+        outbound.editQueuePosition(42, 3, "admitted", null);
+        outbound.editQueuePosition(42, 3, "outage", null);
+        verify(mockTelegramClient).execute(any(EditMessageText.class));
+        botMessenger.editQueuePosition(42, 3, "standalone", null);
+        verify(mockTelegramClient, times(2)).execute(any(EditMessageText.class));
+    }
+
+    @Test
     void rateLimiterFailsOpenOnRedisOutageButDoesNotWaitAnUnboundedTime() throws TelegramApiException {
         var redis = mock(org.springframework.data.redis.core.StringRedisTemplate.class);
         var keys = List.of("{tec-bot-api}:global");
