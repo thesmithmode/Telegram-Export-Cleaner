@@ -1647,6 +1647,17 @@ class ExportBotTest {
         }
 
         @Test
+        void enqueueWithInvalidWorkerSessionNotifiesUserOfTemporaryOutage() {
+            when(jobProducerMock.enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString()))
+                    .thenThrow(new ExportJobProducer.WorkerUnavailableException());
+
+            bot.consume(createTextMessageUpdate(53L, "@chan"));
+            bot.consume(createCallbackUpdate(53L, ExportBot.CB_EXPORT_ALL));
+
+            verify(messengerMock).send(53L, i18n.msg(BotLanguage.RU, "bot.error.export_unavailable"));
+        }
+
+        @Test
         @DisplayName("enqueue бросает RuntimeException: сообщение об ошибке очереди")
         void enqueueRuntimeExceptionNotifiesUser() {
             when(jobProducerMock.enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString()))
