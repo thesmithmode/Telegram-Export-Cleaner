@@ -980,6 +980,40 @@ class TestTelegramClientResolveCanonical:
         result = await tc._resolve_via_canonical_mapping(-100123)
         assert result is None
 
+    async def test_numeric_resolution_does_not_cache_when_canonical_lookup_fails(self, monkeypatch):
+        from pyrogram.errors import PeerIdInvalid
+
+        tc = _bare_tc()
+        tc.client.get_chat = AsyncMock(side_effect=PeerIdInvalid("fixture"))
+        tc.redis_client = AsyncMock()
+        tc.redis_client.get.side_effect = TimeoutError("fixture")
+        monkeypatch.setattr("pyrogram_client.settings.TELEGRAM_SESSION_STRING", "fixture-session")
+        monkeypatch.setattr(tc, "_RESOLVE_FALLBACK_DELAY_SECONDS", 0)
+
+        async def dialogs(**_kwargs):
+            if False:
+                yield
+
+        tc.client.get_dialogs = dialogs
+
+        assert await tc._resolve_numeric_chat_id(100) == (False, None, "CHAT_NOT_ACCESSIBLE")
+        tc.redis_client.set.assert_not_awaited()
+
+    async def test_numeric_resolve_uses_canonical_mapping_even_when_dialog_budget_is_exhausted(self):
+        from types import SimpleNamespace
+
+        tc = _bare_tc()
+        tc.redis_client = AsyncMock()
+        tc.redis_client.get.return_value = b"fixture_chat"
+        tc.client.get_chat = AsyncMock(return_value=SimpleNamespace(
+            id=-100123, title="Example", username="fixture_chat", type="supergroup",
+        ))
+        tc._reserve_dialog_sync = lambda: False
+
+        accessible, info, error = await tc._resolve_numeric_chat_id(-100123)
+        assert accessible and info["id"] == -100123 and error is None
+        tc.client.get_dialogs.assert_not_called()
+
 
 class TestBuildChatInfo:
     def test_build_chat_info_empty_fields(self):
