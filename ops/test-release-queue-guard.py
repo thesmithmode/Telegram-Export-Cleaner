@@ -311,6 +311,52 @@ class WorkerStartupRollbackTests(unittest.TestCase):
                 self.assertIn("candidate worker is not proven idle", result.stdout)
 
 
+class StatsSnapshotTests(unittest.TestCase):
+    def test_stats_snapshot_distinguishes_missing_stream_from_redis_failure(self):
+        workflow = (SCRIPT.parent.parent / ".github/workflows/build.yml").read_text()
+        start = workflow.index("            stats_snapshot() {")
+        end = workflow.index("            chmod 700 ops/backup-cache.sh", start)
+        snapshot = textwrap.dedent(workflow[start:end])
+        for scenario, expected, unexpected in (
+            ("success", "fixture-group", "WARN:"),
+            ("missing", "Stats stream not created yet", "WARN:"),
+            ("auth", "WARN: Redis stats snapshot unavailable", "fixture-sensitive-detail"),
+        ):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as work:
+                folder = Path(work)
+                docker = folder / "docker"
+                docker.write_text(textwrap.dedent(r"""
+                    #!/usr/bin/env bash
+                    set -eu
+                    if [[ "$*" == "exec telegram-export-java-bot printenv STATS_STREAM_KEY" ]]; then
+                      echo 'stats:fixture'
+                      exit 0
+                    fi
+                    [[ "$1 $2 $3 $4 $6 $7" == 'exec telegram-export-redis sh -c sh stats:fixture' ]]
+                    [[ "$5" == *'REDISCLI_AUTH='*'/run/secrets/REDIS_PASSWORD'* ]]
+                    [[ "$5" == *'redis-cli -e XINFO GROUPS "$1"'* ]]
+                    case "$SCENARIO" in
+                      success) echo fixture-group ;;
+                      missing) echo 'ERR no such key'; exit 1 ;;
+                      auth) echo 'NOAUTH fixture-sensitive-detail' >&2; exit 1 ;;
+                    esac
+                """).lstrip())
+                docker.chmod(0o700)
+                result = subprocess.run(
+                    ["bash", "-euc", snapshot],
+                    env=os.environ | {
+                        "PATH": f"{folder}:{os.environ['PATH']}",
+                        "HOST_DATA_PATH": work,
+                        "SCENARIO": scenario,
+                    },
+                    capture_output=True, text=True, timeout=5,
+                )
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 0, output)
+                self.assertIn(expected, output)
+                self.assertNotIn(unexpected, output)
+
+
 @unittest.skipUnless(shutil.which("redis-server") and shutil.which("redis-cli"),
                      "requires Redis 7 binaries on PATH")
 class RedisFenceIntegrationTest(unittest.TestCase):

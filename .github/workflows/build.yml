@@ -249,7 +249,21 @@ jobs:
               echo "Stats ingestion snapshot: $1"
               STATS_KEY=$(docker exec telegram-export-java-bot printenv STATS_STREAM_KEY 2>/dev/null || true)
               if [ -n "$STATS_KEY" ]; then
-                docker exec telegram-export-redis redis-cli XINFO GROUPS "$STATS_KEY" || true
+                local groups
+                if groups=$(timeout 3s docker exec telegram-export-redis sh -c '
+                  set -e
+                  if [ -r /run/secrets/REDIS_PASSWORD ]; then
+                    REDISCLI_AUTH=$(cat /run/secrets/REDIS_PASSWORD)
+                    export REDISCLI_AUTH
+                  fi
+                  exec redis-cli -e XINFO GROUPS "$1"
+                ' sh "$STATS_KEY" 2>&1); then
+                  printf '%s\n' "$groups"
+                elif [[ "$groups" == "ERR no such key" ]]; then
+                  echo "Stats stream not created yet"
+                else
+                  echo "WARN: Redis stats snapshot unavailable" >&2
+                fi
               fi
               if [ -f "$HOST_DATA_PATH/dashboard/dashboard.db" ]; then
                 sqlite3 -readonly "$HOST_DATA_PATH/dashboard/dashboard.db" \
