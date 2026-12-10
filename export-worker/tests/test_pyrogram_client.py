@@ -2866,3 +2866,41 @@ class TestCoverageEdges:
         with patch.object(pyrogram_client, "TelegramClient", return_value=fake):
             with pytest.raises(RuntimeError, match="connect failed"):
                 await pyrogram_client.create_client()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["wrong_id", "no_id", "rpc_failure", "flood", "second_parse_failure", "list"])
+async def test_history_conversion_recovery_keeps_integrity_and_flood_semantics(outcome):
+    client = TelegramClient()
+    original_error = ValueError("unparseable fixture")
+    replacement = SimpleNamespace(id=12, empty=False, chat=SimpleNamespace(id=101))
+    original = SimpleNamespace(id=12)
+    client.client = AsyncMock()
+    client._convert_message = AsyncMock(side_effect=[original_error, "converted"])
+    expected = ValueError
+    if outcome == "wrong_id":
+        client.client.get_messages.return_value = SimpleNamespace(id=13)
+    elif outcome == "no_id":
+        original.id = None
+    elif outcome == "rpc_failure":
+        client.client.get_messages.side_effect = RuntimeError("fixture")
+    elif outcome == "flood":
+        client.client.get_messages.side_effect = FloodWait(5)
+        expected = FloodWait
+    elif outcome == "second_parse_failure":
+        client.client.get_messages.return_value = replacement
+        client._convert_message.side_effect = [original_error, TypeError("fixture")]
+    else:
+        client.client.get_messages.return_value = [SimpleNamespace(id=13), replacement]
+        assert await client._convert_message_with_refetch(101, original) == "converted"
+        client.client.get_messages.assert_awaited_once_with(101, 12)
+        return
+
+    with pytest.raises(expected) as raised:
+        await client._convert_message_with_refetch(101, original)
+    if expected is ValueError:
+        assert raised.value is original_error
+    if outcome == "no_id":
+        client.client.get_messages.assert_not_awaited()
+    else:
+        client.client.get_messages.assert_awaited_once_with(101, 12)
