@@ -17,6 +17,7 @@ import org.springframework.stereotype.Component;
 import org.telegram.telegrambots.longpolling.interfaces.LongPollingUpdateConsumer;
 import org.telegram.telegrambots.longpolling.starter.SpringLongPollingBot;
 
+import org.telegram.telegrambots.meta.api.methods.updates.GetUpdates;
 import org.telegram.telegrambots.meta.api.objects.CallbackQuery;
 import org.telegram.telegrambots.meta.api.objects.Update;
 import org.telegram.telegrambots.meta.api.objects.User;
@@ -112,6 +113,7 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
             1, 1, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(8),
             new ThreadPoolExecutor.DiscardPolicy());
     private boolean stopping;
+    private final PollingAcknowledgements pollingAcknowledgements = new PollingAcknowledgements();
     private final Counter overloadDrops;
     private final String botToken;
     private final String miniAppUrl;
@@ -194,7 +196,20 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
 
     @Override
     public void consume(List<Update> batch) {
-        batch.forEach(this::enqueueUpdate);
+        synchronized (pendingByOwner) {
+            if (stopping) {
+                return;
+            }
+            pollingAcknowledgements.register(batch);
+            for (Update update : batch) {
+                enqueueUpdate(update).whenComplete((ignored, failure) ->
+                        pollingAcknowledgements.finished(update.getUpdateId()));
+            }
+        }
+    }
+
+    GetUpdates nextUpdatesRequest(Integer receivedWatermark) {
+        return pollingAcknowledgements.nextRequest(receivedWatermark);
     }
 
     private CompletableFuture<Void> enqueueUpdate(Update update) {
