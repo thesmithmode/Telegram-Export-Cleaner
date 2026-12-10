@@ -3,6 +3,7 @@ import os
 import re
 import tempfile
 from pathlib import Path
+import pytest
 
 import asyncio
 from unittest.mock import patch
@@ -87,6 +88,7 @@ class TestDeploymentWiring:
 
     def test_application_properties_maps_env_to_api_key(self):
         props = (REPO_ROOT / "src/main/resources/application.properties").read_text(encoding="utf-8")
+        assert "spring.config.import=optional:configtree:/run/secrets/" in props
         assert re.search(r"^api\.key=\$\{JAVA_API_KEY:?\}?", props, re.MULTILINE), (
             "application.properties должен содержать 'api.key=${JAVA_API_KEY:}', "
             "иначе Spring не увидит env var и ApiKeyFilter упадёт на старте."
@@ -95,16 +97,47 @@ class TestDeploymentWiring:
     def test_compose_prod_exposes_key_to_java_bot(self):
         compose = (REPO_ROOT / "docker-compose.prod.yml").read_text(encoding="utf-8")
         java_bot_block = _extract_service_block(compose, "java-bot")
-        assert "JAVA_API_KEY=${JAVA_API_KEY}" in java_bot_block, (
-            "java-bot должен получать JAVA_API_KEY из .env"
+        assert "source: java_api_key" in java_bot_block and "target: JAVA_API_KEY" in java_bot_block
+        assert "JAVA_API_KEY=${JAVA_API_KEY}" not in java_bot_block, (
+            "JAVA_API_KEY должен передаваться через Compose secret, не environment"
         )
 
     def test_compose_prod_exposes_key_to_python_worker(self):
         compose = (REPO_ROOT / "docker-compose.prod.yml").read_text(encoding="utf-8")
         worker_block = _extract_service_block(compose, "python-worker")
-        assert "JAVA_API_KEY=${JAVA_API_KEY}" in worker_block, (
-            "python-worker должен получать JAVA_API_KEY — иначе 401 на /api/convert"
+        assert "source: java_api_key" in worker_block and "target: JAVA_API_KEY" in worker_block
+        assert "JAVA_API_KEY=${JAVA_API_KEY}" not in worker_block, (
+            "JAVA_API_KEY должен передаваться через Compose secret, не environment"
         )
+
+    def test_compose_secrets_are_readable_by_nonroot_service_users(self):
+        for compose_name in ("docker-compose.yml", "docker-compose.prod.yml"):
+            compose = (REPO_ROOT / compose_name).read_text(encoding="utf-8")
+            assert "source: java_api_key" in compose
+            assert 'uid: "100"' in compose and 'gid: "101"' in compose
+            assert 'uid: "999"' in compose and 'gid: "999"' in compose
+            assert "mode: 0400" in compose
+
+    def test_worker_settings_load_existing_credentials_from_secret_files(self, tmp_path, monkeypatch):
+        from config import Settings
+
+        names = {
+            "TELEGRAM_API_ID": "12345",
+            "TELEGRAM_API_HASH": "telegram-hash",
+            "TELEGRAM_SESSION_STRING": "session-string",
+            "JAVA_API_KEY": "internal-api-key",
+            "REDIS_PASSWORD": "redis-password",
+        }
+        for name, value in names.items():
+            (tmp_path / name).write_text(value, encoding="utf-8")
+            monkeypatch.delenv(name, raising=False)
+
+        settings = Settings(_env_file=None, _secrets_dir=tmp_path)
+        assert settings.TELEGRAM_API_ID == 12345
+        assert settings.TELEGRAM_API_HASH == "telegram-hash"
+        assert settings.TELEGRAM_SESSION_STRING == "session-string"
+        assert settings.JAVA_API_KEY == "internal-api-key"
+        assert settings.REDIS_PASSWORD == "redis-password"
 
     def test_build_workflow_writes_key_to_env_file(self):
         build = (REPO_ROOT / ".github/workflows/build.yml").read_text(encoding="utf-8")
