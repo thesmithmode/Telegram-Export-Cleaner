@@ -44,6 +44,15 @@ class AiVaultTest {
     }
 
     @Test
+    void repeatedOfferForSameDeliveredMessageReturnsTheOriginalCallbackId() {
+        String first = vault.offer(42, 17, 100);
+        assertThat(vault.offer(42, 17, 100)).isEqualTo(first);
+        assertThat(vault.offer(43, 17, 100)).isNotEqualTo(first);
+        assertThatThrownBy(() -> vault.offer(42, 17, 101)).isInstanceOf(AiVault.Unavailable.class);
+        assertThat(vault.offerSize(42, first, 17)).isEqualTo(100);
+    }
+
+    @Test
     void supportsControlledRotationAndUsesFreshNonces() {
         byte[] first = vault.seal(FIXTURE, "owner:1");
         byte[] second = vault.seal(FIXTURE, "owner:1");
