@@ -44,6 +44,35 @@ class PollingAcknowledgementsTest {
     }
 
     @Test
+    void registeredPollingTransportUsesTheProcessedWatermark() throws Exception {
+        var application = org.mockito.Mockito.mock(
+                org.telegram.telegrambots.longpolling.TelegramBotsLongPollingApplication.class);
+        var bot = org.mockito.Mockito.mock(ExportBot.class);
+        @SuppressWarnings("unchecked")
+        org.springframework.beans.factory.ObjectProvider<org.telegram.telegrambots.meta.TelegramUrl> urls =
+                org.mockito.Mockito.mock(org.springframework.beans.factory.ObjectProvider.class);
+        var tracker = new PollingAcknowledgements();
+        tracker.register(List.of(update(50), update(51)));
+        tracker.finished(51);
+
+        org.mockito.Mockito.when(bot.getBotToken()).thenReturn("synthetic");
+        org.mockito.Mockito.when(bot.getUpdatesConsumer()).thenReturn(bot);
+        org.mockito.Mockito.when(bot.nextUpdatesRequest(51)).thenAnswer(x -> tracker.nextRequest(51));
+
+        new BotConfig().telegramBotInitializer(application, bot, urls).afterPropertiesSet();
+
+        @SuppressWarnings("unchecked")
+        org.mockito.ArgumentCaptor<java.util.function.Function<Integer,
+                org.telegram.telegrambots.meta.api.methods.updates.GetUpdates>> generator =
+                org.mockito.ArgumentCaptor.forClass(java.util.function.Function.class);
+        org.mockito.Mockito.verify(application).registerBot(org.mockito.ArgumentMatchers.eq("synthetic"),
+                org.mockito.ArgumentMatchers.any(), generator.capture(), org.mockito.ArgumentMatchers.same(bot));
+        assertThat(generator.getValue().apply(51).getOffset()).isEqualTo(1);
+        tracker.finished(50);
+        assertThat(generator.getValue().apply(51).getOffset()).isEqualTo(52);
+    }
+
+    @Test
     void restartDoesNotAcknowledgeUpdatesKeptOnlyInThePreviousProcessesMemory() {
         var previous = new PollingAcknowledgements();
         previous.register(List.of(update(10), update(11)));

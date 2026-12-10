@@ -221,7 +221,8 @@ class BotMessengerTest {
         when(mockTelegramClient.execute(any(SendMessage.class)))
                 .thenReturn(delivered)
                 .thenReturn(null)
-                .thenThrow(throttled, badRequest, unauthorized, unknownStatus, blocked)
+                .thenThrow(throttled, badRequest, unauthorized, unknownStatus, blocked,
+                        telegramRequestException(302, "redirect"), telegramRequestException(503, "upstream unavailable"))
                 .thenThrow(new TelegramApiException("network down"));
 
         assertEquals(BotMessenger.SendOutcome.DELIVERED,
@@ -237,6 +238,10 @@ class BotMessengerTest {
         assertEquals(BotMessenger.SendOutcome.RETRYABLE_FAILURE,
                 botMessenger.trySendWithKeyboardOutcome(12L, "confirm", null));
         assertEquals(BotMessenger.SendOutcome.RECIPIENT_UNREACHABLE,
+                botMessenger.trySendWithKeyboardOutcome(12L, "confirm", null));
+        assertEquals(BotMessenger.SendOutcome.RETRYABLE_FAILURE,
+                botMessenger.trySendWithKeyboardOutcome(12L, "confirm", null));
+        assertEquals(BotMessenger.SendOutcome.RETRYABLE_FAILURE,
                 botMessenger.trySendWithKeyboardOutcome(12L, "confirm", null));
         assertEquals(BotMessenger.SendOutcome.RETRYABLE_FAILURE,
                 botMessenger.trySendWithKeyboardOutcome(12L, "confirm", null));
