@@ -2904,3 +2904,76 @@ async def test_history_conversion_recovery_keeps_integrity_and_flood_semantics(o
         client.client.get_messages.assert_not_awaited()
     else:
         client.client.get_messages.assert_awaited_once_with(101, 12)
+
+
+class TestNumericDialogBudget:
+    @staticmethod
+    def worker():
+        from fakeredis import FakeRedis
+        from pyrogram.errors import PeerIdInvalid
+
+        worker = TelegramClient()
+        worker.is_connected = True
+        redis_fixture = FakeRedis()
+        worker.redis_client = AsyncMock()
+        for operation in ("get", "set", "keys", "ttl"):
+            getattr(worker.redis_client, operation).side_effect = getattr(redis_fixture, operation)
+        worker.redis_client.aclose.side_effect = redis_fixture.close
+        worker.client = MagicMock()
+        worker.client.get_chat = AsyncMock(side_effect=PeerIdInvalid("fixture"))
+
+        async def dialogs(**_kwargs):
+            if False:
+                yield
+
+        worker.client.get_dialogs.side_effect = dialogs
+        worker._RESOLVE_FALLBACK_DELAY_SECONDS = 0
+        return worker
+
+    @pytest.mark.asyncio
+    async def test_only_final_miss_is_cached_and_scoped_to_session(self, monkeypatch):
+        worker = self.worker()
+        monkeypatch.setattr("pyrogram_client.settings.TELEGRAM_SESSION_STRING", "fixture-session")
+        try:
+            for _ in range(5):
+                assert await worker._resolve_numeric_chat_id(141) == (False, None, "CHAT_NOT_ACCESSIBLE")
+            assert worker.client.get_dialogs.call_count == 1
+            keys = await worker.redis_client.keys("tg:numeric_miss:*")
+            assert len(keys) == 1
+            assert await worker.redis_client.ttl(keys[0]) in (599, 600)
+            assert b"fixture-session" not in keys[0]
+            monkeypatch.setattr("pyrogram_client.settings.TELEGRAM_SESSION_STRING", "rotated-fixture")
+            await worker._resolve_numeric_chat_id(141)
+            assert worker.client.get_dialogs.call_count == 2
+        finally:
+            await worker.redis_client.aclose()
+
+    @pytest.mark.asyncio
+    async def test_scan_budget_does_not_label_unknown_peer_as_inaccessible(self, monkeypatch):
+        worker = self.worker()
+        now = [1000.0]
+        monkeypatch.setattr("pyrogram_client.time.monotonic", lambda: now[0])
+        monkeypatch.setattr("pyrogram_client.settings.TELEGRAM_SESSION_STRING", "fixture-session")
+        try:
+            for ident in range(100, 106):
+                assert (await worker._resolve_numeric_chat_id(ident))[2] == "CHAT_NOT_ACCESSIBLE"
+            assert await worker._resolve_numeric_chat_id(106) == (False, None, "UNKNOWN")
+            assert worker.client.get_dialogs.call_count == 6
+            now[0] += 3600
+            assert (await worker._resolve_numeric_chat_id(106))[2] == "CHAT_NOT_ACCESSIBLE"
+            assert worker.client.get_dialogs.call_count == 7
+        finally:
+            await worker.redis_client.aclose()
+
+    @pytest.mark.asyncio
+    async def test_dialog_transport_failure_is_not_cached(self, monkeypatch):
+        worker = self.worker()
+        monkeypatch.setattr("pyrogram_client.settings.TELEGRAM_SESSION_STRING", "fixture-session")
+        try:
+            worker.client.get_chat.side_effect = TimeoutError()
+            await worker._resolve_numeric_chat_id(141)
+            await worker._resolve_numeric_chat_id(141)
+            assert worker.client.get_dialogs.call_count == 2
+            assert not await worker.redis_client.keys("tg:numeric_miss:*")
+        finally:
+            await worker.redis_client.aclose()

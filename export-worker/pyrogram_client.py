@@ -437,6 +437,9 @@ class TelegramClient:
     _SEEN_IDS_MAX: int = 20_000
     _RICH_PAGE_CACHE_MAX: int = 1_000
     _RESOLVE_DIALOG_SYNC_LIMIT: int = 1_000
+    _DIALOG_SYNC_BUDGET = 6
+    _DIALOG_SYNC_WINDOW = 3600
+    _NUMERIC_MISS_TTL = 600
     _MAX_SKIPPED_MESSAGE_RATIO: float = 0.05
 
     def __init__(self):
@@ -1531,17 +1534,90 @@ class TelegramClient:
     async def _resolve_numeric_chat_id(
         self, chat_id: int, is_cancelled_fn: Optional[CancelCheck] = None
     ) -> tuple[bool, Optional[dict], Optional[str]]:
-        # Fallback 1: sync dialog list
+        # A miss is meaningful only for this account and is never authorization.
+        # The normal get_chat and public-eligibility checks still run first.
+        session = settings.TELEGRAM_SESSION_STRING
+        key = None
+        if self.redis_client is not None and session:
+            scope = hashlib.sha256(session.encode("utf-8")).hexdigest()
+            key = f"tg:numeric_miss:{scope}:{chat_id}"
+            try:
+                if await self.redis_client.get(key) in (b"1", "1"):
+                    return (False, None, "CHAT_NOT_ACCESSIBLE")
+            except Exception:
+                # Redis hints are expendable. Local RPC limits still apply.
+                logger.debug("Unable to read Telegram numeric resolve hint")
+
+        with _cancel_check_scope(is_cancelled_fn):
+            return await self._resolve_numeric_chat_id_uncached(chat_id, is_cancelled_fn, key)
+
+    def _reserve_dialog_sync(self) -> bool:
+        # One sequential MTProto worker per account. Keep budget state local so
+        # Redis degradation cannot turn it into unlimited dialog scans.
+        if not hasattr(self, "_dialog_sync_times"):
+            self._dialog_sync_times = deque()
+        now = time.monotonic()
+        while self._dialog_sync_times and now - self._dialog_sync_times[0] >= self._DIALOG_SYNC_WINDOW:
+            self._dialog_sync_times.popleft()
+        if len(self._dialog_sync_times) >= self._DIALOG_SYNC_BUDGET:
+            return False
+        self._dialog_sync_times.append(now)
+        return True
+
+    async def _resolve_numeric_chat_id_uncached(
+        self, chat_id: int, is_cancelled_fn: Optional[CancelCheck], miss_key: Optional[str],
+    ) -> tuple[bool, Optional[dict], Optional[str]]:
+        dialog_admitted = self._reserve_dialog_sync()
+        definitive = False
+        if dialog_admitted:
+            result, definitive = await self._resolve_after_dialog_sync(chat_id, is_cancelled_fn)
+            if result is not None:
+                return result
+            await asyncio.sleep(self._RESOLVE_FALLBACK_DELAY_SECONDS)
+
+        # Fallback 2: raw MTProto с access_hash=0 для публичных каналов.
+        # Используем ответ GetChannels напрямую (username из ответа) вместо
+        # повторного get_chat(numeric_id) — это надёжнее, т.к. не зависит
+        # от сайд-эффекта кэша Pyrogram.
+        if chat_id < -1000000000000:
+            result, raw_miss = await self._resolve_via_raw_channel(chat_id, is_cancelled_fn)
+            if result is not None:
+                return result
+            definitive = definitive and raw_miss
+            await asyncio.sleep(self._RESOLVE_FALLBACK_DELAY_SECONDS)
+
+        # Fallback 3: Redis canonical reverse mapping (username → numeric_id)
+        try:
+            result = await self._resolve_via_canonical_mapping(chat_id, propagate_errors=True)
+        except (ExportCancelled, *_FLOOD_WAIT_ERRORS):
+            raise
+        except Exception:
+            result, definitive = None, False
+        if result is not None:
+            return result
+        if definitive and miss_key is not None:
+            try:
+                await self.redis_client.set(miss_key, "1", ex=self._NUMERIC_MISS_TTL)
+            except Exception:
+                logger.debug("Unable to save Telegram numeric resolve hint")
+        # No scan means a peer missing from the local cache is inconclusive.
+        return (False, None, "CHAT_NOT_ACCESSIBLE" if dialog_admitted else "UNKNOWN")
+
+    async def _resolve_after_dialog_sync(
+        self, chat_id: int, is_cancelled_fn: Optional[CancelCheck],
+    ):
+        scanned = False
         logger.warning(f"Chat {chat_id} not in cache. Syncing dialog list and retrying...")
         try:
             async for _ in self.client.get_dialogs(limit=self._RESOLVE_DIALOG_SYNC_LIMIT):
                 pass
+            scanned = True
             chat = await self.client.get_chat(chat_id)
             logger.info(f"Successfully resolved chat {chat_id} after cache sync")
             chat_info = await self._export_chat_info(chat)
             rejection = self._validate_public_export_chat(chat_info, chat_id)
             if rejection:
-                return (False, None, rejection)
+                return (False, None, rejection), False
             # Сохранить canonical mapping если у чата есть username
             username = chat_info.get("username")
             if username and self.redis_client:
@@ -1552,21 +1628,25 @@ class TelegramClient:
                     logger.info(f"Saved canonical mapping: canonical:{chat_id} → {username}")
                 except Exception as redis_err:
                     logger.warning(f"Failed to save canonical mapping: {redis_err}")
-            return (True, chat_info, None)
+            return (True, chat_info, None), False
 
         except _FLOOD_WAIT_ERRORS as fw:
             await self._sleep_for_resolve_floodwait(
                 "fallback 1 (get_dialogs)", chat_id, fw, is_cancelled_fn
             )
+        except ExportCancelled:
+            raise
+        except (PeerIdInvalid, ValueError) as miss:
+            return None, scanned and (
+                isinstance(miss, PeerIdInvalid) or "Peer id invalid" in str(miss)
+            )
         except Exception as retry_error:
             logger.error(f"Cache sync retry failed for chat {chat_id}: {retry_error}")
+        return None, False
 
-        await asyncio.sleep(self._RESOLVE_FALLBACK_DELAY_SECONDS)
-
-        # Fallback 2: raw MTProto с access_hash=0 для публичных каналов.
-        # Используем ответ GetChannels напрямую (username из ответа) вместо
-        # повторного get_chat(numeric_id) — это надёжнее, т.к. не зависит
-        # от сайд-эффекта кэша Pyrogram.
+    async def _resolve_via_raw_channel(
+        self, chat_id: int, is_cancelled_fn: Optional[CancelCheck],
+    ):
         if chat_id < -1000000000000:
             try:
                 channel_id = abs(chat_id) - 1000000000000
@@ -1594,7 +1674,7 @@ class TelegramClient:
                 chat_info = await self._export_chat_info(chat)
                 rejection = self._validate_public_export_chat(chat_info, chat_id)
                 if rejection:
-                    return (False, None, rejection)
+                    return (False, None, rejection), False
                 # Сохранить canonical mapping
                 username = chat_info.get("username") or raw_username
                 if username and self.redis_client:
@@ -1605,30 +1685,26 @@ class TelegramClient:
                         logger.info(f"Saved canonical mapping: canonical:{chat_id} → {username}")
                     except Exception as redis_err:
                         logger.warning(f"Failed to save canonical mapping: {redis_err}")
-                return (True, chat_info, None)
+                return (True, chat_info, None), False
             except ChannelPrivate:
                 logger.error(f"❌ Channel {chat_id} is private (raw MTProto)")
                 # Не возвращаем сразу — попробуем fallback 3
+                return None, True
             except _FLOOD_WAIT_ERRORS as fw:
                 await self._sleep_for_resolve_floodwait(
                     "fallback 2 (GetChannels)", chat_id, fw, is_cancelled_fn
                 )
+            except ExportCancelled:
+                raise
             except Exception as raw_error:
                 logger.error(
                     f"Raw MTProto fallback failed for channel {chat_id}: {raw_error}"
                 )
 
-        await asyncio.sleep(self._RESOLVE_FALLBACK_DELAY_SECONDS)
-
-        # Fallback 3: Redis canonical reverse mapping (username → numeric_id)
-        result = await self._resolve_via_canonical_mapping(chat_id)
-        if result is not None:
-            return result
-
-        return (False, None, "CHAT_NOT_ACCESSIBLE")
+        return None, False
 
     async def _resolve_via_canonical_mapping(
-        self, chat_id: int
+        self, chat_id: int, *, propagate_errors: bool = False,
     ) -> Optional[tuple[bool, Optional[dict], Optional[str]]]:
         if not self.redis_client:
             return None
@@ -1653,6 +1729,8 @@ class TelegramClient:
             logger.warning(
                 f"Canonical mapping fallback failed for {chat_id}: {e}"
             )
+            if propagate_errors:
+                raise
         return None
 
     async def verify_and_get_info(
