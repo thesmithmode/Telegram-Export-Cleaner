@@ -52,11 +52,11 @@ class BotSecurityGateTest {
         }
 
         @Test
-        @DisplayName("isBlocked возвращает false если Redis вернул null (failsafe)")
-        void notBlockedOnNullRedisResponse() {
+        @DisplayName("isBlocked denies access if Redis returns no decision")
+        void blockedOnNullRedisResponse() {
             when(redisMock.hasKey(anyString())).thenReturn(null);
 
-            assertThat(gate.isBlocked(7L)).isFalse();
+            assertThat(gate.isBlocked(7L)).isTrue();
         }
 
         @Test
@@ -70,12 +70,117 @@ class BotSecurityGateTest {
         }
 
         @Test
-        @DisplayName("isBlocked возвращает false при исключении Redis — fail-open")
-        void failOpenOnRedisException() {
-            when(redisMock.hasKey(anyString())).thenThrow(new RuntimeException("connection refused"));
+        @DisplayName("isBlocked denies access if Redis is unavailable")
+        void failClosedOnRedisException() {
+            when(redisMock.hasKey(anyString())).thenThrow(new org.springframework.dao.DataAccessResourceFailureException("fixture"));
 
-            assertThat(gate.isBlocked(8L)).isFalse();
+            assertThat(gate.isBlocked(8L)).isTrue();
         }
+    }
+
+    @Test
+    void recordsMissingBlacklistDecisionsAndDeniesAccess() {
+        var registry = new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+        var observedGate = new BotSecurityGate(redisMock, registry);
+        when(redisMock.hasKey("bot:blocked:9")).thenThrow(new org.springframework.dao.DataAccessResourceFailureException("fixture"));
+        assertThat(observedGate.isBlocked(9L)).isTrue();
+        assertThat(observedGate.isBlocked(10L)).isTrue();
+        assertThat(observedGate.isBlocked(11L)).isTrue();
+        verify(redisMock, never()).hasKey("bot:blocked:10");
+        verify(redisMock, never()).hasKey("bot:blocked:11");
+        assertThat(registry.get("tec.security.blacklist.redis.errors").counter().count()).isEqualTo(1);
+    }
+
+    @Test
+    void slowBlacklistCheckHasBoundedWaitAndRecoversAfterBackoff() throws Exception {
+        var clock = new java.util.concurrent.atomic.AtomicLong();
+        var timedGate = new BotSecurityGate(redisMock, clock::get);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        when(redisMock.hasKey("bot:blocked:41")).thenAnswer(call -> {
+            release.await();
+            return false;
+        });
+        when(redisMock.hasKey("bot:blocked:43")).thenReturn(false);
+        try {
+            org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(
+                    java.time.Duration.ofSeconds(2), () -> assertThat(timedGate.isBlocked(41L)).isTrue());
+            assertThat(timedGate.isBlocked(42L)).isTrue();
+            verify(redisMock, never()).hasKey("bot:blocked:42");
+            assertThat(timedGate.claimBlacklistUnavailableNotice()).isTrue();
+            assertThat(timedGate.claimBlacklistUnavailableNotice()).isFalse();
+            clock.set(java.time.Duration.ofSeconds(1).toNanos());
+            assertThat(timedGate.claimBlacklistUnavailableNotice()).isTrue();
+            clock.set(java.time.Duration.ofSeconds(30).toNanos());
+            assertThat(timedGate.isBlocked(43L)).isFalse();
+            assertThat(timedGate.claimBlacklistUnavailableNotice()).isFalse();
+        } finally {
+            release.countDown();
+            timedGate.stopBlacklistChecks();
+        }
+    }
+
+    @Test
+    void onlyOneCallerProbesRedisAndFailedProbeRenewsBackoff() throws Exception {
+        var clock = new java.util.concurrent.atomic.AtomicLong();
+        var timedGate = new BotSecurityGate(redisMock, clock::get);
+        var probeStarted = new java.util.concurrent.CountDownLatch(1);
+        var releaseProbe = new java.util.concurrent.CountDownLatch(1);
+        when(redisMock.hasKey("bot:blocked:41")).thenReturn(null);
+        when(redisMock.hasKey("bot:blocked:42")).thenAnswer(call -> {
+            probeStarted.countDown();
+            releaseProbe.await();
+            return null;
+        });
+        when(redisMock.hasKey("bot:blocked:44")).thenReturn(false);
+        try (var callers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            try {
+                assertThat(timedGate.isBlocked(41L)).isTrue();
+                clock.set(java.time.Duration.ofSeconds(30).toNanos());
+                var probe = callers.submit(() -> timedGate.isBlocked(42L));
+                assertThat(probeStarted.await(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                assertThat(timedGate.isBlocked(43L)).isTrue();
+                releaseProbe.countDown();
+                assertThat(probe.get()).isTrue();
+                assertThat(timedGate.isBlocked(43L)).isTrue();
+                verify(redisMock, never()).hasKey("bot:blocked:43");
+                clock.set(java.time.Duration.ofSeconds(60).toNanos());
+                assertThat(timedGate.isBlocked(44L)).isFalse();
+            } finally {
+                releaseProbe.countDown();
+                timedGate.stopBlacklistChecks();
+            }
+        }
+    }
+
+    @Test
+    void aLateNegativeReplyCannotBypassAnOpenBreaker() throws Exception {
+        var checking = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        when(redisMock.hasKey("bot:blocked:1")).thenAnswer(call -> {
+            checking.countDown();
+            release.await();
+            return false;
+        });
+        when(redisMock.hasKey("bot:blocked:2")).thenReturn(null);
+        try (var callers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            try {
+                var first = callers.submit(() -> gate.isBlocked(1L));
+                assertThat(checking.await(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                assertThat(gate.isBlocked(2L)).isTrue();
+                release.countDown();
+                assertThat(first.get()).isTrue();
+            } finally {
+                release.countDown();
+                gate.stopBlacklistChecks();
+            }
+        }
+    }
+
+    @Test
+    void aCheckThatCannotBeScheduledDoesNotAuthorizeWork() {
+        gate.stopBlacklistChecks();
+        assertThat(gate.isBlocked(41L)).isTrue();
+        verify(redisMock, never()).hasKey(anyString());
     }
 
     @Test
@@ -104,21 +209,16 @@ class BotSecurityGateTest {
     class FloodLimiter {
 
         @Test
-        @DisplayName("первые 3 сообщения подряд от одного userId не флудят")
-        void threeMessagesAllowed() {
-            assertThat(gate.isFlooded(100L)).isFalse();
-            assertThat(gate.isFlooded(100L)).isFalse();
-            assertThat(gate.isFlooded(100L)).isFalse();
-        }
-
-        @Test
-        @DisplayName("4-е сообщение в окне 5 секунд — flood")
-        void fourthMessageIsFlooded() {
-            gate.isFlooded(200L);
-            gate.isFlooded(200L);
-            gate.isFlooded(200L);
-
-            assertThat(gate.isFlooded(200L)).isTrue();
+        void allowsEightActionsWithOneNewTokenPerSecond() {
+            var clock = new java.util.concurrent.atomic.AtomicLong();
+            var timedGate = new BotSecurityGate(redisMock, clock::get);
+            for (int i = 0; i < 8; i++) {
+                assertThat(timedGate.isFlooded(100L)).isFalse();
+            }
+            assertThat(timedGate.isFlooded(100L)).isTrue();
+            clock.set(java.time.Duration.ofSeconds(1).toNanos());
+            assertThat(timedGate.isFlooded(100L)).isFalse();
+            assertThat(timedGate.isFlooded(100L)).isTrue();
         }
 
         @Test

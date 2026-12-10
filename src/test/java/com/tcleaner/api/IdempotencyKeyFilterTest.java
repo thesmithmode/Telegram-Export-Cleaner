@@ -137,6 +137,38 @@ class IdempotencyKeyFilterTest {
     }
 
     @Test
+    void inconclusiveAcquireReplyDoesNotReleaseAnotherRequestsReservation() throws Exception {
+        when(request.getMethod()).thenReturn("POST");
+        when(request.getRequestURI()).thenReturn("/api/convert");
+        when(request.getHeader("Idempotency-Key")).thenReturn("synthetic-key-1234567");
+        when(ops.setIfAbsent(anyString(), anyString(), any(Duration.class))).thenReturn(null);
+        when(response.getStatus()).thenReturn(422);
+
+        filter.doFilterInternal(request, response, chain);
+
+        verify(chain).doFilter(request, response);
+        verify(redis, never()).execute(any(org.springframework.data.redis.core.script.RedisScript.class),
+                any(), anyString());
+    }
+
+    @Test
+    void rejectedRequestIsStillReturnedWhenReleaseFails() throws Exception {
+        when(request.getMethod()).thenReturn("POST");
+        when(request.getRequestURI()).thenReturn("/api/convert");
+        when(request.getHeader("Idempotency-Key")).thenReturn("synthetic-key-1234567");
+        when(ops.setIfAbsent(anyString(), anyString(), any(Duration.class))).thenReturn(true);
+        when(response.getStatus()).thenReturn(422);
+        when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class), any(), anyString()))
+                .thenThrow(new org.springframework.dao.DataAccessResourceFailureException("fixture"));
+
+        filter.doFilterInternal(request, response, chain);
+
+        verify(chain).doFilter(request, response);
+        verify(redis).execute(any(org.springframework.data.redis.core.script.RedisScript.class),
+                eq(java.util.List.of("idempotency:/api/convert:synthetic-key-1234567")), anyString());
+    }
+
+    @Test
     void postWithDuplicateKeyReturns409() throws ServletException, IOException {
         String key = "duplicate-key-aaaabbbbccccdddd";
         when(request.getMethod()).thenReturn("POST");

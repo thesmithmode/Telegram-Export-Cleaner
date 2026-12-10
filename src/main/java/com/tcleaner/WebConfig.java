@@ -4,6 +4,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.web.servlet.config.annotation.AsyncSupportConfigurer;
+import org.springframework.web.servlet.config.annotation.ResourceHandlerRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
 @Configuration
@@ -11,10 +12,14 @@ public class WebConfig implements WebMvcConfigurer {
 
     @Override
     public void configureAsyncSupport(AsyncSupportConfigurer configurer) {
-        // Устанавливаем бесконечный таймаут для асинхронных запросов (StreamingResponseBody)
-        configurer.setDefaultTimeout(-1);
         // Назначаем выделенный пул потоков для асинхронной обработки, чтобы не забивать основной Tomcat
         configurer.setTaskExecutor(mvcTaskExecutor());
+    }
+
+    @Override
+    public void addResourceHandlers(ResourceHandlerRegistry registry) {
+        registry.addResourceHandler("/dashboard/vendor/chart/**")
+                .addResourceLocations("classpath:/META-INF/resources/webjars/chart.js/4.4.1/dist/");
     }
 
     @Bean

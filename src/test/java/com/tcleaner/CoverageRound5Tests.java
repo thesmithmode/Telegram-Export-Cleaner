@@ -81,6 +81,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -238,7 +239,8 @@ class CoverageRound5Tests {
         @Test
         @DisplayName("enqueue: дубликат активного экспорта → IllegalStateException")
         void enqueueDuplicateActive() {
-            when(valueOps.setIfAbsent(anyString(), anyString(), anyLong(), any())).thenReturn(false);
+            when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class), anyList(),
+                    anyString(), anyString(), eq("3600"), eq("604800"), eq("1000"))).thenReturn(0L);
             when(valueOps.get(anyString())).thenReturn("export_existing");
             assertThatThrownBy(() -> producer.enqueue(1L, 1L, 123L))
                     .isInstanceOf(IllegalStateException.class)
@@ -246,16 +248,16 @@ class CoverageRound5Tests {
         }
 
         @Test
-        @DisplayName("enqueue: LPUSH бросает → откат брони + RuntimeException")
-        void enqueueLpushFailRollback() {
-            when(valueOps.setIfAbsent(anyString(), anyString(), anyLong(), any())).thenReturn(true);
-            when(valueOps.get(eq("cache:ranges:123"))).thenReturn(null);
-            when(valueOps.get(eq("canonical:123"))).thenReturn(null);
-            when(listOps.rightPush(anyString(), anyString())).thenThrow(new RuntimeException("redis down"));
+        @DisplayName("enqueue: Redis rejects a full queue")
+        void enqueueRejectsFullQueue() {
+            when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class), anyList(),
+                    anyString(), anyString(), eq("3600"), eq("604800"), eq("1000"))).thenReturn(-1L);
 
             assertThatThrownBy(() -> producer.enqueue(1L, 1L, 123L))
-                    .isInstanceOf(RuntimeException.class);
-            verify(redis).execute(any(org.springframework.data.redis.core.script.RedisScript.class), eq(List.of("active_export:1")), anyString());
+                    .isInstanceOf(java.util.concurrent.RejectedExecutionException.class)
+                    .hasMessageContaining("заполнена");
+            verify(redis, never()).execute(any(org.springframework.data.redis.core.script.RedisScript.class),
+                    eq(List.of("active_export:1")), anyString());
         }
 
         @Test
@@ -367,6 +369,10 @@ class CoverageRound5Tests {
         @Test
         @DisplayName("enqueueSubscription: publish бросает — swallowed, taskId возвращается")
         void enqueueSubscriptionPublishThrows() {
+            when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class),
+                    org.mockito.ArgumentMatchers.argThat(keys -> keys.size() == 3
+                            && "telegram_queue_subscription".equals(keys.get(2))),
+                    anyString(), eq("3600"))).thenReturn(1L);
             when(publisherProvider.getIfAvailable()).thenReturn(publisher);
             doThrow(new RuntimeException("stream err")).when(publisher).publish(any());
             String tid = producer.enqueueSubscription(1L, 1L, "@chan", "2025-01-01", "2025-01-02", 77L);
@@ -376,6 +382,10 @@ class CoverageRound5Tests {
         @Test
         @DisplayName("enqueueSubscription: publisher == null — без publish")
         void enqueueSubscriptionPublisherNull() {
+            when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class),
+                    org.mockito.ArgumentMatchers.argThat(keys -> keys.size() == 3
+                            && "telegram_queue_subscription".equals(keys.get(2))),
+                    anyString(), eq("3600"))).thenReturn(1L);
             when(publisherProvider.getIfAvailable()).thenReturn(null);
             String tid = producer.enqueueSubscription(1L, 1L, "@chan", "2025-01-01", "2025-01-02", 77L);
             assertThat(tid).startsWith("sub_");

@@ -109,6 +109,43 @@ class ExportBotTest {
     }
 
     @Test
+    void blacklistOutageNotifiesPrivateChatWithoutAdmittingExport() {
+        when(securityGateMock.isBlocked(57L)).thenReturn(true);
+        when(securityGateMock.claimBlacklistUnavailableNotice()).thenReturn(true);
+
+        bot.consume(createTextMessageUpdate(57L, "@chat"));
+
+        verify(messengerMock, timeout(2000)).send(
+                57L, i18n.msg(BotLanguage.RU, "bot.error.export_unavailable"));
+        verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString());
+    }
+
+    @Test
+    void blacklistOutageDoesNotSendPrivateNoticeForGroupUpdates() {
+        when(securityGateMock.isBlocked(57L)).thenReturn(true);
+        Update group = createTextMessageUpdate(57L, "/start");
+        group.getMessage().setChat(Chat.builder().id(-100L).type("supergroup").build());
+
+        bot.consume(group);
+        bot.consume(createCallbackUpdate(57L, -100L, "supergroup", ExportBot.CB_EXPORT_ALL));
+
+        verify(securityGateMock, never()).claimBlacklistUnavailableNotice();
+        verify(messengerMock, never()).send(anyLong(), anyString());
+    }
+
+    @Test
+    void blacklistOutageRefusesCancellationAndNotifiesItsOwner() {
+        when(securityGateMock.isBlocked(57L)).thenReturn(true);
+        when(securityGateMock.claimBlacklistUnavailableNotice()).thenReturn(true);
+
+        bot.consume(createTextMessageUpdate(57L, "/cancel"));
+
+        verify(messengerMock, timeout(2000)).send(
+                57L, i18n.msg(BotLanguage.RU, "bot.error.export_unavailable"));
+        verify(jobProducerMock, never()).currentExportReservation(57L);
+    }
+
+    @Test
     void slowCancelBlacklistCheckDoesNotHoldUpTheRestOfThePollingBatch() throws Exception {
         org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", mock(BotAiFlow.class));
         var checking = new CountDownLatch(1);
@@ -166,6 +203,47 @@ class ExportBotTest {
     }
 
     @Test
+    void pollingAdmitsTheNextTelegramPageWhileTheOldestHandlerIsStalled() throws Exception {
+        var ai = mock(BotAiFlow.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
+        var oldestStarted = new CountDownLatch(1);
+        var releaseOldest = new CountDownLatch(1);
+        var laterStarted = new CountDownLatch(1);
+        when(ai.callback(any(), any(), any())).thenAnswer(call -> {
+            CallbackQuery callback = call.getArgument(0, CallbackQuery.class);
+            if (callback.getFrom().getId() == 1001L) {
+                oldestStarted.countDown();
+                assertThat(releaseOldest.await(15, TimeUnit.SECONDS)).isTrue();
+            } else if (callback.getFrom().getId() == 1101L) {
+                laterStarted.countDown();
+            }
+            return true;
+        });
+
+        var firstPage = new java.util.ArrayList<Update>();
+        for (int id = 1; id <= 100; id++) {
+            Update update = createCallbackUpdate(1000L + id, "ai:add");
+            update.setUpdateId(id);
+            firstPage.add(update);
+        }
+        Update later = createCallbackUpdate(1101L, "ai:add");
+        later.setUpdateId(101);
+        try {
+            bot.getUpdatesConsumer().consume(firstPage);
+            assertThat(oldestStarted.await(5, TimeUnit.SECONDS)).isTrue();
+
+            // This is the generator path used by BotSession for its next
+            // request. Admission must advance the offset despite handler 1.
+            assertThat(bot.nextUpdatesRequest(100).getOffset()).isEqualTo(101);
+            bot.getUpdatesConsumer().consume(List.of(later));
+            assertThat(laterStarted.await(5, TimeUnit.SECONDS)).isTrue();
+        } finally {
+            releaseOldest.countDown();
+            bot.shutdownUpdates();
+        }
+    }
+
+    @Test
     void pollingOverloadFromOneOwnerLeavesRoomForAnotherOwnersCancellation() throws Exception {
         var ai = mock(BotAiFlow.class);
         org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
@@ -215,6 +293,35 @@ class ExportBotTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "ai:summary:fixture", "ai:resume:fixture", "ai:retry:fixture", "ai:smaller:fixture"
+    })
+    void analysisConfirmationIsDispatchedThroughThePrivateCallbackFlow(String data) {
+        var ai = mock(BotAiFlow.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
+        when(ai.callback(any(), any(), any())).thenReturn(true);
+
+        bot.consume(createCallbackUpdate(42L, data));
+
+        verify(ai).callback(any(), any(), any());
+        verify(securityGateMock).isAiFlooded(42L);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"/start", "my instructions"})
+    void replyGoesThroughTheAiFlowWithoutChangingItsText(String text) {
+        var ai = mock(BotAiFlow.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
+        when(ai.message(any(), any())).thenReturn(true);
+        var update = createTextMessageUpdate(42L, text);
+        update.getMessage().setReplyToMessage(new Message());
+
+        bot.consume(update);
+
+        verify(ai).message(eq(update.getMessage()), any());
+    }
+
     @Test
     void pollingBoundsTheTotalNumberOfAcceptedUpdatesAcrossOwners() throws Exception {
         var ai = mock(BotAiFlow.class);
@@ -230,10 +337,12 @@ class ExportBotTest {
         for (long owner = 1; owner <= 257; owner++) {
             batch.add(createCallbackUpdate(owner, owner, "private", "ai:add"));
         }
+        batch.add(createTextMessageUpdate(258L, "/start"));
         try {
             bot.getUpdatesConsumer().consume(batch);
             assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
-            assertThat(meterRegistry.get("bot.consume.overload.dropped").counter().count()).isEqualTo(1);
+            assertThat(meterRegistry.get("bot.consume.overload.dropped").counter().count()).isEqualTo(2);
+            verify(messengerMock, timeout(1000)).answerCallback("cb_ai:add");
         } finally {
             release.countDown();
             bot.shutdownUpdates();
@@ -498,6 +607,13 @@ class ExportBotTest {
     }
 
     @Test
+    void shutdownFinishesWhenThereAreNoAdmittedUpdates() {
+        bot.drainOnShutdown();
+        bot.consume(createTextMessageUpdate(123L, "/start"));
+        verify(messengerMock, never()).sendWithKeyboard(anyLong(), anyString(), any());
+    }
+
+    @Test
     void dashboardMenuIsRegisteredOnlyForAdminChat() {
         org.springframework.test.util.ReflectionTestUtils.setField(bot, "dashboardAdmin", 42L);
         bot.registerBotCommands();
@@ -546,7 +662,10 @@ class ExportBotTest {
         var flow = new BotAiFlow(vault, providers, messengerMock, i18n, userUpserterMock);
         org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", flow);
         try {
-            bot.consume(createCallbackUpdate(123L, "ai:replace:openai"));
+            String revision = "00000000-0000-0000-0000-000000000001";
+            when(vault.credentials(123L)).thenReturn(List.of(new com.tcleaner.ai.AiVault.Credential("openai", revision, true)));
+            when(messengerMock.deleteSensitiveMessage(eq(123L), anyInt())).thenReturn(true);
+            bot.consume(createCallbackUpdate(123L, "ai:replace:openai:" + revision));
             var link = createTextMessageUpdate(123L, "https://t.me/test_chat");
             bot.consume(link);
             verify(messengerMock).sendWithKeyboard(eq(123L), contains("Чат: @test_chat"), any());
@@ -1468,71 +1587,22 @@ class ExportBotTest {
     }
 
     @Nested
-    @DisplayName("Валидация dashboard.mini-app.url в конструкторе")
     class MiniAppUrlValidation {
+        @org.junit.jupiter.params.ParameterizedTest
+        @org.junit.jupiter.params.provider.ValueSource(strings = {
+                "http://localhost/dashboard", "https://localhost:8080/dashboard",
+                "https://127.0.0.1/dashboard", "http://example.com/dashboard",
+                "https://0.0.0.0/dashboard", "https:///dashboard", "//example.com/dashboard",
+                "not a uri at all", "https://user@example.com/dashboard"
+        })
+        void invalidUrlDisablesAdminMenuWithoutPreventingStartup(String url) {
+            ExportBot candidate = buildBot(url);
+            org.springframework.test.util.ReflectionTestUtils.setField(candidate, "dashboardAdmin", 42L);
 
-        @Test
-        @DisplayName("http://localhost/... падает — Telegram Mini App требует публичный HTTPS")
-        void rejectsLocalhostUrl() {
-            assertThatThrownBy(() -> buildBot("http://localhost/dashboard/mini-app"))
-                    .isInstanceOf(IllegalStateException.class)
-                    .hasMessageContaining("dashboard.mini-app.url");
-        }
+            candidate.registerBotCommands();
 
-        @Test
-        @DisplayName("https://localhost:8080/... тоже падает — даже HTTPS с localhost не принимается")
-        void rejectsHttpsLocalhostUrl() {
-            assertThatThrownBy(() -> buildBot("https://localhost:8080/dashboard/mini-app"))
-                    .isInstanceOf(IllegalStateException.class);
-        }
-
-        @Test
-        @DisplayName("https://127.0.0.1/... падает")
-        void rejectsLoopbackIpUrl() {
-            assertThatThrownBy(() -> buildBot("https://127.0.0.1/dashboard/mini-app"))
-                    .isInstanceOf(IllegalStateException.class);
-        }
-
-        @Test
-        @DisplayName("http:// (без TLS) падает — Telegram требует HTTPS")
-        void rejectsPlainHttpUrl() {
-            assertThatThrownBy(() -> buildBot("http://example.com/dashboard/mini-app"))
-                    .isInstanceOf(IllegalStateException.class);
-        }
-
-        @Test
-        @DisplayName("https://0.0.0.0/ — банлист non-routable")
-        void rejectsAnyAddress() {
-            assertThatThrownBy(() -> buildBot("https://0.0.0.0/dashboard/mini-app"))
-                    .isInstanceOf(IllegalStateException.class);
-        }
-
-        @Test
-        @DisplayName("URL без host (только path) — host==empty → reject")
-        void rejectsUrlWithoutHost() {
-            assertThatThrownBy(() -> buildBot("https:///dashboard/mini-app"))
-                    .isInstanceOf(IllegalStateException.class);
-        }
-
-        @Test
-        @DisplayName("URL без scheme (только path) — scheme==null branch → reject")
-        void rejectsUrlWithoutScheme() {
-            assertThatThrownBy(() -> buildBot("//example.com/dashboard"))
-                    .isInstanceOf(IllegalStateException.class);
-        }
-
-        @Test
-        @DisplayName("Полностью невалидный URI (не парсится) → IllegalStateException")
-        void rejectsUnparseableUri() {
-            assertThatThrownBy(() -> buildBot("not a uri at all"))
-                    .isInstanceOf(IllegalStateException.class);
-        }
-
-        @Test
-        @DisplayName("Публичный HTTPS URL принимается")
-        void acceptsPublicHttpsUrl() {
-            assertThatCode(() -> buildBot("https://tec.searchingforgamesforever.online/dashboard/mini-app"))
-                    .doesNotThrowAnyException();
+            verify(messengerMock).resetChatMenuButton();
+            verify(messengerMock, never()).setAdminChatMenuButton(anyLong(), anyString());
         }
     }
 
@@ -1652,6 +1722,17 @@ class ExportBotTest {
             bot.consume(createCallbackUpdate(52L, ExportBot.CB_EXPORT_ALL));
 
             verify(messengerMock).send(eq(52L), anyString());
+        }
+
+        @Test
+        void enqueueWithInvalidWorkerSessionNotifiesUserOfTemporaryOutage() {
+            when(jobProducerMock.enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString()))
+                    .thenThrow(new ExportJobProducer.WorkerUnavailableException());
+
+            bot.consume(createTextMessageUpdate(53L, "@chan"));
+            bot.consume(createCallbackUpdate(53L, ExportBot.CB_EXPORT_ALL));
+
+            verify(messengerMock).send(53L, i18n.msg(BotLanguage.RU, "bot.error.export_unavailable"));
         }
 
         @Test
@@ -1824,7 +1905,7 @@ class ExportBotTest {
             bot.consume(createCallbackUpdate(123L, ExportBot.CB_EXPORT_ALL));
 
             verify(messengerMock, never()).editMessage(anyLong(), anyInt(), any(), any());
-            verify(messengerMock, never()).answerCallback(any());
+            verify(messengerMock).answerCallback("cb_" + ExportBot.CB_EXPORT_ALL);
         }
 
         @Test

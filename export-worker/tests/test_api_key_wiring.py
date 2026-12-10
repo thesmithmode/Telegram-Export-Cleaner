@@ -3,6 +3,7 @@ import os
 import re
 import tempfile
 from pathlib import Path
+import pytest
 
 import asyncio
 from unittest.mock import patch
@@ -87,6 +88,7 @@ class TestDeploymentWiring:
 
     def test_application_properties_maps_env_to_api_key(self):
         props = (REPO_ROOT / "src/main/resources/application.properties").read_text(encoding="utf-8")
+        assert "spring.config.import=optional:configtree:/run/secrets/" in props
         assert re.search(r"^api\.key=\$\{JAVA_API_KEY:?\}?", props, re.MULTILINE), (
             "application.properties должен содержать 'api.key=${JAVA_API_KEY:}', "
             "иначе Spring не увидит env var и ApiKeyFilter упадёт на старте."
@@ -95,16 +97,47 @@ class TestDeploymentWiring:
     def test_compose_prod_exposes_key_to_java_bot(self):
         compose = (REPO_ROOT / "docker-compose.prod.yml").read_text(encoding="utf-8")
         java_bot_block = _extract_service_block(compose, "java-bot")
-        assert "JAVA_API_KEY=${JAVA_API_KEY}" in java_bot_block, (
-            "java-bot должен получать JAVA_API_KEY из .env"
+        assert "source: java_api_key" in java_bot_block and "target: JAVA_API_KEY" in java_bot_block
+        assert "JAVA_API_KEY=${JAVA_API_KEY}" not in java_bot_block, (
+            "JAVA_API_KEY должен передаваться через Compose secret, не environment"
         )
 
     def test_compose_prod_exposes_key_to_python_worker(self):
         compose = (REPO_ROOT / "docker-compose.prod.yml").read_text(encoding="utf-8")
         worker_block = _extract_service_block(compose, "python-worker")
-        assert "JAVA_API_KEY=${JAVA_API_KEY}" in worker_block, (
-            "python-worker должен получать JAVA_API_KEY — иначе 401 на /api/convert"
+        assert "source: java_api_key" in worker_block and "target: JAVA_API_KEY" in worker_block
+        assert "JAVA_API_KEY=${JAVA_API_KEY}" not in worker_block, (
+            "JAVA_API_KEY должен передаваться через Compose secret, не environment"
         )
+
+    def test_compose_secrets_are_readable_by_nonroot_service_users(self):
+        for compose_name in ("docker-compose.yml", "docker-compose.prod.yml"):
+            compose = (REPO_ROOT / compose_name).read_text(encoding="utf-8")
+            assert "source: java_api_key" in compose
+            assert 'uid: "100"' in compose and 'gid: "101"' in compose
+            assert 'uid: "999"' in compose and 'gid: "999"' in compose
+            assert "mode: 0400" in compose
+
+    def test_worker_settings_load_existing_credentials_from_secret_files(self, tmp_path, monkeypatch):
+        from config import Settings
+
+        names = {
+            "TELEGRAM_API_ID": "12345",
+            "TELEGRAM_API_HASH": "telegram-hash",
+            "TELEGRAM_SESSION_STRING": "session-string",
+            "JAVA_API_KEY": "internal-api-key",
+            "REDIS_PASSWORD": "redis-password",
+        }
+        for name, value in names.items():
+            (tmp_path / name).write_text(value, encoding="utf-8")
+            monkeypatch.delenv(name, raising=False)
+
+        settings = Settings(_env_file=None, _secrets_dir=tmp_path)
+        assert settings.TELEGRAM_API_ID == 12345
+        assert settings.TELEGRAM_API_HASH == "telegram-hash"
+        assert settings.TELEGRAM_SESSION_STRING == "session-string"
+        assert settings.JAVA_API_KEY == "internal-api-key"
+        assert settings.REDIS_PASSWORD == "redis-password"
 
     def test_build_workflow_writes_key_to_env_file(self):
         build = (REPO_ROOT / ".github/workflows/build.yml").read_text(encoding="utf-8")
@@ -150,8 +183,8 @@ class TestDeploymentWiring:
         build = (REPO_ROOT / ".github/workflows/build.yml").read_text(encoding="utf-8")
         assert "PREV_JAVA_ID=$(docker inspect --format='{{.Image}}' telegram-export-java-bot" in build
         assert "PREV_WORKER_ID=$(docker inspect --format='{{.Image}}' telegram-export-worker" in build
-        assert "IMAGE_TAG=rollback docker compose" in build, (
-            "compose использует фиксированный IMAGE_TAG, поэтому смены :latest недостаточно для отката"
+        assert "IMAGE_TAG=rollback previous_compose" in build, (
+            "откат должен поднимать старый тег с предыдущей Compose-конфигурацией"
         )
         assert 'if [ -z "$PREV_JAVA_ID" ] || [ -z "$PREV_WORKER_ID" ]; then' in build, (
             "неполная rollback-точка должна останавливать стек, а не запускать смешанную версию"
@@ -159,8 +192,8 @@ class TestDeploymentWiring:
 
     def test_deploy_backs_up_cache_before_recreating_worker(self):
         build = (REPO_ROOT / ".github/workflows/build.yml").read_text(encoding="utf-8")
-        backup = 'TELEGRAM_CLEANER_BASE="$HOST_DATA_PATH" ops/backup-cache.sh'
-        first_up = "docker compose -f docker-compose.prod.yml --env-file .env up -d --remove-orphans"
+        backup = 'TELEGRAM_CLEANER_BASE="$HOST_DATA_PATH" "$BACKUP_SCRIPT"'
+        first_up = "candidate_compose up -d --remove-orphans"
 
         assert "source: docker-compose.prod.yml,.env,ops/backup-cache.sh" in build, (
             "deploy должен копировать WAL-safe backup script на production host"
@@ -168,6 +201,7 @@ class TestDeploymentWiring:
         assert 'case "$HOST_DATA_PATH" in' in build and "/*) ;;" in build, (
             "backup нельзя запускать с пустым или относительным HOST_DATA_PATH"
         )
+        assert 'BACKUP_SCRIPT="$DEPLOY_CANDIDATE/ops/backup-cache.sh"' in build
         assert backup in build, "production deploy должен создавать cache snapshot"
         assert build.index(backup) < build.index(first_up), (
             "snapshot обязан завершиться до compose up, который запускает новый worker"

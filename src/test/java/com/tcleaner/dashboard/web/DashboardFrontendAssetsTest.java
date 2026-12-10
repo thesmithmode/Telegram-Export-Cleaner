@@ -28,6 +28,14 @@ class DashboardFrontendAssetsTest {
             ".git", "target", ".venv", ".uv-cache", ".pytest_cache", "__pycache__", "node_modules");
 
     @Test
+    void chartJsIsBundledAsAPinnedWebJar() throws IOException {
+        var chart = new org.springframework.core.io.ClassPathResource(
+                "META-INF/resources/webjars/chart.js/4.4.1/dist/chart.umd.js");
+        assertThat(chart.exists()).isTrue();
+        assertThat(chart.contentLength()).isGreaterThan(10_000);
+    }
+
+    @Test
     @DisplayName("репозиторий не содержит Git conflict markers в текстовых файлах")
     void sourceFilesDoNotContainConflictMarkers() throws IOException {
         try (Stream<Path> files = Files.walk(Path.of("."))) {

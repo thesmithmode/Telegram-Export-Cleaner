@@ -65,6 +65,19 @@ class IdempotencyKeyFilterIntegrationTest {
     }
 
     @Test
+    void definitiveBadRequestReleasesTheReservationForACorrectedRequest() throws Exception {
+        String key = key("/api/convert", "validation_error");
+        var rejected = new MockHttpServletResponse();
+        filter.doFilterInternal(post("/api/convert", key), rejected,
+                (request, response) -> ((jakarta.servlet.http.HttpServletResponse) response).setStatus(400));
+        assertThat(rejected.getStatus()).isEqualTo(400);
+
+        var retry = new MockHttpServletResponse();
+        filter.doFilterInternal(post("/api/convert", key), retry, new MockFilterChain());
+        assertThat(retry.getStatus()).isEqualTo(200);
+    }
+
+    @Test
     void duplicateRequestReturns409() throws Exception {
         String key = key("/api/convert", "duplicate");
         MockFilterChain chain1 = new MockFilterChain();

@@ -7,7 +7,11 @@ import signal
 import sys
 import time
 import psutil
-from contextlib import nullcontext
+import os
+import tempfile
+import shutil
+from collections import OrderedDict
+from contextlib import nullcontext, suppress
 from datetime import date as date_cls, datetime, timedelta, timezone
 from pathlib import Path
 from typing import AsyncGenerator, AsyncIterator, Awaitable, Callable, Literal, Optional
@@ -26,9 +30,12 @@ from pyrogram_client import (
     create_client as create_telegram_client,
     ensure_utc,
     ExportCancelled,
+    history_refetch_budget,
+    InvalidTelegramSession,
 )
 from queue_consumer import (
     QUEUE_MSG_REF_STATE_TTL_SECONDS,
+    RECOVERY_REVIEW_TTL_SECONDS,
     QueueConsumer,
     create_queue_consumer,
 )
@@ -50,12 +57,53 @@ logger = logging.getLogger(__name__)
 _MAX_MESSAGE_ID = 2 ** 62  # верхняя граница диапазона сообщений Telegram (всё включительно)
 
 
+class _JsonlMessageIterator:
+    """Read an export spool incrementally and remove it when consumption ends."""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self._file = None
+        self._closed = False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self) -> ExportedMessage:
+        if self._closed:
+            raise StopAsyncIteration
+        try:
+            if self._file is None:
+                self._file = self.path.open("r", encoding="utf-8")
+            line = self._file.readline()
+            if not line:
+                await self.aclose()
+                raise StopAsyncIteration
+            return ExportedMessage.model_validate_json(line)
+        except StopAsyncIteration:
+            raise
+        except Exception:
+            await self.aclose()
+            raise
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._file is not None:
+            self._file.close()
+            self._file = None
+        try:
+            self.path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("Could not remove export spool %s: %s", self.path, exc)
+
+
 class ExportWorker:
 
     _CANCEL_POLL_INTERVAL_SECONDS = 0.25
-    _COUNT_HEARTBEAT_INTERVAL_SECONDS = 15.0
     _CANCELLED_REQUEST_SHUTDOWN_TIMEOUT_SECONDS = 0.25
     _SEND_MARKER_TTL_SECONDS = 60 * 60
+    _DELIVERY_STARTED_TTL_SECONDS = 7 * 24 * 60 * 60
     _SEND_HEARTBEAT_INTERVAL_SECONDS = 30.0
     _CANCEL_FINALIZATION_RETRY_INTERVAL_SECONDS = 1.0
     _CLAIM_SEND_STAGE_SCRIPT = (
@@ -71,6 +119,9 @@ class ExportWorker:
         self.control_redis: Optional[aioredis.Redis] = None
         self._redis_pool: Optional[aioredis.ConnectionPool] = None
         self.running = False
+        self.session_invalid = False
+        self._review_scan_offset = 0
+        self._executing_job: Optional[ExportRequest] = None
         self.jobs_processed = 0
         self.jobs_failed = 0
         self._last_export_direct_cache_eligible = False
@@ -82,6 +133,90 @@ class ExportWorker:
         self._delivery_journal: Optional[DeliveryJournal] = None
         self._pending_deliveries: dict[str, dict] = {}
         self._next_delivery_retry = 0.0
+        self._job_timeout_state: Optional[dict] = None
+        self._queue_position_latest_job: Optional[ExportRequest | str] = None
+        self._queue_position_last_update: OrderedDict[str, float] = OrderedDict()
+        self._queue_position_last_bucket: OrderedDict[str, str] = OrderedDict()
+        self._queue_position_next_allowed_at = 0.0
+        self._queue_position_cursor = 0
+        self._queue_position_dispatch_lock = asyncio.Lock()
+        self._next_idle_cache_reclaim = 0.0
+
+    # A quiet page can be slow, but an actually idle worker should eventually
+    # release its lease. Known Telegram FloodWaits suspend only this watchdog;
+    # the absolute job budget continues to run.
+    _JOB_IDLE_TIMEOUT_SECONDS = 600.0
+    _JOB_MAX_TIMEOUT_SECONDS = 6 * 60 * 60
+    _JOB_WATCHDOG_POLL_SECONDS = 1.0
+    _LEASE_RENEW_INTERVAL_SECONDS = 30.0
+
+    @classmethod
+    def _timeout_for_message_count(cls, base_timeout: float, count: Optional[int]) -> float:
+        if count is None:
+            return float(base_timeout)
+        return max(
+            float(base_timeout),
+            min(cls._JOB_MAX_TIMEOUT_SECONDS, 600.0 + max(0, count) / 50.0),
+        )
+
+    def _mark_job_progress(self, task_id: str, stage: Optional[StageType] = None) -> None:
+        state = self._job_timeout_state
+        if state is None or state["task_id"] != task_id:
+            return
+        state["last_progress"] = time.monotonic()
+        if stage:
+            state["stage"] = stage
+
+    def _pause_idle_watchdog_for_floodwait(self, task_id: str, wait_seconds: int) -> None:
+        state = self._job_timeout_state
+        if state is None or state["task_id"] != task_id:
+            return
+        until = time.monotonic() + max(0, wait_seconds)
+        state["idle_pause_until"] = max(state["idle_pause_until"], until)
+
+    def _apply_known_message_count(self, count: Optional[int]) -> None:
+        state = self._job_timeout_state
+        if state is None or count is None:
+            return
+        proposed = state["started"] + self._timeout_for_message_count(state["base_timeout"], count)
+        state["deadline"] = max(state["deadline"], proposed)
+
+    def _floodwait_callback(self, task_id: str, tracker: Optional[ProgressTracker]):
+        async def on_floodwait(seconds: int) -> None:
+            self._pause_idle_watchdog_for_floodwait(task_id, seconds)
+            if tracker:
+                await tracker.on_floodwait(seconds)
+        return on_floodwait
+
+    async def _job_timeout_watchdog(self, state: dict) -> None:
+        """Raise once the absolute budget or unpaused idle budget is exhausted."""
+        while True:
+            now = time.monotonic()
+            if now >= state["deadline"]:
+                state["timeout_reason"] = "absolute"
+                raise TimeoutError("Job absolute deadline exceeded")
+            paused_until = state["idle_pause_until"]
+            if state["stage"] not in ("convert", "send"):
+                paused_until = max(paused_until, TelegramClient._global_flood_until)
+            if now < paused_until:
+                state["idle_elapsed"] = 0.0
+                state["idle_last_check"] = max(now, paused_until)
+            else:
+                # Account for time since last check, excluding a pause that
+                # ended between watchdog ticks.
+                last_check = state["idle_last_check"]
+                idle_elapsed = max(0.0, now - last_check)
+                if last_check < paused_until:
+                    idle_elapsed = max(0.0, now - paused_until)
+                state["idle_elapsed"] += idle_elapsed
+                state["idle_last_check"] = now
+                if state["last_progress"] > state["idle_anchor"]:
+                    state["idle_elapsed"] = 0.0
+                    state["idle_anchor"] = state["last_progress"]
+                if state["idle_elapsed"] >= self._JOB_IDLE_TIMEOUT_SECONDS:
+                    state["timeout_reason"] = "idle"
+                    raise TimeoutError("Job made no progress for 600 seconds")
+            await asyncio.sleep(min(self._JOB_WATCHDOG_POLL_SECONDS, max(0.0001, state["deadline"] - now)))
 
     @property
     def _redis_ops(self) -> RedisOps:
@@ -115,7 +250,7 @@ class ExportWorker:
 
     async def _flush_partial_batch(self, job: ExportRequest, batch: list[ExportedMessage]) -> None:
         """Сбрасывает накопленный батч при отмене — сохраняем частичный прогресс."""
-        if batch:
+        if batch and self.message_cache and self.message_cache.enabled:
             await self.message_cache.store_messages(
                 job.chat_id, batch, topic_id=job.effective_topic_id
             )
@@ -147,15 +282,18 @@ class ExportWorker:
         """
         batch: list[ExportedMessage] = []
         fetched_count = initial_count
+        self._mark_job_progress(job.task_id, "fetch")
         try:
             async for msg in message_iter:
                 batch.append(msg)
                 fetched_count += 1
+                self._mark_job_progress(job.task_id, "fetch")
                 if on_each_msg is not None:
                     on_each_msg(msg)
                 if len(batch) >= self._CACHE_BATCH_SIZE:
                     if await self._flush_batch_and_check_cancel(job, batch):
                         return None
+                    await self.heartbeat(job.task_id, stage="fetch")
                 if tracker:
                     await tracker.track(fetched_count)
         except ExportCancelled:
@@ -169,7 +307,7 @@ class ExportWorker:
                 )
             raise
 
-        if batch:
+        if batch and self.message_cache and self.message_cache.enabled:
             await self.message_cache.store_messages(
                 job.chat_id, batch, topic_id=job.effective_topic_id
             )
@@ -205,12 +343,15 @@ class ExportWorker:
         task interrupts the awaited RPC; the bounded wait below never waits on
         a request that does not cooperate with asyncio cancellation.
         """
+        self._mark_job_progress(job.task_id, "count")
+        await self.heartbeat(job.task_id, stage="count")
         request_task = asyncio.ensure_future(count_request)
-        last_heartbeat = time.monotonic()
+        last_lease_renewal = time.monotonic()
         try:
             while True:
                 if request_task.done():
                     result = await request_task
+                    self._apply_known_message_count(result)
                     if await self.is_cancelled(job.task_id):
                         raise ExportCancelled("cancelled while counting Telegram history")
                     return result
@@ -238,9 +379,9 @@ class ExportWorker:
                     raise ExportCancelled("cancelled while counting Telegram history")
 
                 now = time.monotonic()
-                if now - last_heartbeat >= self._COUNT_HEARTBEAT_INTERVAL_SECONDS:
-                    await self.heartbeat(job.task_id, stage="count")
-                    last_heartbeat = now
+                if now - last_lease_renewal >= self._LEASE_RENEW_INTERVAL_SECONDS:
+                    await self._renew_job_leases(job.task_id)
+                    last_lease_renewal = now
 
                 await asyncio.wait(
                     {request_task},
@@ -256,6 +397,10 @@ class ExportWorker:
                     timeout=self._CANCELLED_REQUEST_SHUTDOWN_TIMEOUT_SECONDS,
                 )
             raise
+
+    async def _find_delivery_receipt(self, task_id: str, filename: str) -> Optional[int]:
+        value = await self.control_redis.hget(f"job:delivery-receipts:{task_id}", filename)
+        return int(value) if value is not None else None
 
     async def _record_delivery_receipt(self, task_id: str, filename: str, message_id: int) -> None:
         key = f"job:delivery-receipts:{task_id}"
@@ -287,7 +432,7 @@ class ExportWorker:
             await self._redis_ops.safe_expire(
                 marker_key, self._SEND_MARKER_TTL_SECONDS, on_error_level="debug"
             )
-            await self.heartbeat(task_id, stage="send")
+            await self._renew_job_leases(task_id)
 
     async def _bail_if_cancelled_after_counting(self, job: ExportRequest) -> bool:
         """Cancel-check между tracker.counting() и get_messages_count.
@@ -307,6 +452,7 @@ class ExportWorker:
     _HEARTBEAT_TTL_SECONDS: int = 120
 
     async def heartbeat(self, task_id: str, stage: Optional[StageType] = None) -> None:
+        self._mark_job_progress(task_id, stage)
         payload = json.dumps({"ts": int(time.time()), "stage": stage or ""})
         await self._redis_ops.safe_set(
             RedisKeys.heartbeat(task_id),
@@ -314,24 +460,29 @@ class ExportWorker:
             ex=self._HEARTBEAT_TTL_SECONDS,
             on_error_level="debug",
         )
-        # Extend active_processing_job синхронно с heartbeat — пока worker
-        # активно работает, scheduler видит "занят". При FloodWait/зависании
-        # heartbeat не вызывается, ключ протухает (~180с), scheduler разблокируется.
+        await self._renew_job_leases(task_id, payload=payload)
+
+    async def _renew_job_leases(self, task_id: str, *, payload: Optional[str] = None) -> None:
+        """Keep queue and cancellation leases alive without reporting progress."""
+        state = self._job_timeout_state
+        remaining = max(1, int(state["deadline"] - time.monotonic())) if state else settings.JOB_TIMEOUT
+        ttl = max(int(settings.JOB_TIMEOUT), remaining)
+        if payload is None:
+            payload = json.dumps({"ts": int(time.time()), "stage": state["stage"] if state else ""})
         await self._redis_ops.safe_set_if_absent_or_same(
             RedisKeys.ACTIVE_PROCESSING_JOB, task_id,
             ex=self._ACTIVE_PROCESSING_JOB_TTL_SECONDS,
             on_error_level="debug",
         )
-        # Extend job:processing:{task_id} — TTL=JOB_TIMEOUT(1800с) истёк бы для
-        # экспортов длиннее 30 мин. Java getActiveExport видел бы "ключ ушёл",
-        # чистил бы active_export, юзер думал бы что бронь слетела. Heartbeat
-        # extend держит ключ живым на всём протяжении долгого job.
         await self._redis_ops.safe_set(
-            f"job:processing:{task_id}", payload,
-            ex=settings.JOB_TIMEOUT,
-            on_error_level="debug",
+            f"job:processing:{task_id}", payload, ex=ttl, on_error_level="debug"
         )
         await self._redis_ops.safe_expire(f"queue_msg:{task_id}", 24 * 60 * 60)
+        job = self._executing_job
+        if job is not None and job.task_id == task_id and job.user_id:
+            await self._redis_ops.safe_expire_if_value(
+                RedisKeys.active_export(job.user_id), task_id, 3600
+            )
 
     async def clear_heartbeat(self, task_id: str) -> None:
         await self._redis_ops.safe_delete(
@@ -340,10 +491,10 @@ class ExportWorker:
         )
 
     def _make_cancel_checker(self, task_id: str):
-        # Piggyback heartbeat на cancel-poll: cancel вызывается с нужной частотой
-        # (каждые 200 сообщений, каждую секунду в FloodWait) — отдельного таймера не нужно.
+        # Renew ownership while polling cancellation, but never turn a wait into
+        # apparent work progress or a liveness heartbeat.
         async def _check() -> bool:
-            await self.heartbeat(task_id, stage="fetch")
+            await self._renew_job_leases(task_id)
             return await self.is_cancelled(task_id)
         return _check
 
@@ -429,6 +580,28 @@ class ExportWorker:
     # syscalls в event loop. Кэш сглаживает burst при коротких jobs.
     _PSUTIL_CACHE_TTL_SECONDS: float = 5.0
 
+    @staticmethod
+    def _read_cgroup_memory() -> Optional[tuple[int, int]]:
+        """Return (usage, limit) for cgroup v2/v1, or None outside a limited cgroup."""
+        candidates = (
+            (Path("/sys/fs/cgroup/memory.current"), Path("/sys/fs/cgroup/memory.max")),
+            (Path("/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+             Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")),
+        )
+        for usage_path, limit_path in candidates:
+            try:
+                usage_raw = usage_path.read_text(encoding="ascii").strip()
+                limit_raw = limit_path.read_text(encoding="ascii").strip()
+                if limit_raw == "max":
+                    continue
+                usage, limit = int(usage_raw), int(limit_raw)
+                # v1 may report a huge sentinel value when unlimited.
+                if usage >= 0 and 0 < limit < (1 << 60):
+                    return usage, limit
+            except (OSError, ValueError):
+                continue
+        return None
+
     def log_memory_usage(self, stage: str) -> None:
         try:
             cache = getattr(self, "_psutil_snapshot", None)
@@ -439,6 +612,17 @@ class ExportWorker:
                 cache = (now, mem.percent, mem.available / 1024 / 1024, cpu_percent)
                 self._psutil_snapshot = cache
             _, mem_percent, mem_avail_mb, cpu_percent = cache
+            cgroup = self._read_cgroup_memory()
+            if cgroup:
+                used, limit = cgroup
+                percent = used * 100 / limit
+                logger.info(
+                    "📊 Resource usage [%s]: cgroup memory %.1f%% (%d/%d MB), "
+                    "host memory %s%% (%0.fMB free), CPU %s%%",
+                    stage, percent, used / 1024 / 1024, limit / 1024 / 1024,
+                    mem_percent, mem_avail_mb, cpu_percent,
+                )
+                return
             logger.info(
                 f"📊 Resource usage [{stage}]: "
                 f"Memory {mem_percent}% ({mem_avail_mb:.0f}MB free), "
@@ -533,7 +717,7 @@ class ExportWorker:
     async def _alert_admin_session_invalid(self) -> None:
         """Уведомляет администратора о невалидной MTProto-сессии напрямую через
         Bot API (httpx). Не зависит от Pyrogram и MTProto. Никогда не бросает —
-        не должна задерживать sys.exit. Молча проглатывает любую ошибку."""
+        не должна задерживать переход к ожиданию. Молча проглатывает любую ошибку."""
         if not settings.TELEGRAM_BOT_TOKEN or not settings.ADMIN_TG_ID:
             logger.warning("Cannot alert admin: TELEGRAM_BOT_TOKEN or ADMIN_TG_ID not set")
             return
@@ -542,7 +726,7 @@ class ExportWorker:
             url = f"https://api.telegram.org/bot{settings.TELEGRAM_BOT_TOKEN}/sendMessage"
             text = (
                 f"⚠️ TELEGRAM_SESSION_STRING невалидна на {settings.WORKER_NAME}.\n"
-                f"Worker завершается. Требуется обновить session string через get_session.py."
+                f"Worker не принимает экспорты. Обновите session string и перезапустите его."
             )
             async with httpx.AsyncClient(timeout=5.0) as client:
                 await client.post(url, json={"chat_id": settings.ADMIN_TG_ID, "text": text})
@@ -647,9 +831,12 @@ class ExportWorker:
             # Do not recover from Redis: MTProto session strings are bearer credentials
             # and must not be read from the shared queue/status database.
             if error_reason == "SESSION_INVALID":
+                self.session_invalid = True
+                await self._redis_ops.safe_set("worker:session_invalid", "1", ex=60)
                 await self._alert_admin_session_invalid()
-                logger.critical("SESSION_INVALID — terminating worker, requires manual session refresh")
-                sys.exit(1)
+                logger.critical(
+                    "SESSION_INVALID — worker is idling until its configured session is refreshed"
+                )
 
             return False, job, None, None
 
@@ -759,15 +946,15 @@ class ExportWorker:
 
         if self.message_cache and self.message_cache.enabled:
             cache_was_tried = True
+            result = None
             if has_date_filter:
                 start, end = self._date_bounds(job)
                 # The day cache cannot guarantee an exact partial-day snapshot.
-                result = None
                 if (job.period_preset or ((start is None or start.time().isoformat() == "00:00:00") and (
                     end is None or end.time().isoformat() == "23:59:59"
                 ))) and not job.limit and not job.offset_id:
                     result = await self._export_with_date_cache(job, topic_name)
-            else:
+            elif not (job.limit or job.offset_id):
                 result = await self._export_with_id_cache(job, topic_name)
             if result is not None:
                 msg_count, messages_for_send = result
@@ -805,6 +992,9 @@ class ExportWorker:
         # Финальная проверка отмены перед отправкой в Java
         if await self.is_cancelled(job.task_id):
             logger.info(f"🛑 Job {job.task_id} отменена перед отправкой результата")
+            close_iterator = getattr(messages_for_send, "aclose", None)
+            if callable(close_iterator):
+                await close_iterator()
             await self._finalize_cancelled_job(job)
             return None
 
@@ -911,6 +1101,7 @@ class ExportWorker:
                 await self._finalize_cancelled_job(job)
                 return False
             raise RuntimeError(f"Could not claim result-send stage for {job.task_id}")
+        await self.heartbeat(job.task_id, stage="send")
 
         payload = SendResponsePayload(
                 language=job.language,
@@ -931,6 +1122,11 @@ class ExportWorker:
                 subscription_id=job.subscription_id,
                 user_id=job.user_id,
                 source=job.source,
+                chat_id=job.chat_id,
+                topic_id=job.topic_id,
+                limit=job.limit,
+                offset_id=job.offset_id,
+                recovery_id=job.recovery_id,
         )
         direct_cache_export = bool(
             settings.WORKER_DIRECT_CACHE_EXPORT
@@ -943,7 +1139,16 @@ class ExportWorker:
         receipt = None
         send_keepalive = None
         if self.control_redis:
-            await self.control_redis.set(f"job:delivery-started:{job.task_id}", job.task_id)
+            # Once delivery can start, recovery must never automatically resend.
+            # Give staging metadata the same lifetime first: missing or expiring
+            # metadata routes to review even after the delivery marker expires.
+            await self.control_redis.expire(
+                f"staging:meta:{job.task_id}", self._DELIVERY_STARTED_TTL_SECONDS
+            )
+            await self.control_redis.set(
+                f"job:delivery-started:{job.task_id}", job.task_id,
+                ex=self._DELIVERY_STARTED_TTL_SECONDS,
+            )
             send_keepalive = asyncio.create_task(
                 self._keep_result_send_claim_alive(job.task_id)
             )
@@ -1001,8 +1206,9 @@ class ExportWorker:
     async def _handle_unexpected_error(self, job: ExportRequest, e: Exception) -> None:
         """Полный обработчик Exception: send_response → fallback notify_user_failure → mark_failed."""
         logger.error(f"❌ Unexpected error in job {job.task_id}: {e}", exc_info=True)
-        # Префикс "Export failed:" даёт юзеру осмысленный текст в Telegram
-        error_text = f"Export failed: {e}"
+        # Keep exception details in worker logs, not in Telegram or shared
+        # Redis status events.
+        error_text = "Export timed out" if isinstance(e, TimeoutError) else "Export failed"
 
         # Preferred path: send_response умеет нотифицировать юзера и cleanup.
         # Fallback к notify_user_failure если send_response сам упал (OOM/сеть/баг).
@@ -1087,12 +1293,22 @@ class ExportWorker:
                 logger.info("Recovered %d orphaned jobs for reprocessing", recovered)
 
             logger.info("2️⃣  Connecting to Telegram API...")
-            self.telegram_client = await create_telegram_client()
+            try:
+                async with asyncio.timeout(60):
+                    self.telegram_client = await create_telegram_client()
+            except InvalidTelegramSession:
+                self.session_invalid = True
+                await self._redis_ops.safe_set("worker:session_invalid", "1", ex=60)
+                await self._alert_admin_session_invalid()
+                logger.critical("Telegram authorization is invalid; worker will not claim jobs")
+                return True
 
             logger.info("3️⃣  Connecting to Java Bot API...")
             self.java_client = await create_java_client()
 
             self.java_client.delivery_receipt = self._record_delivery_receipt
+            self.java_client.delivery_receipt_lookup = self._find_delivery_receipt
+            self.java_client.bot_rate_redis = self.control_redis
             self.telegram_client.redis_client = self.control_redis
 
             logger.info("4️⃣  Initializing message cache (SQLite)...")
@@ -1123,6 +1339,57 @@ class ExportWorker:
             await self.cleanup()
             return False
 
+    async def _notify_recovery_review_failures(self) -> None:
+        """Fail and notify safe-to-retry-exhausted jobs; leave delivery ambiguity fenced."""
+        if not self.queue_consumer or not self.queue_consumer.redis_client or not self.java_client:
+            return
+        redis_client = self.queue_consumer.redis_client
+        review_key = f"recovery:review:meta:{self.queue_consumer.queue_name}_recovery_review"
+        try:
+            offset = self._review_scan_offset
+            records = await redis_client.lrange(review_key, offset, offset + 99)
+            self._review_scan_offset = offset + len(records) if len(records) == 100 else 0
+        except Exception as exc:
+            logger.warning("Could not read recovery review records: %s", exc)
+            return
+
+        for raw_record in records:
+            try:
+                record = json.loads(raw_record)
+                if record.get("reason") != "max_recovery_attempts_exceeded":
+                    continue
+                job = ExportRequest.model_validate_json(record["payload"])
+                marker = f"recovery:review:notified:{job.task_id}"
+                state = await redis_client.get(marker)
+                if state == "1":
+                    continue
+                reason = "Export stopped after repeated worker failures. Please submit it again."
+                if state != "finalized":
+                    if not await self.queue_consumer.mark_job_failed(
+                        job.task_id, reason, job.subscription_id, job.user_id, job=job,
+                    ):
+                        continue
+                    await self._cleanup_job(job)
+                    if job.user_chat_id:
+                        # Keep retries of the notice separate from job finalization.
+                        await redis_client.set(marker, "finalized", ex=RECOVERY_REVIEW_TTL_SECONDS)
+                if job.user_chat_id and not await self.java_client.notify_user_failure(
+                    job.user_chat_id,
+                    job.task_id,
+                    reason,
+                    "RECOVERY_EXHAUSTED",
+                    **({"language": job.language} if job.language else {}),
+                ):
+                    continue
+                await redis_client.set(marker, "1", ex=RECOVERY_REVIEW_TTL_SECONDS)
+            except Exception as exc:
+                logger.warning("Could not notify recovery review job: %s", exc)
+
+    async def _review_recovery_queue(self) -> None:
+        while self.running:
+            await self._notify_recovery_review_failures()
+            await asyncio.sleep(60)
+
     async def process_job(self, job: ExportRequest) -> bool:
         try:
             logger.info(f"📝 Processing job {job.task_id} (chat {job.chat_id})")
@@ -1148,8 +1415,11 @@ class ExportWorker:
                         await self._cleanup_job(job)
                     return True
                 msg_count, messages_for_send = export_result
-
-                await self._send_completed_result(job, msg_count, messages_for_send, chat_info)
+                try:
+                    await self._send_completed_result(job, msg_count, messages_for_send, chat_info)
+                finally:
+                    if isinstance(messages_for_send, _JsonlMessageIterator):
+                        await messages_for_send.aclose()
                 return True
 
         except _ExportCancellationDeferred:
@@ -1318,7 +1588,7 @@ class ExportWorker:
                 min_id=0,
                 from_date=gap_from_dt,
                 to_date=gap_to_dt,
-                on_floodwait=tracker.on_floodwait if tracker else None,
+                on_floodwait=self._floodwait_callback(job.task_id, tracker),
                 topic_id=job.topic_id,
                 is_cancelled_fn=self._make_cancel_checker(job.task_id),
                 require_complete=True,
@@ -1456,7 +1726,7 @@ class ExportWorker:
             limit=job.limit,
             offset_id=0,
             min_id=cache_max_id,
-            on_floodwait=tracker.on_floodwait if tracker else None,
+            on_floodwait=self._floodwait_callback(job.task_id, tracker),
             topic_id=job.topic_id,
             is_cancelled_fn=self._make_cancel_checker(job.task_id),
             require_complete=True,
@@ -1493,7 +1763,7 @@ class ExportWorker:
                 limit=0,
                 offset_id=gap_high + 1,
                 min_id=gap_low - 1,
-                on_floodwait=tracker.on_floodwait if tracker else None,
+                on_floodwait=self._floodwait_callback(job.task_id, tracker),
                 topic_id=job.topic_id,
                 is_cancelled_fn=self._make_cancel_checker(job.task_id),
                 require_complete=True,
@@ -1533,7 +1803,7 @@ class ExportWorker:
                     limit=0,
                     offset_id=cache_min_id,
                     min_id=0,
-                    on_floodwait=tracker.on_floodwait if tracker else None,
+                    on_floodwait=self._floodwait_callback(job.task_id, tracker),
                     topic_id=job.topic_id,
                     is_cancelled_fn=self._make_cancel_checker(job.task_id),
                     require_complete=True,
@@ -1627,12 +1897,36 @@ class ExportWorker:
         if tracker:
             await tracker.set_total(total)
 
-        use_cache = bool(self.message_cache and self.message_cache.enabled and not (
-            (from_date or to_date) and (job.limit or job.offset_id)
-        ))
+        use_cache = bool(
+            self.message_cache
+            and self.message_cache.enabled
+            and not (job.limit or job.offset_id)
+        )
         batch: list[ExportedMessage] = []
-        # Fallback list only used when cache is disabled (edge case)
-        nocache_messages: list[ExportedMessage] = []
+        # Bounded/filter fallback results can be very large. Spool them to JSONL
+        # instead of retaining every ExportedMessage in the worker's memory.
+        spool_path = None
+        spool_file = None
+        if not use_cache:
+            spool_dir = Path(settings.EXPORT_TEMP_DIR or tempfile.gettempdir())
+            spool_dir.mkdir(parents=True, exist_ok=True)
+            reserve = settings.EXPORT_MIN_FREE_DISK_MB * 1024 * 1024
+            if shutil.disk_usage(spool_dir).free < reserve:
+                raise OSError("Not enough disk space for export spool")
+            fd, spool_name = tempfile.mkstemp(
+                prefix=f"tec-{job.task_id}-", suffix=".jsonl", dir=spool_dir,
+            )
+            spool_path = Path(spool_name)
+            spool_file = os.fdopen(fd, "w", encoding="utf-8")
+
+        def discard_spool() -> None:
+            if spool_file is not None and not spool_file.closed:
+                with suppress(OSError):
+                    spool_file.close()
+            if spool_path is not None:
+                with suppress(OSError):
+                    spool_path.unlink(missing_ok=True)
+
         count = 0
         min_seen_id: Optional[int] = None
         max_seen_id = 0
@@ -1650,12 +1944,13 @@ class ExportWorker:
                 min_id=0,
                 from_date=from_date,
                 to_date=to_date,
-                on_floodwait=tracker.on_floodwait if tracker else None,
+                on_floodwait=self._floodwait_callback(job.task_id, tracker),
                 topic_id=job.topic_id,
                 is_cancelled_fn=self._make_cancel_checker(job.task_id),
                 require_complete=True,
             ):
                 count += 1
+                self._mark_job_progress(job.task_id, "fetch")
                 min_seen_id = message.id if min_seen_id is None else min(min_seen_id, message.id)
                 max_seen_id = max(max_seen_id, message.id)
                 if use_cache:
@@ -1664,33 +1959,46 @@ class ExportWorker:
                         if await self._flush_batch_and_check_cancel(job, batch):
                             return None
                 else:
-                    nocache_messages.append(message)
+                    spool_file.write(message.model_dump_json() + "\n")
                     if count % self._CACHE_BATCH_SIZE == 0:
+                        if shutil.disk_usage(spool_dir).free < reserve:
+                            raise OSError("Export spool reached the disk reserve")
                         if await self.is_cancelled(job.task_id):
+                            discard_spool()
                             return None
 
                 if tracker:
                     await tracker.track(count)
                 elif count % 10_000 == 0:
                     logger.info(f"  Exported {count} messages...")
+                if count % self._CACHE_BATCH_SIZE == 0:
+                    await self.heartbeat(job.task_id, stage="fetch")
 
         except ExportCancelled:
             # Сохраняем частично скачанный батч, чтобы не терять прогресс
             # при повторном экспорте с той же страртовой точки.
             if batch and use_cache:
                 await self.message_cache.store_messages(job.chat_id, batch, topic_id=tid)
+            discard_spool()
+            raise
+        except asyncio.CancelledError:
+            discard_spool()
             raise
         except Exception as e:
             # Keep rows already converted successfully, but do not continue into
             # completion markers or return a successful export after a bad row.
             if batch and use_cache:
                 await self.message_cache.store_messages(job.chat_id, batch, topic_id=tid)
+            discard_spool()
             logger.error(f"❌ Export failed: {e}")
             raise
 
         # Flush remaining batch
         if batch and use_cache:
             await self.message_cache.store_messages(job.chat_id, batch, topic_id=tid)
+
+        if spool_file is not None:
+            spool_file.close()
 
         if (
             use_cache
@@ -1705,7 +2013,11 @@ class ExportWorker:
             )
 
         if tracker:
-            await tracker.finalize(count)
+            try:
+                await tracker.finalize(count)
+            except BaseException:
+                discard_spool()
+                raise
 
         if use_cache:
             if from_date or to_date:
@@ -1742,46 +2054,67 @@ class ExportWorker:
                 gen = self.message_cache.iter_messages(job.chat_id, 0, _MAX_MESSAGE_ID, topic_id=tid)
             return count, gen
 
-        return count, nocache_messages
+        return count, _JsonlMessageIterator(spool_path) if spool_path is not None else []
 
-    # Лимит одновременных HTTP-звонков к Telegram Bot API при рассылке позиций очереди.
-    # Telegram API throttles ~30 req/sec/bot — без лимита 100+ pending jobs дают 429.
-    _NOTIFY_MAX_CONCURRENCY: int = 10
+    _QUEUE_POSITION_MIN_TASK_INTERVAL_SECONDS = 60.0
+    _QUEUE_POSITION_MIN_REQUEST_INTERVAL_SECONDS = 0.201
+    _QUEUE_POSITION_MAX_NOTICES_PER_SNAPSHOT = 3
+    _QUEUE_POSITION_MAX_TRACKED_TASKS = 2_000
+
+    @staticmethod
+    def _queue_position_bucket(position: int) -> str:
+        if position <= 1:
+            return "1"
+        if position <= 5:
+            return "2-5"
+        if position <= 10:
+            return "6-10"
+        if position <= 20:
+            return "11-20"
+        if position <= 50:
+            return "21-50"
+        return "51+"
 
     async def _update_all_queue_positions(self, current_job: ExportRequest | str) -> None:
         if not self.control_redis or not self.java_client or not self.queue_consumer:
             return
         try:
-            pending_result = await self.queue_consumer.get_pending_jobs()
-            pending = pending_result["jobs"]
-            total = pending_result["total_count"]
+            # A single updater owns delivery. Main-loop claims replace this value
+            # while a snapshot is being sent; the owner then reads only the latest.
+            self._queue_position_latest_job = current_job
+            while self._queue_position_latest_job is not None:
+                pending_result = await self.queue_consumer.get_pending_jobs()
+                pending = pending_result["jobs"]
+                total = pending_result["total_count"]
+                latest_job = self._queue_position_latest_job
+                self._queue_position_latest_job = None
 
-            semaphore = asyncio.Semaphore(self._NOTIFY_MAX_CONCURRENCY)
+                jobs_to_notify: list[tuple[ExportRequest | str, int, Optional[str]]] = [
+                    (latest_job, 0, None)
+                ]
+                if pending:
+                    # Sample a small rotating slice. A hundred queued messages do not
+                    # turn each queue movement into a hundred Telegram edits.
+                    queued_slots = self._QUEUE_POSITION_MAX_NOTICES_PER_SNAPSHOT - 1
+                    start = self._queue_position_cursor % len(pending)
+                    for offset in range(min(queued_slots, len(pending))):
+                        idx = (start + offset) % len(pending)
+                        job = pending[idx]
+                        position = idx + 1
+                        jobs_to_notify.append((job, position, self._queue_position_bucket(position)))
+                    self._queue_position_cursor = (start + queued_slots) % len(pending)
 
-            async def _notify_bounded(job: ExportRequest, position: int) -> None:
-                async with semaphore:
-                    await self._notify_queue_position(job, position, total)
-
-            results = await asyncio.gather(
-                _notify_bounded(current_job, 0),
-                *[
-                    _notify_bounded(job, i + 1)
-                    for i, job in enumerate(pending)
-                ],
-                return_exceptions=True,
-            )
-            failed = sum(1 for r in results if isinstance(r, Exception))
-            if failed > 0:
-                logger.warning(
-                    "Queue-position notify: %d/%d failed; first error: %r",
-                    failed, len(results),
-                    next((r for r in results if isinstance(r, Exception)), None),
-                )
+                for job, position, bucket in jobs_to_notify:
+                    try:
+                        await self._notify_queue_position(job, position, total, position_bucket=bucket)
+                    except Exception as exc:
+                        logger.debug("Queue-position update failed: %s", _safe_err(exc))
         except Exception as e:
             logger.warning(f"Could not update queue positions: {e}")
 
     async def _notify_queue_position(
-        self, job: ExportRequest | str, position: int, total: int
+        self, job: ExportRequest | str, position: int, total: int,
+        position_bucket: Optional[str] = None,
     ) -> None:
         if not self.control_redis or not self.java_client:
             return
@@ -1810,23 +2143,142 @@ class ExportWorker:
                 return
             if self.queue_consumer and (await self.queue_consumer.is_job_cancelled(task_id)) is True:
                 return
-            await self.java_client.update_queue_position(
-                user_chat_id, msg_id, position, total,
-                task_id=job.task_id,
-                bot_user_id=job.user_id,
-                cancel_button_text=job.cancel_button_text,
-                **({"language": job.language} if job.language else {}),
-            )
+            task_id = job.task_id
+            now = time.monotonic()
+            async with self._queue_position_dispatch_lock:
+                last = self._queue_position_last_update.get(task_id)
+                last_bucket = self._queue_position_last_bucket.get(task_id)
+                # A start is a state change, not another queue-position edit.
+                # Bypass the per-task cooldown once, but keep the shared pacing.
+                starting = position == 0 and last_bucket is not None
+                if not starting and last is not None and now - last < self._QUEUE_POSITION_MIN_TASK_INTERVAL_SECONDS:
+                    return
+                if position_bucket is not None and last_bucket == position_bucket:
+                    return
+                wait = self._queue_position_next_allowed_at - now
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                now = time.monotonic()
+                self._queue_position_next_allowed_at = now + self._QUEUE_POSITION_MIN_REQUEST_INTERVAL_SECONDS
+                self._queue_position_last_update[task_id] = now
+                self._queue_position_last_update.move_to_end(task_id)
+                if position_bucket is not None:
+                    self._queue_position_last_bucket[task_id] = position_bucket
+                    self._queue_position_last_bucket.move_to_end(task_id)
+                elif starting:
+                    self._queue_position_last_bucket.pop(task_id, None)
+                while len(self._queue_position_last_update) > self._QUEUE_POSITION_MAX_TRACKED_TASKS:
+                    oldest, _ = self._queue_position_last_update.popitem(last=False)
+                    self._queue_position_last_bucket.pop(oldest, None)
+                await self.java_client.update_queue_position(
+                    user_chat_id, msg_id, position, total,
+                    task_id=job.task_id,
+                    bot_user_id=job.user_id,
+                    cancel_button_text=job.cancel_button_text,
+                    **({"position_bucket": position_bucket} if position_bucket is not None else {}),
+                    **({"language": job.language} if job.language else {}),
+                )
         else:
             # Keep the helper convenient for existing callers that only have a task id.
             await self.java_client.update_queue_position(user_chat_id, msg_id, position, total)
 
+    async def _process_job_with_deadline(self, job: ExportRequest) -> None:
+        started = time.monotonic()
+        state = {
+            "task_id": job.task_id,
+            "started": started,
+            "base_timeout": float(settings.JOB_TIMEOUT),
+            "deadline": started + float(settings.JOB_TIMEOUT),
+            "last_progress": started,
+            "idle_anchor": started,
+            "idle_last_check": started,
+            "idle_elapsed": 0.0,
+            "idle_pause_until": started,
+            "timeout_reason": None,
+            "stage": "",
+        }
+        self._job_timeout_state = state
+        self._executing_job = job
+        with history_refetch_budget():
+            process_task = asyncio.create_task(self.process_job(job), name=f"export-{job.task_id}")
+        watchdog_task = asyncio.create_task(self._job_timeout_watchdog(state))
+        try:
+            done, _ = await asyncio.wait(
+                {process_task, watchdog_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if process_task in done:
+                await process_task
+            else:
+                await watchdog_task
+        except TimeoutError:
+            if state["timeout_reason"] is None:
+                raise
+            if not process_task.done():
+                process_task.cancel()
+                await asyncio.gather(process_task, return_exceptions=True)
+            logger.warning("Export %s exceeded its execution deadline", job.task_id)
+            # Do not mark an interrupted upload as failed: Telegram may have
+            # accepted it. Leave staging and its delivery fence intact for
+            # restart recovery, including any locally journaled confirmation.
+            async with asyncio.timeout(30):
+                if self.control_redis and await self.control_redis.exists(
+                    f"job:delivery-started:{job.task_id}"
+                ):
+                    logger.warning("Delivery of %s is unconfirmed; preserving staging", job.task_id)
+                elif await self.is_cancelled(job.task_id):
+                    await self._finalize_cancelled_job(job)
+                else:
+                    await self._handle_unexpected_error(job, TimeoutError("Job deadline exceeded"))
+        finally:
+            watchdog_task.cancel()
+            await asyncio.gather(watchdog_task, return_exceptions=True)
+            if not process_task.done():
+                process_task.cancel()
+                await asyncio.gather(process_task, return_exceptions=True)
+            self._executing_job = None
+            self._job_timeout_state = None
+
+    _LIVENESS_FILE = Path("/tmp/tec-worker-heartbeat")
+
+    async def _publish_liveness(self) -> None:
+        while self.running:
+            if self.session_invalid:
+                self._LIVENESS_FILE.unlink(missing_ok=True)
+                await self._redis_ops.safe_set("worker:session_invalid", "1", ex=60)
+            else:
+                self._LIVENESS_FILE.touch()
+            await asyncio.sleep(10)
+
+    async def _check_queue_memory(self) -> None:
+        if self.control_redis is None:
+            return
+        try:
+            stats = await self.control_redis.info("memory")
+            used = int(stats.get("used_memory", 0))
+            limit = int(stats.get("maxmemory", 0))
+            if limit > 0 and used >= limit * 0.8:
+                logger.warning("Redis queue memory pressure: %d of %d bytes", used, limit)
+        except Exception:
+            logger.debug("Could not read Redis memory usage", exc_info=True)
+
+    async def _renew_waiting_leases(self) -> None:
+        while self.running:
+            await asyncio.sleep(60)
+            try:
+                await self.queue_consumer.renew_waiting_export_leases()
+            except Exception:
+                logger.warning("Could not renew queued export leases", exc_info=True)
+            await self._check_queue_memory()
+
     async def run(self):
+        self._LIVENESS_FILE.unlink(missing_ok=True)
         if not await self.initialize():
             await self.cleanup()
             sys.exit(1)
 
         self.running = True
+        if not self.session_invalid:
+            await self._redis_ops.safe_delete("worker:session_invalid")
         logger.info("🔄 Worker ready, waiting for jobs...")
 
         if self.message_cache and self.message_cache.enabled and self.control_redis:
@@ -1835,6 +2287,10 @@ class ExportWorker:
         consecutive_errors = 0
         queue_update = None
         max_consecutive_errors = int(getattr(settings, "MAIN_LOOP_MAX_CONSECUTIVE_ERRORS", 10))
+        liveness = asyncio.create_task(self._publish_liveness(), name="worker-liveness")
+        waiting_leases = asyncio.create_task(self._renew_waiting_leases(), name="queued-export-leases")
+        review_queue = asyncio.create_task(self._review_recovery_queue(), name="recovery-review")
+        idle_delay = 0.25
 
         try:
             while self.running:
@@ -1843,16 +2299,28 @@ class ExportWorker:
                         self._next_delivery_retry = time.monotonic() + 5.0
                         await self._resume_confirmed_deliveries()
 
+                    if self.session_invalid:
+                        await asyncio.sleep(30)
+                        continue
+
                     # Get next job (blocking)
                     job = await self.queue_consumer.get_job()
+                    if not self.running:
+                        break
 
                     if job:
+                        idle_delay = 0.25
                         if queue_update and not queue_update.done():
-                            queue_update.cancel()
-                        queue_update = asyncio.create_task(self._update_all_queue_positions(job))
-                        await self.process_job(job)
+                            self._queue_position_latest_job = job
+                        else:
+                            queue_update = asyncio.create_task(self._update_all_queue_positions(job))
+                        await self._process_job_with_deadline(job)
                     else:
-                        await asyncio.sleep(0.25)
+                        if self.message_cache and time.monotonic() >= self._next_idle_cache_reclaim:
+                            self._next_idle_cache_reclaim = time.monotonic() + 30.0
+                            await self.message_cache.reclaim_idle_pages()
+                        await asyncio.sleep(idle_delay)
+                        idle_delay = min(1.0, idle_delay * 2)
                     consecutive_errors = 0
 
                 except asyncio.CancelledError:
@@ -1880,6 +2348,11 @@ class ExportWorker:
                     await asyncio.sleep(backoff)
 
         finally:
+            liveness.cancel()
+            waiting_leases.cancel()
+            review_queue.cancel()
+            await asyncio.gather(liveness, waiting_leases, review_queue, return_exceptions=True)
+            self._LIVENESS_FILE.unlink(missing_ok=True)
             if queue_update:
                 queue_update.cancel()
                 await asyncio.gather(queue_update, return_exceptions=True)
@@ -1983,9 +2456,17 @@ async def main():  # pragma: no cover
     # не нужна: add_signal_handler работает на всех поддерживаемых платформах.
     loop = asyncio.get_running_loop()
 
+    run_task = asyncio.current_task()
+    stop_timer = None
+
     def _on_signal():
+        nonlocal stop_timer
         logger.info("Shutdown signal received")
         worker.running = False
+        # Finish a short in-flight job, then unwind and leave its staging
+        # record intact for restart recovery. Compose allows 60s in total.
+        if run_task is not None and stop_timer is None:
+            stop_timer = loop.call_later(45, run_task.cancel)
 
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, _on_signal)
@@ -1996,9 +2477,16 @@ async def main():  # pragma: no cover
     except KeyboardInterrupt:
         logger.info("Interrupted by user")
 
+    except asyncio.CancelledError:
+        if stop_timer is None:
+            raise
+
     except Exception as e:
         logger.error(f"Fatal error: {e}", exc_info=True)
         sys.exit(1)
+    finally:
+        if stop_timer is not None:
+            stop_timer.cancel()
 
 if __name__ == "__main__":  # pragma: no cover
     asyncio.run(main())

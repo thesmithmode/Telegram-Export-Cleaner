@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Renders docker-compose.prod.yml with a dummy REDIS_PASSWORD and checks
-# that the secret is absent from the redis command and healthcheck.
-# Container env may still hold the value: that is how Compose injects .env.
+# that the secret is absent from the redis command and healthcheck, and that
+# application containers receive credential files instead of environment vars.
 # The real .env is neither read nor printed.
 set -euo pipefail
 
@@ -26,6 +26,13 @@ trap 'rm -rf "$tmp"' EXIT
 cat >"$tmp/env" <<EOF
 IMAGE_TAG=ci
 REDIS_PASSWORD=${DUMMY_PASSWORD}
+JAVA_API_KEY=DUMMY_JAVA_KEY
+TELEGRAM_BOT_TOKEN=DUMMY_BOT_TOKEN
+TELEGRAM_API_ID=12345
+TELEGRAM_API_HASH=DUMMY_TELEGRAM_HASH
+TELEGRAM_SESSION_STRING=DUMMY_SESSION_STRING
+AI_MASTER_KEY=
+AI_PREVIOUS_MASTER_KEY=
 EOF
 
 compose -f "$COMPOSE_FILE" --env-file "$tmp/env" --project-directory "$ROOT" config --format json >"$tmp/rendered.json"
@@ -52,8 +59,8 @@ if dummy in blob:
 command_text = command if isinstance(command, str) else " ".join(command or [])
 test_text = test if isinstance(test, str) else " ".join(test or [])
 
-if "requirepass" not in command_text or "$REDIS_PASSWORD" not in command_text:
-    sys.stderr.write("redis command no longer wires requirepass to $REDIS_PASSWORD\n")
+if not all(token in command_text for token in ("sha256sum", "--aclfile", "/run/secrets/REDIS_PASSWORD")):
+    sys.stderr.write("redis command no longer builds a hashed ACL from the mounted secret\n")
     sys.stderr.write(command_text + "\n")
     sys.exit(1)
 
@@ -62,13 +69,18 @@ if "docker-entrypoint.sh" not in command_text:
     sys.stderr.write(command_text + "\n")
     sys.exit(1)
 
-if "-a" in test_text.split() or dummy in test_text or "REDIS_PASSWORD" in test_text:
-    sys.stderr.write("redis healthcheck test still references a password\n")
+if "--maxmemory 256mb" not in command_text or "--maxmemory-policy noeviction" not in command_text:
+    sys.stderr.write("Redis queue memory limit/noeviction policy is missing\n")
+    sys.stderr.write(command_text + "\n")
+    sys.exit(1)
+
+if "-a" in test_text.split() or dummy in test_text:
+    sys.stderr.write("redis healthcheck exposes password in argv\n")
     sys.stderr.write(test_text + "\n")
     sys.exit(1)
 
-if "redis-cli" not in test_text or "ping" not in test_text:
-    sys.stderr.write("redis healthcheck is not redis-cli ping\n")
+if "redis-cli" not in test_text or "ping" not in test_text or "/run/secrets/REDIS_PASSWORD" not in test_text:
+    sys.stderr.write("redis healthcheck does not authenticate from the mounted secret\n")
     sys.stderr.write(test_text + "\n")
     sys.exit(1)
 
@@ -81,9 +93,68 @@ if isinstance(env, list):
 else:
     env_map = env
 
-if env_map.get("REDIS_PASSWORD") != dummy or env_map.get("REDISCLI_AUTH") != dummy:
-    sys.stderr.write("REDIS_PASSWORD/REDISCLI_AUTH were not passed through container env\n")
+if "REDIS_PASSWORD" in env_map or "REDISCLI_AUTH" in env_map:
+    sys.stderr.write("Redis server still exposes password through container environment\n")
     sys.exit(1)
 
-print("ok: rendered redis command and healthcheck do not contain DUMMY_REDIS_PW")
+redis_secrets = {item.get("target"): item for item in redis.get("secrets", [])}
+redis_password = redis_secrets.get("REDIS_PASSWORD")
+if not redis_password:
+    sys.stderr.write("Redis server lacks its mounted password secret\n")
+    sys.exit(1)
+if (redis_password.get("mode") != "0400" or redis_password.get("uid") != "0"
+        or redis_password.get("gid") != "0"):
+    sys.stderr.write("Redis password secret must be root-readable during entrypoint startup\n")
+    sys.exit(1)
+tmpfs = redis.get("tmpfs") or []
+if not any(str(entry).startswith("/run/redis:") for entry in tmpfs):
+    sys.stderr.write("Redis secret-backed config must be written under tmpfs\n")
+    sys.exit(1)
+
+for service_name, expected_secrets in {
+    "java-bot": {"JAVA_API_KEY", "TELEGRAM_BOT_TOKEN", "REDIS_PASSWORD", "AI_MASTER_KEY", "AI_PREVIOUS_MASTER_KEY"},
+    "python-worker": {
+        "JAVA_API_KEY", "TELEGRAM_BOT_TOKEN", "REDIS_PASSWORD",
+        "TELEGRAM_API_ID", "TELEGRAM_API_HASH", "TELEGRAM_SESSION_STRING",
+    },
+}.items():
+    service = doc["services"][service_name]
+    environment = service.get("environment") or {}
+    if isinstance(environment, list):
+        service_env = dict(item.split("=", 1) if "=" in item else (item, "")
+                           for item in environment)
+    else:
+        service_env = environment
+    exposed = expected_secrets.intersection(service_env)
+    if exposed:
+        sys.stderr.write(f"{service_name} exposes secret env keys: {sorted(exposed)}\n")
+        sys.exit(1)
+    mounted = {item.get("target"): item for item in service.get("secrets", [])}
+    missing = expected_secrets.difference(mounted)
+    if missing:
+        sys.stderr.write(f"{service_name} lacks mounted secrets: {sorted(missing)}\n")
+        sys.exit(1)
+    if dummy in json.dumps(service, ensure_ascii=False):
+        sys.stderr.write(f"{service_name} rendered a secret value into its configuration\n")
+        sys.exit(1)
+    for target in expected_secrets:
+        mount = mounted[target]
+        if mount.get("mode") != "0400":
+            sys.stderr.write(f"{service_name}:{target} must use mode 0400\n")
+            sys.exit(1)
+        expected_uid, expected_gid = ("100", "101") if service_name == "java-bot" else ("999", "999")
+        if mount.get("uid") != expected_uid or mount.get("gid") != expected_gid:
+            sys.stderr.write(f"{service_name}:{target} is not readable by its service user\n")
+            sys.exit(1)
+    if service.get("read_only"):
+        sys.stderr.write(f"{service_name} read_only conflicts with environment-backed secrets\n")
+        sys.exit(1)
+    if "no-new-privileges:true" not in service.get("security_opt", []):
+        sys.stderr.write(f"{service_name} lost no-new-privileges\n")
+        sys.exit(1)
+    if service.get("cap_drop") != ["ALL"]:
+        sys.stderr.write(f"{service_name} lost capability dropping\n")
+        sys.exit(1)
+
+print("ok: Redis and app secret wiring rendered without credential env exposure")
 PYCHECK

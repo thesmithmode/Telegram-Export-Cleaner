@@ -42,6 +42,9 @@ class AiProvidersTest {
             assertThat(AiProviders.looksLikeKey(invalid)).isFalse();
         }
         assertThat(AiProviders.accepts("moonshot", "sk-proj-synthetic_not_a_real_key1234")).isFalse();
+        assertThat(AiProviders.accepts("openai", "sk-or-v1-fixture_openrouter_credential123456")).isFalse();
+        assertThat(AiProviders.accepts("zai", "sk-or-v1-fixture_openrouter_credential123456")).isFalse();
+        assertThat(AiProviders.accepts("openrouter", "sk-or-v1-fixture_openrouter_credential123456")).isTrue();
         assertThat(AiProviders.accepts("c-fixture-provider", "AIzaSyntheticFixture1234567890")).isTrue();
         assertThat(AiProviders.isCustom("c-fixture-provider")).isTrue();
         assertThat(AiProviders.isCustom("custom")).isTrue();
@@ -114,7 +117,7 @@ class AiProvidersTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"401,AUTH", "403,AUTH", "429,QUOTA", "402,QUOTA", "404,MODEL", "503,NETWORK", "200,RESPONSE"})
+    @CsvSource({"101,RESPONSE", "401,AUTH", "403,AUTH", "429,QUOTA", "402,QUOTA", "404,MODEL", "503,OVERLOAD", "504,TIMEOUT", "502,NETWORK", "400,RESPONSE", "200,RESPONSE"})
     void errorsNeverCarryResponseBodiesOrKeys(int status, AiProviders.Error expected) {
         var providers = new AiProviders(new ObjectMapper(), request -> reply(status, "{\"error\":\"" + FAKE + "\"}"),
                 "", "");
@@ -126,6 +129,43 @@ class AiProvidersTest {
                     assertThat(error.providerStatus()).isNull();
                     assertThat(error.providerCode()).isNull();
                 });
+    }
+
+    @Test
+    void mapsGeminiInvalidKeyAndRequestBodyFailuresWithoutLeakingProviderText() {
+        var invalidKey = new AiProviders(new ObjectMapper(), request -> reply(400,
+                "{\"error\":{\"details\":[{\"reason\":\"API_KEY_INVALID\"}]}}"), "", "");
+        assertThatThrownBy(() -> invalidKey.get("google").verify(bytes(FAKE)))
+                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                        ex -> assertThat(ex.error()).isEqualTo(AiProviders.Error.AUTH));
+
+        assertGenerationError(413, "{}", AiProviders.Error.CONTEXT);
+        assertGenerationError(400, "{\"error\":{\"code\":\"context_length_exceeded\"}}",
+                AiProviders.Error.CONTEXT);
+        assertGenerationError(400, "{\"error\":{\"code\":\"model_not_found\"}}",
+                AiProviders.Error.MODEL);
+        assertGenerationError(400, "{\"error\":{\"message\":\"prompt is too long\"}}",
+                AiProviders.Error.CONTEXT);
+    }
+
+    @Test
+    void googleCatalogRequiresGenerationMethodAndUsesAdvertisedInputLimit() {
+        var providers = new AiProviders(new ObjectMapper(), request -> reply(200,
+                "{\"models\":["
+                        + "{\"name\":\"models/gemini-fixture\",\"inputTokenLimit\":4096},"
+                        + "{\"name\":\"models/gemini-text-fixture\",\"inputTokenLimit\":4096,"
+                        + "\"supportedGenerationMethods\":[\"generateContent\"]}]}"), "", "");
+        var models = providers.get("google").listTextModels(bytes(FAKE));
+        assertThat(models).extracting(AiProviders.Model::id).containsExactly("gemini-text-fixture");
+        assertThat(models.getFirst().inputBudget()).isEqualTo(4096 - AiAnalysis.OUTPUT_TOKENS);
+    }
+
+    private static void assertGenerationError(int status, String body, AiProviders.Error expected) {
+        var providers = new AiProviders(new ObjectMapper(), request -> reply(status, body), "", "");
+        assertThatThrownBy(() -> providers.get("openai").generateRecap(bytes(FAKE),
+                new AiProviders.Model("fixture", 1024, null, null), "Reply", "fixture"))
+                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                        failure -> assertThat(failure.error()).isEqualTo(expected));
     }
 
     @ParameterizedTest
@@ -281,15 +321,15 @@ class AiProvidersTest {
 
         assertThatThrownBy(() -> zai.generateRecap(bytes(FAKE), model, "question", "fixture"))
                 .isInstanceOfSatisfying(AiProviders.Failure.class, failure -> {
-                    assertThat(failure.error()).isEqualTo(AiProviders.Error.NETWORK);
-                    assertThat(failure.getMessage()).isEqualTo("NETWORK (HTTP 429, Z.ai code 1305)");
+                    assertThat(failure.error()).isEqualTo(AiProviders.Error.OVERLOAD);
+                    assertThat(failure.getMessage()).isEqualTo("OVERLOAD (HTTP 429, Z.ai code 1305)");
                 });
         assertThat(calls.get()).isEqualTo(1);
     }
 
     @ParameterizedTest
-    @CsvSource({"429,1305,NETWORK", "429,1113,QUOTA", "429,1302,QUOTA", "429,1308,QUOTA", "429,1311,QUOTA",
-            "400,1261,CONTEXT", "400,1211,MODEL", "400,1212,MODEL"})
+    @CsvSource({"429,1305,OVERLOAD", "429,1113,QUOTA", "429,1302,QUOTA", "429,1308,QUOTA", "429,1311,QUOTA",
+            "400,1261,CONTEXT", "400,1211,MODEL", "400,1212,MODEL", "400,9999,RESPONSE"})
     void glmDistinguishesServiceOverloadFromAccountAndRequestErrors(int status, String code,
                                                                      AiProviders.Error expected) {
         var calls = new AtomicInteger();

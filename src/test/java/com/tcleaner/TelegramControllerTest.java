@@ -8,8 +8,8 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
-import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
@@ -62,7 +62,7 @@ class TelegramControllerTest {
         doAnswer(invocation -> {
             invocation.getArgument(2, Writer.class).write("[guide](https://example.com/guide)");
             return 1;
-        }).when(mockExporter).processFileStreaming(any(), any(), any(), eq(true));
+        }).when(mockExporter).processStream(any(), any(), any(), eq(true));
 
         MockMultipartFile file = new MockMultipartFile("file", "test.json", "application/json", "{}".getBytes());
         MvcResult result = mockMvc.perform(multipart("/api/convert").file(file).param("preserveLinks", "true"))
@@ -81,7 +81,7 @@ class TelegramControllerTest {
             Writer w = inv.getArgument(2);
             w.write("HELLO FROM ASYNC");
             return 1;
-        }).when(mockExporter).processFileStreaming(any(), any(), any());
+        }).when(mockExporter).processStream(any(), any(), any(), eq(false));
 
         MockMultipartFile file = new MockMultipartFile("file", "test.json", "application/json", "{}".getBytes());
 

@@ -344,8 +344,7 @@
         const node = document.createElement(tag);
         if (props) {
             Object.entries(props).forEach(([k, v]) => {
-                if (k === "style") { node.style.cssText = v; }
-                else if (k === "text") { node.textContent = v; }
+                if (k === "text") { node.textContent = v; }
                 else if (k === "href") { node.href = v; }
                 else if (k === "colSpan") { node.colSpan = v; }
                 else { node.setAttribute(k, v); }
