@@ -412,6 +412,31 @@ class TestTelegramClientHistoryExport:
         assert messages[1].id == 1
 
     @pytest.mark.asyncio
+    @patch("pyrogram_client.MessageConverter")
+    async def test_get_chat_history_refetches_after_conversion_failure(self, mock_converter):
+        client = TelegramClient()
+        client.is_connected = True
+        mock_pyrogram = AsyncMock()
+        original = self._make_msg(7, "original")
+        refreshed = self._make_msg(7, "reloaded")
+        refreshed.chat = SimpleNamespace(id=123)
+
+        async def history(**kwargs):
+            yield original
+
+        mock_pyrogram.get_chat_history = history
+        mock_pyrogram.get_messages = AsyncMock(return_value=refreshed)
+        client.client = mock_pyrogram
+        recovered = ExportedMessage(id=7, date="2025-01-01", text="recovered")
+        mock_converter.convert_message.side_effect = [ValueError("bad object"), recovered]
+
+        messages = [msg async for msg in client.get_chat_history(123, require_complete=True)]
+
+        assert messages == [recovered]
+        mock_pyrogram.get_messages.assert_awaited_once_with(123, 7)
+        assert mock_converter.convert_message.call_count == 2
+
+    @pytest.mark.asyncio
     async def test_get_chat_history_uses_upper_date_as_server_offset(self):
         client = TelegramClient()
         client.is_connected = True
@@ -1520,11 +1545,18 @@ class TestGetTopicHistoryDirect:
     @patch("pyrogram_client.pyrogram_types.Message._parse", new_callable=AsyncMock)
     async def test_skipped_topic_page_advances_offset_until_empty(self, mock_parse):
         """Unparseable pages advance the cursor and pagination ends on empty."""
+        from pyrogram.raw import functions
+
         client, mock_pyrogram = self._setup_client()
         client._MAX_SKIPPED_MESSAGE_RATIO = 1.0
         full_page = self._make_search_result(list(range(500, 400, -1)))
         empty_page = self._make_search_result([])
-        mock_pyrogram.invoke = AsyncMock(side_effect=[full_page, empty_page])
+        # Each unparseable record gets one bounded GetMessages refetch before
+        # the pagination request can move to the next page.
+        refetch_empty = MagicMock(messages=[], users=[], chats=[])
+        mock_pyrogram.invoke = AsyncMock(
+            side_effect=[full_page, *([refetch_empty] * 100), empty_page]
+        )
         mock_parse.side_effect = ValueError("unparseable")
 
         messages = [msg async for msg in client._get_topic_history(
@@ -1532,8 +1564,11 @@ class TestGetTopicHistoryDirect:
         )]
 
         assert messages == []
-        assert mock_pyrogram.invoke.await_count == 2
-        requests = [call.args[0] for call in mock_pyrogram.invoke.await_args_list]
+        requests = [
+            call.args[0]
+            for call in mock_pyrogram.invoke.await_args_list
+            if isinstance(call.args[0], functions.messages.GetReplies)
+        ]
         assert [request.offset_id for request in requests] == [0, 401]
 
     @pytest.mark.asyncio
@@ -1622,7 +1657,9 @@ class TestGetTopicHistoryDirect:
         client._MAX_SKIPPED_MESSAGE_RATIO = 0.5
 
         mock_pyrogram.invoke = AsyncMock(side_effect=[
-            self._make_search_result([10, 9, 8]), self._make_search_result([])
+            self._make_search_result([10, 9, 8]),
+            MagicMock(messages=[], users=[], chats=[]),
+            self._make_search_result([]),
         ])
 
         call_count = 0
@@ -1645,6 +1682,113 @@ class TestGetTopicHistoryDirect:
 
         assert len(messages) == 2  # id=10 и id=8, id=9 пропущен
         assert "1 skipped messages" in caplog.text
+
+    @pytest.mark.asyncio
+    @patch("pyrogram_client.MessageConverter")
+    @patch("pyrogram_client.pyrogram_types.Message._parse")
+    async def test_topic_parse_failure_refetches_message_once(
+        self, mock_parse, mock_converter
+    ):
+        """A targeted message reload can recover a transient raw parse failure."""
+        client, mock_pyrogram = self._setup_client()
+        original = self._make_raw_msg(10)
+        refreshed = self._make_raw_msg(10)
+        refreshed.chat = SimpleNamespace(id=123)
+        page = MagicMock(messages=[original], users=[], chats=[])
+        empty_page = MagicMock(messages=[], users=[], chats=[])
+        mock_pyrogram.invoke = AsyncMock(side_effect=[page, empty_page])
+        mock_pyrogram.get_messages = AsyncMock(return_value=refreshed)
+
+        parsed = MagicMock(id=10, date=datetime(2025, 1, 1, tzinfo=timezone.utc))
+        mock_parse.side_effect = [ValueError("partial raw message"), parsed]
+        mock_converter.convert_message.return_value = ExportedMessage(
+            id=10, date="2025-01-01", text="recovered"
+        )
+
+        messages = [msg async for msg in client._get_topic_history(
+            chat_id=123, topic_id=42, require_complete=True
+        )]
+
+        assert [msg.text for msg in messages] == ["recovered"]
+        assert mock_parse.await_count == 1
+        mock_pyrogram.get_messages.assert_awaited_once_with(123, 10)
+        assert mock_pyrogram.invoke.await_count == 2
+
+    @pytest.mark.asyncio
+    @patch("pyrogram_client.pyrogram_types.Message._parse", new_callable=AsyncMock)
+    async def test_topic_parse_failure_after_refetch_fails_strict_export(self, mock_parse):
+        """A failed recovery never turns a strict export into successful exhaustion."""
+        client, mock_pyrogram = self._setup_client()
+        mock_pyrogram.invoke = AsyncMock(side_effect=[
+            MagicMock(messages=[self._make_raw_msg(10)], users=[], chats=[]),
+        ])
+        mock_pyrogram.get_messages = AsyncMock(return_value=None)
+        mock_parse.side_effect = ValueError("unparseable")
+
+        with pytest.raises(ValueError, match="unparseable"):
+            _ = [msg async for msg in client._get_topic_history(
+                chat_id=123, topic_id=42, require_complete=True
+            )]
+
+        assert mock_parse.await_count == 1
+        assert mock_pyrogram.invoke.await_count == 1
+        mock_pyrogram.get_messages.assert_awaited_once_with(123, 10)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("replacement_id, replacement_chat", [(11, 123), (10, 456)])
+    async def test_topic_refetch_rejects_wrong_message_or_peer(
+        self, replacement_id, replacement_chat
+    ):
+        client, mock_pyrogram = self._setup_client()
+        mock_pyrogram.invoke = AsyncMock(return_value=MagicMock(
+            messages=[self._make_raw_msg(10)], users=[], chats=[]
+        ))
+        replacement = MagicMock(
+            id=replacement_id,
+            empty=False,
+            chat=SimpleNamespace(id=replacement_chat),
+        )
+        mock_pyrogram.get_messages = AsyncMock(return_value=replacement)
+        mock_parse = AsyncMock(side_effect=ValueError("unparseable"))
+
+        with patch("pyrogram_client.pyrogram_types.Message._parse", mock_parse):
+            with pytest.raises(ValueError, match="unparseable"):
+                _ = [msg async for msg in client._get_topic_history(
+                    chat_id=123, topic_id=42, require_complete=True
+                )]
+
+        mock_pyrogram.get_messages.assert_awaited_once_with(123, 10)
+        assert mock_parse.await_count == 1
+
+    @pytest.mark.asyncio
+    @patch("pyrogram_client.MessageConverter")
+    @patch("pyrogram_client.pyrogram_types.Message._parse", new_callable=AsyncMock)
+    async def test_export_cancelled_during_recovered_conversion_propagates(
+        self, mock_parse, mock_converter
+    ):
+        from pyrogram_client import ExportCancelled
+
+        client, mock_pyrogram = self._setup_client()
+        mock_pyrogram.invoke = AsyncMock(return_value=MagicMock(
+            messages=[self._make_raw_msg(10)], users=[], chats=[]
+        ))
+        refreshed = MagicMock(
+            id=10,
+            empty=False,
+            text="message",
+            chat=SimpleNamespace(id=123),
+        )
+        mock_pyrogram.get_messages = AsyncMock(return_value=refreshed)
+        mock_parse.side_effect = ValueError("unparseable original")
+        mock_converter.convert_message.side_effect = ExportCancelled("cancelled")
+
+        with pytest.raises(ExportCancelled, match="cancelled"):
+            _ = [msg async for msg in client._get_topic_history(
+                chat_id=123, topic_id=42, require_complete=True
+            )]
+
+        mock_pyrogram.get_messages.assert_awaited_once_with(123, 10)
+        mock_converter.convert_message.assert_called_once()
 
     def test_skip_ratio_threshold_rejects_high_loss(self):
         client = TelegramClient.__new__(TelegramClient)

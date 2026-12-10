@@ -606,6 +606,75 @@ class TelegramClient:
             )
             return None
 
+    async def _convert_message(self, message: pyrogram_types.Message) -> ExportedMessage:
+        rich_page_text = await self._get_rich_page_text(message)
+        if rich_page_text:
+            return MessageConverter.convert_message(
+                message, rich_page_text=rich_page_text
+            )
+        return MessageConverter.convert_message(message)
+
+    @staticmethod
+    def _refetched_message_matches(chat_id, message_id: int, message) -> bool:
+        if (
+            message is None
+            or getattr(message, "id", None) != message_id
+            or getattr(message, "empty", False) is True
+        ):
+            return False
+        refreshed_chat_id = getattr(getattr(message, "chat", None), "id", None)
+        if refreshed_chat_id is None:
+            return True
+        try:
+            expected_chat_id = int(chat_id)
+        except (TypeError, ValueError):
+            return True
+        return refreshed_chat_id == expected_chat_id
+
+    async def _convert_message_with_refetch(
+        self, chat_id: Union[int, str], message: pyrogram_types.Message
+    ) -> ExportedMessage:
+        """Retry conversion once from a fresh high-level message object.
+
+        This recovers transient/incomplete message objects while keeping the
+        failure visible if the Telegram refetch or second conversion fails.
+        Flood waits remain handled by the enclosing history retry loop.
+        """
+        try:
+            return await self._convert_message(message)
+        except ExportCancelled:
+            raise
+        except _FLOOD_WAIT_ERRORS:
+            raise
+        except Exception as original_error:
+            message_id = getattr(message, "id", None)
+            if not isinstance(message_id, int) or message_id <= 0:
+                raise
+            try:
+                refreshed = await self.client.get_messages(chat_id, message_id)
+            except ExportCancelled:
+                raise
+            except _FLOOD_WAIT_ERRORS:
+                raise
+            except Exception as refetch_error:
+                raise original_error from refetch_error
+
+            if isinstance(refreshed, (list, tuple)):
+                refreshed = next(
+                    (item for item in refreshed if getattr(item, "id", None) == message_id),
+                    None,
+                )
+            if not self._refetched_message_matches(chat_id, message_id, refreshed):
+                raise original_error
+            try:
+                return await self._convert_message(refreshed)
+            except ExportCancelled:
+                raise
+            except _FLOOD_WAIT_ERRORS:
+                raise
+            except Exception as retry_error:
+                raise original_error from retry_error
+
     async def get_chat_history(
         self,
         chat_id: Union[int, str],
@@ -716,13 +785,8 @@ class TelegramClient:
                                 continue
 
                             # Convert to export format
-                            rich_page_text = await self._get_rich_page_text(message)
-                            exported = (
-                                MessageConverter.convert_message(
-                                    message, rich_page_text=rich_page_text
-                                )
-                                if rich_page_text
-                                else MessageConverter.convert_message(message)
+                            exported = await self._convert_message_with_refetch(
+                                chat_id, message
                             )
 
                             # Advance only after every Telegram call needed for
@@ -920,8 +984,8 @@ class TelegramClient:
                                 last_offset_id = raw_id
                             continue
                         try:
-                            parsed = await pyrogram_types.Message._parse(
-                                self.client, raw_msg, users, chats,
+                            parsed = await self._parse_topic_message_with_refetch(
+                                chat_id, raw_msg, users, chats,
                             )
                         except _FLOOD_WAIT_ERRORS:
                             raise
@@ -965,13 +1029,8 @@ class TelegramClient:
                                 last_offset_id = msg_id
                             continue
 
-                        rich_page_text = await self._get_rich_page_text(parsed)
-                        exported = (
-                            MessageConverter.convert_message(
-                                parsed, rich_page_text=rich_page_text
-                            )
-                            if rich_page_text
-                            else MessageConverter.convert_message(parsed)
+                        exported = await self._convert_message_with_refetch(
+                            chat_id, parsed
                         )
 
                         # Keep this message eligible for retry when the rich
@@ -1060,6 +1119,57 @@ class TelegramClient:
                 f"{type(e).__name__}: {e}"
             )
             raise
+
+    async def _parse_topic_message_with_refetch(
+        self,
+        chat_id: Union[int, str],
+        raw_message,
+        users: dict,
+        chats: dict,
+    ):
+        """Parse one raw topic message, reloading it once by ID on failure.
+
+        ``messages.GetReplies`` already gives the peer context for parsing, but
+        a malformed or partial raw object can still fail ``Message._parse``.
+        A peer-scoped ``get_messages`` fetch can repair transient response
+        omissions. The attempt count is fixed at one and FloodWait is allowed
+        to escape to the enclosing pagination retry loop. If both parses fail,
+        the original error is raised so strict exports cannot appear complete.
+        """
+        try:
+            return await pyrogram_types.Message._parse(
+                self.client, raw_message, users, chats,
+            )
+        except ExportCancelled:
+            raise
+        except _FLOOD_WAIT_ERRORS:
+            raise
+        except Exception as original_error:
+            message_id = getattr(raw_message, "id", None)
+            if not isinstance(message_id, int) or message_id <= 0:
+                raise
+
+            try:
+                refreshed = await self.client.get_messages(chat_id, message_id)
+            except ExportCancelled:
+                raise
+            except _FLOOD_WAIT_ERRORS:
+                raise
+            except Exception as refetch_error:
+                logger.debug(
+                    "Unable to refetch topic message %s from chat %s (%s)",
+                    message_id,
+                    chat_id,
+                    type(refetch_error).__name__,
+                )
+                raise original_error from refetch_error
+
+            if isinstance(refreshed, (list, tuple)) or not self._refetched_message_matches(
+                chat_id, message_id, refreshed
+            ):
+                raise original_error
+            return refreshed
+
 
     async def get_chat_messages_count(self, chat_id: Union[int, str]) -> Optional[int]:
         try:
