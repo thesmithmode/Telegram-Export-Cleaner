@@ -52,11 +52,11 @@ class BotSecurityGateTest {
         }
 
         @Test
-        @DisplayName("isBlocked возвращает false если Redis вернул null (failsafe)")
-        void notBlockedOnNullRedisResponse() {
+        @DisplayName("isBlocked denies access if Redis returns no decision")
+        void blockedOnNullRedisResponse() {
             when(redisMock.hasKey(anyString())).thenReturn(null);
 
-            assertThat(gate.isBlocked(7L)).isFalse();
+            assertThat(gate.isBlocked(7L)).isTrue();
         }
 
         @Test
@@ -70,24 +70,25 @@ class BotSecurityGateTest {
         }
 
         @Test
-        @DisplayName("isBlocked возвращает false при исключении Redis — fail-open")
-        void failOpenOnRedisException() {
-            when(redisMock.hasKey(anyString())).thenThrow(new RuntimeException("connection refused"));
+        @DisplayName("isBlocked denies access if Redis is unavailable")
+        void failClosedOnRedisException() {
+            when(redisMock.hasKey(anyString())).thenThrow(new org.springframework.dao.DataAccessResourceFailureException("fixture"));
 
-            assertThat(gate.isBlocked(8L)).isFalse();
+            assertThat(gate.isBlocked(8L)).isTrue();
         }
     }
 
     @Test
-    void recordsRedisFailuresWhileKeepingBlacklistFailOpen() {
+    void recordsMissingBlacklistDecisionsAndDeniesAccess() {
         var registry = new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
         var observedGate = new BotSecurityGate(redisMock, registry);
-        when(redisMock.hasKey("bot:blocked:9")).thenThrow(new RuntimeException("fixture"));
+        when(redisMock.hasKey("bot:blocked:9")).thenThrow(new org.springframework.dao.DataAccessResourceFailureException("fixture"));
         when(redisMock.hasKey("bot:blocked:10")).thenReturn(true);
 
-        assertThat(observedGate.isBlocked(9L)).isFalse();
+        assertThat(observedGate.isBlocked(9L)).isTrue();
         assertThat(observedGate.isBlocked(10L)).isTrue();
-        assertThat(registry.get("tec.security.blacklist.redis.errors").counter().count()).isEqualTo(1);
+        assertThat(observedGate.isBlocked(11L)).isTrue();
+        assertThat(registry.get("tec.security.blacklist.redis.errors").counter().count()).isEqualTo(2);
     }
 
     @Test

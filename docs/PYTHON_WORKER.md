@@ -113,9 +113,8 @@ docker exec -it telegram-cleaner-redis-1 redis-cli --scan --pattern 'worker:hear
 
 ### Сигналы для мониторинга
 
-- Java пишет `Redis unavailable for blacklist check` и увеличивает счётчик
-  `tec.security.blacklist.redis.errors`. Redis-сбой не отключает бота, но до
-  восстановления недоступна проверка списка блокировок.
+- Если Redis не может подтвердить отсутствие блокировки, Java не выполняет
+  защищённое действие и увеличивает счётчик `tec.security.blacklist.redis.errors`.
 - Worker пишет `Redis queue memory pressure` начиная с 80% `maxmemory`.
   Повторяющийся сигнал — повод проверить длины ready, staging и DLQ.
 - Невалидная MTProto-сессия делает worker unhealthy. При настроенном ID

@@ -78,14 +78,18 @@ public class BotSecurityGate {
 
     public boolean isBlocked(long userId) {
         try {
-            return Boolean.TRUE.equals(redis.hasKey(BLOCKED_KEY_PREFIX + userId));
-        } catch (Exception e) {
-            if (blacklistFailures != null) {
-                blacklistFailures.increment();
+            // Only a definitive negative Redis reply authorizes the operation.
+            Boolean blocked = redis.hasKey(BLOCKED_KEY_PREFIX + userId);
+            if (blocked != null) {
+                return blocked;
             }
-            log.warn("Redis unavailable for blacklist check userId={}: fail-open", userId);
-            return false;
+        } catch (org.springframework.dao.DataAccessException unavailable) {
+            log.warn("Redis unavailable for blacklist check: denying protected bot operation");
         }
+        if (blacklistFailures != null) {
+            blacklistFailures.increment();
+        }
+        return true;
     }
 
     public boolean isAiFlooded(long userId) {
