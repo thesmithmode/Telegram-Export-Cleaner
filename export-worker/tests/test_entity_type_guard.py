@@ -28,3 +28,9 @@ def test_all_pyrogram_entity_types_present_in_map():
         f"Pyrogram MessageEntityType типы не покрыты ENTITY_TYPE_MAP: {sorted(missing)}. "
         "Обновите json_converter.ENTITY_TYPE_MAP."
     )
+
+
+def test_new_kurigram_entities_use_existing_export_contracts():
+    assert MessageConverter.ENTITY_TYPE_MAP["bank_card_number"] == "bank_card"
+    assert MessageConverter.ENTITY_TYPE_MAP["date_time"] == "plain"
+    assert MessageConverter.ENTITY_TYPE_MAP["ton_address"] == "plain"

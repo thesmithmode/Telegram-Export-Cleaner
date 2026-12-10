@@ -20,10 +20,9 @@ Ingestion: Redis Stream stats:events → StatsStreamConsumer → SQLite
 
 ## Security
 
-Веб-панель статистики доступна только Telegram-аккаунту, заданному в `DASHBOARD_ADMIN_TG_ID`. Общую кнопку панели бот заменяет меню команд, а администраторскую Mini App оставляет в меню личного чата. Отдельная публичная страница `/dashboard/mini-app/ai-settings` нужна пользователям для личных AI-ключей; она не даёт доступ к панели.
+Веб-панель статистики доступна только Telegram-аккаунту, заданному в `DASHBOARD_ADMIN_TG_ID`. Общую кнопку панели бот заменяет меню команд, а администраторскую Mini App оставляет в меню личного чата. Персональные AI-ключи настраиваются только в личном чате бота.
 
 - `miniAppFilterChain` позволяет загрузить технический экран входа и передать подписанные Telegram `initData`. Обычным аккаунтам сессия не выдаётся.
-- AI-настройки используют отдельную stateless цепочку `/dashboard/mini-app/api/**`: одноразовый signed `initData` exchange с HMAC, пятиминутным возрастом и Redis replay guard выдаёт случайный bearer на пять минут. В API нет admin-сессии; owner ID извлекается только из проверенных Telegram-данных. Ключ принимается только в HTTPS body и не сохраняется браузером.
 - `dashboardFilterChain` требует `ROLE_ADMIN` для страниц и API панели. Старые USER-сессии не дают доступа, даже по прямой ссылке. Публичны только ресурсы для входа.
 - `ActuatorSecurityConfig` и `apiFilterChain` оставляют прежние границы. `/api/**` требует `X-API-Key`, кроме `/api/health`.
 
@@ -47,7 +46,7 @@ Ingestion: Redis Stream stats:events → StatsStreamConsumer → SQLite
 
 JSON под `/dashboard/api/**` доступен только администратору после входа через Telegram Mini App. Обычным аккаунтам недоступны и старые личные маршруты.
 
-Пользовательские настройки AI под `/dashboard/mini-app/api/ai/**` имеют отдельную авторизацию и разрешают только список провайдеров/моделей, свой профиль и операции с собственными ключами. Новое подключение шифруется и становится активным только после успешного probe выбранной модели. Модель сохранённого подключения можно сменить в Mini App без повторного ввода ключа.
+Личные ключи для AI-пересказа настраиваются в Telegram-боте и не имеют dashboard HTTP API.
 
 | Path | Метод | Назначение |
 |---|---|---|
@@ -88,7 +87,7 @@ Rollback не сбрасывает кеш; новых Redis/SQL-запросов
 
 SSR (Thymeleaf, `templates/dashboard/`) рендерит каркас, данные и Chart.js — через fetch к JSON API.
 
-Chart.js не в репо (`.gitignore`). Dockerfile скачивает `chart.min.js` (`ARG CHART_JS_VERSION=4.4.1`) при сборке образа.
+Chart.js поставляется локально из закреплённого Maven WebJar. Сборка Docker не загружает JavaScript с CDN.
 
 ## Config
 
@@ -128,3 +127,5 @@ dashboard.auth.admin.telegram-id=${DASHBOARD_ADMIN_TG_ID:0}
 Запрет хранится в `bot_users.feedback_blocked` в SQLite и переживает деплой.
 Миграции запускаются через `db.changelog-root.yaml`, который включает
 неизменённый прежний master SQL и отдельную миграцию feedback.
+
+В production Traefik и Java соединены выделенной сетью `telegram-cleaner_dashboard-edge`. Tomcat принимает forwarded-заголовки только с точного IP Traefik в этой сети. Если подсеть `192.168.252.0/29` занята, вместе задайте `TEC_DASHBOARD_EDGE_SUBNET` и `TEC_DASHBOARD_EDGE_PROXY_IP`. Лимит Traefik использует адрес TCP-клиента, поскольку соединения приходят напрямую.

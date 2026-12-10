@@ -82,6 +82,76 @@ public class ExportJobProducer {
                 null, null, cancelButtonText);
     }
 
+    private static final String ENQUEUE_HEADROOM = """
+                    local function has_memory_headroom(payload_bytes)
+                        local info = redis.call('INFO', 'memory')
+                        local used = tonumber(string.match(info, 'used_memory:(%d+)'))
+                        local maximum = tonumber(string.match(info, 'maxmemory:(%d+)'))
+                        if not maximum or not used then return false end
+                        if maximum == 0 then return true end
+                        -- Keep at least 16 MiB, or 20% of maxmemory, for active
+                        -- jobs to persist cancellation/completion state and events.
+                        local reserve = math.max(16777216, math.floor(maximum * 0.20))
+                        return used + (payload_bytes * 2) + 4096 + reserve < maximum
+                    end
+                    """;
+    private static final DefaultRedisScript<Long> ENQUEUE_INTERACTIVE = new DefaultRedisScript<>(
+            ENQUEUE_HEADROOM + """
+                    if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
+                    if redis.call('EXISTS', KEYS[8]) == 1 then return -4 end
+                    local size = redis.call('LLEN', KEYS[5]) + redis.call('LLEN', KEYS[6])
+                    if size >= tonumber(ARGV[5]) then return -1 end
+                    if not has_memory_headroom(string.len(ARGV[2])) then return -3 end
+
+                    local function failed(result)
+                        return type(result) == 'table' and result.err
+                    end
+                    if failed(redis.pcall('SET', KEYS[1], ARGV[1], 'EX', ARGV[3])) then
+                        return -2
+                    end
+                    if failed(redis.pcall('SET', KEYS[2], ARGV[2], 'EX', ARGV[3]))
+                        or failed(redis.pcall('SET', KEYS[3], KEYS[7], 'EX', ARGV[3]))
+                        or failed(redis.pcall('SET', KEYS[4], 'pending', 'EX', ARGV[4]))
+                        or failed(redis.pcall('RPUSH', KEYS[7], ARGV[2])) then
+                        redis.call('DEL', KEYS[1], KEYS[2], KEYS[3], KEYS[4])
+                        return -2
+                    end
+                    return 1
+                    """,
+            Long.class);
+    private static final DefaultRedisScript<Long> ENQUEUE_SUBSCRIPTION = new DefaultRedisScript<>(
+            ENQUEUE_HEADROOM + """
+                    local queue_type = redis.call('TYPE', KEYS[3])
+                    if type(queue_type) == 'table' then queue_type = queue_type.ok end
+                    if queue_type ~= 'none' and queue_type ~= 'list' then
+                        return redis.error_reply('WRONGTYPE subscription queue ' .. KEYS[3])
+                    end
+                    for i = 1, 2 do
+                        local value_type = redis.call('TYPE', KEYS[i])
+                        if type(value_type) == 'table' then value_type = value_type.ok end
+                        if value_type ~= 'none' and value_type ~= 'string' then
+                            return redis.error_reply('WRONGTYPE subscription metadata ' .. KEYS[i])
+                        end
+                    end
+                    if not has_memory_headroom(string.len(ARGV[1])) then return -1 end
+                    local ttl = tonumber(ARGV[2])
+                    local payload = redis.pcall('SET', KEYS[1], ARGV[1], 'EX', ttl)
+                    if type(payload) == 'table' and payload.err then
+                        return redis.error_reply('Could not store subscription payload')
+                    end
+                    local queue_meta = redis.pcall('SET', KEYS[2], KEYS[3], 'EX', ttl)
+                    if type(queue_meta) == 'table' and queue_meta.err then
+                        redis.call('DEL', KEYS[1])
+                        return redis.error_reply('Could not store subscription queue metadata')
+                    end
+                    local pushed = redis.pcall('RPUSH', KEYS[3], ARGV[1])
+                    if type(pushed) == 'table' and pushed.err then
+                        redis.call('DEL', KEYS[1], KEYS[2])
+                        return redis.error_reply('Could not append subscription job')
+                    end
+                    return 1
+                    """,
+            Long.class);
     private static final DefaultRedisScript<Long> RELEASE_IF_CURRENT = new DefaultRedisScript<>(
             "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end",
             Long.class);
@@ -208,6 +278,26 @@ public class ExportJobProducer {
     String enqueue(long userId, long userChatId, Object chatId, Integer topicId,
                    String fromDate, String toDate, String keywords, String excludeKeywords,
                    String cancelButtonText, String periodPreset) {
+        return enqueue(userId, userChatId, chatId, topicId, fromDate, toDate, keywords,
+                excludeKeywords, cancelButtonText, periodPreset, null, null, null, null);
+    }
+
+    /** Re-enqueue the exact export selection behind an owner-bound AI recap offer. */
+    public String enqueueShorter(long owner, long userChatId, com.tcleaner.ai.AiShorterExportService.Metadata metadata) {
+        Objects.requireNonNull(metadata, "metadata");
+        if (owner <= 0 || metadata.chatId() == null) {
+            throw new IllegalArgumentException("Invalid shorter export metadata");
+        }
+        return enqueue(owner, userChatId, metadata.chatId(), metadata.topicId(), metadata.fromDate(),
+                metadata.toDate(), metadata.keywords(), metadata.excludeKeywords(), null,
+                metadata.periodPreset(), metadata.recoveryId(), metadata.limit(), metadata.offsetId(),
+                metadata.preserveLinks());
+    }
+
+    private String enqueue(long userId, long userChatId, Object chatId, Integer topicId,
+                           String fromDate, String toDate, String keywords, String excludeKeywords,
+                           String cancelButtonText, String periodPreset, String recoveryId,
+                           Integer limit, Integer offsetId, Boolean preserveLinks) {
         String taskId = "export_" + UUID.randomUUID().toString().replace("-", "").substring(0, TASK_ID_LENGTH);
 
         ExportJobPayload payload = ExportJobPayload.builder()
@@ -223,7 +313,11 @@ public class ExportJobProducer {
                 .keywords(keywords)
                 .excludeKeywords(excludeKeywords)
                 .cancelButtonText(cancelButtonText)
-                .preserveLinks(users.preservesLinks(userId) ? Boolean.TRUE : null)
+                .preserveLinks(preserveLinks != null ? preserveLinks
+                        : (users.preservesLinks(userId) ? Boolean.TRUE : null))
+                .recoveryId(recoveryId)
+                .limit(limit == null ? 0 : limit)
+                .offsetId(offsetId == null ? 0 : offsetId)
                 .build();
 
         String json;
@@ -233,40 +327,57 @@ public class ExportJobProducer {
             throw new RuntimeException("Ошибка сериализации задачи", e);
         }
 
-        // Атомарно помечаем экспорт активным (SET NX EX). Дубликат → IllegalStateException БЕЗ cleanup.
-        Boolean reserved = redis.opsForValue().setIfAbsent(
-                ACTIVE_EXPORT_PREFIX + userId, taskId,
-                ACTIVE_EXPORT_TTL_MINUTES, TimeUnit.MINUTES
-        );
-        if (!Boolean.TRUE.equals(reserved)) {
-            String existing = redis.opsForValue().get(ACTIVE_EXPORT_PREFIX + userId);
-            throw new IllegalStateException("Экспорт уже активен: " + existing);
-        }
-
+        String activeKey = ACTIVE_EXPORT_PREFIX + userId;
+        String expressQueue = queueName + EXPRESS_QUEUE_SUFFIX;
+        boolean cached = isLikelyCached(chatId);
+        String targetQueue = cached ? expressQueue : queueName;
+        List<String> keys = List.of(activeKey, JOB_JSON_PREFIX + taskId, "job_queue:" + taskId,
+                QUEUE_MSG_REF_STATE_PREFIX + taskId, queueName, expressQueue, targetQueue, "worker:session_invalid");
+        Long result;
         try {
-            // Если данные чата уже в кэше — задача идёт в приоритетную очередь
-            boolean cached = isLikelyCached(chatId);
-            String targetQueue = cached ? queueName + EXPRESS_QUEUE_SUFFIX : queueName;
-            // Сохраняем метаданные ДО LPUSH: если LPUSH упадёт — откат удалит бронь,
-            // а эти ключи протухнут по TTL без последствий.
-            // Если же SET упадёт до LPUSH — задача не попадёт в очередь (безопасно).
-            redis.opsForValue().set(JOB_JSON_PREFIX + taskId, json, ACTIVE_EXPORT_TTL_MINUTES, TimeUnit.MINUTES);
-            redis.opsForValue().set("job_queue:" + taskId, targetQueue, ACTIVE_EXPORT_TTL_MINUTES, TimeUnit.MINUTES);
-            redis.opsForValue().set(QUEUE_MSG_REF_STATE_PREFIX + taskId, "pending",
-                    QUEUE_MSG_REF_STATE_TTL_DAYS, TimeUnit.DAYS);
-            redis.opsForList().rightPush(targetQueue, json);
-            log.info("Задача {} добавлена в очередь {} (chat_id={}, cached={})", taskId, targetQueue, chatId, cached);
-            publishExportStarted(taskId, userId, chatId, topicId, fromDate, toDate, keywords, excludeKeywords);
-            return taskId;
-        } catch (Exception e) {
-            log.error("Не удалось добавить задачу в очередь: {}", e.getMessage(), e);
+            result = redis.execute(ENQUEUE_INTERACTIVE, keys, taskId, json,
+                    String.valueOf(TimeUnit.MINUTES.toSeconds(ACTIVE_EXPORT_TTL_MINUTES)),
+                    String.valueOf(TimeUnit.DAYS.toSeconds(QUEUE_MSG_REF_STATE_TTL_DAYS)), "1000");
+        } catch (RuntimeException error) {
+            // A lost response may follow a committed Lua script. Preserve the
+            // reservation and verify the stored payload rather than releasing it.
             try {
-                releaseIfCurrent(userId, taskId);
-                log.info("Бронь экспорта для пользователя {} отозвана из-за ошибки", userId);
-            } catch (Exception ex) {
-                log.error("Критическая ошибка: не удалось отозвать бронь для {}: {}", userId, ex.getMessage());
+                if (json.equals(redis.opsForValue().get(JOB_JSON_PREFIX + taskId))) {
+                    result = 1L;
+                } else {
+                    throw error;
+                }
+            } catch (RuntimeException verifyError) {
+                if (verifyError != error) {
+                    error.addSuppressed(verifyError);
+                }
+                throw error;
             }
-            throw new RuntimeException("Ошибка добавления задачи в очередь", e);
+        }
+        if (Long.valueOf(0).equals(result)) {
+            throw new IllegalStateException("Экспорт уже активен: " + redis.opsForValue().get(activeKey));
+        }
+        if (Long.valueOf(-1).equals(result)) {
+            throw new java.util.concurrent.RejectedExecutionException("Очередь экспортов заполнена");
+        }
+        if (Long.valueOf(-3).equals(result)) {
+            throw new java.util.concurrent.RejectedExecutionException(
+                    "Redis требует резерв памяти для завершения текущих экспортов");
+        }
+        if (Long.valueOf(-4).equals(result)) {
+            throw new WorkerUnavailableException();
+        }
+        if (!Long.valueOf(1).equals(result)) {
+            throw new org.springframework.dao.DataAccessResourceFailureException("Не удалось поставить экспорт в очередь");
+        }
+        log.info("Задача {} добавлена в очередь {} (chat_id={}, cached={})", taskId, targetQueue, chatId, cached);
+        publishExportStarted(taskId, userId, chatId, topicId, fromDate, toDate, keywords, excludeKeywords);
+        return taskId;
+    }
+
+    static final class WorkerUnavailableException extends RuntimeException {
+        WorkerUnavailableException() {
+            super("Export worker is unavailable");
         }
     }
 
@@ -285,6 +396,11 @@ public class ExportJobProducer {
             log.debug("Не удалось проверить кэш для {}: {}", chatId, e.getMessage());
             return false;
         }
+    }
+
+    public long getSubscriptionQueueLength() {
+        Long size = redis.opsForList().size(queueName + SUBSCRIPTION_QUEUE_SUFFIX);
+        return size == null ? 0 : size;
     }
 
     public long getQueueLength() {
@@ -674,9 +790,16 @@ public class ExportJobProducer {
         }
 
         String targetQueue = queueName + SUBSCRIPTION_QUEUE_SUFFIX;
-        redis.opsForValue().set(JOB_JSON_PREFIX + taskId, json, ACTIVE_EXPORT_TTL_MINUTES, TimeUnit.MINUTES);
-        redis.opsForValue().set("job_queue:" + taskId, targetQueue, ACTIVE_EXPORT_TTL_MINUTES, TimeUnit.MINUTES);
-        redis.opsForList().rightPush(targetQueue, json);
+        Long enqueued = redis.execute(ENQUEUE_SUBSCRIPTION,
+                List.of(JOB_JSON_PREFIX + taskId, "job_queue:" + taskId, targetQueue),
+                json, Long.toString(TimeUnit.MINUTES.toSeconds(ACTIVE_EXPORT_TTL_MINUTES)));
+        if (Long.valueOf(-1L).equals(enqueued)) {
+            throw new java.util.concurrent.RejectedExecutionException(
+                    "Redis requires memory reserve for active export completion");
+        }
+        if (!Long.valueOf(1L).equals(enqueued)) {
+            throw new IllegalStateException("Failed to atomically enqueue subscription task " + taskId);
+        }
         log.info("Subscription task {} enqueued to {}", taskId, targetQueue);
 
         StatsStreamPublisher publisher = statsPublisherProvider.getIfAvailable();

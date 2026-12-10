@@ -67,6 +67,16 @@ class ExportJobProducerTest {
     void setUp() {
         lenient().when(redis.opsForValue()).thenReturn(valueOps);
         lenient().when(redis.opsForList()).thenReturn(listOps);
+        lenient().when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString()))
+                .thenAnswer(call -> {
+                    RedisScript<?> script = call.getArgument(0);
+                    if (script.getScriptAsString().contains("subscription queue")) {
+                        List<String> keys = call.getArgument(1);
+                        listOps.rightPush(keys.get(2), call.getArgument(2));
+                        return 1L;
+                    }
+                    return null;
+                });
         @SuppressWarnings("unchecked")
         ObjectProvider<StatsStreamPublisher> noPublisher = mock(ObjectProvider.class);
         lenient().when(noPublisher.getIfAvailable()).thenReturn(null);
@@ -74,11 +84,91 @@ class ExportJobProducerTest {
                 new ObjectMapper().registerModule(new JavaTimeModule()), "telegram_export", noPublisher, users);
     }
 
+    private void stubInteractiveEnqueue(long outcome) {
+        when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString(),
+                eq("3600"), eq("604800"), eq("1000"))).thenAnswer(call -> {
+                    if (outcome == 1) {
+                        List<String> keys = call.getArgument(1);
+                        listOps.rightPush(keys.get(6), call.<String>getArgument(3));
+                    }
+                    return outcome;
+                });
+    }
+
+    @Test
+    void distinguishesInvalidWorkerSessionFromGenericEnqueueFailure() {
+        stubInteractiveEnqueue(-4L);
+
+        assertThrows(ExportJobProducer.WorkerUnavailableException.class,
+                () -> jobProducer.enqueue(17L, 17L, "@channel"));
+        verify(listOps, never()).rightPush(anyString(), anyString());
+    }
+
+    @Test
+    void enqueueUsesDurablePayloadWhenRedisLosesTheReply() {
+        when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString(),
+                eq("3600"), eq("604800"), eq("1000"))).thenAnswer(call -> {
+                    List<String> keys = call.getArgument(1);
+                    String payload = call.getArgument(3);
+                    when(valueOps.get(keys.get(1))).thenReturn(payload);
+                    throw new IllegalStateException("reply lost");
+                });
+
+        assertNotNull(jobProducer.enqueue(17L, 17L, "@channel"));
+    }
+
+    @Test
+    void keepsOriginalFailureWhenItsRedisConfirmationAlsoFails() {
+        RuntimeException lost = new IllegalStateException("reply lost");
+        RuntimeException unavailable = new IllegalStateException("confirmation unavailable");
+        when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString(),
+                eq("3600"), eq("604800"), eq("1000"))).thenThrow(lost);
+        when(valueOps.get(org.mockito.ArgumentMatchers.startsWith("job_json:"))).thenThrow(unavailable);
+
+        RuntimeException thrown = assertThrows(RuntimeException.class,
+                () -> jobProducer.enqueue(17L, 17L, "@channel"));
+        assertEquals(lost, thrown);
+        assertEquals(List.of(unavailable), List.of(thrown.getSuppressed()));
+    }
+
+    @Test
+    void enqueueHandlesARejectedRedisTransaction() {
+        stubInteractiveEnqueue(-2L);
+        assertThrows(org.springframework.dao.DataAccessResourceFailureException.class,
+                () -> jobProducer.enqueue(17L, 17L, "@channel"));
+    }
+
+    @Test
+    void enqueueRejectsBeforeReservationWhenRedisMemoryReserveIsLow() {
+        when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString(),
+                eq("3600"), eq("604800"), eq("1000"))).thenReturn(-3L);
+
+        assertThrows(java.util.concurrent.RejectedExecutionException.class,
+                () -> jobProducer.enqueue(17L, 17L, "@channel"));
+        verify(valueOps, never()).setIfAbsent(anyString(), anyString(), anyLong(), any(TimeUnit.class));
+
+        ArgumentCaptor<RedisScript> script = ArgumentCaptor.forClass(RedisScript.class);
+        verify(redis).execute(script.capture(), anyList(), anyString(), anyString(),
+                eq("3600"), eq("604800"), eq("1000"));
+        String lua = script.getValue().getScriptAsString();
+        assertTrue(lua.contains("INFO', 'memory"));
+        assertTrue(lua.contains("16777216"));
+        assertTrue(lua.contains("0.20"));
+        assertTrue(lua.contains("payload_bytes * 2"));
+        assertTrue(lua.indexOf("if not has_memory_headroom") < lua.indexOf("redis.pcall('SET'"));
+    }
+
+    @Test
+    void subscriptionQueueSizeDoesNotDependOnInteractiveJobs() {
+        when(listOps.size("telegram_export_subscription")).thenReturn(null, 5L);
+        assertEquals(0L, jobProducer.getSubscriptionQueueLength());
+        assertEquals(5L, jobProducer.getSubscriptionQueueLength());
+    }
+
     @Test
     void manualAndSubscriptionJobsUseTheirOwnLinkSettings() {
         when(users.preservesLinks(17L)).thenReturn(true);
-        when(valueOps.setIfAbsent(eq("active_export:17"), anyString(),
-                eq(60L), eq(TimeUnit.MINUTES))).thenReturn(true);
+        stubInteractiveEnqueue(1L);
 
         jobProducer.enqueue(17L, 17L, "@channel");
         jobProducer.enqueueSubscription(17L, 17L, "@channel", null, null, null, 5L, false);
@@ -95,8 +185,7 @@ class ExportJobProducerTest {
     @Test
     void selectedLanguageTravelsWithInteractiveAndSubscriptionJobs() {
         when(users.resolveLanguage(17L)).thenReturn(com.tcleaner.core.BotLanguage.PT_BR);
-        when(valueOps.setIfAbsent(eq("active_export:17"), anyString(),
-                eq(60L), eq(TimeUnit.MINUTES))).thenReturn(true);
+        stubInteractiveEnqueue(1L);
 
         jobProducer.enqueue(17L, 17L, "@channel");
         jobProducer.enqueueSubscription(17L, 17L, "@channel", null, null, null, 5L, false);
@@ -104,6 +193,66 @@ class ExportJobProducerTest {
         verify(listOps).rightPush(eq("telegram_export"), argThat(json -> json.contains("\"language\":\"pt-BR\"")));
         verify(listOps).rightPush(eq("telegram_export_subscription"),
                 argThat(json -> json.contains("\"language\":\"pt-BR\"")));
+    }
+
+    @Test
+    void shorterExportPreservesTheOriginalSelectionInQueuedPayload() throws Exception {
+        stubInteractiveEnqueue(1L);
+        var metadata = new com.tcleaner.ai.AiShorterExportService.Metadata("@fixture", 8, 900, 1234,
+                "30d", "2026-03-01", "2026-03-21", "include terms", "exclude terms", true, "recovery-7");
+
+        String taskId = jobProducer.enqueueShorter(17, 99, metadata);
+
+        assertTrue(taskId.startsWith("export_"));
+        var payload = new ObjectMapper().readTree(capturedQueuePayload());
+        assertEquals("@fixture", payload.path("chat_id").asText());
+        assertEquals(8, payload.path("topic_id").asInt());
+        assertEquals(900, payload.path("limit").asInt());
+        assertEquals(1234, payload.path("offset_id").asInt());
+        assertEquals("30d", payload.path("period_preset").asText());
+        assertEquals("2026-03-01", payload.path("from_date").asText());
+        assertEquals("2026-03-21", payload.path("to_date").asText());
+        assertEquals("include terms", payload.path("keywords").asText());
+        assertEquals("exclude terms", payload.path("exclude_keywords").asText());
+        assertEquals("recovery-7", payload.path("recovery_id").asText());
+        assertTrue(payload.path("preserve_links").asBoolean());
+    }
+
+    @Test
+    void shorterExportWithCachedSourceUsesExpressQueueAndPreservesExplicitFalse() throws Exception {
+        stubInteractiveEnqueue(1L);
+        when(valueOps.get("canonical:@fixture")).thenReturn("-123");
+        when(valueOps.get("cache:ranges:-123")).thenReturn("[[1, 200]]");
+        var metadata = new com.tcleaner.ai.AiShorterExportService.Metadata("@fixture", null, null, null,
+                "24h", "2026-03-01T00:00:00", "2026-03-02T00:00:00", null, null, false, "recovery-7");
+
+        jobProducer.enqueueShorter(17, 17, metadata);
+
+        var captor = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(listOps).rightPush(eq("telegram_export_express"), captor.capture());
+        var payload = new ObjectMapper().readTree(captor.getValue());
+        assertTrue(payload.has("preserve_links"));
+        assertFalse(payload.path("preserve_links").asBoolean());
+        assertEquals(0, payload.path("offset_id").asInt());
+        assertEquals(0, payload.path("limit").asInt());
+        verify(users, never()).preservesLinks(17L);
+    }
+
+    @Test
+    void shorterExportWithoutAnOwnerOrChatDoesNotTouchRedis() {
+        var source = new com.tcleaner.ai.AiShorterExportService.Metadata("@fixture", null, null, null,
+                "24h", null, null, null, null, null, null);
+        var noChat = new com.tcleaner.ai.AiShorterExportService.Metadata(null, null, null, null,
+                "24h", null, null, null, null, null, null);
+        assertThrows(IllegalArgumentException.class, () -> jobProducer.enqueueShorter(0, 17, source));
+        assertThrows(IllegalArgumentException.class, () -> jobProducer.enqueueShorter(17, 17, noChat));
+        org.mockito.Mockito.verifyNoInteractions(redis);
+    }
+
+    private String capturedQueuePayload() {
+        var captor = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(listOps).rightPush(eq("telegram_export"), captor.capture());
+        return captor.getValue();
     }
 
     private List<Object> pipelineResult(boolean processing, boolean completed, boolean failed,
@@ -131,8 +280,7 @@ class ExportJobProducerTest {
         void shouldEnqueueFirstExport() {
             long userId = 12345L;
 
-            when(valueOps.setIfAbsent(eq("active_export:" + userId), anyString(),
-                    eq(60L), eq(TimeUnit.MINUTES))).thenReturn(true);
+            stubInteractiveEnqueue(1L);
 
             String taskId = jobProducer.enqueue(userId, userId, 123456789L);
 
@@ -146,8 +294,7 @@ class ExportJobProducerTest {
         void shouldRejectDuplicateExport() {
             long userId = 54321L;
 
-            when(valueOps.setIfAbsent(eq("active_export:" + userId), anyString(),
-                    eq(60L), eq(TimeUnit.MINUTES))).thenReturn(false);
+            stubInteractiveEnqueue(0L);
             when(valueOps.get("active_export:" + userId)).thenReturn("export_existing");
 
             assertThrows(
@@ -159,17 +306,16 @@ class ExportJobProducerTest {
         }
 
         @Test
-        @DisplayName("rightPush бросает → откатывает active_export")
-        void shouldRollBackActiveExportOnQueueFailure() {
+        @DisplayName("Неоднозначная ошибка Redis не снимает бронь")
+        void shouldKeepReservationOnAmbiguousRedisFailure() {
             long userId = 55555L;
-            when(valueOps.setIfAbsent(eq("active_export:" + userId), anyString(),
-                    eq(60L), eq(TimeUnit.MINUTES))).thenReturn(true);
+            stubInteractiveEnqueue(1L);
             when(listOps.rightPush(anyString(), anyString()))
                     .thenThrow(new RuntimeException("Redis down"));
 
             assertThrows(RuntimeException.class, () -> jobProducer.enqueue(userId, userId, 111L));
 
-            verify(redis).execute(any(RedisScript.class), eq(List.of("active_export:" + userId)), anyString());
+            verify(redis, never()).execute(any(RedisScript.class), eq(List.of("active_export:" + userId)), anyString());
         }
     }
 
@@ -632,6 +778,36 @@ class ExportJobProducerTest {
         }
 
         @Test
+        @DisplayName("payload, metadata, and queue insertion use one atomic Redis script")
+        void enqueuesSubscriptionAtomically() {
+            jobProducer.enqueueSubscription(99004L, 99004L, "@atomic", null, null, 56L);
+
+            ArgumentCaptor<RedisScript> script = ArgumentCaptor.forClass(RedisScript.class);
+            verify(redis).execute(script.capture(), anyList(), anyString(), eq("3600"));
+            assertTrue(script.getValue().getScriptAsString().contains("RPUSH"));
+            assertTrue(script.getValue().getScriptAsString().contains("SET', KEYS[1]"));
+            assertTrue(script.getValue().getScriptAsString().contains("SET', KEYS[2]"));
+        }
+
+        @Test
+        @DisplayName("subscription admission rejects before writing when Redis headroom is low")
+        void rejectsWhenRedisMemoryReserveIsLow() {
+            when(redis.execute(any(RedisScript.class), anyList(), anyString(), eq("3600")))
+                    .thenReturn(-1L);
+
+            assertThrows(java.util.concurrent.RejectedExecutionException.class,
+                    () -> jobProducer.enqueueSubscription(99005L, 99005L, "@pressure",
+                            null, null, null, 57L));
+            verify(listOps, never()).rightPush(anyString(), anyString());
+
+            ArgumentCaptor<RedisScript> script = ArgumentCaptor.forClass(RedisScript.class);
+            verify(redis).execute(script.capture(), anyList(), anyString(), eq("3600"));
+            assertTrue(script.getValue().getScriptAsString().contains("INFO', 'memory"));
+            assertTrue(script.getValue().getScriptAsString().contains("16777216"));
+            assertTrue(script.getValue().getScriptAsString().contains("payload_bytes * 2"));
+        }
+
+        @Test
         @DisplayName("job-JSON содержит source=subscription и subscription_id")
         void shouldIncludeSourceAndSubscriptionIdInJson() throws Exception {
             long userId = 99002L;
@@ -686,7 +862,7 @@ class ExportJobProducerTest {
         @Test
         @DisplayName("enqueue(long,long,long) делегирует во внутренний метод")
         void enqueueWithLongChatId() {
-            when(valueOps.setIfAbsent(anyString(), anyString(), anyLong(), any(TimeUnit.class))).thenReturn(true);
+            stubInteractiveEnqueue(1L);
             String taskId = jobProducer.enqueue(1L, 1L, 100L);
             assertTrue(taskId.startsWith("export_"));
         }
@@ -694,7 +870,7 @@ class ExportJobProducerTest {
         @Test
         @DisplayName("enqueue(long,long,long,String,String) делегирует во внутренний метод")
         void enqueueWithLongChatIdAndDates() {
-            when(valueOps.setIfAbsent(anyString(), anyString(), anyLong(), any(TimeUnit.class))).thenReturn(true);
+            stubInteractiveEnqueue(1L);
             String taskId = jobProducer.enqueue(2L, 2L, 200L, "2026-01-01", "2026-01-31");
             assertTrue(taskId.startsWith("export_"));
         }
@@ -702,7 +878,7 @@ class ExportJobProducerTest {
         @Test
         @DisplayName("enqueue(long,long,String) делегирует во внутренний метод")
         void enqueueWithStringChatId() {
-            when(valueOps.setIfAbsent(anyString(), anyString(), anyLong(), any(TimeUnit.class))).thenReturn(true);
+            stubInteractiveEnqueue(1L);
             String taskId = jobProducer.enqueue(3L, 3L, "@chan");
             assertTrue(taskId.startsWith("export_"));
         }
@@ -710,7 +886,7 @@ class ExportJobProducerTest {
         @Test
         @DisplayName("enqueue(long,long,String,String,String) делегирует во внутренний метод")
         void enqueueWithStringChatIdAndDates() {
-            when(valueOps.setIfAbsent(anyString(), anyString(), anyLong(), any(TimeUnit.class))).thenReturn(true);
+            stubInteractiveEnqueue(1L);
             String taskId = jobProducer.enqueue(4L, 4L, "@chan2", "2026-02-01", "2026-02-28");
             assertTrue(taskId.startsWith("export_"));
         }
@@ -780,8 +956,7 @@ class ExportJobProducerTest {
         @DisplayName("publishStats: publisher.publish бросает exception — глотается, нет propagation")
         void publishStatsSwallowsException() {
             doThrow(new RuntimeException("stream down")).when(publisherMock).publish(any());
-            when(valueOps.setIfAbsent(anyString(), anyString(), anyLong(), any(TimeUnit.class)))
-                    .thenReturn(true);
+            stubInteractiveEnqueue(1L);
             assertDoesNotThrow(() -> producerWithPublisher.enqueue(
                     101L, 101L, "@stats_failure", "2026-01-01", "2026-01-31"));
             verify(publisherMock).publish(any());
@@ -895,6 +1070,13 @@ class ExportJobProducerTest {
             when(valueOps.get("queue_msg_ref_state:export_pending")).thenReturn("pending");
 
             assertFalse(jobProducer.isQueueMessageRefFinal("export_pending"));
+        }
+
+        @Test
+        void failedInitialTelegramSendFinalizesTheAbsentQueueReference() {
+            when(valueOps.get("queue_msg_ref_state:export_failed_send")).thenReturn("missing_final");
+
+            assertTrue(jobProducer.isQueueMessageRefFinal("export_failed_send"));
         }
 
         @Test

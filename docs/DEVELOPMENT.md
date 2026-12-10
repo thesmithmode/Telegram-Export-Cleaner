@@ -2,14 +2,14 @@
 
 ## Технологии
 
-- Java 21, Spring Boot 3.4.4
+- Java 21, Spring Boot 4.1.3
   - Spring Security (3 filter chains: actuator / dashboard / api)
   - Spring Actuator (`/actuator/health` публичен, остальное `denyAll`)
   - Spring Data JPA (Hibernate) + SQLite + Liquibase (миграции)
   - Bean Validation (jakarta.validation) на `/api/convert`
   - Thymeleaf (SSR дашборд)
   - Caffeine (in-memory cache)
-- Python 3.11 (Pyrogram worker, httpx, redis.asyncio)
+- Python 3.11 (Kurigram worker, `pyrogram` import namespace, httpx, redis.asyncio)
 - Redis 7
 - Docker Compose v2
 

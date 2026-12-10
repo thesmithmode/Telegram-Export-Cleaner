@@ -61,6 +61,8 @@ jobs:
             tests/test_id_cache_timeout.py \
             tests/test_queue_consumer.py \
             tests/test_pyrogram_client.py \
+            tests/test_n1_kurigram_floodwait_guard.py \
+            tests/test_kurigram_history_contract.py \
             tests/test_java_client.py \
             tests/test_worker_localization.py \
             tests/test_preserve_links.py \

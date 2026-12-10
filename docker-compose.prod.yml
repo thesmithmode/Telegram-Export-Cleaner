@@ -13,6 +13,24 @@
 # ВАЖНО: перед первым деплоем создать общую сеть вручную:
 #   docker network create traefik-proxy
 
+secrets:
+  java_api_key:
+    environment: JAVA_API_KEY
+  telegram_bot_token:
+    environment: TELEGRAM_BOT_TOKEN
+  telegram_api_id:
+    environment: TELEGRAM_API_ID
+  telegram_api_hash:
+    environment: TELEGRAM_API_HASH
+  redis_password:
+    environment: REDIS_PASSWORD
+  telegram_session_string:
+    environment: TELEGRAM_SESSION_STRING
+  ai_master_key:
+    environment: AI_MASTER_KEY
+  ai_previous_master_key:
+    environment: AI_PREVIOUS_MASTER_KEY
+
 services:
   # ===========================================================================
   # Docker Socket Proxy — изолирует docker.sock от Traefik.
@@ -121,8 +139,10 @@ services:
     depends_on:
       - socket-proxy
     networks:
-      - traefik-proxy
-      - docker-proxy
+      traefik-proxy: {}
+      docker-proxy: {}
+      dashboard-edge:
+        ipv4_address: ${TEC_DASHBOARD_EDGE_PROXY_IP:-192.168.252.2}
     restart: unless-stopped
     mem_limit: 128m
     cpus: '0.1'
@@ -138,13 +158,20 @@ services:
   # ===========================================================================
   java-bot:
     image: ghcr.io/thesmithmode/telegram-export-cleaner:${IMAGE_TAG:?IMAGE_TAG обязателен — задайте SHA образа}
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # Environment-backed secrets use writable secret mounts on Compose 2.39.4.
+    # Keep cap_drop/no-new-privileges and tmpfs while allowing those mounts.
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,mode=1777,size=128m
     container_name: telegram-export-java-bot
     labels:
       - "project=telegram-cleaner"
       # ── Traefik routing ──────────────────────────────────────────────────
       - "traefik.enable=true"
+      - "traefik.docker.network=telegram-cleaner_dashboard-edge"
       # Dashboard router: только /dashboard/** — /api/** остаётся internal
-      - "traefik.http.routers.dashboard.rule=Host(`${TRAEFIK_DASHBOARD_DOMAIN}`) && PathPrefix(`/dashboard`)"
+      - "traefik.http.routers.dashboard.rule=Host(`${TRAEFIK_DASHBOARD_DOMAIN}`) && PathPrefix(`/dashboard`) && !Path(`/dashboard/mini-app/ai-settings`) && !PathPrefix(`/dashboard/mini-app/api/ai`)"
       - "traefik.http.routers.dashboard.entrypoints=websecure"
       - "traefik.http.routers.dashboard.tls.certresolver=letsencrypt"
       - "traefik.http.routers.dashboard.middlewares=sec-headers,dashboard-ratelimit"
@@ -157,9 +184,8 @@ services:
       - "traefik.http.middlewares.sec-headers.headers.contentTypeNosniff=true"
       - "traefik.http.middlewares.sec-headers.headers.referrerPolicy=strict-origin-when-cross-origin"
       # ── Rate-limit middleware (per-IP) ───────────────────────────────────
-      # 20 req/s в среднем, burst 40. IP берётся из X-Forwarded-For
-      # (depth=1, за Let's Encrypt HTTP-01 proxy нет, клиентский IP идёт напрямую
-      # в Traefik → RemoteAddr). Превышение → 429 Too Many Requests.
+      # This edge receives public connections directly. Use the TCP peer
+      # (Traefik default), never an untrusted X-Forwarded-For value.
       - "traefik.http.middlewares.dashboard-ratelimit.ratelimit.average=20"
       - "traefik.http.middlewares.dashboard-ratelimit.ratelimit.burst=40"
       - "traefik.http.middlewares.dashboard-ratelimit.ratelimit.period=1s"
@@ -169,15 +195,10 @@ services:
     environment:
       - REDIS_HOST=redis
       - REDIS_PORT=6379
-      - REDIS_PASSWORD=${REDIS_PASSWORD}
       - REDIS_QUEUE_NAME=telegram_export
-      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
       - TELEGRAM_BOT_USERNAME=${TELEGRAM_BOT_USERNAME}
       # Внутренний API ключ — ApiKeyFilter fail-fast без него.
-      - JAVA_API_KEY=${JAVA_API_KEY}
       - AI_ANALYSIS_ENABLED=${AI_ANALYSIS_ENABLED:-false}
-      - AI_MASTER_KEY=${AI_MASTER_KEY:-}
-      - AI_PREVIOUS_MASTER_KEY=${AI_PREVIOUS_MASTER_KEY:-}
       # Dashboard SQLite
       - DASHBOARD_DB_PATH=${DASHBOARD_DB_PATH:-/data/stats/dashboard.db}
       # Dashboard auth (Telegram Login Widget)
@@ -189,16 +210,44 @@ services:
       - STATS_STREAM_CONSUMER=${STATS_STREAM_CONSUMER:-java-bot-1}
       - STATS_STREAM_MAXLEN=${STATS_STREAM_MAXLEN:-100000}
       - TRAEFIK_DASHBOARD_DOMAIN=${TRAEFIK_DASHBOARD_DOMAIN}
+      - TEC_TRUSTED_EDGE_IP=${TEC_DASHBOARD_EDGE_PROXY_IP:-192.168.252.2}
       # TON-адрес для секции "Поддержать" на /dashboard/about. Пусто → секция скрыта.
       - DONATE_TON=${DONATE_TON:-}
+    secrets:
+      - source: ai_master_key
+        target: AI_MASTER_KEY
+        uid: "100"
+        gid: "101"
+        mode: 0400
+      - source: ai_previous_master_key
+        target: AI_PREVIOUS_MASTER_KEY
+        uid: "100"
+        gid: "101"
+        mode: 0400
+      - source: java_api_key
+        target: JAVA_API_KEY
+        uid: "100"
+        gid: "101"
+        mode: 0400
+      - source: telegram_bot_token
+        target: TELEGRAM_BOT_TOKEN
+        uid: "100"
+        gid: "101"
+        mode: 0400
+      - source: redis_password
+        target: REDIS_PASSWORD
+        uid: "100"
+        gid: "101"
+        mode: 0400
     volumes:
       - export-data:/data/export
+      - import-data:/data/import
       # Dashboard SQLite — host bind mount вне docker volumes, чтобы переживать
       # compose down / volume rm. Путь на хосте задаётся ${HOST_DATA_PATH} в .env,
       # директорию готовит админ: chown 100:101 и chmod 700; файлы создаются с umask 077.
       - ${HOST_DATA_PATH:-/var/lib/telegram-cleaner}/dashboard:/data/stats
     networks:
-      - traefik-proxy
+      - dashboard-edge
       - internal
     restart: unless-stopped
     healthcheck:
@@ -220,21 +269,21 @@ services:
   # ===========================================================================
   python-worker:
     image: ghcr.io/thesmithmode/telegram-export-python-worker:${IMAGE_TAG:?IMAGE_TAG обязателен — задайте SHA образа}
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # Environment-backed secrets use writable secret mounts on Compose 2.39.4.
+    # Keep cap_drop/no-new-privileges and tmpfs while allowing those mounts.
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,mode=1777,size=32m
     container_name: telegram-export-worker
     labels:
       - "project=telegram-cleaner"
     environment:
-      - TELEGRAM_API_ID=${TELEGRAM_API_ID}
-      - TELEGRAM_API_HASH=${TELEGRAM_API_HASH}
-      - TELEGRAM_SESSION_STRING=${TELEGRAM_SESSION_STRING}
-      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
       - JAVA_API_BASE_URL=http://java-bot:8080
-      - JAVA_API_KEY=${JAVA_API_KEY}
       - AI_ANALYSIS_ENABLED=${AI_ANALYSIS_ENABLED:-false}
       - REDIS_HOST=redis
       - REDIS_PORT=6379
       - REDIS_DB=0
-      - REDIS_PASSWORD=${REDIS_PASSWORD}
       - REDIS_QUEUE_NAME=telegram_export
       - WORKER_NAME=export-worker-prod
       - MAX_WORKERS=1
@@ -253,6 +302,37 @@ services:
       - EXPORT_ARTIFACT_MAX_DISK_GB=${EXPORT_ARTIFACT_MAX_DISK_GB:-0}
       - LOG_LEVEL=INFO
       - PYTHONUNBUFFERED=1
+    secrets:
+      - source: telegram_api_id
+        target: TELEGRAM_API_ID
+        uid: "999"
+        gid: "999"
+        mode: 0400
+      - source: telegram_api_hash
+        target: TELEGRAM_API_HASH
+        uid: "999"
+        gid: "999"
+        mode: 0400
+      - source: telegram_session_string
+        target: TELEGRAM_SESSION_STRING
+        uid: "999"
+        gid: "999"
+        mode: 0400
+      - source: telegram_bot_token
+        target: TELEGRAM_BOT_TOKEN
+        uid: "999"
+        gid: "999"
+        mode: 0400
+      - source: java_api_key
+        target: JAVA_API_KEY
+        uid: "999"
+        gid: "999"
+        mode: 0400
+      - source: redis_password
+        target: REDIS_PASSWORD
+        uid: "999"
+        gid: "999"
+        mode: 0400
     volumes:
       # Message cache SQLite — host bind mount вне docker volumes, чтобы переживать
       # compose down / volume rm. Путь на хосте задаётся ${HOST_DATA_PATH} в .env,
@@ -263,13 +343,8 @@ services:
         condition: service_healthy
     networks:
       - internal
+    stop_grace_period: 60s
     restart: unless-stopped
-    healthcheck:
-      test: ["CMD-SHELL", "pgrep -f 'python.*main.py' || exit 1"]
-      interval: 15s
-      timeout: 5s
-      retries: 3
-      start_period: 10s
     mem_limit: 768m
     cpus: '0.5'
     logging:
@@ -286,28 +361,48 @@ services:
     container_name: telegram-export-redis
     labels:
       - "project=telegram-cleaner"
-    # Пароль не подставляется в Config.Cmd / Healthcheck.Test (docker inspect).
-    # Значение живёт в env контейнера: shell раскрывает $REDIS_PASSWORD уже внутри,
-    # а redis-cli берёт тот же секрет из REDISCLI_AUTH и не получает -a.
-    # docker-entrypoint.sh официального redis:7-alpine делает chown + drop root
-    # только когда argv[1] — redis-server. Голый `sh -c exec redis-server` этот
-    # путь пропускает (процесс остаётся root, новые AOF/RDB становятся root:600
-    # и перестают читаться пользователем redis). Поэтому shell лишь раскрывает
-    # переменную и заново вызывает entrypoint. $$ — escape Compose, в контейнер
-    # уходит литерал $REDIS_PASSWORD, не секрет из .env.
-    environment:
-      - REDIS_PASSWORD=${REDIS_PASSWORD:?REDIS_PASSWORD обязателен}
-      - REDISCLI_AUTH=${REDIS_PASSWORD:?REDIS_PASSWORD обязателен}
+    # Build a hashed Redis ACL on tmpfs from the mounted secret. Neither Docker's
+    # Config.Cmd nor redis-server argv contains the password. Re-enter the
+    # official entrypoint with redis-server first so it chowns /data and drops
+    # privileges before Redis opens AOF/RDB files.
+    security_opt:
+      - no-new-privileges:true
+    # The official entrypoint needs filesystem traversal/chown and uid/gid
+    # switching to take ownership of the persistent volume before dropping root.
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - SETGID
+      - SETUID
+    tmpfs:
+      - /run/redis:rw,nosuid,nodev,noexec,size=1m
+    secrets:
+      - source: redis_password
+        target: REDIS_PASSWORD
+        uid: "0"
+        gid: "0"
+        mode: 0400
     command:
       - /bin/sh
       - -c
-      - exec /usr/local/bin/docker-entrypoint.sh redis-server --appendonly yes --appendfsync everysec --maxmemory 256mb --maxmemory-policy noeviction --requirepass "$$REDIS_PASSWORD"
+      - >-
+        set -eu;
+        password="$$(cat /run/secrets/REDIS_PASSWORD)";
+        test -n "$$password";
+        digest="$$(printf '%s' "$$password" | sha256sum)";
+        unset password;
+        umask 077;
+        printf 'user default on resetpass #%s ~* &* +@all\n' "$${digest%% *}" > /run/redis/users.acl;
+        chown redis:redis /run/redis/users.acl;
+        exec /usr/local/bin/docker-entrypoint.sh redis-server --appendonly yes --appendfsync everysec --maxmemory 256mb --maxmemory-policy noeviction --aclfile /run/redis/users.acl
     volumes:
       - redis-data:/data
     networks:
       - internal
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$(cat /run/secrets/REDIS_PASSWORD)\" redis-cli -e ping | grep -qx PONG"]
       interval: 10s
       timeout: 3s
       retries: 5
@@ -324,6 +419,14 @@ networks:
   # Сервисы которые должны быть доступны снаружи подключаются к этой сети.
   traefik-proxy:
     external: true
+  # Only this edge and java-bot share this subnet. Override both settings
+  # together if the small default subnet overlaps a network on the host.
+  dashboard-edge:
+    name: telegram-cleaner_dashboard-edge
+    internal: true
+    ipam:
+      config:
+        - subnet: ${TEC_DASHBOARD_EDGE_SUBNET:-192.168.252.0/29}
   # internal: java-bot ↔ worker ↔ redis (только внутренний трафик)
   internal:
     name: telegram-cleaner_internal
@@ -337,6 +440,7 @@ networks:
 volumes:
   redis-data:
   export-data:
+  import-data:
   traefik_acme:
   # cache-data и dashboard_data переведены на host bind mount (${HOST_DATA_PATH})
   # для стойкости к любым `compose down`/volume rm.

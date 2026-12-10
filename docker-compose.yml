@@ -15,6 +15,18 @@
 #   2. Fill in TELEGRAM_API_ID and TELEGRAM_API_HASH
 #   3. Ensure Java Bot is running (or remove java-bot service)
 
+secrets:
+  java_api_key:
+    environment: JAVA_API_KEY
+  telegram_bot_token:
+    environment: TELEGRAM_BOT_TOKEN
+  telegram_api_id:
+    environment: TELEGRAM_API_ID
+  telegram_api_hash:
+    environment: TELEGRAM_API_HASH
+  redis_password:
+    environment: REDIS_PASSWORD
+
 services:
   # =========================================================================
   # Redis: Message Queue & Job Store
@@ -59,14 +71,12 @@ services:
     environment:
       - REDIS_HOST=redis
       - REDIS_PORT=6379
-      - JAVA_API_KEY=${JAVA_API_KEY}
       - AI_ANALYSIS_ENABLED=${AI_ANALYSIS_ENABLED:-false}
       - AI_MASTER_KEY=${AI_MASTER_KEY:-}
       - AI_PREVIOUS_MASTER_KEY=${AI_PREVIOUS_MASTER_KEY:-}
       - AI_CUSTOM_BASE_URL=${AI_CUSTOM_BASE_URL:-}
       - AI_CUSTOM_MODEL=${AI_CUSTOM_MODEL:-}
       - REDIS_QUEUE_NAME=${REDIS_QUEUE_NAME:-telegram_export}
-      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
       - TELEGRAM_BOT_USERNAME=${TELEGRAM_BOT_USERNAME:-ExportCleanerBot}
       # Dashboard SQLite — путь внутри контейнера, файл живёт в volume dashboard_data
       - DASHBOARD_DB_PATH=${DASHBOARD_DB_PATH:-/data/stats/dashboard.db}
@@ -75,6 +85,22 @@ services:
       - DASHBOARD_ENABLE_BOOTSTRAP=${DASHBOARD_ENABLE_BOOTSTRAP:-false}
       # TON-адрес для секции "Поддержать" на /dashboard/about. Пусто → секция скрыта.
       - DONATE_TON=${DONATE_TON:-}
+    secrets:
+      - source: java_api_key
+        target: JAVA_API_KEY
+        uid: "100"
+        gid: "101"
+        mode: 0400
+      - source: telegram_bot_token
+        target: TELEGRAM_BOT_TOKEN
+        uid: "100"
+        gid: "101"
+        mode: 0400
+      - source: redis_password
+        target: REDIS_PASSWORD
+        uid: "100"
+        gid: "101"
+        mode: 0400
     volumes:
       - java_import:/data/import
       - java_export:/data/export
@@ -106,6 +132,8 @@ services:
     build:
       context: ./export-worker
       dockerfile: Dockerfile
+      additional_contexts:
+        redis-scripts: ./src/main/resources/redis
     container_name: telegram-export-worker
     depends_on:
       redis:
@@ -117,22 +145,16 @@ services:
     cpus: '0.5'
     environment:
       # Telegram API
-      - TELEGRAM_API_ID=${TELEGRAM_API_ID}
-      - TELEGRAM_API_HASH=${TELEGRAM_API_HASH}
-      - TELEGRAM_PHONE_NUMBER=${TELEGRAM_PHONE_NUMBER}
-      - TELEGRAM_SESSION_STRING=${TELEGRAM_SESSION_STRING:-}
-      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
-
       # Redis
       - REDIS_HOST=redis
       - REDIS_PORT=6379
       - REDIS_DB=${REDIS_DB:-0}
-      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
       - REDIS_QUEUE_NAME=${REDIS_QUEUE_NAME:-telegram_export}
+      - TELEGRAM_PHONE_NUMBER=${TELEGRAM_PHONE_NUMBER:-}
+      - TELEGRAM_SESSION_STRING=${TELEGRAM_SESSION_STRING:-}
 
       # Java Bot API
       - JAVA_API_BASE_URL=${JAVA_API_BASE_URL:-http://java-bot:8080}
-      - JAVA_API_KEY=${JAVA_API_KEY}
       - AI_ANALYSIS_ENABLED=${AI_ANALYSIS_ENABLED:-false}
 
       # Worker (optimized for weak server: 1 core, 3-4GB RAM)
@@ -158,12 +180,33 @@ services:
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
       - PYTHONUNBUFFERED=1
 
-    healthcheck:
-      test: ["CMD-SHELL", "pgrep -f 'python.*main.py' || exit 1"]
-      interval: 15s
-      timeout: 5s
-      retries: 3
-      start_period: 10s
+    secrets:
+      - source: telegram_api_id
+        target: TELEGRAM_API_ID
+        uid: "999"
+        gid: "999"
+        mode: 0400
+      - source: telegram_api_hash
+        target: TELEGRAM_API_HASH
+        uid: "999"
+        gid: "999"
+        mode: 0400
+      - source: telegram_bot_token
+        target: TELEGRAM_BOT_TOKEN
+        uid: "999"
+        gid: "999"
+        mode: 0400
+      - source: java_api_key
+        target: JAVA_API_KEY
+        uid: "999"
+        gid: "999"
+        mode: 0400
+      - source: redis_password
+        target: REDIS_PASSWORD
+        uid: "999"
+        gid: "999"
+        mode: 0400
+
     volumes:
       # Persistent session storage (important!)
       - ./export-worker/session:/app/session

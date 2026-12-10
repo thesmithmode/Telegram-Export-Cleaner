@@ -53,8 +53,9 @@ class ReleaseQueueGuardTests(unittest.TestCase):
                     esac
                     ;;
                   exec)
-                    [[ "$2 $3 $4 $5" == 'telegram-export-redis redis-cli -e --raw' ]] || exit 99
-                    shift 5
+                    [[ "$2 $3 $4 $6" == 'telegram-export-redis sh -c sh' ]] || exit 99
+                    [[ "$5" == *'/run/secrets/REDIS_PASSWORD'* ]] || exit 99
+                    shift 6
                     case "$1" in
                       INFO)
                         echo "redis-info" >> "$FAKE_LOG"
@@ -216,7 +217,14 @@ class WorkerStartupRollbackTests(unittest.TestCase):
         rollback = workflow.split("            rollback() {\n", 1)[1].split("\n            }", 1)[0]
         launch = workflow.split('            echo "Запускаем python-worker..."\n', 1)[1]
         launch = launch.split('            WORKER_OK=""', 1)[0]
-        command = "rollback() {\n" + textwrap.dedent(rollback) + "\n}\n" + textwrap.dedent(launch)
+        compose_helpers = SCRIPT.parent / "production-compose.sh"
+        command = (
+            f"DEPLOY_ROOT={str(SCRIPT.parent.parent)!r}\n"
+            "DEPLOY_CANDIDATE=$DEPLOY_ROOT\n"
+            "DEPLOY_PREVIOUS=$DEPLOY_ROOT\n"
+            f"source {str(compose_helpers)!r}\n"
+            "rollback() {\n" + textwrap.dedent(rollback) + "\n}\n" + textwrap.dedent(launch)
+        )
         with tempfile.TemporaryDirectory() as work:
             folder = Path(work)
             trace = folder / "docker-calls"
@@ -281,6 +289,7 @@ class WorkerStartupRollbackTests(unittest.TestCase):
                 "PATH": f"{folder}:{os.environ['PATH']}", "TRACE": str(trace), "SCENARIO": scenario,
                 "FIXTURE_ID": "a" * 64, "DRAIN_TIMEOUT_SECONDS": "0",
                 "PREV_JAVA_ID": "previous-java", "PREV_WORKER_ID": "previous-worker",
+                "RELEASE_GUARD": str(SCRIPT),
             }
             result = subprocess.run(["bash", "-ec", command], env=env, cwd=SCRIPT.parent.parent,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
@@ -308,6 +317,52 @@ class WorkerStartupRollbackTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(calls, ["create candidate", "start candidate"], result.stdout)
                 self.assertIn("candidate worker is not proven idle", result.stdout)
+
+
+class StatsSnapshotTests(unittest.TestCase):
+    def test_stats_snapshot_distinguishes_missing_stream_from_redis_failure(self):
+        workflow = (SCRIPT.parent.parent / ".github/workflows/build.yml").read_text()
+        start = workflow.index("            stats_snapshot() {")
+        end = workflow.index("            stats_snapshot before-deploy", start)
+        snapshot = textwrap.dedent(workflow[start:end])
+        for scenario, expected, unexpected in (
+            ("success", "fixture-group", "WARN:"),
+            ("missing", "Stats stream not created yet", "WARN:"),
+            ("auth", "WARN: Redis stats snapshot unavailable", "fixture-sensitive-detail"),
+        ):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as work:
+                folder = Path(work)
+                docker = folder / "docker"
+                docker.write_text(textwrap.dedent(r"""
+                    #!/usr/bin/env bash
+                    set -eu
+                    if [[ "$*" == "exec telegram-export-java-bot printenv STATS_STREAM_KEY" ]]; then
+                      echo 'stats:fixture'
+                      exit 0
+                    fi
+                    [[ "$1 $2 $3 $4 $6 $7" == 'exec telegram-export-redis sh -c sh stats:fixture' ]]
+                    [[ "$5" == *'REDISCLI_AUTH='*'/run/secrets/REDIS_PASSWORD'* ]]
+                    [[ "$5" == *'redis-cli -e XINFO GROUPS "$1"'* ]]
+                    case "$SCENARIO" in
+                      success) echo fixture-group ;;
+                      missing) echo 'ERR no such key'; exit 1 ;;
+                      auth) echo 'NOAUTH fixture-sensitive-detail' >&2; exit 1 ;;
+                    esac
+                """).lstrip())
+                docker.chmod(0o700)
+                result = subprocess.run(
+                    ["bash", "-euc", snapshot + "\nstats_snapshot before-deploy\n"],
+                    env=os.environ | {
+                        "PATH": f"{folder}:{os.environ['PATH']}",
+                        "HOST_DATA_PATH": work,
+                        "SCENARIO": scenario,
+                    },
+                    capture_output=True, text=True, timeout=5,
+                )
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 0, output)
+                self.assertIn(expected, output)
+                self.assertNotIn(unexpected, output)
 
 
 @unittest.skipUnless(shutil.which("redis-server") and shutil.which("redis-cli"),
@@ -368,9 +423,10 @@ class RedisFenceIntegrationTest(unittest.TestCase):
             command("SET", "job:processing:recovered-ambiguous", "stale")
             command("SET", "job:delivery-started:recovered-ambiguous",
                     "recovered-ambiguous")
+            command("SET", "staging:recovery-attempts:recovered-ambiguous", "2")
             self.assertEqual(command("EVAL", recovery_lua, "3",
                                      "telegram_export_processing", "telegram_export",
-                                     "telegram_export_recovery_review"), "3")
+                                     "telegram_export_recovery_review", "3", "1000", "2592000"), "3")
             self.assertEqual(command("LRANGE", "telegram_export_recovery_review",
                                      "0", "-1"), payload_json)
             review_records = command("LRANGE",
@@ -382,7 +438,19 @@ class RedisFenceIntegrationTest(unittest.TestCase):
             self.assertEqual(review_meta["staging_meta"], old_meta)
             self.assertEqual(command("EXISTS", "staging:meta:recovered-ambiguous",
                                      "job:processing:recovered-ambiguous",
-                                     "job:delivery-started:recovered-ambiguous"), "0")
+                                     "job:delivery-started:recovered-ambiguous",
+                                     "staging:recovery-attempts:recovered-ambiguous"), "0")
+
+            # Evict the first review record. Its evidence markers must remain
+            # gone, not leak when the bounded review list drops the record.
+            second = '{"task_id":"recovered-unmatched"}'
+            command("RPUSH", "telegram_export_processing", second)
+            self.assertEqual(command("EVAL", recovery_lua, "3",
+                                     "telegram_export_processing", "telegram_export",
+                                     "telegram_export_recovery_review", "3", "1", "2592000"), "3")
+            self.assertEqual(command("LRANGE", "telegram_export_recovery_review", "0", "-1"), second)
+            self.assertEqual(command("EXISTS", "job:delivery-started:recovered-ambiguous",
+                                     "staging:recovery-attempts:recovered-ambiguous"), "0")
 
             # Simulate the former recovery's on-disk state to prove the guard
             # can distinguish it safely from unrelated or active work.
@@ -412,7 +480,7 @@ class RedisFenceIntegrationTest(unittest.TestCase):
                       *) exit 99 ;;
                     esac
                     ;;
-                  exec) shift 3; exec redis-cli -s "$TEST_REDIS_SOCKET" "$@" ;;
+                  exec) shift 6; exec redis-cli -e --raw -s "$TEST_REDIS_SOCKET" "$@" ;;
                   stop) echo "$*" >> "$TEST_LOG" ;;
                   *) exit 99 ;;
                 esac
@@ -450,7 +518,7 @@ class RedisFenceIntegrationTest(unittest.TestCase):
             command("SET", "job:sending:active-send", "active-send")
             self.assertEqual(command("EVAL", recovery_lua, "3",
                                      "telegram_export_processing", "telegram_export",
-                                     "telegram_export_recovery_review"), "3")
+                                     "telegram_export_recovery_review", "3", "1000", "2592000"), "3")
             self.assertEqual(command("EXISTS", "job:sending:active-send"), "1")
             self.assertEqual(command("EXISTS", "job:delivery-started:active-send"), "0")
             result = subprocess.run([str(SCRIPT)], env=guard_env, text=True,
@@ -503,7 +571,7 @@ class RedisFenceIntegrationTest(unittest.TestCase):
                       *) exit 99 ;;
                     esac
                     ;;
-                  exec) shift 3; exec redis-cli -s "$TEST_REDIS_SOCKET" "$@" ;;
+                  exec) shift 6; exec redis-cli -e --raw -s "$TEST_REDIS_SOCKET" "$@" ;;
                   stop)
                     touch "$TEST_STOP_STARTED"
                     for _ in {1..100}; do

@@ -17,8 +17,7 @@
         const node = document.createElement(tag);
         if (props) {
             for (const [k, v] of Object.entries(props)) {
-                if (k === "style") { node.style.cssText = v; }
-                else if (k === "text") { node.textContent = v; }
+                if (k === "text") { node.textContent = v; }
                 else if (k === "class") { node.className = v; }
                 else if (k === "colSpan") { node.colSpan = v; }
                 else { node.setAttribute(k, v); }
@@ -61,7 +60,7 @@
 
     function emptyRow(text) {
         return el("tr", null,
-            el("td", { colSpan: 6, style: "text-align:center;color:var(--muted)", text }));
+            el("td", { colSpan: 6, class: "dashboard-table-note", text }));
     }
 
     function render(tbody, rows) {
@@ -98,7 +97,7 @@
         } catch (e) {
             if (e.name === "AbortError") { return; }
             tbody.replaceChildren(el("tr", null,
-                el("td", { colSpan: 6, style: "color:var(--danger)", text: `Ошибка: ${e.message}` })));
+                el("td", { colSpan: 6, class: "dashboard-text-danger", text: `Ошибка: ${e.message}` })));
         }
     }
 

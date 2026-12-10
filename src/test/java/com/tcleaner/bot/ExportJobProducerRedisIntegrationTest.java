@@ -26,11 +26,13 @@ import org.springframework.data.redis.connection.stream.StreamReadOptions;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.domain.Range;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.scheduling.TaskScheduler;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.time.Duration;
+import java.util.Properties;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -55,6 +57,8 @@ class ExportJobProducerRedisIntegrationTest {
     private String namespace;
     private String queueName;
     private String statsStreamKey;
+    private String originalMaxmemory;
+    private final Set<String> memoryFixtureKeys = new LinkedHashSet<>();
     private long userId;
     private final Set<String> taskIds = new LinkedHashSet<>();
 
@@ -82,6 +86,12 @@ class ExportJobProducerRedisIntegrationTest {
     @AfterEach
     void tearDown() {
         if (redis != null) {
+            if (!memoryFixtureKeys.isEmpty()) {
+                redis.delete(memoryFixtureKeys);
+            }
+            if (originalMaxmemory != null) {
+                setRedisConfig("maxmemory", originalMaxmemory);
+            }
             taskIds.forEach(taskId -> redis.opsForSet().remove("staging:jobs", taskId));
             List<String> ownedKeys = new ArrayList<>();
             for (String taskId : taskIds) {
@@ -97,6 +107,8 @@ class ExportJobProducerRedisIntegrationTest {
                 ownedKeys.add("job:cancelled_event:" + taskId);
                 ownedKeys.add("staging:meta:" + taskId);
             }
+            ownedKeys.add("job:completed:memory_reserve:" + namespace);
+            ownedKeys.add("job:cancelled_event:memory_reserve:" + namespace);
             ownedKeys.add("active_export:" + userId);
             ownedKeys.add(queueName);
             ownedKeys.add(queueName + "_express");
@@ -108,6 +120,106 @@ class ExportJobProducerRedisIntegrationTest {
         if (factory != null) {
             factory.destroy();
         }
+    }
+
+    @Test
+    void enqueueCreatesReservationPayloadAndQueueEntryTogether() {
+        String task = producer.enqueue(userId, userId, 123L);
+        taskIds.add(task);
+        assertThat(redis.opsForValue().get(activeExportKey())).isEqualTo(task);
+        String payload = redis.opsForValue().get("job_json:" + task);
+        assertThat(payload).contains(task);
+        assertThat(redis.opsForList().range(queueName, 0, -1)).containsExactly(payload);
+        assertThat(redis.opsForValue().get("job_queue:" + task)).isEqualTo(queueName);
+        assertThat(redis.opsForValue().get("queue_msg_ref_state:" + task)).isEqualTo("pending");
+    }
+
+    @Test
+    void invalidWorkerSessionDoesNotReserveAnExport() {
+        String invalidKey = "worker:session_invalid";
+        redis.opsForValue().set(invalidKey, "1", java.time.Duration.ofSeconds(30));
+        try {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> producer.enqueue(userId, userId, 123L))
+                    .isInstanceOf(ExportJobProducer.WorkerUnavailableException.class);
+            assertThat(redis.hasKey(activeExportKey())).isFalse();
+            assertThat(redis.opsForList().size(queueName)).isZero();
+        } finally {
+            redis.delete(invalidKey);
+        }
+    }
+
+    @Test
+    void enqueueDoesNotReserveAnExportWithAFullQueue() {
+        redis.opsForList().rightPushAll(queueName, java.util.Collections.nCopies(1000, "fixture"));
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> producer.enqueue(userId, userId, 123L))
+                .isInstanceOf(java.util.concurrent.RejectedExecutionException.class)
+                .hasMessageContaining("заполнена");
+        assertThat(redis.hasKey(activeExportKey())).isFalse();
+        assertThat(redis.opsForList().size(queueName)).isEqualTo(1000L);
+    }
+
+    @Test
+    void enqueueRejectsHighMemoryPressureAndLeavesRoomForActiveTerminalWrites() {
+        originalMaxmemory = getRedisConfig("maxmemory");
+        setRedisConfig("maxmemory", Long.toString(64L * 1024 * 1024));
+        // A single large SET temporarily counts both the Redis input buffer
+        // and the stored value. Fill incrementally to measure steady-state
+        // pressure without exceeding maxmemory during test setup.
+        String chunk = "x".repeat(256 * 1024);
+        long target = 50L * 1024 * 1024;
+        for (int i = 0; i < 250 && usedRedisMemory() < target; i++) {
+            String key = "tec_test:memory_fixture:" + namespace + ":" + i;
+            memoryFixtureKeys.add(key);
+            redis.opsForValue().set(key, chunk);
+        }
+        assertThat(usedRedisMemory()).isBetween(target, 62L * 1024 * 1024);
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                        () -> producer.enqueue(userId, userId, 123L))
+                .isInstanceOf(java.util.concurrent.RejectedExecutionException.class)
+                .hasMessageContaining("Redis");
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                        () -> producer.enqueueSubscription(userId, userId, "@memory_pressure",
+                                null, null, null, 123L))
+                .isInstanceOf(java.util.concurrent.RejectedExecutionException.class)
+                .hasMessageContaining("memory reserve");
+
+        assertThat(redis.hasKey(activeExportKey())).isFalse();
+        assertThat(redis.opsForList().size(queueName)).isZero();
+        assertThat(redis.opsForList().size(queueName + "_subscription")).isZero();
+
+        // The rejected admission does not consume headroom reserved for
+        // completion/cancellation state and the terminal event.
+        String completedKey = "job:completed:memory_reserve:" + namespace;
+        String cancelledEventKey = "job:cancelled_event:memory_reserve:" + namespace;
+        redis.opsForValue().set(completedKey, "1", Duration.ofHours(1));
+        redis.opsForValue().set(cancelledEventKey, "1", Duration.ofHours(1));
+        redis.opsForStream().add(statsStreamKey, Map.of("payload", "{}"));
+        assertThat(redis.hasKey(completedKey)).isTrue();
+        assertThat(redis.hasKey(cancelledEventKey)).isTrue();
+        assertThat(redis.opsForStream().size(statsStreamKey)).isEqualTo(1L);
+    }
+
+    private long usedRedisMemory() {
+        Properties memory = redis.execute((RedisCallback<Properties>) connection ->
+                connection.serverCommands().info("memory"));
+        assertThat(memory).isNotNull();
+        return Long.parseLong(memory.getProperty("used_memory"));
+    }
+
+    private String getRedisConfig(String key) {
+        Properties config = redis.execute((RedisCallback<Properties>) connection ->
+                connection.serverCommands().getConfig(key));
+        assertThat(config).isNotNull();
+        return config.getProperty(key);
+    }
+
+    private void setRedisConfig(String key, String value) {
+        redis.execute((RedisCallback<Void>) connection -> {
+            connection.serverCommands().setConfig(key, value);
+            return null;
+        });
     }
 
     @Test

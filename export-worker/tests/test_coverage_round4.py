@@ -181,8 +181,8 @@ class TestVerifyAndNormalizeChat:
         assert ok is True
         assert topic_name == "My Topic"
 
-    async def test_accessible_false_session_invalid_alerts_and_exits(self):
-        """error_reason=SESSION_INVALID → alert admin and terminate without Redis recovery."""
+    async def test_accessible_false_session_invalid_alerts_and_idles(self):
+        """SESSION_INVALID alerts admin and idles without trying another session."""
         w = _wire_common(_bare_worker())
         w._cleanup_job = AsyncMock()
         w._alert_admin_session_invalid = AsyncMock()
@@ -191,11 +191,10 @@ class TestVerifyAndNormalizeChat:
         )
 
         job = make_job()
-        with patch("main.sys.exit") as mock_exit:
-            ok, *_ = await w._verify_and_normalize_chat(job)
+        ok, *_ = await w._verify_and_normalize_chat(job)
         assert ok is False
+        assert w.session_invalid is True
         w._alert_admin_session_invalid.assert_awaited_once()
-        mock_exit.assert_called_once_with(1)
 
     async def test_accessible_false_unknown_reason_uses_fallback_message(self):
         w = _wire_common(_bare_worker())
@@ -1260,23 +1259,23 @@ class TestQueueConsumerEdges:
 
     async def test_move_to_dlq_publishes_failed_event_when_task_id_parseable(self):
         qc = self._make()
-        qc.redis_client.rpush = AsyncMock()
+        qc.redis_client.eval = AsyncMock()
         qc.redis_client.xadd = AsyncMock()
         with patch("queue_consumer.settings") as s:
             s.STATS_STREAM_KEY = "stats:events"
             await qc._move_to_dlq(json.dumps({"task_id": "t1"}), "bad")
-        qc.redis_client.rpush.assert_awaited()
+        qc.redis_client.eval.assert_awaited()
         qc.redis_client.xadd.assert_awaited()
 
     async def test_move_to_dlq_unparseable_swallows_xadd(self):
         qc = self._make()
-        qc.redis_client.rpush = AsyncMock()
+        qc.redis_client.eval = AsyncMock()
         await qc._move_to_dlq("not-json", "bad")
-        qc.redis_client.rpush.assert_awaited()
+        qc.redis_client.eval.assert_awaited()
 
-    async def test_move_to_dlq_rpush_exception_swallowed(self):
+    async def test_move_to_dlq_script_exception_swallowed(self):
         qc = self._make()
-        qc.redis_client.rpush = AsyncMock(side_effect=RuntimeError("r"))
+        qc.redis_client.eval = AsyncMock(side_effect=RuntimeError("r"))
         await qc._move_to_dlq(json.dumps({"task_id": "t1"}), "bad")
 
     async def test_move_to_dlq_no_redis(self):

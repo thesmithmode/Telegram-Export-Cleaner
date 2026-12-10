@@ -172,3 +172,19 @@ async def test_safe_expire_calls_client_expire():
     await ops.safe_expire("queue_msg:task", 86400)
 
     client.expire.assert_awaited_once_with("queue_msg:task", 86400)
+
+
+@pytest.mark.asyncio
+async def test_compare_expire_is_noop_without_redis_and_nonfatal_during_outage():
+    logger = MagicMock(spec=logging.Logger)
+    await RedisOps(None, logger).safe_expire_if_value("active_export:1", "task", 3600)
+    logger.debug.assert_not_called()
+
+    client = AsyncMock()
+    client.eval.side_effect = TimeoutError("test outage")
+    await RedisOps(client, logger).safe_expire_if_value("active_export:1", "task", 3600)
+
+    script, keys, key, task, ttl = client.eval.await_args.args
+    assert (keys, key, task, ttl) == (1, "active_export:1", "task", 3600)
+    assert "GET" in script and "EXPIRE" in script
+    logger.debug.assert_called_once()

@@ -12,6 +12,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
+import org.springframework.mock.web.MockHttpServletRequest;
 
 import java.io.IOException;
 import java.io.PrintWriter;
@@ -38,6 +39,7 @@ class ApiKeyFilterTest {
     void setUp() throws IOException {
         filter = new ApiKeyFilter("secret-key");
         request = mock(HttpServletRequest.class);
+        when(request.getContextPath()).thenReturn("");
         response = mock(HttpServletResponse.class);
         filterChain = mock(FilterChain.class);
         responseContent = new StringWriter();
@@ -92,6 +94,18 @@ class ApiKeyFilterTest {
         filter.doFilterInternal(request, response, filterChain);
 
         verify(filterChain, never()).doFilter(request, response);
+        verify(response).setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+    }
+
+    @Test
+    void apiUnderApplicationContextStillRequiresKey() throws ServletException, IOException {
+        var contextualRequest = new MockHttpServletRequest(
+                "POST", "/example/api/convert");
+        contextualRequest.setContextPath("/example");
+
+        filter.doFilterInternal(contextualRequest, response, filterChain);
+
+        verify(filterChain, never()).doFilter(contextualRequest, response);
         verify(response).setStatus(HttpServletResponse.SC_UNAUTHORIZED);
     }
 

@@ -13,10 +13,10 @@
         <span class="count-badge" data-count-target="events"></span>
     </div>
 
-    <div class="period-filter" style="align-items:center">
+    <div class="period-filter period-filter--center">
         <label>
             <span th:text="#{events.filter.status}">Фильтр: статус</span>
-            <select id="status-filter" style="width:auto">
+            <select id="status-filter" class="auto-width">
                 <option value="">Все</option>
                 <option value="completed">completed</option>
                 <option value="failed">failed</option>
@@ -41,8 +41,8 @@
             </thead>
             <tbody id="events-tbody">
             <tr>
-                <td colspan="6" style="text-align:center;color:var(--muted)"
-                    th:text="#{overview.loading}">Загрузка…</td>
+                <td colspan="6"
+                    th:text="#{overview.loading}" class="dashboard-table-note">Загрузка…</td>
             </tr>
             </tbody>
         </table>

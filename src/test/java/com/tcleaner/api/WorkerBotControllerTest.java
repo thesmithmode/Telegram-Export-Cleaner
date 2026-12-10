@@ -19,10 +19,10 @@ class WorkerBotControllerTest {
         when(provider.getIfAvailable()).thenReturn(notifier);
         WorkerBotController controller = new WorkerBotController(provider);
 
-        controller.updateQueuePosition("export_1", 42L, 123L, 77, 3, 10, "Cancel export");
+        controller.updateQueuePosition("export_1", 42L, 123L, 77, 6, 100, "Cancel export", "6-10");
 
         verify(notifier).updateQueuePosition("export_1", 42L, 123L, 77,
-                3, 10, "Cancel export");
+                6, 100, "Cancel export", "6-10");
     }
 
     @Test
@@ -32,6 +32,6 @@ class WorkerBotControllerTest {
         WorkerBotController controller = new WorkerBotController(provider);
 
         assertThrows(ResponseStatusException.class,
-                () -> controller.updateQueuePosition("export_1", 42L, 123L, 77, 3, 10, null));
+                () -> controller.updateQueuePosition("export_1", 42L, 123L, 77, 3, 10, null, null));
     }
 }

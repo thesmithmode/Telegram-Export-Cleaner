@@ -343,9 +343,8 @@ class TestProcessJobErrorMapping:
         assert payload.error_code == expected_code
 
     @pytest.mark.asyncio
-    async def test_session_invalid_maps_user_text_and_exits(self, worker):
-        """SESSION_INVALID — permanent: send_response с правильным mapping + sys.exit(1).
-        Worker не продолжает, supervisor рестартанёт контейнер. Алерт админа — best-effort."""
+    async def test_session_invalid_maps_user_text_and_idles(self, worker):
+        """SESSION_INVALID fails this job and idles the worker until refresh."""
         from unittest.mock import patch, AsyncMock as _AM
         worker.telegram_client.verify_and_get_info = _AM(
             return_value=(False, None, "SESSION_INVALID")
@@ -355,10 +354,9 @@ class TestProcessJobErrorMapping:
         worker.queue_consumer.mark_job_processing = _AM(return_value=True)
         worker.queue_consumer.mark_job_failed = _AM(return_value=True)
 
-        with patch("main.sys.exit") as mock_exit:
-            await worker.process_job(job)
+        await worker.process_job(job)
 
-        mock_exit.assert_called_once_with(1)
+        assert worker.session_invalid is True
         worker._alert_admin_session_invalid.assert_awaited_once()
         payload = worker.java_client.send_response.call_args[0][0]
         assert payload.status == "failed"
@@ -367,8 +365,8 @@ class TestProcessJobErrorMapping:
 
     @pytest.mark.asyncio
     async def test_session_invalid_does_not_recover_from_redis_vault(self, worker):
-        """SESSION_INVALID terminates without reading Redis session vault bearer credentials."""
-        from unittest.mock import patch, AsyncMock as _AM
+        """SESSION_INVALID idles without reading Redis session credentials."""
+        from unittest.mock import AsyncMock as _AM
 
         worker.telegram_client.verify_and_get_info = _AM(
             return_value=(False, None, "SESSION_INVALID")
@@ -379,10 +377,9 @@ class TestProcessJobErrorMapping:
         worker.queue_consumer.mark_job_processing = _AM(return_value=True)
         worker.queue_consumer.mark_job_failed = _AM(return_value=True)
 
-        with patch("main.sys.exit") as mock_exit:
-            await worker.process_job(job)
+        await worker.process_job(job)
 
-        mock_exit.assert_called_once_with(1)
+        assert worker.session_invalid is True
         worker._alert_admin_session_invalid.assert_awaited_once()
         worker.telegram_client.try_reconnect.assert_not_awaited()
 
@@ -539,10 +536,11 @@ class TestQueueConsumerDLQ:
         result = await consumer.get_job()
         assert result is None
         # DLQ: rpush на <queue>_dead
-        dlq_call = consumer.redis_client.rpush.call_args
-        assert dlq_call[0][0].endswith("_dead")
-        # LREM удаляет конкретный payload из staging (не LPOP!)
-        consumer.redis_client.lrem.assert_called_once()
+        dlq_call = consumer.redis_client.eval.await_args
+        assert dlq_call.args[2].endswith("_dead")
+        discard = consumer.redis_client.eval.await_args_list[-2]
+        assert "LREM" in discard.args[0]
+        assert discard.args[5] == "{not-json"
 
     @pytest.mark.asyncio
     async def test_invalid_schema_moved_to_dlq(self, consumer):
@@ -556,13 +554,13 @@ class TestQueueConsumerDLQ:
 
         result = await consumer.get_job()
         assert result is None
-        dlq_call = consumer.redis_client.rpush.call_args
-        assert dlq_call[0][0].endswith("_dead")
+        dlq_call = consumer.redis_client.eval.await_args
+        assert dlq_call.args[2].endswith("_dead")
 
     @pytest.mark.asyncio
     async def test_move_to_dlq_swallows_errors(self, consumer):
         # Если сам DLQ упал — не должно пробросить
-        consumer.redis_client.rpush = AsyncMock(side_effect=RuntimeError("boom"))
+        consumer.redis_client.eval = AsyncMock(side_effect=RuntimeError("boom"))
         await consumer._move_to_dlq('{"x": 1}', "test reason")
 
 

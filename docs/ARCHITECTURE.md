@@ -15,9 +15,17 @@
 - Web Dashboard `/dashboard/**` (Thymeleaf + JSON API, SQLite)
 - Stats ingestion из Redis Streams (`stats:events`) → SQLite dashboard.db
 
+Java подтверждает Telegram long-polling обновления после их приёма в
+упорядоченные очереди владельцев, непрерывно по последовательности полученных
+ID. Медленный обработчик не блокирует окно Telegram в 100 обновлений. /cancel
+по-прежнему может обрабатываться раньше обычного обновления, но не меняет порядок
+команд владельца. Очереди находятся в памяти: при аварийном завершении процесса
+уже принятые, но ещё не обработанные обновления могут быть потеряны. Во время
+штатной остановки новые обновления не принимаются.
+
 **export-worker (Python)**
 - `QueueConsumer` — получение задач из Redis
-- `TelegramClient` (Pyrogram) — экспорт сообщений
+- `TelegramClient` (Kurigram, совместимый `pyrogram` namespace) — экспорт сообщений
 - `MessageCache` — кэш в SQLite
 - `JavaBotClient` — отправка JSON в `/api/convert`
 
@@ -72,10 +80,10 @@ Staging: `telegram_export_*_processing` — crash-safe. Worker при старт
 - `active_export:{userId}` — запрет параллельного экспорта
 - `cancel_export:{taskId}` — флаг запроса отмены (проверяется каждые 200 msg + FloodWait)
 - `job:sending:{taskId}` — временный барьер против обещания отмены после начала передачи результата
-- `queue_msg:{taskId}` — chat/message ID исходного сообщения бота; воркер редактирует его для очереди и прогресса и продлевает TTL heartbeat-ом
+- `queue_msg:{taskId}` — chat/message ID исходного сообщения бота; воркер редактирует его для очереди и прогресса и продлевает TTL вместе с арендой задачи
 - `job:processing|completed|failed:{taskId}` — lifecycle маркеры
 - `canonical:{input}` → canonical chat ID (кэш нормализации)
-- `worker:heartbeat:{taskId}` — JSON `{ts, stage}` TTL 120s; piggybacked на cancel-poll. Observability для долгих экспортов без kill-логики.
+- `worker:heartbeat:{taskId}` — JSON `{ts, stage}` TTL 120s; отметка прогресса и стадии. Watchdog и продление аренды работают отдельно.
 - `stats:events` (Redis Stream) — события экспорта → Dashboard ingestion
 
 ---
@@ -124,3 +132,5 @@ Artifact-cache намеренно вторичен. Большой txt быст�
 **UTC range:** `fromIso`/`toIso` в UTC (`LocalDateTime.ofInstant(now, UTC).truncatedTo(SECONDS)`). Python `ensure_utc` трактует naive datetime как UTC; МСК без offset → 3 последних часа выпадают из выборки.
 
 Подписка переходит между `ACTIVE` и `PAUSED` после двух ошибок подряд или вручную. Планировщик переводит активную подписку в `ARCHIVED`, если доставленный запрос подтверждения остаётся без ответа 48 часов или Telegram отклонил отправку с HTTP 403.
+
+Ручные экспорты и подписки записывают payload, метаданные и элемент своей очереди одной операцией Lua. Worker тем же способом переносит заявку в staging вместе с метаданными восстановления. Эти скрипты рассчитаны на один экземпляр Redis, а не Redis Cluster.

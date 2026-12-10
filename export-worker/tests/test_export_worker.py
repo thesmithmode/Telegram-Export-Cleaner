@@ -1,6 +1,7 @@
 
 import asyncio
 import json
+import time
 
 import fakeredis.aioredis
 import pytest
@@ -37,6 +38,36 @@ def _assert_queue_message_ref_state_written(worker, task_id):
     assert message_refs[-1].kwargs.get("ex") == 24 * 60 * 60
     assert states[-1].args[1] == "stored"
     assert states[-1].kwargs.get("ex") == 7 * 24 * 60 * 60
+
+
+@pytest.mark.asyncio
+async def test_delivery_recovery_evidence_expires_without_extending_staging_metadata(monkeypatch):
+    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
+    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+    job = ExportRequest(task_id="send-ttl", user_id=42, user_chat_id=42, chat_id=100)
+    worker = ExportWorker()
+    worker.control_redis = redis
+    worker.java_client = AsyncMock()
+    worker._claim_result_send = AsyncMock(return_value=True)
+    worker._covers_history = AsyncMock(return_value=True)
+    worker.heartbeat = AsyncMock()
+    worker._remember_confirmed_delivery = MagicMock(return_value=object())
+    worker._commit_confirmed_delivery = AsyncMock(return_value=True)
+    marker = f"job:delivery-started:{job.task_id}"
+    metadata = f"staging:meta:{job.task_id}"
+
+    async def accept_result(_payload):
+        assert await redis.get(marker) == job.task_id
+        assert 0 < await redis.pttl(metadata) <= await redis.pttl(marker) <= 7 * 24 * 60 * 60 * 1000
+        return True
+
+    worker.java_client.send_response.side_effect = accept_result
+    try:
+        await redis.set(metadata, job.model_dump_json())
+        assert await worker._send_completed_result(job, 1, [], None)
+        worker.java_client.send_response.assert_awaited_once()
+    finally:
+        await redis.aclose()
 
 
 @pytest.mark.asyncio
@@ -270,9 +301,8 @@ class TestCountCancellation:
             await worker._await_count_with_cancellation(job, completed_count)
 
     @pytest.mark.asyncio
-    async def test_count_heartbeat_runs_while_request_is_pending(self):
+    async def test_count_request_wait_does_not_fake_progress(self):
         worker = ExportWorker()
-        worker._COUNT_HEARTBEAT_INTERVAL_SECONDS = 0
         worker._CANCEL_POLL_INTERVAL_SECONDS = 0.001
         worker.is_cancelled = AsyncMock(return_value=False)
         worker.heartbeat = AsyncMock()
@@ -318,7 +348,7 @@ class TestCountCancellation:
         assert count_stopped.is_set()
 
     @pytest.mark.asyncio
-    async def test_result_send_keepalive_renews_marker_and_heartbeat(self):
+    async def test_result_send_keepalive_renews_marker_without_faking_progress(self):
         worker = ExportWorker()
         worker.control_redis = AsyncMock()
         worker._SEND_HEARTBEAT_INTERVAL_SECONDS = 0.01
@@ -326,17 +356,15 @@ class TestCountCancellation:
         keepalive = asyncio.create_task(worker._keep_result_send_claim_alive("export_send"))
         try:
             for _ in range(10):
-                if worker.control_redis.expire.await_count and worker.heartbeat.await_count:
+                if worker.control_redis.expire.await_count:
                     break
                 await asyncio.sleep(0.01)
         finally:
             keepalive.cancel()
             await asyncio.gather(keepalive, return_exceptions=True)
 
-        worker.control_redis.expire.assert_awaited_with(
-            "job:sending:export_send", worker._SEND_MARKER_TTL_SECONDS
-        )
-        worker.heartbeat.assert_awaited_with("export_send", stage="send")
+        assert call("job:sending:export_send", worker._SEND_MARKER_TTL_SECONDS) in worker.control_redis.expire.await_args_list
+        worker.heartbeat.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_process_job_finalizes_cancelled_empty_export_result(self):
@@ -477,6 +505,842 @@ class TestExportWorkerInitialization:
 
             assert result is False
 
+
+@pytest.mark.asyncio
+async def test_bounded_fetch_spools_messages_even_with_cache_enabled(tmp_path, monkeypatch):
+    monkeypatch.setattr("main.settings.EXPORT_TEMP_DIR", str(tmp_path))
+    worker = ExportWorker()
+    worker.message_cache = MagicMock(enabled=True)
+    worker.message_cache.store_messages = AsyncMock()
+    worker._create_tracker = AsyncMock(return_value=None)
+    worker._await_count_with_cancellation = AsyncMock(return_value=2)
+    worker._bail_if_cancelled_after_counting = AsyncMock(return_value=False)
+    worker.is_cancelled = AsyncMock(return_value=False)
+    messages = [
+        ExportedMessage(id=i, date="2025-01-01T00:00:00", text=f"message {i}")
+        for i in (1, 2)
+    ]
+
+    async def history(**kwargs):
+        for message in messages:
+            yield message
+
+    worker.telegram_client = MagicMock()
+    worker.telegram_client.get_chat_history = history
+    result = await worker._fetch_all_messages(
+        ExportRequest(task_id="spooled", user_id=1, chat_id=1, limit=2)
+    )
+
+    assert result is not None
+    count, iterator = result
+    assert count == 2
+    spool_path = iterator.path
+    assert spool_path.exists()
+    assert [message async for message in iterator] == messages
+    assert not spool_path.exists()
+    worker.message_cache.store_messages.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_limit_or_offset_bypasses_cached_full_history_route():
+    worker = ExportWorker()
+    worker.message_cache = MagicMock(enabled=True)
+    worker.message_cache.evict_if_needed = AsyncMock()
+    worker.is_cancelled = AsyncMock(return_value=False)
+    worker._fetch_all_messages = AsyncMock(return_value=(1, []))
+    worker._export_with_id_cache = AsyncMock(return_value=(99, []))
+    job = ExportRequest(
+        task_id="bounded-cache-fallback", user_id=1, chat_id=1,
+        limit=1, offset_id=42,
+    )
+
+    result = await worker._run_cache_aware_export(job, None)
+
+    assert result == (1, [])
+    worker._export_with_id_cache.assert_not_awaited()
+    worker._fetch_all_messages.assert_awaited_once_with(job, None)
+
+
+def test_cgroup_memory_reader_uses_container_usage_and_limit(monkeypatch):
+    from pathlib import Path
+
+    values = {
+        Path("/sys/fs/cgroup/memory.current"): "524288000",
+        Path("/sys/fs/cgroup/memory.max"): "1073741824",
+    }
+
+    def fake_read_text(path, encoding=None):
+        if path not in values:
+            raise FileNotFoundError(path)
+        return values[path]
+
+    monkeypatch.setattr(Path, "read_text", fake_read_text)
+    assert ExportWorker._read_cgroup_memory() == (524288000, 1073741824)
+
+
+@pytest.mark.asyncio
+async def test_recovery_review_notifies_exhausted_safe_job_only():
+    worker = ExportWorker()
+    job = ExportRequest(
+        task_id="recovery-exhausted", user_id=42, user_chat_id=42, chat_id=100,
+    )
+    ambiguous_job = ExportRequest(
+        task_id="delivery-ambiguous", user_id=99, user_chat_id=99, chat_id=200,
+    )
+    records = [
+        json.dumps({"reason": "max_recovery_attempts_exceeded", "payload": job.model_dump_json()}),
+        json.dumps({"reason": "delivery_may_have_started", "payload": ambiguous_job.model_dump_json()}),
+    ]
+    redis = AsyncMock()
+    redis.lrange.return_value = records
+    redis.get.return_value = None
+    worker.queue_consumer = AsyncMock()
+    worker.queue_consumer.queue_name = "telegram_export"
+    worker.queue_consumer.redis_client = redis
+    worker.queue_consumer.mark_job_failed = AsyncMock(return_value=True)
+    worker.java_client = AsyncMock()
+
+    await worker._notify_recovery_review_failures()
+
+    worker.queue_consumer.mark_job_failed.assert_awaited_once()
+    assert worker.queue_consumer.mark_job_failed.await_args.args[0] == job.task_id
+    worker.java_client.notify_user_failure.assert_awaited_once()
+    assert worker.java_client.notify_user_failure.await_args.args[:2] == (42, job.task_id)
+    marker = f"recovery:review:notified:{job.task_id}"
+    assert redis.set.await_args_list == [
+        call(marker, "finalized", ex=30 * 24 * 60 * 60),
+        call(marker, "1", ex=30 * 24 * 60 * 60),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_session_invalid_worker_idles_without_polling_queue(monkeypatch):
+    worker = ExportWorker()
+    worker.session_invalid = True
+    worker.running = True
+    worker.initialize = AsyncMock(return_value=True)
+    worker.cleanup = AsyncMock()
+    worker.queue_consumer = AsyncMock()
+
+    async def stop_after_idle(delay):
+        assert delay == 30
+        worker.running = False
+
+    monkeypatch.setattr("main.asyncio.sleep", stop_after_idle)
+    await worker.run()
+
+    worker.queue_consumer.get_job.assert_not_awaited()
+    worker.cleanup.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_jsonl_iterator_exhaustion_invalid_payload_and_unlink_error(tmp_path, monkeypatch):
+    from pathlib import Path
+    from main import _JsonlMessageIterator
+
+    valid_path = tmp_path / "valid.jsonl"
+    message = ExportedMessage(id=11, date="2025-01-01T00:00:00", text="ok")
+    valid_path.write_text(message.model_dump_json() + "\n", encoding="utf-8")
+    iterator = _JsonlMessageIterator(valid_path)
+    assert iterator.__aiter__() is iterator
+    assert await iterator.__anext__() == message
+    with pytest.raises(StopAsyncIteration):
+        await iterator.__anext__()
+    assert not valid_path.exists()
+    await iterator.aclose()  # closed iterator is idempotent
+
+    invalid_path = tmp_path / "invalid.jsonl"
+    invalid_path.write_text("{broken\n", encoding="utf-8")
+    invalid = _JsonlMessageIterator(invalid_path)
+    with pytest.raises(Exception):
+        await invalid.__anext__()
+    assert not invalid_path.exists()
+
+    unlink_path = tmp_path / "unlink.jsonl"
+    unlink_path.write_text("", encoding="utf-8")
+    unlink = _JsonlMessageIterator(unlink_path)
+    original_unlink = Path.unlink
+
+    def fail_one_unlink(path, *args, **kwargs):
+        if path == unlink_path:
+            raise OSError("read-only spool")
+        return original_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_one_unlink)
+    await unlink.aclose()  # cleanup errors are logged and swallowed
+    assert unlink._closed is True
+    monkeypatch.setattr(Path, "unlink", original_unlink)
+    unlink_path.unlink()
+
+
+@pytest.mark.asyncio
+async def test_cgroup_memory_reader_falls_through_unlimited_and_invalid_cgroups(monkeypatch):
+    from pathlib import Path
+    from main import ExportWorker
+
+    values = {
+        Path("/sys/fs/cgroup/memory.current"): "100",
+        Path("/sys/fs/cgroup/memory.max"): "max",
+        Path("/sys/fs/cgroup/memory/memory.usage_in_bytes"): "100",
+        Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"): str(1 << 62),
+    }
+
+    def fake_read(path, encoding=None):
+        if path not in values:
+            raise OSError("missing cgroup file")
+        return values[path]
+
+    monkeypatch.setattr(Path, "read_text", fake_read)
+    assert ExportWorker._read_cgroup_memory() is None
+    values[Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")] = "2048"
+    assert ExportWorker._read_cgroup_memory() == (100, 2048)
+    values[Path("/sys/fs/cgroup/memory/memory.usage_in_bytes")] = "-1"
+    assert ExportWorker._read_cgroup_memory() is None
+
+
+def test_log_memory_usage_cgroup_host_fallback_and_psutil_error(caplog, monkeypatch):
+    import logging
+    import time
+
+    caplog.set_level(logging.INFO)
+    worker = ExportWorker()
+    worker._psutil_snapshot = (time.monotonic(), 40, 100, 2)
+    monkeypatch.setattr(worker, "_read_cgroup_memory", lambda: (50 * 1024**2, 100 * 1024**2))
+    worker.log_memory_usage("CGROUP")
+    assert "cgroup memory 50.0%" in caplog.text
+
+    monkeypatch.setattr(worker, "_read_cgroup_memory", lambda: None)
+    worker.log_memory_usage("HOST")
+    assert "Memory 40%" in caplog.text
+
+    worker._psutil_snapshot = None
+    monkeypatch.setattr("main.psutil.virtual_memory", lambda: (_ for _ in ()).throw(OSError("proc")))
+    worker.log_memory_usage("ERROR")
+    assert "Could not get resource stats" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_queue_message_reference_retries_and_fail_closed(monkeypatch):
+    worker = ExportWorker()
+    job = ExportRequest(task_id="queue-ref", user_id=42, user_chat_id=42, chat_id=100)
+    assert await worker._get_queue_message_id(job) is None
+
+    redis = AsyncMock()
+    worker.control_redis = redis
+    redis.get.return_value = "999:7"
+    assert await worker._get_queue_message_id(job) is None
+    redis.get.return_value = "bad-format"
+    assert await worker._get_queue_message_id(job) is None
+
+    redis.get.side_effect = [RuntimeError("transient"), "42:73"]
+    with patch("main.asyncio.sleep", new=AsyncMock()) as sleep:
+        assert await worker._get_queue_message_id(job) == 73
+    sleep.assert_awaited_once_with(0.1)
+
+    redis.get.side_effect = RuntimeError("offline")
+    with patch("main.asyncio.sleep", new=AsyncMock()) as sleep:
+        assert await worker._get_queue_message_id(job) is None
+    assert redis.get.await_count >= 10
+    assert sleep.await_count == 9
+
+
+@pytest.mark.asyncio
+async def test_persist_tracker_message_guards_and_swallows_pipeline_error():
+    worker = ExportWorker()
+    await worker._persist_tracker_message(
+        ExportRequest(task_id="no-redis", user_id=1, chat_id=1), MagicMock(message_id=3)
+    )
+
+    worker.control_redis = AsyncMock()
+    pipe = MagicMock()
+    pipe.execute = AsyncMock(side_effect=RuntimeError("offline"))
+    worker.control_redis.pipeline = MagicMock(return_value=pipe)
+    job = ExportRequest(task_id="persist-fail", user_id=1, user_chat_id=2, chat_id=3)
+    await worker._persist_tracker_message(job, MagicMock(message_id=123))
+    worker.control_redis.pipeline.return_value.execute.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_setup_processing_renews_user_lease_and_finalizes_cancellation():
+    worker = ExportWorker()
+    worker.queue_consumer = AsyncMock()
+    worker.set_active_processing_job = AsyncMock()
+    worker.heartbeat = AsyncMock()
+    worker.is_cancelled = AsyncMock(return_value=False)
+    job = ExportRequest(task_id="lease-user", user_id=42, chat_id=100)
+    assert await worker._setup_processing(job) is False
+    worker.set_active_processing_job.assert_awaited_once_with(job.task_id)
+    worker.heartbeat.assert_awaited_once_with(job.task_id, stage="start")
+
+    worker.is_cancelled = AsyncMock(return_value=True)
+    worker._finalize_cancelled_job = AsyncMock(return_value=True)
+    assert await worker._setup_processing(job) is True
+    worker._finalize_cancelled_job.assert_awaited_once_with(job)
+
+
+@pytest.mark.asyncio
+async def test_verify_normalizes_caches_type_and_resolves_topic():
+    worker = ExportWorker()
+    worker.telegram_client = AsyncMock()
+    worker.telegram_client.verify_and_get_info.return_value = (
+        True, {"id": -100123, "title": "Group", "type": "supergroup", "username": "public"}, None
+    )
+    worker.telegram_client.get_topic_name.return_value = "Announcements"
+    worker.control_redis = AsyncMock()
+    pipe = MagicMock()
+    pipe.execute = AsyncMock(return_value=[])
+    worker.control_redis.pipeline = MagicMock(return_value=pipe)
+    job = ExportRequest(task_id="topic-cache", user_id=1, chat_id="@public", topic_id=9)
+
+    ok, normalized, info, topic_name = await worker._verify_and_normalize_chat(job)
+
+    assert ok is True
+    assert normalized.chat_id == -100123
+    assert info["title"] == "Group"
+    assert topic_name == "Announcements"
+    assert any("canonical:-100123:type" in str(call.args) for call in pipe.set.call_args_list)
+
+
+@pytest.mark.asyncio
+async def test_covers_history_fast_paths_and_error_fallback():
+    worker = ExportWorker()
+    job = ExportRequest(task_id="history", user_id=1, chat_id=100)
+    assert await worker._covers_history(job) is True
+
+    worker.telegram_client = AsyncMock()
+    worker.telegram_client.no_history_outside.return_value = True
+    date_job = ExportRequest(
+        task_id="history-date", user_id=1, chat_id=100,
+        from_date="2025-01-01", to_date="2025-01-02",
+    )
+    assert await worker._covers_history(date_job) is True
+    sub_job = date_job.model_copy(update={"source": "subscription"})
+    assert await worker._covers_history(sub_job) is False
+
+    worker.telegram_client.no_history_outside.side_effect = RuntimeError("RPC failed")
+    assert await worker._covers_history(date_job) is False
+
+
+@pytest.mark.asyncio
+async def test_commit_and_journal_failure_paths_are_best_effort():
+    worker = ExportWorker()
+    job = ExportRequest(task_id="commit-fail", user_id=1, chat_id=2)
+    worker._delivery_journal = MagicMock()
+    worker._delivery_journal.store.side_effect = OSError("disk full")
+    receipt = worker._remember_confirmed_delivery(job, 4, 99)
+    assert receipt["messages_count"] == 4
+    assert job.task_id in worker._pending_deliveries
+
+    worker.queue_consumer = AsyncMock()
+    worker.queue_consumer.mark_job_completed.side_effect = RuntimeError("redis down")
+    assert await worker._commit_confirmed_delivery(job, receipt) is False
+    assert job.task_id in worker._pending_deliveries
+
+
+@pytest.mark.asyncio
+async def test_recovery_review_scan_skips_invalid_ambiguous_and_already_notified_records():
+    worker = ExportWorker()
+    worker._review_scan_offset = 0
+    job = ExportRequest(task_id="review-done", user_id=42, user_chat_id=42, chat_id=100)
+    records = [
+        "not-json",
+        json.dumps({"reason": "delivery_may_have_started", "payload": job.model_dump_json()}),
+        json.dumps({"reason": "max_recovery_attempts_exceeded", "payload": job.model_dump_json()}),
+    ]
+    redis = AsyncMock()
+    redis.lrange.return_value = records
+    redis.get.return_value = "1"
+    worker.queue_consumer = AsyncMock()
+    worker.queue_consumer.queue_name = "telegram_export"
+    worker.queue_consumer.redis_client = redis
+    worker.java_client = AsyncMock()
+
+    await worker._notify_recovery_review_failures()
+
+    assert worker._review_scan_offset == 0
+    redis.get.assert_awaited_once_with(f"recovery:review:notified:{job.task_id}")
+    worker.queue_consumer.mark_job_failed.assert_not_awaited()
+    worker.java_client.notify_user_failure.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_recovery_review_scan_notifies_without_chat_and_advances_offset():
+    worker = ExportWorker()
+    worker._review_scan_offset = 0
+    job = ExportRequest(task_id="review-no-chat", user_id=42, chat_id=100)
+    payload = json.dumps({
+        "reason": "max_recovery_attempts_exceeded", "payload": job.model_dump_json(),
+    })
+    redis = AsyncMock()
+    redis.lrange.return_value = [payload] * 100
+    redis.get.side_effect = [None] + ["1"] * 99
+    worker.queue_consumer = AsyncMock()
+    worker.queue_consumer.queue_name = "telegram_export"
+    worker.queue_consumer.redis_client = redis
+    worker._cleanup_job = AsyncMock()
+    worker.java_client = AsyncMock()
+
+    await worker._notify_recovery_review_failures()
+
+    assert worker._review_scan_offset == 100
+    worker.queue_consumer.mark_job_failed.assert_awaited_once()
+    worker._cleanup_job.assert_awaited_once_with(job)
+    worker.java_client.notify_user_failure.assert_not_awaited()
+    assert redis.set.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_recovery_review_scan_redis_failure_returns_and_loop_sleeps(monkeypatch):
+    worker = ExportWorker()
+    worker.running = True
+    worker.queue_consumer = AsyncMock()
+    worker.queue_consumer.queue_name = "telegram_export"
+    worker.queue_consumer.redis_client.lrange.side_effect = RuntimeError("redis down")
+    worker.java_client = AsyncMock()
+    await worker._notify_recovery_review_failures()
+    worker.queue_consumer.redis_client.lrange.assert_awaited_once()
+
+    worker._notify_recovery_review_failures = AsyncMock(side_effect=lambda: setattr(worker, "running", False))
+
+    async def stop_after_sleep(seconds):
+        assert seconds == 60
+        worker.running = False
+
+    monkeypatch.setattr("main.asyncio.sleep", stop_after_sleep)
+    await worker._review_recovery_queue()
+    worker._notify_recovery_review_failures.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_liveness_and_waiting_lease_background_loops(tmp_path, monkeypatch):
+    worker = ExportWorker()
+    marker = tmp_path / "liveness"
+    worker._LIVENESS_FILE = marker
+    worker.running = True
+    worker.session_invalid = False
+
+    async def stop_after_tick(seconds):
+        assert seconds == 10
+        worker.running = False
+
+    monkeypatch.setattr("main.asyncio.sleep", stop_after_tick)
+    await worker._publish_liveness()
+    assert marker.exists()
+
+    worker.running = True
+    worker.session_invalid = True
+    worker.control_redis = AsyncMock()
+    await worker._publish_liveness()
+    assert not marker.exists()
+    worker.control_redis.set.assert_awaited_once_with("worker:session_invalid", "1", ex=60)
+
+    worker.running = True
+    worker.queue_consumer = AsyncMock()
+    worker.queue_consumer.renew_waiting_export_leases.side_effect = RuntimeError("redis")
+
+    async def stop_lease_loop(seconds):
+        assert seconds == 60
+        worker.running = False
+
+    monkeypatch.setattr("main.asyncio.sleep", stop_lease_loop)
+    await worker._renew_waiting_leases()
+    worker.queue_consumer.renew_waiting_export_leases.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_process_job_deadline_distinguishes_early_timeout_delivery_cancel_and_failure(monkeypatch):
+    worker = ExportWorker()
+    job = ExportRequest(task_id="deadline", user_id=1, chat_id=2)
+    monkeypatch.setattr("main.settings.JOB_TIMEOUT", 0.001)
+
+    worker.process_job = AsyncMock(side_effect=TimeoutError("rpc timeout"))
+    with pytest.raises(TimeoutError, match="rpc timeout"):
+        await worker._process_job_with_deadline(job)
+    assert worker._executing_job is None
+
+    async def exceed_deadline(_job):
+        await asyncio.sleep(0.01)
+
+    worker.process_job = exceed_deadline
+    worker.control_redis = AsyncMock()
+    worker.control_redis.exists.return_value = 1
+    worker.is_cancelled = AsyncMock(return_value=False)
+    worker._handle_unexpected_error = AsyncMock()
+    await worker._process_job_with_deadline(job)
+    worker._handle_unexpected_error.assert_not_awaited()
+
+    worker.control_redis.exists.return_value = 0
+    worker.is_cancelled = AsyncMock(return_value=True)
+    worker._finalize_cancelled_job = AsyncMock()
+    await worker._process_job_with_deadline(job)
+    worker._finalize_cancelled_job.assert_awaited_once_with(job)
+
+    worker.is_cancelled = AsyncMock(return_value=False)
+    await worker._process_job_with_deadline(job)
+    worker._handle_unexpected_error.assert_awaited_once()
+    assert worker._executing_job is None
+
+
+def test_message_count_timeout_budget_is_bounded_and_never_shortens_base():
+    assert ExportWorker._timeout_for_message_count(1800, None) == 1800
+    assert ExportWorker._timeout_for_message_count(1800, 0) == 1800
+    assert ExportWorker._timeout_for_message_count(1800, 100_000) == 2600
+    assert ExportWorker._timeout_for_message_count(1800, 10_000_000) == 6 * 60 * 60
+
+    worker = ExportWorker()
+    worker._job_timeout_state = {
+        "task_id": "budget", "started": 100.0, "base_timeout": 1800.0,
+        "deadline": 1900.0, "idle_pause_until": 100.0,
+    }
+    worker._apply_known_message_count(100_000)
+    assert worker._job_timeout_state["deadline"] == 2700.0
+
+
+@pytest.mark.asyncio
+async def test_job_watchdog_excludes_known_floodwait_from_idle_budget_but_not_absolute(monkeypatch):
+    worker = ExportWorker()
+    clock = [100.0]
+    monkeypatch.setattr("main.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr(worker, "_JOB_IDLE_TIMEOUT_SECONDS", 3.0)
+    monkeypatch.setattr(worker, "_JOB_WATCHDOG_POLL_SECONDS", 1.0)
+
+    async def advance(seconds):
+        clock[0] += seconds
+
+    monkeypatch.setattr("main.asyncio.sleep", advance)
+    worker._job_timeout_state = {
+        "task_id": "flood", "idle_pause_until": 100.0, "started": 100.0,
+        "base_timeout": 20.0, "deadline": 120.0,
+    }
+    await worker._floodwait_callback("flood", None)(5)
+    assert worker._job_timeout_state["idle_pause_until"] == 105.0
+    state = {
+        "stage": "fetch",
+        "deadline": 120.0,
+        "last_progress": 100.0,
+        "idle_anchor": 100.0,
+        "idle_last_check": 100.0,
+        "idle_elapsed": 0.0,
+        "idle_pause_until": 105.0,
+        "timeout_reason": None,
+    }
+    with pytest.raises(TimeoutError, match="no progress"):
+        await worker._job_timeout_watchdog(state)
+    assert clock[0] == 108.0
+    assert state["timeout_reason"] == "idle"
+
+    clock[0] = 100.0
+    state.update(deadline=103.0, idle_last_check=100.0, idle_elapsed=0.0,
+                 idle_pause_until=110.0, timeout_reason=None)
+    with pytest.raises(TimeoutError, match="absolute"):
+        await worker._job_timeout_watchdog(state)
+    assert state["timeout_reason"] == "absolute"
+
+
+@pytest.mark.asyncio
+async def test_job_watchdog_allows_forty_minutes_of_real_progress(monkeypatch):
+    worker = ExportWorker()
+    clock = [100.0]
+    monkeypatch.setattr("main.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("main.TelegramClient._global_flood_until", 0)
+    state = {
+        "task_id": "large", "stage": "fetch",
+        "started": 100.0, "base_timeout": 1800.0, "deadline": 1900.0,
+        "last_progress": 100.0, "idle_anchor": 100.0, "idle_last_check": 100.0,
+        "idle_elapsed": 0.0, "idle_pause_until": 100.0, "timeout_reason": None,
+    }
+    worker._job_timeout_state = state
+    worker._apply_known_message_count(100_000)
+
+    async def advance(_seconds):
+        clock[0] += 60
+        worker._mark_job_progress("large", "fetch")
+        if clock[0] >= 2500:
+            raise asyncio.CancelledError()
+
+    monkeypatch.setattr("main.asyncio.sleep", advance)
+    with pytest.raises(asyncio.CancelledError):
+        await worker._job_timeout_watchdog(state)
+    assert clock[0] == 2500
+    assert state["timeout_reason"] is None
+
+
+@pytest.mark.asyncio
+async def test_job_watchdog_does_not_pause_delivery_for_unrelated_telegram_cooldown(monkeypatch):
+    worker = ExportWorker()
+    clock = [100.0]
+    monkeypatch.setattr("main.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("main.TelegramClient._global_flood_until", 130.0)
+    monkeypatch.setattr(worker, "_JOB_IDLE_TIMEOUT_SECONDS", 3.0)
+    state = {
+        "task_id": "job", "stage": "send", "deadline": 200.0,
+        "last_progress": 100.0, "idle_anchor": 100.0, "idle_last_check": 100.0,
+        "idle_elapsed": 0.0, "idle_pause_until": 100.0, "timeout_reason": None,
+    }
+
+    async def advance(seconds):
+        clock[0] += seconds
+
+    monkeypatch.setattr("main.asyncio.sleep", advance)
+    with pytest.raises(TimeoutError, match="no progress"):
+        await worker._job_timeout_watchdog(state)
+    assert clock[0] == 103.0
+    assert state["timeout_reason"] == "idle"
+
+
+@pytest.mark.asyncio
+async def test_deadline_wrapper_cleans_up_processing_when_worker_is_stopped():
+    worker = ExportWorker()
+    job = ExportRequest(task_id="shutdown", user_id=1, chat_id=2)
+    entered, finished = asyncio.Event(), asyncio.Event()
+
+    async def process(_job):
+        entered.set()
+        try:
+            await asyncio.Future()
+        finally:
+            finished.set()
+
+    worker.process_job = process
+    task = asyncio.create_task(worker._process_job_with_deadline(job))
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert finished.is_set()
+    assert worker._executing_job is None
+    assert worker._job_timeout_state is None
+
+
+@pytest.mark.asyncio
+async def test_job_refetch_budget_spans_history_windows_and_resets_for_next_job():
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from pyrogram_client import TelegramClient
+
+    worker = ExportWorker()
+    telegram = TelegramClient.__new__(TelegramClient)
+    telegram.is_connected = True
+    telegram._MAX_HISTORY_REFETCH_BATCHES = 1
+    original = SimpleNamespace(id=7, date=datetime(2025, 1, 1, tzinfo=timezone.utc))
+    repaired = SimpleNamespace(id=7, empty=False, chat=SimpleNamespace(id=42))
+
+    async def stream(**_kwargs):
+        yield original
+
+    async def convert(message):
+        if message is original:
+            raise ValueError("unparseable fixture")
+        return ExportedMessage(id=7, date="2025-01-01", text="repaired")
+
+    telegram.client = SimpleNamespace(get_chat_history=stream, get_messages=AsyncMock(return_value=[repaired]))
+    telegram._convert_message = convert
+
+    async def process(_job):
+        first = [message async for message in telegram.get_chat_history(42, require_complete=True)]
+        assert [message.text for message in first] == ["repaired"]
+        with pytest.raises(ValueError, match="unparseable fixture"):
+            _ = [message async for message in telegram.get_chat_history(42, require_complete=True)]
+
+    worker.process_job = process
+    for task in ("first", "second"):
+        await worker._process_job_with_deadline(ExportRequest(task_id=task, user_id=1, chat_id=42))
+
+    assert telegram.client.get_messages.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_initialize_refuses_staging_recovery_with_pending_delivery(tmp_path, monkeypatch):
+    worker = ExportWorker()
+    monkeypatch.setattr("main.settings.CACHE_DB_PATH", str(tmp_path / "messages.db"))
+    journal = MagicMock()
+    journal.pending.return_value = {"needs-finalization": {}}
+    worker._resume_confirmed_deliveries = AsyncMock()
+    worker.cleanup = AsyncMock()
+    queue = AsyncMock()
+    queue.connect = AsyncMock(return_value=True)
+
+    with patch("main.create_queue_consumer", new=AsyncMock(return_value=queue)), \
+         patch("main.aioredis.Redis", return_value=AsyncMock()), \
+         patch("main.DeliveryJournal", return_value=journal):
+        result = await worker.initialize()
+
+    assert result is False
+    queue.recover_staging_jobs.assert_not_awaited()
+    worker.cleanup.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_cleanup_logs_cancel_retry_task_failure():
+    worker = ExportWorker()
+
+    async def fail_task():
+        raise RuntimeError("retry loop failed")
+
+    worker._cancel_finalization_retry_task = asyncio.create_task(fail_task())
+    await asyncio.sleep(0)
+    await worker.cleanup()
+    assert worker._cancel_finalization_retry_task is None
+
+
+def _wire_fallback_worker(worker, tmp_path, monkeypatch):
+    monkeypatch.setattr("main.settings.EXPORT_TEMP_DIR", str(tmp_path))
+    monkeypatch.setattr("main.settings.EXPORT_MIN_FREE_DISK_MB", 1)
+    worker.message_cache = MagicMock(enabled=False)
+    worker._create_tracker = AsyncMock(return_value=None)
+    worker._bail_if_cancelled_after_counting = AsyncMock(return_value=False)
+    worker._await_count_with_cancellation = AsyncMock(return_value=1)
+    worker.is_cancelled = AsyncMock(return_value=False)
+    worker.telegram_client = MagicMock()
+
+
+@pytest.mark.asyncio
+async def test_fallback_spool_disk_reserve_cancellation_and_async_cancel_cleanup(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    job = ExportRequest(task_id="spool-guards", user_id=1, chat_id=2, limit=1)
+    worker = ExportWorker()
+    _wire_fallback_worker(worker, tmp_path, monkeypatch)
+    monkeypatch.setattr("main.shutil.disk_usage", lambda _path: SimpleNamespace(free=0))
+    with pytest.raises(OSError, match="Not enough disk space"):
+        await worker._fetch_all_messages(job)
+    assert list(tmp_path.iterdir()) == []
+
+    monkeypatch.setattr("main.shutil.disk_usage", MagicMock(side_effect=[
+        SimpleNamespace(free=2 * 1024**2), SimpleNamespace(free=0),
+    ]))
+    worker._CACHE_BATCH_SIZE = 1
+    async def one_message(**kwargs):
+        yield ExportedMessage(id=1, date="2025-01-01T00:00:00", text="x")
+    worker.telegram_client.get_chat_history = one_message
+    with pytest.raises(OSError, match="reached the disk reserve"):
+        await worker._fetch_all_messages(job)
+    assert list(tmp_path.iterdir()) == []
+
+    monkeypatch.setattr("main.shutil.disk_usage", lambda _path: SimpleNamespace(free=2 * 1024**2))
+    worker.is_cancelled = AsyncMock(return_value=True)
+    assert await worker._fetch_all_messages(job) is None
+    assert list(tmp_path.iterdir()) == []
+
+    worker.is_cancelled = AsyncMock(return_value=False)
+    async def cancelled_history(**kwargs):
+        raise asyncio.CancelledError()
+        yield  # pragma: no cover
+    worker.telegram_client.get_chat_history = cancelled_history
+    with pytest.raises(asyncio.CancelledError):
+        await worker._fetch_all_messages(job)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_fallback_cache_batch_cancel_and_tracker_finalize_error_cleanup(tmp_path, monkeypatch):
+    worker = ExportWorker()
+    _wire_fallback_worker(worker, tmp_path, monkeypatch)
+    worker.message_cache = MagicMock(enabled=True)
+    worker.message_cache.store_messages = AsyncMock()
+    worker._CACHE_BATCH_SIZE = 1
+    worker.is_cancelled = AsyncMock(return_value=True)
+
+    async def one_message(**kwargs):
+        yield ExportedMessage(id=1, date="2025-01-01T00:00:00", text="x")
+
+    worker.telegram_client.get_chat_history = one_message
+    job = ExportRequest(task_id="cache-batch-cancel", user_id=1, chat_id=2)
+    assert await worker._fetch_all_messages(job) is None
+    worker.message_cache.store_messages.assert_awaited_once()
+
+    worker = ExportWorker()
+    _wire_fallback_worker(worker, tmp_path, monkeypatch)
+    worker.telegram_client.get_chat_history = one_message
+    tracker = AsyncMock()
+    tracker.finalize.side_effect = RuntimeError("tracker failure")
+    worker._create_tracker = AsyncMock(return_value=tracker)
+    job = ExportRequest(task_id="tracker-cleanup", user_id=1, user_chat_id=1, chat_id=2, limit=1)
+    with pytest.raises(RuntimeError, match="tracker failure"):
+        await worker._fetch_all_messages(job)
+    assert list(tmp_path.iterdir()) == []
+
+
+def _wire_id_cache_worker(worker):
+    worker.message_cache = AsyncMock()
+    worker.message_cache.enabled = True
+    worker.message_cache.get_cached_ranges.return_value = [(1, 5)]
+    worker.message_cache.get_coverage_ranges.return_value = [(1, 5)]
+    worker.message_cache.count_messages.return_value = 5
+    worker.message_cache.get_missing_ranges.return_value = []
+    worker._create_tracker = AsyncMock(return_value=None)
+    worker._bail_if_cancelled_after_counting = AsyncMock(return_value=False)
+    worker._await_count_with_cancellation = AsyncMock(return_value=5)
+    worker.telegram_client = AsyncMock()
+    worker._run_batch_loop = AsyncMock(return_value=None)
+    worker.is_cancelled = AsyncMock(return_value=False)
+
+
+@pytest.mark.asyncio
+async def test_id_cache_partial_and_cancellation_branches():
+    job = ExportRequest(task_id="id-cache-cancel", user_id=1, chat_id=100)
+    worker = ExportWorker()
+    _wire_id_cache_worker(worker)
+    assert await worker._export_with_id_cache(job) is None  # step 1 returns None
+
+    worker = ExportWorker()
+    _wire_id_cache_worker(worker)
+    worker._run_batch_loop.side_effect = [6, None]
+    worker.message_cache.get_missing_ranges.return_value = [(2, 3)]
+    assert await worker._export_with_id_cache(job) is None  # gap fetch returns None
+
+    worker = ExportWorker()
+    _wire_id_cache_worker(worker)
+    worker._run_batch_loop.side_effect = [5, None]
+    worker.message_cache.get_coverage_ranges.side_effect = [[(2, 5)], [(2, 5)]]
+    assert await worker._export_with_id_cache(job) is None  # older fetch returns None
+
+    worker = ExportWorker()
+    _wire_id_cache_worker(worker)
+    worker._run_batch_loop.side_effect = ExportCancelled()
+    with pytest.raises(ExportCancelled):
+        await worker._export_with_id_cache(job)
+
+    worker = ExportWorker()
+    _wire_id_cache_worker(worker)
+    worker._run_batch_loop.return_value = 5
+    worker.is_cancelled = AsyncMock(return_value=True)
+    assert await worker._export_with_id_cache(job) is None  # final cancellation gate
+
+
+@pytest.mark.asyncio
+async def test_date_cache_gap_cancel_and_final_cancel_paths():
+    job = ExportRequest(
+        task_id="date-cache-cancel", user_id=1, chat_id=100,
+        from_date="2025-01-01", to_date="2025-01-02",
+    )
+
+    def make_worker():
+        worker = ExportWorker()
+        worker.message_cache = AsyncMock()
+        worker.message_cache.get_missing_date_ranges.return_value = [("2025-01-01", "2025-01-02")]
+        worker.message_cache.count_messages_by_date.return_value = 2
+        worker._create_tracker = AsyncMock(return_value=None)
+        worker._bail_if_cancelled_after_counting = AsyncMock(return_value=False)
+        worker._await_count_with_cancellation = AsyncMock(return_value=2)
+        worker._run_batch_loop = AsyncMock(return_value=None)
+        worker.is_cancelled = AsyncMock(return_value=False)
+        worker.telegram_client = AsyncMock()
+        return worker
+
+    worker = make_worker()
+    assert await worker._export_with_date_cache(job) is None  # gap fetch returns None
+
+    worker = make_worker()
+    worker._run_batch_loop.return_value = 3
+    worker.is_cancelled = AsyncMock(side_effect=[True])
+    assert await worker._export_with_date_cache(job) is None  # cancellation after gap fetch
+
+    worker = make_worker()
+    worker._run_batch_loop.return_value = 3
+    worker.is_cancelled = AsyncMock(side_effect=[False, True])
+    assert await worker._export_with_date_cache(job) is None  # cancellation before finalize
+
 class TestExportWorkerJobProcessing:
 
     @pytest.fixture
@@ -519,7 +1383,13 @@ class TestExportWorkerJobProcessing:
         worker.telegram_client.get_chat_history = mock_history
 
         # Mock Java client
-        worker.java_client.send_response = AsyncMock(return_value=True)
+        sent_messages = []
+
+        async def consume_payload(payload):
+            sent_messages.extend([message async for message in payload.messages])
+            return True
+
+        worker.java_client.send_response = AsyncMock(side_effect=consume_payload)
         worker.queue_consumer.mark_job_processing = AsyncMock()
         worker.queue_consumer.mark_job_completed = AsyncMock()
 
@@ -531,7 +1401,7 @@ class TestExportWorkerJobProcessing:
         payload = worker.java_client.send_response.call_args[0][0]
         assert payload.task_id == "test_task_123"
         assert payload.status == "completed"
-        assert len(payload.messages) == 2
+        assert len(sent_messages) == 2
 
     @pytest.mark.asyncio
     async def test_process_job_rejects_non_public_group_before_history(self, worker):
@@ -2092,11 +2962,8 @@ class TestHeartbeat:
             "worker:heartbeat:task_abc"
         )
 
-    async def test_cancel_checker_emits_heartbeat_as_side_effect(self):
-        """Главный инвариант: cancel-poll и heartbeat ходят парой.
-        Pyrogram-слой зовёт is_cancelled_fn каждые 200 сообщений и каждую
-        секунду в FloodWait → автоматически получаем heartbeat на той же
-        частоте без отдельного таймера."""
+    async def test_cancel_checker_renews_leases_without_faking_progress(self):
+        """Cancel polling keeps ownership alive without reporting work progress."""
         worker = ExportWorker()
         worker.control_redis = AsyncMock()
         worker.control_redis.get = AsyncMock(return_value=None)  # не отменено
@@ -2105,18 +2972,16 @@ class TestHeartbeat:
         result = await check()
 
         assert result is False
-        # heartbeat SET вызван
         set_calls = worker.control_redis.set.call_args_list
-        assert any(
-            call_args[0][0] == "worker:heartbeat:task_abc"
-            for call_args in set_calls
-        ), "cancel-poll должен эмитить heartbeat как side-effect"
+        assert not any(c.args[0] == "worker:heartbeat:task_abc" for c in set_calls)
+        # Processing and queue leases are renewed.
+        assert any(c.args[0] == "job:processing:task_abc" for c in set_calls)
+        assert any(c.args[0] == "queue_msg:task_abc" for c in worker.control_redis.expire.call_args_list)
         # cancel-get тоже вызван
         worker.control_redis.get.assert_called_once_with("cancel_export:task_abc")
 
-    async def test_cancel_checker_heartbeat_failure_does_not_break_cancel(self):
-        """Если heartbeat сломался — cancel всё равно должен работать.
-        Это критично: отмена важнее мониторинга."""
+    async def test_cancel_checker_lease_failure_does_not_break_cancel(self):
+        """Lease observability failures must not block cancellation."""
         worker = ExportWorker()
         worker.control_redis = AsyncMock()
         worker.control_redis.set = AsyncMock(side_effect=ConnectionError("down"))
@@ -2125,7 +2990,25 @@ class TestHeartbeat:
         check = worker._make_cancel_checker("task_abc")
         result = await check()
 
-        assert result is True, "cancel должен работать даже если heartbeat упал"
+        assert result is True
+        worker.control_redis.get.assert_called_once_with("cancel_export:task_abc")
+
+    async def test_cancel_checker_does_not_emit_heartbeat_as_side_effect(self):
+        """An idle wait must not look like useful work to liveness observers."""
+        worker = ExportWorker()
+        worker.control_redis = AsyncMock()
+        worker.control_redis.get = AsyncMock(return_value=None)
+
+        check = worker._make_cancel_checker("task_abc")
+        result = await check()
+
+        assert result is False
+        set_calls = worker.control_redis.set.call_args_list
+        assert not any(
+            call_args.args[0] == "worker:heartbeat:task_abc"
+            for call_args in set_calls
+        )
+        worker.control_redis.get.assert_called_once_with("cancel_export:task_abc")
 
     async def test_cleanup_job_clears_heartbeat(self):
         """После завершения job — убираем heartbeat, чтобы observer видел
@@ -2211,3 +3094,192 @@ class TestPublicChatWorkerBoundary:
         assert ok and topic_name == "Public topic"
         assert normalized.model_dump() == job.model_dump() | {"chat_id": -1001234567890}
         worker.telegram_client.get_topic_name.assert_awaited_once_with(-1001234567890, 42)
+
+
+@pytest.mark.asyncio
+async def test_invalid_startup_session_is_marked_unavailable_without_exiting(tmp_path, monkeypatch):
+    from pyrogram_client import InvalidTelegramSession
+
+    worker = ExportWorker()
+    worker._alert_admin_session_invalid = AsyncMock()
+    queue = AsyncMock()
+    queue.recover_staging_jobs.return_value = 0
+    control = AsyncMock()
+    monkeypatch.setattr("main.settings.CACHE_DB_PATH", str(tmp_path / "cache.db"))
+    monkeypatch.setattr("main.create_queue_consumer", AsyncMock(return_value=queue))
+    monkeypatch.setattr("main.aioredis.Redis", lambda **kwargs: control)
+    monkeypatch.setattr("main.create_telegram_client", AsyncMock(
+        side_effect=InvalidTelegramSession("fixture revoked authorization")
+    ))
+
+    assert await worker.initialize() is True
+    assert worker.session_invalid
+    assert worker.java_client is None
+    control.set.assert_awaited_once_with("worker:session_invalid", "1", ex=60)
+    worker._alert_admin_session_invalid.assert_awaited_once()
+
+
+def _queue_position_job(task_id):
+    return ExportRequest(task_id=task_id, user_id=42, user_chat_id=123, chat_id=100)
+
+
+def _queue_position_worker(pending):
+    worker = ExportWorker()
+    worker.control_redis = AsyncMock()
+    worker.control_redis.get.return_value = "123:77"
+    worker.java_client = AsyncMock()
+    worker.queue_consumer = AsyncMock()
+    worker.queue_consumer.get_pending_jobs.return_value = {
+        "jobs": pending, "total_count": len(pending),
+    }
+    worker.queue_consumer.is_job_cancelled.return_value = False
+    worker.is_cancelled = AsyncMock(return_value=False)
+    return worker
+
+
+@pytest.mark.parametrize("position,bucket", [
+    (1, "1"), (2, "2-5"), (5, "2-5"), (6, "6-10"),
+    (10, "6-10"), (11, "11-20"), (20, "11-20"),
+    (21, "21-50"), (50, "21-50"), (51, "51+"),
+])
+def test_queue_position_bucket_boundaries(position, bucket):
+    assert ExportWorker._queue_position_bucket(position) == bucket
+
+
+@pytest.mark.asyncio
+async def test_queue_position_snapshots_cap_updates_to_three_per_claim():
+    pending = [_queue_position_job(f"queued-{i}") for i in range(100)]
+    worker = _queue_position_worker(pending)
+    delivered = []
+
+    async def record(job, position, total, position_bucket=None):
+        delivered.append((job.task_id, position, position_bucket))
+
+    worker._notify_queue_position = record
+    for i in range(10):
+        await worker._update_all_queue_positions(_queue_position_job(f"active-{i}"))
+
+    assert len(delivered) <= 30
+    assert len(delivered) == 30
+    assert all(bucket is None for _, position, bucket in delivered if position == 0)
+    assert all(bucket is not None for _, position, bucket in delivered if position > 0)
+
+
+@pytest.mark.asyncio
+async def test_queue_position_updater_coalesces_to_latest_claim():
+    pending = [_queue_position_job(f"queued-{i}") for i in range(10)]
+    worker = _queue_position_worker(pending)
+    first_update = asyncio.Event()
+    release_first = asyncio.Event()
+    delivered = []
+
+    async def block_first(job, position, total, position_bucket=None):
+        delivered.append((job.task_id, position, position_bucket))
+        if len(delivered) == 1:
+            first_update.set()
+            await release_first.wait()
+
+    worker._notify_queue_position = block_first
+    update_task = asyncio.create_task(worker._update_all_queue_positions(_queue_position_job("active-1")))
+    await first_update.wait()
+    worker._queue_position_latest_job = _queue_position_job("active-latest")
+    release_first.set()
+    await update_task
+
+    assert worker.queue_consumer.get_pending_jobs.await_count == 2
+    assert any(task_id == "active-latest" and position == 0 for task_id, position, _ in delivered)
+    assert len(delivered) == 6
+
+
+@pytest.mark.asyncio
+async def test_queue_position_requests_are_spaced_and_same_task_is_cooled_down():
+    worker = _queue_position_worker([])
+    sent_at = []
+
+    async def record(*args, **kwargs):
+        sent_at.append(time.monotonic())
+
+    worker.java_client.update_queue_position.side_effect = record
+    first = _queue_position_job("rate-1")
+    second = _queue_position_job("rate-2")
+    third = _queue_position_job("rate-3")
+    await worker._notify_queue_position(first, 0, 3)
+    await worker._notify_queue_position(first, 0, 3)
+    await worker._notify_queue_position(second, 1, 3, "1")
+    await worker._notify_queue_position(third, 2, 3, "2-5")
+
+    assert len(sent_at) == 3
+    assert all(later - earlier >= 0.2 for earlier, later in zip(sent_at, sent_at[1:]))
+    assert sent_at[-1] - sent_at[0] >= 0.4
+
+
+@pytest.mark.asyncio
+async def test_queue_update_skips_unchanged_bucket_and_bounds_tracked_tasks(monkeypatch):
+    worker = _queue_position_worker([])
+    worker._QUEUE_POSITION_MAX_TRACKED_TASKS = 1
+    now = [1000.0]
+    monkeypatch.setattr("main.time.monotonic", lambda: now[0])
+    first = _queue_position_job("first")
+    next_job = _queue_position_job("next")
+
+    await worker._notify_queue_position(first, 5, 50, "2-5")
+    now[0] += 65
+    await worker._notify_queue_position(first, 3, 45, "2-5")
+    assert worker.java_client.update_queue_position.await_count == 1
+
+    await worker._notify_queue_position(first, 1, 45, "1")
+    now[0] += 1
+    await worker._notify_queue_position(next_job, 2, 45, "2-5")
+
+    assert worker.java_client.update_queue_position.await_count == 3
+    assert dict(worker._queue_position_last_bucket) == {"next": "2-5"}
+    assert list(worker._queue_position_last_update) == ["next"]
+
+
+@pytest.mark.asyncio
+async def test_queue_position_cooldown_does_not_hide_job_start():
+    worker = _queue_position_worker([])
+    job = _queue_position_job("started-after-position")
+
+    await worker._notify_queue_position(job, 1, 3, "1")
+    await worker._notify_queue_position(job, 0, 3)
+    await worker._notify_queue_position(job, 0, 3)
+
+    assert [entry.args[2] for entry in worker.java_client.update_queue_position.await_args_list] == [1, 0]
+
+
+@pytest.mark.asyncio
+async def test_recovery_review_retries_unaccepted_notice_without_finalizing_twice():
+    worker = ExportWorker()
+    job = ExportRequest(task_id="review-retry-notice", user_id=42, user_chat_id=42, chat_id=100)
+    record = json.dumps({
+        "reason": "max_recovery_attempts_exceeded", "payload": job.model_dump_json(),
+    })
+    marker = f"recovery:review:notified:{job.task_id}"
+    state = {}
+
+    async def set_state(key, value, **_kwargs):
+        state[key] = value
+        return True
+
+    redis = AsyncMock()
+    redis.lrange.return_value = [record]
+    redis.get.side_effect = state.get
+    redis.set.side_effect = set_state
+    worker.queue_consumer = AsyncMock()
+    worker.queue_consumer.queue_name = "telegram_export"
+    worker.queue_consumer.redis_client = redis
+    worker.queue_consumer.mark_job_failed.return_value = True
+    worker._cleanup_job = AsyncMock()
+    worker.java_client = AsyncMock()
+    worker.java_client.notify_user_failure.side_effect = [False, True]
+
+    await worker._notify_recovery_review_failures()
+    assert state.get(marker) != "1"
+    await worker._notify_recovery_review_failures()
+    await worker._notify_recovery_review_failures()
+
+    worker.queue_consumer.mark_job_failed.assert_awaited_once()
+    worker._cleanup_job.assert_awaited_once_with(job)
+    assert worker.java_client.notify_user_failure.await_count == 2
+    assert state[marker] == "1"

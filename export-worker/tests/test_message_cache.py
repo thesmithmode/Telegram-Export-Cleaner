@@ -1306,6 +1306,179 @@ class TestLRUTracking:
 class TestEviction:
 
     @pytest.mark.asyncio
+    async def test_idle_vacuum_drains_free_pages_in_bounded_batches(self, tmp_path):
+        cache = MessageCache(str(tmp_path / "incremental.db"))
+        await cache.initialize()
+        try:
+            await cache._db.execute("CREATE TABLE fixture_blob (data BLOB)")
+            await cache._db.execute("INSERT INTO fixture_blob VALUES (zeroblob(5000000))")
+            await cache._db.commit()
+            await cache._db.execute("DROP TABLE fixture_blob")
+            await cache._db.commit()
+            async with cache._db.execute("PRAGMA wal_checkpoint(PASSIVE)") as cursor:
+                await cursor.fetchone()
+            size_before = os.stat(cache.db_path).st_size
+
+            async with cache.protect_export(42, 0):
+                assert await cache.reclaim_idle_pages() == 0
+            await cache._db.execute("BEGIN IMMEDIATE")
+            try:
+                assert await cache.reclaim_idle_pages() == 0
+            finally:
+                await cache._db.rollback()
+
+            pages = await cache.reclaim_idle_pages()
+            assert 0 < pages <= 256
+            assert os.stat(cache.db_path).st_size < size_before
+            assert await cache.reclaim_idle_pages() > 0
+            for _ in range(20):
+                if await cache.reclaim_idle_pages() == 0:
+                    break
+            async with cache._db.execute("PRAGMA freelist_count") as cursor:
+                assert await cursor.fetchone() == (0,)
+        finally:
+            await cache.close()
+
+    @pytest.mark.asyncio
+    async def test_idle_vacuum_does_not_convert_legacy_database(self, tmp_path):
+        db_path = str(tmp_path / "legacy.db")
+        async with aiosqlite.connect(db_path) as db:
+            await db.execute("PRAGMA auto_vacuum=NONE")
+            await db.execute("CREATE TABLE legacy_data (data BLOB)")
+            await db.commit()
+        cache = MessageCache(db_path)
+        assert await cache.reclaim_idle_pages() == 0
+        await cache.initialize()
+        try:
+            assert await cache.reclaim_idle_pages() == 0
+            async with cache._db.execute("PRAGMA auto_vacuum") as cur:
+                assert await cur.fetchone() == (0,)
+        finally:
+            await cache.close()
+
+    @pytest.mark.asyncio
+    async def test_policy_evicts_expired_topics_and_trims_oversized_topics(self, tmp_path):
+        cache = MessageCache(
+            db_path=str(tmp_path / "policy.db"), ttl_seconds=3600, max_messages_per_chat=1000,
+        )
+        await cache.initialize()
+        try:
+            now = time.time()
+            await cache.store_messages(43, _make_messages(range(1, 22)))
+            await cache.store_messages(44, _make_messages(range(1, 21)))
+            await cache._db.execute(
+                "INSERT INTO chat_meta(chat_id, topic_id, last_accessed, msg_count, size_bytes)"
+                " VALUES (?, 0, ?, ?, 1)",
+                (42, now - 7200, 1),
+            )
+            await cache._db.execute(
+                "UPDATE chat_meta SET last_accessed=? WHERE chat_id=43", (now,)
+            )
+            await cache._db.commit()
+            cache.max_messages_per_chat = 20
+            assert await cache.evict_if_needed() == 2
+            async with cache._db.execute("SELECT chat_id FROM chat_meta ORDER BY chat_id") as cursor:
+                assert await cursor.fetchall() == [(43,), (44,)]
+            async with cache._db.execute(
+                "SELECT msg_id FROM messages WHERE chat_id=43 ORDER BY msg_id"
+            ) as cursor:
+                assert await cursor.fetchall() == [(i,) for i in range(2, 22)]
+            async with cache._db.execute(
+                "SELECT msg_count FROM chat_meta WHERE chat_id=43"
+            ) as cursor:
+                assert await cursor.fetchone() == (20,)
+        finally:
+            await cache.close()
+
+    @pytest.mark.asyncio
+    async def test_row_cap_trims_old_rows_and_clips_coverage(self, tmp_path):
+        from unittest.mock import AsyncMock
+
+        cache = MessageCache(
+            db_path=str(tmp_path / "trim_coverage.db"), max_messages_per_chat=1000,
+            max_disk_bytes=10 * 1024 * 1024, artifact_min_bytes=1,
+            artifact_max_bytes=10 * 1024,
+        )
+        await cache.initialize()
+        source = tmp_path / "full.txt"
+        source.write_text("complete cached export", encoding="utf-8")
+        try:
+            await cache.store_messages(123, _make_messages(range(1, 6)))
+            await cache.mark_id_range_checked(123, 1, 8)
+            await cache.mark_date_range_checked(123, "2025-01-01", "2025-01-02")
+            artifact = await cache.save_full_export_artifact(123, 0, 8, 8, str(source))
+            assert artifact is not None
+            cache.max_messages_per_chat = 3
+
+            redis_mock = AsyncMock()
+            redis_mock.get = AsyncMock(return_value="mychat")
+            cache.redis_client = redis_mock
+            assert await cache.evict_if_needed() == 1
+
+            assert [m.id for m in await cache.get_messages(123, 1, 8)] == [3, 4, 5]
+            assert await cache.get_cached_ranges(123) == [[3, 5]]
+            assert await cache.get_coverage_ranges(123) == [[3, 8]]
+            assert await cache.get_cached_date_ranges(123) == []
+            async with cache._db.execute(
+                "SELECT msg_count, size_bytes FROM chat_meta WHERE chat_id=123 AND topic_id=0"
+            ) as cursor:
+                count, size = await cursor.fetchone()
+            async with cache._db.execute(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(data) +"
+                " COALESCE(LENGTH(CAST(formatted_line AS BLOB)),0) +"
+                " COALESCE(LENGTH(CAST(filter_text AS BLOB)),0)),0)"
+                " FROM messages WHERE chat_id=123 AND topic_id=0"
+            ) as cursor:
+                assert await cursor.fetchone() == (count, size)
+
+            assert await cache.get_full_export_artifact(123, 0, 8, 8) == artifact
+            assert os.path.exists(artifact[0])
+            redis_mock.delete.assert_awaited_with(
+                "cache:ranges:123", "cache:ranges:mychat",
+            )
+        finally:
+            await cache.close()
+
+    @pytest.mark.asyncio
+    async def test_byte_pressure_uses_lru_after_row_cap_trimming(self, tmp_path, monkeypatch):
+        cache = MessageCache(
+            db_path=str(tmp_path / "trim_lru.db"), max_messages_per_chat=1000,
+            max_disk_bytes=10 * 1024 * 1024,
+        )
+        await cache.initialize()
+        try:
+            await cache.store_messages(100, _make_messages(range(1, 4)))
+            await cache.store_messages(200, _make_messages(range(1, 5)))
+            now = time.time()
+            await cache._db.execute(
+                "UPDATE chat_meta SET last_accessed=? WHERE chat_id=100", (now - 2,)
+            )
+            await cache._db.execute(
+                "UPDATE chat_meta SET last_accessed=? WHERE chat_id=200", (now - 1,)
+            )
+            await cache._db.commit()
+            cache.max_messages_per_chat = 3
+            async with cache._db.execute(
+                "SELECT SUM(size_bytes) FROM chat_meta WHERE chat_id=100"
+            ) as cursor:
+                old_topic_size = int((await cursor.fetchone())[0])
+            async with cache._db.execute(
+                "SELECT size_bytes FROM chat_meta WHERE chat_id=200"
+            ) as cursor:
+                new_topic_size = int((await cursor.fetchone())[0])
+            # The resulting target fits the newer capped topic, but not both.
+            target_bytes = new_topic_size + old_topic_size // 2
+            monkeypatch.setattr(cache, "_effective_cache_target", lambda _size: target_bytes)
+
+            assert await cache.evict_if_needed() == 2
+            assert await cache.get_cached_ranges(100) == []
+            assert await cache.get_cached_ranges(200) == [[2, 4]]
+            assert [m.id for m in await cache.get_messages(200, 1, 4)] == [2, 3, 4]
+        finally:
+            await cache.close()
+
+
+    @pytest.mark.asyncio
     async def test_eviction_oldest_chat(self, tmp_path):
         cache = MessageCache(
             db_path=str(tmp_path / "evict.db"),
@@ -2386,3 +2559,133 @@ async def test_exact_cache_window_is_inclusive_and_supports_open_edges(cache):
     assert await cache.count_messages_by_date(
         123, "2025-01-01", "2025-01-01", exact_bounds=(low, high),
     ) == 2
+
+
+def test_cache_budget_keeps_space_for_exports(monkeypatch, tmp_path):
+    import shutil
+
+    cache = MessageCache(str(tmp_path / "cache.db"), max_disk_bytes=2**30)
+    monkeypatch.setattr("message_cache.settings.EXPORT_MIN_FREE_DISK_MB", 32)
+    monkeypatch.setattr(shutil, "disk_usage", lambda _: shutil._ntuple_diskusage(
+        512 * 2**20, 500 * 2**20, 12 * 2**20
+    ))
+    assert cache._effective_cache_target(64 * 2**20) == 44 * 2**20
+
+
+def test_legacy_rebuild_keeps_rows_and_a_recoverable_backup(tmp_path):
+    import sqlite3
+    from compact_legacy_cache import compact
+
+    db = tmp_path / "cache.db"
+    backup = tmp_path / "backup.db"
+    with sqlite3.connect(db) as conn:
+        conn.executescript(
+            "CREATE TABLE messages(body TEXT); CREATE TABLE chat_meta(id);"
+            "CREATE TABLE chat_id_ranges(id); INSERT INTO messages VALUES ('fixture');"
+        )
+    assert compact(db, backup)
+    assert backup.stat().st_mode & 0o777 == 0o600
+    for path, mode in [(db, 2), (backup, 0)]:
+        with sqlite3.connect(path) as conn:
+            assert conn.execute("PRAGMA auto_vacuum").fetchone() == (mode,)
+            assert conn.execute("SELECT body FROM messages").fetchall() == [("fixture",)]
+    assert not compact(db, backup)
+
+
+def test_refuses_unrelated_database_without_creating_backup(tmp_path):
+    import sqlite3
+    from compact_legacy_cache import compact
+
+    db = tmp_path / "unrelated.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE unrelated(id)")
+    backup = tmp_path / "backup.db"
+    with pytest.raises(ValueError, match="Not a Telegram message cache"):
+        compact(db, backup)
+    assert not backup.exists()
+
+
+def test_legacy_rebuild_does_not_modify_a_locked_wal_cache(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from compact_legacy_cache import compact
+
+    db = tmp_path / "cache.db"
+    backup = tmp_path / "backup.db"
+    with closing(sqlite3.connect(db)) as conn:
+        conn.executescript(
+            "PRAGMA journal_mode=WAL;"
+            "CREATE TABLE messages(body TEXT); CREATE TABLE chat_meta(id);"
+            "CREATE TABLE chat_id_ranges(id);"
+        )
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("INSERT INTO messages VALUES ('fixture')")
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            compact(db, backup)
+        assert not backup.exists()
+        conn.commit()
+    assert compact(db, backup)
+    with sqlite3.connect(db) as rebuilt:
+        assert rebuilt.execute("SELECT body FROM messages").fetchall() == [("fixture",)]
+
+
+def test_legacy_rebuild_checks_disk_budget_before_making_a_backup(tmp_path, monkeypatch):
+    import sqlite3
+    from types import SimpleNamespace
+    import compact_legacy_cache as maintenance
+
+    db = tmp_path / "cache.db"
+    backup = tmp_path / "backup.db"
+    with sqlite3.connect(db) as conn:
+        conn.executescript("CREATE TABLE messages(body); CREATE TABLE chat_meta(id); CREATE TABLE chat_id_ranges(id);")
+    with pytest.raises(ValueError, match="different files"):
+        maintenance.compact(db, db)
+    monkeypatch.setattr(maintenance.shutil, "disk_usage", lambda _: SimpleNamespace(free=0))
+    with pytest.raises(OSError, match="Not enough free space"):
+        maintenance.compact(db, backup)
+    assert not backup.exists()
+
+
+def test_legacy_cache_command_reports_rebuild_and_noop(tmp_path, monkeypatch, capsys):
+    import sqlite3
+    import sys
+    import compact_legacy_cache as maintenance
+
+    db = tmp_path / "cache.db"
+    backup = tmp_path / "backup.db"
+    with sqlite3.connect(db) as conn:
+        conn.executescript("CREATE TABLE messages(body); CREATE TABLE chat_meta(id); CREATE TABLE chat_id_ranges(id);")
+    monkeypatch.setattr(sys, "argv", ["compact_legacy_cache.py", str(db), str(backup)])
+    maintenance.main()
+    assert "backup retained" in capsys.readouterr().out
+    maintenance.main()
+    assert "Already incremental" in capsys.readouterr().out
+
+
+def test_legacy_rebuild_removes_an_incomplete_backup_and_leaves_original(tmp_path, monkeypatch):
+    import sqlite3
+    import compact_legacy_cache as maintenance
+
+    db = tmp_path / "cache.db"
+    backup = tmp_path / "backup.db"
+    with sqlite3.connect(db) as conn:
+        conn.executescript("CREATE TABLE messages(body); CREATE TABLE chat_meta(id); CREATE TABLE chat_id_ranges(id);")
+    original_connect = sqlite3.connect
+
+    class BrokenBackupTarget(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):
+            if sql == "PRAGMA quick_check":
+                raise sqlite3.DatabaseError("fixture")
+            return super().execute(sql, *args, **kwargs)
+
+    def connect(path, *args, **kwargs):
+        if path == backup:
+            kwargs["factory"] = BrokenBackupTarget
+        return original_connect(path, *args, **kwargs)
+
+    monkeypatch.setattr(maintenance.sqlite3, "connect", connect)
+    with pytest.raises(sqlite3.DatabaseError, match="fixture"):
+        maintenance.compact(db, backup)
+    assert not backup.exists()
+    with original_connect(db) as conn:
+        assert conn.execute("PRAGMA auto_vacuum").fetchone() == (0,)

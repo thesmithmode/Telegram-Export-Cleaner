@@ -108,7 +108,9 @@ public class AiVault {
             throw new Unavailable();
         }
         int credentials = rewrapCredentials();
-        int snapshots = rewrapSnapshots();
+        int snapshots = rewrapSnapshots()
+                + rewrapTransient("ai_export_sources", "metadata", "shorter-export")
+                + rewrapTransient("ai_recap_recovery", "instruction", "recap");
         return new RotationResult(credentials, snapshots);
     }
 
@@ -154,6 +156,34 @@ public class AiVault {
                     try {
                         int updated = db.update("UPDATE ai_exports SET content = ? "
                                         + "WHERE id = ? AND owner = ? AND content = ?",
+                                replacement, row.provider(), row.owner(), row.sealed());
+                        if (updated != 1) {
+                            throw new Unavailable();
+                        }
+                        changed++;
+                    } finally {
+                        Arrays.fill(replacement, (byte) 0);
+                    }
+                }
+            } finally {
+                Arrays.fill(row.sealed(), (byte) 0);
+            }
+        }
+        return changed;
+    }
+
+    private int rewrapTransient(String table, String column, String purpose) {
+        List<StoredCipher> rows = db.query("SELECT id, owner, " + column + " FROM " + table + " ORDER BY id",
+                (rs, row) -> new StoredCipher(rs.getLong(2), rs.getString(1), null, rs.getBytes(3)));
+        int changed = 0;
+        for (StoredCipher row : rows) {
+            try {
+                String binding = purpose + ":" + row.owner() + ":" + row.provider();
+                byte[] replacement = rewrap(row.sealed(), binding);
+                if (replacement != null) {
+                    try {
+                        int updated = db.update("UPDATE " + table + " SET " + column + " = ? "
+                                        + "WHERE id = ? AND owner = ? AND " + column + " = ?",
                                 replacement, row.provider(), row.owner(), row.sealed());
                         if (updated != 1) {
                             throw new Unavailable();
@@ -223,6 +253,52 @@ public class AiVault {
                 rs.getString(3), rs.getInt(4), rs.getInt(5)), owner).stream().findFirst();
     }
 
+    public List<Profile> profiles(long owner) {
+        return db.query("""
+                SELECT c.provider, c.revision, p.model_id, p.input_budget, p.output_tokens
+                FROM ai_recap_connections p JOIN ai_credentials c
+                  ON c.owner = p.owner AND c.provider = p.provider AND c.revision = p.revision
+                WHERE p.owner = ? AND c.verified = 1 ORDER BY p.provider
+                """, (rs, row) -> new Profile(new Credential(rs.getString(1), rs.getString(2), true),
+                rs.getString(3), rs.getInt(4), rs.getInt(5)), owner);
+    }
+
+    public boolean setDefault(long owner, String provider, String revision) {
+        return db.update("""
+                INSERT INTO ai_recap_profiles(owner, provider, revision, model_id, input_budget, output_tokens)
+                SELECT p.owner, p.provider, p.revision, p.model_id, p.input_budget, p.output_tokens
+                FROM ai_recap_connections p JOIN ai_credentials c
+                  ON c.owner = p.owner AND c.provider = p.provider AND c.revision = p.revision
+                WHERE p.owner = ? AND p.provider = ? AND p.revision = ? AND c.verified = 1
+                ON CONFLICT(owner) DO UPDATE SET provider = excluded.provider, revision = excluded.revision,
+                    model_id = excluded.model_id, input_budget = excluded.input_budget,
+                    output_tokens = excluded.output_tokens
+                """, owner, provider, revision) == 1;
+    }
+
+    /** Save only the revision selected before the asynchronous probe, without replacing an unrelated default. */
+    @Transactional
+    public boolean saveConnection(long owner, String provider, String expectedRevision, byte[] key,
+                                  AiProviders.Model model) {
+        if (expectedRevision != null) {
+            return updateProfile(owner, provider, expectedRevision, key, model);
+        }
+        String revision = UUID.randomUUID().toString();
+        byte[] sealed = seal(key, credentialContext(owner, provider, revision));
+        try {
+            if (db.update("""
+                    INSERT INTO ai_credentials(owner, provider, revision, verified, secret) VALUES (?, ?, ?, 1, ?)
+                    ON CONFLICT(owner, provider) DO NOTHING
+                    """, owner, provider, revision, sealed) != 1) {
+                return false;
+            }
+            writeProfile(owner, provider, model);
+            return true;
+        } finally {
+            Arrays.fill(sealed, (byte) 0);
+        }
+    }
+
     /** Switch the active profile only after a successful probe; roll back both writes on failure. */
     @org.springframework.transaction.annotation.Transactional
     public void saveProfile(long owner, String provider, byte[] key, AiProviders.Model model) {
@@ -231,16 +307,19 @@ public class AiVault {
     }
 
     private void writeProfile(long owner, String provider, AiProviders.Model model) {
-        int updated = db.update("""
+        db.update("""
+                INSERT INTO ai_recap_connections(owner, provider, revision, model_id, input_budget, output_tokens)
+                SELECT owner, provider, revision, ?, ?, ? FROM ai_credentials WHERE owner = ? AND provider = ?
+                ON CONFLICT(owner, provider) DO UPDATE SET revision = excluded.revision, model_id = excluded.model_id,
+                    input_budget = excluded.input_budget, output_tokens = excluded.output_tokens
+                """, model.id(), model.inputBudget(), model.outputTokens(), owner, provider);
+        db.update("""
                 INSERT INTO ai_recap_profiles(owner, provider, revision, model_id, input_budget, output_tokens)
                 SELECT owner, provider, revision, ?, ?, ? FROM ai_credentials WHERE owner = ? AND provider = ?
                 ON CONFLICT(owner) DO UPDATE SET provider = excluded.provider, revision = excluded.revision,
                     model_id = excluded.model_id, input_budget = excluded.input_budget,
-                    output_tokens = excluded.output_tokens
+                    output_tokens = excluded.output_tokens WHERE ai_recap_profiles.provider = excluded.provider
                 """, model.id(), model.inputBudget(), model.outputTokens(), owner, provider);
-        if (updated != 1) {
-            throw new Unavailable();
-        }
     }
 
     /** Replace a saved profile only if the probed credential is still current. */
@@ -293,9 +372,19 @@ public class AiVault {
         if (owner <= 0 || messageId <= 0 || bytes <= 0 || bytes > MAX_BYTES) {
             throw new Unavailable();
         }
-        String id = UUID.randomUUID().toString();
-        db.update("INSERT INTO ai_export_offers(id, owner, message_id, byte_count, expires_at) VALUES (?, ?, ?, ?, ?)",
-                id, owner, messageId, bytes, Instant.now().getEpochSecond() + RETENTION);
+        // A private-chat Telegram message is immutable delivery identity. A
+        // repeated internal POST must return the same offer after a lost reply.
+        String id = UUID.nameUUIDFromBytes(("tec-ai-offer:" + owner + ":" + messageId)
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+        long now = Instant.now().getEpochSecond();
+        db.update("INSERT INTO ai_export_offers(id, owner, message_id, byte_count, expires_at) VALUES (?, ?, ?, ?, ?) "
+                        + "ON CONFLICT(id) DO UPDATE SET byte_count=excluded.byte_count, expires_at=excluded.expires_at "
+                        + "WHERE ai_export_offers.expires_at <= ? AND ai_export_offers.owner=excluded.owner "
+                        + "AND ai_export_offers.message_id=excluded.message_id",
+                id, owner, messageId, bytes, now + RETENTION, now);
+        if (offerSize(owner, id, messageId) != bytes) {
+            throw new Unavailable();
+        }
         return id;
     }
 
@@ -357,9 +446,64 @@ public class AiVault {
                 Instant.now().getEpochSecond()).stream().findFirst().orElseThrow(Unavailable::new);
     }
 
+    public record Recovery(String id, String exportId, String provider, String revision,
+                           String instruction, boolean retryable, AiProviders.Model model) { }
+
+    public String rememberRecap(long owner, String exportId, Credential credential, String instruction,
+                                boolean retryable, AiProviders.Model model) {
+        String id = UUID.randomUUID().toString();
+        byte[] plain = instruction.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        try {
+            byte[] encrypted = seal(plain, "recap:" + owner + ":" + id);
+            int changed = db.update("""
+                    INSERT INTO ai_recap_recovery(id, owner, export_id, provider, revision, instruction,
+                                                  retryable, expires_at, model_id, input_budget, output_tokens, disable_thinking)
+                    SELECT ?, owner, id, ?, ?, ?, ?, expires_at, ?, ?, ?, ? FROM ai_exports
+                    WHERE owner = ? AND id = ? AND expires_at > ?
+                    ON CONFLICT(owner, export_id) DO UPDATE SET id = excluded.id, provider = excluded.provider,
+                        revision = excluded.revision, instruction = excluded.instruction,
+                        retryable = excluded.retryable, expires_at = excluded.expires_at, model_id = excluded.model_id,
+                        input_budget = excluded.input_budget, output_tokens = excluded.output_tokens,
+                        disable_thinking = excluded.disable_thinking
+                    """, id, credential.provider(), credential.revision(), encrypted,
+                    retryable ? 1 : 0, model.id(), model.inputBudget(), model.outputTokens(),
+                    model.disableThinking() ? 1 : 0, owner, exportId, Instant.now().getEpochSecond());
+            if (changed != 1) {
+                throw new Unavailable();
+            }
+            return id;
+        } finally {
+            Arrays.fill(plain, (byte) 0);
+        }
+    }
+
+    public java.util.Optional<Recovery> recovery(long owner, String id) {
+        return db.query("""
+                SELECT r.export_id, r.provider, r.revision, r.instruction, r.retryable, r.model_id,
+                       r.input_budget, r.output_tokens, r.disable_thinking
+                FROM ai_recap_recovery r JOIN ai_exports e ON e.owner = r.owner AND e.id = r.export_id
+                WHERE r.owner = ? AND r.id = ? AND r.expires_at > ?
+                """, (rs, row) -> {
+            byte[] plain = open(rs.getBytes(4), "recap:" + owner + ":" + id);
+            try {
+                return new Recovery(id, rs.getString(1), rs.getString(2), rs.getString(3),
+                        new String(plain, java.nio.charset.StandardCharsets.UTF_8), rs.getBoolean(5),
+                        new AiProviders.Model(rs.getString(6), rs.getInt(7), null, null,
+                                rs.getInt(8), rs.getBoolean(9)));
+            } finally {
+                Arrays.fill(plain, (byte) 0);
+            }
+        }, owner, id, Instant.now().getEpochSecond()).stream().findFirst();
+    }
+
+    public void forgetRecap(long owner, String id) {
+        db.update("DELETE FROM ai_recap_recovery WHERE owner = ? AND id = ?", owner, id);
+    }
+
     @Scheduled(fixedDelay = 600_000)
     public void purgeExpired() {
         long now = Instant.now().getEpochSecond();
+        db.update("DELETE FROM ai_recap_recovery WHERE expires_at <= ?", now);
         db.update("DELETE FROM ai_exports WHERE expires_at <= ?", now);
         db.update("DELETE FROM ai_export_offers WHERE expires_at <= ?", now);
     }

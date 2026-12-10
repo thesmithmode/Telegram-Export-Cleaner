@@ -33,7 +33,17 @@ public class AiProviders {
 
     public enum Verification { VERIFIED, DEFERRED }
 
-    public enum Error { AUTH, QUOTA, MODEL, NETWORK, RESPONSE, CONTEXT, POLICY }
+    public enum Error { AUTH, QUOTA, MODEL, NETWORK, TIMEOUT, OVERLOAD, CATALOG_FORBIDDEN, RESPONSE, CONTEXT, POLICY }
+
+    public enum CatalogState { AVAILABLE, FORBIDDEN }
+
+    /** A verified credential may have a restricted model catalog; keep that separate from auth failure. */
+    public record CatalogResult(List<Model> models, CatalogState state) {
+        public CatalogResult {
+            models = List.copyOf(models);
+            java.util.Objects.requireNonNull(state);
+        }
+    }
 
     public static final class Failure extends RuntimeException {
         private final Error error;
@@ -74,6 +84,10 @@ public class AiProviders {
 
         default List<Model> listTextModels(byte[] secret) {
             throw new Failure(Error.MODEL);
+        }
+
+        default CatalogResult listTextCatalog(byte[] secret) {
+            return new CatalogResult(listTextModels(secret), CatalogState.AVAILABLE);
         }
 
         default String generateRecap(byte[] secret, Model model, String instruction, String export) {
@@ -222,6 +236,9 @@ public class AiProviders {
 
     public static boolean accepts(String provider, String token) {
         if (!looksLikeKey(token)) {
+            return false;
+        }
+        if (token.startsWith("sk-or-v1-") && !"openrouter".equals(provider)) {
             return false;
         }
         String inferred = detect(token);
@@ -490,7 +507,7 @@ public class AiProviders {
                     if ("zai".equals(id)) {
                         String reason = zaiErrorCode(response.body());
                         // 1305 is Z.ai overload, not the user's quota/balance.
-                        throw new Failure(code == 429 && "1305".equals(reason) ? Error.NETWORK : Error.QUOTA,
+                        throw new Failure(code == 429 && "1305".equals(reason) ? Error.OVERLOAD : Error.QUOTA,
                                 code, reason);
                     }
                     throw new Failure(Error.QUOTA);
@@ -520,7 +537,9 @@ public class AiProviders {
                     }
                 }
                 if (code < 200 || code >= 300) {
-                    throw zaiFailure(code >= 500 ? Error.NETWORK : Error.RESPONSE, code, response.body());
+                    throw zaiFailure(code == 503 || code == 529 ? Error.OVERLOAD
+                            : code == 504 ? Error.TIMEOUT
+                            : code >= 500 ? Error.NETWORK : Error.RESPONSE, code, response.body());
                 }
                 JsonNode result = json.readTree(response.body());
                 if (result == null || !result.isObject() || result.hasNonNull("error")
@@ -533,6 +552,8 @@ public class AiProviders {
             } catch (InterruptedException ex) {
                 Thread.currentThread().interrupt();
                 throw new Failure(Error.NETWORK);
+            } catch (java.net.http.HttpTimeoutException ex) {
+                throw new Failure(Error.TIMEOUT);
             } catch (Exception ex) {
                 throw new Failure(Error.NETWORK);
             }

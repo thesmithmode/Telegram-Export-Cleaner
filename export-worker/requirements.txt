@@ -3,8 +3,8 @@
 # Date: 2026-03-18
 
 # Core Telegram API
-pyrogram==2.0.106
-TgCrypto==1.2.5
+# Kurigram is a Pyrogram API fork; its public import namespace remains `pyrogram`.
+kurigram==2.2.28
 
 # Redis queue handling
 redis==5.2.1

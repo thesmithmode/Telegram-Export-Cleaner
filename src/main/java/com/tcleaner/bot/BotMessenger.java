@@ -10,7 +10,11 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.stereotype.Service;
+import org.springframework.dao.DataAccessException;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.telegram.telegrambots.meta.api.methods.AnswerCallbackQuery;
 import org.telegram.telegrambots.meta.api.methods.GetFile;
 import org.telegram.telegrambots.meta.api.methods.botapimethods.BotApiMethod;
@@ -66,25 +70,133 @@ public class BotMessenger {
     private static final OkHttpClient FILE_HTTP = new OkHttpClient.Builder()
             .followRedirects(false).followSslRedirects(false).callTimeout(Duration.ofSeconds(30)).build();
 
+    private static final String BOT_API_GLOBAL = "{tec-bot-api}:global";
+    private static final DefaultRedisScript<Long> BOT_API_SLOT = new DefaultRedisScript<>();
+    static {
+        BOT_API_SLOT.setLocation(new ClassPathResource("redis/bot-api-slot.lua"));
+        BOT_API_SLOT.setResultType(Long.class);
+    }
+
     private final TelegramClient telegramClient;
     private final OkHttpClient fileHttp;
     private final String botToken;
 
+    private final StringRedisTemplate botRateRedis;
+
     @Autowired
-    public BotMessenger(TelegramClient telegramClient, @Value("${telegram.bot.token}") String token) {
-        this(telegramClient, FILE_HTTP, token);
+    public BotMessenger(TelegramClient telegramClient, @Value("${telegram.bot.token}") String token,
+                        StringRedisTemplate botRateRedis) {
+        this(telegramClient, FILE_HTTP, token, botRateRedis);
+    }
+
+    public BotMessenger(TelegramClient telegramClient, String token) {
+        this(telegramClient, FILE_HTTP, token, null);
     }
 
     BotMessenger(TelegramClient telegramClient, OkHttpClient fileHttp, String token) {
+        this(telegramClient, fileHttp, token, null);
+    }
+
+    private BotMessenger(TelegramClient telegramClient, OkHttpClient fileHttp, String token,
+                         StringRedisTemplate botRateRedis) {
         this.telegramClient = telegramClient;
         this.fileHttp = fileHttp;
         this.botToken = token;
+        this.botRateRedis = botRateRedis;
+    }
+
+    void awaitBotApiSlot(String chatId) throws TelegramApiException {
+        awaitBotApiSlot(chatId, Duration.ofSeconds(8));
+    }
+
+    private void awaitBotApiSlot(String chatId, Duration admissionTimeout) throws TelegramApiException {
+        if (botRateRedis == null) {
+            return;
+        }
+        List<String> keys = chatId == null ? List.of(BOT_API_GLOBAL)
+                : List.of(BOT_API_GLOBAL, "{tec-bot-api}:chat:" + chatId);
+        long deadline = System.nanoTime() + admissionTimeout.toNanos();
+        try {
+            while (true) {
+                Long delay = botRateRedis.execute(BOT_API_SLOT, keys);
+                if (delay == null || delay <= 0) {
+                    return;
+                }
+                if (Duration.ofMillis(delay).toNanos() > deadline - System.nanoTime()) {
+                    throw new TelegramApiException("Bot API rate-limit admission timed out");
+                }
+                Thread.sleep(Duration.ofMillis(delay));
+            }
+        } catch (DataAccessException unavailable) {
+            log.warn("Bot API rate limiter unavailable in Redis");
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new TelegramApiException("Bot API rate-limit admission interrupted");
+        }
+    }
+
+    private void admitBackgroundEdit(String chatId) throws TelegramApiException {
+        if (botRateRedis == null) {
+            return;
+        }
+        try {
+            List<String> keys = List.of(BOT_API_GLOBAL, "{tec-bot-api}:chat:" + chatId,
+                    "{tec-bot-api}:background");
+            Long delay = botRateRedis.execute(BOT_API_SLOT, keys, "background");
+            if (delay != null && delay <= 0) {
+                return;
+            }
+        } catch (DataAccessException unavailable) {
+            log.debug("Bot API background admission unavailable");
+        }
+        throw new TelegramApiException("Bot API background update dropped");
+    }
+
+    private static String outgoingChat(BotApiMethod<?> method) {
+        return switch (method) {
+            case SendMessage send -> send.getChatId();
+            case EditMessageText edit -> edit.getChatId();
+            case EditMessageReplyMarkup edit -> edit.getChatId();
+            default -> null;
+        };
     }
 
     private SendMessage.SendMessageBuilder<?, ?> buildMessage(long chatId, String text) {
         return SendMessage.builder()
                 .chatId(String.valueOf(chatId))
                 .text(text);
+    }
+
+    private <T extends Serializable> T executeWithRateLimitRetry(BotApiMethod<T> method)
+            throws TelegramApiException {
+        return executeWithRateLimitRetry(method, false);
+    }
+
+    private <T extends Serializable> T executeWithRateLimitRetry(BotApiMethod<T> method, boolean terminalMessage)
+            throws TelegramApiException {
+        Duration admissionTimeout = terminalMessage ? Duration.ofSeconds(30) : Duration.ofSeconds(8);
+        awaitBotApiSlot(outgoingChat(method), admissionTimeout);
+        try {
+            return telegramClient.execute(method);
+        } catch (TelegramApiRequestException rejected) {
+            var parameters = rejected.getParameters();
+            Integer seconds = parameters == null ? null : parameters.getRetryAfter();
+            if (!Integer.valueOf(429).equals(rejected.getErrorCode())
+                    || seconds == null || seconds < 1 || seconds > (terminalMessage ? 60 : 5)
+                    || method instanceof AnswerCallbackQuery) {
+                throw rejected;
+            }
+            try {
+                Thread.sleep(Duration.ofSeconds(seconds));
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw rejected;
+            }
+            // Only a definitive 429 permits replay. Never replay a timeout
+            // or another ambiguous outcome for a non-idempotent send.
+            awaitBotApiSlot(outgoingChat(method), admissionTimeout);
+            return telegramClient.execute(method);
+        }
     }
 
     // Все Telegram API вызовы из этого класса — best-effort: ошибка не должна
@@ -94,8 +206,13 @@ public class BotMessenger {
     // а отправка / регистрация команд — в error.
     private <T extends Serializable> T executeQuietly(
             BotApiMethod<T> method, String errorContext, boolean errorLevel) {
+        return executeQuietly(method, errorContext, errorLevel, false);
+    }
+
+    private <T extends Serializable> T executeQuietly(
+            BotApiMethod<T> method, String errorContext, boolean errorLevel, boolean terminalMessage) {
         try {
-            return telegramClient.execute(method);
+            return executeWithRateLimitRetry(method, terminalMessage);
         } catch (TelegramApiException e) {
             if (errorLevel) {
                 log.error("{}: {}", errorContext, e.getMessage());
@@ -109,7 +226,7 @@ public class BotMessenger {
     byte[] readExportDocument(String fileId, int byteCount) {
         Call call;
         try {
-            var file = telegramClient.execute(GetFile.builder().fileId(fileId).build());
+            var file = executeWithRateLimitRetry(GetFile.builder().fileId(fileId).build());
             call = fileHttp.newCall(new Request.Builder().url(file.getFileUrl(botToken)).build());
         } catch (TelegramApiException | IllegalArgumentException ex) {
             throw new com.tcleaner.ai.AiVault.Unavailable();
@@ -185,8 +302,10 @@ public class BotMessenger {
     }
 
     public int sendGetId(long chatId, String text) {
+        // The cancellation confirmation fallback needs its message ID for
+        // terminal-state reconciliation. Other chat replies use send().
         Message sent = executeQuietly(buildMessage(chatId, text).build(),
-                "Не удалось отправить сообщение в чат " + chatId, true);
+                "Не удалось отправить сообщение в чат " + chatId, true, true);
         return sent != null ? sent.getMessageId() : 0;
     }
 
@@ -205,7 +324,7 @@ public class BotMessenger {
     public SendOutcome trySendWithKeyboardOutcome(long chatId, String text, InlineKeyboardMarkup keyboard) {
         SendMessage message = buildMessage(chatId, text).replyMarkup(keyboard).build();
         try {
-            Message sent = telegramClient.execute(message);
+            Message sent = executeWithRateLimitRetry(message);
             if (sent != null) {
                 log.debug("trySend → ok, chat {}: {} символов", chatId, text.length());
                 return SendOutcome.DELIVERED;
@@ -262,6 +381,15 @@ public class BotMessenger {
      */
     public EditOutcome tryEditMessageWithOutcome(long chatId, int messageId, String text,
                                                  InlineKeyboardMarkup keyboard) {
+        return tryEditMessageWithOutcome(chatId, messageId, text, keyboard, false);
+    }
+
+    public void editQueuePosition(long chatId, int messageId, String text, InlineKeyboardMarkup keyboard) {
+        tryEditMessageWithOutcome(chatId, messageId, text, keyboard, true);
+    }
+
+    private EditOutcome tryEditMessageWithOutcome(long chatId, int messageId, String text,
+                                                  InlineKeyboardMarkup keyboard, boolean background) {
         EditMessageText.EditMessageTextBuilder<?, ?> builder = EditMessageText.builder()
                 .chatId(String.valueOf(chatId))
                 .messageId(messageId)
@@ -270,7 +398,12 @@ public class BotMessenger {
             builder.replyMarkup(keyboard);
         }
         try {
-            telegramClient.execute(builder.build());
+            if (background) {
+                admitBackgroundEdit(String.valueOf(chatId));
+                telegramClient.execute(builder.build());
+            } else {
+                executeWithRateLimitRetry(builder.build());
+            }
             return EditOutcome.UPDATED;
         } catch (TelegramApiException e) {
             // Telegram reports an idempotent retry of the same terminal text as
@@ -396,18 +529,24 @@ public class BotMessenger {
                 "Could not set admin menu", true);
     }
 
-    public void deleteSensitiveMessage(long chatId, int messageId) {
+    public boolean deleteSensitiveMessage(long chatId, int messageId) {
+        if (chatId <= 0 || messageId <= 0) {
+            return false;
+        }
         try {
-            telegramClient.execute(DeleteMessage.builder().chatId(String.valueOf(chatId)).messageId(messageId).build());
+            return Boolean.TRUE.equals(executeWithRateLimitRetry(
+                    DeleteMessage.builder().chatId(String.valueOf(chatId)).messageId(messageId).build()));
         } catch (TelegramApiException | RuntimeException ex) {
             log.warn("Could not remove a sensitive Telegram message");
+            return false;
         }
     }
 
+    /** Send a ForceReply prompt; the flow must accept only a reply to this returned message id. */
     int askSensitiveReply(long chatId, String text) {
         try {
             var reply = ForceReplyKeyboard.builder().forceReply(true).build();
-            Message sent = telegramClient.execute(buildMessage(chatId, text).disableWebPagePreview(true)
+            Message sent = executeWithRateLimitRetry(buildMessage(chatId, text).disableWebPagePreview(true)
                     .replyMarkup(reply).build());
             return sent.getMessageId();
         } catch (TelegramApiException | RuntimeException ex) {
@@ -416,11 +555,13 @@ public class BotMessenger {
         }
     }
 
-    public void sendSensitive(long chatId, String text, InlineKeyboardMarkup keyboard) {
+    public boolean sendSensitive(long chatId, String text, InlineKeyboardMarkup keyboard) {
         try {
-            telegramClient.execute(buildMessage(chatId, text).disableWebPagePreview(true).replyMarkup(keyboard).build());
+            return executeWithRateLimitRetry(buildMessage(chatId, text).disableWebPagePreview(true)
+                    .replyMarkup(keyboard).build()) != null;
         } catch (TelegramApiException | RuntimeException ex) {
             log.warn("Could not send an AI bot message");
+            return false;
         }
     }
 }

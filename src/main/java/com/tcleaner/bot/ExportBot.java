@@ -17,6 +17,7 @@ import org.springframework.stereotype.Component;
 import org.telegram.telegrambots.longpolling.interfaces.LongPollingUpdateConsumer;
 import org.telegram.telegrambots.longpolling.starter.SpringLongPollingBot;
 
+import org.telegram.telegrambots.meta.api.methods.updates.GetUpdates;
 import org.telegram.telegrambots.meta.api.objects.CallbackQuery;
 import org.telegram.telegrambots.meta.api.objects.Update;
 import org.telegram.telegrambots.meta.api.objects.User;
@@ -108,7 +109,11 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
     private int pendingUpdates;
     private int pendingCancelDecisions;
     private int pendingCancelContinuations;
+    private final ThreadPoolExecutor discardedCallbackAcks = new ThreadPoolExecutor(
+            1, 1, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(8),
+            new ThreadPoolExecutor.DiscardPolicy());
     private boolean stopping;
+    private final PollingAcknowledgements pollingAcknowledgements = new PollingAcknowledgements();
     private final Counter overloadDrops;
     private final String botToken;
     private final String miniAppUrl;
@@ -139,22 +144,6 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
             ExportBotCommandHandler commandHandler,
             ExportBotCallbackHandler callbackHandler
     ) {
-        java.net.URI parsed;
-        try {
-            parsed = java.net.URI.create(miniAppUrl);
-        } catch (IllegalArgumentException ex) {
-            throw new IllegalStateException(
-                    "dashboard.mini-app.url некорректен: " + miniAppUrl
-                    + " (не парсится как URI). Установите TRAEFIK_DASHBOARD_DOMAIN.", ex);
-        }
-        String scheme = parsed.getScheme() == null ? "" : parsed.getScheme().toLowerCase();
-        String host = parsed.getHost() == null ? "" : parsed.getHost().toLowerCase();
-        if (!"https".equals(scheme) || host.isEmpty() || BANNED_MINIAPP_HOSTS.contains(host)) {
-            throw new IllegalStateException(
-                    "dashboard.mini-app.url некорректен: " + miniAppUrl
-                    + ". Требуется публичный HTTPS-URL (Telegram Mini App не принимает http/localhost)."
-                    + " Установите TRAEFIK_DASHBOARD_DOMAIN в окружении контейнера.");
-        }
         this.botToken = botToken;
         this.miniAppUrl = miniAppUrl;
         this.messenger = messenger;
@@ -176,8 +165,22 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
             messenger.setMyCommands(i18n.commands(lang), lang.getTelegramApiCode());
         }
         messenger.resetChatMenuButton();
-        if (dashboardAdmin > 0) {
+        if (dashboardAdmin > 0 && isValidMiniAppUrl(miniAppUrl)) {
             messenger.setAdminChatMenuButton(dashboardAdmin, miniAppUrl);
+        } else if (dashboardAdmin > 0) {
+            log.warn("Skipping admin menu button: dashboard.mini-app.url must be a public HTTPS URL");
+        }
+    }
+
+    private static boolean isValidMiniAppUrl(String url) {
+        try {
+            var uri = java.net.URI.create(url);
+            String host = uri.getHost();
+            return "https".equalsIgnoreCase(uri.getScheme()) && host != null
+                    && !BANNED_MINIAPP_HOSTS.contains(host.toLowerCase(java.util.Locale.ROOT))
+                    && uri.getUserInfo() == null;
+        } catch (IllegalArgumentException ex) {
+            return false;
         }
     }
 
@@ -193,11 +196,31 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
 
     @Override
     public void consume(List<Update> batch) {
-        batch.forEach(this::enqueueUpdate);
+        synchronized (pendingByOwner) {
+            if (stopping) {
+                return;
+            }
+            pollingAcknowledgements.register(batch);
+            for (Update update : batch) {
+                // Telegram's 100-update window must advance as soon as the
+                // update has been admitted to the in-memory owner queue.
+                // The queue preserves per-owner order; completion is not the
+                // acknowledgement boundary.
+                enqueueUpdate(update);
+                pollingAcknowledgements.finished(update.getUpdateId());
+            }
+        }
+    }
+
+    GetUpdates nextUpdatesRequest(Integer receivedWatermark) {
+        return pollingAcknowledgements.nextRequest(receivedWatermark);
     }
 
     private CompletableFuture<Void> enqueueUpdate(Update update) {
         long owner = extractUserId(update);
+        if (owner <= 0) {
+            return CompletableFuture.completedFuture(null);
+        }
         boolean cancel = isCancel(update);
         if (cancel && !isOwnersPrivateChat(update.getMessage(), owner)) {
             return CompletableFuture.completedFuture(null);
@@ -215,6 +238,10 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
                     : pendingUpdates >= MAX_PENDING_UPDATES
                             || pending != null && pending.ordinary >= MAX_PENDING_PER_OWNER) {
                 overloadDrops.increment();
+                if (update.hasCallbackQuery()) {
+                    String callbackId = update.getCallbackQuery().getId();
+                    discardedCallbackAcks.execute(() -> messenger.answerCallback(callbackId));
+                }
                 return CompletableFuture.completedFuture(null);
             }
             if (pending == null) {
@@ -286,9 +313,12 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
 
     private CancelDecision decideCancellation(long owner, PendingUpdates pending, long position,
                                                boolean hasConfirmation) {
-        if (securityGate.isBlocked(owner)
-                || (!hasConfirmation && (aiFlow == null || !aiFlow.canCancel(owner))
-                        && securityGate.isFlooded(owner))) {
+        if (securityGate.isBlocked(owner)) {
+            maybeNotifyBlacklistOutage(owner);
+            return null;
+        }
+        if (!hasConfirmation && (aiFlow == null || !aiFlow.canCancel(owner))
+                && securityGate.isFlooded(owner)) {
             return null;
         }
         synchronized (pending) {
@@ -350,7 +380,8 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
     private static boolean isAnalysisConfirmation(Update update) {
         if (update.hasCallbackQuery()) {
             String data = update.getCallbackQuery().getData();
-            return data != null && data.startsWith("ai:summary:");
+            return data != null && (data.startsWith("ai:summary:") || data.startsWith("ai:resume:")
+                    || data.startsWith("ai:retry:") || data.startsWith("ai:smaller:"));
         }
         return update.hasMessage() && update.getMessage().hasText()
                 && update.getMessage().getReplyToMessage() != null
@@ -381,9 +412,22 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
     }
 
     @jakarta.annotation.PreDestroy
+    void drainOnShutdown() {
+        shutdownUpdates();
+        try {
+            if (!updates.awaitTermination(15, TimeUnit.SECONDS)
+                    || !cancelNotices.awaitTermination(2, TimeUnit.SECONDS)) {
+                log.warn("Timed out draining admitted Telegram updates");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
     void shutdownUpdates() {
         synchronized (pendingByOwner) {
             stopping = true;
+            discardedCallbackAcks.shutdown();
             shutdownIfIdle();
         }
     }
@@ -401,12 +445,27 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
 
     private void processOrdinaryUpdate(Update update, long userId, BotWorkAdmission admission) {
         try {
-            if (userId > 0 && (securityGate.isBlocked(userId) || isRateLimited(update, userId))) {
+            // enqueueUpdate admits work only for a valid owner.
+            boolean blocked = securityGate.isBlocked(userId);
+            if (blocked || isRateLimited(update, userId)) {
+                if (blocked && ((update.hasMessage() && isOwnersPrivateChat(update.getMessage(), userId))
+                        || (update.hasCallbackQuery() && isPrivateChatCallback(update.getCallbackQuery())))) {
+                    maybeNotifyBlacklistOutage(userId);
+                }
+                if (update.hasCallbackQuery()) {
+                    messenger.answerCallback(update.getCallbackQuery().getId());
+                }
                 return;
             }
             processUpdate(update, admission);
         } catch (Exception ex) {
             recordConsumeError();
+        }
+    }
+
+    private void maybeNotifyBlacklistOutage(long owner) {
+        if (securityGate.claimBlacklistUnavailableNotice()) {
+            cancelNotices.execute(() -> commandHandler.notifyExportServiceUnavailable(owner));
         }
     }
 

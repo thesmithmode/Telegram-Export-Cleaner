@@ -36,10 +36,27 @@ class BotExportStatusNotifierTest {
         var notifier = new BotExportStatusNotifier(producer, messenger, i18n, users);
 
         notifier.updateQueuePosition("fixture", 42L, 42L, 7, 2, 4, "old label from worker");
-        verify(messenger).editMessage(org.mockito.ArgumentMatchers.eq(42L), org.mockito.ArgumentMatchers.eq(7),
+        verify(messenger).editQueuePosition(org.mockito.ArgumentMatchers.eq(42L), org.mockito.ArgumentMatchers.eq(7),
                 org.mockito.ArgumentMatchers.eq("🕐 Du bist in der Warteschlange: Platz 2/4. Bitte warten…"),
                 org.mockito.ArgumentMatchers.argThat(keyboard -> keyboard.getKeyboard().getFirst().getFirst()
                         .getText().equals(i18n.msg(BotLanguage.DE, "bot.button.cancel_export"))));
+    }
+
+    @Test
+    void queueBucketDoesNotRenderSampledRankAsAnExactPosition() {
+        var producer = mock(ExportJobProducer.class);
+        var messenger = mock(BotMessenger.class);
+        runTaskMessageActions(messenger);
+        var users = mock(BotUserUpserter.class);
+        when(producer.isQueueProgressAllowed(42L, "fixture", 42L, 7)).thenReturn(true);
+        when(users.resolveLanguage(42L)).thenReturn(BotLanguage.EN);
+        var notifier = new BotExportStatusNotifier(producer, messenger, new BotI18n(messageSource()), users);
+
+        notifier.updateQueuePosition("fixture", 42L, 42L, 7, 6, 100, "Cancel", "6-10");
+
+        verify(messenger).editQueuePosition(org.mockito.ArgumentMatchers.eq(42L), org.mockito.ArgumentMatchers.eq(7),
+                org.mockito.ArgumentMatchers.eq("🕐 You are around positions 6-10 in the queue. Please wait…"),
+                org.mockito.ArgumentMatchers.any());
     }
 
     @Test
@@ -251,7 +268,7 @@ class BotExportStatusNotifierTest {
 
         notifier.updateQueuePosition("export_1", 42L, 123L, 77, 3, 10, "Cancel export");
 
-        verify(messenger, never()).editMessage(anyLong(), anyInt(), anyString(), any());
+        verify(messenger, never()).editQueuePosition(anyLong(), anyInt(), anyString(), any());
     }
 
     @Test
@@ -268,15 +285,15 @@ class BotExportStatusNotifierTest {
         notifier.updateQueuePosition("fixture", 42L, 123L, 77, 1, 10, null);
         var keyboard = org.mockito.ArgumentCaptor.forClass(
                 org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup.class);
-        verify(messenger).editMessage(org.mockito.ArgumentMatchers.eq(123L), org.mockito.ArgumentMatchers.eq(77),
+        verify(messenger).editQueuePosition(org.mockito.ArgumentMatchers.eq(123L), org.mockito.ArgumentMatchers.eq(77),
                 org.mockito.ArgumentMatchers.contains("3/10"), keyboard.capture());
         org.junit.jupiter.api.Assertions.assertEquals("cancel_export:fixture",
                 keyboard.getValue().getKeyboard().getFirst().getFirst().getCallbackData());
         org.junit.jupiter.api.Assertions.assertEquals("❌ Cancel export",
                 keyboard.getValue().getKeyboard().getFirst().getFirst().getText());
-        verify(messenger).editMessage(org.mockito.ArgumentMatchers.eq(123L), org.mockito.ArgumentMatchers.eq(77),
+        verify(messenger).editQueuePosition(org.mockito.ArgumentMatchers.eq(123L), org.mockito.ArgumentMatchers.eq(77),
                 org.mockito.ArgumentMatchers.eq("⏳ Your export has started…"), org.mockito.ArgumentMatchers.isNull());
-        verify(messenger).editMessage(org.mockito.ArgumentMatchers.eq(123L), org.mockito.ArgumentMatchers.eq(77),
+        verify(messenger).editQueuePosition(org.mockito.ArgumentMatchers.eq(123L), org.mockito.ArgumentMatchers.eq(77),
                 org.mockito.ArgumentMatchers.contains("1/10"), org.mockito.ArgumentMatchers.isNull());
     }
 

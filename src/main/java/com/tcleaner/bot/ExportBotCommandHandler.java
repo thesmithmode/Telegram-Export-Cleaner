@@ -136,6 +136,10 @@ public class ExportBotCommandHandler {
             if (taskId == null) {
                 return;
             }
+        } catch (ExportJobProducer.WorkerUnavailableException ex) {
+            messenger.send(chatId, i18n.msg(lang, "bot.error.export_unavailable"));
+            session.reset();
+            return;
         } catch (IllegalStateException ex) {
             log.warn("Попытка дублирующего экспорта от пользователя {}: {}", userId, ex.getMessage());
             messenger.send(chatId, i18n.msg(lang, "bot.error.active_export_exists"));
@@ -247,6 +251,10 @@ public class ExportBotCommandHandler {
 
     void notifyCancellationUnavailable(long owner) {
         messenger.send(owner, i18n.msg(resolveLanguage(owner), "bot.error.internal"));
+    }
+
+    void notifyExportServiceUnavailable(long owner) {
+        messenger.send(owner, i18n.msg(resolveLanguage(owner), "bot.error.export_unavailable"));
     }
 
     void notifyExportCancellation(long owner, ExportCancellation cancellation, boolean silentWhenNoExport) {

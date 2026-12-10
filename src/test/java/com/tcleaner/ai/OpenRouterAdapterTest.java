@@ -145,17 +145,67 @@ class OpenRouterAdapterTest {
         assertThat(chatCalls.get()).isEqualTo(2);
     }
 
-    @Test
-    void treatsRejectedApiKeyAsAuthenticationFailureWithoutListingModels() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {401, 403})
+    void treatsRejectedApiKeyAsAuthenticationFailureWithoutListingModels(int status) {
         var providers = new AiProviders(new ObjectMapper(), request -> {
             assertThat(request.uri().getPath()).isEqualTo("/api/v1/key");
-            return reply(401, "{\"error\":{\"message\":\"invalid key\"}}");
+            return reply(status, "{\"error\":{\"message\":\"invalid key\"}}");
         }, "", "");
 
         assertThatThrownBy(() -> providers.get("openrouter")
                 .listTextModels(KEY.getBytes(StandardCharsets.US_ASCII)))
                 .isInstanceOfSatisfying(AiProviders.Failure.class,
                         ex -> assertThat(ex.error()).isEqualTo(AiProviders.Error.AUTH));
+    }
+
+    @Test
+    void distinguishesVerifiedKeyWithForbiddenUserCatalogFromInvalidKey() {
+        AtomicInteger calls = new AtomicInteger();
+        var providers = new AiProviders(new ObjectMapper(), request -> {
+            calls.incrementAndGet();
+            if (request.uri().getPath().endsWith("/key")) {
+                return reply(200, "{\"data\":{\"label\":\"verified\"}}");
+            }
+            assertThat(request.uri().getPath()).isEqualTo("/api/v1/models/user");
+            return reply(403, "{\"error\":{\"message\":\"catalog access denied\"}}");
+        }, "", "");
+
+        var catalog = providers.get("openrouter").listTextCatalog(KEY.getBytes(StandardCharsets.US_ASCII));
+
+        assertThat(calls.get()).isEqualTo(2);
+        assertThat(catalog.state()).isEqualTo(AiProviders.CatalogState.FORBIDDEN);
+        assertThat(catalog.models()).isEmpty();
+    }
+
+    @Test
+    void classifiesOpenRouterTimeoutAndOverloadWithoutProviderBody() {
+        for (var entry : List.of(
+                new Object[]{503, AiProviders.Error.OVERLOAD},
+                new Object[]{529, AiProviders.Error.OVERLOAD},
+                new Object[]{504, AiProviders.Error.TIMEOUT})) {
+            int status = (int) entry[0];
+            AiProviders.Error error = (AiProviders.Error) entry[1];
+            var providers = new AiProviders(new ObjectMapper(), request -> reply(status,
+                    "{\"error\":{\"message\":\"" + KEY + "\"}}"), "", "");
+            assertThatThrownBy(() -> providers.get("openrouter").generateRecap(
+                    KEY.getBytes(StandardCharsets.US_ASCII),
+                    new AiProviders.Model("vendor/model", 1000, null, null), "Reply", ""))
+                    .isInstanceOfSatisfying(AiProviders.Failure.class, failure -> {
+                        assertThat(failure.error()).isEqualTo(error);
+                        assertThat(failure.getMessage()).doesNotContain(KEY);
+                    });
+        }
+    }
+
+    @Test
+    void classifiesHttpClientTimeoutSeparately() {
+        var providers = new AiProviders(new ObjectMapper(), request -> {
+            throw new java.net.http.HttpTimeoutException("timed out");
+        }, "", "");
+        assertThatThrownBy(() -> providers.get("openrouter").verify(KEY.getBytes(StandardCharsets.US_ASCII)))
+                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                        failure -> assertThat(failure.error()).isEqualTo(AiProviders.Error.TIMEOUT));
     }
 
     @Test
@@ -168,10 +218,12 @@ class OpenRouterAdapterTest {
                     {"data":[
                       {"id":"vendor/no-architecture","context_length":8192},
                       {"id":"vendor/no-input-modalities","architecture":{"output_modalities":["text"]},"context_length":8192},
-                      {"id":"vendor/null-modalities","architecture":{"input_modalities":null,"output_modalities":null},"context_length":8192},
+                      {"id":"vendor/null-modalities","architecture":{"input_modalities":null,"output_modalities":null},"endpoints":null,"context_length":8192},
                       {"id":"vendor/empty-prices","context_length":8192,"pricing":{"prompt":"","completion":null}},
                       {"id":"vendor/empty-modalities","architecture":{"input_modalities":[],"output_modalities":[]},"context_length":8192},
                       {"id":"vendor/wrong-modality-type","architecture":{"output_modalities":"text"},"context_length":8192},
+                      {"id":"vendor/image-input-only","architecture":{"input_modalities":["image"],
+                       "output_modalities":["text"]},"context_length":8192},
                       {"id":"vendor/wrong-endpoints-type","endpoints":"/api/v1/chat/completions","context_length":8192},
                       {"id":"vendor/malformed-prices","architecture":{"input_modalities":["text"],"output_modalities":["text"]},
                        "context_length":8192,"pricing":{"prompt":"not-a-number","completion":"-0.000001"}},
@@ -197,13 +249,42 @@ class OpenRouterAdapterTest {
     }
 
     @Test
+    void catalogOrdersModelsWithPartiallyFreePricesAfterFullyFreeModels() {
+        var providers = new AiProviders(new ObjectMapper(), request -> {
+            if (request.uri().getPath().endsWith("/key")) {
+                return reply(200, "{\"data\":{}}");
+            }
+            return reply(200, """
+                    {"data":[
+                      {"id":"vendor/zero-input","context_length":8192,
+                       "pricing":{"prompt":"0","completion":"0.000001"}},
+                      {"id":"vendor/zero-output","context_length":8192,
+                       "pricing":{"prompt":"0.000001","completion":"0"}},
+                      {"id":"vendor/fully-free","context_length":8192,"pricing":{"prompt":"0","completion":"0"}}
+                    ]}
+                    """);
+        }, "", "");
+
+        var models = providers.get("openrouter").listTextModels(KEY.getBytes(StandardCharsets.US_ASCII));
+
+        assertThat(models).extracting(AiProviders.Model::id).containsExactly(
+                "openrouter/free", "vendor/fully-free", "vendor/zero-input", "vendor/zero-output");
+    }
+
+    @Test
     void mapsOpenRouterHttpStatusesToStableProviderErrors() {
-        assertCatalogStatus(403, AiProviders.Error.AUTH);
+        var forbidden = new AiProviders(new ObjectMapper(), request -> request.uri().getPath().endsWith("/key")
+                ? reply(200, "{\"data\":{}}") : reply(403, "{}"), "", "")
+                .get("openrouter").listTextCatalog(KEY.getBytes(StandardCharsets.US_ASCII));
+        assertThat(forbidden.state()).isEqualTo(AiProviders.CatalogState.FORBIDDEN);
         assertCatalogStatus(402, AiProviders.Error.QUOTA);
         assertCatalogStatus(429, AiProviders.Error.QUOTA);
         assertCatalogStatus(404, AiProviders.Error.MODEL);
         assertCatalogStatus(500, AiProviders.Error.NETWORK);
+        assertCatalogStatus(503, AiProviders.Error.OVERLOAD);
+        assertCatalogStatus(504, AiProviders.Error.TIMEOUT);
         assertCatalogStatus(400, AiProviders.Error.RESPONSE);
+        assertCatalogStatus(101, AiProviders.Error.RESPONSE);
     }
 
     @org.junit.jupiter.params.ParameterizedTest
@@ -223,6 +304,7 @@ class OpenRouterAdapterTest {
     @Test
     void rejectsMalformedCatalogEnvelopeAndProviderErrorPayload() {
         assertCatalogFailure("[]", AiProviders.Error.RESPONSE);
+        assertCatalogFailure("{\"data\":{}}", AiProviders.Error.RESPONSE);
         assertCatalogFailure("{\"error\":{\"message\":\"denied\"}}", AiProviders.Error.RESPONSE);
     }
 
@@ -322,6 +404,21 @@ class OpenRouterAdapterTest {
 
         assertThat(models).extracting(AiProviders.Model::id)
                 .contains("vendor/future", "vendor/no-expiry");
+    }
+
+    @Test
+    void acceptsChatEndpointAfterOtherAdvertisedEndpoint() {
+        var providers = new AiProviders(new ObjectMapper(), request -> {
+            if (request.uri().getPath().endsWith("/key")) {
+                return reply(200, "{\"data\":{}}");
+            }
+            return reply(200, "{\"data\":[{\"id\":\"vendor/multi-endpoint\","
+                    + "\"context_length\":8192,\"endpoints\":[\"/api/v1/responses\","
+                    + "\"/api/v1/chat/completions\"]}]}");
+        }, "", "");
+
+        assertThat(providers.get("openrouter").listTextModels(KEY.getBytes(StandardCharsets.US_ASCII)))
+                .extracting(AiProviders.Model::id).contains("vendor/multi-endpoint");
     }
 
     @Test

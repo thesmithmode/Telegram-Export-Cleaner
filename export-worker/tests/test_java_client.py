@@ -467,12 +467,13 @@ class TestUploadFileToJava:
         finally:
             p.stop()
 
-    async def test_400_returns_none_without_retry(self):
+    @pytest.mark.parametrize("status", [400, 401, 413])
+    async def test_permanent_client_errors_return_none_without_retry(self, status):
         client, p = _make_client(max_retries=3)
         try:
             path = _make_temp_json()
             try:
-                stream = _StreamSideEffect(_StreamResponse(400, "Bad request"))
+                stream = _StreamSideEffect(_StreamResponse(status, "Bad request"))
                 client._http_client.stream = stream
                 result = await client._upload_file_to_java(path)
                 assert result is None
@@ -1873,7 +1874,7 @@ class TestNotifyUserFailure:
         try:
             client._http_client.post = AsyncMock(return_value=MagicMock(status_code=200))
 
-            await client.notify_user_failure(123, "task_1", "Chat not accessible")
+            assert await client.notify_user_failure(123, "task_1", "Chat not accessible") is True
 
             client._http_client.post.assert_called_once()
             call_args = client._http_client.post.call_args
@@ -1910,9 +1911,18 @@ class TestNotifyUserFailure:
         try:
             client._http_client.post = AsyncMock(side_effect=Exception("connection refused"))
             # Must not raise
-            await client.notify_user_failure(123, "task_1", "err")
+            assert await client.notify_user_failure(123, "task_1", "err") is False
         finally:
             p.stop()
+
+    async def test_reports_rejected_notification(self):
+        client, p = _make_client()
+        try:
+            client._post = AsyncMock(return_value=MagicMock(status_code=429))
+            assert await client.notify_user_failure(123, "task_1", "err") is False
+        finally:
+            p.stop()
+
 
 # ---------- notify_empty_export + _format_period ------------------------
 
@@ -2750,3 +2760,307 @@ async def test_invalid_receipt_body_does_not_turn_confirmed_upload_into_failure(
         client.delivery_receipt.assert_not_awaited()
     finally:
         await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry_after,retries", [(2, 1), (600, 0), ("bad", 0)])
+async def test_send_document_retries_only_explicit_short_telegram_rate_limit(retry_after, retries):
+    import io
+    import httpx
+
+    client = JavaBotClient()
+    responses = [httpx.Response(429, json={"parameters": {"retry_after": retry_after}})]
+    if retries:
+        responses.append(httpx.Response(200, json={"result": {"message_id": 321}}))
+    post = AsyncMock(side_effect=responses)
+    sent = []
+    try:
+        with patch.object(client._http_client, "post", post), patch("java_client.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            assert await client._send_single_file(1, "task", io.BytesIO(b"export"), "export.txt", "", sent) is bool(retries)
+        assert post.await_count == 1 + retries
+        if retries:
+            sleep.assert_awaited_once_with(retry_after)
+            assert sent == [321]
+        else:
+            sleep.assert_not_awaited()
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_progress_start_preserves_existing_message_when_edit_fails():
+    client = MagicMock()
+    client.send_progress_update = AsyncMock(return_value=None)
+    tracker = ProgressTracker(client, 1, "task", progress_message_id=123)
+
+    await tracker.start()
+
+    assert tracker.message_id == 123
+
+@pytest.mark.asyncio
+async def test_multipart_limit_rejects_oversized_export_before_upload(tmp_path):
+    path = tmp_path / "large.txt"
+    path.write_bytes(b"x" * 201)
+    client = JavaBotClient()
+    try:
+        with patch("java_client.TELEGRAM_MAX_FILE_SIZE_BYTES", 10), patch.object(
+            client, "_send_single_file", new_callable=AsyncMock
+        ) as send:
+            assert not await client._send_file_path_to_user(1, "task", path, "large.txt")
+            send.assert_not_awaited()
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind,attempts", [("missing_delay", 1), ("repeated_429", 3), ("read_timeout", 1)])
+async def test_document_upload_does_not_repeat_an_ambiguous_or_exhausted_request(kind, attempts):
+    import io
+    import httpx
+
+    client = JavaBotClient()
+    post = AsyncMock()
+    if kind == "read_timeout":
+        post.side_effect = httpx.ReadTimeout("The response may have been lost")
+    else:
+        response = {} if kind == "missing_delay" else {"parameters": {"retry_after": 1}}
+        post.return_value = httpx.Response(429, json=response)
+    try:
+        with patch.object(client._http_client, "post", post), patch("java_client.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            assert not await client._send_single_file(1, "task", io.BytesIO(b"data"), "file.txt", "")
+        assert post.await_count == attempts
+        assert sleep.await_count == attempts - 1
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_file_splitter_never_sends_part_21(tmp_path):
+    original = tmp_path / "source.txt"
+    original.write_bytes(b"a" * 20)
+    client = JavaBotClient()
+
+    async def many_small_parts(*args, **kwargs):
+        for part in range(21):
+            path = tmp_path / f"part-{part}.txt"
+            path.write_bytes(b"a")
+            yield path
+
+    try:
+        with patch("java_client.TELEGRAM_MAX_FILE_SIZE_BYTES", 10), patch.object(
+            client, "_split_file_by_size", many_small_parts
+        ), patch.object(
+            client, "_send_single_file", new_callable=AsyncMock, return_value=True
+        ) as send:
+            assert not await client._send_file_path_to_user(1, "task", original, "out.txt")
+        assert send.await_count == 20
+        assert not list(tmp_path.glob("part-*.txt"))
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_linked_json_staging_refuses_full_disk_before_writing(tmp_path):
+    client, settings_patch = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
+    try:
+        with patch.object(client, "_has_free_disk_for_write", return_value=False):
+            with pytest.raises(OSError, match="Not enough free disk space"):
+                await client._stream_to_temp_json([], 0, preserve_links=True)
+        assert not list(tmp_path.iterdir())
+    finally:
+        settings_patch.stop()
+
+
+@pytest.mark.asyncio
+async def test_linked_json_staging_rechecks_reserve_in_long_stream(tmp_path):
+    client, settings_patch = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
+    try:
+        message = ExportedMessage(id=1, date="2025-01-01T00:00:00", text="sample")
+        with patch("java_client._DISK_FREE_CHECK_INTERVAL_BYTES", 1), patch.object(
+            client, "_has_free_disk_for_write", side_effect=[True, True, False]
+        ) as free:
+            with pytest.raises(OSError, match="exhausted the disk reserve"):
+                await client._stream_to_temp_json([message, message], 2, preserve_links=True)
+        assert free.call_count == 3
+        assert not list(tmp_path.iterdir())
+    finally:
+        settings_patch.stop()
+
+
+@pytest.mark.asyncio
+async def test_queue_position_failure_through_java_is_best_effort():
+    client, settings_patch = _make_client()
+    try:
+        client._http_client.post.side_effect = TimeoutError("test Java outage")
+        await client.update_queue_position(
+            9, 3, 5, 6, task_id="queue-test", bot_user_id=42, position_bucket="2-5"
+        )
+        call = client._http_client.post.await_args
+        assert call.args[0].endswith("/api/worker/queue-position")
+        assert call.kwargs["data"]["taskId"] == "queue-test"
+        assert call.kwargs["data"]["positionBucket"] == "2-5"
+        assert "cancelButtonText" not in call.kwargs["data"]
+    finally:
+        settings_patch.stop()
+
+
+@pytest.mark.asyncio
+async def test_bot_api_slot_shares_redis_keys_and_leaves_java_calls_alone():
+    from pathlib import Path
+
+    client, settings_patch = _make_client()
+    client.bot_rate_redis = AsyncMock()
+    client.bot_rate_redis.eval.side_effect = [20, 0, 0]
+    try:
+        with patch("java_client.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            telegram = "https://api.telegram.org/botsynthetic/sendMessage"
+            await client._post(telegram, data={"chat_id": 42})
+            await client._post(telegram, json={"chat_id": 42})
+            await client._post("http://java-bot:8080/api/convert", data={"chat_id": 42})
+        sleep.assert_awaited_once_with(.02)
+        assert [args.args[1:] for args in client.bot_rate_redis.eval.await_args_list] == [
+            (2, "{tec-bot-api}:global", "{tec-bot-api}:chat:42")
+        ] * 3
+        expected = Path(__file__).resolve().parents[2] / "src/main/resources/redis/bot-api-slot.lua"
+        assert client.bot_rate_redis.eval.await_args.args[0].encode("utf-8") == expected.read_bytes()
+        assert client._http_client.post.await_count == 3
+    finally:
+        settings_patch.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delay", [0, 200, None])
+async def test_bot_api_background_admission_is_shared_and_never_queues(delay):
+    import httpx
+    from redis.exceptions import ConnectionError
+
+    client, settings_patch = _make_client()
+    client.bot_rate_redis = AsyncMock()
+    if delay is None:
+        client.bot_rate_redis.eval.side_effect = ConnectionError("synthetic")
+    else:
+        client.bot_rate_redis.eval.return_value = delay
+    try:
+        def post():
+            return client._post("https://api.telegram.org/botsynthetic/editMessageText",
+                                data={"chat_id": 42}, _background=True)
+        if delay == 0:
+            await post()
+            client._http_client.post.assert_awaited_once()
+        else:
+            with pytest.raises(httpx.PoolTimeout):
+                await post()
+            client._http_client.post.assert_not_awaited()
+        assert client.bot_rate_redis.eval.await_args.args[1:] == (
+            3, "{tec-bot-api}:global", "{tec-bot-api}:chat:42", "{tec-bot-api}:background", "background",
+        )
+    finally:
+        settings_patch.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outage", [True, False])
+async def test_bot_api_slot_only_fails_open_for_redis_outage(outage):
+    import httpx
+    from redis.exceptions import ConnectionError
+
+    client, settings_patch = _make_client()
+    client.bot_rate_redis = AsyncMock()
+    client.bot_rate_redis.eval.side_effect = ConnectionError("synthetic") if outage else TimeoutError()
+    try:
+        if outage:
+            await client._post("https://api.telegram.org/botsynthetic/sendMessage")
+            client._http_client.post.assert_awaited_once()
+        else:
+            with pytest.raises(httpx.PoolTimeout):
+                await client._post("https://api.telegram.org/botsynthetic/sendMessage")
+            client._http_client.post.assert_not_awaited()
+    finally:
+        settings_patch.stop()
+
+
+@pytest.mark.asyncio
+async def test_terminal_send_message_retries_explicit_429_once_after_readmission():
+    client, settings_patch = _make_client()
+    client.bot_rate_redis = AsyncMock()
+    client.bot_rate_redis.eval.return_value = 0
+    throttled = MagicMock(status_code=429)
+    throttled.json.return_value = {"parameters": {"retry_after": 60}}
+    delivered = MagicMock(status_code=200)
+    client._http_client.post.side_effect = [throttled, delivered]
+    try:
+        with patch("java_client.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            result = await client._post(
+                "https://api.telegram.org/botsynthetic/sendMessage",
+                data={"chat_id": 42}, _terminal_message=True,
+            )
+        assert result is delivered
+        sleep.assert_awaited_once_with(60)
+        assert client._http_client.post.await_count == 2
+        assert client.bot_rate_redis.eval.await_count == 2
+    finally:
+        settings_patch.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [None, {"parameters": {"retry_after": 61}},
+                                  {"parameters": {"retry_after": "7"}}])
+async def test_terminal_send_message_does_not_retry_unusable_rate_limit_delay(body):
+    client, settings_patch = _make_client()
+    try:
+        response = MagicMock(status_code=429)
+        if body is None:
+            response.json.side_effect = ValueError("not a JSON response")
+        else:
+            response.json.return_value = body
+        client._http_client.post.return_value = response
+        assert await client._post(
+            "https://api.telegram.org/botsynthetic/sendMessage",
+            data={"chat_id": 42}, _terminal_message=True,
+        ) is response
+        client._http_client.post.assert_awaited_once()
+    finally:
+        settings_patch.stop()
+
+
+@pytest.mark.asyncio
+async def test_progress_already_updated_is_reported_as_delivered():
+    client, settings_patch = _make_client()
+    try:
+        client._http_client.post.return_value = MagicMock(
+            status_code=400, text="Bad Request: message is not modified",
+        )
+        assert await client.send_progress_update(42, "fixture", 10, progress_message_id=5) == 5
+    finally:
+        settings_patch.stop()
+
+
+@pytest.mark.asyncio
+async def test_terminal_send_message_does_not_retry_ambiguous_transport_error():
+    client, settings_patch = _make_client()
+    client._http_client.post.side_effect = TimeoutError("ambiguous")
+    try:
+        with pytest.raises(TimeoutError):
+            await client._post(
+                "https://api.telegram.org/botsynthetic/sendMessage",
+                data={"chat_id": 42}, _terminal_message=True,
+            )
+        client._http_client.post.assert_awaited_once()
+    finally:
+        settings_patch.stop()
+
+
+@pytest.mark.asyncio
+async def test_confirmed_part_is_not_uploaded_twice():
+    import io
+
+    client, settings_patch = _make_client()
+    client.delivery_receipt_lookup = AsyncMock(return_value=701)
+    try:
+        sent = []
+        assert await client._send_single_file(42, "original-task", io.BytesIO(b"x"), "part1.txt", "", sent)
+        assert sent == [701]
+        client.delivery_receipt_lookup.assert_awaited_once_with("original-task", "part1.txt")
+        client._http_client.post.assert_not_awaited()
+    finally:
+        settings_patch.stop()

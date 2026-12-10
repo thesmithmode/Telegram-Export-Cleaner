@@ -112,7 +112,10 @@ class MessageCache:
         db_dir = os.path.dirname(self.db_path)
         if db_dir:
             os.makedirs(db_dir, exist_ok=True)
+        new_db = not os.path.exists(self.db_path) or os.path.getsize(self.db_path) == 0
         self._db = await aiosqlite.connect(self.db_path)
+        if new_db:
+            await self._db.execute("PRAGMA auto_vacuum=INCREMENTAL")
 
         # Миграция page_size: SQLite требует VACUUM для смены page_size на existing БД.
         # Делается один раз; при повторных стартах current_page_size == target → skip.
@@ -1528,6 +1531,83 @@ class MessageCache:
             "DELETE FROM chat_meta WHERE chat_id=? AND topic_id=?", (chat_id, topic_id)
         )
 
+    async def _trim_chat_cache_to_row_cap(
+        self, chat_id: int, topic_id: int, row_cap: int,
+    ) -> int:
+        """Drop oldest message rows while retaining accurate cache metadata."""
+        async with self._db.execute(
+            "SELECT COUNT(*) FROM messages WHERE chat_id=? AND topic_id=?",
+            (chat_id, topic_id),
+        ) as cur:
+            row = await cur.fetchone()
+        count = int(row[0] if row else 0)
+        excess = max(0, count - row_cap)
+        if not excess:
+            return 0
+
+        await self._db.execute(
+            "DELETE FROM messages WHERE chat_id=? AND topic_id=? AND msg_id IN ("
+            " SELECT msg_id FROM messages WHERE chat_id=? AND topic_id=?"
+            " ORDER BY msg_id ASC LIMIT ?) ",
+            (chat_id, topic_id, chat_id, topic_id, excess),
+        )
+        async with self._db.execute(
+            "SELECT MIN(msg_id) FROM messages WHERE chat_id=? AND topic_id=?",
+            (chat_id, topic_id),
+        ) as cur:
+            row = await cur.fetchone()
+        min_retained_id = row[0] if row else None
+
+        # Ranges below the first retained row are no longer cached. Preserve
+        # confirmed coverage above that point, clipping a range that crosses it.
+        if min_retained_id is None:
+            await self._db.execute(
+                "DELETE FROM chat_id_ranges WHERE chat_id=? AND topic_id=?",
+                (chat_id, topic_id),
+            )
+            await self._db.execute(
+                "DELETE FROM chat_id_coverage_ranges WHERE chat_id=? AND topic_id=?",
+                (chat_id, topic_id),
+            )
+        else:
+            for table in ("chat_id_ranges", "chat_id_coverage_ranges"):
+                await self._db.execute(
+                    f"DELETE FROM {table} WHERE chat_id=? AND topic_id=? AND max_id<?",
+                    (chat_id, topic_id, min_retained_id),
+                )
+                await self._db.execute(
+                    f"UPDATE {table} SET min_id=? WHERE chat_id=? AND topic_id=? AND min_id<?",
+                    (min_retained_id, chat_id, topic_id, min_retained_id),
+                )
+
+        # Date coverage implies all rows for those days remain available. Once
+        # old rows are pruned, conservatively force date-scoped exports to refill.
+        await self._db.execute(
+            "DELETE FROM chat_date_ranges WHERE chat_id=? AND topic_id=?",
+            (chat_id, topic_id),
+        )
+        async with self._db.execute(
+            _CHAT_META_SIZE_SELECT_SQL, (chat_id, topic_id),
+        ) as cur:
+            meta = await cur.fetchone()
+        new_count, new_size = meta if meta else (0, 0)
+        await self._db.execute(
+            "UPDATE chat_meta SET msg_count=?, size_bytes=? WHERE chat_id=? AND topic_id=?",
+            (new_count, new_size, chat_id, topic_id),
+        )
+        return excess
+
+    def _effective_cache_target(self, logical_size: int) -> int:
+        configured = int(self.max_disk_bytes * 0.9)
+        try:
+            space = shutil.disk_usage(os.path.dirname(self.db_path) or ".")
+        except OSError:
+            return configured
+        reserve = max(0, settings.EXPORT_MIN_FREE_DISK_MB) * 1024 * 1024
+        # The cache shares this filesystem with recovery and staging. Cache
+        # only up to half of it and do not consume the export disk reserve.
+        return min(configured, space.total // 2, max(0, logical_size + space.free - reserve))
+
     async def _evict_impl(self) -> int:
         if self._db is None:
             return 0
@@ -1538,9 +1618,9 @@ class MessageCache:
             row = await cur.fetchone()
             total_bytes: int = row[0] if row else 0
 
-        target = int(self.max_disk_bytes * 0.9)
         artifact_bytes = await self._artifact_total_bytes()
         total_with_artifacts = total_bytes + artifact_bytes
+        target = self._effective_cache_target(total_with_artifacts)
 
         artifact_budget = min(
             self.artifact_max_bytes,
@@ -1551,55 +1631,115 @@ class MessageCache:
             artifact_bytes = await self._artifact_total_bytes()
             total_with_artifacts = total_bytes + artifact_bytes
 
-        if total_with_artifacts <= target:
-            return 0
-
-        # Fetch candidates sorted oldest-first (LRU)
+        expire_before = time.time() - self.ttl if self.ttl > 0 else None
+        row_cap = self.max_messages_per_chat if self.max_messages_per_chat > 0 else None
+        # Always include expired or oversized entries, even below the byte
+        # budget. Keep the existing LRU ordering for size pressure.
         async with self._db.execute(
-            "SELECT chat_id, topic_id, size_bytes FROM chat_meta ORDER BY last_accessed ASC"
+            """SELECT chat_id, topic_id, size_bytes,
+                      (last_accessed < COALESCE(?, last_accessed)) AS expired,
+                      (msg_count > COALESCE(?, msg_count)) AS oversized
+               FROM chat_meta
+               WHERE ? OR last_accessed < COALESCE(?, last_accessed)
+                       OR msg_count > COALESCE(?, msg_count)
+               ORDER BY (last_accessed < COALESCE(?, last_accessed)
+                         OR msg_count > COALESCE(?, msg_count)) DESC,
+                        last_accessed ASC""",
+            (expire_before, row_cap, total_with_artifacts > target,
+             expire_before, row_cap, expire_before, row_cap),
         ) as cur:
             candidates = await cur.fetchall()
 
-        evicted = 0
+        if not candidates:
+            return 0
+
+        changed_topics: set[tuple[int, int]] = set()
         evicted_topic0_chat_ids: list[int] = []
+
+        async def evict_topic(chat_id: int, topic_id: int, size: int) -> None:
+            nonlocal artifact_bytes, total_bytes, total_with_artifacts
+            async with self._db.execute(
+                "SELECT file_path, file_size FROM export_artifacts"
+                " WHERE chat_id=? AND topic_id=?",
+                (chat_id, topic_id),
+            ) as cur:
+                artifact_rows = await cur.fetchall()
+            artifact_paths = [row[0] for row in artifact_rows]
+            chat_artifact_bytes = sum(int(row[1]) for row in artifact_rows)
+            if chat_artifact_bytes:
+                await self._db.execute(
+                    "DELETE FROM export_artifacts WHERE chat_id=? AND topic_id=?",
+                    (chat_id, topic_id),
+                )
+                # Artifact metadata is dropped separately because artifacts are
+                # derived cache; unlink only after that deletion is committed.
+                await self._db.commit()
+                for file_path in artifact_paths:
+                    self._unlink_artifact_file(file_path)
+                artifact_bytes -= chat_artifact_bytes
+                total_with_artifacts -= chat_artifact_bytes
+            await self._delete_chat_cache_rows(chat_id, topic_id)
+            if topic_id == 0:
+                evicted_topic0_chat_ids.append(int(chat_id))
+            self._chat_locks.pop(chat_id, None)
+            total_bytes -= size
+            total_with_artifacts -= size
+            changed_topics.add((int(chat_id), int(topic_id)))
+            topic_info = f" topic={topic_id}" if topic_id else ""
+            logger.info(
+                "Evicted LRU cache for chat %s%s (%s KB freed, remaining ~%s MB)",
+                chat_id, topic_info, (size + chat_artifact_bytes) // 1024,
+                total_with_artifacts // 1024 // 1024,
+            )
+
         try:
-            for chat_id, topic_id, size in candidates:
-                if total_with_artifacts <= target:
-                    break
+            for chat_id, topic_id, size, expired, oversized in candidates:
+                if not expired and not oversized:
+                    continue
                 if (chat_id, topic_id) in self._active_exports:
                     continue
-                async with self._db.execute(
-                    "SELECT file_path, file_size FROM export_artifacts"
-                    " WHERE chat_id=? AND topic_id=?",
-                    (chat_id, topic_id),
-                ) as cur:
-                    artifact_rows = await cur.fetchall()
-                artifact_paths = [row[0] for row in artifact_rows]
-                chat_artifact_bytes = sum(int(row[1]) for row in artifact_rows)
-                if chat_artifact_bytes:
-                    await self._db.execute(
-                        "DELETE FROM export_artifacts WHERE chat_id=? AND topic_id=?",
-                        (chat_id, topic_id),
+
+                # TTL expiry retains its original whole-topic semantics. Apply
+                # that policy before trimming row caps, and both before byte LRU.
+                if expired:
+                    await evict_topic(chat_id, topic_id, int(size))
+                elif oversized and row_cap is not None:
+                    old_size = int(size)
+                    trimmed_rows = await self._trim_chat_cache_to_row_cap(
+                        chat_id, topic_id, row_cap,
                     )
-                    await self._db.commit()
-                    for file_path in artifact_paths:
-                        self._unlink_artifact_file(file_path)
-                    artifact_bytes -= chat_artifact_bytes
-                    total_with_artifacts -= chat_artifact_bytes
-                await self._delete_chat_cache_rows(chat_id, topic_id)
-                if topic_id == 0:
-                    evicted_topic0_chat_ids.append(int(chat_id))
-                # Также убираем lock — иначе dict растёт unbounded при долгом uptime
-                self._chat_locks.pop(chat_id, None)
-                total_bytes -= size
-                total_with_artifacts -= size
-                evicted += 1
-                topic_info = f" topic={topic_id}" if topic_id else ""
-                logger.info(
-                    f"Evicted LRU cache for chat {chat_id}{topic_info} "
-                    f"({(size + chat_artifact_bytes) // 1024} KB freed, "
-                    f"remaining ~{total_with_artifacts // 1024 // 1024} MB)"
-                )
+                    async with self._db.execute(
+                        "SELECT size_bytes FROM chat_meta WHERE chat_id=? AND topic_id=?",
+                        (chat_id, topic_id),
+                    ) as cur:
+                        meta = await cur.fetchone()
+                    new_size = int(meta[0]) if meta else 0
+                    size = old_size - new_size
+                    total_bytes -= size
+                    total_with_artifacts -= size
+                    if trimmed_rows and topic_id == 0:
+                        evicted_topic0_chat_ids.append(int(chat_id))
+                    if trimmed_rows:
+                        changed_topics.add((int(chat_id), int(topic_id)))
+                        logger.info(
+                            "Trimmed oldest cache rows for chat %s topic=%s (%s rows)",
+                            chat_id, topic_id, trimmed_rows,
+                        )
+
+            # Only after mandatory TTL/cap policy has been applied, enforce
+            # byte pressure against the remaining topics in true LRU order.
+            if total_with_artifacts > target:
+                async with self._db.execute(
+                    "SELECT chat_id, topic_id, size_bytes FROM chat_meta"
+                    " ORDER BY last_accessed ASC"
+                ) as cur:
+                    lru_candidates = await cur.fetchall()
+                for chat_id, topic_id, size in lru_candidates:
+                    if total_with_artifacts <= target:
+                        break
+                    if (chat_id, topic_id) in self._active_exports:
+                        continue
+                    await evict_topic(chat_id, topic_id, int(size))
             # Artifact metadata is dropped separately because artifact files are derived cache.
             # Message rows and ranges stay in one transaction to avoid phantom ranges.
             await self._db.commit()
@@ -1610,10 +1750,38 @@ class MessageCache:
                 logger.warning(f"rollback failed during evict: {rb_exc}")
             raise
 
-        for chat_id in evicted_topic0_chat_ids:
+        for chat_id in set(evicted_topic0_chat_ids):
             await self._invalidate_cache_ranges_in_redis(chat_id)
+        return len(changed_topics)
 
-        return evicted
+    async def reclaim_idle_pages(self) -> int:
+        """Return one bounded batch of free pages to disk between exports."""
+        if self._db is None or self._active_exports:
+            return 0
+        try:
+            # Use a separate zero-wait connection. A concurrent reader or
+            # writer must not delay the next export behind SQLite's busy timeout.
+            async with aiosqlite.connect(self.db_path, timeout=0) as db:
+                async with db.execute("PRAGMA auto_vacuum") as cur:
+                    mode = await cur.fetchone()
+                if mode != (2,):
+                    return 0
+                async with db.execute("PRAGMA freelist_count") as cur:
+                    before, = await cur.fetchone()
+                if not before:
+                    return 0
+                # This PRAGMA has no result columns. Python's cursor API
+                # may step only once, whereas executescript runs every
+                # step to completion before returning.
+                await db.executescript(f"PRAGMA incremental_vacuum({min(before, 256)});")
+                async with db.execute("PRAGMA freelist_count") as cur:
+                    after, = await cur.fetchone()
+                async with db.execute("PRAGMA wal_checkpoint(PASSIVE)") as cur:
+                    await cur.fetchone()
+                return int(before - after)
+        except aiosqlite.OperationalError as exc:
+            logger.debug("Skipped idle cache vacuum: %s", exc)
+            return 0
 
     # ------------------------------------------------------------------ #
     # Date/timestamp helpers
