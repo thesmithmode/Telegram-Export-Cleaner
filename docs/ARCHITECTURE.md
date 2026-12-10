@@ -81,10 +81,10 @@ Staging: `telegram_export_*_processing` — crash-safe. Worker при старт
 - `active_export:{userId}` — запрет параллельного экспорта
 - `cancel_export:{taskId}` — флаг запроса отмены (проверяется каждые 200 msg + FloodWait)
 - `job:sending:{taskId}` — временный барьер против обещания отмены после начала передачи результата
-- `queue_msg:{taskId}` — chat/message ID исходного сообщения бота; воркер редактирует его для очереди и прогресса и продлевает TTL heartbeat-ом
+- `queue_msg:{taskId}` — chat/message ID исходного сообщения бота; воркер редактирует его для очереди и прогресса и продлевает TTL вместе с арендой задачи
 - `job:processing|completed|failed:{taskId}` — lifecycle маркеры
 - `canonical:{input}` → canonical chat ID (кэш нормализации)
-- `worker:heartbeat:{taskId}` — JSON `{ts, stage}` TTL 120s; piggybacked на cancel-poll. Observability для долгих экспортов без kill-логики.
+- `worker:heartbeat:{taskId}` — JSON `{ts, stage}` TTL 120s; отметка прогресса и стадии. Watchdog и продление аренды работают отдельно.
 - `stats:events` (Redis Stream) — события экспорта → Dashboard ingestion
 
 ---
