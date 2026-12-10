@@ -343,9 +343,8 @@ class TestProcessJobErrorMapping:
         assert payload.error_code == expected_code
 
     @pytest.mark.asyncio
-    async def test_session_invalid_maps_user_text_and_exits(self, worker):
-        """SESSION_INVALID — permanent: send_response с правильным mapping + sys.exit(1).
-        Worker не продолжает, supervisor рестартанёт контейнер. Алерт админа — best-effort."""
+    async def test_session_invalid_maps_user_text_and_idles(self, worker):
+        """SESSION_INVALID fails this job and idles the worker until refresh."""
         from unittest.mock import patch, AsyncMock as _AM
         worker.telegram_client.verify_and_get_info = _AM(
             return_value=(False, None, "SESSION_INVALID")
@@ -355,10 +354,9 @@ class TestProcessJobErrorMapping:
         worker.queue_consumer.mark_job_processing = _AM(return_value=True)
         worker.queue_consumer.mark_job_failed = _AM(return_value=True)
 
-        with patch("main.sys.exit") as mock_exit:
-            await worker.process_job(job)
+        await worker.process_job(job)
 
-        mock_exit.assert_called_once_with(1)
+        assert worker.session_invalid is True
         worker._alert_admin_session_invalid.assert_awaited_once()
         payload = worker.java_client.send_response.call_args[0][0]
         assert payload.status == "failed"
@@ -367,8 +365,8 @@ class TestProcessJobErrorMapping:
 
     @pytest.mark.asyncio
     async def test_session_invalid_does_not_recover_from_redis_vault(self, worker):
-        """SESSION_INVALID terminates without reading Redis session vault bearer credentials."""
-        from unittest.mock import patch, AsyncMock as _AM
+        """SESSION_INVALID idles without reading Redis session credentials."""
+        from unittest.mock import AsyncMock as _AM
 
         worker.telegram_client.verify_and_get_info = _AM(
             return_value=(False, None, "SESSION_INVALID")
@@ -379,10 +377,9 @@ class TestProcessJobErrorMapping:
         worker.queue_consumer.mark_job_processing = _AM(return_value=True)
         worker.queue_consumer.mark_job_failed = _AM(return_value=True)
 
-        with patch("main.sys.exit") as mock_exit:
-            await worker.process_job(job)
+        await worker.process_job(job)
 
-        mock_exit.assert_called_once_with(1)
+        assert worker.session_invalid is True
         worker._alert_admin_session_invalid.assert_awaited_once()
         worker.telegram_client.try_reconnect.assert_not_awaited()
 

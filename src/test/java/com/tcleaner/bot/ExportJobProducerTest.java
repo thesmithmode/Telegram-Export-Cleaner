@@ -86,6 +86,47 @@ class ExportJobProducerTest {
     }
 
     @Test
+    void enqueueUsesDurablePayloadWhenRedisLosesTheReply() {
+        when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString(),
+                eq("3600"), eq("604800"), eq("1000"))).thenAnswer(call -> {
+                    List<String> keys = call.getArgument(1);
+                    String payload = call.getArgument(3);
+                    when(valueOps.get(keys.get(1))).thenReturn(payload);
+                    throw new IllegalStateException("reply lost");
+                });
+
+        assertNotNull(jobProducer.enqueue(17L, 17L, "@channel"));
+    }
+
+    @Test
+    void keepsOriginalFailureWhenItsRedisConfirmationAlsoFails() {
+        RuntimeException lost = new IllegalStateException("reply lost");
+        RuntimeException unavailable = new IllegalStateException("confirmation unavailable");
+        when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString(),
+                eq("3600"), eq("604800"), eq("1000"))).thenThrow(lost);
+        when(valueOps.get(org.mockito.ArgumentMatchers.startsWith("job_json:"))).thenThrow(unavailable);
+
+        RuntimeException thrown = assertThrows(RuntimeException.class,
+                () -> jobProducer.enqueue(17L, 17L, "@channel"));
+        assertEquals(lost, thrown);
+        assertEquals(List.of(unavailable), List.of(thrown.getSuppressed()));
+    }
+
+    @Test
+    void enqueueHandlesARejectedRedisTransaction() {
+        stubInteractiveEnqueue(-2L);
+        assertThrows(org.springframework.dao.DataAccessResourceFailureException.class,
+                () -> jobProducer.enqueue(17L, 17L, "@channel"));
+    }
+
+    @Test
+    void subscriptionQueueSizeDoesNotDependOnInteractiveJobs() {
+        when(listOps.size("telegram_export_subscription")).thenReturn(null, 5L);
+        assertEquals(0L, jobProducer.getSubscriptionQueueLength());
+        assertEquals(5L, jobProducer.getSubscriptionQueueLength());
+    }
+
+    @Test
     void manualAndSubscriptionJobsUseTheirOwnLinkSettings() {
         when(users.preservesLinks(17L)).thenReturn(true);
         stubInteractiveEnqueue(1L);

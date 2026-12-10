@@ -65,8 +65,9 @@ public class SubscriptionScheduler {
         MDC.put("scheduler", "subscription");
         cyclesCounter.increment();
         try {
-            if (jobProducer.hasActiveProcessingJob() || jobProducer.getQueueLength() > 0) {
-                log.debug("Worker busy — subscription scheduler skipped");
+            long budget = 100 - jobProducer.getSubscriptionQueueLength();
+            if (budget <= 0) {
+                log.debug("Subscription backlog full; deferring new subscriptions");
                 return;
             }
 
@@ -91,7 +92,9 @@ public class SubscriptionScheduler {
             }
 
             for (ChatSubscription sub : candidates) {
-                processCandidate(sub, chatsById.get(sub.getChatRefId()), now);
+                if (processCandidate(sub, chatsById.get(sub.getChatRefId()), now) && --budget == 0) {
+                    break;
+                }
             }
         } catch (Exception e) {
             errorsCounter.increment();
@@ -102,23 +105,24 @@ public class SubscriptionScheduler {
         }
     }
 
-    private void processCandidate(ChatSubscription sub, Chat chat, Instant now) {
+    private boolean processCandidate(ChatSubscription sub, Chat chat, Instant now) {
         MDC.put("subscription_id", String.valueOf(sub.getId()));
         try {
             if (!isInDesiredWindow(sub, now)) {
-                return;
+                return false;
             }
             if (!isPeriodElapsed(sub, now)) {
-                return;
+                return false;
             }
 
             if (chat == null) {
                 errorsCounter.increment();
                 log.error("Chat not found for sub {}: chatRefId={}", sub.getId(), sub.getChatRefId());
                 subscriptionService.recordFailure(sub.getId());
-                return;
+                return false;
             }
             enqueueOne(sub, chat, now);
+            return true;
         } catch (Exception e) {
             errorsCounter.increment();
             log.error("Subscription {} processing failed: {}", sub.getId(), e.getMessage());
@@ -127,6 +131,7 @@ public class SubscriptionScheduler {
             } catch (Exception ex) {
                 log.error("Failed to record failure for sub {}: {}", sub.getId(), ex.getMessage());
             }
+            return false;
         } finally {
             MDC.remove("subscription_id");
         }

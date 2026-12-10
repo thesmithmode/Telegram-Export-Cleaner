@@ -230,10 +230,12 @@ class ExportBotTest {
         for (long owner = 1; owner <= 257; owner++) {
             batch.add(createCallbackUpdate(owner, owner, "private", "ai:add"));
         }
+        batch.add(createTextMessageUpdate(258L, "/start"));
         try {
             bot.getUpdatesConsumer().consume(batch);
             assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
-            assertThat(meterRegistry.get("bot.consume.overload.dropped").counter().count()).isEqualTo(1);
+            assertThat(meterRegistry.get("bot.consume.overload.dropped").counter().count()).isEqualTo(2);
+            verify(messengerMock, timeout(1000)).answerCallback("cb_ai:add");
         } finally {
             release.countDown();
             bot.shutdownUpdates();
@@ -495,6 +497,13 @@ class ExportBotTest {
         bot.registerBotCommands();
         verify(messengerMock).setMyCommands(any(), eq("pt"));
         verify(messengerMock, never()).setMyCommands(any(), eq("pt-BR"));
+    }
+
+    @Test
+    void shutdownFinishesWhenThereAreNoAdmittedUpdates() {
+        bot.drainOnShutdown();
+        bot.consume(createTextMessageUpdate(123L, "/start"));
+        verify(messengerMock, never()).sendWithKeyboard(anyLong(), anyString(), any());
     }
 
     @Test

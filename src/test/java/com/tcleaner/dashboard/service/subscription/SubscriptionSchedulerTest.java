@@ -97,25 +97,11 @@ class SubscriptionSchedulerTest {
     // ------------------------------------------------------------------ тесты
 
     @Test
-    @DisplayName("runDueSubscriptions: если hasActiveProcessingJob=true → подписка не ставится в очередь")
-    void skipsWhenWorkerIsProcessing() {
-        when(jobProducer.hasActiveProcessingJob()).thenReturn(true);
+    void skipsWhenSubscriptionBacklogIsFull() {
+        when(jobProducer.getSubscriptionQueueLength()).thenReturn(100L);
 
         scheduler.runDueSubscriptions();
 
-        verify(jobProducer, never()).enqueueSubscription(anyLong(), anyLong(), anyString(), isNull(), anyString(), anyString(), anyLong(), eq(false));
-        verify(repository, never()).findDueForRun(any());
-    }
-
-    @Test
-    @DisplayName("runDueSubscriptions: если getQueueLength>0 → подписка не ставится в очередь")
-    void skipsWhenQueueIsNotEmpty() {
-        when(jobProducer.hasActiveProcessingJob()).thenReturn(false);
-        when(jobProducer.getQueueLength()).thenReturn(3L);
-
-        scheduler.runDueSubscriptions();
-
-        verify(jobProducer, never()).enqueueSubscription(anyLong(), anyLong(), anyString(), isNull(), anyString(), anyString(), anyLong(), eq(false));
         verify(repository, never()).findDueForRun(any());
     }
 
@@ -123,8 +109,6 @@ class SubscriptionSchedulerTest {
     @DisplayName("runDueSubscriptions: idle + кандидат в окне → enqueue вызван + recordRunStarted вызван")
     void enqueuedAndRunStartedWhenIdleAndInWindow() {
         // Воркер свободен
-        when(jobProducer.hasActiveProcessingJob()).thenReturn(false);
-        when(jobProducer.getQueueLength()).thenReturn(0L);
 
         // Подписка: sinceDate = 25 ч назад, period = 24h → период истёк
         // desiredTimeMsk = текущее МСК + 4 мин → 5-минутное окно уже открылось.
@@ -164,8 +148,6 @@ class SubscriptionSchedulerTest {
     @Test
     @DisplayName("runDueSubscriptions: fromIso/toIso без наносекунд (формат YYYY-MM-DDTHH:MM:SS) — совместим с Python валидатором")
     void enqueuedDateFormatHasNoNanoseconds() {
-        when(jobProducer.hasActiveProcessingJob()).thenReturn(false);
-        when(jobProducer.getQueueLength()).thenReturn(0L);
 
         Instant sinceDate = Instant.now().minusSeconds(25 * 3600L);
         String desiredTime = mskHhMm(4);
@@ -212,8 +194,6 @@ class SubscriptionSchedulerTest {
     @Test
     @DisplayName("runDueSubscriptions: период ещё не прошёл (lastSuccessAt=5ч назад при period=24h) → skip")
     void skipsWhenPeriodNotElapsed() {
-        when(jobProducer.hasActiveProcessingJob()).thenReturn(false);
-        when(jobProducer.getQueueLength()).thenReturn(0L);
 
         // desiredTimeMsk = текущее МСК + 4 мин → 5-минутное окно уже открыто
         String desiredTime = mskHhMm(4);
@@ -233,8 +213,6 @@ class SubscriptionSchedulerTest {
     @Test
     @DisplayName("runDueSubscriptions: исключение при enqueueSubscription → recordRunStarted уже вызван (anti-duplicate), затем recordFailure")
     void recordsFailureOnException() {
-        when(jobProducer.hasActiveProcessingJob()).thenReturn(false);
-        when(jobProducer.getQueueLength()).thenReturn(0L);
 
         // Подписка в допустимом окне и период истёк
         Instant sinceDate = Instant.now().minusSeconds(25 * 3600L);
@@ -276,8 +254,6 @@ class SubscriptionSchedulerTest {
     @Test
     @DisplayName("runDueSubscriptions: fromIso/toIso передаются в UTC — Python worker (ensure_utc) получает правильное окно")
     void enqueuedDateRangeIsUtc() {
-        when(jobProducer.hasActiveProcessingJob()).thenReturn(false);
-        when(jobProducer.getQueueLength()).thenReturn(0L);
 
         Instant sinceDate = Instant.now().minusSeconds(25 * 3600L);
         String desiredTime = mskHhMm(4);
@@ -571,8 +547,6 @@ class SubscriptionSchedulerTest {
     @Test
     @DisplayName("runDueSubscriptions: чат не найден в БД → recordFailure вызван, остальные подписки продолжают обрабатываться")
     void recordsFailureWhenChatNotFound() {
-        when(jobProducer.hasActiveProcessingJob()).thenReturn(false);
-        when(jobProducer.getQueueLength()).thenReturn(0L);
 
         Instant sinceDate = Instant.now().minusSeconds(25 * 3600L);
         String desiredTime = mskHhMm(4);
@@ -599,8 +573,6 @@ class SubscriptionSchedulerTest {
     @Test
     @DisplayName("runDueSubscriptions: пустой список кандидатов → ранний выход, enqueue не вызывается")
     void emptyCandidatesEarlyReturn() {
-        when(jobProducer.hasActiveProcessingJob()).thenReturn(false);
-        when(jobProducer.getQueueLength()).thenReturn(0L);
         when(repository.findDueForRun(any())).thenReturn(List.of());
 
         scheduler.runDueSubscriptions();
@@ -613,8 +585,6 @@ class SubscriptionSchedulerTest {
     @Test
     @DisplayName("runDueSubscriptions: chatRepository.findAllById бросает exception → errors++ и graceful return")
     void chatRepositoryFailureIsGraceful() {
-        when(jobProducer.hasActiveProcessingJob()).thenReturn(false);
-        when(jobProducer.getQueueLength()).thenReturn(0L);
         ChatSubscription sub = activeSub(7L, 70L, 700L, 24, mskHhMm(4),
                 Instant.now().minusSeconds(25 * 3600L), null);
         when(repository.findDueForRun(any())).thenReturn(List.of(sub));
@@ -630,8 +600,6 @@ class SubscriptionSchedulerTest {
     @Test
     @DisplayName("processCandidate: recordFailure сам бросает exception → swallowed, не пробрасывается")
     void recordFailureExceptionIsGraceful() {
-        when(jobProducer.hasActiveProcessingJob()).thenReturn(false);
-        when(jobProducer.getQueueLength()).thenReturn(0L);
         // chat есть → enqueueOne идёт → jobProducer.enqueueSubscription бросает → catch на 120
         //   → recordFailure на 124 бросает → внутренний try/catch ловит (тестируемая ветка)
         ChatSubscription sub = activeSub(8L, 80L, 800L, 24, mskHhMm(4),
@@ -654,8 +622,6 @@ class SubscriptionSchedulerTest {
     @Test
     @DisplayName("runDueSubscriptions: критическая ошибка (repository.findDueForRun throws) → проглатывается")
     void criticalErrorIsGraceful() {
-        when(jobProducer.hasActiveProcessingJob()).thenReturn(false);
-        when(jobProducer.getQueueLength()).thenReturn(0L);
         when(repository.findDueForRun(any())).thenThrow(new RuntimeException("DB connection lost"));
 
         // Не должно бросить наружу

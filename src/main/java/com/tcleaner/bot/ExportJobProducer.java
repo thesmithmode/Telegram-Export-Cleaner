@@ -85,6 +85,7 @@ public class ExportJobProducer {
     private static final DefaultRedisScript<Long> ENQUEUE_INTERACTIVE = new DefaultRedisScript<>(
             """
                     if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
+                    if redis.call('EXISTS', KEYS[8]) == 1 then return -2 end
                     local size = redis.call('LLEN', KEYS[5]) + redis.call('LLEN', KEYS[6])
                     if size >= tonumber(ARGV[5]) then return -1 end
 
@@ -284,7 +285,7 @@ public class ExportJobProducer {
         boolean cached = isLikelyCached(chatId);
         String targetQueue = cached ? expressQueue : queueName;
         List<String> keys = List.of(activeKey, JOB_JSON_PREFIX + taskId, "job_queue:" + taskId,
-                QUEUE_MSG_REF_STATE_PREFIX + taskId, queueName, expressQueue, targetQueue);
+                QUEUE_MSG_REF_STATE_PREFIX + taskId, queueName, expressQueue, targetQueue, "worker:session_invalid");
         Long result;
         try {
             result = redis.execute(ENQUEUE_INTERACTIVE, keys, taskId, json,
@@ -335,6 +336,11 @@ public class ExportJobProducer {
             log.debug("Не удалось проверить кэш для {}: {}", chatId, e.getMessage());
             return false;
         }
+    }
+
+    public long getSubscriptionQueueLength() {
+        Long size = redis.opsForList().size(queueName + SUBSCRIPTION_QUEUE_SUFFIX);
+        return size == null ? 0 : size;
     }
 
     public long getQueueLength() {

@@ -88,6 +88,7 @@ class QueueConsumer:
         self.express_queue_name = self.queue_name + "_express"
         self.subscription_queue_name = self.queue_name + settings.REDIS_SUBSCRIPTION_QUEUE_SUFFIX
         self.redis_client: Optional[redis.Redis] = None
+        self._interactive_claims = 0
 
         # Staging queues: jobs are atomically moved here via LMOVE before processing.
         # If the worker crashes, jobs remaining in staging are recovered on restart.
@@ -155,11 +156,44 @@ class QueueConsumer:
         except Exception as e:
             logger.error(f"Error during disconnect: {e}")
 
+    async def renew_waiting_export_leases(self, seconds: int = 3600) -> None:
+        """Extend live interactive reservations while a job is still queued."""
+        if self.redis_client is None:
+            return
+        await self.redis_client.eval(
+            """
+            for _, queue in ipairs(KEYS) do
+                for _, payload in ipairs(redis.call('LRANGE', queue, 0, 999)) do
+                    local valid, job = pcall(cjson.decode, payload)
+                    if valid and type(job) == 'table' and type(job.user_id) == 'number'
+                       and job.user_id > 0 and type(job.task_id) == 'string' then
+                        local active = 'active_export:' .. string.format('%.0f', job.user_id)
+                        if redis.call('GET', active) == job.task_id then
+                            redis.call('EXPIRE', active, ARGV[1])
+                            redis.call('EXPIRE', 'job_json:' .. job.task_id, ARGV[1])
+                            redis.call('EXPIRE', 'job_queue:' .. job.task_id, ARGV[1])
+                            redis.call('EXPIRE', 'queue_msg:' .. job.task_id, ARGV[1])
+                        end
+                    end
+                end
+            end
+            """,
+            2, self.queue_name, self.express_queue_name, seconds,
+        )
+
     async def get_job(self) -> Optional[ExportRequest]:
         if not self.redis_client:
             raise RuntimeError("Not connected to Redis")
 
         try:
+            foreground = (
+                self.express_queue_name, self.staging_express_name,
+                self.queue_name, self.staging_name,
+            )
+            background = (self.subscription_queue_name, self.staging_subscription_name)
+            # Interactive lanes remain preferred, but cannot starve pending
+            # subscriptions indefinitely under continuous load.
+            slots = background + foreground if self._interactive_claims >= 8 else foreground + background
             claimed = await self.redis_client.eval(
                 """
                 for i = 1, #KEYS, 2 do
@@ -167,10 +201,7 @@ class QueueConsumer:
                     if item then return {KEYS[i+1], item} end
                 end
                 return nil
-                """, 6,
-                self.express_queue_name, self.staging_express_name,
-                self.queue_name, self.staging_name,
-                self.subscription_queue_name, self.staging_subscription_name,
+                """, 6, *slots,
             )
             if not claimed:
                 return None
@@ -183,6 +214,9 @@ class QueueConsumer:
                 await self._track_staging_job(job.task_id)
                 # Store payload + queue name so we can LREM on completion
                 await self._store_staging_payload(job.task_id, job_json, dest_queue)
+                self._interactive_claims = (
+                    0 if dest_queue == self.staging_subscription_name else min(8, self._interactive_claims + 1)
+                )
                 logger.debug(f"Got job from queue: {job.task_id}")
                 return job
 
