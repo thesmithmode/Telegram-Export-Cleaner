@@ -163,7 +163,8 @@
                             <rules>
                                 <bannedDependencies>
                                     <excludes>
-                                        <exclude>commons-logging:commons-logging</exclude>
+                                        <!-- Spring Framework 7 uses Commons Logging directly. -->
+                                        <exclude>commons-logging:commons-logging:(,1.3.6)</exclude>
                                         <exclude>log4j:log4j</exclude>
                                         <exclude>org.apache.logging.log4j:log4j-core:(,2.17.0)</exclude>
                                         <exclude>org.apache.logging.log4j:log4j-api:(,2.17.0)</exclude>
