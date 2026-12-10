@@ -183,8 +183,8 @@ class TestDeploymentWiring:
         build = (REPO_ROOT / ".github/workflows/build.yml").read_text(encoding="utf-8")
         assert "PREV_JAVA_ID=$(docker inspect --format='{{.Image}}' telegram-export-java-bot" in build
         assert "PREV_WORKER_ID=$(docker inspect --format='{{.Image}}' telegram-export-worker" in build
-        assert "IMAGE_TAG=rollback docker compose" in build, (
-            "compose использует фиксированный IMAGE_TAG, поэтому смены :latest недостаточно для отката"
+        assert "IMAGE_TAG=rollback previous_compose" in build, (
+            "откат должен поднимать старый тег с предыдущей Compose-конфигурацией"
         )
         assert 'if [ -z "$PREV_JAVA_ID" ] || [ -z "$PREV_WORKER_ID" ]; then' in build, (
             "неполная rollback-точка должна останавливать стек, а не запускать смешанную версию"
@@ -192,8 +192,8 @@ class TestDeploymentWiring:
 
     def test_deploy_backs_up_cache_before_recreating_worker(self):
         build = (REPO_ROOT / ".github/workflows/build.yml").read_text(encoding="utf-8")
-        backup = 'TELEGRAM_CLEANER_BASE="$HOST_DATA_PATH" ops/backup-cache.sh'
-        first_up = "docker compose -f docker-compose.prod.yml --env-file .env up -d --remove-orphans"
+        backup = 'TELEGRAM_CLEANER_BASE="$HOST_DATA_PATH" "$BACKUP_SCRIPT"'
+        first_up = "candidate_compose up -d --remove-orphans"
 
         assert "source: docker-compose.prod.yml,.env,ops/backup-cache.sh" in build, (
             "deploy должен копировать WAL-safe backup script на production host"
@@ -201,6 +201,7 @@ class TestDeploymentWiring:
         assert 'case "$HOST_DATA_PATH" in' in build and "/*) ;;" in build, (
             "backup нельзя запускать с пустым или относительным HOST_DATA_PATH"
         )
+        assert 'BACKUP_SCRIPT="$DEPLOY_CANDIDATE/ops/backup-cache.sh"' in build
         assert backup in build, "production deploy должен создавать cache snapshot"
         assert build.index(backup) < build.index(first_up), (
             "snapshot обязан завершиться до compose up, который запускает новый worker"
