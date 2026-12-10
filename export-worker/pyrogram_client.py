@@ -68,6 +68,9 @@ FloodWaitCallback = Callable[[int], Awaitable[None]]
 _ACTIVE_CANCEL_CHECK: ContextVar[Optional[CancelCheck]] = ContextVar(
     "active_telegram_cancel_check", default=None
 )
+_ACTIVE_HISTORY_PAGE_COUNT: ContextVar[Optional[list[int]]] = ContextVar(
+    "active_telegram_history_page_count", default=None
+)
 _JOB_REFETCH_COUNT: ContextVar[Optional[list[int]]] = ContextVar(
     "telegram_job_refetch_count", default=None
 )
@@ -98,11 +101,16 @@ async def _iterate_with_cancel_check(iterator, check: Optional[CancelCheck]):
     The context is reset before yielding to the caller, so a suspended export
     generator never leaks its task-local cancellation callback to its consumer.
     """
+    page_count = [0]
     try:
         while True:
             try:
-                with _cancel_check_scope(check):
-                    item = await anext(iterator)
+                token = _ACTIVE_HISTORY_PAGE_COUNT.set(page_count)
+                try:
+                    with _cancel_check_scope(check):
+                        item = await anext(iterator)
+                finally:
+                    _ACTIVE_HISTORY_PAGE_COUNT.reset(token)
             except StopAsyncIteration:
                 return
             yield item
@@ -489,6 +497,8 @@ class TelegramClient:
     _DIALOG_SYNC_BUDGET = 6
     _DIALOG_SYNC_WINDOW = 3600
     _NUMERIC_MISS_TTL = 600
+    _HISTORY_PAGE_PACE_AFTER = 30
+    _HISTORY_PAGE_PACE_SECONDS = 1.0
     _MAX_SKIPPED_MESSAGE_RATIO: float = 0.05
     _MAX_TOPIC_REFETCH_BATCHES: int = 50
     _MAX_HISTORY_REFETCH_BATCHES: int = 50
@@ -578,6 +588,15 @@ class TelegramClient:
             await self._wait_for_global_floodwait(
                 is_cancelled_fn=_ACTIVE_CANCEL_CHECK.get()
             )
+            if isinstance(query, (functions.messages.GetHistory, functions.messages.GetReplies)):
+                page_count = _ACTIVE_HISTORY_PAGE_COUNT.get()
+                if page_count is not None:
+                    page_count[0] += 1
+                    if page_count[0] > self._HISTORY_PAGE_PACE_AFTER:
+                        await cancellable_floodwait_sleep(
+                            self._HISTORY_PAGE_PACE_SECONDS,
+                            is_cancelled_fn=_ACTIVE_CANCEL_CHECK.get(),
+                        )
             # Surface FloodWait from every RPC so a single process-wide
             # deadline can pause all callers, including Pyrogram iterators.
             # Kurigram 2.2.28 sleeps whenever `seconds <= threshold` for a
