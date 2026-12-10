@@ -58,7 +58,7 @@ class ExportJobProducerRedisIntegrationTest {
     private String queueName;
     private String statsStreamKey;
     private String originalMaxmemory;
-    private String memoryFixtureKey;
+    private final Set<String> memoryFixtureKeys = new LinkedHashSet<>();
     private long userId;
     private final Set<String> taskIds = new LinkedHashSet<>();
 
@@ -86,8 +86,8 @@ class ExportJobProducerRedisIntegrationTest {
     @AfterEach
     void tearDown() {
         if (redis != null) {
-            if (memoryFixtureKey != null) {
-                redis.delete(memoryFixtureKey);
+            if (!memoryFixtureKeys.isEmpty()) {
+                redis.delete(memoryFixtureKeys);
             }
             if (originalMaxmemory != null) {
                 setRedisConfig("maxmemory", originalMaxmemory);
@@ -149,10 +149,17 @@ class ExportJobProducerRedisIntegrationTest {
     void enqueueRejectsHighMemoryPressureAndLeavesRoomForActiveTerminalWrites() {
         originalMaxmemory = getRedisConfig("maxmemory");
         setRedisConfig("maxmemory", Long.toString(64L * 1024 * 1024));
-        memoryFixtureKey = "tec_test:memory_fixture:" + namespace;
-        // 50 MiB is below maxmemory but above the admission threshold, which
-        // keeps at least 16 MiB (or 20%) available for in-flight terminal writes.
-        redis.opsForValue().set(memoryFixtureKey, "x".repeat(50 * 1024 * 1024));
+        // A single large SET temporarily counts both the Redis input buffer
+        // and the stored value. Fill incrementally to measure steady-state
+        // pressure without exceeding maxmemory during test setup.
+        String chunk = "x".repeat(256 * 1024);
+        long target = 50L * 1024 * 1024;
+        for (int i = 0; i < 250 && usedRedisMemory() < target; i++) {
+            String key = "tec_test:memory_fixture:" + namespace + ":" + i;
+            memoryFixtureKeys.add(key);
+            redis.opsForValue().set(key, chunk);
+        }
+        assertThat(usedRedisMemory()).isBetween(target, 62L * 1024 * 1024);
 
         org.assertj.core.api.Assertions.assertThatThrownBy(
                         () -> producer.enqueue(userId, userId, 123L))
@@ -178,6 +185,13 @@ class ExportJobProducerRedisIntegrationTest {
         assertThat(redis.hasKey(completedKey)).isTrue();
         assertThat(redis.hasKey(cancelledEventKey)).isTrue();
         assertThat(redis.opsForStream().size(statsStreamKey)).isEqualTo(1L);
+    }
+
+    private long usedRedisMemory() {
+        Properties memory = redis.execute((RedisCallback<Properties>) connection ->
+                connection.serverCommands().info("memory"));
+        assertThat(memory).isNotNull();
+        return Long.parseLong(memory.getProperty("used_memory"));
     }
 
     private String getRedisConfig(String key) {
