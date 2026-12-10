@@ -35,6 +35,7 @@ from pyrogram_client import (
 )
 from queue_consumer import (
     QUEUE_MSG_REF_STATE_TTL_SECONDS,
+    RECOVERY_REVIEW_TTL_SECONDS,
     QueueConsumer,
     create_queue_consumer,
 )
@@ -1359,22 +1360,28 @@ class ExportWorker:
                     continue
                 job = ExportRequest.model_validate_json(record["payload"])
                 marker = f"recovery:review:notified:{job.task_id}"
-                if await redis_client.exists(marker):
+                state = await redis_client.get(marker)
+                if state == "1":
                     continue
                 reason = "Export stopped after repeated worker failures. Please submit it again."
-                await self.queue_consumer.mark_job_failed(
-                    job.task_id, reason, job.subscription_id, job.user_id, job=job,
-                )
-                await self._cleanup_job(job)
-                if job.user_chat_id:
-                    await self.java_client.notify_user_failure(
-                        job.user_chat_id,
-                        job.task_id,
-                        reason,
-                        "RECOVERY_EXHAUSTED",
-                        **({"language": job.language} if job.language else {}),
-                    )
-                await redis_client.set(marker, "1", nx=True, ex=30 * 24 * 60 * 60)
+                if state != "finalized":
+                    if not await self.queue_consumer.mark_job_failed(
+                        job.task_id, reason, job.subscription_id, job.user_id, job=job,
+                    ):
+                        continue
+                    await self._cleanup_job(job)
+                    if job.user_chat_id:
+                        # Keep retries of the notice separate from job finalization.
+                        await redis_client.set(marker, "finalized", ex=RECOVERY_REVIEW_TTL_SECONDS)
+                if job.user_chat_id and not await self.java_client.notify_user_failure(
+                    job.user_chat_id,
+                    job.task_id,
+                    reason,
+                    "RECOVERY_EXHAUSTED",
+                    **({"language": job.language} if job.language else {}),
+                ):
+                    continue
+                await redis_client.set(marker, "1", ex=RECOVERY_REVIEW_TTL_SECONDS)
             except Exception as exc:
                 logger.warning("Could not notify recovery review job: %s", exc)
 

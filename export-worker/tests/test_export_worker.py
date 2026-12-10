@@ -593,7 +593,7 @@ async def test_recovery_review_notifies_exhausted_safe_job_only():
     ]
     redis = AsyncMock()
     redis.lrange.return_value = records
-    redis.exists.return_value = 0
+    redis.get.return_value = None
     worker.queue_consumer = AsyncMock()
     worker.queue_consumer.queue_name = "telegram_export"
     worker.queue_consumer.redis_client = redis
@@ -606,9 +606,11 @@ async def test_recovery_review_notifies_exhausted_safe_job_only():
     assert worker.queue_consumer.mark_job_failed.await_args.args[0] == job.task_id
     worker.java_client.notify_user_failure.assert_awaited_once()
     assert worker.java_client.notify_user_failure.await_args.args[:2] == (42, job.task_id)
-    redis.set.assert_awaited_once_with(
-        f"recovery:review:notified:{job.task_id}", "1", nx=True, ex=30 * 24 * 60 * 60
-    )
+    marker = f"recovery:review:notified:{job.task_id}"
+    assert redis.set.await_args_list == [
+        call(marker, "finalized", ex=30 * 24 * 60 * 60),
+        call(marker, "1", ex=30 * 24 * 60 * 60),
+    ]
 
 
 @pytest.mark.asyncio
@@ -847,7 +849,7 @@ async def test_recovery_review_scan_skips_invalid_ambiguous_and_already_notified
     ]
     redis = AsyncMock()
     redis.lrange.return_value = records
-    redis.exists.return_value = 1
+    redis.get.return_value = "1"
     worker.queue_consumer = AsyncMock()
     worker.queue_consumer.queue_name = "telegram_export"
     worker.queue_consumer.redis_client = redis
@@ -856,7 +858,7 @@ async def test_recovery_review_scan_skips_invalid_ambiguous_and_already_notified
     await worker._notify_recovery_review_failures()
 
     assert worker._review_scan_offset == 0
-    redis.exists.assert_awaited_once_with(f"recovery:review:notified:{job.task_id}")
+    redis.get.assert_awaited_once_with(f"recovery:review:notified:{job.task_id}")
     worker.queue_consumer.mark_job_failed.assert_not_awaited()
     worker.java_client.notify_user_failure.assert_not_awaited()
 
@@ -871,7 +873,7 @@ async def test_recovery_review_scan_notifies_without_chat_and_advances_offset():
     })
     redis = AsyncMock()
     redis.lrange.return_value = [payload] * 100
-    redis.exists.side_effect = [0] + [1] * 99
+    redis.get.side_effect = [None] + ["1"] * 99
     worker.queue_consumer = AsyncMock()
     worker.queue_consumer.queue_name = "telegram_export"
     worker.queue_consumer.redis_client = redis
@@ -3244,3 +3246,40 @@ async def test_queue_position_cooldown_does_not_hide_job_start():
     await worker._notify_queue_position(job, 0, 3)
 
     assert [entry.args[2] for entry in worker.java_client.update_queue_position.await_args_list] == [1, 0]
+
+
+@pytest.mark.asyncio
+async def test_recovery_review_retries_unaccepted_notice_without_finalizing_twice():
+    worker = ExportWorker()
+    job = ExportRequest(task_id="review-retry-notice", user_id=42, user_chat_id=42, chat_id=100)
+    record = json.dumps({
+        "reason": "max_recovery_attempts_exceeded", "payload": job.model_dump_json(),
+    })
+    marker = f"recovery:review:notified:{job.task_id}"
+    state = {}
+
+    async def set_state(key, value, **_kwargs):
+        state[key] = value
+        return True
+
+    redis = AsyncMock()
+    redis.lrange.return_value = [record]
+    redis.get.side_effect = state.get
+    redis.set.side_effect = set_state
+    worker.queue_consumer = AsyncMock()
+    worker.queue_consumer.queue_name = "telegram_export"
+    worker.queue_consumer.redis_client = redis
+    worker.queue_consumer.mark_job_failed.return_value = True
+    worker._cleanup_job = AsyncMock()
+    worker.java_client = AsyncMock()
+    worker.java_client.notify_user_failure.side_effect = [False, True]
+
+    await worker._notify_recovery_review_failures()
+    assert state.get(marker) != "1"
+    await worker._notify_recovery_review_failures()
+    await worker._notify_recovery_review_failures()
+
+    worker.queue_consumer.mark_job_failed.assert_awaited_once()
+    worker._cleanup_job.assert_awaited_once_with(job)
+    assert worker.java_client.notify_user_failure.await_count == 2
+    assert state[marker] == "1"

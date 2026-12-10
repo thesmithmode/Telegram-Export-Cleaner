@@ -1874,7 +1874,7 @@ class TestNotifyUserFailure:
         try:
             client._http_client.post = AsyncMock(return_value=MagicMock(status_code=200))
 
-            await client.notify_user_failure(123, "task_1", "Chat not accessible")
+            assert await client.notify_user_failure(123, "task_1", "Chat not accessible") is True
 
             client._http_client.post.assert_called_once()
             call_args = client._http_client.post.call_args
@@ -1911,9 +1911,18 @@ class TestNotifyUserFailure:
         try:
             client._http_client.post = AsyncMock(side_effect=Exception("connection refused"))
             # Must not raise
-            await client.notify_user_failure(123, "task_1", "err")
+            assert await client.notify_user_failure(123, "task_1", "err") is False
         finally:
             p.stop()
+
+    async def test_reports_rejected_notification(self):
+        client, p = _make_client()
+        try:
+            client._post = AsyncMock(return_value=MagicMock(status_code=429))
+            assert await client.notify_user_failure(123, "task_1", "err") is False
+        finally:
+            p.stop()
+
 
 # ---------- notify_empty_export + _format_period ------------------------
 
