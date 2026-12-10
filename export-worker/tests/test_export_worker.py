@@ -41,6 +41,36 @@ def _assert_queue_message_ref_state_written(worker, task_id):
 
 
 @pytest.mark.asyncio
+async def test_delivery_recovery_evidence_expires_without_extending_staging_metadata(monkeypatch):
+    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
+    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+    job = ExportRequest(task_id="send-ttl", user_id=42, user_chat_id=42, chat_id=100)
+    worker = ExportWorker()
+    worker.control_redis = redis
+    worker.java_client = AsyncMock()
+    worker._claim_result_send = AsyncMock(return_value=True)
+    worker._covers_history = AsyncMock(return_value=True)
+    worker.heartbeat = AsyncMock()
+    worker._remember_confirmed_delivery = MagicMock(return_value=object())
+    worker._commit_confirmed_delivery = AsyncMock(return_value=True)
+    marker = f"job:delivery-started:{job.task_id}"
+    metadata = f"staging:meta:{job.task_id}"
+
+    async def accept_result(_payload):
+        assert await redis.get(marker) == job.task_id
+        assert 0 < await redis.pttl(metadata) <= await redis.pttl(marker) <= 7 * 24 * 60 * 60 * 1000
+        return True
+
+    worker.java_client.send_response.side_effect = accept_result
+    try:
+        await redis.set(metadata, job.model_dump_json())
+        assert await worker._send_completed_result(job, 1, [], None)
+        worker.java_client.send_response.assert_awaited_once()
+    finally:
+        await redis.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("committed", [False, True], ids=["before-exec", "lost-exec-reply"])
 @pytest.mark.parametrize("restart", [False, True], ids=["live-retry", "restart"])
 async def test_confirmed_delivery_is_finalized_after_redis_recovers(
