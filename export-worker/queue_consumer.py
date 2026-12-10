@@ -17,6 +17,8 @@ JOB_MARKER_TTL = 3600  # 1 hour — TTL for completed/failed job markers in Redi
 MAX_STAGING_RECOVERY_ATTEMPTS = 3  # Quarantine after two automatic restarts/retries
 MAX_DLQ_ENTRIES = 1000
 DLQ_TTL_SECONDS = 30 * 24 * 60 * 60
+MAX_RECOVERY_REVIEW_ENTRIES = 1000
+RECOVERY_REVIEW_TTL_SECONDS = 30 * 24 * 60 * 60
 QUEUE_MSG_REF_STATE_TTL_SECONDS = 7 * 24 * 60 * 60
 MAX_PENDING_RETURN = 100  # Max number of pending jobs to deserialize (prevents OOM)
 
@@ -892,6 +894,13 @@ class QueueConsumer:
                         -- checked above so the move cannot silently discard it.
                         redis.call('RPUSH', review_meta_key, review_record)
                         redis.call('LMOVE', KEYS[1], KEYS[3], 'LEFT', 'RIGHT')
+                        -- This queue is evidence, never automatic retry input.
+                        -- Keep the most recent records bounded on both lists.
+                        local oldest = -tonumber(ARGV[2])
+                        redis.call('LTRIM', KEYS[3], oldest, -1)
+                        redis.call('LTRIM', review_meta_key, oldest, -1)
+                        redis.call('EXPIRE', KEYS[3], tonumber(ARGV[3]))
+                        redis.call('EXPIRE', review_meta_key, tonumber(ARGV[3]))
                         if reason == 'delivery_may_have_started' and matched
                             and type(job.user_id) == 'number' and job.user_id > 0 then
                             -- The old delivery stays quarantined. Let the user
@@ -911,6 +920,7 @@ class QueueConsumer:
                         return 3
                         """, 3, staging, ready, self.queue_name + "_recovery_review",
                         str(MAX_STAGING_RECOVERY_ATTEMPTS),
+                        MAX_RECOVERY_REVIEW_ENTRIES, RECOVERY_REVIEW_TTL_SECONDS,
                     )
                     if outcome not in (1, 2, 3):
                         break
