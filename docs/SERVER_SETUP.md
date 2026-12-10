@@ -9,7 +9,7 @@
 ## Требования
 
 - Ubuntu 22.04 / Debian 12
-- Docker 24+ + Compose Plugin v2 (`docker compose`, не `docker-compose`)
+- Docker 24+ + Compose Plugin 2.39.4 или новее (`docker compose`, не `docker-compose`)
 - 2 GB RAM минимум (рекомендуется 4 GB)
 - 20 GB диск (cache-data + dashboard.db)
 - Открытые порты: **22** (SSH), **80** (HTTP), **443** (HTTPS)
@@ -136,6 +136,14 @@ Java и старый worker работать. Он проверяет общий
 запускавшийся, поднимаются предыдущие образы без ожидания пустой ready-очереди.
 Если кандидат мог начать обработку, откат по-прежнему требует проверки через guard.
 
+Workflow сначала загружает файлы кандидата в отдельный каталог `.deploy-*`
+и проверяет версию Compose и конфигурацию до замены контейнеров. Предыдущий
+Compose-файл и его `.env` не перезаписываются. Откат запускает предыдущие
+образы с их же конфигурацией, в том числе при переходе со старых переменных
+окружения на файлы секретов. Ссылка `.production-current` переключается только
+после проверки Java, маршрутизации и состояния `healthy` у worker. На первом
+переходе предыдущая конфигурация берётся из корня каталога деплоя.
+
 Таймаут, неполный стек, занятая очередь, неоднозначное состояние или ошибка
 первой проверки прерывают обновление без остановки сервисов. Если после
 попытки остановки состояние подтвердить не удалось, не перезапускайте старый
@@ -188,7 +196,10 @@ blocks невозможно восстановить из SQLite, поэтому
 
 ```bash
 # Статус всех контейнеров
-docker compose -f docker-compose.prod.yml ps
+release=.
+if [ -L .production-current ]; then release=.production-current; fi
+docker compose --project-directory "$PWD" -f "$release/docker-compose.prod.yml" \
+  --env-file "$release/.env" ps
 
 # Логи java-bot (Liquibase, Spring, ingestion)
 docker logs telegram-export-java-bot -f --tail 100

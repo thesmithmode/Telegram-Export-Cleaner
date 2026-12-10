@@ -155,6 +155,9 @@ jobs:
       - name: Assert rendered Redis command and healthcheck omit the password
         run: ops/check-prod-compose-redis-secret.sh
 
+      - name: Test production deploy helpers offline
+        run: python3 ops/test-production-deploy.py
+
       - name: Test release queue guard without production access
         run: |
           if ! command -v redis-server redis-cli >/dev/null; then
