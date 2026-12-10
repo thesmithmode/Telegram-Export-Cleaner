@@ -8,6 +8,12 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 @Component
@@ -19,10 +25,21 @@ public class BotSecurityGate {
     private static final int FLOOD_CAPACITY = 8;
     private static final long NANOS_PER_TOKEN = Duration.ofSeconds(1).toNanos();
     private static final Duration FLOOD_WINDOW = Duration.ofSeconds(5);
+    private static final long BLACKLIST_BACKOFF_NANOS = Duration.ofSeconds(30).toNanos();
+    private static final long BLACKLIST_TIMEOUT_MILLIS = 500;
 
     private final StringRedisTemplate redis;
     private final java.util.function.LongSupplier nanoTime;
     private io.micrometer.core.instrument.Counter blacklistFailures;
+    private final ThreadPoolExecutor blacklistChecks = new ThreadPoolExecutor(
+            0, 16, 10, TimeUnit.SECONDS, new SynchronousQueue<>(),
+            Thread.ofVirtual().name("bot-blacklist-", 0).factory());
+    private final Object blacklistLock = new Object();
+    private boolean blacklistOpen;
+    private long blacklistProbeAt;
+    private boolean blacklistProbing;
+    private boolean blacklistNoticeSent;
+    private long nextBlacklistNoticeAt;
 
     private static final class FloodBucket {
         private long updatedAt;
@@ -77,19 +94,73 @@ public class BotSecurityGate {
     }
 
     public boolean isBlocked(long userId) {
+        boolean probe;
+        synchronized (blacklistLock) {
+            probe = blacklistOpen;
+            if (probe) {
+                if (blacklistProbing || nanoTime.getAsLong() - blacklistProbeAt < 0) {
+                    return true;
+                }
+                blacklistProbing = true;
+            }
+        }
         try {
             // Only a definitive negative Redis reply authorizes the operation.
-            Boolean blocked = redis.hasKey(BLOCKED_KEY_PREFIX + userId);
+            // A timed-out operation still occupies one of the bounded Redis
+            // slots until the driver returns. Never pile up background checks.
+            Boolean blocked = blacklistChecks.submit(() -> redis.hasKey(BLOCKED_KEY_PREFIX + userId))
+                    .get(BLACKLIST_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
             if (blocked != null) {
+                synchronized (blacklistLock) {
+                    if (probe) {
+                        blacklistOpen = false;
+                        blacklistProbing = false;
+                        blacklistNoticeSent = false;
+                    } else if (blacklistOpen) {
+                        // This request started before the breaker opened.
+                        return true;
+                    }
+                }
                 return blocked;
             }
-        } catch (org.springframework.dao.DataAccessException unavailable) {
-            log.warn("Redis unavailable for blacklist check: denying protected bot operation");
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        } catch (RejectedExecutionException overloaded) {
+            if (!probe) {
+                return true;
+            }
+        } catch (ExecutionException | TimeoutException unavailable) {
+            // Keep the backend error out of bot responses and logs.
         }
         if (blacklistFailures != null) {
             blacklistFailures.increment();
         }
+        synchronized (blacklistLock) {
+            if (!blacklistOpen || probe) {
+                blacklistProbeAt = nanoTime.getAsLong() + BLACKLIST_BACKOFF_NANOS;
+                blacklistOpen = true;
+                blacklistProbing = false;
+                log.warn("Redis unavailable for blacklist check: denying protected bot operations temporarily");
+            }
+        }
         return true;
+    }
+
+    boolean claimBlacklistUnavailableNotice() {
+        synchronized (blacklistLock) {
+            long now = nanoTime.getAsLong();
+            if (!blacklistOpen || (blacklistNoticeSent && now - nextBlacklistNoticeAt < 0)) {
+                return false;
+            }
+            blacklistNoticeSent = true;
+            nextBlacklistNoticeAt = now + NANOS_PER_TOKEN;
+            return true;
+        }
+    }
+
+    @jakarta.annotation.PreDestroy
+    void stopBlacklistChecks() {
+        blacklistChecks.shutdownNow();
     }
 
     public boolean isAiFlooded(long userId) {

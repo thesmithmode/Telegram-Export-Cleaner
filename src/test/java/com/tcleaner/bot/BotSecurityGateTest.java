@@ -83,13 +83,38 @@ class BotSecurityGateTest {
         var registry = new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
         var observedGate = new BotSecurityGate(redisMock, registry);
         when(redisMock.hasKey("bot:blocked:9")).thenThrow(new org.springframework.dao.DataAccessResourceFailureException("fixture"));
-        when(redisMock.hasKey("bot:blocked:10")).thenReturn(true);
-        when(redisMock.hasKey("bot:blocked:11")).thenReturn(null);
-
         assertThat(observedGate.isBlocked(9L)).isTrue();
         assertThat(observedGate.isBlocked(10L)).isTrue();
         assertThat(observedGate.isBlocked(11L)).isTrue();
-        assertThat(registry.get("tec.security.blacklist.redis.errors").counter().count()).isEqualTo(2);
+        verify(redisMock, never()).hasKey("bot:blocked:10");
+        verify(redisMock, never()).hasKey("bot:blocked:11");
+        assertThat(registry.get("tec.security.blacklist.redis.errors").counter().count()).isEqualTo(1);
+    }
+
+    @Test
+    void slowBlacklistCheckHasBoundedWaitAndRecoversAfterBackoff() throws Exception {
+        var clock = new java.util.concurrent.atomic.AtomicLong();
+        var timedGate = new BotSecurityGate(redisMock, clock::get);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        when(redisMock.hasKey("bot:blocked:41")).thenAnswer(call -> {
+            release.await();
+            return false;
+        });
+        when(redisMock.hasKey("bot:blocked:43")).thenReturn(false);
+        try {
+            org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(
+                    java.time.Duration.ofSeconds(2), () -> assertThat(timedGate.isBlocked(41L)).isTrue());
+            assertThat(timedGate.isBlocked(42L)).isTrue();
+            verify(redisMock, never()).hasKey("bot:blocked:42");
+            assertThat(timedGate.claimBlacklistUnavailableNotice()).isTrue();
+            assertThat(timedGate.claimBlacklistUnavailableNotice()).isFalse();
+            clock.set(java.time.Duration.ofSeconds(30).toNanos());
+            assertThat(timedGate.isBlocked(43L)).isFalse();
+            assertThat(timedGate.claimBlacklistUnavailableNotice()).isFalse();
+        } finally {
+            release.countDown();
+            timedGate.stopBlacklistChecks();
+        }
     }
 
     @Test
