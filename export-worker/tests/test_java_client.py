@@ -2809,6 +2809,24 @@ async def test_first_known_progress_waits_for_one_busy_chat_slot_on_original_mes
 
 
 @pytest.mark.asyncio
+async def test_fast_cached_export_replaces_initial_zero_with_final_bar_before_file():
+    client, settings_patch = _make_client()
+    client.bot_rate_redis = AsyncMock()
+    client.bot_rate_redis.eval.side_effect = [0, 75, 0]
+    client._http_client.post.return_value = MagicMock(status_code=200)
+    try:
+        tracker = ProgressTracker(client, 42, "fixture", progress_message_id=5, language="en")
+        await tracker.start(total=558)
+        await tracker.finalize(558)
+        assert client.bot_rate_redis.eval.await_count == 3
+        posts = client._http_client.post.await_args_list
+        assert [p.kwargs["data"]["message_id"] for p in posts] == [5, 5]
+        assert "100%" in posts[-1].kwargs["data"]["text"]
+    finally:
+        settings_patch.stop()
+
+
+@pytest.mark.asyncio
 async def test_cancel_while_waiting_for_first_progress_bar_never_edits_task_message():
     client, settings_patch = _make_client()
     client.bot_rate_redis = AsyncMock()

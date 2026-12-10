@@ -1791,7 +1791,7 @@ class ProgressTracker:
             progress_message_id=self._message_id,
             topic_name=self._topic_name,
             cancel_button_text=self._cancel_button_text,
-            **({"wait_for_slot": True} if not self._bar_delivered else {}),
+            wait_for_slot=True,
         )
 
     @property
