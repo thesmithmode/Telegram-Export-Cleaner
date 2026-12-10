@@ -242,6 +242,54 @@ class TestExportWorkerE2E:
             finally:
                 await redis.aclose()
 
+    @pytest.mark.parametrize("owns_reservation", [True, False])
+    async def test_unconfirmed_delivery_allows_new_export_without_automatic_resend(self, owns_reservation):
+        import uuid
+        import redis.asyncio as aioredis
+        from queue_consumer import QueueConsumer
+
+        redis = aioredis.from_url("redis://localhost:6379/14", decode_responses=True)
+        try:
+            await redis.ping()
+        except (aioredis.ConnectionError, aioredis.TimeoutError):
+            await redis.aclose()
+            pytest.skip("real Redis required for recovery ownership test")
+        suffix = uuid.uuid4().hex
+        with patch("queue_consumer.settings") as queue_settings:
+            queue_settings.REDIS_HOST = "redis"
+            queue_settings.REDIS_PORT = 6379
+            queue_settings.REDIS_DB = 14
+            queue_settings.REDIS_PASSWORD = None
+            queue_settings.REDIS_QUEUE_NAME = f"test_review_{suffix}"
+            queue_settings.REDIS_SUBSCRIPTION_QUEUE_SUFFIX = "_subscription"
+            consumer = QueueConsumer()
+            consumer.redis_client = redis
+
+        owner = 3100000000000 + int(suffix[:8], 16)
+        task = f"test_delivery_{suffix}"
+        job = ExportRequest(task_id=task, user_id=owner, user_chat_id=owner, chat_id=100, limit=0)
+        payload = json.dumps(job.model_dump())
+        active = f"active_export:{owner}"
+        reservation = task if owns_reservation else "newer_export"
+        started = f"job:delivery-started:{task}"
+        meta = f"staging:meta:{task}"
+        review = f"{consumer.queue_name}_recovery_review"
+        try:
+            await redis.rpush(consumer.staging_name, payload)
+            await redis.set(meta, json.dumps({"queue": consumer.staging_name, "payload": payload}))
+            await redis.sadd("staging:jobs", task)
+            await redis.set(started, "1")
+            await redis.set(active, reservation)
+            assert await consumer.recover_staging_jobs() == 0
+            assert await redis.get(active) == (None if owns_reservation else reservation)
+            assert await redis.llen(consumer.queue_name) == 0
+            assert await redis.lrange(review, 0, -1) == [payload]
+        finally:
+            await redis.delete(active, started, meta, review, consumer.staging_name,
+                               consumer.queue_name, f"recovery:review:meta:{review}")
+            await redis.srem("staging:jobs", task)
+            await redis.aclose()
+
     async def test_cancel_then_immediate_new_export_keeps_new_owner_and_reports_after_stop(self):
         from main import ExportWorker
 
