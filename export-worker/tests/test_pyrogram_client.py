@@ -1551,12 +1551,12 @@ class TestGetTopicHistoryDirect:
         client._MAX_SKIPPED_MESSAGE_RATIO = 1.0
         full_page = self._make_search_result(list(range(500, 400, -1)))
         empty_page = self._make_search_result([])
-        # Each unparseable record gets one bounded GetMessages refetch before
-        # the pagination request can move to the next page.
-        refetch_empty = MagicMock(messages=[], users=[], chats=[])
+        # All unparseable records on a raw page share one bounded refetch.
+        refetch_empty = []
         mock_pyrogram.invoke = AsyncMock(
-            side_effect=[full_page, *([refetch_empty] * 100), empty_page]
+            side_effect=[full_page, empty_page]
         )
+        mock_pyrogram.get_messages = AsyncMock(return_value=refetch_empty)
         mock_parse.side_effect = ValueError("unparseable")
 
         messages = [msg async for msg in client._get_topic_history(
@@ -1564,6 +1564,9 @@ class TestGetTopicHistoryDirect:
         )]
 
         assert messages == []
+        mock_pyrogram.get_messages.assert_awaited_once_with(
+            123, list(range(500, 400, -1))
+        )
         requests = [
             call.args[0]
             for call in mock_pyrogram.invoke.await_args_list
@@ -1711,8 +1714,39 @@ class TestGetTopicHistoryDirect:
 
         assert [msg.text for msg in messages] == ["recovered"]
         assert mock_parse.await_count == 1
-        mock_pyrogram.get_messages.assert_awaited_once_with(123, 10)
+        mock_pyrogram.get_messages.assert_awaited_once_with(123, [10])
         assert mock_pyrogram.invoke.await_count == 2
+
+    @pytest.mark.asyncio
+    @patch("pyrogram_client.MessageConverter")
+    @patch("pyrogram_client.pyrogram_types.Message._parse", new_callable=AsyncMock)
+    async def test_topic_page_parse_failures_share_refetch_and_keep_page_order(
+        self, mock_parse, mock_converter
+    ):
+        client, mock_pyrogram = self._setup_client()
+        raw = [self._make_raw_msg(mid) for mid in (10, 9, 8)]
+        page = MagicMock(messages=raw, users=[], chats=[])
+        mock_pyrogram.invoke = AsyncMock(side_effect=[page, self._make_search_result([])])
+        bad = ValueError("unparseable")
+        parsed_nine = SimpleNamespace(id=9, date=datetime(2025, 1, 1, tzinfo=timezone.utc))
+        mock_parse.side_effect = [bad, parsed_nine, TypeError("partial")]
+        replacements = [
+            SimpleNamespace(id=8, empty=False, chat=SimpleNamespace(id=123),
+                            date=datetime(2025, 1, 1, tzinfo=timezone.utc)),
+            SimpleNamespace(id=10, empty=False, chat=SimpleNamespace(id=123),
+                            date=datetime(2025, 1, 1, tzinfo=timezone.utc)),
+        ]
+        mock_pyrogram.get_messages = AsyncMock(return_value=replacements)
+        mock_converter.convert_message.side_effect = lambda message: ExportedMessage(
+            id=message.id, date="2025-01-01", text=str(message.id)
+        )
+
+        messages = [msg async for msg in client._get_topic_history(
+            chat_id=123, topic_id=42, require_complete=True
+        )]
+
+        assert [msg.id for msg in messages] == [10, 9, 8]
+        mock_pyrogram.get_messages.assert_awaited_once_with(123, [10, 8])
 
     @pytest.mark.asyncio
     @patch("pyrogram_client.pyrogram_types.Message._parse", new_callable=AsyncMock)
@@ -1732,7 +1766,7 @@ class TestGetTopicHistoryDirect:
 
         assert mock_parse.await_count == 1
         assert mock_pyrogram.invoke.await_count == 1
-        mock_pyrogram.get_messages.assert_awaited_once_with(123, 10)
+        mock_pyrogram.get_messages.assert_awaited_once_with(123, [10])
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("replacement_id, replacement_chat", [(11, 123), (10, 456)])
@@ -1757,7 +1791,7 @@ class TestGetTopicHistoryDirect:
                     chat_id=123, topic_id=42, require_complete=True
                 )]
 
-        mock_pyrogram.get_messages.assert_awaited_once_with(123, 10)
+        mock_pyrogram.get_messages.assert_awaited_once_with(123, [10])
         assert mock_parse.await_count == 1
 
     @pytest.mark.asyncio
@@ -1787,7 +1821,7 @@ class TestGetTopicHistoryDirect:
                 chat_id=123, topic_id=42, require_complete=True
             )]
 
-        mock_pyrogram.get_messages.assert_awaited_once_with(123, 10)
+        mock_pyrogram.get_messages.assert_awaited_once_with(123, [10])
         mock_converter.convert_message.assert_called_once()
 
     def test_skip_ratio_threshold_rejects_high_loss(self):
