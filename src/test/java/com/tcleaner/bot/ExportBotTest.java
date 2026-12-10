@@ -827,6 +827,20 @@ class ExportBotTest {
         verify(securityGateMock).isFlooded(123L);
     }
 
+    @Test
+    void openingApiKeySettingsDoesNotCancelAnActiveExport() {
+        var ai = mock(BotAiFlow.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
+        when(ai.callback(any(), any(), any())).thenReturn(true);
+        when(jobProducerMock.getActiveExport(123L)).thenReturn("export_active");
+
+        bot.consume(createCallbackUpdate(123L, "ai:keys"));
+
+        verify(ai).callback(any(), any(), any());
+        verify(jobProducerMock, never()).requestCancelIfCurrent(anyLong(), anyString());
+        verify(jobProducerMock, never()).completeCancelRequest(anyLong(), anyString(), any(), anyBoolean());
+    }
+
     @Nested
     @DisplayName("Ввод идентификатора чата")
     class ChatIdentifierInput {
