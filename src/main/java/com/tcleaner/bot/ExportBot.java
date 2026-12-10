@@ -139,22 +139,6 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
             ExportBotCommandHandler commandHandler,
             ExportBotCallbackHandler callbackHandler
     ) {
-        java.net.URI parsed;
-        try {
-            parsed = java.net.URI.create(miniAppUrl);
-        } catch (IllegalArgumentException ex) {
-            throw new IllegalStateException(
-                    "dashboard.mini-app.url некорректен: " + miniAppUrl
-                    + " (не парсится как URI). Установите TRAEFIK_DASHBOARD_DOMAIN.", ex);
-        }
-        String scheme = parsed.getScheme() == null ? "" : parsed.getScheme().toLowerCase();
-        String host = parsed.getHost() == null ? "" : parsed.getHost().toLowerCase();
-        if (!"https".equals(scheme) || host.isEmpty() || BANNED_MINIAPP_HOSTS.contains(host)) {
-            throw new IllegalStateException(
-                    "dashboard.mini-app.url некорректен: " + miniAppUrl
-                    + ". Требуется публичный HTTPS-URL (Telegram Mini App не принимает http/localhost)."
-                    + " Установите TRAEFIK_DASHBOARD_DOMAIN в окружении контейнера.");
-        }
         this.botToken = botToken;
         this.miniAppUrl = miniAppUrl;
         this.messenger = messenger;
@@ -176,8 +160,22 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
             messenger.setMyCommands(i18n.commands(lang), lang.getTelegramApiCode());
         }
         messenger.resetChatMenuButton();
-        if (dashboardAdmin > 0) {
+        if (dashboardAdmin > 0 && isValidMiniAppUrl(miniAppUrl)) {
             messenger.setAdminChatMenuButton(dashboardAdmin, miniAppUrl);
+        } else if (dashboardAdmin > 0) {
+            log.warn("Skipping admin menu button: dashboard.mini-app.url must be a public HTTPS URL");
+        }
+    }
+
+    private static boolean isValidMiniAppUrl(String url) {
+        try {
+            var uri = java.net.URI.create(url);
+            String host = uri.getHost();
+            return "https".equalsIgnoreCase(uri.getScheme()) && host != null
+                    && !BANNED_MINIAPP_HOSTS.contains(host.toLowerCase(java.util.Locale.ROOT))
+                    && uri.getUserInfo() == null;
+        } catch (IllegalArgumentException ex) {
+            return false;
         }
     }
 
@@ -382,6 +380,18 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
     }
 
     @jakarta.annotation.PreDestroy
+    void drainOnShutdown() {
+        shutdownUpdates();
+        try {
+            if (!updates.awaitTermination(15, TimeUnit.SECONDS)
+                    || !cancelNotices.awaitTermination(2, TimeUnit.SECONDS)) {
+                log.warn("Timed out draining admitted Telegram updates");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
     void shutdownUpdates() {
         synchronized (pendingByOwner) {
             stopping = true;
@@ -403,6 +413,9 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
     private void processOrdinaryUpdate(Update update, long userId, BotWorkAdmission admission) {
         try {
             if (userId > 0 && (securityGate.isBlocked(userId) || isRateLimited(update, userId))) {
+                if (update.hasCallbackQuery()) {
+                    messenger.answerCallback(update.getCallbackQuery().getId());
+                }
                 return;
             }
             processUpdate(update, admission);

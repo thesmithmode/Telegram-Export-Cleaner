@@ -495,6 +495,8 @@ class TestDeadLetterQueue:
         mock_client.lrem.assert_called_once_with(
             "telegram_export_processing", 1, "not valid json {"
         )
+        mock_client.ltrim.assert_awaited_once_with("telegram_export_dead", -1000, -1)
+        mock_client.expire.assert_awaited_once_with("telegram_export_dead", 30 * 24 * 60 * 60)
 
     async def test_validation_error_moves_to_dlq(self):
         invalid_job = json.dumps({"task_id": "t1"})  # Missing user_id, chat_id
@@ -810,7 +812,16 @@ class TestStagingDurability:
         consumer = self._make_consumer(mock_client)
         assert await consumer.recover_staging_jobs() == 1
         assert mock_client.eval.await_count == 6
-        assert mock_client.eval.call_args.args[-1] == "telegram_export_recovery_review"
+        assert mock_client.eval.call_args.args[-2] == "telegram_export_recovery_review"
+        script_args = mock_client.eval.call_args.args
+        recovery_script = script_args[0]
+        assert script_args[-1] == "3"
+        assert "staging:recovery-attempts:" in recovery_script
+        assert "max_recovery_attempts_exceeded" in recovery_script
+        # A delivery-started/sending marker must still route the job to review,
+        # never through the automatic retry path.
+        assert "if delivery_started or sending then" in recovery_script
+        assert "reason = 'delivery_may_have_started'" in recovery_script
 
     @pytest.mark.asyncio
     async def test_mark_job_completed_untracks_and_removes_staging(self):

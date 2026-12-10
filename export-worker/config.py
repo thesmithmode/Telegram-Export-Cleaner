@@ -77,8 +77,7 @@ class Settings(BaseSettings):
     EXPORT_ARTIFACT_MAX_DISK_GB: float = 0.0        # 0 => min(5GB, 20% CACHE_MAX_DISK_GB)
     # Миграция page_size 4096 → 8192. Требует VACUUM + ~2x места на диске на пике.
     # Worker startup блокируется на время прохода (минуты для крупных БД).
-    # Healthcheck в docker-compose использует pgrep → процесс жив во время VACUUM,
-    # контейнер не рестартует. Disk space check + один раз на жизнь БД.
+    # Healthcheck даёт запас на стартовые миграции. Disk space check + один раз на жизнь БД.
     # Можно отключить: CACHE_VACUUM_PAGE_SIZE_ON_START=false (env override).
     CACHE_VACUUM_PAGE_SIZE_ON_START: bool = True
     CACHE_TARGET_PAGE_SIZE: int = 8192

@@ -138,6 +138,8 @@ services:
   # ===========================================================================
   java-bot:
     image: ghcr.io/thesmithmode/telegram-export-cleaner:${IMAGE_TAG:?IMAGE_TAG обязателен — задайте SHA образа}
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     container_name: telegram-export-java-bot
     labels:
       - "project=telegram-cleaner"
@@ -193,6 +195,7 @@ services:
       - DONATE_TON=${DONATE_TON:-}
     volumes:
       - export-data:/data/export
+      - import-data:/data/import
       # Dashboard SQLite — host bind mount вне docker volumes, чтобы переживать
       # compose down / volume rm. Путь на хосте задаётся ${HOST_DATA_PATH} в .env,
       # директорию готовит админ: chown 100:101 и chmod 700; файлы создаются с umask 077.
@@ -220,6 +223,8 @@ services:
   # ===========================================================================
   python-worker:
     image: ghcr.io/thesmithmode/telegram-export-python-worker:${IMAGE_TAG:?IMAGE_TAG обязателен — задайте SHA образа}
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     container_name: telegram-export-worker
     labels:
       - "project=telegram-cleaner"
@@ -264,12 +269,6 @@ services:
     networks:
       - internal
     restart: unless-stopped
-    healthcheck:
-      test: ["CMD-SHELL", "pgrep -f 'python.*main.py' || exit 1"]
-      interval: 15s
-      timeout: 5s
-      retries: 3
-      start_period: 10s
     mem_limit: 768m
     cpus: '0.5'
     logging:
@@ -337,6 +336,7 @@ networks:
 volumes:
   redis-data:
   export-data:
+  import-data:
   traefik_acme:
   # cache-data и dashboard_data переведены на host bind mount (${HOST_DATA_PATH})
   # для стойкости к любым `compose down`/volume rm.

@@ -32,9 +32,6 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.Map;
@@ -88,30 +85,15 @@ public class TelegramController {
         // Фильтр готовим СРАЗУ, чтобы ошибки валидации вылетели до работы с файлами
         MessageFilter filter = MessageFilter.fromParameters(startDate, endDate, keywords, excludeKeywords);
 
-        final Path tempFile = Files.createTempFile("tgc-", ".json");
-        try (InputStream is = file.getInputStream()) {
-            Files.copy(is, tempFile, StandardCopyOption.REPLACE_EXISTING);
-        } catch (IOException e) {
-            // Если copy упал — StreamingResponseBody НЕ выполнится, его finally
-            // с deleteIfExists не сработает. Чистим temp здесь.
-            try {
-                Files.deleteIfExists(tempFile);
-            } catch (IOException cleanupEx) {
-                log.warn("Failed to delete temp file after copy error {}: {}", tempFile, cleanupEx.getMessage());
-            }
-            throw e;
-        }
-
         StreamingResponseBody responseBody = outputStream -> {
             CountingOutputStream counting = new CountingOutputStream(outputStream);
             try {
-                try (BufferedWriter writer = new BufferedWriter(
-                        new OutputStreamWriter(counting, StandardCharsets.UTF_8))) {
-                    if (preserveLinks) {
-                        exporter.processFileStreaming(tempFile, filter, writer, true);
-                    } else {
-                        exporter.processFileStreaming(tempFile, filter, writer);
-                    }
+                // Spring keeps the multipart data alive for async dispatch.
+                // Read the original part rather than staging a second copy.
+                try (InputStream input = file.getInputStream();
+                     BufferedWriter writer = new BufferedWriter(
+                             new OutputStreamWriter(counting, StandardCharsets.UTF_8))) {
+                    exporter.processStream(input, filter, writer, preserveLinks);
                     // Python checks the sentinel because HTTP headers may already be sent
                     // when streaming fails.
                     writer.write(SENTINEL);
@@ -120,12 +102,6 @@ public class TelegramController {
                 publishBytesMeasured(taskId, counting.getByteCount() - sentinelBytes);
             } catch (Exception e) {
                 log.error("Export streaming failed: {}", e.getClass().getSimpleName());
-            } finally {
-                try {
-                    Files.deleteIfExists(tempFile);
-                } catch (IOException ex) {
-                    log.warn("Failed to delete temp file {}: {}", tempFile, ex.getMessage());
-                }
             }
         };
 

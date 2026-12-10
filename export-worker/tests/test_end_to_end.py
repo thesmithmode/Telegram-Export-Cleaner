@@ -22,6 +22,68 @@ def _make_mock_java_client():
 @pytest.mark.asyncio
 class TestExportWorkerE2E:
 
+    async def test_staging_recovery_quarantines_after_bounded_attempts(self):
+        import redis.asyncio as aioredis
+        from queue_consumer import QueueConsumer
+
+        with patch("queue_consumer.settings") as queue_settings:
+            queue_settings.REDIS_HOST = "redis"
+            queue_settings.REDIS_PORT = 6379
+            queue_settings.REDIS_DB = 0
+            queue_settings.REDIS_PASSWORD = None
+            queue_settings.REDIS_QUEUE_NAME = "telegram_export"
+            queue_settings.REDIS_SUBSCRIPTION_QUEUE_SUFFIX = "_subscription"
+            queue_settings.STATS_STREAM_KEY = "stats:events"
+
+            # Use real Redis because fakeredis does not execute this Lua recovery
+            # transaction. The end-to-end CI environment provides Redis locally.
+            redis = aioredis.from_url("redis://localhost:6379/14", decode_responses=True)
+            await redis.flushdb()
+            consumer = QueueConsumer()
+            consumer.redis_client = redis
+            job = ExportRequest(
+                task_id="export_bounded_recovery",
+                user_id=42,
+                user_chat_id=42,
+                chat_id=100,
+                limit=0,
+            )
+            payload = json.dumps(job.model_dump())
+            await redis.rpush(consumer.staging_name, payload)
+            await redis.sadd("staging:jobs", job.task_id)
+            await redis.set(
+                f"staging:meta:{job.task_id}",
+                json.dumps({"queue": consumer.staging_name, "payload": payload}),
+            )
+
+            try:
+                for attempt in (1, 2):
+                    assert await consumer.recover_staging_jobs() == 1
+                    assert await redis.llen(consumer.queue_name) == 1
+                    # Simulate the worker claiming then crashing before completion.
+                    assert await redis.lmove(
+                        consumer.queue_name, consumer.staging_name, "LEFT", "RIGHT"
+                    ) == payload
+                    await redis.sadd("staging:jobs", job.task_id)
+
+                assert await consumer.recover_staging_jobs() == 0
+                assert await redis.llen(consumer.queue_name) == 0
+                assert await redis.llen(consumer.staging_name) == 0
+                review = await redis.lrange(
+                    f"{consumer.queue_name}_recovery_review", 0, -1
+                )
+                assert review == [payload]
+                records = await redis.lrange(
+                    f"recovery:review:meta:{consumer.queue_name}_recovery_review", 0, -1
+                )
+                assert len(records) == 1
+                record = json.loads(records[0])
+                assert record["reason"] == "max_recovery_attempts_exceeded"
+                assert record["recovery_attempts"] == 3
+                assert await redis.get(f"staging:recovery-attempts:{job.task_id}") is None
+            finally:
+                await redis.aclose()
+
     async def test_cancel_then_immediate_new_export_keeps_new_owner_and_reports_after_stop(self):
         from main import ExportWorker
 

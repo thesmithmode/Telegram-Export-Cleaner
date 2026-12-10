@@ -131,3 +131,67 @@ async def test_main_loop_uses_exponential_backoff(monkeypatch):
 
     # 2^1=2, 2^2=4, 2^3=8, 2^4=16, 2^5=32 — растёт
     assert sleep_calls == [2.0, 4.0, 8.0, 16.0, 32.0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delivery_started", [False, True])
+async def test_job_deadline_preserves_ambiguous_delivery_and_unblocks_queue(
+    monkeypatch, delivery_started
+):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(main_module.settings, "JOB_TIMEOUT", 0.01)
+    first = SimpleNamespace(task_id="slow")
+    second = SimpleNamespace(task_id="next")
+    worker = _build_worker_with_failing_queue(error_count=0)
+    worker.queue_consumer.get_job = AsyncMock(
+        side_effect=[first, second, asyncio.CancelledError()]
+    )
+    worker.control_redis = MagicMock()
+    worker.control_redis.exists = AsyncMock(return_value=int(delivery_started))
+    worker.is_cancelled = AsyncMock(return_value=False)
+    worker._handle_unexpected_error = AsyncMock()
+
+    async def process(job):
+        if job is first:
+            await asyncio.Event().wait()
+
+    worker.process_job.side_effect = process
+    await asyncio.wait_for(worker.run(), timeout=0.5)
+
+    assert [call.args[0] for call in worker.process_job.await_args_list] == [first, second]
+    worker.control_redis.exists.assert_awaited_once_with("job:delivery-started:slow")
+    if delivery_started:
+        worker._handle_unexpected_error.assert_not_awaited()
+    else:
+        worker._handle_unexpected_error.assert_awaited_once()
+        job, error = worker._handle_unexpected_error.await_args.args
+        assert job is first
+        assert isinstance(error, TimeoutError)
+
+
+@pytest.mark.asyncio
+async def test_running_job_heartbeat_only_renews_its_own_reservation():
+    from types import SimpleNamespace
+
+    job = SimpleNamespace(task_id="running", user_id=42)
+    worker = ExportWorker()
+    worker.control_redis = AsyncMock()
+
+    async def process(current):
+        await worker.heartbeat(current.task_id)
+        await worker.heartbeat("unrelated")
+
+    worker.process_job = process
+    await worker._process_job_with_deadline(job)
+    await worker.heartbeat(job.task_id)
+
+    renewals = [
+        call.args for call in worker.control_redis.eval.await_args_list
+        if call.args[2] == "active_export:42"
+    ]
+    assert len(renewals) == 1
+    script, keys, key, task, ttl = renewals[0]
+    assert (keys, key, task, ttl) == (1, "active_export:42", "running", 3600)
+    assert "redis.call('GET', KEYS[1]) == ARGV[1]" in script
+    assert "redis.call('EXPIRE', KEYS[1], ARGV[2])" in script

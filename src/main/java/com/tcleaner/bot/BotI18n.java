@@ -47,12 +47,12 @@ public class BotI18n {
 
     List<BotCommand> commands(BotLanguage lang) {
         return List.of(
-                new BotCommand("/start", msg(lang, "bot.command.start")),
-                new BotCommand("/cancel", msg(lang, "bot.command.cancel")),
-                new BotCommand("/settings", msg(lang, "bot.command.settings")),
-                new BotCommand("/subscribe", msg(lang, "bot.command.subscribe")),
-                new BotCommand("/subscriptions", msg(lang, "bot.command.subscriptions")),
-                new BotCommand("/feedback", msg(lang, "bot.command.feedback"))
+                new BotCommand("start", msg(lang, "bot.command.start")),
+                new BotCommand("cancel", msg(lang, "bot.command.cancel")),
+                new BotCommand("settings", msg(lang, "bot.command.settings")),
+                new BotCommand("subscribe", msg(lang, "bot.command.subscribe")),
+                new BotCommand("subscriptions", msg(lang, "bot.command.subscriptions")),
+                new BotCommand("feedback", msg(lang, "bot.command.feedback"))
         );
     }
 

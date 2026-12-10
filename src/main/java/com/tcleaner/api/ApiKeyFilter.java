@@ -11,6 +11,7 @@ import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
+import org.springframework.web.util.UrlPathHelper;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -37,13 +38,13 @@ public class ApiKeyFilter extends OncePerRequestFilter {
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain filterChain)
             throws ServletException, IOException {
 
-        String path = request.getRequestURI();
+        String path = UrlPathHelper.defaultInstance.getPathWithinApplication(request);
 
         if (path.startsWith("/api/") && !path.equals("/api/health")) {
             String providedKey = request.getHeader("X-API-Key");
             if (!isKeyValid(providedKey)) {
                 log.warn("Попытка доступа к API с неверным ключом: path={}, header_present={}",
-                        path, providedKey != null);
+                        request.getRequestURI(), providedKey != null);
                 ApiErrorWriter.writeJson(
                     response,
                     HttpServletResponse.SC_UNAUTHORIZED,

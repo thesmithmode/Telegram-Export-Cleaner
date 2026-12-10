@@ -279,10 +279,7 @@ class TestTelegramClientVerifyAccess:
         mock_pyrogram.invoke.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_resolve_numeric_chat_id_uses_cancellable_floodwait(self):
-        """Resolve FloodWait sleep is capped by settings.RETRY_MAX_DELAY and keeps cancel."""
-        from config import settings
-
+    async def test_resolve_numeric_chat_id_honors_full_floodwait(self):
         client = TelegramClient()
         cancel_checker = AsyncMock(return_value=False)
 
@@ -294,10 +291,8 @@ class TestTelegramClientVerifyAccess:
                 cancel_checker,
             )
 
-        expected_wait = min(1235, settings.RETRY_MAX_DELAY)
-        assert expected_wait == settings.RETRY_MAX_DELAY
         sleep_mock.assert_awaited_once_with(
-            expected_wait,
+            1235,
             is_cancelled_fn=cancel_checker,
         )
 
@@ -622,6 +617,30 @@ class TestTelegramClientFloodWait:
 
         assert messages == [2, 1], "Should yield msg 2 once (deduplicated) and msg 1"
         assert call_count == 2, "Should retry exactly once after FloodWait"
+
+    @pytest.mark.asyncio
+    async def test_history_waits_full_telegram_floodwait(self):
+        client = TelegramClient()
+        client.is_connected = True
+        mock_pyrogram = AsyncMock()
+        calls = 0
+
+        async def history(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise FloodWait(value=1234)
+                yield  # make this an async generator
+
+        # A generator without further messages completes after the retry.
+        mock_pyrogram.get_chat_history = history
+        client.client = mock_pyrogram
+        with patch("pyrogram_client.cancellable_floodwait_sleep", new=AsyncMock()) as sleep_mock:
+            assert [msg async for msg in client.get_chat_history(123)] == []
+
+        sleep_mock.assert_awaited_once_with(
+            1234, on_floodwait=None, is_cancelled_fn=None
+        )
 
     @pytest.mark.asyncio
     async def test_flood_wait_max_retries_exceeded_raises(self):
@@ -1304,7 +1323,9 @@ class TestGetTopicHistoryDirect:
         """Один батч < batch_size — цикл завершается."""
         client, mock_pyrogram = self._setup_client()
 
-        mock_pyrogram.invoke = AsyncMock(return_value=self._make_search_result([10, 9, 8]))
+        mock_pyrogram.invoke = AsyncMock(side_effect=[
+            self._make_search_result([10, 9, 8]), self._make_search_result([])
+        ])
 
         async def parse_side_effect(cli, raw, users, chats):
             m = MagicMock()
@@ -1318,7 +1339,8 @@ class TestGetTopicHistoryDirect:
             messages.append(msg)
 
         assert len(messages) == 3
-        mock_pyrogram.invoke.assert_called_once()
+        # A final empty page confirms there are no older messages.
+        assert mock_pyrogram.invoke.call_count == 2
 
     @pytest.mark.asyncio
     @patch("pyrogram_client.MessageConverter")
@@ -1327,7 +1349,9 @@ class TestGetTopicHistoryDirect:
         """limit=2 — останавливается после 2 сообщений."""
         client, mock_pyrogram = self._setup_client()
 
-        mock_pyrogram.invoke = AsyncMock(return_value=self._make_search_result([10, 9, 8]))
+        mock_pyrogram.invoke = AsyncMock(side_effect=[
+            self._make_search_result([10, 9, 8]), self._make_search_result([])
+        ])
 
         async def parse_side_effect(cli, raw, users, chats):
             m = MagicMock()
@@ -1351,8 +1375,9 @@ class TestGetTopicHistoryDirect:
 
         batch1 = self._make_search_result(list(range(200, 100, -1)))  # 100 msgs
         batch2 = self._make_search_result(list(range(100, 90, -1)))   # 10 msgs
+        empty = self._make_search_result([])
 
-        mock_pyrogram.invoke = AsyncMock(side_effect=[batch1, batch2])
+        mock_pyrogram.invoke = AsyncMock(side_effect=[batch1, batch2, empty])
 
         async def parse_side_effect(cli, raw, users, chats):
             m = MagicMock()
@@ -1366,7 +1391,26 @@ class TestGetTopicHistoryDirect:
             messages.append(msg)
 
         assert len(messages) == 110
-        assert mock_pyrogram.invoke.call_count == 2
+        assert mock_pyrogram.invoke.call_count == 3
+
+    @pytest.mark.asyncio
+    @patch("pyrogram_client.pyrogram_types.Message._parse", new_callable=AsyncMock)
+    async def test_skipped_topic_page_advances_offset_until_empty(self, mock_parse):
+        """Unparseable pages advance the cursor and pagination ends on empty."""
+        client, mock_pyrogram = self._setup_client()
+        full_page = self._make_search_result(list(range(500, 400, -1)))
+        empty_page = self._make_search_result([])
+        mock_pyrogram.invoke = AsyncMock(side_effect=[full_page, empty_page])
+        mock_parse.side_effect = ValueError("unparseable")
+
+        messages = [msg async for msg in client._get_topic_history(
+            chat_id=123, topic_id=42, require_complete=False
+        )]
+
+        assert messages == []
+        assert mock_pyrogram.invoke.await_count == 2
+        requests = [call.args[0] for call in mock_pyrogram.invoke.await_args_list]
+        assert [request.offset_id for request in requests] == [0, 401]
 
     @pytest.mark.asyncio
     @patch("pyrogram_client.MessageConverter")
@@ -1375,7 +1419,9 @@ class TestGetTopicHistoryDirect:
         """Дубликаты msg_id пропускаются."""
         client, mock_pyrogram = self._setup_client()
 
-        mock_pyrogram.invoke = AsyncMock(return_value=self._make_search_result([10, 10, 9]))
+        mock_pyrogram.invoke = AsyncMock(side_effect=[
+            self._make_search_result([10, 10, 9]), self._make_search_result([])
+        ])
 
         async def parse_side_effect(cli, raw, users, chats):
             m = MagicMock()
@@ -1401,7 +1447,9 @@ class TestGetTopicHistoryDirect:
         flood_error = FloodWait(value=5)
         ok_result = self._make_search_result([10, 9])
 
-        mock_pyrogram.invoke = AsyncMock(side_effect=[flood_error, ok_result])
+        mock_pyrogram.invoke = AsyncMock(side_effect=[
+            flood_error, ok_result, self._make_search_result([])
+        ])
 
         async def parse_side_effect(cli, raw, users, chats):
             m = MagicMock()
@@ -1448,7 +1496,9 @@ class TestGetTopicHistoryDirect:
         """Ошибка парсинга одного сообщения — пропускается, остальные yield'ятся."""
         client, mock_pyrogram = self._setup_client()
 
-        mock_pyrogram.invoke = AsyncMock(return_value=self._make_search_result([10, 9, 8]))
+        mock_pyrogram.invoke = AsyncMock(side_effect=[
+            self._make_search_result([10, 9, 8]), self._make_search_result([])
+        ])
 
         call_count = 0
         async def parse_side_effect(cli, raw, users, chats):
@@ -1463,7 +1513,9 @@ class TestGetTopicHistoryDirect:
         mock_converter.convert_message.return_value = ExportedMessage(id=1, date="2025-01-01", text="msg")
 
         messages = []
-        async for msg in client._get_topic_history(chat_id=123, topic_id=42):
+        async for msg in client._get_topic_history(
+            chat_id=123, topic_id=42, require_complete=False
+        ):
             messages.append(msg)
 
         assert len(messages) == 2  # id=10 и id=8, id=9 пропущен
@@ -1504,7 +1556,9 @@ class TestGetTopicHistoryDirect:
         """Сообщения новее to_date — пропускаются, старые yield'ятся."""
         client, mock_pyrogram = self._setup_client()
 
-        mock_pyrogram.invoke = AsyncMock(return_value=self._make_search_result([10, 9, 8]))
+        mock_pyrogram.invoke = AsyncMock(side_effect=[
+            self._make_search_result([10, 9, 8]), self._make_search_result([])
+        ])
 
         async def parse_side_effect(cli, raw, users, chats):
             m = MagicMock()
@@ -1569,7 +1623,9 @@ class TestGetTopicHistoryDirect:
         """Без from_date/to_date — все сообщения возвращаются."""
         client, mock_pyrogram = self._setup_client()
 
-        mock_pyrogram.invoke = AsyncMock(return_value=self._make_search_result([10, 9, 8]))
+        mock_pyrogram.invoke = AsyncMock(side_effect=[
+            self._make_search_result([10, 9, 8]), self._make_search_result([])
+        ])
 
         async def parse_side_effect(cli, raw, users, chats):
             m = MagicMock()
@@ -1580,7 +1636,9 @@ class TestGetTopicHistoryDirect:
         mock_converter.convert_message.return_value = ExportedMessage(id=1, date="2025-01-01", text="msg")
 
         messages = []
-        async for msg in client._get_topic_history(chat_id=123, topic_id=42):
+        async for msg in client._get_topic_history(
+            chat_id=123, topic_id=42, require_complete=False
+        ):
             messages.append(msg)
 
         assert len(messages) == 3

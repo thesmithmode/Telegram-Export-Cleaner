@@ -82,6 +82,28 @@ public class ExportJobProducer {
                 null, null, cancelButtonText);
     }
 
+    private static final DefaultRedisScript<Long> ENQUEUE_INTERACTIVE = new DefaultRedisScript<>(
+            """
+                    if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
+                    local size = redis.call('LLEN', KEYS[5]) + redis.call('LLEN', KEYS[6])
+                    if size >= tonumber(ARGV[5]) then return -1 end
+
+                    local function failed(result)
+                        return type(result) == 'table' and result.err
+                    end
+                    if failed(redis.pcall('SET', KEYS[1], ARGV[1], 'EX', ARGV[3])) then
+                        return -2
+                    end
+                    if failed(redis.pcall('SET', KEYS[2], ARGV[2], 'EX', ARGV[3]))
+                        or failed(redis.pcall('SET', KEYS[3], KEYS[7], 'EX', ARGV[3]))
+                        or failed(redis.pcall('SET', KEYS[4], 'pending', 'EX', ARGV[4]))
+                        or failed(redis.pcall('RPUSH', KEYS[7], ARGV[2])) then
+                        redis.call('DEL', KEYS[1], KEYS[2], KEYS[3], KEYS[4])
+                        return -2
+                    end
+                    return 1
+                    """,
+            Long.class);
     private static final DefaultRedisScript<Long> RELEASE_IF_CURRENT = new DefaultRedisScript<>(
             "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end",
             Long.class);
@@ -257,41 +279,45 @@ public class ExportJobProducer {
             throw new RuntimeException("Ошибка сериализации задачи", e);
         }
 
-        // Атомарно помечаем экспорт активным (SET NX EX). Дубликат → IllegalStateException БЕЗ cleanup.
-        Boolean reserved = redis.opsForValue().setIfAbsent(
-                ACTIVE_EXPORT_PREFIX + userId, taskId,
-                ACTIVE_EXPORT_TTL_MINUTES, TimeUnit.MINUTES
-        );
-        if (!Boolean.TRUE.equals(reserved)) {
-            String existing = redis.opsForValue().get(ACTIVE_EXPORT_PREFIX + userId);
-            throw new IllegalStateException("Экспорт уже активен: " + existing);
-        }
-
+        String activeKey = ACTIVE_EXPORT_PREFIX + userId;
+        String expressQueue = queueName + EXPRESS_QUEUE_SUFFIX;
+        boolean cached = isLikelyCached(chatId);
+        String targetQueue = cached ? expressQueue : queueName;
+        List<String> keys = List.of(activeKey, JOB_JSON_PREFIX + taskId, "job_queue:" + taskId,
+                QUEUE_MSG_REF_STATE_PREFIX + taskId, queueName, expressQueue, targetQueue);
+        Long result;
         try {
-            // Если данные чата уже в кэше — задача идёт в приоритетную очередь
-            boolean cached = isLikelyCached(chatId);
-            String targetQueue = cached ? queueName + EXPRESS_QUEUE_SUFFIX : queueName;
-            // Сохраняем метаданные ДО LPUSH: если LPUSH упадёт — откат удалит бронь,
-            // а эти ключи протухнут по TTL без последствий.
-            // Если же SET упадёт до LPUSH — задача не попадёт в очередь (безопасно).
-            redis.opsForValue().set(JOB_JSON_PREFIX + taskId, json, ACTIVE_EXPORT_TTL_MINUTES, TimeUnit.MINUTES);
-            redis.opsForValue().set("job_queue:" + taskId, targetQueue, ACTIVE_EXPORT_TTL_MINUTES, TimeUnit.MINUTES);
-            redis.opsForValue().set(QUEUE_MSG_REF_STATE_PREFIX + taskId, "pending",
-                    QUEUE_MSG_REF_STATE_TTL_DAYS, TimeUnit.DAYS);
-            redis.opsForList().rightPush(targetQueue, json);
-            log.info("Задача {} добавлена в очередь {} (chat_id={}, cached={})", taskId, targetQueue, chatId, cached);
-            publishExportStarted(taskId, userId, chatId, topicId, fromDate, toDate, keywords, excludeKeywords);
-            return taskId;
-        } catch (Exception e) {
-            log.error("Не удалось добавить задачу в очередь: {}", e.getMessage(), e);
+            result = redis.execute(ENQUEUE_INTERACTIVE, keys, taskId, json,
+                    String.valueOf(TimeUnit.MINUTES.toSeconds(ACTIVE_EXPORT_TTL_MINUTES)),
+                    String.valueOf(TimeUnit.DAYS.toSeconds(QUEUE_MSG_REF_STATE_TTL_DAYS)), "1000");
+        } catch (RuntimeException error) {
+            // A lost response may follow a committed Lua script. Preserve the
+            // reservation and verify the stored payload rather than releasing it.
             try {
-                releaseIfCurrent(userId, taskId);
-                log.info("Бронь экспорта для пользователя {} отозвана из-за ошибки", userId);
-            } catch (Exception ex) {
-                log.error("Критическая ошибка: не удалось отозвать бронь для {}: {}", userId, ex.getMessage());
+                if (json.equals(redis.opsForValue().get(JOB_JSON_PREFIX + taskId))) {
+                    result = 1L;
+                } else {
+                    throw error;
+                }
+            } catch (RuntimeException verifyError) {
+                if (verifyError != error) {
+                    error.addSuppressed(verifyError);
+                }
+                throw error;
             }
-            throw new RuntimeException("Ошибка добавления задачи в очередь", e);
         }
+        if (Long.valueOf(0).equals(result)) {
+            throw new IllegalStateException("Экспорт уже активен: " + redis.opsForValue().get(activeKey));
+        }
+        if (Long.valueOf(-1).equals(result)) {
+            throw new java.util.concurrent.RejectedExecutionException("Очередь экспортов заполнена");
+        }
+        if (!Long.valueOf(1).equals(result)) {
+            throw new org.springframework.dao.DataAccessResourceFailureException("Не удалось поставить экспорт в очередь");
+        }
+        log.info("Задача {} добавлена в очередь {} (chat_id={}, cached={})", taskId, targetQueue, chatId, cached);
+        publishExportStarted(taskId, userId, chatId, topicId, fromDate, toDate, keywords, excludeKeywords);
+        return taskId;
     }
 
     public boolean isLikelyCached(Object chatId) {

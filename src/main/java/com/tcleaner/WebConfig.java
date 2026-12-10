@@ -11,8 +11,6 @@ public class WebConfig implements WebMvcConfigurer {
 
     @Override
     public void configureAsyncSupport(AsyncSupportConfigurer configurer) {
-        // Устанавливаем бесконечный таймаут для асинхронных запросов (StreamingResponseBody)
-        configurer.setDefaultTimeout(-1);
         // Назначаем выделенный пул потоков для асинхронной обработки, чтобы не забивать основной Tomcat
         configurer.setTaskExecutor(mvcTaskExecutor());
     }

@@ -104,21 +104,16 @@ class BotSecurityGateTest {
     class FloodLimiter {
 
         @Test
-        @DisplayName("первые 3 сообщения подряд от одного userId не флудят")
-        void threeMessagesAllowed() {
-            assertThat(gate.isFlooded(100L)).isFalse();
-            assertThat(gate.isFlooded(100L)).isFalse();
-            assertThat(gate.isFlooded(100L)).isFalse();
-        }
-
-        @Test
-        @DisplayName("4-е сообщение в окне 5 секунд — flood")
-        void fourthMessageIsFlooded() {
-            gate.isFlooded(200L);
-            gate.isFlooded(200L);
-            gate.isFlooded(200L);
-
-            assertThat(gate.isFlooded(200L)).isTrue();
+        void allowsEightActionsWithOneNewTokenPerSecond() {
+            var clock = new java.util.concurrent.atomic.AtomicLong();
+            var timedGate = new BotSecurityGate(redisMock, clock::get);
+            for (int i = 0; i < 8; i++) {
+                assertThat(timedGate.isFlooded(100L)).isFalse();
+            }
+            assertThat(timedGate.isFlooded(100L)).isTrue();
+            clock.set(java.time.Duration.ofSeconds(1).toNanos());
+            assertThat(timedGate.isFlooded(100L)).isFalse();
+            assertThat(timedGate.isFlooded(100L)).isTrue();
         }
 
         @Test

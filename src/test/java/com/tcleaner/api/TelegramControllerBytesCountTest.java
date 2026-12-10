@@ -199,7 +199,7 @@ class TelegramControllerBytesCountTest {
     @DisplayName("POST /api/convert при ошибке стриминга возвращает ответ без sentinel")
     void streamingFailureLeavesOutcomeToWorker() throws Exception {
         doThrow(new RuntimeException("simulated streaming failure"))
-                .when(mockExporter).processFileStreaming(any(), any(), any());
+                .when(mockExporter).processStream(any(), any(), any(), org.mockito.ArgumentMatchers.eq(false));
 
         MockMultipartFile file = new MockMultipartFile(
                 "file", "result.json", "application/json",

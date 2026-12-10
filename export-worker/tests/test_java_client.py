@@ -467,12 +467,13 @@ class TestUploadFileToJava:
         finally:
             p.stop()
 
-    async def test_400_returns_none_without_retry(self):
+    @pytest.mark.parametrize("status", [400, 401, 413])
+    async def test_permanent_client_errors_return_none_without_retry(self, status):
         client, p = _make_client(max_retries=3)
         try:
             path = _make_temp_json()
             try:
-                stream = _StreamSideEffect(_StreamResponse(400, "Bad request"))
+                stream = _StreamSideEffect(_StreamResponse(status, "Bad request"))
                 client._http_client.stream = stream
                 result = await client._upload_file_to_java(path)
                 assert result is None
@@ -2750,3 +2751,39 @@ async def test_invalid_receipt_body_does_not_turn_confirmed_upload_into_failure(
         client.delivery_receipt.assert_not_awaited()
     finally:
         await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry_after,retries", [(2, 1), (600, 0), ("bad", 0)])
+async def test_send_document_retries_only_explicit_short_telegram_rate_limit(retry_after, retries):
+    import io
+    import httpx
+
+    client = JavaBotClient()
+    responses = [httpx.Response(429, json={"parameters": {"retry_after": retry_after}})]
+    if retries:
+        responses.append(httpx.Response(200, json={"result": {"message_id": 321}}))
+    post = AsyncMock(side_effect=responses)
+    sent = []
+    try:
+        with patch.object(client._http_client, "post", post), patch("java_client.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            assert await client._send_single_file(1, "task", io.BytesIO(b"export"), "export.txt", "", sent) is bool(retries)
+        assert post.await_count == 1 + retries
+        if retries:
+            sleep.assert_awaited_once_with(retry_after)
+            assert sent == [321]
+        else:
+            sleep.assert_not_awaited()
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_progress_start_preserves_existing_message_when_edit_fails():
+    client = MagicMock()
+    client.send_progress_update = AsyncMock(return_value=None)
+    tracker = ProgressTracker(client, 1, "task", progress_message_id=123)
+
+    await tracker.start()
+
+    assert tracker.message_id == 123

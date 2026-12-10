@@ -74,11 +74,21 @@ class ExportJobProducerTest {
                 new ObjectMapper().registerModule(new JavaTimeModule()), "telegram_export", noPublisher, users);
     }
 
+    private void stubInteractiveEnqueue(long outcome) {
+        when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString(),
+                eq("3600"), eq("604800"), eq("1000"))).thenAnswer(call -> {
+                    if (outcome == 1) {
+                        List<String> keys = call.getArgument(1);
+                        listOps.rightPush(keys.get(6), call.<String>getArgument(3));
+                    }
+                    return outcome;
+                });
+    }
+
     @Test
     void manualAndSubscriptionJobsUseTheirOwnLinkSettings() {
         when(users.preservesLinks(17L)).thenReturn(true);
-        when(valueOps.setIfAbsent(eq("active_export:17"), anyString(),
-                eq(60L), eq(TimeUnit.MINUTES))).thenReturn(true);
+        stubInteractiveEnqueue(1L);
 
         jobProducer.enqueue(17L, 17L, "@channel");
         jobProducer.enqueueSubscription(17L, 17L, "@channel", null, null, null, 5L, false);
@@ -95,8 +105,7 @@ class ExportJobProducerTest {
     @Test
     void selectedLanguageTravelsWithInteractiveAndSubscriptionJobs() {
         when(users.resolveLanguage(17L)).thenReturn(com.tcleaner.core.BotLanguage.PT_BR);
-        when(valueOps.setIfAbsent(eq("active_export:17"), anyString(),
-                eq(60L), eq(TimeUnit.MINUTES))).thenReturn(true);
+        stubInteractiveEnqueue(1L);
 
         jobProducer.enqueue(17L, 17L, "@channel");
         jobProducer.enqueueSubscription(17L, 17L, "@channel", null, null, null, 5L, false);
@@ -108,8 +117,7 @@ class ExportJobProducerTest {
 
     @Test
     void shorterExportPreservesTheOriginalSelectionInQueuedPayload() throws Exception {
-        when(valueOps.setIfAbsent(eq("active_export:17"), anyString(), eq(60L), eq(TimeUnit.MINUTES)))
-                .thenReturn(true);
+        stubInteractiveEnqueue(1L);
         var metadata = new com.tcleaner.ai.AiShorterExportService.Metadata("@fixture", 8, 900, 1234,
                 "30d", "2026-03-01", "2026-03-21", "include terms", "exclude terms", true, "recovery-7");
 
@@ -132,8 +140,7 @@ class ExportJobProducerTest {
 
     @Test
     void shorterExportWithCachedSourceUsesExpressQueueAndPreservesExplicitFalse() throws Exception {
-        when(valueOps.setIfAbsent(eq("active_export:17"), anyString(), eq(60L), eq(TimeUnit.MINUTES)))
-                .thenReturn(true);
+        stubInteractiveEnqueue(1L);
         when(valueOps.get("canonical:@fixture")).thenReturn("-123");
         when(valueOps.get("cache:ranges:-123")).thenReturn("[[1, 200]]");
         var metadata = new com.tcleaner.ai.AiShorterExportService.Metadata("@fixture", null, null, null,
@@ -193,8 +200,7 @@ class ExportJobProducerTest {
         void shouldEnqueueFirstExport() {
             long userId = 12345L;
 
-            when(valueOps.setIfAbsent(eq("active_export:" + userId), anyString(),
-                    eq(60L), eq(TimeUnit.MINUTES))).thenReturn(true);
+            stubInteractiveEnqueue(1L);
 
             String taskId = jobProducer.enqueue(userId, userId, 123456789L);
 
@@ -208,8 +214,7 @@ class ExportJobProducerTest {
         void shouldRejectDuplicateExport() {
             long userId = 54321L;
 
-            when(valueOps.setIfAbsent(eq("active_export:" + userId), anyString(),
-                    eq(60L), eq(TimeUnit.MINUTES))).thenReturn(false);
+            stubInteractiveEnqueue(0L);
             when(valueOps.get("active_export:" + userId)).thenReturn("export_existing");
 
             assertThrows(
@@ -221,17 +226,16 @@ class ExportJobProducerTest {
         }
 
         @Test
-        @DisplayName("rightPush бросает → откатывает active_export")
-        void shouldRollBackActiveExportOnQueueFailure() {
+        @DisplayName("Неоднозначная ошибка Redis не снимает бронь")
+        void shouldKeepReservationOnAmbiguousRedisFailure() {
             long userId = 55555L;
-            when(valueOps.setIfAbsent(eq("active_export:" + userId), anyString(),
-                    eq(60L), eq(TimeUnit.MINUTES))).thenReturn(true);
+            stubInteractiveEnqueue(1L);
             when(listOps.rightPush(anyString(), anyString()))
                     .thenThrow(new RuntimeException("Redis down"));
 
             assertThrows(RuntimeException.class, () -> jobProducer.enqueue(userId, userId, 111L));
 
-            verify(redis).execute(any(RedisScript.class), eq(List.of("active_export:" + userId)), anyString());
+            verify(redis, never()).execute(any(RedisScript.class), eq(List.of("active_export:" + userId)), anyString());
         }
     }
 
@@ -748,7 +752,7 @@ class ExportJobProducerTest {
         @Test
         @DisplayName("enqueue(long,long,long) делегирует во внутренний метод")
         void enqueueWithLongChatId() {
-            when(valueOps.setIfAbsent(anyString(), anyString(), anyLong(), any(TimeUnit.class))).thenReturn(true);
+            stubInteractiveEnqueue(1L);
             String taskId = jobProducer.enqueue(1L, 1L, 100L);
             assertTrue(taskId.startsWith("export_"));
         }
@@ -756,7 +760,7 @@ class ExportJobProducerTest {
         @Test
         @DisplayName("enqueue(long,long,long,String,String) делегирует во внутренний метод")
         void enqueueWithLongChatIdAndDates() {
-            when(valueOps.setIfAbsent(anyString(), anyString(), anyLong(), any(TimeUnit.class))).thenReturn(true);
+            stubInteractiveEnqueue(1L);
             String taskId = jobProducer.enqueue(2L, 2L, 200L, "2026-01-01", "2026-01-31");
             assertTrue(taskId.startsWith("export_"));
         }
@@ -764,7 +768,7 @@ class ExportJobProducerTest {
         @Test
         @DisplayName("enqueue(long,long,String) делегирует во внутренний метод")
         void enqueueWithStringChatId() {
-            when(valueOps.setIfAbsent(anyString(), anyString(), anyLong(), any(TimeUnit.class))).thenReturn(true);
+            stubInteractiveEnqueue(1L);
             String taskId = jobProducer.enqueue(3L, 3L, "@chan");
             assertTrue(taskId.startsWith("export_"));
         }
@@ -772,7 +776,7 @@ class ExportJobProducerTest {
         @Test
         @DisplayName("enqueue(long,long,String,String,String) делегирует во внутренний метод")
         void enqueueWithStringChatIdAndDates() {
-            when(valueOps.setIfAbsent(anyString(), anyString(), anyLong(), any(TimeUnit.class))).thenReturn(true);
+            stubInteractiveEnqueue(1L);
             String taskId = jobProducer.enqueue(4L, 4L, "@chan2", "2026-02-01", "2026-02-28");
             assertTrue(taskId.startsWith("export_"));
         }
@@ -842,8 +846,7 @@ class ExportJobProducerTest {
         @DisplayName("publishStats: publisher.publish бросает exception — глотается, нет propagation")
         void publishStatsSwallowsException() {
             doThrow(new RuntimeException("stream down")).when(publisherMock).publish(any());
-            when(valueOps.setIfAbsent(anyString(), anyString(), anyLong(), any(TimeUnit.class)))
-                    .thenReturn(true);
+            stubInteractiveEnqueue(1L);
             assertDoesNotThrow(() -> producerWithPublisher.enqueue(
                     101L, 101L, "@stats_failure", "2026-01-01", "2026-01-31"));
             verify(publisherMock).publish(any());

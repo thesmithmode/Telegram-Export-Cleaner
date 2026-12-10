@@ -138,6 +138,7 @@ backup SQLite-кэша и останавливается, если snapshot ил
 | `EXPORT_ARTIFACT_MAX_DISK_GB` | Лимит optional txt artifact-cache (`0` = `min(5GB, 20% CACHE_MAX_DISK_GB)`) |
 | `EXPORT_TEMP_DIR` | Каталог временных файлов больших экспортов |
 | `EXPORT_MIN_FREE_DISK_MB` | Минимальный резерв свободного диска для streaming export |
+| `JOB_TIMEOUT` | Дедлайн выполнения экспорта, без времени в очереди (1800 с по умолчанию) |
 
 Полный список переменных и значения по умолчанию — [`.env.example`](.env.example).
 Описание установки и настройки — [docs/SETUP.md](docs/SETUP.md).

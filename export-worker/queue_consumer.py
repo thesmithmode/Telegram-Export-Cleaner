@@ -14,6 +14,9 @@ from models import ExportRequest
 logger = logging.getLogger(__name__)
 
 JOB_MARKER_TTL = 3600  # 1 hour — TTL for completed/failed job markers in Redis
+MAX_STAGING_RECOVERY_ATTEMPTS = 3  # Quarantine after two automatic restarts/retries
+MAX_DLQ_ENTRIES = 1000
+DLQ_TTL_SECONDS = 30 * 24 * 60 * 60
 QUEUE_MSG_REF_STATE_TTL_SECONDS = 7 * 24 * 60 * 60
 MAX_PENDING_RETURN = 100  # Max number of pending jobs to deserialize (prevents OOM)
 
@@ -66,7 +69,7 @@ end
 redis.call('DEL', KEYS[2])
 redis.call('SREM', KEYS[3], ARGV[1])
 redis.call('LREM', KEYS[4], 1, ARGV[7])
-redis.call('DEL', KEYS[5])
+redis.call('DEL', KEYS[5], 'staging:recovery-attempts:' .. ARGV[1])
 redis.call('DEL', KEYS[8])
 return 1
 """
@@ -103,6 +106,7 @@ class QueueConsumer:
             self.redis_client = await redis.from_url(
                 self.redis_url,
                 decode_responses=True,
+                health_check_interval=30,
                 socket_timeout=10,        # Таймаут на операции (сек)
                 socket_connect_timeout=5, # Таймаут на установку соединения (сек)
             )
@@ -222,6 +226,8 @@ class QueueConsumer:
             })
             dlq_name = f"{self.queue_name}_dead"
             await self.redis_client.rpush(dlq_name, dlq_entry)
+            await self.redis_client.ltrim(dlq_name, -MAX_DLQ_ENTRIES, -1)
+            await self.redis_client.expire(dlq_name, DLQ_TTL_SECONDS)
             logger.warning(f"Moved invalid job to DLQ '{dlq_name}': {reason}")
         except Exception as e:
             logger.error(f"Failed to move job to DLQ: {e}")
@@ -377,6 +383,7 @@ class QueueConsumer:
             pipe.lrem(meta["queue"], 1, meta["payload"])
         pipe.delete(f"staging:meta:{task_id}")
         pipe.delete(f"job:delivery-started:{task_id}")
+        pipe.delete(f"staging:recovery-attempts:{task_id}")
 
     async def mark_job_cancelled(self, task_id: str, bot_user_id: int) -> bool:
         """Atomically finalize cancellation and persist its user-facing stream event."""
@@ -644,7 +651,8 @@ class QueueConsumer:
                         if type(id) == 'string' then
                             if redis.call('EXISTS', 'job:completed:' .. id, 'job:failed:' .. id) > 0 then
                                 redis.call('LPOP', KEYS[1])
-                                redis.call('DEL', 'staging:meta:' .. id, 'job:delivery-started:' .. id)
+                                redis.call('DEL', 'staging:meta:' .. id, 'job:delivery-started:' .. id,
+                                    'staging:recovery-attempts:' .. id)
                                 redis.call('SREM', 'staging:jobs', id)
                                 return 2
                             end
@@ -656,8 +664,7 @@ class QueueConsumer:
                             sending = redis.call('GET', 'job:sending:' .. id)
                             processing = redis.call('GET', 'job:processing:' .. id)
                             if matched and not delivery_started and not sending
-                               and (redis.call('EXISTS', 'cancel_export:' .. id) == 1
-                               or redis.call('TTL', 'staging:meta:' .. id) == -1) then
+                               and redis.call('EXISTS', 'cancel_export:' .. id) == 1 then
                                 redis.call('LMOVE', KEYS[1], KEYS[2], 'LEFT', 'RIGHT')
                                 redis.call('SREM', 'staging:jobs', id)
                                 return 1
@@ -684,10 +691,30 @@ class QueueConsumer:
                             return redis.error_reply('WRONGTYPE recovery review metadata ' .. review_meta_key)
                         end
                         local reason = 'unparseable_payload'
+                        local recovery_attempts = nil
                         if type(id) == 'string' then
                             reason = 'missing_or_mismatched_staging_metadata'
                             if delivery_started or sending then
                                 reason = 'delivery_may_have_started'
+                            elseif matched and redis.call('TTL', 'staging:meta:' .. id) == -1 then
+                                reason = 'staging_metadata_lifecycle_unexpected'
+                                -- Count only jobs that would otherwise be automatically
+                                -- requeued. The counter and queue move are in this same
+                                -- script, so a restart cannot lose an increment or bypass
+                                -- the limit. Cancellation recovery above remains exempt.
+                                local attempts_key = 'staging:recovery-attempts:' .. id
+                                local attempts_type = redis.call('TYPE', attempts_key)
+                                if type(attempts_type) == 'table' then attempts_type = attempts_type.ok end
+                                if attempts_type ~= 'none' and attempts_type ~= 'string' then
+                                    return redis.error_reply('WRONGTYPE recovery attempts ' .. attempts_key)
+                                end
+                                recovery_attempts = redis.call('INCR', attempts_key)
+                                if recovery_attempts < tonumber(ARGV[1]) then
+                                    redis.call('LMOVE', KEYS[1], KEYS[2], 'LEFT', 'RIGHT')
+                                    redis.call('SREM', 'staging:jobs', id)
+                                    return 1
+                                end
+                                reason = 'max_recovery_attempts_exceeded'
                             elseif matched then
                                 reason = 'staging_metadata_lifecycle_unexpected'
                             end
@@ -701,6 +728,7 @@ class QueueConsumer:
                             processing_marker = processing,
                             delivery_started_marker = delivery_started,
                             sending_marker = sending,
+                            recovery_attempts = recovery_attempts,
                             reason = reason,
                         })
                         -- Record reconciliation evidence before moving the payload.
@@ -712,10 +740,12 @@ class QueueConsumer:
                         if type(id) == 'string' then
                             redis.call('SREM', 'staging:jobs', id)
                             redis.call('DEL', 'staging:meta:' .. id,
-                                'job:processing:' .. id, 'job:delivery-started:' .. id)
+                                'job:processing:' .. id, 'job:delivery-started:' .. id,
+                                'staging:recovery-attempts:' .. id)
                         end
                         return 3
                         """, 3, staging, ready, self.queue_name + "_recovery_review",
+                        str(MAX_STAGING_RECOVERY_ATTEMPTS),
                     )
                     if outcome not in (1, 2, 3):
                         break
