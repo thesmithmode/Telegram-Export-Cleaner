@@ -243,9 +243,10 @@ class TestExportWorkerE2E:
                 await redis.aclose()
 
     @pytest.mark.parametrize("owns_reservation", [True, False])
-    async def test_unconfirmed_delivery_allows_new_export_without_automatic_resend(self, owns_reservation):
+    async def test_unconfirmed_delivery_allows_new_export_without_automatic_resend(self, owns_reservation, monkeypatch):
         import uuid
         import redis.asyncio as aioredis
+        import queue_consumer
         from queue_consumer import QueueConsumer
 
         redis = aioredis.from_url("redis://localhost:6379/14", decode_responses=True)
@@ -254,6 +255,7 @@ class TestExportWorkerE2E:
         except (aioredis.ConnectionError, aioredis.TimeoutError):
             await redis.aclose()
             pytest.skip("real Redis required for recovery ownership test")
+        monkeypatch.setattr(queue_consumer, "MAX_RECOVERY_REVIEW_ENTRIES", 1)
         suffix = uuid.uuid4().hex
         with patch("queue_consumer.settings") as queue_settings:
             queue_settings.REDIS_HOST = "redis"
@@ -275,6 +277,8 @@ class TestExportWorkerE2E:
         meta = f"staging:meta:{task}"
         review = f"{consumer.queue_name}_recovery_review"
         try:
+            await redis.rpush(review, "old payload")
+            await redis.rpush(f"recovery:review:meta:{review}", "old record")
             await redis.rpush(consumer.staging_name, payload)
             await redis.set(meta, json.dumps({"queue": consumer.staging_name, "payload": payload}))
             await redis.sadd("staging:jobs", task)
@@ -284,6 +288,10 @@ class TestExportWorkerE2E:
             assert await redis.get(active) == (None if owns_reservation else reservation)
             assert await redis.llen(consumer.queue_name) == 0
             assert await redis.lrange(review, 0, -1) == [payload]
+            records = await redis.lrange(f"recovery:review:meta:{review}", 0, -1)
+            assert [json.loads(record)["task_id"] for record in records] == [task]
+            assert 0 < await redis.ttl(review) <= queue_consumer.RECOVERY_REVIEW_TTL_SECONDS
+            assert 0 < await redis.ttl(f"recovery:review:meta:{review}") <= queue_consumer.RECOVERY_REVIEW_TTL_SECONDS
         finally:
             await redis.delete(active, started, meta, review, consumer.staging_name,
                                consumer.queue_name, f"recovery:review:meta:{review}")
