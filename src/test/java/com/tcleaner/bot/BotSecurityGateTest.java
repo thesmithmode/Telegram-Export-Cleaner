@@ -84,6 +84,7 @@ class BotSecurityGateTest {
         var observedGate = new BotSecurityGate(redisMock, registry);
         when(redisMock.hasKey("bot:blocked:9")).thenThrow(new org.springframework.dao.DataAccessResourceFailureException("fixture"));
         when(redisMock.hasKey("bot:blocked:10")).thenReturn(true);
+        when(redisMock.hasKey("bot:blocked:11")).thenReturn(null);
 
         assertThat(observedGate.isBlocked(9L)).isTrue();
         assertThat(observedGate.isBlocked(10L)).isTrue();

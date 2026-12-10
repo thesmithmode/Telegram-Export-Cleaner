@@ -2451,3 +2451,27 @@ def test_refuses_unrelated_database_without_creating_backup(tmp_path):
     with pytest.raises(ValueError, match="Not a Telegram message cache"):
         compact(db, backup)
     assert not backup.exists()
+
+
+def test_legacy_rebuild_does_not_modify_a_locked_wal_cache(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from compact_legacy_cache import compact
+
+    db = tmp_path / "cache.db"
+    backup = tmp_path / "backup.db"
+    with closing(sqlite3.connect(db)) as conn:
+        conn.executescript(
+            "PRAGMA journal_mode=WAL;"
+            "CREATE TABLE messages(body TEXT); CREATE TABLE chat_meta(id);"
+            "CREATE TABLE chat_id_ranges(id);"
+        )
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("INSERT INTO messages VALUES ('fixture')")
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            compact(db, backup)
+        assert not backup.exists()
+        conn.commit()
+    assert compact(db, backup)
+    with sqlite3.connect(db) as rebuilt:
+        assert rebuilt.execute("SELECT body FROM messages").fetchall() == [("fixture",)]
