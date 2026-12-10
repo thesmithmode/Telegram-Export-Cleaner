@@ -14,7 +14,7 @@ pytest-mock==3.12.0
 fakeredis[aioredis]==2.21.1
 
 # Linter (CI: ruff check --select F,E9,W605)
-ruff
+ruff==0.17.7
 
 # Опциональные локальные tools (CI ими не пользуется)
 black==24.1.1
