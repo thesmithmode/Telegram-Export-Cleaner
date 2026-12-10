@@ -372,9 +372,19 @@ public class AiVault {
         if (owner <= 0 || messageId <= 0 || bytes <= 0 || bytes > MAX_BYTES) {
             throw new Unavailable();
         }
-        String id = UUID.randomUUID().toString();
-        db.update("INSERT INTO ai_export_offers(id, owner, message_id, byte_count, expires_at) VALUES (?, ?, ?, ?, ?)",
-                id, owner, messageId, bytes, Instant.now().getEpochSecond() + RETENTION);
+        // A private-chat Telegram message is immutable delivery identity. A
+        // repeated internal POST must return the same offer after a lost reply.
+        String id = UUID.nameUUIDFromBytes(("tec-ai-offer:" + owner + ":" + messageId)
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+        long now = Instant.now().getEpochSecond();
+        db.update("INSERT INTO ai_export_offers(id, owner, message_id, byte_count, expires_at) VALUES (?, ?, ?, ?, ?) "
+                        + "ON CONFLICT(id) DO UPDATE SET byte_count=excluded.byte_count, expires_at=excluded.expires_at "
+                        + "WHERE ai_export_offers.expires_at <= ? AND ai_export_offers.owner=excluded.owner "
+                        + "AND ai_export_offers.message_id=excluded.message_id",
+                id, owner, messageId, bytes, now + RETENTION, now);
+        if (offerSize(owner, id, messageId) != bytes) {
+            throw new Unavailable();
+        }
         return id;
     }
 
