@@ -2484,7 +2484,26 @@ class BotAiFlowTest {
         String model = keyboard.getValue().getKeyboard().getFirst().getFirst().getCallbackData();
         callback(OWNER, model, 712);
         verify(messenger).editMessage(eq(OWNER), eq(712),
-                org.mockito.ArgumentMatchers.contains("fixture"), any(InlineKeyboardMarkup.class));
+                org.mockito.ArgumentMatchers.contains("fixture"), keyboard.capture());
+        String probe = keyboard.getValue().getKeyboard().getFirst().getFirst().getCallbackData();
+        callback(OWNER, probe, 712);
+        verify(messenger, timeout(2000)).editMessage(eq(OWNER), eq(712),
+                org.mockito.ArgumentMatchers.startsWith("API key saved"), any(InlineKeyboardMarkup.class));
+        assertThat(vault.activeProfile(OWNER).orElseThrow().modelId()).isEqualTo(MODEL.id());
+        verify(messenger, never()).sendSensitive(eq(OWNER), anyString(), any());
+    }
+
+    @Test
+    void backFromProviderSelectionRestoresKeysWithoutStartingAnExportOrAskingForAKey() {
+        callback(OWNER, "ai:add", 712);
+        var keyboard = org.mockito.ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
+        verify(messenger).editMessage(eq(OWNER), eq(712),
+                org.mockito.ArgumentMatchers.startsWith("Which service issued"), keyboard.capture());
+        String back = keyboard.getValue().getKeyboard().getLast().getFirst().getCallbackData();
+        callback(OWNER, back, 712);
+        verify(messenger).editMessage(eq(OWNER), eq(712),
+                org.mockito.ArgumentMatchers.contains("Manage API keys"), any(InlineKeyboardMarkup.class));
+        verify(messenger, never()).askSensitiveReply(eq(OWNER), anyString());
         verify(messenger, never()).sendSensitive(eq(OWNER), anyString(), any());
     }
 
