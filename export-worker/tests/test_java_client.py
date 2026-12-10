@@ -2883,10 +2883,13 @@ async def test_queue_position_failure_through_java_is_best_effort():
     client, settings_patch = _make_client()
     try:
         client._http_client.post.side_effect = TimeoutError("test Java outage")
-        await client.update_queue_position(9, 3, 5, 6, task_id="queue-test", bot_user_id=42)
+        await client.update_queue_position(
+            9, 3, 5, 6, task_id="queue-test", bot_user_id=42, position_bucket="2-5"
+        )
         call = client._http_client.post.await_args
         assert call.args[0].endswith("/api/worker/queue-position")
         assert call.kwargs["data"]["taskId"] == "queue-test"
+        assert call.kwargs["data"]["positionBucket"] == "2-5"
         assert "cancelButtonText" not in call.kwargs["data"]
     finally:
         settings_patch.stop()
@@ -2929,6 +2932,44 @@ async def test_bot_api_slot_only_fails_open_for_redis_outage(outage):
             with pytest.raises(httpx.PoolTimeout):
                 await client._post("https://api.telegram.org/botsynthetic/sendMessage")
             client._http_client.post.assert_not_awaited()
+    finally:
+        settings_patch.stop()
+
+
+@pytest.mark.asyncio
+async def test_terminal_send_message_retries_explicit_429_once_after_readmission():
+    client, settings_patch = _make_client()
+    client.bot_rate_redis = AsyncMock()
+    client.bot_rate_redis.eval.return_value = 0
+    throttled = MagicMock(status_code=429)
+    throttled.json.return_value = {"parameters": {"retry_after": 60}}
+    delivered = MagicMock(status_code=200)
+    client._http_client.post.side_effect = [throttled, delivered]
+    try:
+        with patch("java_client.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            result = await client._post(
+                "https://api.telegram.org/botsynthetic/sendMessage",
+                data={"chat_id": 42}, _terminal_message=True,
+            )
+        assert result is delivered
+        sleep.assert_awaited_once_with(60)
+        assert client._http_client.post.await_count == 2
+        assert client.bot_rate_redis.eval.await_count == 2
+    finally:
+        settings_patch.stop()
+
+
+@pytest.mark.asyncio
+async def test_terminal_send_message_does_not_retry_ambiguous_transport_error():
+    client, settings_patch = _make_client()
+    client._http_client.post.side_effect = TimeoutError("ambiguous")
+    try:
+        with pytest.raises(TimeoutError):
+            await client._post(
+                "https://api.telegram.org/botsynthetic/sendMessage",
+                data={"chat_id": 42}, _terminal_message=True,
+            )
+        client._http_client.post.assert_awaited_once()
     finally:
         settings_patch.stop()
 

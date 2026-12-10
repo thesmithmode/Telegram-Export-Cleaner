@@ -113,14 +113,18 @@ class JavaBotClient:
         logger.info(f"Java API Client initialized (O(1) Memory, Timeout: {self.timeout}s)")
 
     async def _post(self, url: str, **kwargs):
-        if self.bot_rate_redis is not None and url.startswith("https://api.telegram.org/"):
+        terminal_message = kwargs.pop("_terminal_message", False)
+
+        async def admit_bot_api_call() -> None:
+            if self.bot_rate_redis is None or not url.startswith("https://api.telegram.org/"):
+                return
             values = kwargs.get("data") or kwargs.get("json") or {}
             chat = values.get("chat_id")
             keys = [_BOT_API_GLOBAL]
             if chat is not None:
                 keys.append("{tec-bot-api}:chat:" + str(chat))
             try:
-                async with asyncio.timeout(8):
+                async with asyncio.timeout(30 if terminal_message else 8):
                     while True:
                         delay = await self.bot_rate_redis.eval(_BOT_API_SLOT, len(keys), *keys)
                         if delay <= 0:
@@ -132,7 +136,22 @@ class JavaBotClient:
                 # A Redis outage must not suppress all failure notifications.
                 # Telegram's explicit 429 handling still applies.
                 logger.warning("Bot API rate limiter unavailable in Redis")
-        return await self._http_client.post(url, **kwargs)
+
+        await admit_bot_api_call()
+        response = await self._http_client.post(url, **kwargs)
+        if terminal_message and url.endswith("/sendMessage") and response.status_code == 429:
+            try:
+                retry_after = response.json()["parameters"]["retry_after"]
+            except (ValueError, KeyError, TypeError):
+                return response
+            if type(retry_after) is not int or not 1 <= retry_after <= 60:
+                return response
+            await asyncio.sleep(retry_after)
+            await admit_bot_api_call()
+            # Only Telegram's explicit rejection is safe to replay. Transport
+            # failures from either request propagate without another attempt.
+            return await self._http_client.post(url, **kwargs)
+        return response
 
     async def send_response(self, payload: SendResponsePayload) -> bool:
         if payload.status == "failed":
@@ -1259,9 +1278,12 @@ class JavaBotClient:
         }.get(error_code, "failure")
         text = msg(language, key, task_id)
         try:
-            await self._post(
-                url, data={"chat_id": chat_id, "text": text}, timeout=self._tg_timeout
+            response = await self._post(
+                url, data={"chat_id": chat_id, "text": text}, timeout=self._tg_timeout,
+                _terminal_message=True,
             )
+            if response.status_code != 200:
+                logger.warning("Failure notice not delivered (Bot API status %s)", response.status_code)
         except Exception as e:
             logger.warning(f"Failed to notify user {chat_id} about failure: {_safe_err(e)}")
 
@@ -1275,7 +1297,8 @@ class JavaBotClient:
         text = msg(language, "subscription_empty", chat_label, from_str, to_str)
         try:
             response = await self._post(
-                url, data={"chat_id": chat_id, "text": text}, timeout=self._tg_timeout
+                url, data={"chat_id": chat_id, "text": text}, timeout=self._tg_timeout,
+                _terminal_message=True,
             )
             if response.status_code == 200:
                 return True
@@ -1306,7 +1329,8 @@ class JavaBotClient:
         text = msg(language, "empty_with_dates", period) if period else msg(language, "empty")
         try:
             response = await self._post(
-                url, data={"chat_id": chat_id, "text": text}, timeout=self._tg_timeout
+                url, data={"chat_id": chat_id, "text": text}, timeout=self._tg_timeout,
+                _terminal_message=True,
             )
             if response.status_code == 200:
                 return True

@@ -108,12 +108,16 @@ public class BotMessenger {
     }
 
     void awaitBotApiSlot(String chatId) throws TelegramApiException {
+        awaitBotApiSlot(chatId, Duration.ofSeconds(8));
+    }
+
+    private void awaitBotApiSlot(String chatId, Duration admissionTimeout) throws TelegramApiException {
         if (botRateRedis == null) {
             return;
         }
         List<String> keys = chatId == null ? List.of(BOT_API_GLOBAL)
                 : List.of(BOT_API_GLOBAL, "{tec-bot-api}:chat:" + chatId);
-        long deadline = System.nanoTime() + Duration.ofSeconds(8).toNanos();
+        long deadline = System.nanoTime() + admissionTimeout.toNanos();
         try {
             while (true) {
                 Long delay = botRateRedis.execute(BOT_API_SLOT, keys);
@@ -150,14 +154,20 @@ public class BotMessenger {
 
     private <T extends Serializable> T executeWithRateLimitRetry(BotApiMethod<T> method)
             throws TelegramApiException {
-        awaitBotApiSlot(outgoingChat(method));
+        return executeWithRateLimitRetry(method, false);
+    }
+
+    private <T extends Serializable> T executeWithRateLimitRetry(BotApiMethod<T> method, boolean terminalMessage)
+            throws TelegramApiException {
+        Duration admissionTimeout = terminalMessage ? Duration.ofSeconds(30) : Duration.ofSeconds(8);
+        awaitBotApiSlot(outgoingChat(method), admissionTimeout);
         try {
             return telegramClient.execute(method);
         } catch (TelegramApiRequestException rejected) {
             var parameters = rejected.getParameters();
             Integer seconds = parameters == null ? null : parameters.getRetryAfter();
             if (!Integer.valueOf(429).equals(rejected.getErrorCode())
-                    || seconds == null || seconds < 1 || seconds > 5
+                    || seconds == null || seconds < 1 || seconds > (terminalMessage ? 60 : 5)
                     || method instanceof AnswerCallbackQuery) {
                 throw rejected;
             }
@@ -169,7 +179,7 @@ public class BotMessenger {
             }
             // Only a definitive 429 permits replay. Never replay a timeout
             // or another ambiguous outcome for a non-idempotent send.
-            awaitBotApiSlot(outgoingChat(method));
+            awaitBotApiSlot(outgoingChat(method), admissionTimeout);
             return telegramClient.execute(method);
         }
     }
@@ -181,8 +191,13 @@ public class BotMessenger {
     // а отправка / регистрация команд — в error.
     private <T extends Serializable> T executeQuietly(
             BotApiMethod<T> method, String errorContext, boolean errorLevel) {
+        return executeQuietly(method, errorContext, errorLevel, false);
+    }
+
+    private <T extends Serializable> T executeQuietly(
+            BotApiMethod<T> method, String errorContext, boolean errorLevel, boolean terminalMessage) {
         try {
-            return executeWithRateLimitRetry(method);
+            return executeWithRateLimitRetry(method, terminalMessage);
         } catch (TelegramApiException e) {
             if (errorLevel) {
                 log.error("{}: {}", errorContext, e.getMessage());
@@ -272,8 +287,10 @@ public class BotMessenger {
     }
 
     public int sendGetId(long chatId, String text) {
+        // The cancellation confirmation fallback needs its message ID for
+        // terminal-state reconciliation. Other chat replies use send().
         Message sent = executeQuietly(buildMessage(chatId, text).build(),
-                "Не удалось отправить сообщение в чат " + chatId, true);
+                "Не удалось отправить сообщение в чат " + chatId, true, true);
         return sent != null ? sent.getMessageId() : 0;
     }
 
