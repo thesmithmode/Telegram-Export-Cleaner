@@ -1,6 +1,7 @@
 
 import asyncio
 import json
+import time
 
 import fakeredis.aioredis
 import pytest
@@ -3000,3 +3001,97 @@ async def test_invalid_startup_session_is_marked_unavailable_without_exiting(tmp
     assert worker.java_client is None
     control.set.assert_awaited_once_with("worker:session_invalid", "1", ex=60)
     worker._alert_admin_session_invalid.assert_awaited_once()
+
+
+def _queue_position_job(task_id):
+    return ExportRequest(task_id=task_id, user_id=42, user_chat_id=123, chat_id=100)
+
+
+def _queue_position_worker(pending):
+    worker = ExportWorker()
+    worker.control_redis = AsyncMock()
+    worker.control_redis.get.return_value = "123:77"
+    worker.java_client = AsyncMock()
+    worker.queue_consumer = AsyncMock()
+    worker.queue_consumer.get_pending_jobs.return_value = {
+        "jobs": pending, "total_count": len(pending),
+    }
+    worker.queue_consumer.is_job_cancelled.return_value = False
+    worker.is_cancelled = AsyncMock(return_value=False)
+    return worker
+
+
+@pytest.mark.parametrize("position,bucket", [
+    (1, "1"), (2, "2-5"), (5, "2-5"), (6, "6-10"),
+    (10, "6-10"), (11, "11-20"), (20, "11-20"),
+    (21, "21-50"), (50, "21-50"), (51, "51+"),
+])
+def test_queue_position_bucket_boundaries(position, bucket):
+    assert ExportWorker._queue_position_bucket(position) == bucket
+
+
+@pytest.mark.asyncio
+async def test_queue_position_snapshots_cap_updates_to_three_per_claim():
+    pending = [_queue_position_job(f"queued-{i}") for i in range(100)]
+    worker = _queue_position_worker(pending)
+    delivered = []
+
+    async def record(job, position, total, position_bucket=None):
+        delivered.append((job.task_id, position, position_bucket))
+
+    worker._notify_queue_position = record
+    for i in range(10):
+        await worker._update_all_queue_positions(_queue_position_job(f"active-{i}"))
+
+    assert len(delivered) <= 30
+    assert len(delivered) == 30
+    assert all(bucket is None for _, position, bucket in delivered if position == 0)
+    assert all(bucket is not None for _, position, bucket in delivered if position > 0)
+
+
+@pytest.mark.asyncio
+async def test_queue_position_updater_coalesces_to_latest_claim():
+    pending = [_queue_position_job(f"queued-{i}") for i in range(10)]
+    worker = _queue_position_worker(pending)
+    first_update = asyncio.Event()
+    release_first = asyncio.Event()
+    delivered = []
+
+    async def block_first(job, position, total, position_bucket=None):
+        delivered.append((job.task_id, position, position_bucket))
+        if len(delivered) == 1:
+            first_update.set()
+            await release_first.wait()
+
+    worker._notify_queue_position = block_first
+    update_task = asyncio.create_task(worker._update_all_queue_positions(_queue_position_job("active-1")))
+    await first_update.wait()
+    worker._queue_position_latest_job = _queue_position_job("active-latest")
+    release_first.set()
+    await update_task
+
+    assert worker.queue_consumer.get_pending_jobs.await_count == 2
+    assert any(task_id == "active-latest" and position == 0 for task_id, position, _ in delivered)
+    assert len(delivered) == 6
+
+
+@pytest.mark.asyncio
+async def test_queue_position_requests_are_spaced_and_same_task_is_cooled_down():
+    worker = _queue_position_worker([])
+    sent_at = []
+
+    async def record(*args, **kwargs):
+        sent_at.append(time.monotonic())
+
+    worker.java_client.update_queue_position.side_effect = record
+    first = _queue_position_job("rate-1")
+    second = _queue_position_job("rate-2")
+    third = _queue_position_job("rate-3")
+    await worker._notify_queue_position(first, 0, 3)
+    await worker._notify_queue_position(first, 0, 3)
+    await worker._notify_queue_position(second, 1, 3, "1")
+    await worker._notify_queue_position(third, 2, 3, "2-5")
+
+    assert len(sent_at) == 3
+    assert all(later - earlier >= 0.2 for earlier, later in zip(sent_at, sent_at[1:]))
+    assert sent_at[-1] - sent_at[0] >= 0.4

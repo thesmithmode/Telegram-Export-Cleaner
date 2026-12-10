@@ -1389,6 +1389,7 @@ class JavaBotClient:
         cancel_button_text: Optional[str] = None,
         bot_user_id: Optional[int] = None,
         language=None,
+        position_bucket: Optional[str] = None,
     ) -> None:
         if task_id and bot_user_id is not None:
             if not self.bot_token:
@@ -1403,6 +1404,8 @@ class JavaBotClient:
             }
             if cancel_button_text:
                 data["cancelButtonText"] = cancel_button_text
+            if position_bucket is not None:
+                data["positionBucket"] = position_bucket
             try:
                 response = await self._post(
                     f"{self.base_url}/api/worker/queue-position",
