@@ -2475,3 +2475,65 @@ def test_legacy_rebuild_does_not_modify_a_locked_wal_cache(tmp_path):
     assert compact(db, backup)
     with sqlite3.connect(db) as rebuilt:
         assert rebuilt.execute("SELECT body FROM messages").fetchall() == [("fixture",)]
+
+
+def test_legacy_rebuild_checks_disk_budget_before_making_a_backup(tmp_path, monkeypatch):
+    import sqlite3
+    from types import SimpleNamespace
+    import compact_legacy_cache as maintenance
+
+    db = tmp_path / "cache.db"
+    backup = tmp_path / "backup.db"
+    with sqlite3.connect(db) as conn:
+        conn.executescript("CREATE TABLE messages(body); CREATE TABLE chat_meta(id); CREATE TABLE chat_id_ranges(id);")
+    with pytest.raises(ValueError, match="different files"):
+        maintenance.compact(db, db)
+    monkeypatch.setattr(maintenance.shutil, "disk_usage", lambda _: SimpleNamespace(free=0))
+    with pytest.raises(OSError, match="Not enough free space"):
+        maintenance.compact(db, backup)
+    assert not backup.exists()
+
+
+def test_legacy_cache_command_reports_rebuild_and_noop(tmp_path, monkeypatch, capsys):
+    import sqlite3
+    import sys
+    import compact_legacy_cache as maintenance
+
+    db = tmp_path / "cache.db"
+    backup = tmp_path / "backup.db"
+    with sqlite3.connect(db) as conn:
+        conn.executescript("CREATE TABLE messages(body); CREATE TABLE chat_meta(id); CREATE TABLE chat_id_ranges(id);")
+    monkeypatch.setattr(sys, "argv", ["compact_legacy_cache.py", str(db), str(backup)])
+    maintenance.main()
+    assert "backup retained" in capsys.readouterr().out
+    maintenance.main()
+    assert "Already incremental" in capsys.readouterr().out
+
+
+def test_legacy_rebuild_removes_an_incomplete_backup_and_leaves_original(tmp_path, monkeypatch):
+    import sqlite3
+    import compact_legacy_cache as maintenance
+
+    db = tmp_path / "cache.db"
+    backup = tmp_path / "backup.db"
+    with sqlite3.connect(db) as conn:
+        conn.executescript("CREATE TABLE messages(body); CREATE TABLE chat_meta(id); CREATE TABLE chat_id_ranges(id);")
+    original_connect = sqlite3.connect
+
+    class BrokenBackupTarget(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):
+            if sql == "PRAGMA quick_check":
+                raise sqlite3.DatabaseError("fixture")
+            return super().execute(sql, *args, **kwargs)
+
+    def connect(path, *args, **kwargs):
+        if path == backup:
+            kwargs["factory"] = BrokenBackupTarget
+        return original_connect(path, *args, **kwargs)
+
+    monkeypatch.setattr(maintenance.sqlite3, "connect", connect)
+    with pytest.raises(sqlite3.DatabaseError, match="fixture"):
+        maintenance.compact(db, backup)
+    assert not backup.exists()
+    with original_connect(db) as conn:
+        assert conn.execute("PRAGMA auto_vacuum").fetchone() == (0,)
