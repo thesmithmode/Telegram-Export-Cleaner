@@ -130,6 +130,7 @@ class ExportWorker:
         self._pending_deliveries: dict[str, dict] = {}
         self._next_delivery_retry = 0.0
         self._job_timeout_state: Optional[dict] = None
+        self._next_idle_cache_reclaim = 0.0
 
     # A quiet page can be slow, but an actually idle worker should eventually
     # release its lease. Known Telegram FloodWaits suspend only this watchdog;
@@ -2239,6 +2240,9 @@ class ExportWorker:
                         queue_update = asyncio.create_task(self._update_all_queue_positions(job))
                         await self._process_job_with_deadline(job)
                     else:
+                        if self.message_cache and time.monotonic() >= self._next_idle_cache_reclaim:
+                            self._next_idle_cache_reclaim = time.monotonic() + 30.0
+                            await self.message_cache.reclaim_idle_pages()
                         await asyncio.sleep(idle_delay)
                         idle_delay = min(1.0, idle_delay * 2)
                     consecutive_errors = 0

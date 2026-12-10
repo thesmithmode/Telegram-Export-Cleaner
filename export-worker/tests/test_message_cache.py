@@ -1306,6 +1306,52 @@ class TestLRUTracking:
 class TestEviction:
 
     @pytest.mark.asyncio
+    async def test_idle_vacuum_drains_free_pages_in_bounded_batches(self, tmp_path):
+        cache = MessageCache(str(tmp_path / "incremental.db"))
+        await cache.initialize()
+        try:
+            await cache._db.execute("CREATE TABLE fixture_blob (data BLOB)")
+            await cache._db.execute("INSERT INTO fixture_blob VALUES (zeroblob(5000000))")
+            await cache._db.commit()
+            await cache._db.execute("DROP TABLE fixture_blob")
+            await cache._db.commit()
+            async with cache._db.execute("PRAGMA wal_checkpoint(PASSIVE)") as cursor:
+                await cursor.fetchone()
+            size_before = os.stat(cache.db_path).st_size
+
+            async with cache.protect_export(42, 0):
+                assert await cache.reclaim_idle_pages() == 0
+            await cache._db.execute("BEGIN IMMEDIATE")
+            try:
+                assert await cache.reclaim_idle_pages() == 0
+            finally:
+                await cache._db.rollback()
+
+            pages = await cache.reclaim_idle_pages()
+            assert 0 < pages <= 256
+            assert os.stat(cache.db_path).st_size < size_before
+            assert await cache.reclaim_idle_pages() > 0
+        finally:
+            await cache.close()
+
+    @pytest.mark.asyncio
+    async def test_idle_vacuum_does_not_convert_legacy_database(self, tmp_path):
+        db_path = str(tmp_path / "legacy.db")
+        async with aiosqlite.connect(db_path) as db:
+            await db.execute("PRAGMA auto_vacuum=NONE")
+            await db.execute("CREATE TABLE legacy_data (data BLOB)")
+            await db.commit()
+        cache = MessageCache(db_path)
+        assert await cache.reclaim_idle_pages() == 0
+        await cache.initialize()
+        try:
+            assert await cache.reclaim_idle_pages() == 0
+            async with cache._db.execute("PRAGMA auto_vacuum") as cur:
+                assert await cur.fetchone() == (0,)
+        finally:
+            await cache.close()
+
+    @pytest.mark.asyncio
     async def test_policy_evicts_expired_topics_and_trims_oversized_topics(self, tmp_path):
         cache = MessageCache(
             db_path=str(tmp_path / "policy.db"), ttl_seconds=3600, max_messages_per_chat=1000,

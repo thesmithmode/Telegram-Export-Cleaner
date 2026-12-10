@@ -1752,15 +1752,35 @@ class MessageCache:
 
         for chat_id in set(evicted_topic0_chat_ids):
             await self._invalidate_cache_ranges_in_redis(chat_id)
-        if changed_topics:
-            # SQLite ignores incremental_vacuum for legacy databases in
-            # auto_vacuum=NONE. Never force a large online rebuild on upgrade.
-            try:
-                await self._db.execute("PRAGMA incremental_vacuum(128)")
-            except Exception:
-                logger.debug("Incremental cache vacuum failed", exc_info=True)
-
         return len(changed_topics)
+
+    async def reclaim_idle_pages(self) -> int:
+        """Return one bounded batch of free pages to disk between exports."""
+        if self._db is None or self._active_exports:
+            return 0
+        try:
+            # Use a separate zero-wait connection. A concurrent reader or
+            # writer must not delay the next export behind SQLite's busy timeout.
+            async with aiosqlite.connect(self.db_path, timeout=0) as db:
+                async with db.execute("PRAGMA auto_vacuum") as cur:
+                    mode = await cur.fetchone()
+                if mode != (2,):
+                    return 0
+                async with db.execute("PRAGMA freelist_count") as cur:
+                    before, = await cur.fetchone()
+                if not before:
+                    return 0
+                async with db.execute(f"PRAGMA incremental_vacuum({min(before, 256)})") as cur:
+                    # Exhaust the PRAGMA statement to reclaim the whole batch.
+                    await cur.fetchall()
+                async with db.execute("PRAGMA freelist_count") as cur:
+                    after, = await cur.fetchone()
+                async with db.execute("PRAGMA wal_checkpoint(PASSIVE)") as cur:
+                    await cur.fetchone()
+                return int(before - after)
+        except aiosqlite.OperationalError as exc:
+            logger.debug("Skipped idle cache vacuum: %s", exc)
+            return 0
 
     # ------------------------------------------------------------------ #
     # Date/timestamp helpers
