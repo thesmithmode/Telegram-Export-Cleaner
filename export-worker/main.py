@@ -2151,7 +2151,7 @@ class ExportWorker:
                     task_id=job.task_id,
                     bot_user_id=job.user_id,
                     cancel_button_text=job.cancel_button_text,
-                    position_bucket=position_bucket,
+                    **({"position_bucket": position_bucket} if position_bucket is not None else {}),
                     **({"language": job.language} if job.language else {}),
                 )
         else:

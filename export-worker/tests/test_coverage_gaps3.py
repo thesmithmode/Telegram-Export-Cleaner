@@ -807,7 +807,7 @@ class TestRunLoop:
         )
         w.java_client.update_queue_position.assert_any_await(
             84, 22, 1, 1, task_id=pending.task_id, bot_user_id=pending.user_id,
-            cancel_button_text=pending.cancel_button_text,
+            cancel_button_text=pending.cancel_button_text, position_bucket="1",
         )
         w.cleanup.assert_awaited_once()
 
@@ -1570,7 +1570,7 @@ async def test_limited_date_export_never_reads_broader_warm_cache():
 
 
 @pytest.mark.asyncio
-async def test_new_queue_snapshot_cancels_stale_update_in_flight():
+async def test_new_queue_snapshot_coalesces_without_cancelling_in_flight_update():
     w = ExportWorker()
     w.initialize = AsyncMock(return_value=True)
     w.cleanup = AsyncMock()
@@ -1582,23 +1582,24 @@ async def test_new_queue_snapshot_cancels_stale_update_in_flight():
     w.queue_consumer.get_job.side_effect = [first, second]
     w.queue_consumer.get_pending_jobs.return_value = {"jobs": [], "total_count": 0}
     w.queue_consumer.is_job_cancelled.return_value = False
-    entered, cancelled, refreshed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    entered, release, refreshed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    completed = []
 
     async def transport(_chat, message_id, _position, _total, **_kwargs):
         if message_id == 11:
             entered.set()
-            try:
-                await asyncio.Future()
-            finally:
-                cancelled.set()
+            await release.wait()
+            completed.append(message_id)
         else:
+            completed.append(message_id)
             refreshed.set()
 
     async def process(job):
         if job is first:
             await entered.wait()
         else:
-            await cancelled.wait()
+            assert completed == []
+            release.set()
             await refreshed.wait()
             w.running = False
 
@@ -1607,6 +1608,7 @@ async def test_new_queue_snapshot_cancels_stale_update_in_flight():
     w.process_job = process
     await asyncio.wait_for(w.run(), timeout=5)
     assert w.java_client.update_queue_position.await_count == 2
+    assert completed == [11, 12]
 
 
 @pytest.mark.asyncio

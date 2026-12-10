@@ -135,6 +135,23 @@ public class BotMessenger {
         }
     }
 
+    private void admitBackgroundEdit(String chatId) throws TelegramApiException {
+        if (botRateRedis == null) {
+            return;
+        }
+        try {
+            List<String> keys = List.of(BOT_API_GLOBAL, "{tec-bot-api}:chat:" + chatId,
+                    "{tec-bot-api}:background");
+            Long delay = botRateRedis.execute(BOT_API_SLOT, keys, "background");
+            if (delay != null && delay <= 0) {
+                return;
+            }
+        } catch (DataAccessException unavailable) {
+            log.debug("Bot API background admission unavailable");
+        }
+        throw new TelegramApiException("Bot API background update dropped");
+    }
+
     private static String outgoingChat(BotApiMethod<?> method) {
         return switch (method) {
             case SendMessage send -> send.getChatId();
@@ -364,6 +381,15 @@ public class BotMessenger {
      */
     public EditOutcome tryEditMessageWithOutcome(long chatId, int messageId, String text,
                                                  InlineKeyboardMarkup keyboard) {
+        return tryEditMessageWithOutcome(chatId, messageId, text, keyboard, false);
+    }
+
+    public void editQueuePosition(long chatId, int messageId, String text, InlineKeyboardMarkup keyboard) {
+        tryEditMessageWithOutcome(chatId, messageId, text, keyboard, true);
+    }
+
+    private EditOutcome tryEditMessageWithOutcome(long chatId, int messageId, String text,
+                                                  InlineKeyboardMarkup keyboard, boolean background) {
         EditMessageText.EditMessageTextBuilder<?, ?> builder = EditMessageText.builder()
                 .chatId(String.valueOf(chatId))
                 .messageId(messageId)
@@ -372,7 +398,12 @@ public class BotMessenger {
             builder.replyMarkup(keyboard);
         }
         try {
-            executeWithRateLimitRetry(builder.build());
+            if (background) {
+                admitBackgroundEdit(String.valueOf(chatId));
+                telegramClient.execute(builder.build());
+            } else {
+                executeWithRateLimitRetry(builder.build());
+            }
             return EditOutcome.UPDATED;
         } catch (TelegramApiException e) {
             // Telegram reports an idempotent retry of the same terminal text as

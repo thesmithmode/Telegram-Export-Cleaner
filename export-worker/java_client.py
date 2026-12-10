@@ -77,6 +77,7 @@ configure_httpx_logging()
 # Same Redis protocol as BotMessenger. Only one bot token is configured per
 # deployment, and both processes use the same Redis database.
 _BOT_API_GLOBAL = "{tec-bot-api}:global"
+_BOT_API_BACKGROUND = "{tec-bot-api}:background"
 _worker_dir = Path(__file__).resolve().parent
 _script_path = _worker_dir / "redis" / "bot-api-slot.lua"
 if not _script_path.is_file():
@@ -114,6 +115,7 @@ class JavaBotClient:
 
     async def _post(self, url: str, **kwargs):
         terminal_message = kwargs.pop("_terminal_message", False)
+        background = kwargs.pop("_background", False)
 
         async def admit_bot_api_call() -> None:
             if self.bot_rate_redis is None or not url.startswith("https://api.telegram.org/"):
@@ -124,6 +126,12 @@ class JavaBotClient:
             if chat is not None:
                 keys.append("{tec-bot-api}:chat:" + str(chat))
             try:
+                if background:
+                    keys.append(_BOT_API_BACKGROUND)
+                    delay = await self.bot_rate_redis.eval(_BOT_API_SLOT, len(keys), *keys, "background")
+                    if delay <= 0:
+                        return
+                    raise httpx.PoolTimeout("Bot API background update dropped")
                 async with asyncio.timeout(30 if terminal_message else 8):
                     while True:
                         delay = await self.bot_rate_redis.eval(_BOT_API_SLOT, len(keys), *keys)
@@ -133,6 +141,8 @@ class JavaBotClient:
             except TimeoutError as exc:
                 raise httpx.PoolTimeout("Bot API rate-limit admission timed out") from exc
             except RedisError:
+                if background:
+                    raise httpx.PoolTimeout("Bot API background admission unavailable") from None
                 # A Redis outage must not suppress all failure notifications.
                 # Telegram's explicit 429 handling still applies.
                 logger.warning("Bot API rate limiter unavailable in Redis")
@@ -1440,6 +1450,7 @@ class JavaBotClient:
                 url,
                 data=data,
                 timeout=self._tg_timeout,
+                _background=True,
             )
         except Exception as e:
             logger.debug("Failed to update queue position: %s", _safe_err(e))
@@ -1500,6 +1511,7 @@ class JavaBotClient:
                     url,
                     data=data,
                     timeout=self._tg_timeout,
+                    _background=True,
                 )
                 if resp.status_code == 200:
                     return progress_message_id
@@ -1516,6 +1528,7 @@ class JavaBotClient:
                     url,
                     data=data,
                     timeout=self._tg_timeout,
+                    _background=True,
                 )
                 if resp.status_code == 200:
                     return resp.json().get("result", {}).get("message_id")
