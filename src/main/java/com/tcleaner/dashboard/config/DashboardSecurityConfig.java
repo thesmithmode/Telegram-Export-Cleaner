@@ -100,7 +100,7 @@ public class DashboardSecurityConfig {
     private static String dashboardCsp(String frameAncestors) {
         return "default-src 'self'; " +
             "script-src 'self' https://telegram.org; " +
-            "style-src 'self' 'unsafe-inline'; " +
+            "style-src 'self'; " +
             "img-src 'self' data: https://t.me; " +
             frameAncestors;
     }

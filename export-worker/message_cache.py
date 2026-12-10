@@ -1531,6 +1531,17 @@ class MessageCache:
             "DELETE FROM chat_meta WHERE chat_id=? AND topic_id=?", (chat_id, topic_id)
         )
 
+    def _effective_cache_target(self, logical_size: int) -> int:
+        configured = int(self.max_disk_bytes * 0.9)
+        try:
+            space = shutil.disk_usage(os.path.dirname(self.db_path) or ".")
+        except OSError:
+            return configured
+        reserve = max(0, settings.EXPORT_MIN_FREE_DISK_MB) * 1024 * 1024
+        # The cache shares this filesystem with recovery and staging. Cache
+        # only up to half of it and do not consume the export disk reserve.
+        return min(configured, space.total // 2, max(0, logical_size + space.free - reserve))
+
     async def _evict_impl(self) -> int:
         if self._db is None:
             return 0
@@ -1541,9 +1552,9 @@ class MessageCache:
             row = await cur.fetchone()
             total_bytes: int = row[0] if row else 0
 
-        target = int(self.max_disk_bytes * 0.9)
         artifact_bytes = await self._artifact_total_bytes()
         total_with_artifacts = total_bytes + artifact_bytes
+        target = self._effective_cache_target(total_with_artifacts)
 
         artifact_budget = min(
             self.artifact_max_bytes,

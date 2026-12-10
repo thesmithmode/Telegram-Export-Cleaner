@@ -1,6 +1,10 @@
 
 import asyncio
+import hashlib
+import hmac
 import logging
+import os
+import sqlite3
 import time
 from collections import OrderedDict, deque
 from typing import Awaitable, Callable, Optional, AsyncGenerator, Union
@@ -8,6 +12,8 @@ from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
 from pyrogram import Client, types as pyrogram_types
+from pyrogram.storage import MemoryStorage
+from pyrogram.storage.sqlite_storage import get_input_peer
 from pyrogram.raw import functions, types as raw_types
 from pyrogram.errors import (
     FloodWait, Unauthorized, BadRequest, ChannelPrivate, ChatAdminRequired,
@@ -33,8 +39,180 @@ class ExportCancelled(Exception):
     """
 
 
+class InvalidTelegramSession(RuntimeError):
+    """The configured Telegram authorization is revoked or invalid."""
+
+
 CancelCheck = Callable[[], Awaitable[bool]]
 FloodWaitCallback = Callable[[int], Awaitable[None]]
+
+
+class PersistentChatPeerMemoryStorage(MemoryStorage):
+    """Keep the auth session in memory while persisting bounded public peers.
+
+    Pyrogram's session-string storage is an in-memory SQLite database. This
+    sidecar contains only group/channel peer IDs, access hashes, and current
+    public usernames; it never stores session fields, user peers, or phone
+    numbers. A fingerprint change invalidates all saved peers.
+    """
+
+    MAX_PERSISTED_PEERS = 10_000
+    PEER_CACHE_FILENAME = "telegram_peers.sqlite3"
+
+    def __init__(self, name: str, session_string: str, cache_db_path: str):
+        super().__init__(name=name, session_string=session_string)
+        self._peer_cache_path = Path(cache_db_path).with_name(self.PEER_CACHE_FILENAME)
+        self._session_fingerprint = hashlib.sha256(
+            session_string.encode("utf-8")
+        ).hexdigest()
+        self._peer_cache: Optional[sqlite3.Connection] = None
+
+    def _open_peer_cache(self) -> None:
+        path = self._peer_cache_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(path, flags, 0o600)
+        try:
+            os.fchmod(descriptor, 0o600)
+        finally:
+            os.close(descriptor)
+
+        connection = sqlite3.connect(path, timeout=0.25)
+        try:
+            connection.execute("PRAGMA journal_mode=DELETE")
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS peer_cache_meta "
+                "(key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+            )
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS chat_peers ("
+                "id INTEGER PRIMARY KEY, access_hash INTEGER, type TEXT NOT NULL, "
+                "username TEXT, updated_at INTEGER NOT NULL)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_chat_peers_username "
+                "ON chat_peers(username)"
+            )
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT value FROM peer_cache_meta WHERE key = 'session_fingerprint'"
+            ).fetchone()
+            if row is None or not hmac.compare_digest(
+                str(row[0]), self._session_fingerprint
+            ):
+                connection.execute("DELETE FROM chat_peers")
+                connection.execute(
+                    "INSERT OR REPLACE INTO peer_cache_meta(key, value) "
+                    "VALUES ('session_fingerprint', ?)",
+                    (self._session_fingerprint,),
+                )
+            connection.commit()
+        except Exception:
+            connection.close()
+            raise
+        self._peer_cache = connection
+
+    async def open(self):
+        # Pyrogram's parent storage keeps the auth key and session fields only
+        # in :memory:. A cache failure must not prevent Telegram connectivity.
+        await super().open()
+        try:
+            self._open_peer_cache()
+        except Exception as exc:
+            logger.warning(
+                "Persistent Telegram peer cache unavailable (%s)", type(exc).__name__
+            )
+            self._peer_cache = None
+
+    async def update_peers(self, peers):
+        await super().update_peers(peers)
+        if self._peer_cache is None:
+            return
+        now = int(time.time())
+        persisted = [
+            (peer_id, access_hash, peer_type, username, now)
+            for peer_id, access_hash, peer_type, username, _phone_number in peers
+            if peer_type in {"channel", "supergroup"} and username
+        ]
+        no_longer_public = [
+            (peer_id,) for peer_id, _, peer_type, username, _ in peers
+            if peer_type in {"channel", "supergroup"} and not username
+        ]
+        if not persisted and not no_longer_public:
+            return
+        try:
+            self._peer_cache.executemany("DELETE FROM chat_peers WHERE id = ?", no_longer_public)
+            self._peer_cache.executemany(
+                "INSERT OR REPLACE INTO chat_peers "
+                "(id, access_hash, type, username, updated_at) VALUES (?, ?, ?, ?, ?)",
+                persisted,
+            )
+            self._peer_cache.execute(
+                "DELETE FROM chat_peers WHERE id IN ("
+                "SELECT id FROM chat_peers ORDER BY updated_at DESC, id DESC "
+                "LIMIT -1 OFFSET ?) ",
+                (self.MAX_PERSISTED_PEERS,),
+            )
+            self._peer_cache.commit()
+        except Exception as exc:
+            logger.warning(
+                "Could not update persistent Telegram peer cache (%s)",
+                type(exc).__name__,
+            )
+
+    async def get_peer_by_id(self, peer_id: int):
+        try:
+            return await super().get_peer_by_id(peer_id)
+        except KeyError:
+            pass
+        if self._peer_cache is None:
+            raise KeyError(f"ID not found: {peer_id}")
+        try:
+            row = self._peer_cache.execute(
+                "SELECT id, access_hash, type FROM chat_peers WHERE id = ?",
+                (peer_id,),
+            ).fetchone()
+        except Exception as exc:
+            logger.warning(
+                "Could not read persistent Telegram peer cache (%s)",
+                type(exc).__name__,
+            )
+            row = None
+        if row is None:
+            raise KeyError(f"ID not found: {peer_id}")
+        return get_input_peer(*row)
+
+    async def get_peer_by_username(self, username: str):
+        try:
+            return await super().get_peer_by_username(username)
+        except KeyError:
+            pass
+        if self._peer_cache is None:
+            raise KeyError(f"Username not found: {username}")
+        try:
+            row = self._peer_cache.execute(
+                "SELECT id, access_hash, type, updated_at FROM chat_peers "
+                "WHERE username = ? AND type IN ('channel', 'supergroup') "
+                "ORDER BY updated_at DESC LIMIT 1",
+                (username,),
+            ).fetchone()
+        except Exception as exc:
+            logger.warning(
+                "Could not read persistent Telegram peer cache (%s)",
+                type(exc).__name__,
+            )
+            row = None
+        if row is None or abs(time.time() - row[3]) > self.USERNAME_TTL:
+            raise KeyError(f"Username not found or expired: {username}")
+        return get_input_peer(*row[:3])
+
+    async def close(self):
+        if self._peer_cache is not None:
+            try:
+                self._peer_cache.close()
+            finally:
+                self._peer_cache = None
+        await super().close()
 
 
 async def cancellable_floodwait_sleep(
@@ -149,6 +327,14 @@ class TelegramClient:
                 api_hash=settings.TELEGRAM_API_HASH,
                 workers=settings.MAX_WORKERS,
             )
+            # Pyrogram's session-string MemoryStorage has no peer persistence.
+            # Replace its unopened storage before connect(): auth data remains
+            # in memory while only bounded chat/channel peers use the sidecar.
+            self.client.storage = PersistentChatPeerMemoryStorage(
+                name="export_worker",
+                session_string=settings.TELEGRAM_SESSION_STRING,
+                cache_db_path=settings.CACHE_DB_PATH,
+            )
         else:
             logger.info("Using Pyrogram file-based session (requires first-time auth)")
             self.client = Client(
@@ -182,10 +368,10 @@ class TelegramClient:
 
             return True
 
-        except Unauthorized as e:
-            logger.error(f"❌ Authorization failed: {e}")
-            logger.error("Please check TELEGRAM_API_ID, TELEGRAM_API_HASH, and TELEGRAM_PHONE")
-            return False
+        except (Unauthorized, UserDeactivated, AuthKeyUnregistered, SessionExpired) as e:
+            self.is_connected = False
+            logger.error("Telegram authorization is invalid (%s)", type(e).__name__)
+            raise InvalidTelegramSession("Telegram session authorization is invalid") from None
         except Exception as e:
             # SECURITY: НЕ логируем exc_info — traceback из Pyrogram.Client.start()
             # может содержать api_hash, session_string, phone_number, MTProto-ключи

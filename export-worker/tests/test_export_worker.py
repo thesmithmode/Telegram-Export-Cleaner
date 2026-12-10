@@ -2883,3 +2883,26 @@ class TestPublicChatWorkerBoundary:
         assert ok and topic_name == "Public topic"
         assert normalized.model_dump() == job.model_dump() | {"chat_id": -1001234567890}
         worker.telegram_client.get_topic_name.assert_awaited_once_with(-1001234567890, 42)
+
+
+@pytest.mark.asyncio
+async def test_invalid_startup_session_is_marked_unavailable_without_exiting(tmp_path, monkeypatch):
+    from pyrogram_client import InvalidTelegramSession
+
+    worker = ExportWorker()
+    worker._alert_admin_session_invalid = AsyncMock()
+    queue = AsyncMock()
+    queue.recover_staging_jobs.return_value = 0
+    control = AsyncMock()
+    monkeypatch.setattr("main.settings.CACHE_DB_PATH", str(tmp_path / "cache.db"))
+    monkeypatch.setattr("main.create_queue_consumer", AsyncMock(return_value=queue))
+    monkeypatch.setattr("main.aioredis.Redis", lambda **kwargs: control)
+    monkeypatch.setattr("main.create_telegram_client", AsyncMock(
+        side_effect=InvalidTelegramSession("fixture revoked authorization")
+    ))
+
+    assert await worker.initialize() is True
+    assert worker.session_invalid
+    assert worker.java_client is None
+    control.set.assert_awaited_once_with("worker:session_invalid", "1", ex=60)
+    worker._alert_admin_session_invalid.assert_awaited_once()
