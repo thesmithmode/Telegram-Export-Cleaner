@@ -18,7 +18,6 @@ import static org.springframework.security.test.web.servlet.request.SecurityMock
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.redirectedUrl;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.redirectedUrlPattern;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
@@ -70,7 +69,7 @@ class DashboardPageControllerTest {
     void rootRedirectsAnonymousToLogin() throws Exception {
         mockMvc.perform(get("/dashboard/"))
                 .andExpect(status().is3xxRedirection())
-                .andExpect(redirectedUrlPattern("**/dashboard/login"));
+                .andExpect(redirectedUrl("/dashboard/login"));
     }
 
     @Test
@@ -108,7 +107,7 @@ class DashboardPageControllerTest {
     void overviewRequiresAuth() throws Exception {
         mockMvc.perform(get("/dashboard/overview"))
                 .andExpect(status().is3xxRedirection())
-                .andExpect(redirectedUrlPattern("**/dashboard/login"));
+                .andExpect(redirectedUrl("/dashboard/login"));
     }
 
     @Test
@@ -162,7 +161,7 @@ class DashboardPageControllerTest {
     void usersRequiresAuth() throws Exception {
         mockMvc.perform(get("/dashboard/users"))
                 .andExpect(status().is3xxRedirection())
-                .andExpect(redirectedUrlPattern("**/dashboard/login"));
+                .andExpect(redirectedUrl("/dashboard/login"));
     }
 
     @Test
@@ -229,7 +228,7 @@ class DashboardPageControllerTest {
     void chatsRequiresAuth() throws Exception {
         mockMvc.perform(get("/dashboard/chats"))
                 .andExpect(status().is3xxRedirection())
-                .andExpect(redirectedUrlPattern("**/dashboard/login"));
+                .andExpect(redirectedUrl("/dashboard/login"));
     }
 
     @Test
@@ -255,7 +254,7 @@ class DashboardPageControllerTest {
     void eventsRequiresAuth() throws Exception {
         mockMvc.perform(get("/dashboard/events"))
                 .andExpect(status().is3xxRedirection())
-                .andExpect(redirectedUrlPattern("**/dashboard/login"));
+                .andExpect(redirectedUrl("/dashboard/login"));
     }
 
     @Test
