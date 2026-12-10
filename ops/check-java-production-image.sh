@@ -12,6 +12,12 @@ tag=${1:?pass the locally built Java image tag}
 [[ "$tag" =~ ^[a-zA-Z0-9._-]+$ ]] || exit 2
 image="ghcr.io/thesmithmode/telegram-export-cleaner:$tag"
 docker image inspect "$image" >/dev/null
+worker_mode=${2:-}
+if [[ "$worker_mode" == with-worker ]]; then
+  docker image inspect "ghcr.io/thesmithmode/telegram-export-python-worker:$tag" >/dev/null
+elif [[ -n "$worker_mode" ]]; then
+  exit 2
+fi
 
 # Compose uses fixed container and network names. Never run this against a live stack.
 [[ -z "$(docker ps -aq --filter name=telegram-export-)" &&
@@ -23,7 +29,7 @@ docker image inspect "$image" >/dev/null
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 tmp=$(mktemp -d)
 # The fixture is inaccessible outside its parent except through the bind mount.
-mkdir -m 0777 "$tmp/dashboard"
+mkdir -m 0777 "$tmp/dashboard" "$tmp/cache"
 env_file="$tmp/smoke.env"
 cat > "$env_file" <<EOF
 IMAGE_TAG=$tag
@@ -39,18 +45,44 @@ AI_MASTER_KEY=
 AI_PREVIOUS_MASTER_KEY=
 TELEGRAM_BOT_TOKEN=
 TELEGRAM_BOT_USERNAME=TecSmokeBot
-TELEGRAM_API_ID=
-TELEGRAM_API_HASH=
-TELEGRAM_SESSION_STRING=
+TELEGRAM_API_ID=12345
+TELEGRAM_API_HASH=ci-hash
+TELEGRAM_SESSION_STRING=ci-session
 EOF
 compose=(docker compose --project-name tec-ci-smoke --project-directory "$root"
          -f "$root/docker-compose.prod.yml" --env-file "$env_file")
+if [[ "$worker_mode" == with-worker ]]; then
+  override="$tmp/worker-smoke.yml"
+  cat > "$override" <<'YAML'
+services:
+  python-worker:
+    restart: "no"
+    command:
+      - python
+      - -u
+      - -c
+      - |
+        import redis
+        from config import settings
+
+        if (settings.TELEGRAM_API_ID, settings.TELEGRAM_API_HASH,
+            settings.TELEGRAM_SESSION_STRING) != (12345, "ci-hash", "ci-session"):
+            raise SystemExit("Synthetic Telegram secrets not received")
+        if not settings.JAVA_API_KEY or not settings.REDIS_PASSWORD:
+            raise SystemExit("Internal runtime secrets not received")
+        if not redis.Redis(host=settings.REDIS_HOST, port=settings.REDIS_PORT,
+                           password=settings.REDIS_PASSWORD).ping():
+            raise SystemExit("Redis authentication failed")
+        print("Production worker secret smoke passed.")
+YAML
+  compose+=(-f "$override")
+fi
 network_id=""
 cleanup() {
   local result=$?
   trap - EXIT
   if ((result != 0)); then
-    "${compose[@]}" logs --no-color --tail 100 java-bot redis || true
+    "${compose[@]}" logs --no-color --tail 100 java-bot redis python-worker || true
   fi
   "${compose[@]}" down -v || true
   if [[ -n "$network_id" ]]; then docker network rm "$network_id" >/dev/null || true; fi
@@ -66,3 +98,12 @@ docker pull redis:7-alpine
 "${compose[@]}" exec -T java-bot wget -q -T 5 -O /dev/null http://localhost:8080/api/health
 "${compose[@]}" exec -T java-bot sh -ec 'test -s /data/stats/dashboard.db'
 echo "Production image started with Compose; Java health and migrated SQLite are ready."
+
+if [[ "$worker_mode" == with-worker ]]; then
+  source "$root/ops/production-compose.sh"
+  "${compose[@]}" up -d --no-deps --no-start --pull never python-worker
+  worker_id=$(docker inspect --format '{{.Id}}' telegram-export-worker)
+  deployment_start_candidate_worker "$worker_id" "${compose[@]}"
+  [[ "$(timeout 45s docker wait "$worker_id")" == 0 ]]
+  docker logs "$worker_id" | grep -Fx "Production worker secret smoke passed."
+fi

@@ -241,12 +241,11 @@ class WorkerStartupRollbackTests(unittest.TestCase):
                       echo "create candidate" >> "$TRACE"
                       exit 0
                     fi
+                    if [[ " $* " == *" start python-worker " ]]; then
+                      echo "start candidate" >> "$TRACE"
+                      [[ "$SCENARIO" == started ]] && exit 0 || exit 1
+                    fi
                     exit 1
-                    ;;
-                  start)
-                    [[ "$2" == "$FIXTURE_ID" ]] || exit 99
-                    echo "start candidate" >> "$TRACE"
-                    [[ "$SCENARIO" == started ]] && exit 0 || exit 1
                     ;;
                   ps)
                     printf '%s\n' 'telegram-export-java-bot candidate-java' 'telegram-export-redis existing-redis'
