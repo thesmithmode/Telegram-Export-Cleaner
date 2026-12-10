@@ -369,6 +369,10 @@ class CoverageRound5Tests {
         @Test
         @DisplayName("enqueueSubscription: publish бросает — swallowed, taskId возвращается")
         void enqueueSubscriptionPublishThrows() {
+            when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class),
+                    org.mockito.ArgumentMatchers.argThat(keys -> keys.size() == 3
+                            && "telegram_queue_subscription".equals(keys.get(2))),
+                    anyString(), eq("3600"))).thenReturn(1L);
             when(publisherProvider.getIfAvailable()).thenReturn(publisher);
             doThrow(new RuntimeException("stream err")).when(publisher).publish(any());
             String tid = producer.enqueueSubscription(1L, 1L, "@chan", "2025-01-01", "2025-01-02", 77L);
@@ -378,6 +382,10 @@ class CoverageRound5Tests {
         @Test
         @DisplayName("enqueueSubscription: publisher == null — без publish")
         void enqueueSubscriptionPublisherNull() {
+            when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class),
+                    org.mockito.ArgumentMatchers.argThat(keys -> keys.size() == 3
+                            && "telegram_queue_subscription".equals(keys.get(2))),
+                    anyString(), eq("3600"))).thenReturn(1L);
             when(publisherProvider.getIfAvailable()).thenReturn(null);
             String tid = producer.enqueueSubscription(1L, 1L, "@chan", "2025-01-01", "2025-01-02", 77L);
             assertThat(tid).startsWith("sub_");
