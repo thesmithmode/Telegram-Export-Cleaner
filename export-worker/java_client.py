@@ -569,11 +569,11 @@ class JavaBotClient:
                 first = True
                 msgs_iter = messages if not isinstance(messages, list) else self._iter_list(messages)
 
-                async for msg in msgs_iter:
-                    m_dict = msg.model_dump(exclude_none=True)
+                async for message in msgs_iter:
+                    m_dict = message.model_dump(exclude_none=True)
                     if preserve_links:
-                        rendered = render_message_links(msg.text, msg.text_entities)
-                        if rendered != msg.text:
+                        rendered = render_message_links(message.text, message.text_entities)
+                        if rendered != message.text:
                             m_dict["rendered_text"] = rendered
                     if m_dict.get("text_entities"):
                         m_dict["text_entities"] = self._transform_entities(m_dict.get("text") or "", m_dict["text_entities"])
