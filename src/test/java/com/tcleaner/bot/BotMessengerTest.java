@@ -154,9 +154,39 @@ class BotMessengerTest {
         verify(mockTelegramClient, times(2)).execute(any(SendMessage.class));
     }
 
+    @Test
+    void retriesATerminalMessageWithRetryAfterAboveFiveSeconds() throws TelegramApiException {
+        setupMessenger();
+        var exception = mock(TelegramApiRequestException.class);
+        var parameters = mock(org.telegram.telegrambots.meta.api.objects.ResponseParameters.class);
+        when(exception.getErrorCode()).thenReturn(429);
+        when(exception.getParameters()).thenReturn(parameters);
+        when(parameters.getRetryAfter()).thenReturn(6);
+        var message = new Message();
+        message.setMessageId(32);
+        when(mockTelegramClient.execute(any(SendMessage.class))).thenThrow(exception).thenReturn(message);
+
+        assertEquals(32, botMessenger.sendGetId(42L, "retry after 6 seconds"));
+        verify(mockTelegramClient, times(2)).execute(any(SendMessage.class));
+    }
+
+    @Test
+    void interactiveReplyDoesNotWaitBehindATerminalRetryBudget() throws TelegramApiException {
+        setupMessenger();
+        var exception = mock(TelegramApiRequestException.class);
+        var parameters = mock(org.telegram.telegrambots.meta.api.objects.ResponseParameters.class);
+        when(exception.getErrorCode()).thenReturn(429);
+        when(exception.getParameters()).thenReturn(parameters);
+        when(parameters.getRetryAfter()).thenReturn(6);
+        when(mockTelegramClient.execute(any(SendMessage.class))).thenThrow(exception);
+
+        botMessenger.send(42L, "interactive reply");
+        verify(mockTelegramClient).execute(any(SendMessage.class));
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.NullSource
-    @org.junit.jupiter.params.provider.ValueSource(ints = {-1, 0, 6})
+    @org.junit.jupiter.params.provider.ValueSource(ints = {-1, 0, 61})
     void doesNotRetryAnInvalidOrLongTelegramDelay(Integer delay) throws TelegramApiException {
         setupMessenger();
         var exception = mock(TelegramApiRequestException.class);
