@@ -1571,13 +1571,28 @@ class MessageCache:
             )
         else:
             for table in ("chat_id_ranges", "chat_id_coverage_ranges"):
-                await self._db.execute(
-                    f"DELETE FROM {table} WHERE chat_id=? AND topic_id=? AND max_id<?",
-                    (chat_id, topic_id, min_retained_id),
+                # Older databases can contain overlapping ranges. Moving several
+                # primary keys to the same floor would violate UNIQUE; coalesce
+                # only ranges crossing the floor, without filling any later gap.
+                has_checked_at = table == "chat_id_coverage_ranges"
+                column = ", checked_at" if has_checked_at else ""
+                aggregate = ", MIN(checked_at)" if has_checked_at else ""
+                preserve_time = (
+                    f", checked_at=MIN({table}.checked_at, excluded.checked_at)"
+                    if has_checked_at else ""
                 )
                 await self._db.execute(
-                    f"UPDATE {table} SET min_id=? WHERE chat_id=? AND topic_id=? AND min_id<?",
-                    (min_retained_id, chat_id, topic_id, min_retained_id),
+                    f"INSERT INTO {table}(chat_id, topic_id, min_id, max_id{column}) "
+                    f"SELECT chat_id, topic_id, ?, MAX(max_id){aggregate} FROM {table} "
+                    "WHERE chat_id=? AND topic_id=? AND min_id<? AND max_id>=? "
+                    "GROUP BY chat_id, topic_id "
+                    "ON CONFLICT(chat_id, topic_id, min_id) DO UPDATE SET "
+                    f"max_id=MAX({table}.max_id, excluded.max_id){preserve_time}",
+                    (min_retained_id, chat_id, topic_id, min_retained_id, min_retained_id),
+                )
+                await self._db.execute(
+                    f"DELETE FROM {table} WHERE chat_id=? AND topic_id=? AND min_id<?",
+                    (chat_id, topic_id, min_retained_id),
                 )
 
         # Date coverage implies all rows for those days remain available. Once
