@@ -1770,9 +1770,10 @@ class MessageCache:
                     before, = await cur.fetchone()
                 if not before:
                     return 0
-                async with db.execute(f"PRAGMA incremental_vacuum({min(before, 256)})") as cur:
-                    # Exhaust the PRAGMA statement to reclaim the whole batch.
-                    await cur.fetchall()
+                # This PRAGMA has no result columns. Python's cursor API
+                # may step only once, whereas executescript runs every
+                # step to completion before returning.
+                await db.executescript(f"PRAGMA incremental_vacuum({min(before, 256)});")
                 async with db.execute("PRAGMA freelist_count") as cur:
                     after, = await cur.fetchone()
                 async with db.execute("PRAGMA wal_checkpoint(PASSIVE)") as cur:
