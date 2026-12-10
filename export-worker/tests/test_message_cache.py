@@ -1440,6 +1440,37 @@ class TestEviction:
             await cache.close()
 
     @pytest.mark.asyncio
+    async def test_row_cap_coalesces_legacy_overlaps_at_the_retained_boundary(self, tmp_path):
+        cache = MessageCache(
+            db_path=str(tmp_path / "overlapping_coverage.db"), max_messages_per_chat=1000,
+        )
+        await cache.initialize()
+        try:
+            chat_id = 123
+            await cache.store_messages(chat_id, _make_messages(range(1, 7)))
+            # Startup used to seed visible intervals into already checked coverage,
+            # so distinct primary keys can legitimately overlap in a legacy cache.
+            await cache._db.execute("DELETE FROM chat_id_coverage_ranges WHERE chat_id=?", (chat_id,))
+            await cache._db.executemany(
+                "INSERT INTO chat_id_coverage_ranges"
+                "(chat_id, topic_id, min_id, max_id, checked_at) VALUES (?,0,?,?,?)",
+                [(chat_id, 1, 8, 100.0), (chat_id, 2, 6, 200.0),
+                 (chat_id, 4, 7, 300.0), (chat_id, 11, 12, 400.0)],
+            )
+            await cache._db.commit()
+            cache.max_messages_per_chat = 3
+
+            assert await cache.evict_if_needed() == 1
+            assert await cache.get_cached_ranges(chat_id) == [[4, 6]]
+            assert await cache.get_coverage_ranges(chat_id) == [[4, 8], [11, 12]]
+            assert await cache.get_missing_ranges(chat_id, 1, 12) == [(1, 3), (9, 10)]
+            assert [m.id for m in await cache.get_messages(chat_id, 1, 12)] == [4, 5, 6]
+            assert await cache.evict_if_needed() == 0
+            assert await cache.get_coverage_ranges(chat_id) == [[4, 8], [11, 12]]
+        finally:
+            await cache.close()
+
+    @pytest.mark.asyncio
     async def test_byte_pressure_uses_lru_after_row_cap_trimming(self, tmp_path, monkeypatch):
         cache = MessageCache(
             db_path=str(tmp_path / "trim_lru.db"), max_messages_per_chat=1000,
