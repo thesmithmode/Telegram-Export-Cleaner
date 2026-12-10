@@ -168,6 +168,28 @@ jobs:
           redis-server --version | grep -Eq 'v=7[.]'
           python3 ops/test-release-queue-guard.py
 
+  java-production-image-smoke:
+    name: Java Production Image Smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Build Java image for Compose smoke
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          load: true
+          tags: ghcr.io/thesmithmode/telegram-export-cleaner:ci-smoke
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Start exact Java image under production Compose
+        run: bash ops/check-java-production-image.sh ci-smoke
+
   # ─── Java stack smoke test ────────────────────────────────────────────────────
   # Запускает реальный JAR (не mock-контекст) и проверяет HTTP-контракты фильтров.
   # Закрывает gap: unit-тесты с Mockito не могут гарантировать, что фильтры
