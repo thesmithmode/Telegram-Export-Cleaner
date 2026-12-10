@@ -30,6 +30,7 @@ from pyrogram_client import (
     create_client as create_telegram_client,
     ensure_utc,
     ExportCancelled,
+    history_refetch_budget,
     InvalidTelegramSession,
 )
 from queue_consumer import (
@@ -2175,7 +2176,8 @@ class ExportWorker:
         }
         self._job_timeout_state = state
         self._executing_job = job
-        process_task = asyncio.create_task(self.process_job(job), name=f"export-{job.task_id}")
+        with history_refetch_budget():
+            process_task = asyncio.create_task(self.process_job(job), name=f"export-{job.task_id}")
         watchdog_task = asyncio.create_task(self._job_timeout_watchdog(state))
         try:
             done, _ = await asyncio.wait(

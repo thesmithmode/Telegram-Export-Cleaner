@@ -433,8 +433,129 @@ class TestTelegramClientHistoryExport:
         messages = [msg async for msg in client.get_chat_history(123, require_complete=True)]
 
         assert messages == [recovered]
-        mock_pyrogram.get_messages.assert_awaited_once_with(123, 7)
+        mock_pyrogram.get_messages.assert_awaited_once_with(123, [7])
         assert mock_converter.convert_message.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_get_chat_history_batches_conversion_recovery_in_original_order(self):
+        client = TelegramClient()
+        client.is_connected = True
+        mock_pyrogram = AsyncMock()
+        originals = [
+            SimpleNamespace(id=5, text="bad", date=datetime(2025, 1, 1), empty=False),
+            SimpleNamespace(id=4, text="ok", date=datetime(2025, 1, 1), empty=False),
+            SimpleNamespace(id=3, text="bad", date=datetime(2025, 1, 1), empty=False),
+        ]
+        refreshed = [
+            SimpleNamespace(id=5, text="fixed-5", chat=SimpleNamespace(id=123)),
+            SimpleNamespace(id=3, text="fixed-3", chat=SimpleNamespace(id=123)),
+        ]
+
+        async def history(**kwargs):
+            for message in originals:
+                yield message
+
+        async def convert(message):
+            if message.text == "bad":
+                raise ValueError("incomplete object")
+            return ExportedMessage(id=message.id, date="2025-01-01", text=message.text)
+
+        mock_pyrogram.get_chat_history = history
+        mock_pyrogram.get_messages = AsyncMock(return_value=refreshed)
+        client.client = mock_pyrogram
+        client._convert_message = convert
+
+        result = [
+            message async for message in client.get_chat_history(
+                123, require_complete=True,
+            )
+        ]
+
+        assert [message.id for message in result] == [5, 4, 3]
+        assert [message.text for message in result] == ["fixed-5", "ok", "fixed-3"]
+        mock_pyrogram.get_messages.assert_awaited_once_with(123, [5, 3])
+
+    @pytest.mark.asyncio
+    async def test_get_chat_history_refetches_at_most_100_failed_ids_per_rpc(self):
+        client = TelegramClient()
+        client.is_connected = True
+        mock_pyrogram = AsyncMock()
+        originals = [
+            SimpleNamespace(id=message_id, text="bad", date=datetime(2025, 1, 1))
+            for message_id in range(300, 199, -1)
+        ]
+        refreshed = {
+            message.id: SimpleNamespace(
+                id=message.id, text="fixed", chat=SimpleNamespace(id=123)
+            )
+            for message in originals
+        }
+
+        async def history(**kwargs):
+            for message in originals:
+                yield message
+
+        async def get_messages(_chat_id, message_ids):
+            return [refreshed[message_id] for message_id in message_ids]
+
+        async def convert(message):
+            if message.text == "bad":
+                raise ValueError("bad object")
+            return ExportedMessage(id=message.id, date="2025-01-01", text=message.text)
+
+        mock_pyrogram.get_chat_history = history
+        mock_pyrogram.get_messages = AsyncMock(side_effect=get_messages)
+        client.client = mock_pyrogram
+        client._convert_message = convert
+
+        result = [
+            message async for message in client.get_chat_history(
+                123, require_complete=True,
+            )
+        ]
+
+        assert [message.id for message in result] == list(range(300, 199, -1))
+        calls = mock_pyrogram.get_messages.await_args_list
+        assert [len(call.args[1]) for call in calls] == [100, 1]
+        assert calls[0].args[1] == list(range(300, 200, -1))
+        assert calls[1].args[1] == [200]
+
+    @pytest.mark.asyncio
+    async def test_history_refetch_rejects_mismatched_replacement_and_honors_budget(self):
+        client = TelegramClient()
+        original_error = ValueError("original conversion failure")
+
+        async def convert(message):
+            if getattr(message, "text", None) == "fixed":
+                return "recovered"
+            raise original_error
+
+        client._convert_message = convert
+        client.client = AsyncMock()
+        client.client.get_messages.return_value = [
+            SimpleNamespace(id=5, text="fixed", chat=SimpleNamespace(id=123)),
+            SimpleNamespace(id=99, chat=SimpleNamespace(id=123))
+        ]
+
+        outcomes = await client._convert_history_batch_with_refetch(
+            123,
+            [SimpleNamespace(id=5, text="bad"), SimpleNamespace(id=4, text="bad")],
+            [0],
+            None,
+        )
+
+        assert outcomes == [("recovered", None), (None, original_error)]
+        client.client.get_messages.assert_awaited_once_with(123, [5, 4])
+
+        client.client.get_messages.reset_mock()
+        outcomes = await client._convert_history_batch_with_refetch(
+            123,
+            [SimpleNamespace(id=5, text="bad")],
+            [TelegramClient._MAX_HISTORY_REFETCH_BATCHES],
+            None,
+        )
+        assert outcomes == [(None, original_error)]
+        client.client.get_messages.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_get_chat_history_uses_upper_date_as_server_offset(self):
@@ -1749,6 +1870,67 @@ class TestGetTopicHistoryDirect:
         mock_pyrogram.get_messages.assert_awaited_once_with(123, [10, 8])
 
     @pytest.mark.asyncio
+    @patch("pyrogram_client.MessageConverter")
+    @patch("pyrogram_client.pyrogram_types.Message._parse", new_callable=AsyncMock)
+    async def test_topic_parse_recovery_batches_300_ids_over_three_pages(
+        self, mock_parse, mock_converter
+    ):
+        client, mock_pyrogram = self._setup_client()
+        ids = list(range(300, 0, -1))
+        pages = [
+            self._make_search_result(ids[start:start + 100])
+            for start in range(0, len(ids), 100)
+        ]
+        mock_pyrogram.invoke = AsyncMock(
+            side_effect=[*pages, self._make_search_result([])]
+        )
+        mock_parse.side_effect = ValueError("partial raw message")
+
+        async def get_messages(_chat_id, message_ids):
+            return [
+                SimpleNamespace(
+                    id=message_id,
+                    date=datetime(2025, 1, 1, tzinfo=timezone.utc),
+                    chat=SimpleNamespace(id=123),
+                )
+                for message_id in message_ids
+            ]
+
+        mock_pyrogram.get_messages = AsyncMock(side_effect=get_messages)
+        mock_converter.convert_message.side_effect = lambda message: ExportedMessage(
+            id=message.id, date="2025-01-01", text="ok"
+        )
+
+        result = [
+            message async for message in client._get_topic_history(
+                chat_id=123, topic_id=42, require_complete=True,
+            )
+        ]
+
+        assert len(result) == 300
+        calls = mock_pyrogram.get_messages.await_args_list
+        assert [len(call.args[1]) for call in calls] == [100, 100, 100]
+        assert calls[0].args[1] == list(range(300, 200, -1))
+        assert calls[2].args[1] == list(range(100, 0, -1))
+
+    @pytest.mark.asyncio
+    @patch("pyrogram_client.pyrogram_types.Message._parse", new_callable=AsyncMock)
+    async def test_topic_parse_recovery_respects_batch_budget(self, mock_parse):
+        client, mock_pyrogram = self._setup_client()
+        client._MAX_TOPIC_REFETCH_BATCHES = 0
+        mock_pyrogram.invoke = AsyncMock(
+            side_effect=[self._make_search_result([10]), self._make_search_result([])]
+        )
+        mock_parse.side_effect = ValueError("unparseable")
+
+        with pytest.raises(ValueError, match="unparseable"):
+            _ = [message async for message in client._get_topic_history(
+                chat_id=123, topic_id=42, require_complete=True,
+            )]
+
+        mock_pyrogram.get_messages.assert_not_awaited()
+
+    @pytest.mark.asyncio
     @patch("pyrogram_client.pyrogram_types.Message._parse", new_callable=AsyncMock)
     async def test_topic_parse_failure_after_refetch_fails_strict_export(self, mock_parse):
         """A failed recovery never turns a strict export into successful exhaustion."""
@@ -1823,6 +2005,33 @@ class TestGetTopicHistoryDirect:
 
         mock_pyrogram.get_messages.assert_awaited_once_with(123, [10])
         mock_converter.convert_message.assert_called_once()
+
+    @pytest.mark.asyncio
+    @patch("pyrogram_client.pyrogram_types.Message._parse", new_callable=AsyncMock)
+    async def test_topic_conversion_recovery_batches_failures_without_reordering(self, mock_parse):
+        client, transport = self._setup_client()
+        transport.invoke.side_effect = [
+            self._make_search_result([10, 9, 8]), self._make_search_result([]),
+        ]
+        date = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        mock_parse.side_effect = [
+            SimpleNamespace(id=mid, date=date, complete=(mid == 9)) for mid in (10, 9, 8)
+        ]
+        transport.get_messages = AsyncMock(return_value=[
+            SimpleNamespace(id=mid, date=date, complete=True, empty=False, chat=SimpleNamespace(id=123))
+            for mid in (8, 10)
+        ])
+
+        async def convert(message):
+            if not message.complete:
+                raise ValueError("unparseable fixture")
+            return ExportedMessage(id=message.id, date=date.isoformat(), text=str(message.id))
+
+        client._convert_message = convert
+        result = [message.id async for message in client._get_topic_history(123, 42)]
+
+        assert result == [10, 9, 8]
+        transport.get_messages.assert_awaited_once_with(123, [10, 8])
 
     def test_skip_ratio_threshold_rejects_high_loss(self):
         client = TelegramClient.__new__(TelegramClient)
@@ -2077,16 +2286,16 @@ class TestGetChatHistoryCancel:
         )
 
     @pytest.mark.asyncio
-    async def test_floodwait_with_cancel_returns_without_yield(self):
-        """После FloodWait пользователь отменил — get_chat_history ловит
-        ExportCancelled и возвращает (а не пробрасывает)."""
+    async def test_floodwait_cancel_keeps_finalized_batch_but_discards_pending_message(self):
+        """Cancel during FloodWait must not convert the pending, partial window."""
         from pyrogram.errors import FloodWait
 
         client = TelegramClient()
         client.is_connected = True
 
         async def mock_generator(*a, **kw):
-            yield self._make_msg(5)
+            for mid in range(105, 4, -1):
+                yield self._make_msg(mid)
             raise FloodWait(value=1)
 
         client.client = AsyncMock()
@@ -2103,9 +2312,7 @@ class TestGetChatHistoryCancel:
             ):
                 collected.append(msg.id)
 
-        # Первое сообщение успели отдать, затем упал FloodWait,
-        # проверка отмены сразу вернула True → чистый выход
-        assert collected == [5]
+        assert collected == list(range(105, 5, -1))
 
     @pytest.mark.asyncio
     async def test_cancel_check_redis_error_is_swallowed(self):
@@ -2942,7 +3149,6 @@ async def test_history_conversion_recovery_keeps_integrity_and_flood_semantics(o
     original = SimpleNamespace(id=12)
     client.client = AsyncMock()
     client._convert_message = AsyncMock(side_effect=[original_error, "converted"])
-    expected = ValueError
     if outcome == "wrong_id":
         client.client.get_messages.return_value = SimpleNamespace(id=13)
     elif outcome == "no_id":
@@ -2951,24 +3157,27 @@ async def test_history_conversion_recovery_keeps_integrity_and_flood_semantics(o
         client.client.get_messages.side_effect = RuntimeError("fixture")
     elif outcome == "flood":
         client.client.get_messages.side_effect = FloodWait(5)
-        expected = FloodWait
+        with pytest.raises(FloodWait):
+            await client._convert_history_batch_with_refetch(101, [original], [0], None)
+        client.client.get_messages.assert_awaited_once_with(101, [12])
+        return
     elif outcome == "second_parse_failure":
         client.client.get_messages.return_value = replacement
         client._convert_message.side_effect = [original_error, TypeError("fixture")]
     else:
         client.client.get_messages.return_value = [SimpleNamespace(id=13), replacement]
-        assert await client._convert_message_with_refetch(101, original) == "converted"
-        client.client.get_messages.assert_awaited_once_with(101, 12)
+        assert await client._convert_history_batch_with_refetch(101, [original], [0], None) == [
+            ("converted", None),
+        ]
+        client.client.get_messages.assert_awaited_once_with(101, [12])
         return
 
-    with pytest.raises(expected) as raised:
-        await client._convert_message_with_refetch(101, original)
-    if expected is ValueError:
-        assert raised.value is original_error
+    outcomes = await client._convert_history_batch_with_refetch(101, [original], [0], None)
+    assert outcomes == [(None, original_error)]
     if outcome == "no_id":
         client.client.get_messages.assert_not_awaited()
     else:
-        client.client.get_messages.assert_awaited_once_with(101, 12)
+        client.client.get_messages.assert_awaited_once_with(101, [12])
 
 
 class TestNumericDialogBudget:
