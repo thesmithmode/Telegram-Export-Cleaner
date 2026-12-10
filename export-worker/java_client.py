@@ -10,6 +10,7 @@ import tempfile
 import time
 import unicodedata
 from datetime import datetime
+from pathlib import Path
 from typing import Optional, Union, AsyncIterator, Callable, Awaitable
 
 import httpx
@@ -76,14 +77,13 @@ configure_httpx_logging()
 # Same Redis protocol as BotMessenger. Only one bot token is configured per
 # deployment, and both processes use the same Redis database.
 _BOT_API_GLOBAL = "{tec-bot-api}:global"
-_BOT_API_SLOT = """
-local delay = redis.call('PTTL', KEYS[1])
-if #KEYS == 2 then delay = math.max(delay, redis.call('PTTL', KEYS[2])) end
-if delay > 0 then return delay end
-redis.call('PSETEX', KEYS[1], 40, '1')
-if #KEYS == 2 then redis.call('PSETEX', KEYS[2], 1000, '1') end
-return 0
-"""
+_worker_dir = Path(__file__).resolve().parent
+_script_path = _worker_dir / "redis" / "bot-api-slot.lua"
+if not _script_path.is_file():
+    # Source checkout. The production image copies the same file from the
+    # canonical Java-resource directory into /app/redis.
+    _script_path = _worker_dir.parent / "src/main/resources/redis/bot-api-slot.lua"
+_BOT_API_SLOT = _script_path.read_text(encoding="utf-8")
 
 
 class JavaBotClient:

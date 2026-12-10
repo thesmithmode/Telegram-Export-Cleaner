@@ -2897,6 +2897,8 @@ async def test_queue_position_failure_through_java_is_best_effort():
 
 @pytest.mark.asyncio
 async def test_bot_api_slot_shares_redis_keys_and_leaves_java_calls_alone():
+    from pathlib import Path
+
     client, settings_patch = _make_client()
     client.bot_rate_redis = AsyncMock()
     client.bot_rate_redis.eval.side_effect = [20, 0, 0]
@@ -2910,6 +2912,8 @@ async def test_bot_api_slot_shares_redis_keys_and_leaves_java_calls_alone():
         assert [args.args[1:] for args in client.bot_rate_redis.eval.await_args_list] == [
             (2, "{tec-bot-api}:global", "{tec-bot-api}:chat:42")
         ] * 3
+        expected = Path(__file__).resolve().parents[2] / "src/main/resources/redis/bot-api-slot.lua"
+        assert client.bot_rate_redis.eval.await_args.args[0].encode("utf-8") == expected.read_bytes()
         assert client._http_client.post.await_count == 3
     finally:
         settings_patch.stop()
