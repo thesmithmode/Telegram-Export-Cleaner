@@ -67,16 +67,29 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push Java API
+      - name: Build Java API
         uses: docker/build-push-action@v6
         with:
           context: .
           file: Dockerfile
-          push: true
+          load: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Start exact Java image under production Compose
+        env:
+          TEC_JAVA_IMAGE_TAG: ${{ steps.meta.outputs.version }}
+        run: bash ops/check-java-production-image.sh "$TEC_JAVA_IMAGE_TAG"
+
+      - name: Push checked Java image
+        env:
+          TEC_JAVA_IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          while IFS= read -r tag; do
+            if [ -n "$tag" ]; then docker push "$tag"; fi
+          done <<< "$TEC_JAVA_IMAGE_TAGS"
 
       - name: Extract python-worker metadata
         id: python_meta
@@ -333,7 +346,7 @@ jobs:
               fi
 
               IMAGE_TAG=rollback previous_compose \
-                up -d --force-recreate --remove-orphans --wait --wait-timeout 90
+                up -d --force-recreate --remove-orphans --wait --wait-timeout 300
             }
 
             # If pull/up fails, restore the previous running images instead of leaving
