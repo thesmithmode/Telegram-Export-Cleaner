@@ -64,7 +64,7 @@ public class BotSecurityGate {
     @org.springframework.beans.factory.annotation.Autowired
     public BotSecurityGate(StringRedisTemplate redis, io.micrometer.core.instrument.MeterRegistry meters) {
         this(redis);
-        blacklistFailures = meters.counter("bot.blacklist.redis.errors");
+        blacklistFailures = meters.counter("tec.security.blacklist.redis.errors");
     }
 
     public BotSecurityGate(StringRedisTemplate redis) {

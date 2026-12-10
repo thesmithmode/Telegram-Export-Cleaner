@@ -299,6 +299,8 @@ class TestQueueConsumerAsync:
 
                 assert result is True
                 assert consumer.is_connected is True
+                assert mock_redis.call_args.kwargs["socket_timeout"] == 10
+                assert mock_redis.call_args.kwargs["socket_connect_timeout"] == 5
 
     async def test_disconnect(self):
         with patch('queue_consumer.settings') as mock_settings:
@@ -470,8 +472,8 @@ class TestDeadLetterQueue:
     @staticmethod
     def _dlq_calls(mock_client):
         return [
-            c for c in mock_client.rpush.call_args_list
-            if c.args and "_dead" in c.args[0]
+            c for c in mock_client.eval.call_args_list
+            if c.args and "dead-letter queue" in c.args[0]
         ]
 
     async def test_invalid_json_moves_to_dlq(self):
@@ -487,16 +489,18 @@ class TestDeadLetterQueue:
         dlq_calls = self._dlq_calls(mock_client)
         assert len(dlq_calls) == 1, "Невалидный JSON должен ровно один раз уйти в DLQ"
         dlq_call = dlq_calls[0]
-        assert dlq_call.args[0] == "telegram_export_dead"
-        dlq_entry = json.loads(dlq_call.args[1])
+        assert dlq_call.args[1:3] == (1, "telegram_export_dead")
+        dlq_entry = json.loads(dlq_call.args[3])
         assert "JSON parse error" in dlq_entry["reason"]
         assert dlq_entry["raw"] == "not valid json {"
-        # И должен быть удалён из staging чтобы не подняться при recover_staging
-        mock_client.lrem.assert_called_once_with(
-            "telegram_export_processing", 1, "not valid json {"
-        )
-        mock_client.ltrim.assert_awaited_once_with("telegram_export_dead", -1000, -1)
-        mock_client.expire.assert_awaited_once_with("telegram_export_dead", 30 * 24 * 60 * 60)
+        # Payload and metadata cleanup happen in one Redis transaction.
+        discard = next(c for c in mock_client.eval.call_args_list
+                       if "claim staging queue" in c.args[0])
+        assert discard.args[1:4] == (3, "staging:jobs", "telegram_export_processing")
+        assert discard.args[-2:] == ("not valid json {", "")
+        assert "LTRIM" in dlq_call.args[0]
+        assert "EXPIRE" in dlq_call.args[0]
+        assert dlq_call.args[4:] == (1000, 30 * 24 * 60 * 60)
 
     async def test_validation_error_moves_to_dlq(self):
         invalid_job = json.dumps({"task_id": "t1"})  # Missing user_id, chat_id
@@ -512,12 +516,12 @@ class TestDeadLetterQueue:
         dlq_calls = self._dlq_calls(mock_client)
         assert len(dlq_calls) == 1, "Невалидная задача должна ровно один раз уйти в DLQ"
         dlq_call = dlq_calls[0]
-        assert dlq_call.args[0] == "telegram_export_dead"
-        dlq_entry = json.loads(dlq_call.args[1])
+        assert dlq_call.args[1:3] == (1, "telegram_export_dead")
+        dlq_entry = json.loads(dlq_call.args[3])
         assert "Validation error" in dlq_entry["reason"]
-        mock_client.lrem.assert_called_once_with(
-            "telegram_export_processing", 1, invalid_job
-        )
+        discard = next(c for c in mock_client.eval.call_args_list
+                       if "claim staging queue" in c.args[0])
+        assert discard.args[-2:] == (invalid_job, "t1")
 
     async def test_dlq_publishes_failed_event_with_task_id(self):
         invalid_job = json.dumps({"task_id": "sub_abc123"})  # Missing required fields
@@ -568,6 +572,8 @@ class TestDeadLetterQueue:
         assert result.task_id == "export_ok"
         # В DLQ не уходит; задача сразу атомарно переносится в staging через BLMOVE.
         assert self._dlq_calls(mock_client) == []
+        claim_script = mock_client.eval.call_args.args[0]
+        assert "SADD" in claim_script and "staging:meta:" in claim_script
 
 class TestStagingDurability:
 
@@ -759,11 +765,13 @@ class TestStagingDurability:
         assert result is not None
         assert result.task_id == "task_123"
         mock_client.eval.assert_awaited_once()
-        mock_client.sadd.assert_called_once_with("staging:jobs", "task_123")
-        key, value = mock_client.set.call_args.args
-        assert key == "staging:meta:task_123"
-        assert json.loads(value) == {"queue": "telegram_export_processing", "payload": valid_job}
-        assert not mock_client.set.call_args.kwargs
+        claim = mock_client.eval.call_args
+        assert claim.args[1] == 8
+        assert claim.args[-4:] == ("staging:jobs", "telegram_export_dead", 1000, 30 * 24 * 60 * 60)
+        assert "LMOVE" in claim.args[0] and "SADD" in claim.args[0]
+        assert "staging:meta:" in claim.args[0]
+        mock_client.sadd.assert_not_awaited()
+        mock_client.set.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_express_job_pushes_to_express_staging(self):
@@ -783,7 +791,9 @@ class TestStagingDurability:
 
         assert result is not None
         mock_client.eval.assert_awaited_once()
-        assert json.loads(mock_client.set.call_args.args[1])["queue"] == "telegram_export_express_processing"
+        claim = mock_client.eval.call_args
+        assert "telegram_export_express_processing" in claim.args
+        assert "staging:meta:" in claim.args[0]
 
     @pytest.mark.asyncio
     async def test_invalid_json_goes_to_dlq_and_removed_from_staging(self):
@@ -797,12 +807,12 @@ class TestStagingDurability:
         result = await consumer.get_job()
 
         assert result is None
-        # Invalid job removed from staging via LREM с конкретным payload
-        mock_client.lrem.assert_called_once_with(
-            "telegram_export_processing", 1, invalid_json
-        )
+        # Invalid job is removed with matching recovery metadata atomically.
+        discard = next(c for c in mock_client.eval.call_args_list
+                       if "claim staging queue" in c.args[0])
+        assert discard.args[-2:] == (invalid_json, "")
         # Moved to DLQ
-        dlq_call = [c for c in mock_client.rpush.call_args_list if "dead" in str(c)]
+        dlq_call = [c for c in mock_client.eval.call_args_list if "dead-letter queue" in c.args[0]]
         assert len(dlq_call) > 0
 
     @pytest.mark.asyncio
@@ -1020,17 +1030,21 @@ async def test_queue_consumer_factory_only_returns_connected_consumer(connected)
 
 
 @pytest.mark.asyncio
-async def test_staging_metadata_write_failure_does_not_drop_the_claim():
+async def test_claim_script_rolls_back_if_staging_metadata_write_fails():
     import json
 
     consumer = QueueConsumer()
     consumer.redis_client = AsyncMock()
     payload = json.dumps({"task_id": "job", "user_id": 42, "chat_id": 100})
     consumer.redis_client.eval.return_value = [consumer.staging_name, payload]
-    consumer.redis_client.set.side_effect = RuntimeError("Redis unavailable")
     result = await consumer.get_job()
     assert result.task_id == "job"
-    consumer.redis_client.sadd.assert_awaited_once_with("staging:jobs", "job")
+    script = consumer.redis_client.eval.call_args.args[0]
+    assert "Could not store staging metadata" in script
+    assert "LMOVE" in script and "SREM" in script
+    consumer.redis_client.sadd.assert_not_awaited()
+    consumer.redis_client.set.assert_not_awaited()
+    assert "Could not store staging metadata" in consumer.redis_client.eval.call_args.args[0]
     consumer.redis_client.lrem.assert_not_awaited()
 
 
@@ -1046,3 +1060,12 @@ async def test_only_interactive_queues_are_inspected_for_lease_renewal():
     assert (count, main, express, ttl) == (2, consumer.queue_name, consumer.express_queue_name, 600)
     assert "redis.call('GET', active) == job.task_id" in script
     assert "redis.call('EXPIRE', 'job_json:' .. job.task_id, ARGV[1])" in script
+
+@pytest.mark.asyncio
+async def test_conflicting_claim_is_reported_without_consuming_other_metadata(caplog):
+    consumer = QueueConsumer()
+    consumer.redis_client = AsyncMock()
+    consumer.redis_client.eval.return_value = ["", "Conflicting staging metadata"]
+    assert await consumer.get_job() is None
+    assert "Quarantined queue payload" in caplog.text
+    consumer.redis_client.set.assert_not_called()

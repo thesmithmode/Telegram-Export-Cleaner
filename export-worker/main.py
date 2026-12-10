@@ -29,6 +29,7 @@ from pyrogram_client import (
     create_client as create_telegram_client,
     ensure_utc,
     ExportCancelled,
+    InvalidTelegramSession,
 )
 from queue_consumer import (
     QUEUE_MSG_REF_STATE_TTL_SECONDS,
@@ -622,7 +623,7 @@ class ExportWorker:
     async def _alert_admin_session_invalid(self) -> None:
         """Уведомляет администратора о невалидной MTProto-сессии напрямую через
         Bot API (httpx). Не зависит от Pyrogram и MTProto. Никогда не бросает —
-        не должна задерживать sys.exit. Молча проглатывает любую ошибку."""
+        не должна задерживать переход к ожиданию. Молча проглатывает любую ошибку."""
         if not settings.TELEGRAM_BOT_TOKEN or not settings.ADMIN_TG_ID:
             logger.warning("Cannot alert admin: TELEGRAM_BOT_TOKEN or ADMIN_TG_ID not set")
             return
@@ -631,7 +632,7 @@ class ExportWorker:
             url = f"https://api.telegram.org/bot{settings.TELEGRAM_BOT_TOKEN}/sendMessage"
             text = (
                 f"⚠️ TELEGRAM_SESSION_STRING невалидна на {settings.WORKER_NAME}.\n"
-                f"Worker завершается. Требуется обновить session string через get_session.py."
+                f"Worker не принимает экспорты. Обновите session string и перезапустите его."
             )
             async with httpx.AsyncClient(timeout=5.0) as client:
                 await client.post(url, json={"chat_id": settings.ADMIN_TG_ID, "text": text})
@@ -1188,7 +1189,15 @@ class ExportWorker:
                 logger.info("Recovered %d orphaned jobs for reprocessing", recovered)
 
             logger.info("2️⃣  Connecting to Telegram API...")
-            self.telegram_client = await create_telegram_client()
+            try:
+                async with asyncio.timeout(60):
+                    self.telegram_client = await create_telegram_client()
+            except InvalidTelegramSession:
+                self.session_invalid = True
+                await self._redis_ops.safe_set("worker:session_invalid", "1", ex=60)
+                await self._alert_admin_session_invalid()
+                logger.critical("Telegram authorization is invalid; worker will not claim jobs")
+                return True
 
             logger.info("3️⃣  Connecting to Java Bot API...")
             self.java_client = await create_java_client()
@@ -2047,6 +2056,18 @@ class ExportWorker:
                 self._LIVENESS_FILE.touch()
             await asyncio.sleep(10)
 
+    async def _check_queue_memory(self) -> None:
+        if self.control_redis is None:
+            return
+        try:
+            stats = await self.control_redis.info("memory")
+            used = int(stats.get("used_memory", 0))
+            limit = int(stats.get("maxmemory", 0))
+            if limit > 0 and used >= limit * 0.8:
+                logger.warning("Redis queue memory pressure: %d of %d bytes", used, limit)
+        except Exception:
+            logger.debug("Could not read Redis memory usage", exc_info=True)
+
     async def _renew_waiting_leases(self) -> None:
         while self.running:
             await asyncio.sleep(60)
@@ -2054,6 +2075,7 @@ class ExportWorker:
                 await self.queue_consumer.renew_waiting_export_leases()
             except Exception:
                 logger.warning("Could not renew queued export leases", exc_info=True)
+            await self._check_queue_memory()
 
     async def run(self):
         self._LIVENESS_FILE.unlink(missing_ok=True)

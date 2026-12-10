@@ -211,7 +211,7 @@ services:
       - internal
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "wget -q -T 3 -O- http://localhost:8080/api/health || exit 1"]
+      test: ["CMD-SHELL", "wget -q -T 3 -O- http://localhost:8080/actuator/health || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 5

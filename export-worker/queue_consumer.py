@@ -20,6 +20,117 @@ DLQ_TTL_SECONDS = 30 * 24 * 60 * 60
 QUEUE_MSG_REF_STATE_TTL_SECONDS = 7 * 24 * 60 * 60
 MAX_PENDING_RETURN = 100  # Max number of pending jobs to deserialize (prevents OOM)
 
+_MOVE_TO_DLQ_SCRIPT = """
+local kind = redis.call('TYPE', KEYS[1])
+if type(kind) == 'table' then kind = kind.ok end
+if kind ~= 'none' and kind ~= 'list' then
+    return redis.error_reply('WRONGTYPE dead-letter queue ' .. KEYS[1])
+end
+redis.call('RPUSH', KEYS[1], ARGV[1])
+redis.call('LTRIM', KEYS[1], -tonumber(ARGV[2]), -1)
+redis.call('EXPIRE', KEYS[1], tonumber(ARGV[3]))
+return 1
+"""
+
+_CLAIM_JOB_SCRIPT = """
+local function quarantine(source, item, reason)
+    -- Preserve the other claim. Move only this conflicting ready entry out
+    -- of the head so it cannot starve the whole queue.
+    redis.call('RPUSH', KEYS[8], cjson.encode({
+        raw = item, reason = reason, timestamp_epoch = tonumber(redis.call('TIME')[1])
+    }))
+    redis.call('LTRIM', KEYS[8], -tonumber(ARGV[1]), -1)
+    redis.call('EXPIRE', KEYS[8], tonumber(ARGV[2]))
+    redis.call('LPOP', source)
+    return {'', reason}
+end
+for i = 1, #KEYS - 2, 2 do
+    local source_type = redis.call('TYPE', KEYS[i])
+    local staging_type = redis.call('TYPE', KEYS[i + 1])
+    if type(source_type) == 'table' then source_type = source_type.ok end
+    if type(staging_type) == 'table' then staging_type = staging_type.ok end
+    if (source_type ~= 'none' and source_type ~= 'list')
+       or (staging_type ~= 'none' and staging_type ~= 'list') then
+        return redis.error_reply('WRONGTYPE queue claim source or staging destination')
+    end
+    local item = redis.call('LINDEX', KEYS[i], 0)
+    if item then
+        local ok, job = pcall(cjson.decode, item)
+        local id = ok and type(job) == 'table' and job.task_id
+        if type(id) == 'string' then
+            local jobs_type = redis.call('TYPE', KEYS[7])
+            if type(jobs_type) == 'table' then jobs_type = jobs_type.ok end
+            if jobs_type ~= 'none' and jobs_type ~= 'set' then
+                return redis.error_reply('WRONGTYPE staging set ' .. KEYS[7])
+            end
+            local meta_key = 'staging:meta:' .. id
+            local meta_type = redis.call('TYPE', meta_key)
+            if type(meta_type) == 'table' then meta_type = meta_type.ok end
+            if meta_type ~= 'none' and meta_type ~= 'string' then
+                return quarantine(KEYS[i], item, 'Invalid staging metadata type')
+            end
+            local existing = redis.call('GET', meta_key)
+            if existing then
+                local meta_ok, meta = pcall(cjson.decode, existing)
+                if not meta_ok or type(meta) ~= 'table'
+                   or meta.queue ~= KEYS[i + 1] or meta.payload ~= item then
+                    return quarantine(KEYS[i], item, 'Conflicting staging metadata')
+                end
+            end
+        end
+        local moved = redis.call('LMOVE', KEYS[i], KEYS[i + 1], 'LEFT', 'RIGHT')
+        if moved then
+            if type(id) == 'string' then
+                local added = redis.pcall('SADD', KEYS[7], id)
+                if type(added) == 'table' and added.err then
+                    redis.call('LMOVE', KEYS[i + 1], KEYS[i], 'RIGHT', 'LEFT')
+                    return redis.error_reply('Could not track staged job ' .. id)
+                end
+                local stored = redis.pcall('SET', 'staging:meta:' .. id,
+                    cjson.encode({payload = moved, queue = KEYS[i + 1]}))
+                if type(stored) == 'table' and stored.err then
+                    if added == 1 then redis.call('SREM', KEYS[7], id) end
+                    redis.call('LMOVE', KEYS[i + 1], KEYS[i], 'RIGHT', 'LEFT')
+                    return redis.error_reply('Could not store staging metadata for ' .. id)
+                end
+            end
+            return {KEYS[i + 1], moved}
+        end
+    end
+end
+return nil
+"""
+
+_DISCARD_CLAIM_SCRIPT = """
+local function key_type(key)
+    local value = redis.call('TYPE', key)
+    if type(value) == 'table' then return value.ok else return value end
+end
+local queue_type = key_type(KEYS[2])
+local jobs_type = key_type(KEYS[1])
+local meta_type = key_type(KEYS[3])
+if queue_type ~= 'none' and queue_type ~= 'list' then
+    return redis.error_reply('WRONGTYPE claim staging queue ' .. KEYS[2])
+end
+if jobs_type ~= 'none' and jobs_type ~= 'set' then
+    return redis.error_reply('WRONGTYPE claim staging set ' .. KEYS[1])
+end
+if meta_type ~= 'none' and meta_type ~= 'string' then
+    return redis.error_reply('WRONGTYPE claim metadata ' .. KEYS[3])
+end
+local removed = redis.call('LREM', KEYS[2], 1, ARGV[1])
+if removed > 0 and ARGV[2] ~= '' then
+    local raw = redis.call('GET', KEYS[3])
+    local valid, meta = pcall(cjson.decode, raw or '')
+    if valid and type(meta) == 'table'
+       and meta.queue == KEYS[2] and meta.payload == ARGV[1] then
+        redis.call('SREM', KEYS[1], ARGV[2])
+        redis.call('DEL', KEYS[3])
+    end
+end
+return removed
+"""
+
 _FINALIZE_CANCELLED_SCRIPT = """
 local function key_type(key)
     local value = redis.call('TYPE', key)
@@ -195,25 +306,21 @@ class QueueConsumer:
             # subscriptions indefinitely under continuous load.
             slots = background + foreground if self._interactive_claims >= 8 else foreground + background
             claimed = await self.redis_client.eval(
-                """
-                for i = 1, #KEYS, 2 do
-                    local item = redis.call('LMOVE', KEYS[i], KEYS[i+1], 'LEFT', 'RIGHT')
-                    if item then return {KEYS[i+1], item} end
-                end
-                return nil
-                """, 6, *slots,
+                _CLAIM_JOB_SCRIPT, 8, *slots, "staging:jobs", f"{self.queue_name}_dead",
+                MAX_DLQ_ENTRIES, DLQ_TTL_SECONDS,
             )
             if not claimed:
                 return None
             dest_queue, job_json = claimed
+            if not dest_queue:
+                logger.warning("Quarantined queue payload: %s", job_json)
+                return None
 
             try:
                 job_data = json.loads(job_json)
                 job = ExportRequest(**job_data)
-                # Track job in staging for crash recovery
-                await self._track_staging_job(job.task_id)
-                # Store payload + queue name so we can LREM on completion
-                await self._store_staging_payload(job.task_id, job_json, dest_queue)
+                # Claim and staging recovery metadata were committed atomically
+                # by _CLAIM_JOB_SCRIPT before this payload became visible here.
                 self._interactive_claims = (
                     0 if dest_queue == self.staging_subscription_name else min(8, self._interactive_claims + 1)
                 )
@@ -222,20 +329,17 @@ class QueueConsumer:
 
             except json.JSONDecodeError as e:
                 logger.error(f"Failed to parse job JSON: {e}. Moving to DLQ.")
-                # Remove THIS specific payload from staging (LREM, not LPOP — LPOP
-                # would blindly drop the head of the list, which may belong to a
-                # concurrent worker or a recovered staging entry, causing data loss).
-                await self.redis_client.lrem(dest_queue, 1, job_json)
+                await self._discard_claim(dest_queue, job_json)
                 await self._move_to_dlq(job_json, f"JSON parse error: {e}")
                 return None
 
             except Exception as e:
                 logger.error(f"Failed to create ExportRequest: {e}. Moving to DLQ.")
-                await self.redis_client.lrem(dest_queue, 1, job_json)
+                await self._discard_claim(dest_queue, job_json)
                 await self._move_to_dlq(job_json, f"Validation error: {e}")
                 return None
 
-        except redis.ConnectionError as e:
+        except (redis.ConnectionError, redis.TimeoutError) as e:
             logger.warning(f"Redis connection lost: {e}")
             # Attempt to reconnect
             if await self._reconnect(max_retries=3):
@@ -259,9 +363,10 @@ class QueueConsumer:
                 "timestamp": datetime.now().isoformat(),
             })
             dlq_name = f"{self.queue_name}_dead"
-            await self.redis_client.rpush(dlq_name, dlq_entry)
-            await self.redis_client.ltrim(dlq_name, -MAX_DLQ_ENTRIES, -1)
-            await self.redis_client.expire(dlq_name, DLQ_TTL_SECONDS)
+            await self.redis_client.eval(
+                _MOVE_TO_DLQ_SCRIPT, 1, dlq_name, dlq_entry,
+                MAX_DLQ_ENTRIES, DLQ_TTL_SECONDS,
+            )
             logger.warning(f"Moved invalid job to DLQ '{dlq_name}': {reason}")
         except Exception as e:
             logger.error(f"Failed to move job to DLQ: {e}")
@@ -275,6 +380,22 @@ class QueueConsumer:
                 await self._publish_failed_event(task_id, f"DLQ: {reason}")
         except Exception as e:
             logger.debug(f"DLQ stats-event publish skipped: {e}")
+
+    async def _discard_claim(self, staging_queue: str, job_json: str) -> None:
+        """Remove a rejected payload and only its matching recovery metadata."""
+        if not self.redis_client:
+            return
+        task_id = ""
+        try:
+            raw = json.loads(job_json)
+            if isinstance(raw, dict) and isinstance(raw.get("task_id"), str):
+                task_id = raw["task_id"]
+        except (json.JSONDecodeError, TypeError):
+            pass
+        await self.redis_client.eval(
+            _DISCARD_CLAIM_SCRIPT, 3, "staging:jobs", staging_queue,
+            f"staging:meta:{task_id}" if task_id else "", job_json, task_id,
+        )
 
     async def _track_staging_job(self, task_id: str) -> None:
         if self.redis_client:

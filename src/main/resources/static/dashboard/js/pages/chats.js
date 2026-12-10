@@ -19,7 +19,7 @@
 
     function emptyRow(text) {
         return el("tr", null,
-            el("td", { colSpan: 4, style: "text-align:center;color:var(--muted)", text }));
+            el("td", { colSpan: 4, class: "dashboard-table-note", text }));
     }
 
     function render(tbody, rows) {
@@ -56,7 +56,7 @@
         } catch (e) {
             if (tbody) {
                 tbody.replaceChildren(el("tr", null,
-                    el("td", { colSpan: 4, style: "color:var(--danger)", text: `Ошибка: ${e.message}` })));
+                    el("td", { colSpan: 4, class: "dashboard-text-danger", text: `Ошибка: ${e.message}` })));
             }
         }
     }

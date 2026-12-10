@@ -105,6 +105,38 @@ public class ExportJobProducer {
                     return 1
                     """,
             Long.class);
+    private static final DefaultRedisScript<Long> ENQUEUE_SUBSCRIPTION = new DefaultRedisScript<>(
+            """
+                    local queue_type = redis.call('TYPE', KEYS[3])
+                    if type(queue_type) == 'table' then queue_type = queue_type.ok end
+                    if queue_type ~= 'none' and queue_type ~= 'list' then
+                        return redis.error_reply('WRONGTYPE subscription queue ' .. KEYS[3])
+                    end
+                    for i = 1, 2 do
+                        local value_type = redis.call('TYPE', KEYS[i])
+                        if type(value_type) == 'table' then value_type = value_type.ok end
+                        if value_type ~= 'none' and value_type ~= 'string' then
+                            return redis.error_reply('WRONGTYPE subscription metadata ' .. KEYS[i])
+                        end
+                    end
+                    local ttl = tonumber(ARGV[2])
+                    local payload = redis.pcall('SET', KEYS[1], ARGV[1], 'EX', ttl)
+                    if type(payload) == 'table' and payload.err then
+                        return redis.error_reply('Could not store subscription payload')
+                    end
+                    local queue_meta = redis.pcall('SET', KEYS[2], KEYS[3], 'EX', ttl)
+                    if type(queue_meta) == 'table' and queue_meta.err then
+                        redis.call('DEL', KEYS[1])
+                        return redis.error_reply('Could not store subscription queue metadata')
+                    end
+                    local pushed = redis.pcall('RPUSH', KEYS[3], ARGV[1])
+                    if type(pushed) == 'table' and pushed.err then
+                        redis.call('DEL', KEYS[1], KEYS[2])
+                        return redis.error_reply('Could not append subscription job')
+                    end
+                    return 1
+                    """,
+            Long.class);
     private static final DefaultRedisScript<Long> RELEASE_IF_CURRENT = new DefaultRedisScript<>(
             "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end",
             Long.class);
@@ -730,9 +762,12 @@ public class ExportJobProducer {
         }
 
         String targetQueue = queueName + SUBSCRIPTION_QUEUE_SUFFIX;
-        redis.opsForValue().set(JOB_JSON_PREFIX + taskId, json, ACTIVE_EXPORT_TTL_MINUTES, TimeUnit.MINUTES);
-        redis.opsForValue().set("job_queue:" + taskId, targetQueue, ACTIVE_EXPORT_TTL_MINUTES, TimeUnit.MINUTES);
-        redis.opsForList().rightPush(targetQueue, json);
+        Long enqueued = redis.execute(ENQUEUE_SUBSCRIPTION,
+                List.of(JOB_JSON_PREFIX + taskId, "job_queue:" + taskId, targetQueue),
+                json, Long.toString(TimeUnit.MINUTES.toSeconds(ACTIVE_EXPORT_TTL_MINUTES)));
+        if (!Long.valueOf(1L).equals(enqueued)) {
+            throw new IllegalStateException("Failed to atomically enqueue subscription task " + taskId);
+        }
         log.info("Subscription task {} enqueued to {}", taskId, targetQueue);
 
         StatsStreamPublisher publisher = statsPublisherProvider.getIfAvailable();

@@ -22,6 +22,164 @@ def _make_mock_java_client():
 @pytest.mark.asyncio
 class TestExportWorkerE2E:
 
+    async def test_real_redis_claim_is_idle_safe_and_commits_staging_metadata(self):
+        import redis.asyncio as aioredis
+        from queue_consumer import QueueConsumer
+
+        with patch("queue_consumer.settings") as queue_settings:
+            queue_settings.REDIS_HOST = "redis"
+            queue_settings.REDIS_PORT = 6379
+            queue_settings.REDIS_DB = 0
+            queue_settings.REDIS_PASSWORD = None
+            queue_settings.REDIS_QUEUE_NAME = "telegram_export"
+            queue_settings.REDIS_SUBSCRIPTION_QUEUE_SUFFIX = "_subscription"
+
+            redis = aioredis.from_url("redis://localhost:6379/13", decode_responses=True)
+            try:
+                try:
+                    await redis.ping()
+                except Exception:
+                    pytest.skip("real Redis is required for Lua queue integration")
+                await redis.flushdb()
+                consumer = QueueConsumer()
+                consumer.redis_client = redis
+
+                # The seventh KEYS entry is the staging set, not another queue.
+                await redis.sadd("staging:jobs", "stale-idle-entry")
+                assert await consumer.get_job() is None
+                assert await redis.sismember("staging:jobs", "stale-idle-entry")
+
+                job = ExportRequest(
+                    task_id="export_atomic_claim", user_id=42, user_chat_id=42,
+                    chat_id=100, limit=0,
+                )
+                payload = json.dumps(job.model_dump())
+                await redis.rpush(consumer.queue_name, payload)
+                claimed = await consumer.get_job()
+
+                assert claimed is not None and claimed.task_id == job.task_id
+                assert await redis.llen(consumer.queue_name) == 0
+                assert await redis.lrange(consumer.staging_name, 0, -1) == [payload]
+                assert await redis.sismember("staging:jobs", job.task_id)
+                meta = json.loads(await redis.get(f"staging:meta:{job.task_id}"))
+                assert meta == {"queue": consumer.staging_name, "payload": payload}
+            finally:
+                await redis.aclose()
+
+    async def test_real_redis_discards_invalid_payload_with_matching_metadata(self):
+        import redis.asyncio as aioredis
+        from queue_consumer import QueueConsumer
+
+        with patch("queue_consumer.settings") as queue_settings:
+            queue_settings.REDIS_HOST = "redis"
+            queue_settings.REDIS_PORT = 6379
+            queue_settings.REDIS_DB = 0
+            queue_settings.REDIS_PASSWORD = None
+            queue_settings.REDIS_QUEUE_NAME = "telegram_export"
+            queue_settings.REDIS_SUBSCRIPTION_QUEUE_SUFFIX = "_subscription"
+
+            redis = aioredis.from_url("redis://localhost:6379/12", decode_responses=True)
+            try:
+                try:
+                    await redis.ping()
+                except Exception:
+                    pytest.skip("real Redis is required for Lua queue integration")
+                await redis.flushdb()
+                consumer = QueueConsumer()
+                consumer.redis_client = redis
+                invalid = json.dumps({"task_id": "invalid_schema"})
+                await redis.rpush(consumer.queue_name, invalid)
+
+                assert await consumer.get_job() is None
+                assert await redis.llen(consumer.queue_name) == 0
+                assert await redis.llen(consumer.staging_name) == 0
+                assert not await redis.sismember("staging:jobs", "invalid_schema")
+                assert await redis.get("staging:meta:invalid_schema") is None
+                dead_letter = await redis.lrange(f"{consumer.queue_name}_dead", 0, -1)
+                assert len(dead_letter) == 1
+                assert json.loads(dead_letter[0])["raw"] == invalid
+            finally:
+                await redis.aclose()
+
+    async def test_real_redis_rejects_claim_metadata_collision(self):
+        import redis.asyncio as aioredis
+        from queue_consumer import QueueConsumer
+
+        with patch("queue_consumer.settings") as queue_settings:
+            queue_settings.REDIS_HOST = "redis"
+            queue_settings.REDIS_PORT = 6379
+            queue_settings.REDIS_DB = 0
+            queue_settings.REDIS_PASSWORD = None
+            queue_settings.REDIS_QUEUE_NAME = "telegram_export"
+            queue_settings.REDIS_SUBSCRIPTION_QUEUE_SUFFIX = "_subscription"
+
+            redis = aioredis.from_url("redis://localhost:6379/11", decode_responses=True)
+            try:
+                try:
+                    await redis.ping()
+                except Exception:
+                    pytest.skip("real Redis is required for Lua queue integration")
+                await redis.flushdb()
+                consumer = QueueConsumer()
+                consumer.redis_client = redis
+                queued = json.dumps({"task_id": "collision", "user_id": 1, "chat_id": 2})
+                other = json.dumps({"task_id": "collision", "user_id": 2, "chat_id": 3})
+                await redis.rpush(consumer.queue_name, queued, json.dumps({
+                    "task_id": "later", "user_id": 3, "chat_id": 4,
+                }))
+                await redis.set("staging:meta:collision", json.dumps({
+                    "queue": consumer.staging_name, "payload": other,
+                }))
+
+                assert await consumer.get_job() is None
+                dead = await redis.lrange(f"{consumer.queue_name}_dead", 0, -1)
+                assert [json.loads(entry)["raw"] for entry in dead] == [queued]
+                assert (await consumer.get_job()).task_id == "later"
+                assert await redis.get("staging:meta:collision") == json.dumps({
+                    "queue": consumer.staging_name, "payload": other,
+                })
+            finally:
+                await redis.aclose()
+
+    async def test_real_redis_discard_does_not_remove_other_claim_metadata(self):
+        import redis.asyncio as aioredis
+        from queue_consumer import QueueConsumer
+
+        with patch("queue_consumer.settings") as queue_settings:
+            queue_settings.REDIS_HOST = "redis"
+            queue_settings.REDIS_PORT = 6379
+            queue_settings.REDIS_DB = 0
+            queue_settings.REDIS_PASSWORD = None
+            queue_settings.REDIS_QUEUE_NAME = "telegram_export"
+            queue_settings.REDIS_SUBSCRIPTION_QUEUE_SUFFIX = "_subscription"
+
+            redis = aioredis.from_url("redis://localhost:6379/10", decode_responses=True)
+            try:
+                try:
+                    await redis.ping()
+                except Exception:
+                    pytest.skip("real Redis is required for Lua queue integration")
+                await redis.flushdb()
+                consumer = QueueConsumer()
+                consumer.redis_client = redis
+                rejected = '{"task_id":"same-id","bad":true}'
+                live = '{"task_id":"same-id","user_id":7,"chat_id":9}'
+                await redis.rpush(consumer.staging_name, rejected)
+                await redis.rpush(consumer.staging_name, live)
+                await redis.sadd("staging:jobs", "same-id")
+                await redis.set("staging:meta:same-id", json.dumps({
+                    "queue": consumer.staging_name, "payload": live,
+                }))
+
+                await consumer._discard_claim(consumer.staging_name, rejected)
+
+                assert await redis.lrange(consumer.staging_name, 0, -1) == [live]
+                assert await redis.sismember("staging:jobs", "same-id")
+                meta = json.loads(await redis.get("staging:meta:same-id"))
+                assert meta["payload"] == live
+            finally:
+                await redis.aclose()
+
     async def test_staging_recovery_quarantines_after_bounded_attempts(self):
         import redis.asyncio as aioredis
         from queue_consumer import QueueConsumer
@@ -932,3 +1090,30 @@ class TestCancelSupport:
             script, num_keys, key, expected = worker.control_redis.eval.await_args.args
             assert "GET', KEYS[1]) == ARGV[1]" in script
             assert (num_keys, key, expected) == (1, "active_export:456", "export_old")
+
+
+@pytest.mark.asyncio
+async def test_bot_api_shared_redis_slots_use_global_and_chat_keys():
+    import redis.asyncio as aioredis
+
+    from java_client import _BOT_API_GLOBAL, _BOT_API_SLOT
+
+    first = aioredis.from_url("redis://localhost:6379/9", decode_responses=True)
+    second = aioredis.from_url("redis://localhost:6379/9", decode_responses=True)
+    chat = "{tec-bot-api}:chat:42"
+    try:
+        try:
+            await first.ping()
+        except (aioredis.ConnectionError, aioredis.TimeoutError):
+            pytest.skip("real Redis required for cross-client admission test")
+        await first.delete(_BOT_API_GLOBAL, chat)
+        assert await first.eval(_BOT_API_SLOT, 2, _BOT_API_GLOBAL, chat) == 0
+        assert await second.pttl(chat) > 0
+        await first.psetex(_BOT_API_GLOBAL, 4_000, "1")
+        assert 0 < await second.eval(_BOT_API_SLOT, 1, _BOT_API_GLOBAL) <= 4_000
+        await first.delete(_BOT_API_GLOBAL)
+        await first.psetex(chat, 4_000, "1")
+        assert 0 < await second.eval(_BOT_API_SLOT, 2, _BOT_API_GLOBAL, chat) <= 4_000
+    finally:
+        await first.aclose()
+        await second.aclose()

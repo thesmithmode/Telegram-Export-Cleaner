@@ -109,7 +109,11 @@ class DashboardSecurityIntegrationTest {
     void dashboardCspContainsTelegramOrg() throws Exception {
         mockMvc.perform(get("/dashboard/login"))
                 .andExpect(header().string("Content-Security-Policy",
-                        org.hamcrest.Matchers.containsString("https://telegram.org")));
+                        org.hamcrest.Matchers.containsString("https://telegram.org")))
+                .andExpect(header().string("Content-Security-Policy",
+                        org.hamcrest.Matchers.containsString("style-src 'self';")))
+                .andExpect(header().string("Content-Security-Policy",
+                        org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString("'unsafe-inline'"))));
     }
 
     @Test

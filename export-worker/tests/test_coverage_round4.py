@@ -1259,23 +1259,23 @@ class TestQueueConsumerEdges:
 
     async def test_move_to_dlq_publishes_failed_event_when_task_id_parseable(self):
         qc = self._make()
-        qc.redis_client.rpush = AsyncMock()
+        qc.redis_client.eval = AsyncMock()
         qc.redis_client.xadd = AsyncMock()
         with patch("queue_consumer.settings") as s:
             s.STATS_STREAM_KEY = "stats:events"
             await qc._move_to_dlq(json.dumps({"task_id": "t1"}), "bad")
-        qc.redis_client.rpush.assert_awaited()
+        qc.redis_client.eval.assert_awaited()
         qc.redis_client.xadd.assert_awaited()
 
     async def test_move_to_dlq_unparseable_swallows_xadd(self):
         qc = self._make()
-        qc.redis_client.rpush = AsyncMock()
+        qc.redis_client.eval = AsyncMock()
         await qc._move_to_dlq("not-json", "bad")
-        qc.redis_client.rpush.assert_awaited()
+        qc.redis_client.eval.assert_awaited()
 
-    async def test_move_to_dlq_rpush_exception_swallowed(self):
+    async def test_move_to_dlq_script_exception_swallowed(self):
         qc = self._make()
-        qc.redis_client.rpush = AsyncMock(side_effect=RuntimeError("r"))
+        qc.redis_client.eval = AsyncMock(side_effect=RuntimeError("r"))
         await qc._move_to_dlq(json.dumps({"task_id": "t1"}), "bad")
 
     async def test_move_to_dlq_no_redis(self):
