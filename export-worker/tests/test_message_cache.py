@@ -1306,6 +1306,27 @@ class TestLRUTracking:
 class TestEviction:
 
     @pytest.mark.asyncio
+    async def test_policy_evicts_expired_or_oversized_topics_below_byte_budget(self, tmp_path):
+        cache = MessageCache(
+            db_path=str(tmp_path / "policy.db"), ttl_seconds=3600, max_messages_per_chat=20,
+        )
+        await cache.initialize()
+        try:
+            now = time.time()
+            await cache._db.executemany(
+                "INSERT INTO chat_meta(chat_id, topic_id, last_accessed, msg_count, size_bytes)"
+                " VALUES (?, 0, ?, ?, 1)",
+                [(42, now - 7200, 1), (43, now, 21), (44, now, 20)],
+            )
+            await cache._db.commit()
+            assert await cache.evict_if_needed() == 2
+            async with cache._db.execute("SELECT chat_id FROM chat_meta") as cursor:
+                assert await cursor.fetchall() == [(44,)]
+        finally:
+            await cache.close()
+
+
+    @pytest.mark.asyncio
     async def test_eviction_oldest_chat(self, tmp_path):
         cache = MessageCache(
             db_path=str(tmp_path / "evict.db"),

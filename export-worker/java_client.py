@@ -986,6 +986,10 @@ class JavaBotClient:
         export_caption=None, language=None,
     ) -> bool:
         file_size = os.path.getsize(file_path)
+        max_parts = 20
+        if file_size > max_parts * TELEGRAM_MAX_FILE_SIZE_BYTES:
+            logger.warning("Export %s exceeds the Telegram multipart limit", task_id)
+            return False
         capture = {"sent_messages": sent_messages} if sent_messages is not None else {}
 
         if file_size <= TELEGRAM_MAX_FILE_SIZE_BYTES:
@@ -1005,6 +1009,8 @@ class JavaBotClient:
             async for part_path in parts:
                 part_no += 1
                 try:
+                    if part_no > max_parts:
+                        return False
                     with open(part_path, "rb") as f:
                         label = msg(language, "part", part_no)
                         part_caption = f"{export_caption} · {label}" if export_caption else f"✅ {label}"

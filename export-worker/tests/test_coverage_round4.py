@@ -181,8 +181,8 @@ class TestVerifyAndNormalizeChat:
         assert ok is True
         assert topic_name == "My Topic"
 
-    async def test_accessible_false_session_invalid_alerts_and_exits(self):
-        """error_reason=SESSION_INVALID → alert admin and terminate without Redis recovery."""
+    async def test_accessible_false_session_invalid_alerts_and_idles(self):
+        """SESSION_INVALID alerts admin and idles without trying another session."""
         w = _wire_common(_bare_worker())
         w._cleanup_job = AsyncMock()
         w._alert_admin_session_invalid = AsyncMock()
@@ -191,11 +191,10 @@ class TestVerifyAndNormalizeChat:
         )
 
         job = make_job()
-        with patch("main.sys.exit") as mock_exit:
-            ok, *_ = await w._verify_and_normalize_chat(job)
+        ok, *_ = await w._verify_and_normalize_chat(job)
         assert ok is False
+        assert w.session_invalid is True
         w._alert_admin_session_invalid.assert_awaited_once()
-        mock_exit.assert_called_once_with(1)
 
     async def test_accessible_false_unknown_reason_uses_fallback_message(self):
         w = _wire_common(_bare_worker())

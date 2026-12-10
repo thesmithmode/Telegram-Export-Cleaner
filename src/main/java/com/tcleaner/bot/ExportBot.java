@@ -108,6 +108,9 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
     private int pendingUpdates;
     private int pendingCancelDecisions;
     private int pendingCancelContinuations;
+    private final ThreadPoolExecutor discardedCallbackAcks = new ThreadPoolExecutor(
+            1, 1, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(8),
+            new ThreadPoolExecutor.DiscardPolicy());
     private boolean stopping;
     private final Counter overloadDrops;
     private final String botToken;
@@ -213,6 +216,10 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
                     : pendingUpdates >= MAX_PENDING_UPDATES
                             || pending != null && pending.ordinary >= MAX_PENDING_PER_OWNER) {
                 overloadDrops.increment();
+                if (update.hasCallbackQuery()) {
+                    String callbackId = update.getCallbackQuery().getId();
+                    discardedCallbackAcks.execute(() -> messenger.answerCallback(callbackId));
+                }
                 return CompletableFuture.completedFuture(null);
             }
             if (pending == null) {
@@ -395,6 +402,7 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
     void shutdownUpdates() {
         synchronized (pendingByOwner) {
             stopping = true;
+            discardedCallbackAcks.shutdown();
             shutdownIfIdle();
         }
     }

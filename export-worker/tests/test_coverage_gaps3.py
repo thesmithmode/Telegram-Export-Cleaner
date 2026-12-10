@@ -260,14 +260,14 @@ class TestFetchAllMessages:
         assert count == 0
 
     @pytest.mark.asyncio
-    async def test_nocache_path_returns_list(self):
+    async def test_nocache_path_returns_stream(self):
         w = self._make_worker(cache_enabled=False)
         msgs = [make_msg(i) for i in range(5)]
         w.telegram_client.get_chat_history = make_async_gen_func(msgs)
         job = make_job()
         count, items = await w._fetch_all_messages(job)
         assert count == 5
-        assert items == msgs
+        assert [item async for item in items] == msgs
 
     @pytest.mark.asyncio
     async def test_export_cancelled_flushes_partial_batch(self):
@@ -1023,7 +1023,7 @@ class TestPyrogramCancelInMessageLoop:
             assert len(collected) == len(msgs)
 
     @pytest.mark.asyncio
-    async def test_convert_message_exception_continues(self):
+    async def test_convert_message_skips_bad_row_then_rejects_excessive_loss(self):
         """273-278: exception в convert_message → continue."""
         tc = self._make_client()
         msgs = [
@@ -1043,9 +1043,10 @@ class TestPyrogramCancelInMessageLoop:
             return make_msg(m.id)
         with patch("pyrogram_client.MessageConverter.convert_message", side_effect=bad_convert):
             collected = []
-            async for m in tc.get_chat_history(123):
-                collected.append(m)
-            # 3 msgs, один проблемный → 2 yielded
+            with pytest.raises(RuntimeError, match="skipped 1 of 3 messages"):
+                async for m in tc.get_chat_history(123):
+                    collected.append(m)
+            # The healthy records are yielded but incomplete coverage fails.
             assert len(collected) == 2
             assert {m.id for m in collected} == {1, 3}
 
@@ -1072,7 +1073,7 @@ class TestPyrogramTopicHistoryReraise:
         async def cancel():
             return True
         collected = []
-        async for m in tc._get_topic_history(123, 10, is_cancelled_fn=cancel):
+        async for m in tc._get_topic_history(123, 10, is_cancelled_fn=cancel, require_complete=False):
             collected.append(m)
         assert collected == []
 
@@ -1135,7 +1136,7 @@ class TestPyrogramResolveNumericRawMTProto:
         """706-712: raw MTProto вернул chat с username."""
         tc = self._make_client()
 
-        async def empty_dialogs():
+        async def empty_dialogs(**kwargs):
             if False:
                 yield
         tc.client.get_dialogs = empty_dialogs
@@ -1163,7 +1164,7 @@ class TestPyrogramResolveNumericRawMTProto:
         from pyrogram.errors import ChannelPrivate
         tc = self._make_client()
 
-        async def empty_dialogs():
+        async def empty_dialogs(**kwargs):
             if False:
                 yield
         tc.client.get_dialogs = empty_dialogs
@@ -1183,7 +1184,7 @@ class TestPyrogramResolveNumericRawMTProto:
             channel_id=1234567890, access_hash=42,
         ))
 
-        async def empty_dialogs():
+        async def empty_dialogs(**kwargs):
             if False:
                 yield
         tc.client.get_dialogs = empty_dialogs
@@ -1562,7 +1563,7 @@ async def test_limited_date_export_never_reads_broader_warm_cache():
     job = make_job(limit=1, from_date="2025-01-01T12:00:00", to_date="2025-01-31")
     count, messages = await w._run_cache_aware_export(job, None)
     assert count == 1
-    assert [message.id for message in messages] == [2]
+    assert [message.id async for message in messages] == [2]
     w.message_cache.get_missing_date_ranges.assert_not_awaited()
     w.message_cache.iter_messages_by_date.assert_not_called()
     w.message_cache.store_messages.assert_not_awaited()

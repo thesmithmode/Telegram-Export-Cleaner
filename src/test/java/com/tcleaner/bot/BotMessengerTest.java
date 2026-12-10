@@ -72,6 +72,37 @@ class BotMessengerTest {
         verify(mockTelegramClient, times(2)).execute(any(SendMessage.class));
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.NullSource
+    @org.junit.jupiter.params.provider.ValueSource(ints = {-1, 0, 6})
+    void doesNotRetryAnInvalidOrLongTelegramDelay(Integer delay) throws TelegramApiException {
+        setupMessenger();
+        var exception = mock(TelegramApiRequestException.class);
+        var parameters = mock(org.telegram.telegrambots.meta.api.objects.ResponseParameters.class);
+        when(exception.getErrorCode()).thenReturn(429);
+        when(exception.getParameters()).thenReturn(parameters);
+        when(parameters.getRetryAfter()).thenReturn(delay);
+        when(mockTelegramClient.execute(any(SendMessage.class))).thenThrow(exception);
+
+        assertEquals(0, botMessenger.sendGetId(42L, "rejected"));
+        verify(mockTelegramClient).execute(any(SendMessage.class));
+    }
+
+    @Test
+    void doesNotReplayAStaleCallbackAfterRateLimiting() throws TelegramApiException {
+        setupMessenger();
+        var exception = mock(TelegramApiRequestException.class);
+        var parameters = mock(org.telegram.telegrambots.meta.api.objects.ResponseParameters.class);
+        when(exception.getErrorCode()).thenReturn(429);
+        when(exception.getParameters()).thenReturn(parameters);
+        when(parameters.getRetryAfter()).thenReturn(1);
+        when(mockTelegramClient.execute(any(AnswerCallbackQuery.class))).thenThrow(exception);
+
+        botMessenger.answerCallback("fixture");
+
+        verify(mockTelegramClient).execute(any(AnswerCallbackQuery.class));
+    }
+
     @Test
     void returnsTheIdOnlyForDeliveredMessages() throws TelegramApiException {
         setupMessenger();

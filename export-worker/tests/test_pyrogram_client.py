@@ -218,7 +218,9 @@ class TestTelegramClientVerifyAccess:
             return result
 
         mock_pyrogram.get_chat = get_chat_side_effect
-        async def _empty_dialog_gen():
+        dialog_kwargs = {}
+        async def _empty_dialog_gen(*args, **kwargs):
+            dialog_kwargs.update(kwargs)
             return
             yield  # noqa: make it an async generator
         mock_pyrogram.get_dialogs = _empty_dialog_gen
@@ -232,6 +234,7 @@ class TestTelegramClientVerifyAccess:
         assert info is not None
         assert info["title"] == "Public Channel"
         assert error_reason is None
+        assert dialog_kwargs["limit"] == 1_000
         mock_pyrogram.invoke.assert_called_once()
 
     @pytest.mark.asyncio
@@ -261,7 +264,7 @@ class TestTelegramClientVerifyAccess:
 
         mock_pyrogram.get_chat = get_chat_side_effect
 
-        async def _empty_dialog_gen():
+        async def _empty_dialog_gen(*args, **kwargs):
             return
             yield  # noqa: make it an async generator
 
@@ -372,6 +375,25 @@ class TestTelegramClientHistoryExport:
         assert len(messages) == 2
         assert messages[0].id == 2
         assert messages[1].id == 1
+
+    @pytest.mark.asyncio
+    async def test_get_chat_history_uses_upper_date_as_server_offset(self):
+        client = TelegramClient()
+        client.is_connected = True
+        mock_pyrogram = AsyncMock()
+        captured = {}
+
+        async def history(**kwargs):
+            captured.update(kwargs)
+            yield self._make_msg(1)
+
+        mock_pyrogram.get_chat_history = history
+        client.client = mock_pyrogram
+        upper = datetime(2025, 1, 31, 23, 59, 59, tzinfo=timezone.utc)
+
+        [message async for message in client.get_chat_history(123, to_date=upper)]
+
+        assert captured["offset_date"] == datetime(2025, 2, 1, 0, 0, 0, tzinfo=timezone.utc)
 
     @pytest.mark.asyncio
     async def test_get_chat_history_with_limit(self):
@@ -487,7 +509,7 @@ class TestTelegramClientDateFiltering:
         client.is_connected = True
 
         # Create async generator directly (avoid function reference issues)
-        async def mock_generator(chat_id=None, limit=None, offset_id=None):
+        async def mock_generator(chat_id=None, limit=None, offset_id=None, **kwargs):
             yield MagicMock(id=3, date=datetime(2025, 1, 3), entities=None, media=None,
                           from_user=None, forward_from=None, forward_sender_name=None,
                           forward_date=None, edit_date=None, reply_to_message_id=None,
@@ -515,7 +537,7 @@ class TestTelegramClientDateFiltering:
         client = TelegramClient()
         client.is_connected = True
 
-        async def mock_generator(chat_id=None, limit=None, offset_id=None):
+        async def mock_generator(chat_id=None, limit=None, offset_id=None, **kwargs):
             yield MagicMock(id=3, date=datetime(2025, 1, 3), entities=None, media=None,
                           from_user=None, forward_from=None, forward_sender_name=None,
                           forward_date=None, edit_date=None, reply_to_message_id=None,
@@ -570,6 +592,43 @@ class TestTelegramClientDateFiltering:
         assert collected == [3, 2]
 
 class TestTelegramClientFloodWait:
+
+    @pytest.mark.asyncio
+    async def test_invoke_publishes_global_floodwait_and_disables_auto_sleep(self):
+        client = TelegramClient.__new__(TelegramClient)
+        client.client = AsyncMock()
+        client.redis_client = AsyncMock()
+        client._invoke_wrapped = False
+        TelegramClient._global_flood_until = 0
+        client.client.invoke.side_effect = FloodWait(value=17)
+        original_invoke = client.client.invoke
+        client._install_global_floodwait_guard()
+
+        with pytest.raises(FloodWait):
+            await client.client.invoke("query", sleep_threshold=60)
+
+        assert original_invoke.await_args.kwargs["sleep_threshold"] == -1
+        client.redis_client.eval.assert_awaited_once()
+        args = client.redis_client.eval.await_args.args
+        assert args[1] == 1
+        assert args[2] == "tg:flood_until"
+        assert int(args[3]) > int(datetime.now(timezone.utc).timestamp() * 1000)
+        TelegramClient._global_flood_until = 0
+
+    @pytest.mark.asyncio
+    async def test_global_floodwait_deadline_delays_next_rpc(self):
+        client = TelegramClient.__new__(TelegramClient)
+        client.redis_client = None
+        TelegramClient._global_flood_until = 101
+
+        with (
+            patch("pyrogram_client.time.monotonic", side_effect=[100, 102]),
+            patch("pyrogram_client.cancellable_floodwait_sleep", new=AsyncMock()) as sleep_mock,
+        ):
+            await client._wait_for_global_floodwait()
+
+        sleep_mock.assert_awaited_once_with(1)
+        TelegramClient._global_flood_until = 0
 
     def _make_msg(self, msg_id: int):
         return MagicMock(
@@ -952,7 +1011,7 @@ class TestTelegramClientMessageCount:
         mock_pyrogram.resolve_peer = AsyncMock(return_value=MagicMock())
 
         result = MagicMock()
-        result.count = 100
+        result.count = 30
         mock_pyrogram.invoke = AsyncMock(return_value=result)
         client.client = mock_pyrogram
 
@@ -962,10 +1021,12 @@ class TestTelegramClientMessageCount:
             to_date=datetime(2025, 1, 31, tzinfo=timezone.utc),
         )
 
-        assert count == 100
-        # Проверяем что msg_id (topic_id) передан в GetReplies
+        assert count == 30
+        # Date bounds and topic are passed to Telegram's server-side search.
         call_args = mock_pyrogram.invoke.call_args[0][0]
-        assert call_args.msg_id == 42
+        assert call_args.top_msg_id == 42
+        assert call_args.min_date == int(datetime(2025, 1, 1, tzinfo=timezone.utc).timestamp())
+        assert call_args.max_date == int(datetime(2025, 1, 31, tzinfo=timezone.utc).timestamp())
 
     @pytest.mark.asyncio
     async def test_get_topic_messages_count_no_count_attr(self):
@@ -1398,6 +1459,7 @@ class TestGetTopicHistoryDirect:
     async def test_skipped_topic_page_advances_offset_until_empty(self, mock_parse):
         """Unparseable pages advance the cursor and pagination ends on empty."""
         client, mock_pyrogram = self._setup_client()
+        client._MAX_SKIPPED_MESSAGE_RATIO = 1.0
         full_page = self._make_search_result(list(range(500, 400, -1)))
         empty_page = self._make_search_result([])
         mock_pyrogram.invoke = AsyncMock(side_effect=[full_page, empty_page])
@@ -1492,9 +1554,10 @@ class TestGetTopicHistoryDirect:
     @pytest.mark.asyncio
     @patch("pyrogram_client.MessageConverter")
     @patch("pyrogram_client.pyrogram_types.Message._parse")
-    async def test_parse_failure_skips_message(self, mock_parse, mock_converter):
+    async def test_parse_failure_skips_message(self, mock_parse, mock_converter, caplog):
         """Ошибка парсинга одного сообщения — пропускается, остальные yield'ятся."""
         client, mock_pyrogram = self._setup_client()
+        client._MAX_SKIPPED_MESSAGE_RATIO = 0.5
 
         mock_pyrogram.invoke = AsyncMock(side_effect=[
             self._make_search_result([10, 9, 8]), self._make_search_result([])
@@ -1519,6 +1582,15 @@ class TestGetTopicHistoryDirect:
             messages.append(msg)
 
         assert len(messages) == 2  # id=10 и id=8, id=9 пропущен
+        assert "1 skipped messages" in caplog.text
+
+    def test_skip_ratio_threshold_rejects_high_loss(self):
+        client = TelegramClient.__new__(TelegramClient)
+        client._MAX_SKIPPED_MESSAGE_RATIO = 0.05
+
+        client._check_skipped_message_ratio(1, 99, "chat 123")
+        with pytest.raises(RuntimeError, match="skipped 1 of 1"):
+            client._check_skipped_message_ratio(1, 0, "chat 123")
 
     @pytest.mark.asyncio
     @patch("pyrogram_client.MessageConverter")
@@ -1841,12 +1913,12 @@ class TestFallbackTypeGuard:
         client.is_connected = True
         client.redis_client = None
 
-        async def _empty_dialogs():
+        async def _empty_dialogs(*args, **kwargs):
             return
             yield
 
         mock_pyrogram = AsyncMock()
-        mock_pyrogram.get_dialogs = MagicMock(side_effect=lambda: _empty_dialogs())
+        mock_pyrogram.get_dialogs = MagicMock(side_effect=lambda *args, **kwargs: _empty_dialogs())
         mock_pyrogram.get_chat = AsyncMock(
             return_value=MagicMock(title="Private Person", type="private", members_count=None)
         )
@@ -1864,12 +1936,12 @@ class TestFallbackTypeGuard:
         client.is_connected = True
         client.redis_client = None
 
-        async def _empty_dialogs():
+        async def _empty_dialogs(*args, **kwargs):
             return
             yield
 
         mock_pyrogram = AsyncMock()
-        mock_pyrogram.get_dialogs = MagicMock(side_effect=lambda: _empty_dialogs())
+        mock_pyrogram.get_dialogs = MagicMock(side_effect=lambda *args, **kwargs: _empty_dialogs())
         mock_pyrogram.get_chat = AsyncMock(
             side_effect=[
                 RuntimeError("not in entity cache"),
@@ -2012,6 +2084,24 @@ class TestRichPageFallback:
         )
 
         assert await client._get_rich_page_text(message) is None
+
+    @pytest.mark.asyncio
+    async def test_rich_page_lookup_caches_empty_results_by_url(self):
+        client = TelegramClient.__new__(TelegramClient)
+        client.client = AsyncMock()
+        client.client.invoke.return_value = MagicMock(
+            webpage=MagicMock(cached_page=None)
+        )
+        message = MagicMock(
+            id=42,
+            text=None,
+            caption=None,
+            web_page=MagicMock(url="https://example.test/empty"),
+        )
+
+        assert await client._get_rich_page_text(message) is None
+        assert await client._get_rich_page_text(message) is None
+        client.client.invoke.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_floodwait_is_rethrown_for_cancellable_history_retry(self):

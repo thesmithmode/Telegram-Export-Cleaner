@@ -112,7 +112,10 @@ class MessageCache:
         db_dir = os.path.dirname(self.db_path)
         if db_dir:
             os.makedirs(db_dir, exist_ok=True)
+        new_db = not os.path.exists(self.db_path) or os.path.getsize(self.db_path) == 0
         self._db = await aiosqlite.connect(self.db_path)
+        if new_db:
+            await self._db.execute("PRAGMA auto_vacuum=INCREMENTAL")
 
         # Миграция page_size: SQLite требует VACUUM для смены page_size на existing БД.
         # Делается один раз; при повторных стартах current_page_size == target → skip.
@@ -1551,20 +1554,30 @@ class MessageCache:
             artifact_bytes = await self._artifact_total_bytes()
             total_with_artifacts = total_bytes + artifact_bytes
 
-        if total_with_artifacts <= target:
-            return 0
-
-        # Fetch candidates sorted oldest-first (LRU)
+        expire_before = time.time() - self.ttl if self.ttl > 0 else None
+        row_cap = self.max_messages_per_chat if self.max_messages_per_chat > 0 else None
+        # Always include expired or oversized entries, even below the byte
+        # budget. Keep the existing LRU ordering for size pressure.
         async with self._db.execute(
-            "SELECT chat_id, topic_id, size_bytes FROM chat_meta ORDER BY last_accessed ASC"
+            """SELECT chat_id, topic_id, size_bytes,
+                      (last_accessed < COALESCE(?, last_accessed)
+                       OR msg_count > COALESCE(?, msg_count)) AS policy_evict
+               FROM chat_meta
+               WHERE ? OR last_accessed < COALESCE(?, last_accessed)
+                       OR msg_count > COALESCE(?, msg_count)
+               ORDER BY policy_evict DESC, last_accessed ASC""",
+            (expire_before, row_cap, total_with_artifacts > target, expire_before, row_cap),
         ) as cur:
             candidates = await cur.fetchall()
+
+        if not candidates:
+            return 0
 
         evicted = 0
         evicted_topic0_chat_ids: list[int] = []
         try:
-            for chat_id, topic_id, size in candidates:
-                if total_with_artifacts <= target:
+            for chat_id, topic_id, size, policy_evict in candidates:
+                if not policy_evict and total_with_artifacts <= target:
                     break
                 if (chat_id, topic_id) in self._active_exports:
                     continue
@@ -1612,6 +1625,13 @@ class MessageCache:
 
         for chat_id in evicted_topic0_chat_ids:
             await self._invalidate_cache_ranges_in_redis(chat_id)
+        if evicted:
+            # SQLite ignores incremental_vacuum for legacy databases in
+            # auto_vacuum=NONE. Never force a large online rebuild on upgrade.
+            try:
+                await self._db.execute("PRAGMA incremental_vacuum(128)")
+            except Exception:
+                logger.debug("Incremental cache vacuum failed", exc_info=True)
 
         return evicted
 

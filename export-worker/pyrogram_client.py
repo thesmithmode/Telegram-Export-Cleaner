@@ -1,10 +1,11 @@
 
 import asyncio
 import logging
+import time
 from collections import OrderedDict, deque
 from typing import Awaitable, Callable, Optional, AsyncGenerator, Union
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from pyrogram import Client, types as pyrogram_types
 from pyrogram.raw import functions, types as raw_types
@@ -99,6 +100,21 @@ def ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
 
 class TelegramClient:
 
+    # One Telegram user session is shared by all export tasks in this worker.
+    # Keep an in-process deadline as a fallback and Redis deadline so another
+    # worker process using the same account observes the same FloodWait.
+    _FLOOD_COOLDOWN_KEY = "tg:flood_until"
+    _global_flood_until = 0.0
+    _GLOBAL_INVOKE_LIMITER_LUA = """
+    local old = tonumber(redis.call('GET', KEYS[1]) or '0')
+    local new = tonumber(ARGV[1])
+    if new > old then
+        redis.call('SET', KEYS[1], ARGV[1], 'PXAT', ARGV[1])
+        return new
+    end
+    return old
+    """
+
     # Check cancel every N messages to reduce Redis round-trips.
     _CANCEL_CHECK_EVERY: int = 200
 
@@ -107,6 +123,9 @@ class TelegramClient:
     # IDs can potentially repeat across a retry. Раньше set рос безгранично
     # (до ~8 MB на 1M сообщений + FloodWait) и держал память до конца экспорта.
     _SEEN_IDS_MAX: int = 20_000
+    _RICH_PAGE_CACHE_MAX: int = 1_000
+    _RESOLVE_DIALOG_SYNC_LIMIT: int = 1_000
+    _MAX_SKIPPED_MESSAGE_RATIO: float = 0.05
 
     def __init__(self):
         self.session_path = Path("session")
@@ -116,6 +135,7 @@ class TelegramClient:
         # при 500+ уникальных топиках (кэш дропался полностью и пересобирался).
         self._topic_name_cache: "OrderedDict[tuple, Optional[str]]" = OrderedDict()
         self._TOPIC_NAME_CACHE_MAX = 500
+        self._rich_page_text_cache: "OrderedDict[str, Optional[str]]" = OrderedDict()
 
         # Create Pyrogram client
         # Production: use string session from env for stateless auth
@@ -141,6 +161,7 @@ class TelegramClient:
             )
 
         self.is_connected = False
+        self._invoke_wrapped = False
         self.redis_client: Optional[redis.Redis] = None
         logger.info(f"Pyrogram client initialized (session: {settings.SESSION_NAME})")
 
@@ -152,6 +173,7 @@ class TelegramClient:
 
             logger.info("Connecting to Telegram API...")
             await self.client.start()
+            self._install_global_floodwait_guard()
             self.is_connected = True
 
             # Get user info for verification
@@ -164,7 +186,6 @@ class TelegramClient:
             logger.error(f"❌ Authorization failed: {e}")
             logger.error("Please check TELEGRAM_API_ID, TELEGRAM_API_HASH, and TELEGRAM_PHONE")
             return False
-
         except Exception as e:
             # SECURITY: НЕ логируем exc_info — traceback из Pyrogram.Client.start()
             # может содержать api_hash, session_string, phone_number, MTProto-ключи
@@ -174,6 +195,71 @@ class TelegramClient:
                 f"❌ Connection failed: {type(e).__name__}: {e}"
             )
             return False
+
+    def _install_global_floodwait_guard(self) -> None:
+        if self._invoke_wrapped:
+            return
+        original_invoke = self.client.invoke
+
+        async def guarded_invoke(query, *args, **kwargs):
+            await self._wait_for_global_floodwait()
+            # Surface FloodWait from every RPC so a single process-wide
+            # deadline can pause all callers, including Pyrogram iterators.
+            kwargs["sleep_threshold"] = -1
+            try:
+                return await original_invoke(query, *args, **kwargs)
+            except FloodWait as exc:
+                await self._record_global_floodwait(exc.value)
+                raise
+
+        self.client.invoke = guarded_invoke
+        self._invoke_wrapped = True
+
+    async def _wait_for_global_floodwait(self) -> None:
+        while True:
+            now_mono = time.monotonic()
+            deadline_mono = type(self)._global_flood_until
+            deadline_epoch = 0.0
+            if self.redis_client is not None:
+                try:
+                    value = await self.redis_client.get(self._FLOOD_COOLDOWN_KEY)
+                    if value:
+                        if isinstance(value, bytes):
+                            value = value.decode("ascii")
+                        deadline_epoch = int(value) / 1000
+                except Exception as exc:
+                    logger.warning("Could not read Telegram FloodWait deadline: %s", type(exc).__name__)
+
+            remaining = max(deadline_mono - now_mono, deadline_epoch - time.time())
+            if remaining <= 0:
+                return
+            await cancellable_floodwait_sleep(remaining)
+
+    async def _record_global_floodwait(self, wait_seconds: float) -> None:
+        wait_seconds = max(float(wait_seconds), 0.0) + 1.0
+        type(self)._global_flood_until = max(
+            type(self)._global_flood_until, time.monotonic() + wait_seconds
+        )
+        if self.redis_client is None:
+            return
+        deadline_ms = int((time.time() + wait_seconds) * 1000)
+        try:
+            await self.redis_client.eval(
+                self._GLOBAL_INVOKE_LIMITER_LUA,
+                1,
+                self._FLOOD_COOLDOWN_KEY,
+                deadline_ms,
+            )
+        except Exception as exc:
+            logger.warning("Could not publish Telegram FloodWait deadline: %s", type(exc).__name__)
+
+    def _check_skipped_message_ratio(self, skipped: int, exported: int, scope: str) -> None:
+        total = skipped + exported
+        if total and skipped / total > self._MAX_SKIPPED_MESSAGE_RATIO:
+            raise RuntimeError(
+                f"{scope}: skipped {skipped} of {total} messages while parsing "
+                f"(limit {self._MAX_SKIPPED_MESSAGE_RATIO:.0%})"
+            )
 
     async def disconnect(self) -> None:
         try:
@@ -198,6 +284,13 @@ class TelegramClient:
         url = getattr(web_page, "url", None)
         if not url:
             return None
+        cache = getattr(self, "_rich_page_text_cache", None)
+        if cache is None:
+            cache = OrderedDict()
+            self._rich_page_text_cache = cache
+        if url in cache:
+            cache.move_to_end(url)
+            return cache[url]
         try:
             raw_page = await self.client.invoke(
                 functions.messages.GetWebPage(url=url, hash=0),
@@ -210,9 +303,15 @@ class TelegramClient:
             # Accept both shapes so CachedPage is not lost at this boundary.
             page = getattr(raw_page, "webpage", None) or raw_page
             text = render_cached_page(getattr(page, "cached_page", None))
-            if text:
-                return text
-            return None
+            if not text:
+                text = None
+            # Large instant-view pages can exceed 1 MB. Cache hits are
+            # optional and must not grow the worker's memory budget.
+            if len(url) <= 2048 and (text is None or len(text) <= 8192):
+                cache[url] = text
+                if len(cache) > self._RICH_PAGE_CACHE_MAX:
+                    cache.popitem(last=False)
+            return text
         except FloodWait:
             # The surrounding history loops already implement bounded,
             # cancellable FloodWait retries.  Never turn rate limiting into a
@@ -263,6 +362,7 @@ class TelegramClient:
             logger.info(f"Fetching history for chat {chat_id} (limit: {limit})")
 
             message_count = 0
+            skipped_messages = 0
             last_offset_id = offset_id
             max_retries = settings.MAX_RETRIES
             # Dedup set is only needed after a FloodWait retry — Pyrogram's iterator
@@ -276,10 +376,18 @@ class TelegramClient:
             retry_count = 0
             while True:
                 try:
+                    history_args = {
+                        "chat_id": chat_id,
+                        "limit": limit,
+                        "offset_id": last_offset_id,
+                    }
+                    if to_date is not None:
+                        # Pyrogram's offset_date is an anchor for older history.
+                        # Add one second so the upper boundary remains inclusive;
+                        # the precise to_date filter below still handles seconds.
+                        history_args["offset_date"] = to_date + timedelta(seconds=1)
                     async for message in self.client.get_chat_history(
-                        chat_id=chat_id,
-                        limit=limit,
-                        offset_id=last_offset_id,
+                        **history_args,
                     ):
                         try:
                             if (
@@ -364,6 +472,7 @@ class TelegramClient:
                         except FloodWait:
                             raise
                         except Exception as e:
+                            skipped_messages += 1
                             logger.error(f"Error processing message {message.id}: {e}")
                             if require_complete:
                                 raise
@@ -407,6 +516,15 @@ class TelegramClient:
                     )
                     # Restart get_chat_history from last_offset_id with deduplication active
 
+            if skipped_messages:
+                self._check_skipped_message_ratio(
+                    skipped_messages, message_count, f"chat {chat_id}"
+                )
+                logger.warning(
+                    "Export from chat %s completed with %d skipped messages",
+                    chat_id,
+                    skipped_messages,
+                )
             logger.info(f"✅ Exported {message_count} messages from chat {chat_id}")
 
         except ExportCancelled:
@@ -461,6 +579,7 @@ class TelegramClient:
         try:
             peer = await self.client.resolve_peer(chat_id)
             message_count = 0
+            skipped_messages = 0
             last_offset_id = offset_id
             max_retries = settings.MAX_RETRIES
             # Bounded dedup (FIFO): см. комментарий в get_chat_history.
@@ -526,6 +645,7 @@ class TelegramClient:
                         except FloodWait:
                             raise
                         except Exception as e:
+                            skipped_messages += 1
                             logger.debug(f"Failed to parse raw message: {e}")
                             if require_complete:
                                 raise
@@ -618,6 +738,16 @@ class TelegramClient:
                         is_cancelled_fn=is_cancelled_fn,
                     )
 
+            if skipped_messages:
+                self._check_skipped_message_ratio(
+                    skipped_messages, message_count, f"chat {chat_id} topic {topic_id}"
+                )
+                logger.warning(
+                    "Export from chat %s topic %s completed with %d skipped messages",
+                    chat_id,
+                    topic_id,
+                    skipped_messages,
+                )
             logger.info(f"✅ Exported {message_count} messages from topic {topic_id} in chat {chat_id}")
 
         except ExportCancelled:
@@ -687,6 +817,8 @@ class TelegramClient:
         to_date: datetime,
     ) -> Optional[int]:
         try:
+            from_date = ensure_utc(from_date)
+            to_date = ensure_utc(to_date)
             peer = await self.client.resolve_peer(chat_id)
 
             # Count messages with date <= to_date (i.e. offset_date = to_date + 1s)
@@ -738,6 +870,28 @@ class TelegramClient:
     ) -> Optional[int]:
         try:
             peer = await self.client.resolve_peer(chat_id)
+            from_date = ensure_utc(from_date)
+            to_date = ensure_utc(to_date)
+            if from_date is not None or to_date is not None:
+                result = await self.client.invoke(
+                    functions.messages.Search(
+                        peer=peer,
+                        q="",
+                        filter=raw_types.InputMessagesFilterEmpty(),
+                        min_date=int(from_date.timestamp()) if from_date else 0,
+                        max_date=int(to_date.timestamp()) if to_date else 0,
+                        offset_id=0,
+                        add_offset=0,
+                        limit=1,
+                        max_id=0,
+                        min_id=0,
+                        hash=0,
+                        top_msg_id=topic_id,
+                    )
+                )
+                count = getattr(result, "count", None)
+                return max(count, 0) if count is not None else len(getattr(result, "messages", []))
+
             result = await self.client.invoke(
                 functions.messages.GetReplies(
                     peer=peer,
@@ -891,7 +1045,7 @@ class TelegramClient:
         # Fallback 1: sync dialog list
         logger.warning(f"Chat {chat_id} not in cache. Syncing dialog list and retrying...")
         try:
-            async for _ in self.client.get_dialogs():
+            async for _ in self.client.get_dialogs(limit=self._RESOLVE_DIALOG_SYNC_LIMIT):
                 pass
             chat = await self.client.get_chat(chat_id)
             logger.info(f"Successfully resolved chat {chat_id} after cache sync")

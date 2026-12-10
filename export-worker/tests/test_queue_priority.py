@@ -53,6 +53,21 @@ class TestQueuePriority:
         else:
             assert job is None
 
+    @pytest.mark.asyncio
+    async def test_subscription_receives_a_turn_after_eight_interactive_claims(self):
+        consumer = _make_consumer()
+        consumer.redis_client = AsyncMock()
+        consumer.redis_client.eval.side_effect = [
+            [consumer.staging_name, _make_job_json(f"manual_{index:03d}")]
+            for index in range(8)
+        ] + [[consumer.staging_subscription_name, _make_job_json("sub_001", source="subscription")]]
+        for _ in range(8):
+            await consumer.get_job()
+        result = await consumer.get_job()
+        assert result.task_id == "sub_001"
+        assert consumer.redis_client.eval.await_args.args[2] == consumer.subscription_queue_name
+        assert consumer._interactive_claims == 0
+
     def test_consumer_has_subscription_queue_name(self):
         """QueueConsumer должен хранить имя subscription-очереди как атрибут."""
         consumer = _make_consumer()
