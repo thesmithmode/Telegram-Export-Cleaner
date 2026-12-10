@@ -1206,12 +1206,12 @@ class TelegramClient:
             return self._topic_name_cache[cache_key]
         try:
             peer = await self.client.resolve_peer(chat_id)
-            result = await self.client.invoke(
-                functions.channels.GetForumTopicsByID(
-                    channel=peer,
-                    topics=[topic_id],
-                )
-            )
+            current_request = getattr(functions.messages, "GetForumTopicsByID", None)
+            if current_request is not None:
+                request = current_request(peer=peer, topics=[topic_id])
+            else:
+                request = functions.channels.GetForumTopicsByID(channel=peer, topics=[topic_id])
+            result = await self.client.invoke(request)
             topics = getattr(result, "topics", [])
             name = getattr(topics[0], "title", None) if topics else None
             self._topic_name_cache[cache_key] = name
