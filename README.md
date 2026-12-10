@@ -88,7 +88,7 @@ Telegram Bot (Java/Spring Boot)
 Redis (очереди + статусы)
     │  воркер забирает задачу
     ▼
-Python Worker (Pyrogram)
+Python Worker (Kurigram)
     │  тянет сообщения из Telegram API
     │  кэширует в SQLite
     ▼
@@ -99,7 +99,7 @@ Java API (POST /api/convert)
 ```
 
 - **Java** — бот, REST API, управление сессиями
-- **Python** — Telegram API через Pyrogram, SQLite-кэш, очередь
+- **Python** — Telegram API через Kurigram (namespace `pyrogram`), SQLite-кэш, очередь
 - **Redis** — очереди задач, статусы, дедупликация
 
 Воркёр подтверждает завершение после доставки результата в Telegram. При сбое
@@ -143,7 +143,7 @@ backup SQLite-кэша и останавливается, если snapshot ил
 
 | Переменная | Описание |
 |---|---|
-| `TELEGRAM_SESSION_STRING` | Pyrogram session для стабильной авторизации |
+| `TELEGRAM_SESSION_STRING` | Kurigram/Pyrogram-совместимая session string для авторизации |
 | `CACHE_MAX_DISK_GB` | Лимит SQLite-кэша (по умолчанию 25 GB) |
 | `EXPORT_ARTIFACT_MAX_DISK_GB` | Лимит optional txt artifact-cache (`0` = `min(5GB, 20% CACHE_MAX_DISK_GB)`) |
 | `EXPORT_TEMP_DIR` | Каталог временных файлов больших экспортов |

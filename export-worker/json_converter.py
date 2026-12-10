@@ -30,6 +30,9 @@ class MessageConverter:
         "spoiler": "spoiler",
         "custom_emoji": "custom_emoji",
         "bank_card": "bank_card",
+        "bank_card_number": "bank_card",  # Keep the existing Java redaction.
+        "date_time": "plain",
+        "ton_address": "plain",
     }
 
     # Media type mapping: Pyrogram class → result.json string
