@@ -8,7 +8,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
@@ -91,7 +91,7 @@ class TelegramAuthControllerTest {
         dashboardUsers.deleteAll();
         botUsers.deleteAll();
         when(redis.opsForValue()).thenReturn(redisOps);
-        when(redisOps.setIfAbsent(anyString(), eq("1"), any())).thenReturn(true);
+        when(redisOps.setIfAbsent(anyString(), eq("1"), any(java.time.Duration.class))).thenReturn(true);
     }
 
     private String buildInitData(long id, String firstName, String username, long authDate) throws Exception {
@@ -146,7 +146,7 @@ class TelegramAuthControllerTest {
 
     @Test
     void duplicateVerifiedLoginKeepsOnlyTheExistingAdminSession() throws Exception {
-        when(redisOps.setIfAbsent(anyString(), eq("1"), any())).thenReturn(true, false, false);
+        when(redisOps.setIfAbsent(anyString(), eq("1"), any(java.time.Duration.class))).thenReturn(true, false, false);
         String signed = buildInitData(999L, "Admin", null, 1_000_000L);
         var first = mvc.perform(post("/dashboard/login/telegram").param("initData", signed))
                 .andExpect(redirectedUrl("/dashboard/overview")).andReturn();
