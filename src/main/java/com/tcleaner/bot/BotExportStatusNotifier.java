@@ -93,14 +93,22 @@ public class BotExportStatusNotifier {
     /** Queue edits run through the same lock as /cancel and terminal event edits. */
     public void updateQueuePosition(String taskId, long userId, long chatId, int messageId,
                                     int position, int total, String cancelButtonText) {
+        updateQueuePosition(taskId, userId, chatId, messageId, position, total, cancelButtonText, null);
+    }
+
+    /** Queue buckets deliberately avoid presenting a sampled position as an exact rank. */
+    public void updateQueuePosition(String taskId, long userId, long chatId, int messageId,
+                                    int position, int total, String cancelButtonText, String positionBucket) {
         messenger.withTaskMessageLock(taskId, () -> {
             if (!jobProducer.isQueueProgressAllowed(userId, taskId, chatId, messageId)) {
                 return;
             }
             BotLanguage lang = userUpserter.resolveLanguage(userId);
-            String text = position == 0
-                    ? i18n.msg(lang, "bot.queue.worker_started")
-                    : i18n.msg(lang, "bot.queue.worker_position", Integer.toString(position), Integer.toString(total));
+            String text = positionBucket != null
+                    ? i18n.msg(lang, "bot.queue.worker_position_bucket", positionBucket)
+                    : position == 0
+                        ? i18n.msg(lang, "bot.queue.worker_started")
+                        : i18n.msg(lang, "bot.queue.worker_position", Integer.toString(position), Integer.toString(total));
             InlineKeyboardMarkup keyboard = null;
             if (cancelButtonText != null && !cancelButtonText.isBlank()) {
                 keyboard = InlineKeyboardMarkup.builder()

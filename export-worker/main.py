@@ -10,6 +10,7 @@ import psutil
 import os
 import tempfile
 import shutil
+from collections import OrderedDict
 from contextlib import nullcontext, suppress
 from datetime import date as date_cls, datetime, timedelta, timezone
 from pathlib import Path
@@ -130,6 +131,12 @@ class ExportWorker:
         self._pending_deliveries: dict[str, dict] = {}
         self._next_delivery_retry = 0.0
         self._job_timeout_state: Optional[dict] = None
+        self._queue_position_latest_job: Optional[ExportRequest | str] = None
+        self._queue_position_last_update: OrderedDict[str, float] = OrderedDict()
+        self._queue_position_last_bucket: OrderedDict[str, str] = OrderedDict()
+        self._queue_position_next_allowed_at = 0.0
+        self._queue_position_cursor = 0
+        self._queue_position_dispatch_lock = asyncio.Lock()
         self._next_idle_cache_reclaim = 0.0
 
     # A quiet page can be slow, but an actually idle worker should eventually
@@ -2031,44 +2038,65 @@ class ExportWorker:
 
         return count, _JsonlMessageIterator(spool_path) if spool_path is not None else []
 
-    # Лимит одновременных HTTP-звонков к Telegram Bot API при рассылке позиций очереди.
-    # Telegram API throttles ~30 req/sec/bot — без лимита 100+ pending jobs дают 429.
-    _NOTIFY_MAX_CONCURRENCY: int = 10
+    _QUEUE_POSITION_MIN_TASK_INTERVAL_SECONDS = 60.0
+    _QUEUE_POSITION_MIN_REQUEST_INTERVAL_SECONDS = 0.201
+    _QUEUE_POSITION_MAX_NOTICES_PER_SNAPSHOT = 3
+    _QUEUE_POSITION_MAX_TRACKED_TASKS = 2_000
+
+    @staticmethod
+    def _queue_position_bucket(position: int) -> str:
+        if position <= 1:
+            return "1"
+        if position <= 5:
+            return "2-5"
+        if position <= 10:
+            return "6-10"
+        if position <= 20:
+            return "11-20"
+        if position <= 50:
+            return "21-50"
+        return "51+"
 
     async def _update_all_queue_positions(self, current_job: ExportRequest | str) -> None:
         if not self.control_redis or not self.java_client or not self.queue_consumer:
             return
         try:
-            pending_result = await self.queue_consumer.get_pending_jobs()
-            pending = pending_result["jobs"]
-            total = pending_result["total_count"]
+            # A single updater owns delivery. Main-loop claims replace this value
+            # while a snapshot is being sent; the owner then reads only the latest.
+            self._queue_position_latest_job = current_job
+            while self._queue_position_latest_job is not None:
+                pending_result = await self.queue_consumer.get_pending_jobs()
+                pending = pending_result["jobs"]
+                total = pending_result["total_count"]
+                latest_job = self._queue_position_latest_job
+                self._queue_position_latest_job = None
 
-            semaphore = asyncio.Semaphore(self._NOTIFY_MAX_CONCURRENCY)
+                jobs_to_notify: list[tuple[ExportRequest | str, int, Optional[str]]] = [
+                    (latest_job, 0, None)
+                ]
+                if pending:
+                    # Sample a small rotating slice. A hundred queued messages do not
+                    # turn each queue movement into a hundred Telegram edits.
+                    queued_slots = self._QUEUE_POSITION_MAX_NOTICES_PER_SNAPSHOT - 1
+                    start = self._queue_position_cursor % len(pending)
+                    for offset in range(min(queued_slots, len(pending))):
+                        idx = (start + offset) % len(pending)
+                        job = pending[idx]
+                        position = idx + 1
+                        jobs_to_notify.append((job, position, self._queue_position_bucket(position)))
+                    self._queue_position_cursor = (start + queued_slots) % len(pending)
 
-            async def _notify_bounded(job: ExportRequest, position: int) -> None:
-                async with semaphore:
-                    await self._notify_queue_position(job, position, total)
-
-            results = await asyncio.gather(
-                _notify_bounded(current_job, 0),
-                *[
-                    _notify_bounded(job, i + 1)
-                    for i, job in enumerate(pending)
-                ],
-                return_exceptions=True,
-            )
-            failed = sum(1 for r in results if isinstance(r, Exception))
-            if failed > 0:
-                logger.warning(
-                    "Queue-position notify: %d/%d failed; first error: %r",
-                    failed, len(results),
-                    next((r for r in results if isinstance(r, Exception)), None),
-                )
+                for job, position, bucket in jobs_to_notify:
+                    try:
+                        await self._notify_queue_position(job, position, total, position_bucket=bucket)
+                    except Exception as exc:
+                        logger.debug("Queue-position update failed: %s", _safe_err(exc))
         except Exception as e:
             logger.warning(f"Could not update queue positions: {e}")
 
     async def _notify_queue_position(
-        self, job: ExportRequest | str, position: int, total: int
+        self, job: ExportRequest | str, position: int, total: int,
+        position_bucket: Optional[str] = None,
     ) -> None:
         if not self.control_redis or not self.java_client:
             return
@@ -2097,13 +2125,35 @@ class ExportWorker:
                 return
             if self.queue_consumer and (await self.queue_consumer.is_job_cancelled(task_id)) is True:
                 return
-            await self.java_client.update_queue_position(
-                user_chat_id, msg_id, position, total,
-                task_id=job.task_id,
-                bot_user_id=job.user_id,
-                cancel_button_text=job.cancel_button_text,
-                **({"language": job.language} if job.language else {}),
-            )
+            task_id = job.task_id
+            now = time.monotonic()
+            async with self._queue_position_dispatch_lock:
+                last = self._queue_position_last_update.get(task_id)
+                if last is not None and now - last < self._QUEUE_POSITION_MIN_TASK_INTERVAL_SECONDS:
+                    return
+                if position_bucket is not None and self._queue_position_last_bucket.get(task_id) == position_bucket:
+                    return
+                wait = self._queue_position_next_allowed_at - now
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                now = time.monotonic()
+                self._queue_position_next_allowed_at = now + self._QUEUE_POSITION_MIN_REQUEST_INTERVAL_SECONDS
+                self._queue_position_last_update[task_id] = now
+                self._queue_position_last_update.move_to_end(task_id)
+                if position_bucket is not None:
+                    self._queue_position_last_bucket[task_id] = position_bucket
+                    self._queue_position_last_bucket.move_to_end(task_id)
+                while len(self._queue_position_last_update) > self._QUEUE_POSITION_MAX_TRACKED_TASKS:
+                    oldest, _ = self._queue_position_last_update.popitem(last=False)
+                    self._queue_position_last_bucket.pop(oldest, None)
+                await self.java_client.update_queue_position(
+                    user_chat_id, msg_id, position, total,
+                    task_id=job.task_id,
+                    bot_user_id=job.user_id,
+                    cancel_button_text=job.cancel_button_text,
+                    position_bucket=position_bucket,
+                    **({"language": job.language} if job.language else {}),
+                )
         else:
             # Keep the helper convenient for existing callers that only have a task id.
             await self.java_client.update_queue_position(user_chat_id, msg_id, position, total)
@@ -2236,8 +2286,9 @@ class ExportWorker:
                     if job:
                         idle_delay = 0.25
                         if queue_update and not queue_update.done():
-                            queue_update.cancel()
-                        queue_update = asyncio.create_task(self._update_all_queue_positions(job))
+                            self._queue_position_latest_job = job
+                        else:
+                            queue_update = asyncio.create_task(self._update_all_queue_positions(job))
                         await self._process_job_with_deadline(job)
                     else:
                         if self.message_cache and time.monotonic() >= self._next_idle_cache_reclaim:

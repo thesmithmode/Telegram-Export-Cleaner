@@ -43,6 +43,23 @@ class BotExportStatusNotifierTest {
     }
 
     @Test
+    void queueBucketDoesNotRenderSampledRankAsAnExactPosition() {
+        var producer = mock(ExportJobProducer.class);
+        var messenger = mock(BotMessenger.class);
+        runTaskMessageActions(messenger);
+        var users = mock(BotUserUpserter.class);
+        when(producer.isQueueProgressAllowed(42L, "fixture", 42L, 7)).thenReturn(true);
+        when(users.resolveLanguage(42L)).thenReturn(BotLanguage.EN);
+        var notifier = new BotExportStatusNotifier(producer, messenger, new BotI18n(messageSource()), users);
+
+        notifier.updateQueuePosition("fixture", 42L, 42L, 7, 6, 100, "Cancel", "6-10");
+
+        verify(messenger).editMessage(org.mockito.ArgumentMatchers.eq(42L), org.mockito.ArgumentMatchers.eq(7),
+                org.mockito.ArgumentMatchers.eq("🕐 You are around positions 6-10 in the queue. Please wait…"),
+                org.mockito.ArgumentMatchers.any());
+    }
+
+    @Test
     void cancellationEditsTaskMessageOnlyAfterTerminalEvent() {
         ExportJobProducer producer = mock(ExportJobProducer.class);
         BotMessenger messenger = mock(BotMessenger.class);

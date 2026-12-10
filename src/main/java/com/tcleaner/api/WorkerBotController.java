@@ -4,6 +4,7 @@ import com.tcleaner.bot.BotExportStatusNotifier;
 import jakarta.validation.constraints.Positive;
 import jakarta.validation.constraints.PositiveOrZero;
 import jakarta.validation.constraints.Size;
+import jakarta.validation.constraints.Pattern;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.http.ResponseEntity;
 import org.springframework.validation.annotation.Validated;
@@ -34,7 +35,9 @@ public class WorkerBotController {
             @RequestParam("messageId") @Positive int messageId,
             @RequestParam("position") @PositiveOrZero int position,
             @RequestParam("total") @PositiveOrZero int total,
-            @RequestParam(value = "cancelButtonText", required = false) @Size(max = 128) String cancelButtonText
+            @RequestParam(value = "cancelButtonText", required = false) @Size(max = 128) String cancelButtonText,
+            @RequestParam(value = "positionBucket", required = false)
+            @Pattern(regexp = "1|2-5|6-10|11-20|21-50|51\\+") String positionBucket
     ) {
         BotExportStatusNotifier notifier = notifierProvider.getIfAvailable();
         if (notifier == null) {
@@ -42,7 +45,7 @@ public class WorkerBotController {
                     "Telegram bot status updates are unavailable");
         }
         notifier.updateQueuePosition(taskId, userId, chatId, messageId,
-                position, total, cancelButtonText);
+                position, total, cancelButtonText, positionBucket);
         return ResponseEntity.noContent().build();
     }
 }
