@@ -2788,6 +2788,61 @@ async def test_send_document_retries_only_explicit_short_telegram_rate_limit(ret
 
 
 @pytest.mark.asyncio
+async def test_first_known_progress_waits_for_one_busy_chat_slot_on_original_message():
+    client, settings_patch = _make_client()
+    client.bot_rate_redis = AsyncMock()
+    client.bot_rate_redis.eval.side_effect = [0, 80, 0]
+    client._http_client.post.return_value = MagicMock(status_code=200)
+    try:
+        tracker = ProgressTracker(client, 42, "fixture", progress_message_id=5, language="en")
+        await tracker.start()
+        await tracker.set_total(558)
+        assert client.bot_rate_redis.eval.await_count == 3
+        assert all(call.args[-1] == "background" for call in client.bot_rate_redis.eval.await_args_list)
+        posts = client._http_client.post.await_args_list
+        assert len(posts) == 2
+        assert all(call.args[0].endswith("/editMessageText") for call in posts)
+        assert posts[-1].kwargs["data"]["message_id"] == 5
+        assert "0%" in posts[-1].kwargs["data"]["text"]
+    finally:
+        settings_patch.stop()
+
+
+@pytest.mark.asyncio
+async def test_fast_cached_export_replaces_initial_zero_with_final_bar_before_file():
+    client, settings_patch = _make_client()
+    client.bot_rate_redis = AsyncMock()
+    client.bot_rate_redis.eval.side_effect = [0, 75, 0]
+    client._http_client.post.return_value = MagicMock(status_code=200)
+    try:
+        tracker = ProgressTracker(client, 42, "fixture", progress_message_id=5, language="en")
+        await tracker.start(total=558)
+        await tracker.finalize(558)
+        assert client.bot_rate_redis.eval.await_count == 3
+        posts = client._http_client.post.await_args_list
+        assert [p.kwargs["data"]["message_id"] for p in posts] == [5, 5]
+        assert "100%" in posts[-1].kwargs["data"]["text"]
+    finally:
+        settings_patch.stop()
+
+
+@pytest.mark.asyncio
+async def test_cancel_while_waiting_for_first_progress_bar_never_edits_task_message():
+    client, settings_patch = _make_client()
+    client.bot_rate_redis = AsyncMock()
+    client.bot_rate_redis.eval.side_effect = [80, 0]
+    cancelled = AsyncMock(side_effect=[False, True])
+    try:
+        tracker = ProgressTracker(client, 42, "fixture", progress_message_id=5, cancelled_fn=cancelled)
+        await tracker.start(total=558)
+        assert tracker.message_id == 5
+        assert cancelled.await_count == 2
+        client._http_client.post.assert_not_awaited()
+    finally:
+        settings_patch.stop()
+
+
+@pytest.mark.asyncio
 async def test_progress_start_preserves_existing_message_when_edit_fails():
     client = MagicMock()
     client.send_progress_update = AsyncMock(return_value=None)

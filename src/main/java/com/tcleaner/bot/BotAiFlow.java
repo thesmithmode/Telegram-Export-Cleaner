@@ -65,6 +65,7 @@ public class BotAiFlow {
         String recoveryId;
         String setupReturn;
         List<AiVault.Profile> choices;
+        int screenId;
         int replyPromptId;
         String expectedRevision;
         int probeRevision;
@@ -235,15 +236,24 @@ public class BotAiFlow {
         try {
             String[] args = data.split(":", -1);
             String action = args[1];
+            // Never edit the export document that owns a recap button, or a ForceReply prompt.
+            int screenId = message.hasText() && message.getMessageId() != null ? message.getMessageId() : 0;
             switch (action) {
-                case "keys" -> showKeys(owner);
+                case "keys" -> {
+                    Flow flow = flows.get(owner);
+                    if (flow != null && flow.exportId == null && flow.screenId == screenId) {
+                        clear(owner);
+                    }
+                    showKeys(owner, screenId, null);
+                }
                 case "large" -> say(owner, "too_large");
-                case "add" -> chooseProvider(owner);
+                case "add" -> chooseProvider(owner, screenId);
                 case "cancelkey" -> {
                     Flow flow = flows.get(owner);
-                    if (flow != null && flow.exportId == null && flow.nonce.equals(args[2])) {
+                    if (flow != null && flow.exportId == null && flow.nonce.equals(args[2])
+                            && flow.screenId == screenId) {
                         clear(owner);
-                        say(owner, "cancelled");
+                        finishKeyScreen(owner, flow, "cancelled");
                     } else {
                         say(owner, "expired");
                     }
@@ -263,19 +273,24 @@ public class BotAiFlow {
                 case "export" -> openExport(owner, validatedId(args[2]));
                 case "offer" -> requestSnapshot(owner, validatedId(args[2]), message);
                 case "replace" -> {
-                    beginKey(owner, args[2], validatedId(args[3]));
+                    beginKey(owner, args[2], validatedId(args[3]), screenId);
                 }
                 case "configure" -> {
-                    configureSaved(owner, args[2], validatedId(args[3]));
+                    configureSaved(owner, args[2], validatedId(args[3]), screenId);
                 }
-                case "default" -> setDefault(owner, args[2], validatedId(args[3]));
-                case "remove" -> removeKey(owner, args[2], validatedId(args[3]));
+                case "default" -> setDefault(owner, args[2], validatedId(args[3]), screenId);
+                case "remove" -> removeKey(owner, args[2], validatedId(args[3]), screenId);
                 default -> {
                     Flow flow = flows.get(owner);
-                    if (flow == null || flow.cancelled || flow.expired(now.get()) || !flow.nonce.equals(args[2])) {
+                    if (flow == null || flow.cancelled || flow.expired(now.get()) || !flow.nonce.equals(args[2])
+                            || (flow.screenId > 0 && flow.screenId != screenId)) {
                         say(owner, "expired");
                     } else {
                         String arg = args.length == 4 ? args[3] : "";
+                        if (flow.step == ACTION_STAGES.get(action) && flow.exportId != null
+                                && RECAP_SCREEN_ACTIONS.contains(action)) {
+                            flow.screenId = screenId;
+                        }
                         handleAction(owner, flow, action, arg, admission);
                     }
                 }
@@ -293,14 +308,15 @@ public class BotAiFlow {
         return id;
     }
 
-    private void removeKey(long owner, String provider, String revision) {
+    private void removeKey(long owner, String provider, String revision, int screenId) {
+        String result;
         if (vault.delete(owner, provider, revision)) {
             clear(owner);
-            say(owner, "deleted");
+            result = "deleted";
         } else {
-            say(owner, "expired");
+            result = "expired";
         }
-        showKeys(owner);
+        showKeysResult(owner, screenId, result);
     }
 
     public boolean message(Message message) {
@@ -381,31 +397,39 @@ public class BotAiFlow {
         return true;
     }
 
-    private void chooseProvider(long owner) {
+    private void chooseProvider(long owner, int screenId) {
         Flow source = flows.get(owner);
         Flow flow = new Flow(Step.PROVIDER, now.get());
+        flow.screenId = screenId;
         if (source != null && source.exportId != null && source.credential == null && isCurrent(owner, source)) {
             flow.setupReturn = source.recoveryId == null ? "ai:export:" + source.exportId
                     : "ai:otherkey:" + source.recoveryId;
         }
         replace(owner, flow);
-        var rows = providers.adapters().stream().filter(p -> AiProviders.supportsRecap(p.id()))
-                .map(p -> row(p.label(), action(flow, "issuer", p.id()))).toList();
-        send(owner, label(owner, "issuer"), rows);
+        List<InlineKeyboardRow> rows = new ArrayList<>(providers.adapters().stream()
+                .filter(p -> AiProviders.supportsRecap(p.id()))
+                .map(p -> row(p.label(), action(flow, "issuer", p.id()))).toList());
+        rows.add(row(backLabel(owner), "ai:cancelkey:" + flow.nonce));
+        screen(owner, screenId, label(owner, "issuer"), rows);
     }
 
-    private void beginKey(long owner, String provider) {
+    private void beginKey(long owner, Flow flow, String provider) {
         String expectedRevision = vault.credentials(owner).stream()
                 .filter(key -> key.provider().equals(provider)).map(AiVault.Credential::revision)
                 .findFirst().orElse(null);
-        beginKey(owner, provider, expectedRevision);
+        beginKey(owner, provider, expectedRevision, flow.screenId);
     }
 
-    private void beginKey(long owner, String provider, String expectedRevision) {
+    private void beginKey(long owner, String provider, String expectedRevision, int screenId) {
+        beginKey(owner, provider, expectedRevision, screenId, null);
+    }
+
+    private void beginKey(long owner, String provider, String expectedRevision, int screenId, String notice) {
         if (!AiProviders.supportsRecap(provider)) {
             throw new AiVault.Unavailable();
         }
         Flow flow = new Flow(Step.KEY, now.get());
+        flow.screenId = screenId;
         flow.provider = provider;
         flow.expectedRevision = expectedRevision;
         Flow previous = flows.get(owner);
@@ -416,14 +440,15 @@ public class BotAiFlow {
         flow.replyPromptId = messenger.askSensitiveReply(owner, label(owner, "send_key"));
         if (flow.replyPromptId <= 0) {
             clear(owner);
-            say(owner, "unavailable");
+            finishKeyScreen(owner, flow, "unavailable");
         } else {
-            send(owner, label(owner, "key_prompt_controls"),
-                    List.of(row(label(owner, "cancel_action"), "ai:cancelkey:" + flow.nonce)));
+            String controls = label(owner, "key_prompt_controls");
+            screen(owner, screenId, notice == null ? controls : label(owner, notice) + "\n\n" + controls,
+                    keyCancelRows(owner, flow));
         }
     }
 
-    private void showKeys(long owner) {
+    private void showKeys(long owner, int screenId, String notice) {
         List<InlineKeyboardRow> rows = new ArrayList<>();
         rows.add(row(label(owner, "add"), "ai:add"));
         var active = vault.activeProfile(owner);
@@ -451,10 +476,12 @@ public class BotAiFlow {
                         "ai:remove:" + key.provider() + ":" + key.revision()));
             }
         }
-        send(owner, label(owner, "keys_title"), rows);
+        rows.add(row(backLabel(owner), ExportBot.CB_SETTINGS_OPEN));
+        screen(owner, screenId, notice == null ? label(owner, "keys_title")
+                : label(owner, notice) + "\n\n" + label(owner, "keys_title"), rows);
     }
 
-    private void configureSaved(long owner, String provider, String revision) {
+    private void configureSaved(long owner, String provider, String revision, int screenId) {
         if (!AiProviders.supportsRecap(provider)) {
             throw new AiVault.Unavailable();
         }
@@ -462,6 +489,7 @@ public class BotAiFlow {
                 .filter(c -> c.provider().equals(provider) && c.revision().equals(revision))
                 .findFirst().orElseThrow(AiVault.Unavailable::new);
         Flow flow = new Flow(Step.KEY, now.get());
+        flow.screenId = screenId;
         flow.provider = provider;
         flow.expectedRevision = revision;
         flow.credential = key;
@@ -469,19 +497,14 @@ public class BotAiFlow {
         verify(owner, flow, provider, vault.openKey(owner, key));
     }
 
-    private void setDefault(long owner, String provider, String revision) {
-        if (vault.setDefault(owner, provider, validatedId(revision))) {
-            say(owner, "default_saved");
-        } else {
-            say(owner, "expired");
-        }
-        showKeys(owner);
+    private void setDefault(long owner, String provider, String revision, int screenId) {
+        showKeysResult(owner, screenId, vault.setDefault(owner, provider, validatedId(revision))
+                ? "default_saved" : "expired");
     }
 
     private void receiveKey(long owner, Flow flow, String value) {
         if (!AiProviders.accepts(flow.provider, value)) {
-            say(owner, "invalid_key");
-            beginKey(owner, flow.provider, flow.expectedRevision);
+            restartKeyInput(owner, flow, "invalid_key");
             return;
         }
         verify(owner, flow, flow.provider, value.getBytes(StandardCharsets.US_ASCII));
@@ -504,7 +527,7 @@ public class BotAiFlow {
         flow.pendingKey = sealed.clone();
         try {
             keyChecks.execute(() -> loadModels(owner, flow, provider, sealed));
-            say(owner, "checking");
+            keyStatus(owner, flow, "checking");
         } catch (RejectedExecutionException ex) {
             Arrays.fill(sealed, (byte) 0);
             showCatalogRetry(owner, flow, "busy");
@@ -554,7 +577,7 @@ public class BotAiFlow {
                     }
                     if (models.isEmpty()) {
                         clear(owner);
-                        say(owner, "no_models");
+                        finishKeyScreen(owner, flow, "no_models");
                     } else {
                         flow.availableModels = models;
                         showModels(owner, flow, 0);
@@ -581,15 +604,11 @@ public class BotAiFlow {
     private void saveVerified(long owner, Flow flow, String provider, byte[] key) {
         if (!vault.saveConnection(owner, provider, flow.expectedRevision, key, flow.model)) {
             clear(owner);
-            say(owner, "expired");
+            finishKeyScreen(owner, flow, "expired");
             return;
         }
         clear(owner);
-        if (flow.setupReturn == null) {
-            say(owner, "saved");
-        } else {
-            send(owner, label(owner, "saved"), List.of(row(label(owner, "recap_followup"), flow.setupReturn)));
-        }
+        finishKeyScreen(owner, flow, "saved");
     }
 
     private void offerProbe(long owner, Flow flow, AiProviders.Model model) {
@@ -599,7 +618,7 @@ public class BotAiFlow {
         String price = model.inputPrice() == null || model.outputPrice() == null
                 ? label(owner, "unknown_price")
                 : label(owner, "probe_rates", model.inputPrice().toPlainString(), model.outputPrice().toPlainString());
-        send(owner, label(owner, "probe_prompt", provider.label(), model.id(), price),
+        screen(owner, flow.screenId, label(owner, "probe_prompt", provider.label(), model.id(), price),
                 List.of(row(label(owner, "probe"), action(flow, "probe", Integer.toString(++flow.probeRevision))),
                         row(label(owner, "models"), action(flow, "backmodels", ""))));
     }
@@ -608,7 +627,7 @@ public class BotAiFlow {
         try {
             keyChecks.execute(() -> probeAndSave(owner, flow));
             flow.step = Step.VERIFY;
-            say(owner, "checking");
+            keyStatus(owner, flow, "checking");
         } catch (RejectedExecutionException ex) {
             showProbeRetry(owner, flow, "busy");
         }
@@ -683,8 +702,7 @@ public class BotAiFlow {
         try {
             if (isCurrent(owner, flow)) {
                 if ("error_auth".equals(key)) {
-                    say(owner, key);
-                    beginKey(owner, flow.provider, flow.expectedRevision);
+                    restartKeyInput(owner, flow, key);
                 } else {
                     showCatalogRetry(owner, flow, key);
                 }
@@ -699,8 +717,7 @@ public class BotAiFlow {
         try {
             if (isCurrent(owner, flow)) {
                 if (authorizationFailure) {
-                    say(owner, key);
-                    beginKey(owner, flow.provider, flow.expectedRevision);
+                    restartKeyInput(owner, flow, key);
                 } else {
                     showProbeRetry(owner, flow, key);
                 }
@@ -712,14 +729,14 @@ public class BotAiFlow {
 
     private void showCatalogRetry(long owner, Flow flow, String messageKey) {
         flow.step = Step.CATALOG_RETRY;
-        send(owner, label(owner, messageKey), List.of(
+        screen(owner, flow.screenId, label(owner, messageKey), List.of(
                 row(label(owner, "retry"), action(flow, "retrymodels", "")),
                 row(label(owner, "cancel_action"), "ai:cancelkey:" + flow.nonce)));
     }
 
     private void showProbeRetry(long owner, Flow flow, String messageKey) {
         flow.step = Step.PROBE;
-        send(owner, label(owner, messageKey), List.of(
+        screen(owner, flow.screenId, label(owner, messageKey), List.of(
                 row(label(owner, "retry"), action(flow, "retryprobe", Integer.toString(flow.probeRevision))),
                 row(label(owner, "models"), action(flow, "backmodels", ""))));
     }
@@ -727,14 +744,14 @@ public class BotAiFlow {
     private void retryModels(long owner, Flow flow) {
         if (flow.pendingKey == null) {
             clear(owner);
-            say(owner, "expired");
+            finishKeyScreen(owner, flow, "expired");
             return;
         }
         flow.step = Step.VERIFY;
         byte[] sealed = flow.pendingKey.clone();
         try {
             keyChecks.execute(() -> loadModels(owner, flow, flow.provider, sealed));
-            say(owner, "checking");
+            keyStatus(owner, flow, "checking");
         } catch (RejectedExecutionException ex) {
             Arrays.fill(sealed, (byte) 0);
             showCatalogRetry(owner, flow, "busy");
@@ -746,7 +763,7 @@ public class BotAiFlow {
         try {
             if (isCurrent(owner, flow)) {
                 clear(owner);
-                say(owner, "catalog_forbidden");
+                finishKeyScreen(owner, flow, "catalog_forbidden");
             }
         } finally {
             unlockOwner(owner, lock);
@@ -882,8 +899,11 @@ public class BotAiFlow {
             Map.entry("pickprofile", Step.RECAP_PROFILE), Map.entry("resume", Step.RECAP_CHOICE),
             Map.entry("probe", Step.PROBE), Map.entry("oncemodels", Step.RECAP_CHOICE),
             Map.entry("oncepage", Step.RECAP_MODEL), Map.entry("oncemodel", Step.RECAP_MODEL),
+            Map.entry("recapback", Step.RECAP_MODEL), Map.entry("profileback", Step.RECAP_PROFILE),
             Map.entry("retrymodels", Step.CATALOG_RETRY), Map.entry("retryprobe", Step.PROBE));
     private static final int MODEL_PAGE_SIZE = 8;
+    private static final java.util.Set<String> RECAP_SCREEN_ACTIONS = java.util.Set.of(
+            "pickrecap", "pickprofile", "oncemodels", "oncepage", "oncemodel", "recapback", "profileback");
 
     private void handleAction(long owner, Flow flow, String action, String argument, BotWorkAdmission admission) {
         if (flow.step != ACTION_STAGES.get(action)) {
@@ -891,7 +911,7 @@ public class BotAiFlow {
             return;
         }
         switch (action) {
-            case "issuer" -> beginKey(owner, argument);
+            case "issuer" -> beginKey(owner, flow, argument);
             case "page" -> showModels(owner, flow, Integer.parseInt(argument));
             case "model" -> offerProbe(owner, flow, flow.availableModels.get(Integer.parseInt(argument)));
             case "backmodels" -> showModels(owner, flow, 0);
@@ -908,6 +928,7 @@ public class BotAiFlow {
             case "resume" -> startRecap(owner, flow, flow.instruction, admission);
             case "oncemodels" -> loadOneOffModels(owner, flow);
             case "oncepage" -> showOneOffModels(owner, flow, Integer.parseInt(argument));
+            case "recapback", "profileback" -> showRecapChoice(owner, flow);
             case "oncemodel" -> {
                 flow.model = flow.availableModels.get(Integer.parseInt(argument));
                 showRecapChoice(owner, flow);
@@ -932,6 +953,10 @@ public class BotAiFlow {
     }
 
     private void showRecapChoice(long owner, Flow flow) {
+        showRecapChoice(owner, flow, null);
+    }
+
+    private void showRecapChoice(long owner, Flow flow, String notice) {
         flow.step = Step.RECAP_CHOICE;
         List<InlineKeyboardRow> rows = new ArrayList<>();
         if (flow.instruction == null) {
@@ -941,7 +966,15 @@ public class BotAiFlow {
             rows.add(row(label(owner, "retry"), action(flow, "resume", "")));
         }
         rows.add(row(label(owner, "models"), action(flow, "oncemodels", "")));
-        send(owner, recapDisclosure(owner, flow), rows);
+        String text = recapDisclosure(owner, flow);
+        if (notice != null) {
+            if (flow.screenId > 0) {
+                text = label(owner, notice) + "\n\n" + text;
+            } else {
+                say(owner, notice);
+            }
+        }
+        screen(owner, flow.screenId, text, rows);
     }
 
     private void loadOneOffModels(long owner, Flow flow) {
@@ -990,8 +1023,7 @@ public class BotAiFlow {
                 try {
                     if (isCurrent(owner, flow)) {
                         if (models.isEmpty()) {
-                            say(owner, error);
-                            showRecapChoice(owner, flow);
+                            showRecapChoice(owner, flow, error);
                         } else {
                             flow.availableModels = models;
                             showOneOffModels(owner, flow, 0);
@@ -1001,10 +1033,13 @@ public class BotAiFlow {
                     unlockOwner(owner, lock);
                 }
             });
-            say(owner, "checking");
+            if (flow.screenId > 0) {
+                screen(owner, flow.screenId, label(owner, "checking"), List.of());
+            } else {
+                say(owner, "checking");
+            }
         } catch (RejectedExecutionException ex) {
-            say(owner, "busy");
-            showRecapChoice(owner, flow);
+            showRecapChoice(owner, flow, "busy");
         }
     }
 
@@ -1034,7 +1069,12 @@ public class BotAiFlow {
         if (page + 1 < pages) {
             rows.add(row(label(owner, "next"), action(flow, pageAction, Integer.toString(page + 1))));
         }
-        send(owner, label(owner, "models"), rows);
+        if (flow.exportId == null) {
+            rows.add(row(label(owner, "cancel_action"), "ai:cancelkey:" + flow.nonce));
+        } else if (flow.screenId > 0) {
+            rows.add(row(backLabel(owner), action(flow, "recapback", "")));
+        }
+        screen(owner, flow.screenId, label(owner, "models"), rows);
     }
 
     private String recapDisclosure(long owner, Flow flow) {
@@ -1060,7 +1100,7 @@ public class BotAiFlow {
     private void pickRecapProfile(long owner, Flow flow) {
         flow.choices = availableProfiles(owner);
         if (flow.choices.isEmpty()) {
-            send(owner, label(owner, "reconfigure"),
+            screen(owner, flow.screenId, label(owner, "reconfigure"),
                     List.of(row(label(owner, "add"), "ai:add"),
                             row(label(owner, "analyze"), flow.recoveryId == null
                                     ? "ai:export:" + flow.exportId : "ai:otherkey:" + flow.recoveryId)));
@@ -1073,7 +1113,10 @@ public class BotAiFlow {
             String title = providers.get(profile.credential().provider()).label() + " · " + profile.modelId();
             rows.add(row(telegramButtonLabel(title), action(flow, "pickprofile", Integer.toString(i))));
         }
-        send(owner, label(owner, "other_connection"), rows);
+        if (flow.screenId > 0 && flow.credential != null) {
+            rows.add(row(backLabel(owner), action(flow, "profileback", "")));
+        }
+        screen(owner, flow.screenId, label(owner, "other_connection"), rows);
     }
 
     private void recover(long owner, String rawId, String action, BotWorkAdmission admission) {
@@ -1544,6 +1587,58 @@ public class BotAiFlow {
 
     private String label(long owner, String key, Object... args) {
         return i18n.msg(language(owner), "bot.ai." + key, args);
+    }
+
+    private String backLabel(long owner) {
+        return i18n.msg(language(owner), "bot.button.back");
+    }
+
+    private List<InlineKeyboardRow> keyCancelRows(long owner, Flow flow) {
+        return List.of(row(label(owner, "cancel_action"), "ai:cancelkey:" + flow.nonce));
+    }
+
+    private void keyStatus(long owner, Flow flow, String status) {
+        if (flow.screenId > 0) {
+            screen(owner, flow.screenId, label(owner, status), keyCancelRows(owner, flow));
+        } else {
+            say(owner, status);
+        }
+    }
+
+    private void restartKeyInput(long owner, Flow flow, String error) {
+        if (flow.screenId <= 0) {
+            say(owner, error);
+            error = null;
+        }
+        beginKey(owner, flow.provider, flow.expectedRevision, flow.screenId, error);
+    }
+
+    private void showKeysResult(long owner, int screenId, String result) {
+        if (screenId <= 0) {
+            say(owner, result);
+            result = null;
+        }
+        showKeys(owner, screenId, result);
+    }
+
+    private void finishKeyScreen(long owner, Flow flow, String result) {
+        if (flow.setupReturn != null) {
+            screen(owner, flow.screenId, label(owner, result), List.of(
+                    row(label(owner, "recap_followup"), flow.setupReturn),
+                    row(backLabel(owner), "ai:keys")));
+        } else if (flow.screenId > 0) {
+            showKeys(owner, flow.screenId, result);
+        } else {
+            say(owner, result);
+        }
+    }
+
+    private void screen(long owner, int messageId, String message, List<InlineKeyboardRow> rows) {
+        if (messageId > 0) {
+            messenger.editMessage(owner, messageId, message, InlineKeyboardMarkup.builder().keyboard(rows).build());
+        } else {
+            send(owner, message, rows);
+        }
     }
 
     private void send(long owner, String message, List<InlineKeyboardRow> rows) {
