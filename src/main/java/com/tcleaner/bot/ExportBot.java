@@ -309,9 +309,12 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
 
     private CancelDecision decideCancellation(long owner, PendingUpdates pending, long position,
                                                boolean hasConfirmation) {
-        if (securityGate.isBlocked(owner)
-                || (!hasConfirmation && (aiFlow == null || !aiFlow.canCancel(owner))
-                        && securityGate.isFlooded(owner))) {
+        if (securityGate.isBlocked(owner)) {
+            maybeNotifyBlacklistOutage(owner);
+            return null;
+        }
+        if (!hasConfirmation && (aiFlow == null || !aiFlow.canCancel(owner))
+                && securityGate.isFlooded(owner)) {
             return null;
         }
         synchronized (pending) {
@@ -438,7 +441,12 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
 
     private void processOrdinaryUpdate(Update update, long userId, BotWorkAdmission admission) {
         try {
-            if (userId > 0 && (securityGate.isBlocked(userId) || isRateLimited(update, userId))) {
+            boolean blocked = userId > 0 && securityGate.isBlocked(userId);
+            if (blocked || (userId > 0 && isRateLimited(update, userId))) {
+                if (blocked && ((update.hasMessage() && isOwnersPrivateChat(update.getMessage(), userId))
+                        || (update.hasCallbackQuery() && isPrivateChatCallback(update.getCallbackQuery())))) {
+                    maybeNotifyBlacklistOutage(userId);
+                }
                 if (update.hasCallbackQuery()) {
                     messenger.answerCallback(update.getCallbackQuery().getId());
                 }
@@ -447,6 +455,12 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
             processUpdate(update, admission);
         } catch (Exception ex) {
             recordConsumeError();
+        }
+    }
+
+    private void maybeNotifyBlacklistOutage(long owner) {
+        if (securityGate.claimBlacklistUnavailableNotice()) {
+            cancelNotices.execute(() -> commandHandler.notifyExportServiceUnavailable(owner));
         }
     }
 
