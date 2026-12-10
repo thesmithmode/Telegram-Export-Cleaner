@@ -10,6 +10,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.stereotype.Service;
 import org.springframework.dao.DataAccessException;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -70,14 +71,11 @@ public class BotMessenger {
             .followRedirects(false).followSslRedirects(false).callTimeout(Duration.ofSeconds(30)).build();
 
     private static final String BOT_API_GLOBAL = "{tec-bot-api}:global";
-    private static final DefaultRedisScript<Long> BOT_API_SLOT = new DefaultRedisScript<>("""
-            local delay = redis.call('PTTL', KEYS[1])
-            if #KEYS == 2 then delay = math.max(delay, redis.call('PTTL', KEYS[2])) end
-            if delay > 0 then return delay end
-            redis.call('PSETEX', KEYS[1], 40, '1')
-            if #KEYS == 2 then redis.call('PSETEX', KEYS[2], 1000, '1') end
-            return 0
-            """, Long.class);
+    private static final DefaultRedisScript<Long> BOT_API_SLOT = new DefaultRedisScript<>();
+    static {
+        BOT_API_SLOT.setLocation(new ClassPathResource("redis/bot-api-slot.lua"));
+        BOT_API_SLOT.setResultType(Long.class);
+    }
 
     private final TelegramClient telegramClient;
     private final OkHttpClient fileHttp;

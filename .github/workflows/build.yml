@@ -92,6 +92,7 @@ jobs:
         with:
           context: ./export-worker
           file: export-worker/Dockerfile
+          build-contexts: redis-scripts=./src/main/resources/redis
           push: true
           tags: ${{ steps.python_meta.outputs.tags }}
           labels: ${{ steps.python_meta.outputs.labels }}
