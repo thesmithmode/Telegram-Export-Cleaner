@@ -1,9 +1,13 @@
 name: OpenRouter Live Smoke
 
 on:
-  schedule:
-    - cron: '30 6 * * 1'
   workflow_dispatch:
+    inputs:
+      run_live:
+        description: Send exactly one synthetic request to openrouter/free
+        type: boolean
+        required: true
+        default: false
 
 permissions:
   contents: read
@@ -15,7 +19,7 @@ concurrency:
 jobs:
   smoke:
     name: OpenRouter Free Model Smoke
-    if: github.repository == 'thesmithmode/Telegram-Export-Cleaner' && github.ref == 'refs/heads/main'
+    if: github.repository == 'thesmithmode/Telegram-Export-Cleaner' && github.ref == 'refs/heads/main' && inputs.run_live == true
     runs-on: ubuntu-latest
     timeout-minutes: 7
     steps:

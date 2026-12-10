@@ -366,6 +366,18 @@ public class BotMessenger {
         return sent != null ? sent.getMessageId() : 0;
     }
 
+    /** Returns the existing status card ID so recap progress can edit it in place. */
+    public int sendAiStatusGetId(long chatId, String text, InlineKeyboardMarkup keyboard) {
+        try {
+            Message sent = executeWithRateLimitRetry(buildMessage(chatId, text).disableWebPagePreview(true)
+                    .replyMarkup(keyboard).build());
+            return sent == null ? 0 : sent.getMessageId();
+        } catch (TelegramApiException | RuntimeException ex) {
+            log.warn("Could not send an AI status card");
+            return 0;
+        }
+    }
+
     public void editMessage(long chatId, int messageId, String text, InlineKeyboardMarkup keyboard) {
         tryEditMessage(chatId, messageId, text, keyboard);
     }
