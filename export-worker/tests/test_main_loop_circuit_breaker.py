@@ -195,3 +195,79 @@ async def test_running_job_heartbeat_only_renews_its_own_reservation():
     assert (keys, key, task, ttl) == (1, "active_export:42", "running", 3600)
     assert "redis.call('GET', KEYS[1]) == ARGV[1]" in script
     assert "redis.call('EXPIRE', KEYS[1], ARGV[2])" in script
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", [False, True])
+async def test_worker_liveness_tracks_session_state(tmp_path, monkeypatch, invalid):
+    worker = ExportWorker()
+    worker.running = True
+    worker.session_invalid = invalid
+    worker.control_redis = AsyncMock()
+    heartbeat = tmp_path / "heartbeat"
+    heartbeat.touch()
+    monkeypatch.setattr(worker, "_LIVENESS_FILE", heartbeat)
+
+    async def stop(_):
+        worker.running = False
+
+    with patch("main.asyncio.sleep", new=stop):
+        await worker._publish_liveness()
+
+    assert heartbeat.exists() is not invalid
+    if invalid:
+        worker.control_redis.set.assert_awaited_once_with("worker:session_invalid", "1", ex=60)
+    else:
+        worker.control_redis.set.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_queued_lease_renewal_survives_redis_disconnect(caplog):
+    worker = ExportWorker()
+    worker.running = True
+    worker.queue_consumer = AsyncMock()
+    worker.queue_consumer.renew_waiting_export_leases.side_effect = TimeoutError("test outage")
+
+    async def stop(_):
+        worker.running = False
+
+    with patch("main.asyncio.sleep", new=stop):
+        await worker._renew_waiting_leases()
+
+    worker.queue_consumer.renew_waiting_export_leases.assert_awaited_once()
+    assert "Could not renew queued export leases" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_short_upstream_timeout_is_not_reported_as_job_deadline():
+    from types import SimpleNamespace
+
+    worker = ExportWorker()
+    worker.process_job = AsyncMock(side_effect=TimeoutError("upstream"))
+    worker._handle_unexpected_error = AsyncMock()
+
+    with pytest.raises(TimeoutError, match="upstream"):
+        await worker._process_job_with_deadline(SimpleNamespace(task_id="test"))
+
+    worker._handle_unexpected_error.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_job_deadline_finishes_an_accepted_cancellation(monkeypatch):
+    from types import SimpleNamespace
+
+    worker = ExportWorker()
+    worker.is_cancelled = AsyncMock(return_value=True)
+    worker._finalize_cancelled_job = AsyncMock()
+    worker._handle_unexpected_error = AsyncMock()
+    monkeypatch.setattr(main_module.settings, "JOB_TIMEOUT", 0.01)
+
+    async def await_network(_):
+        await asyncio.Event().wait()
+
+    worker.process_job = await_network
+    job = SimpleNamespace(task_id="already-cancelled")
+    await worker._process_job_with_deadline(job)
+
+    worker._finalize_cancelled_job.assert_awaited_once_with(job)
+    worker._handle_unexpected_error.assert_not_awaited()

@@ -2284,3 +2284,149 @@ class TestPublicExportBoundary:
             ok, info, reason = await client._resolve_numeric_chat_id(self.CHAT_ID)
         assert ok and reason is None
         assert info["username"] == "collectible_name"
+
+
+class TestGlobalCooldownCoverage:
+    @pytest.mark.asyncio
+    async def test_global_cooldown_reads_epoch_milliseconds_from_redis_bytes(self):
+        client = TelegramClient.__new__(TelegramClient)
+        client.redis_client = AsyncMock()
+        client.redis_client.get.side_effect = [b"105000", None]
+        TelegramClient._global_flood_until = 0
+        with (
+            patch("pyrogram_client.time.monotonic", side_effect=[10.0, 20.0]),
+            patch("pyrogram_client.time.time", side_effect=[100.0, 110.0]),
+            patch("pyrogram_client.cancellable_floodwait_sleep", new=AsyncMock()) as sleep,
+        ):
+            await client._wait_for_global_floodwait()
+        sleep.assert_awaited_once_with(5.0)
+        TelegramClient._global_flood_until = 0
+
+    @pytest.mark.asyncio
+    async def test_global_cooldown_redis_read_failure_falls_back_to_local_deadline(self):
+        client = TelegramClient.__new__(TelegramClient)
+        client.redis_client = AsyncMock()
+        client.redis_client.get.side_effect = RuntimeError("redis unavailable")
+        TelegramClient._global_flood_until = 0
+        with patch("pyrogram_client.time.monotonic", return_value=10.0):
+            await client._wait_for_global_floodwait()
+        client.redis_client.get.assert_awaited_once()
+        TelegramClient._global_flood_until = 0
+
+    @pytest.mark.asyncio
+    async def test_record_global_cooldown_survives_redis_publish_failure(self):
+        client = TelegramClient.__new__(TelegramClient)
+        client.redis_client = AsyncMock()
+        client.redis_client.eval.side_effect = RuntimeError("redis unavailable")
+        TelegramClient._global_flood_until = 0
+        with (
+            patch("pyrogram_client.time.monotonic", return_value=10.0),
+            patch("pyrogram_client.time.time", return_value=100.0),
+        ):
+            await client._record_global_floodwait(-5)
+        assert TelegramClient._global_flood_until == 11.0
+        client.redis_client.eval.assert_awaited_once()
+        TelegramClient._global_flood_until = 0
+
+    @pytest.mark.asyncio
+    async def test_invoke_guard_sets_no_autosleep_and_is_idempotent(self):
+        client = TelegramClient.__new__(TelegramClient)
+        client.client = AsyncMock()
+        client.client.invoke.return_value = "ok"
+        original_invoke = client.client.invoke
+        client._invoke_wrapped = False
+        client._wait_for_global_floodwait = AsyncMock()
+        client._install_global_floodwait_guard()
+        wrapped = client.client.invoke
+        client._install_global_floodwait_guard()
+        assert client.client.invoke is wrapped
+        assert await client.client.invoke("request") == "ok"
+        client._wait_for_global_floodwait.assert_awaited_once()
+        original_invoke.assert_awaited_once_with("request", sleep_threshold=-1)
+
+
+class TestCoverageEdges:
+    @pytest.mark.asyncio
+    async def test_rich_page_cache_is_bounded_and_evicts_oldest_entry(self):
+        from collections import OrderedDict
+
+        client = TelegramClient.__new__(TelegramClient)
+        client.client = AsyncMock()
+        client._RICH_PAGE_CACHE_MAX = 1
+        client._rich_page_text_cache = OrderedDict()
+        client.client.invoke.side_effect = [
+            MagicMock(webpage=MagicMock(cached_page=None)),
+            MagicMock(webpage=MagicMock(cached_page=None)),
+            MagicMock(webpage=MagicMock(cached_page=None)),
+        ]
+
+        def message(url):
+            return SimpleNamespace(text=None, caption=None, web_page=SimpleNamespace(url=url))
+
+        await client._get_rich_page_text(message("https://example.test/one"))
+        await client._get_rich_page_text(message("https://example.test/two"))
+        assert list(client._rich_page_text_cache) == ["https://example.test/two"]
+        await client._get_rich_page_text(message("https://example.test/one"))
+        assert client.client.invoke.await_count == 3
+
+    @pytest.mark.asyncio
+    async def test_rich_page_cache_does_not_store_oversized_url_or_render(self):
+        from collections import OrderedDict
+        client = TelegramClient.__new__(TelegramClient)
+        client.client = AsyncMock(return_value=None)
+        client._RICH_PAGE_CACHE_MAX = 10
+        client._rich_page_text_cache = OrderedDict()
+        client.client.invoke.return_value = MagicMock(webpage=MagicMock(cached_page=object()))
+        with patch("pyrogram_client.render_cached_page", return_value="x" * 8193):
+            message = SimpleNamespace(text=None, caption=None,
+                                      web_page=SimpleNamespace(url="https://e.test/a"))
+            assert len(await client._get_rich_page_text(message)) == 8193
+            assert not client._rich_page_text_cache
+        message.web_page.url = "https://e.test/" + "x" * 2049
+        with patch("pyrogram_client.render_cached_page", return_value="small"):
+            assert await client._get_rich_page_text(message) == "small"
+        assert not client._rich_page_text_cache
+
+    @pytest.mark.asyncio
+    async def test_date_bounded_topic_count_falls_back_to_message_length(self):
+        client = TelegramClient.__new__(TelegramClient)
+        client.client = AsyncMock()
+        client.client.resolve_peer.return_value = MagicMock()
+        client.client.invoke.return_value = SimpleNamespace(messages=[1, 2, 3])
+        value = await client.get_topic_messages_count(
+            123, 42, from_date=datetime(2025, 1, 1, tzinfo=timezone.utc)
+        )
+        assert value == 3
+
+    @pytest.mark.asyncio
+    async def test_no_date_topic_count_handles_empty_messages_without_count(self):
+        client = TelegramClient.__new__(TelegramClient)
+        client.client = AsyncMock()
+        client.client.resolve_peer.return_value = MagicMock()
+        client.client.invoke.return_value = SimpleNamespace(messages=[])
+        assert await client.get_topic_messages_count(123, 42) == 0
+
+    @pytest.mark.asyncio
+    async def test_create_client_cleans_up_partially_connected_client(self):
+        import pyrogram_client
+
+        fake = SimpleNamespace(
+            connect=AsyncMock(return_value=False),
+            client=SimpleNamespace(is_connected=True, stop=AsyncMock()),
+        )
+        with patch.object(pyrogram_client, "TelegramClient", return_value=fake):
+            with pytest.raises(RuntimeError, match="Failed to connect"):
+                await pyrogram_client.create_client()
+        fake.client.stop.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_create_client_preserves_connect_error_when_cleanup_fails(self):
+        import pyrogram_client
+
+        fake = SimpleNamespace(
+            connect=AsyncMock(side_effect=RuntimeError("connect failed")),
+            client=SimpleNamespace(is_connected=True, stop=AsyncMock(side_effect=OSError("stop failed"))),
+        )
+        with patch.object(pyrogram_client, "TelegramClient", return_value=fake):
+            with pytest.raises(RuntimeError, match="connect failed"):
+                await pyrogram_client.create_client()

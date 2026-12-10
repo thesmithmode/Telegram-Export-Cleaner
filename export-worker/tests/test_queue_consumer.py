@@ -1032,3 +1032,17 @@ async def test_staging_metadata_write_failure_does_not_drop_the_claim():
     assert result.task_id == "job"
     consumer.redis_client.sadd.assert_awaited_once_with("staging:jobs", "job")
     consumer.redis_client.lrem.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_only_interactive_queues_are_inspected_for_lease_renewal():
+    consumer = QueueConsumer()
+    await consumer.renew_waiting_export_leases()
+
+    consumer.redis_client = AsyncMock()
+    await consumer.renew_waiting_export_leases(seconds=600)
+
+    script, count, main, express, ttl = consumer.redis_client.eval.await_args.args
+    assert (count, main, express, ttl) == (2, consumer.queue_name, consumer.express_queue_name, 600)
+    assert "redis.call('GET', active) == job.task_id" in script
+    assert "redis.call('EXPIRE', 'job_json:' .. job.task_id, ARGV[1])" in script
