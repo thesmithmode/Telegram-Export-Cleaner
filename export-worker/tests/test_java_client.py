@@ -2787,3 +2787,17 @@ async def test_progress_start_preserves_existing_message_when_edit_fails():
     await tracker.start()
 
     assert tracker.message_id == 123
+
+@pytest.mark.asyncio
+async def test_multipart_limit_rejects_oversized_export_before_upload(tmp_path):
+    path = tmp_path / "large.txt"
+    path.write_bytes(b"x" * 201)
+    client = JavaBotClient()
+    try:
+        with patch("java_client.TELEGRAM_MAX_FILE_SIZE_BYTES", 10), patch.object(
+            client, "_send_single_file", new_callable=AsyncMock
+        ) as send:
+            assert not await client._send_file_path_to_user(1, "task", path, "large.txt")
+            send.assert_not_awaited()
+    finally:
+        await client.aclose()

@@ -1299,6 +1299,7 @@ class TestTelegramClientConnectAndDisconnect:
 
     async def test_connect_happy_path(self):
         tc = _bare_tc()
+        tc._invoke_wrapped = False
         tc.client.start = AsyncMock()
         me = MagicMock(); me.first_name = "Me"; me.username = "u"
         tc.client.get_me = AsyncMock(return_value=me)
