@@ -179,6 +179,12 @@ async def test_proof_read_aborts_on_interrupt_but_keeps_saved_messages(date_work
     from pyrogram_client import ExportCancelled
 
     async def history(**kwargs):
+        if interrupt == "cancel":
+            # One finalized conversion batch, then one unprocessed record.
+            # Cancellation preserves the former without converting the
+            # latter and potentially making more RPCs on the user's behalf.
+            for mid in range(102, 2, -1):
+                yield Message(id=mid, date=datetime(2025, 1, 2, 12), text="completed batch")
         yield Message(id=2, date=datetime(2025, 1, 2, 12), text="first")
         if interrupt == "cancel":
             raise ExportCancelled("aborted history")
@@ -194,7 +200,8 @@ async def test_proof_read_aborts_on_interrupt_but_keeps_saved_messages(date_work
         await date_worker._export_with_date_cache(job)
 
     assert await date_worker.message_cache.get_cached_date_ranges(789) == []
-    assert [m.id for m in await date_worker.message_cache.get_messages(789, 1, 2)] == [2]
+    saved = [m.id for m in await date_worker.message_cache.get_messages(789, 1, 102)]
+    assert saved == (list(range(3, 103)) if interrupt == "cancel" else [2])
 
 
 @pytest.mark.asyncio
