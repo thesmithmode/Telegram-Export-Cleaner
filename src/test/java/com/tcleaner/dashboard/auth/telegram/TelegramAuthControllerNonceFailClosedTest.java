@@ -43,7 +43,7 @@ class TelegramAuthControllerNonceFailClosedTest {
         @SuppressWarnings("unchecked")
         ValueOperations<String, String> ops = mock(ValueOperations.class);
         when(redis.opsForValue()).thenReturn(ops);
-        when(ops.setIfAbsent(anyString(), eq("1"), any()))
+        when(ops.setIfAbsent(anyString(), eq("1"), any(java.time.Duration.class)))
                 .thenThrow(new RedisConnectionFailureException("redis down"));
 
         TelegramAuthService authService = new TelegramAuthService(verifier, loginService, redis);
@@ -74,7 +74,7 @@ class TelegramAuthControllerNonceFailClosedTest {
         @SuppressWarnings("unchecked")
         ValueOperations<String, String> ops = mock(ValueOperations.class);
         when(redis.opsForValue()).thenReturn(ops);
-        when(ops.setIfAbsent(anyString(), eq("1"), any())).thenReturn(true);
+        when(ops.setIfAbsent(anyString(), eq("1"), any(java.time.Duration.class))).thenReturn(true);
         when(loginService.loginOrCreate(any(), org.mockito.ArgumentMatchers.anyLong()))
                 .thenThrow(new RuntimeException("stop here — past nonce check"));
 
@@ -104,7 +104,7 @@ class TelegramAuthControllerNonceFailClosedTest {
         @SuppressWarnings("unchecked")
         ValueOperations<String, String> ops = mock(ValueOperations.class);
         when(redis.opsForValue()).thenReturn(ops);
-        when(ops.setIfAbsent(anyString(), eq("1"), any())).thenReturn(false);
+        when(ops.setIfAbsent(anyString(), eq("1"), any(java.time.Duration.class))).thenReturn(false);
 
         TelegramAuthService authService = new TelegramAuthService(verifier, loginService, redis);
         TelegramAuthController controller = new TelegramAuthController(
