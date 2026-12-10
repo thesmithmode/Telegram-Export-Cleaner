@@ -118,7 +118,7 @@ public class BotExportStatusNotifier {
                                 .build()))
                         .build();
             }
-            messenger.editMessage(chatId, messageId, text, keyboard);
+            messenger.editQueuePosition(chatId, messageId, text, keyboard);
         });
     }
 }

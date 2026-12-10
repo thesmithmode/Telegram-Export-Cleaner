@@ -2920,6 +2920,36 @@ async def test_bot_api_slot_shares_redis_keys_and_leaves_java_calls_alone():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("delay", [0, 200, None])
+async def test_bot_api_background_admission_is_shared_and_never_queues(delay):
+    import httpx
+    from redis.exceptions import ConnectionError
+
+    client, settings_patch = _make_client()
+    client.bot_rate_redis = AsyncMock()
+    if delay is None:
+        client.bot_rate_redis.eval.side_effect = ConnectionError("synthetic")
+    else:
+        client.bot_rate_redis.eval.return_value = delay
+    try:
+        def post():
+            return client._post("https://api.telegram.org/botsynthetic/editMessageText",
+                                data={"chat_id": 42}, _background=True)
+        if delay == 0:
+            await post()
+            client._http_client.post.assert_awaited_once()
+        else:
+            with pytest.raises(httpx.PoolTimeout):
+                await post()
+            client._http_client.post.assert_not_awaited()
+        assert client.bot_rate_redis.eval.await_args.args[1:] == (
+            3, "{tec-bot-api}:global", "{tec-bot-api}:chat:42", "{tec-bot-api}:background", "background",
+        )
+    finally:
+        settings_patch.stop()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("outage", [True, False])
 async def test_bot_api_slot_only_fails_open_for_redis_outage(outage):
     import httpx
