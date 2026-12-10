@@ -1,5 +1,7 @@
 
 import asyncio
+from contextvars import ContextVar
+from contextlib import contextmanager
 import hashlib
 import hmac
 import logging
@@ -57,6 +59,42 @@ class InvalidTelegramSession(RuntimeError):
 
 CancelCheck = Callable[[], Awaitable[bool]]
 FloodWaitCallback = Callable[[int], Awaitable[None]]
+
+# Kurigram's Session.invoke treats a negative sleep threshold as "sleep for all
+# FloodWaits". Keep the export's cancellation callback in task-local context so
+# the shared cooldown can remain cancellable for RPCs issued inside iterators.
+_ACTIVE_CANCEL_CHECK: ContextVar[Optional[CancelCheck]] = ContextVar(
+    "active_telegram_cancel_check", default=None
+)
+
+
+@contextmanager
+def _cancel_check_scope(check: Optional[CancelCheck]):
+    token = _ACTIVE_CANCEL_CHECK.set(check)
+    try:
+        yield
+    finally:
+        _ACTIVE_CANCEL_CHECK.reset(token)
+
+
+async def _iterate_with_cancel_check(iterator, check: Optional[CancelCheck]):
+    """Set cancellation context only while advancing an async iterator.
+
+    The context is reset before yielding to the caller, so a suspended export
+    generator never leaks its task-local cancellation callback to its consumer.
+    """
+    try:
+        while True:
+            try:
+                with _cancel_check_scope(check):
+                    item = await anext(iterator)
+            except StopAsyncIteration:
+                return
+            yield item
+    finally:
+        close = getattr(iterator, "aclose", None)
+        if close is not None:
+            await close()
 
 
 class PersistentPeerStorageAdapter:
@@ -483,10 +521,15 @@ class TelegramClient:
         original_invoke = self.client.invoke
 
         async def guarded_invoke(query, *args, **kwargs):
-            await self._wait_for_global_floodwait()
+            await self._wait_for_global_floodwait(
+                is_cancelled_fn=_ACTIVE_CANCEL_CHECK.get()
+            )
             # Surface FloodWait from every RPC so a single process-wide
             # deadline can pause all callers, including Pyrogram iterators.
-            kwargs["sleep_threshold"] = -1
+            # Kurigram 2.2.28 sleeps whenever `seconds <= threshold` for a
+            # nonnegative threshold; -1 therefore disables the typed error path
+            # by sleeping for every wait. Zero raises every positive FloodWait.
+            kwargs["sleep_threshold"] = 0
             try:
                 return await original_invoke(query, *args, **kwargs)
             except _FLOOD_WAIT_ERRORS as exc:
@@ -496,7 +539,9 @@ class TelegramClient:
         self.client.invoke = guarded_invoke
         self._invoke_wrapped = True
 
-    async def _wait_for_global_floodwait(self) -> None:
+    async def _wait_for_global_floodwait(
+        self, is_cancelled_fn: Optional[CancelCheck] = None
+    ) -> None:
         while True:
             now_mono = time.monotonic()
             deadline_mono = type(self)._global_flood_until
@@ -514,7 +559,12 @@ class TelegramClient:
             remaining = max(deadline_mono - now_mono, deadline_epoch - time.time())
             if remaining <= 0:
                 return
-            await cancellable_floodwait_sleep(remaining)
+            if is_cancelled_fn is None:
+                await cancellable_floodwait_sleep(remaining)
+            else:
+                await cancellable_floodwait_sleep(
+                    remaining, is_cancelled_fn=is_cancelled_fn
+                )
 
     async def _record_global_floodwait(self, wait_seconds: float) -> None:
         wait_seconds = max(float(wait_seconds), 0.0) + 1.0
@@ -573,12 +623,21 @@ class TelegramClient:
             cache.move_to_end(url)
             return cache[url]
         try:
-            raw_page = await self.client.invoke(
-                functions.messages.GetWebPage(url=url, hash=0),
-                # Surface FloodWait to the history loop.  Pyrogram's default
-                # auto-sleep would make a long rich-page request uncancellable.
-                sleep_threshold=-1,
-            )
+            request = functions.messages.GetWebPage(url=url, hash=0)
+            try:
+                raw_page = await self.client.invoke(
+                    request,
+                    # Surface FloodWait to the shared limiter. Kurigram's
+                    # negative threshold auto-sleeps for every wait.
+                    sleep_threshold=0,
+                )
+            except _FLOOD_WAIT_ERRORS as exc:
+                # This isolated enrichment RPC is safe to retry once when the
+                # server asks for only a brief pause. Longer waits stay typed
+                # so the enclosing history retry loop handles them normally.
+                if _flood_seconds(exc) > 10:
+                    raise
+                raw_page = await self.client.invoke(request, sleep_threshold=0)
             # Telegram layers/clients expose getWebPage either as the WebPage
             # object itself or wrapped in an object with a ``webpage`` field.
             # Accept both shapes so CachedPage is not lost at this boundary.
@@ -593,10 +652,8 @@ class TelegramClient:
                 if len(cache) > self._RICH_PAGE_CACHE_MAX:
                     cache.popitem(last=False)
             return text
-        except _FLOOD_WAIT_ERRORS:
-            # The surrounding history loops already implement bounded,
-            # cancellable FloodWait retries.  Never turn rate limiting into a
-            # silently missing article.
+        except (ExportCancelled, *_FLOOD_WAIT_ERRORS):
+            # Never turn rate limiting or cancellation into a missing article.
             raise
         except Exception as exc:
             logger.warning(
@@ -696,14 +753,23 @@ class TelegramClient:
         from_date = ensure_utc(from_date)
         to_date = ensure_utc(to_date)
 
+        # A positive worker offset is exclusive. There is no positive Telegram
+        # message ID strictly below 1; passing max_id=0 to Kurigram would mean
+        # "unbounded", so finish this empty range locally.
+        if 0 < offset_id <= 1:
+            return
+
         if topic_id is not None:
-            async for msg in self._get_topic_history(
+            topic_history = self._get_topic_history(
                 chat_id=chat_id, topic_id=topic_id, limit=limit,
                 offset_id=offset_id, min_id=min_id,
                 from_date=from_date, to_date=to_date,
                 on_floodwait=on_floodwait,
                 is_cancelled_fn=is_cancelled_fn,
                 require_complete=require_complete,
+            )
+            async for msg in _iterate_with_cancel_check(
+                topic_history, is_cancelled_fn
             ):
                 yield msg
             return
@@ -714,6 +780,12 @@ class TelegramClient:
             message_count = 0
             skipped_messages = 0
             last_offset_id = offset_id
+            # Kurigram 2.2.28 ignores offset_id whenever max_id is supplied,
+            # and offset_id itself is deprecated. Telegram's history ceiling
+            # is exclusive in this worker API: callers pass the first ID
+            # after the desired range (for example gap_high + 1), while
+            # Kurigram's max_id is inclusive.
+            initial_max_id = offset_id - 1 if offset_id > 0 else 0
             max_retries = settings.MAX_RETRIES
             # Dedup set is only needed after a FloodWait retry — Pyrogram's iterator
             # does not yield duplicates during a normal sequential pass. Bounded
@@ -726,18 +798,37 @@ class TelegramClient:
             retry_count = 0
             while True:
                 try:
+                    if limit > 0:
+                        remaining_limit = limit - message_count
+                        if remaining_limit <= 0:
+                            return
+                    else:
+                        # Kurigram uses zero to mean unbounded; retain that
+                        # only when the caller explicitly requested no limit.
+                        remaining_limit = 0
                     history_args = {
                         "chat_id": chat_id,
-                        "limit": limit,
-                        "offset_id": last_offset_id,
+                        "limit": remaining_limit,
+                        # The worker treats min_id as an exclusive lower bound;
+                        # Kurigram's public min_id is inclusive.
+                        "min_id": min_id + 1 if min_id > 0 else 0,
                     }
+                    # Resume strictly below the last fully finalized message.
+                    # Keep the caller's original ceiling before the first
+                    # yield; once paging has started, tighten it on retries.
+                    history_max_id = (
+                        last_offset_id - 1 if last_offset_id > 0 else initial_max_id
+                    )
+                    if history_max_id > 0:
+                        history_args["max_id"] = history_max_id
                     if to_date is not None:
                         # Pyrogram's offset_date is an anchor for older history.
                         # Add one second so the upper boundary remains inclusive;
                         # the precise to_date filter below still handles seconds.
                         history_args["offset_date"] = to_date + timedelta(seconds=1)
-                    async for message in self.client.get_chat_history(
-                        **history_args,
+                    history = self.client.get_chat_history(**history_args)
+                    async for message in _iterate_with_cancel_check(
+                        history, is_cancelled_fn
                     ):
                         try:
                             if (
@@ -785,9 +876,10 @@ class TelegramClient:
                                 continue
 
                             # Convert to export format
-                            exported = await self._convert_message_with_refetch(
-                                chat_id, message
-                            )
+                            with _cancel_check_scope(is_cancelled_fn):
+                                exported = await self._convert_message_with_refetch(
+                                    chat_id, message
+                                )
 
                             # Advance only after every Telegram call needed for
                             # this message succeeded.  Otherwise a FloodWait in
@@ -949,6 +1041,13 @@ class TelegramClient:
                         logger.warning(f"is_cancelled_fn check failed: {exc}")
 
                 try:
+                    if limit > 0:
+                        remaining_limit = limit - message_count
+                        if remaining_limit <= 0:
+                            return
+                        request_limit = min(batch_size, remaining_limit)
+                    else:
+                        request_limit = batch_size
                     result = await self.client.invoke(
                         functions.messages.GetReplies(
                             peer=peer,
@@ -956,7 +1055,7 @@ class TelegramClient:
                             offset_id=last_offset_id,
                             offset_date=0,
                             add_offset=0,
-                            limit=min(batch_size, limit) if limit > 0 else batch_size,
+                            limit=request_limit,
                             max_id=0,
                             min_id=min_id,
                             hash=0,
@@ -1188,7 +1287,7 @@ class TelegramClient:
                         limit=1, max_id=0, min_id=0, hash=0)
             request = (functions.messages.GetHistory(**args) if topic_id is None
                        else functions.messages.GetReplies(msg_id=topic_id, **args))
-            result = await self.client.invoke(request, retries=0, sleep_threshold=-1)
+            result = await self.client.invoke(request, retries=0, sleep_threshold=0)
             return result.messages
 
         if start is not None and await sample(int(start.timestamp())):
@@ -1566,12 +1665,22 @@ class TelegramClient:
 
         try:
             logger.debug(f"Attempting to get chat info for: {chat_id!r} (type: {type(chat_id)})")
-            chat = await self.client.get_chat(chat_id)
-            chat_info = await self._export_chat_info(chat)
+            with _cancel_check_scope(is_cancelled_fn):
+                try:
+                    chat = await self.client.get_chat(chat_id)
+                except _FLOOD_WAIT_ERRORS as exc:
+                    if _flood_seconds(exc) > 10:
+                        raise
+                    # The next guarded request waits out the shared cooldown.
+                    chat = await self.client.get_chat(chat_id)
+                chat_info = await self._export_chat_info(chat)
             rejection = self._validate_public_export_chat(chat_info, chat_id)
             if rejection:
                 return (False, None, rejection)
             return (True, chat_info, None)
+
+        except (ExportCancelled, *_FLOOD_WAIT_ERRORS):
+            raise
 
         except ChatAdminRequired:
             logger.error(f"❌ Admin rights required for chat {chat_id}")
