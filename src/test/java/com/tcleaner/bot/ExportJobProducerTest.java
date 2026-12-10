@@ -67,6 +67,16 @@ class ExportJobProducerTest {
     void setUp() {
         lenient().when(redis.opsForValue()).thenReturn(valueOps);
         lenient().when(redis.opsForList()).thenReturn(listOps);
+        lenient().when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString()))
+                .thenAnswer(call -> {
+                    RedisScript<?> script = call.getArgument(0);
+                    if (script.getScriptAsString().contains("subscription queue")) {
+                        List<String> keys = call.getArgument(1);
+                        listOps.rightPush(keys.get(2), call.getArgument(2));
+                        return 1L;
+                    }
+                    return null;
+                });
         @SuppressWarnings("unchecked")
         ObjectProvider<StatsStreamPublisher> noPublisher = mock(ObjectProvider.class);
         lenient().when(noPublisher.getIfAvailable()).thenReturn(null);
@@ -736,6 +746,18 @@ class ExportJobProducerTest {
             assertNotNull(taskId);
             assertTrue(taskId.startsWith("sub_"), "taskId должен начинаться с 'sub_', получено: " + taskId);
             verify(listOps).rightPush(eq("telegram_export_subscription"), anyString());
+        }
+
+        @Test
+        @DisplayName("payload, metadata, and queue insertion use one atomic Redis script")
+        void enqueuesSubscriptionAtomically() {
+            jobProducer.enqueueSubscription(99004L, 99004L, "@atomic", null, null, 56L);
+
+            ArgumentCaptor<RedisScript> script = ArgumentCaptor.forClass(RedisScript.class);
+            verify(redis).execute(script.capture(), anyList(), anyString(), eq("3600"));
+            assertTrue(script.getValue().getScriptAsString().contains("RPUSH"));
+            assertTrue(script.getValue().getScriptAsString().contains("SET', KEYS[1]"));
+            assertTrue(script.getValue().getScriptAsString().contains("SET', KEYS[2]"));
         }
 
         @Test

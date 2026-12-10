@@ -271,3 +271,15 @@ async def test_job_deadline_finishes_an_accepted_cancellation(monkeypatch):
 
     worker._finalize_cancelled_job.assert_awaited_once_with(job)
     worker._handle_unexpected_error.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_worker_reports_redis_pressure_without_treating_noeviction_as_failure(caplog):
+    worker = ExportWorker()
+    await worker._check_queue_memory()
+    worker.control_redis = AsyncMock()
+    worker.control_redis.info.return_value = {"used_memory": 82, "maxmemory": 100}
+    await worker._check_queue_memory()
+    assert "Redis queue memory pressure" in caplog.text
+    worker.control_redis.info.side_effect = TimeoutError("synthetic outage")
+    await worker._check_queue_memory()

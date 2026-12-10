@@ -2407,3 +2407,14 @@ async def test_exact_cache_window_is_inclusive_and_supports_open_edges(cache):
     assert await cache.count_messages_by_date(
         123, "2025-01-01", "2025-01-01", exact_bounds=(low, high),
     ) == 2
+
+
+def test_cache_budget_keeps_space_for_exports(monkeypatch, tmp_path):
+    import shutil
+
+    cache = MessageCache(str(tmp_path / "cache.db"), max_disk_bytes=2**30)
+    monkeypatch.setattr("message_cache.settings.EXPORT_MIN_FREE_DISK_MB", 32)
+    monkeypatch.setattr(shutil, "disk_usage", lambda _: shutil._ntuple_diskusage(
+        512 * 2**20, 500 * 2**20, 12 * 2**20
+    ))
+    assert cache._effective_cache_target(64 * 2**20) == 44 * 2**20
