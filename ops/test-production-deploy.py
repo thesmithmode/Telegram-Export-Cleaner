@@ -99,6 +99,19 @@ class ProductionComposeTests(unittest.TestCase):
         self.assertEqual(files["root_compose"], "previous-compose\n")
         self.assertEqual(files["root_env"], "IMAGE_TAG=previous\n")
 
+    def test_preflight_accepts_ubuntu_package_suffix(self):
+        result, calls, _ = self.run_function(":", version="2.40.3+ds1-0ubuntu1~24.04.1")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertTrue(any("config --quiet" in call for call in calls))
+
+    def test_preflight_still_rejects_old_versions_and_prereleases(self):
+        for version in ("2.39.3+ds1-0ubuntu1~24.04.1", "2.39.4-rc.1", "garbage"):
+            with self.subTest(version=version):
+                result, calls, _ = self.run_function(":", version=version)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Docker Compose 2.39.4 or newer is required", result.stdout)
+                self.assertFalse(any("config --quiet" in call for call in calls))
+
     def test_invalid_candidate_fails_quiet_validation_without_mutation(self):
         result, _, files = self.run_function(":", fail_candidate=True)
         self.assertNotEqual(result.returncode, 0)
