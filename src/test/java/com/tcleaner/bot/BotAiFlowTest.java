@@ -2248,6 +2248,16 @@ class BotAiFlowTest {
 
     private void callback(long owner, String data) {
         var msg = message(owner, null);
+        callback(msg, data);
+    }
+
+    private void callback(long owner, String data, int messageId) {
+        var msg = message(owner, "Existing bot screen");
+        when(msg.getMessageId()).thenReturn(messageId);
+        callback(msg, data);
+    }
+
+    private void callback(Message msg, String data) {
         var query = mock(CallbackQuery.class);
         when(query.getData()).thenReturn(data);
         User from = msg.getFrom();
@@ -2457,6 +2467,25 @@ class BotAiFlowTest {
         verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("Unknown"),
                 any(InlineKeyboardMarkup.class));
         assertThat(lastButton("ai:probe:")).startsWith("ai:probe:");
+    }
+
+    @Test
+    void keyNavigationKeepsOneScreenAndOnlySendsTheProtectedInputPrompt() {
+        callback(OWNER, "ai:keys", 712);
+        callback(OWNER, "ai:add", 712);
+        var keyboard = org.mockito.ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
+        verify(messenger).editMessage(eq(OWNER), eq(712),
+                org.mockito.ArgumentMatchers.startsWith("Which service issued"), keyboard.capture());
+        String issuer = keyboard.getValue().getKeyboard().getFirst().getFirst().getCallbackData();
+        callback(OWNER, issuer, 712);
+        verify(messenger).askSensitiveReply(eq(OWNER), anyString());
+        assertThat(flow.message(message(OWNER, FAKE))).isTrue();
+        verify(messenger, timeout(2000)).editMessage(eq(OWNER), eq(712), eq("Choose a model"), keyboard.capture());
+        String model = keyboard.getValue().getKeyboard().getFirst().getFirst().getCallbackData();
+        callback(OWNER, model, 712);
+        verify(messenger).editMessage(eq(OWNER), eq(712),
+                org.mockito.ArgumentMatchers.contains("fixture"), any(InlineKeyboardMarkup.class));
+        verify(messenger, never()).sendSensitive(eq(OWNER), anyString(), any());
     }
 
     @Test
