@@ -11,6 +11,9 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.stereotype.Service;
+import org.springframework.dao.DataAccessException;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.telegram.telegrambots.meta.api.methods.AnswerCallbackQuery;
 import org.telegram.telegrambots.meta.api.methods.GetFile;
 import org.telegram.telegrambots.meta.api.methods.botapimethods.BotApiMethod;
@@ -66,19 +69,77 @@ public class BotMessenger {
     private static final OkHttpClient FILE_HTTP = new OkHttpClient.Builder()
             .followRedirects(false).followSslRedirects(false).callTimeout(Duration.ofSeconds(30)).build();
 
+    private static final String BOT_API_GLOBAL = "{tec-bot-api}:global";
+    private static final DefaultRedisScript<Long> BOT_API_SLOT = new DefaultRedisScript<>("""
+            local delay = redis.call('PTTL', KEYS[1])
+            if #KEYS == 2 then delay = math.max(delay, redis.call('PTTL', KEYS[2])) end
+            if delay > 0 then return delay end
+            redis.call('PSETEX', KEYS[1], 40, '1')
+            if #KEYS == 2 then redis.call('PSETEX', KEYS[2], 1000, '1') end
+            return 0
+            """, Long.class);
+
     private final TelegramClient telegramClient;
     private final OkHttpClient fileHttp;
     private final String botToken;
 
+    private final StringRedisTemplate botRateRedis;
+
     @Autowired
-    public BotMessenger(TelegramClient telegramClient, @Value("${telegram.bot.token}") String token) {
-        this(telegramClient, FILE_HTTP, token);
+    public BotMessenger(TelegramClient telegramClient, @Value("${telegram.bot.token}") String token,
+                        StringRedisTemplate botRateRedis) {
+        this(telegramClient, FILE_HTTP, token, botRateRedis);
+    }
+
+    public BotMessenger(TelegramClient telegramClient, String token) {
+        this(telegramClient, FILE_HTTP, token, null);
     }
 
     BotMessenger(TelegramClient telegramClient, OkHttpClient fileHttp, String token) {
+        this(telegramClient, fileHttp, token, null);
+    }
+
+    private BotMessenger(TelegramClient telegramClient, OkHttpClient fileHttp, String token,
+                         StringRedisTemplate botRateRedis) {
         this.telegramClient = telegramClient;
         this.fileHttp = fileHttp;
         this.botToken = token;
+        this.botRateRedis = botRateRedis;
+    }
+
+    void awaitBotApiSlot(String chatId) throws TelegramApiException {
+        if (botRateRedis == null) {
+            return;
+        }
+        List<String> keys = chatId == null ? List.of(BOT_API_GLOBAL)
+                : List.of(BOT_API_GLOBAL, "{tec-bot-api}:chat:" + chatId);
+        long deadline = System.nanoTime() + Duration.ofSeconds(8).toNanos();
+        try {
+            while (true) {
+                Long delay = botRateRedis.execute(BOT_API_SLOT, keys);
+                if (delay == null || delay <= 0) {
+                    return;
+                }
+                if (Duration.ofMillis(delay).toNanos() > deadline - System.nanoTime()) {
+                    throw new TelegramApiException("Bot API rate-limit admission timed out");
+                }
+                Thread.sleep(Duration.ofMillis(delay));
+            }
+        } catch (DataAccessException unavailable) {
+            log.warn("Bot API rate limiter unavailable in Redis");
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new TelegramApiException("Bot API rate-limit admission interrupted");
+        }
+    }
+
+    private static String outgoingChat(BotApiMethod<?> method) {
+        return switch (method) {
+            case SendMessage send -> send.getChatId();
+            case EditMessageText edit -> edit.getChatId();
+            case EditMessageReplyMarkup edit -> edit.getChatId();
+            default -> null;
+        };
     }
 
     private SendMessage.SendMessageBuilder<?, ?> buildMessage(long chatId, String text) {
@@ -89,6 +150,7 @@ public class BotMessenger {
 
     private <T extends Serializable> T executeWithRateLimitRetry(BotApiMethod<T> method)
             throws TelegramApiException {
+        awaitBotApiSlot(outgoingChat(method));
         try {
             return telegramClient.execute(method);
         } catch (TelegramApiRequestException rejected) {
@@ -107,6 +169,7 @@ public class BotMessenger {
             }
             // Only a definitive 429 permits replay. Never replay a timeout
             // or another ambiguous outcome for a non-idempotent send.
+            awaitBotApiSlot(outgoingChat(method));
             return telegramClient.execute(method);
         }
     }
