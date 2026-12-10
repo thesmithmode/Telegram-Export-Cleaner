@@ -132,6 +132,8 @@ services:
     build:
       context: ./export-worker
       dockerfile: Dockerfile
+      additional_contexts:
+        redis-scripts: ./src/main/resources/redis
     container_name: telegram-export-worker
     depends_on:
       redis:

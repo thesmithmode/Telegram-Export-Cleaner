@@ -82,8 +82,7 @@ public class ExportJobProducer {
                 null, null, cancelButtonText);
     }
 
-    private static final DefaultRedisScript<Long> ENQUEUE_INTERACTIVE = new DefaultRedisScript<>(
-            """
+    private static final String ENQUEUE_HEADROOM = """
                     local function has_memory_headroom(payload_bytes)
                         local info = redis.call('INFO', 'memory')
                         local used = tonumber(string.match(info, 'used_memory:(%d+)'))
@@ -95,6 +94,9 @@ public class ExportJobProducer {
                         local reserve = math.max(16777216, math.floor(maximum * 0.20))
                         return used + (payload_bytes * 2) + 4096 + reserve < maximum
                     end
+                    """;
+    private static final DefaultRedisScript<Long> ENQUEUE_INTERACTIVE = new DefaultRedisScript<>(
+            ENQUEUE_HEADROOM + """
                     if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
                     if redis.call('EXISTS', KEYS[8]) == 1 then return -4 end
                     local size = redis.call('LLEN', KEYS[5]) + redis.call('LLEN', KEYS[6])
@@ -118,17 +120,7 @@ public class ExportJobProducer {
                     """,
             Long.class);
     private static final DefaultRedisScript<Long> ENQUEUE_SUBSCRIPTION = new DefaultRedisScript<>(
-            """
-                    local function has_memory_headroom(payload_bytes)
-                        local info = redis.call('INFO', 'memory')
-                        local used = tonumber(string.match(info, 'used_memory:(%d+)'))
-                        local maximum = tonumber(string.match(info, 'maxmemory:(%d+)'))
-                        if not maximum or not used then return false end
-                        if maximum == 0 then return true end
-                        -- Keep the same active-job reserve as interactive admission.
-                        local reserve = math.max(16777216, math.floor(maximum * 0.20))
-                        return used + (payload_bytes * 2) + 4096 + reserve < maximum
-                    end
+            ENQUEUE_HEADROOM + """
                     local queue_type = redis.call('TYPE', KEYS[3])
                     if type(queue_type) == 'table' then queue_type = queue_type.ok end
                     if queue_type ~= 'none' and queue_type ~= 'list' then

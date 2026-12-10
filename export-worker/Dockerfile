@@ -18,6 +18,7 @@ RUN --mount=type=bind,from=wheels,source=/wheels,target=/wheels \
 
 # Copy application code
 COPY . .
+COPY --from=redis-scripts bot-api-slot.lua /app/redis/bot-api-slot.lua
 
 # Create non-root user and necessary directories (including SQLite cache dir)
 RUN groupadd -r -g 999 app && useradd -r -u 999 -g app app && \
