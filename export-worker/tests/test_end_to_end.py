@@ -218,6 +218,7 @@ class TestExportWorkerE2E:
                 for attempt in (1, 2):
                     assert await consumer.recover_staging_jobs() == 1
                     assert await redis.llen(consumer.queue_name) == 1
+                    assert 0 < await redis.ttl(f"staging:recovery-attempts:{job.task_id}") <= 30 * 24 * 60 * 60
                     # Simulate the worker claiming then crashing before completion.
                     assert await redis.lmove(
                         consumer.queue_name, consumer.staging_name, "LEFT", "RIGHT"
@@ -243,7 +244,10 @@ class TestExportWorkerE2E:
                 await redis.aclose()
 
     @pytest.mark.parametrize("owns_reservation", [True, False])
-    async def test_unconfirmed_delivery_allows_new_export_without_automatic_resend(self, owns_reservation, monkeypatch):
+    @pytest.mark.parametrize("markers_expired", [False, True])
+    async def test_unconfirmed_delivery_allows_new_export_without_automatic_resend(
+        self, owns_reservation, markers_expired, monkeypatch
+    ):
         import uuid
         import redis.asyncio as aioredis
         import queue_consumer
@@ -284,8 +288,12 @@ class TestExportWorkerE2E:
             await redis.sadd("staging:jobs", task)
             await redis.set(started, "1")
             await redis.set(active, reservation)
+            if markers_expired:
+                # Model a restart after both seven-day markers have expired.
+                await redis.pexpireat(started, 1)
+                await redis.pexpireat(meta, 1)
             assert await consumer.recover_staging_jobs() == 0
-            assert await redis.get(active) == (None if owns_reservation else reservation)
+            assert await redis.get(active) == (None if owns_reservation and not markers_expired else reservation)
             assert await redis.llen(consumer.queue_name) == 0
             assert await redis.lrange(review, 0, -1) == [payload]
             records = await redis.lrange(f"recovery:review:meta:{review}", 0, -1)
