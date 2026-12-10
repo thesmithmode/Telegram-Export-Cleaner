@@ -1632,12 +1632,14 @@ class TelegramClient:
         self, chat_id: int, is_cancelled_fn: Optional[CancelCheck],
     ):
         scanned = False
+        resolved = False
         logger.warning(f"Chat {chat_id} not in cache. Syncing dialog list and retrying...")
         try:
             async for _ in self.client.get_dialogs(limit=self._RESOLVE_DIALOG_SYNC_LIMIT):
                 pass
             scanned = True
             chat = await self.client.get_chat(chat_id)
+            resolved = True
             logger.info(f"Successfully resolved chat {chat_id} after cache sync")
             chat_info = await self._export_chat_info(chat)
             rejection = self._validate_public_export_chat(chat_info, chat_id)
@@ -1662,7 +1664,7 @@ class TelegramClient:
         except ExportCancelled:
             raise
         except (PeerIdInvalid, ValueError) as miss:
-            return None, scanned and (
+            return None, scanned and not resolved and (
                 isinstance(miss, PeerIdInvalid) or "Peer id invalid" in str(miss)
             )
         except Exception as retry_error:
