@@ -69,6 +69,11 @@ if "docker-entrypoint.sh" not in command_text:
     sys.stderr.write(command_text + "\n")
     sys.exit(1)
 
+if "--maxmemory 256mb" not in command_text or "--maxmemory-policy noeviction" not in command_text:
+    sys.stderr.write("Redis queue memory limit/noeviction policy is missing\n")
+    sys.stderr.write(command_text + "\n")
+    sys.exit(1)
+
 if "-a" in test_text.split() or dummy in test_text:
     sys.stderr.write("redis healthcheck exposes password in argv\n")
     sys.stderr.write(test_text + "\n")

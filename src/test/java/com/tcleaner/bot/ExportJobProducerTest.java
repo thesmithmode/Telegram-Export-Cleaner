@@ -130,6 +130,26 @@ class ExportJobProducerTest {
     }
 
     @Test
+    void enqueueRejectsBeforeReservationWhenRedisMemoryReserveIsLow() {
+        when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString(),
+                eq("3600"), eq("604800"), eq("1000"))).thenReturn(-3L);
+
+        assertThrows(java.util.concurrent.RejectedExecutionException.class,
+                () -> jobProducer.enqueue(17L, 17L, "@channel"));
+        verify(valueOps, never()).setIfAbsent(anyString(), anyString(), anyLong(), any(TimeUnit.class));
+
+        ArgumentCaptor<RedisScript> script = ArgumentCaptor.forClass(RedisScript.class);
+        verify(redis).execute(script.capture(), anyList(), anyString(), anyString(),
+                eq("3600"), eq("604800"), eq("1000"));
+        String lua = script.getValue().getScriptAsString();
+        assertTrue(lua.contains("INFO', 'memory"));
+        assertTrue(lua.contains("16777216"));
+        assertTrue(lua.contains("0.20"));
+        assertTrue(lua.contains("payload_bytes * 2"));
+        assertTrue(lua.indexOf("if not has_memory_headroom") < lua.indexOf("redis.pcall('SET'"));
+    }
+
+    @Test
     void subscriptionQueueSizeDoesNotDependOnInteractiveJobs() {
         when(listOps.size("telegram_export_subscription")).thenReturn(null, 5L);
         assertEquals(0L, jobProducer.getSubscriptionQueueLength());
@@ -758,6 +778,24 @@ class ExportJobProducerTest {
             assertTrue(script.getValue().getScriptAsString().contains("RPUSH"));
             assertTrue(script.getValue().getScriptAsString().contains("SET', KEYS[1]"));
             assertTrue(script.getValue().getScriptAsString().contains("SET', KEYS[2]"));
+        }
+
+        @Test
+        @DisplayName("subscription admission rejects before writing when Redis headroom is low")
+        void rejectsWhenRedisMemoryReserveIsLow() {
+            when(redis.execute(any(RedisScript.class), anyList(), anyString(), eq("3600")))
+                    .thenReturn(-1L);
+
+            assertThrows(java.util.concurrent.RejectedExecutionException.class,
+                    () -> jobProducer.enqueueSubscription(99005L, 99005L, "@pressure",
+                            null, null, null, 57L));
+            verify(listOps, never()).rightPush(anyString(), anyString());
+
+            ArgumentCaptor<RedisScript> script = ArgumentCaptor.forClass(RedisScript.class);
+            verify(redis).execute(script.capture(), anyList(), anyString(), eq("3600"));
+            assertTrue(script.getValue().getScriptAsString().contains("INFO', 'memory"));
+            assertTrue(script.getValue().getScriptAsString().contains("16777216"));
+            assertTrue(script.getValue().getScriptAsString().contains("payload_bytes * 2"));
         }
 
         @Test

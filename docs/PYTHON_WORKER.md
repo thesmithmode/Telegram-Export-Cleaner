@@ -116,6 +116,9 @@ docker exec -it telegram-cleaner-redis-1 redis-cli --scan --pattern 'worker:hear
 - Если Redis не может подтвердить отсутствие блокировки, Java не выполняет
   защищённое действие и увеличивает счётчик `tec.security.blacklist.redis.errors`.
 - Worker пишет `Redis queue memory pressure` начиная с 80% `maxmemory`.
+  Постановка новых ручных задач и подписок атомарно проверяет свободное место
+  до записи. Сохраняется резерв для завершения и отмены активных задач
+  (16 MiB или 20% `maxmemory`, берётся большее из двух).
   Повторяющийся сигнал — повод проверить длины ready, staging и DLQ.
 - Невалидная MTProto-сессия делает worker unhealthy. При настроенном ID
   администратора worker отправляет уведомление и не забирает новые задачи.

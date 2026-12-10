@@ -84,10 +84,22 @@ public class ExportJobProducer {
 
     private static final DefaultRedisScript<Long> ENQUEUE_INTERACTIVE = new DefaultRedisScript<>(
             """
+                    local function has_memory_headroom(payload_bytes)
+                        local info = redis.call('INFO', 'memory')
+                        local used = tonumber(string.match(info, 'used_memory:(%d+)'))
+                        local maximum = tonumber(string.match(info, 'maxmemory:(%d+)'))
+                        if not maximum or not used then return false end
+                        if maximum == 0 then return true end
+                        -- Keep at least 16 MiB, or 20% of maxmemory, for active
+                        -- jobs to persist cancellation/completion state and events.
+                        local reserve = math.max(16777216, math.floor(maximum * 0.20))
+                        return used + (payload_bytes * 2) + 4096 + reserve < maximum
+                    end
                     if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
                     if redis.call('EXISTS', KEYS[8]) == 1 then return -2 end
                     local size = redis.call('LLEN', KEYS[5]) + redis.call('LLEN', KEYS[6])
                     if size >= tonumber(ARGV[5]) then return -1 end
+                    if not has_memory_headroom(string.len(ARGV[2])) then return -3 end
 
                     local function failed(result)
                         return type(result) == 'table' and result.err
@@ -107,6 +119,16 @@ public class ExportJobProducer {
             Long.class);
     private static final DefaultRedisScript<Long> ENQUEUE_SUBSCRIPTION = new DefaultRedisScript<>(
             """
+                    local function has_memory_headroom(payload_bytes)
+                        local info = redis.call('INFO', 'memory')
+                        local used = tonumber(string.match(info, 'used_memory:(%d+)'))
+                        local maximum = tonumber(string.match(info, 'maxmemory:(%d+)'))
+                        if not maximum or not used then return false end
+                        if maximum == 0 then return true end
+                        -- Keep the same active-job reserve as interactive admission.
+                        local reserve = math.max(16777216, math.floor(maximum * 0.20))
+                        return used + (payload_bytes * 2) + 4096 + reserve < maximum
+                    end
                     local queue_type = redis.call('TYPE', KEYS[3])
                     if type(queue_type) == 'table' then queue_type = queue_type.ok end
                     if queue_type ~= 'none' and queue_type ~= 'list' then
@@ -119,6 +141,7 @@ public class ExportJobProducer {
                             return redis.error_reply('WRONGTYPE subscription metadata ' .. KEYS[i])
                         end
                     end
+                    if not has_memory_headroom(string.len(ARGV[1])) then return -1 end
                     local ttl = tonumber(ARGV[2])
                     local payload = redis.pcall('SET', KEYS[1], ARGV[1], 'EX', ttl)
                     if type(payload) == 'table' and payload.err then
@@ -344,6 +367,10 @@ public class ExportJobProducer {
         }
         if (Long.valueOf(-1).equals(result)) {
             throw new java.util.concurrent.RejectedExecutionException("Очередь экспортов заполнена");
+        }
+        if (Long.valueOf(-3).equals(result)) {
+            throw new java.util.concurrent.RejectedExecutionException(
+                    "Redis требует резерв памяти для завершения текущих экспортов");
         }
         if (!Long.valueOf(1).equals(result)) {
             throw new org.springframework.dao.DataAccessResourceFailureException("Не удалось поставить экспорт в очередь");
@@ -765,6 +792,10 @@ public class ExportJobProducer {
         Long enqueued = redis.execute(ENQUEUE_SUBSCRIPTION,
                 List.of(JOB_JSON_PREFIX + taskId, "job_queue:" + taskId, targetQueue),
                 json, Long.toString(TimeUnit.MINUTES.toSeconds(ACTIVE_EXPORT_TTL_MINUTES)));
+        if (Long.valueOf(-1L).equals(enqueued)) {
+            throw new java.util.concurrent.RejectedExecutionException(
+                    "Redis requires memory reserve for active export completion");
+        }
         if (!Long.valueOf(1L).equals(enqueued)) {
             throw new IllegalStateException("Failed to atomically enqueue subscription task " + taskId);
         }
