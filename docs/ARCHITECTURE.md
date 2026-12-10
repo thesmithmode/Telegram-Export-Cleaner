@@ -17,7 +17,7 @@
 
 **export-worker (Python)**
 - `QueueConsumer` — получение задач из Redis
-- `TelegramClient` (Pyrogram) — экспорт сообщений
+- `TelegramClient` (Kurigram, совместимый `pyrogram` namespace) — экспорт сообщений
 - `MessageCache` — кэш в SQLite
 - `JavaBotClient` — отправка JSON в `/api/convert`
 

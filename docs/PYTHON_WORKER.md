@@ -1,6 +1,8 @@
 # Python Worker
 
-Код в `export-worker/`. Общий поток: `QueueConsumer` → BLMOVE staging → экспорт через Pyrogram → `JavaBotClient` → `POST /api/convert` → файл пользователю.
+Код в `export-worker/`. Общий поток: `QueueConsumer` → BLMOVE staging → экспорт через Kurigram → `JavaBotClient` → `POST /api/convert` → файл пользователю.
+
+Telegram client закреплён на Kurigram 2.2.28. Пакет устанавливается как `kurigram`, но совместимый Python API по-прежнему импортируется из namespace `pyrogram`.
 
 ## Нетривиальные детали
 
@@ -48,7 +50,7 @@ Coverage решает корневую проблему tiny gaps без раз�
 
 ### Расширенные публикации (Instant View / CachedPage)
 
-Pyrogram 2.0 не переносит `WebPage.cached_page` в high-level `WebPage`. Для сообщения,
+High-level `WebPage` не всегда содержит `cached_page`. Для сообщения,
 у которого нет обычных `text` и `caption`, worker точечно вызывает
 `messages.getWebPage` и преобразует Telegram page blocks в ограниченный plain text.
 Поддерживаются вложенные текстовые блоки, раскрывающиеся `details`, таблицы,
@@ -126,7 +128,13 @@ Queue-position snapshots для сообщений бота считают то�
 
 Перед чтением истории или обращением к кэшу worker проверяет результат `get_chat()`: разрешены только `group`, `supergroup` и `channel` с публичным `username`. Личные переписки, боты, self-chat и приватные группы/каналы без username возвращают failed-ответ (`PRIVATE_CHAT_FORBIDDEN` или `PUBLIC_CHAT_REQUIRED`) и не доходят до `get_chat_history`.
 
-Если основной `username` отсутствует у канала или супергруппы, worker проверяет свежий raw `GetChannels`: активное дополнительное имя также считается публичным. Это сохраняет поддержку таких каналов в Pyrogram 2.0.106, который не переносит список дополнительных имён в объект `Chat`. Неактивные имена и устаревшие username → ID записи в кэше не дают права на экспорт. Числовой ID публичного чата, топик и параметры подписки сохраняются.
+Если основной `username` отсутствует у канала или супергруппы, worker проверяет свежий raw `GetChannels`: активное дополнительное имя также считается публичным. Проверка raw-метаданных не доверяет устаревшему username → ID из кэша и сохраняет доступ к публичным каналам с дополнительными именами. Неактивные имена не дают права на экспорт. Числовой ID публичного чата, топик и параметры подписки сохраняются.
+
+### Сессия и peer cache
+
+В режиме `TELEGRAM_SESSION_STRING` Kurigram держит ключ авторизации в памяти, но session string не содержит peer-справочник. Worker отдельно сохраняет только IDs, access hashes, тип и актуальные username публичных каналов/супергрупп в `telegram_peers.sqlite3` рядом с `CACHE_DB_PATH`. Файл создаётся с правами `0600`; private users, phone numbers и поля авторизации туда не записываются. Peer cache ограничен 10 000 записями, а сохранённые username действуют не дольше 8 часов. Ошибка чтения или записи sidecar не блокирует подключение; в этом случае Kurigram заново разрешает peer через Telegram.
+
+При запуске fingerprint текущего session string сравнивается с сохранённым. При смене сессии список peer очищается, чтобы access hash от прежней авторизации не использовались. Для ротации сгенерируйте новую строку через `get_session.py`, замените `TELEGRAM_SESSION_STRING` в secret store и перезапустите worker. Каталог `CACHE_DB_PATH` должен быть доступен worker на запись; сам session string и auth key не сохраняются в sidecar.
 
 ### Полнота диапазона дат
 

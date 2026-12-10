@@ -44,11 +44,11 @@ pip install -r requirements.txt
 python get_session.py
 ```
 
-`requirements.txt` уже включает `pyrogram` и `TgCrypto`, поэтому отдельный `pip install pyrogram` не обязателен.
+`requirements.txt` включает Kurigram 2.2.28. Он сохраняет Python namespace `pyrogram`, поэтому `get_session.py` использует тот же импорт.
 Если нужен минимальный вариант только для генерации сессии, можно поставить вручную:
 
 ```bash
-pip install pyrogram TgCrypto
+pip install kurigram==2.2.28
 ```
 
 Сгенерированную строку сохраните в `.env` как `TELEGRAM_SESSION_STRING`.
