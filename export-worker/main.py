@@ -71,6 +71,7 @@ class ExportWorker:
         self.control_redis: Optional[aioredis.Redis] = None
         self._redis_pool: Optional[aioredis.ConnectionPool] = None
         self.running = False
+        self._executing_job: Optional[ExportRequest] = None
         self.jobs_processed = 0
         self.jobs_failed = 0
         self._last_export_direct_cache_eligible = False
@@ -332,6 +333,11 @@ class ExportWorker:
             on_error_level="debug",
         )
         await self._redis_ops.safe_expire(f"queue_msg:{task_id}", 24 * 60 * 60)
+        job = self._executing_job
+        if job is not None and job.task_id == task_id and job.user_id:
+            await self._redis_ops.safe_expire_if_value(
+                RedisKeys.active_export(job.user_id), task_id, 3600
+            )
 
     async def clear_heartbeat(self, task_id: str) -> None:
         await self._redis_ops.safe_delete(
@@ -1006,8 +1012,9 @@ class ExportWorker:
     async def _handle_unexpected_error(self, job: ExportRequest, e: Exception) -> None:
         """Полный обработчик Exception: send_response → fallback notify_user_failure → mark_failed."""
         logger.error(f"❌ Unexpected error in job {job.task_id}: {e}", exc_info=True)
-        # Префикс "Export failed:" даёт юзеру осмысленный текст в Telegram
-        error_text = f"Export failed: {e}"
+        # Keep exception details in worker logs, not in Telegram or shared
+        # Redis status events.
+        error_text = "Export timed out" if isinstance(e, TimeoutError) else "Export failed"
 
         # Preferred path: send_response умеет нотифицировать юзера и cleanup.
         # Fallback к notify_user_failure если send_response сам упал (OOM/сеть/баг).
@@ -1826,7 +1833,40 @@ class ExportWorker:
             # Keep the helper convenient for existing callers that only have a task id.
             await self.java_client.update_queue_position(user_chat_id, msg_id, position, total)
 
+    async def _process_job_with_deadline(self, job: ExportRequest) -> None:
+        deadline = asyncio.timeout(settings.JOB_TIMEOUT)
+        self._executing_job = job
+        try:
+            async with deadline:
+                await self.process_job(job)
+        except TimeoutError:
+            if not deadline.expired():
+                raise
+            logger.warning("Export %s exceeded its execution deadline", job.task_id)
+            # Do not mark an interrupted upload as failed: Telegram may have
+            # accepted it. Leave staging and its delivery fence intact for
+            # restart recovery, including any locally journaled confirmation.
+            async with asyncio.timeout(30):
+                if self.control_redis and await self.control_redis.exists(
+                    f"job:delivery-started:{job.task_id}"
+                ):
+                    logger.warning("Delivery of %s is unconfirmed; preserving staging", job.task_id)
+                elif await self.is_cancelled(job.task_id):
+                    await self._finalize_cancelled_job(job)
+                else:
+                    await self._handle_unexpected_error(job, TimeoutError("Job deadline exceeded"))
+        finally:
+            self._executing_job = None
+
+    _LIVENESS_FILE = Path("/tmp/tec-worker-heartbeat")
+
+    async def _publish_liveness(self) -> None:
+        while self.running:
+            self._LIVENESS_FILE.touch()
+            await asyncio.sleep(10)
+
     async def run(self):
+        self._LIVENESS_FILE.unlink(missing_ok=True)
         if not await self.initialize():
             await self.cleanup()
             sys.exit(1)
@@ -1840,6 +1880,7 @@ class ExportWorker:
         consecutive_errors = 0
         queue_update = None
         max_consecutive_errors = int(getattr(settings, "MAIN_LOOP_MAX_CONSECUTIVE_ERRORS", 10))
+        liveness = asyncio.create_task(self._publish_liveness(), name="worker-liveness")
 
         try:
             while self.running:
@@ -1855,7 +1896,7 @@ class ExportWorker:
                         if queue_update and not queue_update.done():
                             queue_update.cancel()
                         queue_update = asyncio.create_task(self._update_all_queue_positions(job))
-                        await self.process_job(job)
+                        await self._process_job_with_deadline(job)
                     else:
                         await asyncio.sleep(0.25)
                     consecutive_errors = 0
@@ -1885,6 +1926,9 @@ class ExportWorker:
                     await asyncio.sleep(backoff)
 
         finally:
+            liveness.cancel()
+            await asyncio.gather(liveness, return_exceptions=True)
+            self._LIVENESS_FILE.unlink(missing_ok=True)
             if queue_update:
                 queue_update.cancel()
                 await asyncio.gather(queue_update, return_exceptions=True)

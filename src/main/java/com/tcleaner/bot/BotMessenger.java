@@ -87,6 +87,30 @@ public class BotMessenger {
                 .text(text);
     }
 
+    private <T extends Serializable> T executeWithRateLimitRetry(BotApiMethod<T> method)
+            throws TelegramApiException {
+        try {
+            return telegramClient.execute(method);
+        } catch (TelegramApiRequestException rejected) {
+            var parameters = rejected.getParameters();
+            Integer seconds = parameters == null ? null : parameters.getRetryAfter();
+            if (!Integer.valueOf(429).equals(rejected.getErrorCode())
+                    || seconds == null || seconds < 1 || seconds > 5
+                    || method instanceof AnswerCallbackQuery) {
+                throw rejected;
+            }
+            try {
+                Thread.sleep(Duration.ofSeconds(seconds));
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw rejected;
+            }
+            // Only a definitive 429 permits replay. Never replay a timeout
+            // or another ambiguous outcome for a non-idempotent send.
+            return telegramClient.execute(method);
+        }
+    }
+
     // Все Telegram API вызовы из этого класса — best-effort: ошибка не должна
     // ронять остальной flow (валидацию, очередь, ответ юзеру). Helper унифицирует
     // обработку TelegramApiException: один лог, один return null. Уровень
@@ -95,7 +119,7 @@ public class BotMessenger {
     private <T extends Serializable> T executeQuietly(
             BotApiMethod<T> method, String errorContext, boolean errorLevel) {
         try {
-            return telegramClient.execute(method);
+            return executeWithRateLimitRetry(method);
         } catch (TelegramApiException e) {
             if (errorLevel) {
                 log.error("{}: {}", errorContext, e.getMessage());
@@ -109,7 +133,7 @@ public class BotMessenger {
     byte[] readExportDocument(String fileId, int byteCount) {
         Call call;
         try {
-            var file = telegramClient.execute(GetFile.builder().fileId(fileId).build());
+            var file = executeWithRateLimitRetry(GetFile.builder().fileId(fileId).build());
             call = fileHttp.newCall(new Request.Builder().url(file.getFileUrl(botToken)).build());
         } catch (TelegramApiException | IllegalArgumentException ex) {
             throw new com.tcleaner.ai.AiVault.Unavailable();
@@ -205,7 +229,7 @@ public class BotMessenger {
     public SendOutcome trySendWithKeyboardOutcome(long chatId, String text, InlineKeyboardMarkup keyboard) {
         SendMessage message = buildMessage(chatId, text).replyMarkup(keyboard).build();
         try {
-            Message sent = telegramClient.execute(message);
+            Message sent = executeWithRateLimitRetry(message);
             if (sent != null) {
                 log.debug("trySend → ok, chat {}: {} символов", chatId, text.length());
                 return SendOutcome.DELIVERED;
@@ -270,7 +294,7 @@ public class BotMessenger {
             builder.replyMarkup(keyboard);
         }
         try {
-            telegramClient.execute(builder.build());
+            executeWithRateLimitRetry(builder.build());
             return EditOutcome.UPDATED;
         } catch (TelegramApiException e) {
             // Telegram reports an idempotent retry of the same terminal text as
@@ -401,7 +425,7 @@ public class BotMessenger {
             return false;
         }
         try {
-            return Boolean.TRUE.equals(telegramClient.execute(
+            return Boolean.TRUE.equals(executeWithRateLimitRetry(
                     DeleteMessage.builder().chatId(String.valueOf(chatId)).messageId(messageId).build()));
         } catch (TelegramApiException | RuntimeException ex) {
             log.warn("Could not remove a sensitive Telegram message");
@@ -413,7 +437,7 @@ public class BotMessenger {
     int askSensitiveReply(long chatId, String text) {
         try {
             var reply = ForceReplyKeyboard.builder().forceReply(true).build();
-            Message sent = telegramClient.execute(buildMessage(chatId, text).disableWebPagePreview(true)
+            Message sent = executeWithRateLimitRetry(buildMessage(chatId, text).disableWebPagePreview(true)
                     .replyMarkup(reply).build());
             return sent.getMessageId();
         } catch (TelegramApiException | RuntimeException ex) {
@@ -424,7 +448,7 @@ public class BotMessenger {
 
     public boolean sendSensitive(long chatId, String text, InlineKeyboardMarkup keyboard) {
         try {
-            return telegramClient.execute(buildMessage(chatId, text).disableWebPagePreview(true)
+            return executeWithRateLimitRetry(buildMessage(chatId, text).disableWebPagePreview(true)
                     .replyMarkup(keyboard).build()) != null;
         } catch (TelegramApiException | RuntimeException ex) {
             log.warn("Could not send an AI bot message");

@@ -57,6 +57,22 @@ class BotMessengerTest {
     }
 
     @Test
+    void retriesAnExplicitShortRateLimit() throws TelegramApiException {
+        setupMessenger();
+        var exception = mock(TelegramApiRequestException.class);
+        var parameters = mock(org.telegram.telegrambots.meta.api.objects.ResponseParameters.class);
+        when(exception.getErrorCode()).thenReturn(429);
+        when(exception.getParameters()).thenReturn(parameters);
+        when(parameters.getRetryAfter()).thenReturn(1);
+        var message = new Message();
+        message.setMessageId(31);
+        when(mockTelegramClient.execute(any(SendMessage.class))).thenThrow(exception).thenReturn(message);
+
+        assertEquals(31, botMessenger.sendGetId(42L, "retry"));
+        verify(mockTelegramClient, times(2)).execute(any(SendMessage.class));
+    }
+
+    @Test
     void returnsTheIdOnlyForDeliveredMessages() throws TelegramApiException {
         setupMessenger();
         var sent = new Message();

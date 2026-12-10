@@ -156,7 +156,7 @@ class ExportBotCallbackHandlerTest {
 
         verify(messengerMock).send(owner, i18n.msg(lang, "bot.feedback.usage"));
         verify(messengerMock).setChatCommands(eq(owner), argThat(items ->
-                items.stream().anyMatch(cmd -> "/feedback".equals(cmd.getCommand())
+                items.stream().anyMatch(cmd -> "feedback".equals(cmd.getCommand())
                         && cmd.getDescription().equals(i18n.msg(lang, "bot.command.feedback")))));
         verify(messengerMock).sendWithKeyboard(eq(owner), eq(i18n.msg(lang, "bot.settings.title")), argThat(markup ->
                 markup.getKeyboard().stream().flatMap(java.util.Collection::stream)

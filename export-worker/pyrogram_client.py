@@ -351,6 +351,10 @@ class TelegramClient:
                             yield exported
 
                             message_count += 1
+                            # A yielded message proves forward progress; count
+                            # only consecutive FloodWait retries against the
+                            # retry budget for this iterator.
+                            retry_count = 0
 
                             if message_count % 100 == 0:
                                 logger.debug(f"Exported {message_count} messages...")
@@ -382,10 +386,10 @@ class TelegramClient:
                         seen_message_ids = {last_offset_id}
                         seen_message_order = deque([last_offset_id])
 
-                    # Use Telegram's suggested wait as minimum
-                    wait_time = min(
-                        max(e.value, settings.RETRY_BASE_DELAY * (2 ** retry_count)),
-                        settings.RETRY_MAX_DELAY
+                    # Respect Telegram's minimum FloodWait duration. Local
+                    # backoff may extend it, but must never cap it.
+                    wait_time = max(
+                        e.value, settings.RETRY_BASE_DELAY * (2 ** retry_count)
                     )
 
                     retry_count += 1
@@ -449,7 +453,7 @@ class TelegramClient:
         on_floodwait: Optional[FloodWaitCallback] = None,
         is_cancelled_fn: Optional[CancelCheck] = None,
         *,
-        require_complete: bool = False,
+        require_complete: bool = True,
     ) -> AsyncGenerator[ExportedMessage, None]:
         """Экспорт сообщений из конкретного forum topic через raw MTProto messages.GetReplies."""
         logger.info(f"Fetching topic {topic_id} history for chat {chat_id} (limit: {limit})")
@@ -504,32 +508,45 @@ class TelegramClient:
 
                     page_offset_id = last_offset_id
                     for raw_msg in messages:
-                        if require_complete and isinstance(raw_msg, raw_types.MessageEmpty):
-                            # Advance past expected placeholders even if this entire
-                            # page has no exportable message.
-                            if not last_offset_id or raw_msg.id < last_offset_id:
-                                last_offset_id = raw_msg.id
+                        # GetReplies is newest→oldest. Advance across records
+                        # that cannot be exported too, otherwise a page made
+                        # entirely of placeholders/filtered records is fetched
+                        # forever with the same offset. Keep this incremental
+                        # so a FloodWait while parsing a later record resumes
+                        # after only the records already handled.
+                        raw_id = getattr(raw_msg, "id", None)
+                        if isinstance(raw_msg, raw_types.MessageEmpty):
+                            if raw_id is not None and (not last_offset_id or raw_id < last_offset_id):
+                                last_offset_id = raw_id
                             continue
                         try:
                             parsed = await pyrogram_types.Message._parse(
                                 self.client, raw_msg, users, chats,
                             )
+                        except FloodWait:
+                            raise
                         except Exception as e:
                             logger.debug(f"Failed to parse raw message: {e}")
                             if require_complete:
                                 raise
+                            if raw_id is not None and (not last_offset_id or raw_id < last_offset_id):
+                                last_offset_id = raw_id
                             continue
 
                         msg_id = parsed.id
                         if msg_id is None:
                             if require_complete:
                                 raise ValueError("Topic history message has no ID")
+                            if raw_id is not None and (not last_offset_id or raw_id < last_offset_id):
+                                last_offset_id = raw_id
                             continue
 
                         if min_id and msg_id <= min_id:
                             return
 
                         if msg_id in seen_message_ids:
+                            if not last_offset_id or msg_id < last_offset_id:
+                                last_offset_id = msg_id
                             continue
 
                         # Date filtering (messages arrive newest→oldest)
@@ -543,7 +560,7 @@ class TelegramClient:
                             )
                             return
                         if to_date and message_date and message_date > to_date:
-                            if require_complete and (not last_offset_id or msg_id < last_offset_id):
+                            if not last_offset_id or msg_id < last_offset_id:
                                 last_offset_id = msg_id
                             continue
 
@@ -563,7 +580,8 @@ class TelegramClient:
                         if len(seen_message_order) > self._SEEN_IDS_MAX:
                             evicted = seen_message_order.popleft()
                             seen_message_ids.discard(evicted)
-                        last_offset_id = msg_id
+                        if not last_offset_id or msg_id < last_offset_id:
+                            last_offset_id = msg_id
                         yield exported
 
                         message_count += 1
@@ -574,10 +592,7 @@ class TelegramClient:
                         if message_count % 100 == 0:
                             logger.debug(f"Exported {message_count} topic messages...")
 
-                    # Если вернулось меньше batch_size — значит всё
-                    if len(messages) < batch_size:
-                        break
-                    if require_complete and last_offset_id == page_offset_id:
+                    if last_offset_id == page_offset_id:
                         raise RuntimeError("Topic history pagination did not advance")
 
                     retry_count = 0
@@ -586,9 +601,11 @@ class TelegramClient:
                     if retry_count >= max_retries:
                         raise
 
-                    wait_time = min(
-                        max(e.value, settings.RETRY_BASE_DELAY * (2 ** retry_count)),
-                        settings.RETRY_MAX_DELAY,
+                    # Telegram's value is a minimum required wait. The local
+                    # exponential backoff may increase it, but must never cap
+                    # it and cause an immediate repeat FloodWait.
+                    wait_time = max(
+                        e.value, settings.RETRY_BASE_DELAY * (2 ** retry_count)
                     )
                     retry_count += 1
                     logger.warning(
@@ -857,8 +874,8 @@ class TelegramClient:
         floodwait: FloodWait,
         is_cancelled_fn: Optional[CancelCheck] = None,
     ) -> None:
-        # Same FloodWait upper bound as get_chat_history / topic export retries.
-        wait_time = min(int(floodwait.value) + 1, settings.RETRY_MAX_DELAY)
+        # Wait the full Telegram-specified interval before retrying resolution.
+        wait_time = int(floodwait.value) + 1
         logger.warning(
             f"FloodWait {floodwait.value}s during {fallback_name} chat={chat_id}; "
             f"sleeping {wait_time}s before continuing resolution"
