@@ -967,10 +967,12 @@ public class BotAiFlow {
         }
         rows.add(row(label(owner, "models"), action(flow, "oncemodels", "")));
         String text = recapDisclosure(owner, flow);
-        if (notice != null && flow.screenId <= 0) {
-            say(owner, notice);
-        } else if (notice != null) {
-            text = label(owner, notice) + "\n\n" + text;
+        if (notice != null) {
+            if (flow.screenId > 0) {
+                text = label(owner, notice) + "\n\n" + text;
+            } else {
+                say(owner, notice);
+            }
         }
         screen(owner, flow.screenId, text, rows);
     }
@@ -1606,15 +1608,17 @@ public class BotAiFlow {
     private void restartKeyInput(long owner, Flow flow, String error) {
         if (flow.screenId <= 0) {
             say(owner, error);
+            error = null;
         }
-        beginKey(owner, flow.provider, flow.expectedRevision, flow.screenId, flow.screenId > 0 ? error : null);
+        beginKey(owner, flow.provider, flow.expectedRevision, flow.screenId, error);
     }
 
     private void showKeysResult(long owner, int screenId, String result) {
         if (screenId <= 0) {
             say(owner, result);
+            result = null;
         }
-        showKeys(owner, screenId, screenId > 0 ? result : null);
+        showKeys(owner, screenId, result);
     }
 
     private void finishKeyScreen(long owner, Flow flow, String result) {

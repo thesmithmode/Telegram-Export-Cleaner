@@ -2304,6 +2304,16 @@ class BotAiFlowTest {
                 .reduce((a, b) -> b).orElseThrow();
     }
 
+    private String lastEditedButton(int screenId, String prefix) {
+        return org.mockito.Mockito.mockingDetails(messenger).getInvocations().stream()
+                .filter(call -> call.getMethod().getName().equals("editMessage"))
+                .filter(call -> call.getArgument(1, Integer.class) == screenId)
+                .map(call -> (InlineKeyboardMarkup) call.getArgument(3))
+                .flatMap(markup -> markup.getKeyboard().stream().flatMap(List::stream))
+                .map(button -> button.getCallbackData()).filter(data -> data.startsWith(prefix))
+                .reduce((a, b) -> b).orElseThrow();
+    }
+
     private static byte[] bytes(String text) {
         return text.getBytes(StandardCharsets.UTF_8);
     }
@@ -2505,6 +2515,73 @@ class BotAiFlowTest {
                 org.mockito.ArgumentMatchers.contains("Manage API keys"), any(InlineKeyboardMarkup.class));
         verify(messenger, never()).askSensitiveReply(eq(OWNER), anyString());
         verify(messenger, never()).sendSensitive(eq(OWNER), anyString(), any());
+    }
+
+    @Test
+    void callbacksFromAnotherScreenCannotTakeOverAKeyFlow() {
+        callback(OWNER, "ai:add", 712);
+        String issuer = lastEditedButton(712, "ai:issuer:");
+        callback(OWNER, issuer, 713);
+        callback(OWNER, lastEditedButton(712, "ai:cancelkey:"), 713);
+        verify(messenger, never()).editMessage(eq(OWNER), eq(713), anyString(), any());
+        verify(messenger, never()).askSensitiveReply(eq(OWNER), anyString());
+        callback(OWNER, "ai:keys", 712);
+        callback(OWNER, issuer, 712);
+        verify(messenger, never()).askSensitiveReply(eq(OWNER), anyString());
+    }
+
+    @Test
+    void invalidKeyKeepsTheSameScreenAndIssuesAnotherProtectedPrompt() {
+        when(messenger.askSensitiveReply(eq(OWNER), anyString())).thenReturn(99, 100);
+        callback(OWNER, "ai:add", 712);
+        callback(OWNER, lastEditedButton(712, "ai:issuer:"), 712);
+        assertThat(flow.message(message(OWNER, "not a key"))).isTrue();
+        verify(messenger, org.mockito.Mockito.times(2)).askSensitiveReply(eq(OWNER), anyString());
+        verify(messenger).editMessage(eq(OWNER), eq(712),
+                org.mockito.ArgumentMatchers.startsWith("That does not look like the selected API key"), any());
+        verify(messenger, never()).sendSensitive(eq(OWNER), anyString(), any());
+    }
+
+    @Test
+    void changingTheDefaultAndRemovingACredentialBothRefreshTheSameKeyList() {
+        var registry = (AiProviders) org.springframework.test.util.ReflectionTestUtils.getField(flow, "providers");
+        when(registry.get("minimax")).thenReturn(adapter);
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        vault.saveProfile(OWNER, "minimax", bytes(REPLACEMENT), MODEL);
+        callback(OWNER, "ai:keys", 712);
+        callback(OWNER, lastEditedButton(712, "ai:default:minimax:"), 712);
+        assertThat(vault.activeProfile(OWNER).orElseThrow().credential().provider()).isEqualTo("minimax");
+        callback(OWNER, lastEditedButton(712, "ai:remove:openai:"), 712);
+        assertThat(vault.credentials(OWNER)).extracting(AiVault.Credential::provider).containsExactly("minimax");
+        verify(messenger, never()).sendSensitive(eq(OWNER), anyString(), any());
+    }
+
+    @Test
+    void recapNavigationAndBackButtonsReuseTheTextScreen() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:pickrecap:"), 722);
+        callback(OWNER, lastEditedButton(722, "ai:profileback:"), 722);
+        callback(OWNER, lastEditedButton(722, "ai:oncemodels:"), 722);
+        var markup = org.mockito.ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
+        verify(messenger, timeout(2000)).editMessage(eq(OWNER), eq(722), eq("Choose a model"), markup.capture());
+        callback(OWNER, lastEditedButton(722, "ai:recapback:"), 722);
+        assertThat(lastEditedButton(722, "ai:oncemodels:")).startsWith("ai:oncemodels:");
+        verify(messenger, org.mockito.Mockito.times(1)).sendSensitive(eq(OWNER), anyString(), any());
+    }
+
+    @Test
+    void failedModelLookupReturnsToRecapOnTheSameScreen() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        when(adapter.listTextCatalog(any())).thenReturn(new AiProviders.CatalogResult(List.of(),
+                AiProviders.CatalogState.AVAILABLE));
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:pickrecap:"), 722);
+        callback(OWNER, lastEditedButton(722, "ai:pickprofile:"), 722);
+        callback(OWNER, lastEditedButton(722, "ai:oncemodels:"), 722);
+        verify(messenger, timeout(2000)).editMessage(eq(OWNER), eq(722),
+                org.mockito.ArgumentMatchers.startsWith("No compatible text models"), any());
+        verify(messenger, org.mockito.Mockito.times(1)).sendSensitive(eq(OWNER), anyString(), any());
     }
 
     @Test
