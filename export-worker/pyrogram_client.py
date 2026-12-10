@@ -8,6 +8,8 @@ import logging
 import os
 import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from collections import OrderedDict, deque
 from typing import Awaitable, Callable, Optional, AsyncGenerator, Union
 from pathlib import Path
@@ -118,6 +120,7 @@ class PersistentPeerStorageAdapter:
             session_string.encode("utf-8")
         ).hexdigest()
         self._peer_cache: Optional[sqlite3.Connection] = None
+        self._peer_executor: Optional[ThreadPoolExecutor] = None
         self._pending_peers: OrderedDict[int, tuple[int, str, int]] = OrderedDict()
 
     def __getattr__(self, name):
@@ -184,13 +187,23 @@ class PersistentPeerStorageAdapter:
     async def open(self):
         # The wrapped session-string storage keeps auth fields in memory.
         await self._storage.open()
+        self._peer_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="telegram-peer-cache"
+        )
         try:
-            self._open_peer_cache()
+            await self._run_peer_cache(self._open_peer_cache)
         except Exception as exc:
             logger.warning(
                 "Persistent Telegram peer cache unavailable (%s)", type(exc).__name__
             )
             self._peer_cache = None
+
+    async def _run_peer_cache(self, function, *args):
+        executor = self._peer_executor
+        if executor is None:
+            return None
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(executor, partial(function, *args))
 
     def _trim_pending(self) -> None:
         while len(self._pending_peers) > self.MAX_PERSISTED_PEERS:
@@ -252,14 +265,17 @@ class PersistentPeerStorageAdapter:
         if not changes:
             return
         try:
-            for change in changes:
-                self._store_public_peer(*change)
-            self._trim_persisted()
-            self._peer_cache.commit()
+            await self._run_peer_cache(self._write_peer_changes, changes)
         except Exception as exc:
             logger.warning(
                 "Could not update persistent Telegram peer cache (%s)", type(exc).__name__
             )
+
+    def _write_peer_changes(self, changes):
+        with self._peer_cache:
+            for change in changes:
+                self._store_public_peer(*change)
+            self._trim_persisted()
 
     async def update_usernames(self, usernames):
         usernames = list(usernames)
@@ -269,9 +285,18 @@ class PersistentPeerStorageAdapter:
         if self._peer_cache is None:
             return
         now = int(time.time())
+        pending_by_id = {peer_id: self._pending_peers.pop(peer_id, None) for peer_id, _ in usernames}
         try:
+            await self._run_peer_cache(self._write_username_changes, usernames, pending_by_id, now)
+        except Exception as exc:
+            logger.warning(
+                "Could not update persistent Telegram usernames (%s)", type(exc).__name__
+            )
+
+    def _write_username_changes(self, usernames, pending_by_id, now):
+        with self._peer_cache:
             for peer_id, names in usernames:
-                pending = self._pending_peers.pop(peer_id, None)
+                pending = pending_by_id.get(peer_id)
                 if pending is None:
                     row = self._peer_cache.execute(
                         "SELECT access_hash, type, updated_at FROM chat_peers WHERE id = ?",
@@ -286,11 +311,6 @@ class PersistentPeerStorageAdapter:
                     peer_id, access_hash, peer_type, names or [], now
                 )
             self._trim_persisted()
-            self._peer_cache.commit()
-        except Exception as exc:
-            logger.warning(
-                "Could not update persistent Telegram usernames (%s)", type(exc).__name__
-            )
 
     async def _delegate_peer(self, method_name: str, value: str | int):
         try:
@@ -307,10 +327,7 @@ class PersistentPeerStorageAdapter:
             return peer
         if self._peer_cache is not None:
             try:
-                row = self._peer_cache.execute(
-                    "SELECT id, access_hash, type FROM chat_peers WHERE id = ?",
-                    (peer_id,),
-                ).fetchone()
+                row = await self._run_peer_cache(self._select_peer_by_id, peer_id)
                 if row is not None:
                     return get_input_peer(*row)
             except Exception as exc:
@@ -319,19 +336,18 @@ class PersistentPeerStorageAdapter:
                 )
         raise KeyError(f"ID not found: {peer_id}")
 
+    def _select_peer_by_id(self, peer_id):
+        return self._peer_cache.execute(
+            "SELECT id, access_hash, type FROM chat_peers WHERE id = ?", (peer_id,)
+        ).fetchone()
+
     async def get_peer_by_username(self, username: str):
         peer = await self._delegate_peer("get_peer_by_username", username)
         if peer is not None:
             return peer
         if self._peer_cache is not None:
             try:
-                row = self._peer_cache.execute(
-                    "SELECT p.id, p.access_hash, p.type, u.updated_at "
-                    "FROM chat_peer_usernames u JOIN chat_peers p ON p.id = u.id "
-                    "WHERE u.username = ? AND p.type IN ('channel', 'supergroup') "
-                    "ORDER BY u.updated_at DESC LIMIT 1",
-                    (username,),
-                ).fetchone()
+                row = await self._run_peer_cache(self._select_peer_by_username, username)
                 if row is not None and abs(time.time() - row[3]) <= 8 * 60 * 60:
                     return get_input_peer(*row[:3])
             except Exception as exc:
@@ -340,13 +356,33 @@ class PersistentPeerStorageAdapter:
                 )
         raise KeyError(f"Username not found or expired: {username}")
 
+    def _select_peer_by_username(self, username):
+        return self._peer_cache.execute(
+            "SELECT p.id, p.access_hash, p.type, u.updated_at "
+            "FROM chat_peer_usernames u JOIN chat_peers p ON p.id = u.id "
+            "WHERE u.username = ? AND p.type IN ('channel', 'supergroup') "
+            "ORDER BY u.updated_at DESC LIMIT 1", (username,)
+        ).fetchone()
+
     async def close(self):
-        if self._peer_cache is not None:
-            try:
-                self._peer_cache.close()
-            finally:
-                self._peer_cache = None
-        await self._storage.close()
+        executor = self._peer_executor
+        self._peer_executor = None
+        try:
+            if self._peer_cache is not None and executor is not None:
+                try:
+                    loop = asyncio.get_running_loop()
+                    await loop.run_in_executor(executor, self._peer_cache.close)
+                except Exception as exc:
+                    logger.warning(
+                        "Could not close persistent Telegram peer cache (%s)",
+                        type(exc).__name__,
+                    )
+                finally:
+                    self._peer_cache = None
+        finally:
+            if executor is not None:
+                executor.shutdown(wait=False)
+            await asyncio.shield(self._storage.close())
 
 
 async def cancellable_floodwait_sleep(
