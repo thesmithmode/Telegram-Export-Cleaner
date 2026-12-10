@@ -2994,6 +2994,39 @@ async def test_terminal_send_message_retries_explicit_429_once_after_readmission
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("body", [None, {"parameters": {"retry_after": 61}},
+                                  {"parameters": {"retry_after": "7"}}])
+async def test_terminal_send_message_does_not_retry_unusable_rate_limit_delay(body):
+    client, settings_patch = _make_client()
+    try:
+        response = MagicMock(status_code=429)
+        if body is None:
+            response.json.side_effect = ValueError("not a JSON response")
+        else:
+            response.json.return_value = body
+        client._http_client.post.return_value = response
+        assert await client._post(
+            "https://api.telegram.org/botsynthetic/sendMessage",
+            data={"chat_id": 42}, _terminal_message=True,
+        ) is response
+        client._http_client.post.assert_awaited_once()
+    finally:
+        settings_patch.stop()
+
+
+@pytest.mark.asyncio
+async def test_progress_already_updated_is_reported_as_delivered():
+    client, settings_patch = _make_client()
+    try:
+        client._http_client.post.return_value = MagicMock(
+            status_code=400, text="Bad Request: message is not modified",
+        )
+        assert await client.send_progress_update(42, "fixture", 10, progress_message_id=5) == 5
+    finally:
+        settings_patch.stop()
+
+
+@pytest.mark.asyncio
 async def test_terminal_send_message_does_not_retry_ambiguous_transport_error():
     client, settings_patch = _make_client()
     client._http_client.post.side_effect = TimeoutError("ambiguous")
