@@ -38,6 +38,11 @@ public class IdempotencyKeyFilter extends OncePerRequestFilter {
     static final String HEADER = "Idempotency-Key";
     static final String KEY_PREFIX = "idempotency:";
     static final Duration TTL = Duration.ofHours(24);
+    private static final org.springframework.data.redis.core.script.DefaultRedisScript<Long> RELEASE =
+            new org.springframework.data.redis.core.script.DefaultRedisScript<>(
+                    "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end",
+                    Long.class);
+    private static final Set<Integer> DEFINITIVE_REJECTIONS = Set.of(400, 413, 422);
     private static final Pattern VALID_KEY = Pattern.compile("^[A-Za-z0-9_-]{16,128}$");
     private static final Set<String> MUTATING = Set.of("POST", "PUT", "PATCH", "DELETE");
     private static final String API_PREFIX = "/api/";
@@ -88,9 +93,10 @@ public class IdempotencyKeyFilter extends OncePerRequestFilter {
         }
 
         String redisKey = KEY_PREFIX + request.getRequestURI() + ":" + key;
+        String owner = java.util.UUID.randomUUID().toString();
         Boolean acquired;
         try {
-            acquired = redis.opsForValue().setIfAbsent(redisKey, "1", TTL);
+            acquired = redis.opsForValue().setIfAbsent(redisKey, owner, TTL);
         } catch (DataAccessException ex) {
             if (failOpen) {
                 log.warn("Redis недоступен для Idempotency-Key check, fail-open: {}", ex.getMessage());
@@ -120,5 +126,14 @@ public class IdempotencyKeyFilter extends OncePerRequestFilter {
         }
 
         chain.doFilter(request, response);
+        // Keep the reservation on a crash or 5xx: the operation might have
+        // committed. A definitive validation rejection can safely be retried.
+        if (Boolean.TRUE.equals(acquired) && DEFINITIVE_REJECTIONS.contains(response.getStatus())) {
+            try {
+                redis.execute(RELEASE, java.util.List.of(redisKey), owner);
+            } catch (DataAccessException unavailable) {
+                log.warn("Redis unavailable while releasing rejected idempotency request");
+            }
+        }
     }
 }

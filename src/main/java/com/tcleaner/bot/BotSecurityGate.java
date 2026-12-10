@@ -22,6 +22,7 @@ public class BotSecurityGate {
 
     private final StringRedisTemplate redis;
     private final java.util.function.LongSupplier nanoTime;
+    private io.micrometer.core.instrument.Counter blacklistFailures;
 
     private static final class FloodBucket {
         private long updatedAt;
@@ -61,6 +62,11 @@ public class BotSecurityGate {
             .build();
 
     @org.springframework.beans.factory.annotation.Autowired
+    public BotSecurityGate(StringRedisTemplate redis, io.micrometer.core.instrument.MeterRegistry meters) {
+        this(redis);
+        blacklistFailures = meters.counter("bot.blacklist.redis.errors");
+    }
+
     public BotSecurityGate(StringRedisTemplate redis) {
         this(redis, System::nanoTime);
     }
@@ -74,6 +80,9 @@ public class BotSecurityGate {
         try {
             return Boolean.TRUE.equals(redis.hasKey(BLOCKED_KEY_PREFIX + userId));
         } catch (Exception e) {
+            if (blacklistFailures != null) {
+                blacklistFailures.increment();
+            }
             log.warn("Redis unavailable for blacklist check userId={}: fail-open", userId);
             return false;
         }

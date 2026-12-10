@@ -33,6 +33,12 @@
     </properties>
 
     <dependencies>
+        <!-- Bundled locally as a pinned Maven artifact, never fetched from a CDN at image build time. -->
+        <dependency>
+            <groupId>org.webjars.npm</groupId>
+            <artifactId>chart.js</artifactId>
+            <version>4.4.1</version>
+        </dependency>
         <!-- Spring Boot Starters -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
