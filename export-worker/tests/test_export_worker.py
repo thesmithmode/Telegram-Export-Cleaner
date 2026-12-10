@@ -1081,6 +1081,43 @@ async def test_deadline_wrapper_cleans_up_processing_when_worker_is_stopped():
 
 
 @pytest.mark.asyncio
+async def test_job_refetch_budget_spans_history_windows_and_resets_for_next_job():
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from pyrogram_client import TelegramClient
+
+    worker = ExportWorker()
+    telegram = TelegramClient.__new__(TelegramClient)
+    telegram.is_connected = True
+    telegram._MAX_HISTORY_REFETCH_BATCHES = 1
+    original = SimpleNamespace(id=7, date=datetime(2025, 1, 1, tzinfo=timezone.utc))
+    repaired = SimpleNamespace(id=7, empty=False, chat=SimpleNamespace(id=42))
+
+    async def stream(**_kwargs):
+        yield original
+
+    async def convert(message):
+        if message is original:
+            raise ValueError("unparseable fixture")
+        return ExportedMessage(id=7, date="2025-01-01", text="repaired")
+
+    telegram.client = SimpleNamespace(get_chat_history=stream, get_messages=AsyncMock(return_value=[repaired]))
+    telegram._convert_message = convert
+
+    async def process(_job):
+        first = [message async for message in telegram.get_chat_history(42, require_complete=True)]
+        assert [message.text for message in first] == ["repaired"]
+        with pytest.raises(ValueError, match="unparseable fixture"):
+            _ = [message async for message in telegram.get_chat_history(42, require_complete=True)]
+
+    worker.process_job = process
+    for task in ("first", "second"):
+        await worker._process_job_with_deadline(ExportRequest(task_id=task, user_id=1, chat_id=42))
+
+    assert telegram.client.get_messages.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_initialize_refuses_staging_recovery_with_pending_delivery(tmp_path, monkeypatch):
     worker = ExportWorker()
     monkeypatch.setattr("main.settings.CACHE_DB_PATH", str(tmp_path / "messages.db"))

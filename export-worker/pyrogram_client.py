@@ -68,6 +68,19 @@ FloodWaitCallback = Callable[[int], Awaitable[None]]
 _ACTIVE_CANCEL_CHECK: ContextVar[Optional[CancelCheck]] = ContextVar(
     "active_telegram_cancel_check", default=None
 )
+_JOB_REFETCH_COUNT: ContextVar[Optional[list[int]]] = ContextVar(
+    "telegram_job_refetch_count", default=None
+)
+
+
+@contextmanager
+def history_refetch_budget():
+    """Share the recovery budget across date/ID gaps belonging to one job."""
+    token = _JOB_REFETCH_COUNT.set([0])
+    try:
+        yield
+    finally:
+        _JOB_REFETCH_COUNT.reset(token)
 
 
 @contextmanager
@@ -478,6 +491,7 @@ class TelegramClient:
     _NUMERIC_MISS_TTL = 600
     _MAX_SKIPPED_MESSAGE_RATIO: float = 0.05
     _MAX_TOPIC_REFETCH_BATCHES: int = 50
+    _MAX_HISTORY_REFETCH_BATCHES: int = 50
 
     def __init__(self):
         self.session_path = Path("session")
@@ -735,49 +749,71 @@ class TelegramClient:
             return True
         return refreshed_chat_id == expected_chat_id
 
-    async def _convert_message_with_refetch(
-        self, chat_id: Union[int, str], message: pyrogram_types.Message
-    ) -> ExportedMessage:
-        """Retry conversion once from a fresh high-level message object.
+    async def _convert_history_batch_with_refetch(
+        self, chat_id: Union[int, str], messages, refetch_batches: list[int],
+        is_cancelled_fn: Optional[CancelCheck],
+    ):
+        """Convert one ordered history window, repairing failures in one RPC.
 
-        This recovers transient/incomplete message objects while keeping the
-        failure visible if the Telegram refetch or second conversion fails.
-        Flood waits remain handled by the enclosing history retry loop.
+        The returned list is aligned to ``messages`` and contains either an
+        exported message or its original conversion exception. FloodWait and
+        cancellation escape so the outer history loop can resume at its last
+        finalized ID. The per-export RPC budget bounds repeated repair calls.
         """
-        try:
-            return await self._convert_message(message)
-        except ExportCancelled:
-            raise
-        except _FLOOD_WAIT_ERRORS:
-            raise
-        except Exception as original_error:
-            message_id = getattr(message, "id", None)
-            if not isinstance(message_id, int) or message_id <= 0:
-                raise
+        converted = [None] * len(messages)
+        errors = [None] * len(messages)
+        failed = []
+        for index, message in enumerate(messages):
             try:
-                refreshed = await self.client.get_messages(chat_id, message_id)
+                with _cancel_check_scope(is_cancelled_fn):
+                    converted[index] = await self._convert_message(message)
             except ExportCancelled:
                 raise
             except _FLOOD_WAIT_ERRORS:
                 raise
-            except Exception as refetch_error:
-                raise original_error from refetch_error
+            except Exception as exc:
+                errors[index] = exc
+                message_id = getattr(message, "id", None)
+                if isinstance(message_id, int) and message_id > 0:
+                    failed.append((index, message_id))
 
-            if isinstance(refreshed, (list, tuple)):
-                refreshed = next(
-                    (item for item in refreshed if getattr(item, "id", None) == message_id),
-                    None,
-                )
-            if not self._refetched_message_matches(chat_id, message_id, refreshed):
-                raise original_error
+        if failed and refetch_batches[0] < self._MAX_HISTORY_REFETCH_BATCHES:
+            ids = [message_id for _, message_id in failed]
+            # Charge before the call, including calls that fail or FloodWait.
+            refetch_batches[0] += 1
             try:
-                return await self._convert_message(refreshed)
-            except ExportCancelled:
+                with _cancel_check_scope(is_cancelled_fn):
+                    refreshed = await self.client.get_messages(chat_id, ids)
+            except (ExportCancelled, *_FLOOD_WAIT_ERRORS):
                 raise
-            except _FLOOD_WAIT_ERRORS:
-                raise
-            except Exception as retry_error:
-                raise original_error from retry_error
+            except Exception:
+                refreshed = []
+            if not isinstance(refreshed, (list, tuple)):
+                refreshed = [refreshed]
+            by_id = {}
+            for message in refreshed:
+                message_id = getattr(message, "id", None)
+                if message_id in ids and self._refetched_message_matches(
+                    chat_id, message_id, message
+                ):
+                    by_id[message_id] = message
+            for index, message_id in failed:
+                replacement = by_id.get(message_id)
+                if replacement is None:
+                    continue
+                try:
+                    with _cancel_check_scope(is_cancelled_fn):
+                        converted[index] = await self._convert_message(replacement)
+                    errors[index] = None
+                except ExportCancelled:
+                    raise
+                except _FLOOD_WAIT_ERRORS:
+                    raise
+                except Exception:
+                    # Preserve the first conversion failure for strict callers.
+                    pass
+
+        return list(zip(converted, errors))
 
     async def get_chat_history(
         self,
@@ -843,6 +879,7 @@ class TelegramClient:
             seen_message_order: Optional[deque] = None
 
             retry_count = 0
+            refetch_batches = _JOB_REFETCH_COUNT.get() or [0]
             while True:
                 try:
                     if limit > 0:
@@ -874,94 +911,128 @@ class TelegramClient:
                         # the precise to_date filter below still handles seconds.
                         history_args["offset_date"] = to_date + timedelta(seconds=1)
                     history = self.client.get_chat_history(**history_args)
-                    async for message in _iterate_with_cancel_check(
-                        history, is_cancelled_fn
-                    ):
-                        try:
-                            if (
-                                is_cancelled_fn is not None
-                                and message_count
-                                and message_count % self._CANCEL_CHECK_EVERY == 0
-                            ):
-                                try:
-                                    if await is_cancelled_fn():
-                                        raise ExportCancelled(
-                                            "cancelled during get_chat_history"
-                                        )
-                                except ExportCancelled:
-                                    raise
-                                except Exception as exc:
-                                    logger.warning(
-                                        f"is_cancelled_fn check failed: {exc}"
-                                    )
+                    pending_messages = []
 
-                            # Incremental export: stop when we reach already-exported messages
-                            if min_id and message.id <= min_id:
-                                logger.debug(f"Reached already-exported message {message.id} (min_id={min_id}), stopping")
-                                return
-
-                            # Skip duplicates from FloodWait retry (only relevant after retry)
-                            if seen_message_ids is not None and message.id in seen_message_ids:
-                                logger.debug(f"Skipping duplicate message {message.id}")
+                    async def flush_pending():
+                        nonlocal message_count, skipped_messages, last_offset_id, retry_count
+                        if not pending_messages:
+                            return
+                        batch = list(pending_messages)
+                        pending_messages.clear()
+                        outcomes = await self._convert_history_batch_with_refetch(
+                            chat_id, batch, refetch_batches, is_cancelled_fn
+                        )
+                        for original, (exported, conversion_error) in zip(batch, outcomes):
+                            if conversion_error is not None:
+                                skipped_messages += 1
+                                logger.error(
+                                    "Error processing message %s: %s",
+                                    getattr(original, "id", "unknown"), conversion_error,
+                                )
+                                if require_complete:
+                                    raise conversion_error
                                 continue
 
-                            # Date filtering (Pyrogram iterates newest→oldest).
-                            # Pyrogram may return either naive or aware datetimes depending
-                            # on message type / library version, so normalize before compare.
-                            if require_complete and getattr(message, "empty", False) is True:
-                                continue  # Deleted/unavailable Telegram placeholder, not a parse error.
-                            message_date = ensure_utc(getattr(message, "date", None))
-                            if require_complete and message_date is None:
-                                raise ValueError(f"History message {message.id} has no date")
-                            if from_date and message_date and message_date < from_date:
-                                logger.debug(
-                                    f"Reached message older than from_date "
-                                    f"({message_date} < {from_date}), stopping"
-                                )
-                                return
-                            if to_date and message_date and message_date > to_date:
-                                continue
-
-                            # Convert to export format
-                            with _cancel_check_scope(is_cancelled_fn):
-                                exported = await self._convert_message_with_refetch(
-                                    chat_id, message
-                                )
-
-                            # Advance only after every Telegram call needed for
-                            # this message succeeded.  Otherwise a FloodWait in
-                            # GetWebPage would resume *after* the rich post and
-                            # permanently skip it.
                             if seen_message_ids is not None:
-                                if message.id not in seen_message_ids:
-                                    seen_message_ids.add(message.id)
-                                    seen_message_order.append(message.id)
+                                if original.id not in seen_message_ids:
+                                    seen_message_ids.add(original.id)
+                                    seen_message_order.append(original.id)
                                     if len(seen_message_order) > self._SEEN_IDS_MAX:
                                         evicted = seen_message_order.popleft()
                                         seen_message_ids.discard(evicted)
-                            last_offset_id = message.id
+                            last_offset_id = original.id
                             yield exported
-
                             message_count += 1
-                            # A yielded message proves forward progress; count
-                            # only consecutive FloodWait retries against the
-                            # retry budget for this iterator.
                             retry_count = 0
-
                             if message_count % 100 == 0:
                                 logger.debug(f"Exported {message_count} messages...")
 
-                        except ExportCancelled:
-                            raise
-                        except _FLOOD_WAIT_ERRORS:
-                            raise
-                        except Exception as e:
-                            skipped_messages += 1
-                            logger.error(f"Error processing message {message.id}: {e}")
-                            if require_complete:
+                    try:
+                        async for message in _iterate_with_cancel_check(
+                            history, is_cancelled_fn
+                        ):
+                            try:
+                                if (
+                                    is_cancelled_fn is not None
+                                    and (message_count + len(pending_messages))
+                                    and (message_count + len(pending_messages)) % self._CANCEL_CHECK_EVERY == 0
+                                ):
+                                    try:
+                                        if await is_cancelled_fn():
+                                            raise ExportCancelled(
+                                                "cancelled during get_chat_history"
+                                            )
+                                    except ExportCancelled:
+                                        raise
+                                    except Exception as exc:
+                                        logger.warning(
+                                            f"is_cancelled_fn check failed: {exc}"
+                                        )
+
+                                # Incremental export: stop when we reach already-exported messages
+                                if min_id and message.id <= min_id:
+                                    logger.debug(f"Reached already-exported message {message.id} (min_id={min_id}), stopping")
+                                    async for exported in flush_pending():
+                                        yield exported
+                                    return
+
+                                # Skip duplicates from FloodWait retry (only relevant after retry)
+                                if seen_message_ids is not None and message.id in seen_message_ids:
+                                    logger.debug(f"Skipping duplicate message {message.id}")
+                                    continue
+
+                                # Date filtering (Pyrogram iterates newest→oldest).
+                                # Pyrogram may return either naive or aware datetimes depending
+                                # on message type / library version, so normalize before compare.
+                                if require_complete and getattr(message, "empty", False) is True:
+                                    continue  # Deleted/unavailable Telegram placeholder, not a parse error.
+                                message_date = ensure_utc(getattr(message, "date", None))
+                                if require_complete and message_date is None:
+                                    raise ValueError(f"History message {message.id} has no date")
+                                if from_date and message_date and message_date < from_date:
+                                    logger.debug(
+                                        f"Reached message older than from_date "
+                                        f"({message_date} < {from_date}), stopping"
+                                    )
+                                    async for exported in flush_pending():
+                                        yield exported
+                                    return
+                                if to_date and message_date and message_date > to_date:
+                                    continue
+
+                                pending_messages.append(message)
+                                remaining_capacity = (
+                                    min(100, limit - message_count)
+                                    if limit > 0 else 100
+                                )
+                                if len(pending_messages) >= remaining_capacity:
+                                    async for exported in flush_pending():
+                                        yield exported
+
+                            except ExportCancelled:
                                 raise
-                            # Non-cache exports preserve best-effort behavior.
-                            continue
+                            except _FLOOD_WAIT_ERRORS:
+                                raise
+                            except Exception as e:
+                                skipped_messages += 1
+                                logger.error(f"Error processing message {message.id}: {e}")
+                                if require_complete:
+                                    raise
+                                # Non-cache exports preserve best-effort behavior.
+                                continue
+
+                    except (ExportCancelled, *_FLOOD_WAIT_ERRORS):
+                        # Do not start conversion/refetch work after cancellation
+                        # or before the outer FloodWait handler has waited. The
+                        # retry re-reads this unfinalized window from last_offset_id.
+                        raise
+                    except Exception:
+                        async for exported in flush_pending():
+                            yield exported
+                        raise
+
+                    async for exported in flush_pending():
+                        yield exported
 
                     # Iterator exhausted successfully
                     break
@@ -1070,7 +1141,7 @@ class TelegramClient:
             seen_message_ids: set[int] = set()
             seen_message_order: deque = deque()
             batch_size = 100
-            refetch_batches = [0]
+            refetch_batches = _JOB_REFETCH_COUNT.get() or [0]
 
             retry_count = 0
             while True:
@@ -1121,17 +1192,18 @@ class TelegramClient:
                     parsed_page = await self._parse_topic_page_with_refetch(
                         chat_id, messages, users, chats, refetch_batches
                     )
+                    page_last_id = last_offset_id
+                    selected = []
+                    selected_ids: set[int] = set()
+                    stop_at_boundary = False
                     for raw_msg, parsed, parse_error in parsed_page:
-                        # GetReplies is newest→oldest. Advance across records
-                        # that cannot be exported too, otherwise a page made
-                        # entirely of placeholders/filtered records is fetched
-                        # forever with the same offset. Keep this incremental
-                        # so a FloodWait while parsing a later record resumes
-                        # after only the records already handled.
+                        # Track the raw page cursor separately until conversion
+                        # succeeds. On FloodWait none of the pending results
+                        # may be skipped when the page is fetched again.
                         raw_id = getattr(raw_msg, "id", None)
+                        if raw_id is not None and (not page_last_id or raw_id < page_last_id):
+                            page_last_id = raw_id
                         if isinstance(raw_msg, raw_types.MessageEmpty):
-                            if raw_id is not None and (not last_offset_id or raw_id < last_offset_id):
-                                last_offset_id = raw_id
                             continue
                         try:
                             if parse_error is not None:
@@ -1145,24 +1217,21 @@ class TelegramClient:
                             logger.debug(f"Failed to parse raw message: {e}")
                             if require_complete:
                                 raise
-                            if raw_id is not None and (not last_offset_id or raw_id < last_offset_id):
-                                last_offset_id = raw_id
                             continue
 
                         msg_id = parsed.id
                         if msg_id is None:
                             if require_complete:
                                 raise ValueError("Topic history message has no ID")
-                            if raw_id is not None and (not last_offset_id or raw_id < last_offset_id):
-                                last_offset_id = raw_id
                             continue
+                        if not page_last_id or msg_id < page_last_id:
+                            page_last_id = msg_id
 
                         if min_id and msg_id <= min_id:
-                            return
+                            stop_at_boundary = True
+                            break
 
-                        if msg_id in seen_message_ids:
-                            if not last_offset_id or msg_id < last_offset_id:
-                                last_offset_id = msg_id
+                        if msg_id in seen_message_ids or msg_id in selected_ids:
                             continue
 
                         # Date filtering (messages arrive newest→oldest)
@@ -1174,18 +1243,21 @@ class TelegramClient:
                                 f"Reached message older than from_date "
                                 f"({message_date} < {from_date}), stopping"
                             )
-                            return
+                            stop_at_boundary = True
+                            break
                         if to_date and message_date and message_date > to_date:
-                            if not last_offset_id or msg_id < last_offset_id:
-                                last_offset_id = msg_id
                             continue
+                        selected.append(parsed)
+                        selected_ids.add(msg_id)
 
-                        exported = await self._convert_message_with_refetch(
-                            chat_id, parsed
-                        )
+                    outcomes = await self._convert_history_batch_with_refetch(
+                        chat_id, selected, refetch_batches, is_cancelled_fn,
+                    )
+                    for parsed, (exported, conversion_error) in zip(selected, outcomes):
+                        if conversion_error is not None:
+                            raise conversion_error
 
-                        # Keep this message eligible for retry when the rich
-                        # page RPC raises FloodWait.
+                        msg_id = parsed.id
                         seen_message_ids.add(msg_id)
                         seen_message_order.append(msg_id)
                         if len(seen_message_order) > self._SEEN_IDS_MAX:
@@ -1203,6 +1275,9 @@ class TelegramClient:
                         if message_count % 100 == 0:
                             logger.debug(f"Exported {message_count} topic messages...")
 
+                    if stop_at_boundary:
+                        return
+                    last_offset_id = page_last_id
                     if last_offset_id == page_offset_id:
                         raise RuntimeError("Topic history pagination did not advance")
 

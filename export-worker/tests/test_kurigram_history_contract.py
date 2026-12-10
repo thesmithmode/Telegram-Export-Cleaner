@@ -41,12 +41,12 @@ async def test_worker_history_ceiling_and_min_id_survive_kurigram_translation(mo
     worker.is_connected = True
     worker.client = Client("kurigram-contract", api_id=1, api_hash="contract")
 
-    async def convert(_chat_id, message):
+    async def convert(message):
         from models import ExportedMessage
 
         return ExportedMessage(id=message.id, date=message.date.isoformat(), text="ok")
 
-    worker._convert_message_with_refetch = convert
+    worker._convert_message = convert
     to_date = datetime(2025, 1, 31, 23, 59, 59, tzinfo=timezone.utc)
     from_date = datetime(2025, 1, 1, tzinfo=timezone.utc)
 
@@ -105,6 +105,8 @@ async def test_worker_tightens_max_id_after_floodwait_resume(monkeypatch):
             return [message]
         if len(captured) == 2:
             raise FloodWait(1)
+        if len(captured) == 3:
+            return [message]
         return []
 
     async def no_wait(*args, **kwargs):
@@ -116,7 +118,7 @@ async def test_worker_tightens_max_id_after_floodwait_resume(monkeypatch):
     worker = TelegramClient()
     worker.is_connected = True
     worker.client = Client("kurigram-resume-contract", api_id=1, api_hash="contract")
-    worker._convert_message_with_refetch = lambda *_: _resolved_export()
+    worker._convert_message = lambda *_: _resolved_export()
 
     result = [
         item async for item in worker.get_chat_history(
@@ -125,15 +127,13 @@ async def test_worker_tightens_max_id_after_floodwait_resume(monkeypatch):
     ]
 
     assert len(result) == 1
-    # Initial exclusive ceiling is 501 -> inclusive max_id 500, then retry
-    # must continue below the last finalized message (400).
-    # First two requests belong to Kurigram's own pagination of the initial
-    # iterator; the third starts a fresh worker iterator after FloodWait.
-    assert [call["max_id"] for call in captured] == [501, 501, 400]
+    # The first iterator saw an unfinalized row before FloodWait. The retry
+    # replays that row from the original ceiling, then finishes the iterator.
+    assert [call["max_id"] for call in captured] == [501, 501, 501, 501]
 
 
 @pytest.mark.asyncio
-async def test_normal_history_requests_only_remaining_limit_after_floodwait(monkeypatch):
+async def test_normal_history_replays_unfinalized_window_after_floodwait(monkeypatch):
     captured = []
     rows = [
         SimpleNamespace(id=400, date=datetime(2025, 1, 15, tzinfo=timezone.utc)),
@@ -148,7 +148,7 @@ async def test_normal_history_requests_only_remaining_limit_after_floodwait(monk
         if len(captured) == 2:
             raise FloodWait(1)
         if len(captured) == 3:
-            return rows[1:][:kwargs["limit"]]
+            return rows[:kwargs["limit"]]
         return []
 
     async def no_wait(*args, **kwargs):
@@ -160,12 +160,12 @@ async def test_normal_history_requests_only_remaining_limit_after_floodwait(monk
     worker.is_connected = True
     worker.client = Client("kurigram-limit-contract", api_id=1, api_hash="contract")
 
-    async def convert(_chat_id, message):
+    async def convert(message):
         from models import ExportedMessage
 
         return ExportedMessage(id=message.id, date=message.date.isoformat(), text="ok")
 
-    worker._convert_message_with_refetch = convert
+    worker._convert_message = convert
     result = [
         message async for message in worker.get_chat_history(
             123, limit=2, offset_id=501, require_complete=True,
@@ -173,8 +173,10 @@ async def test_normal_history_requests_only_remaining_limit_after_floodwait(monk
     ]
 
     assert [message.id for message in result] == [400, 399]
-    assert [call["limit"] for call in captured] == [2, 2, 1]
-    assert captured[-1]["max_id"] == 400
+    # Neither candidate in the interrupted first iterator was finalized, so
+    # the retry keeps the full remaining limit and the original ceiling.
+    assert [call["limit"] for call in captured] == [2, 2, 2]
+    assert captured[-1]["max_id"] == 501
 
 
 @pytest.mark.asyncio
@@ -204,13 +206,13 @@ async def test_topic_history_requests_only_remaining_limit_after_floodwait(monke
     async def parse(_client, raw, _users, _chats):
         return raw
 
-    async def convert(_chat_id, message):
+    async def convert(message):
         from models import ExportedMessage
 
         return ExportedMessage(id=message.id, date=message.date.isoformat(), text="ok")
 
     monkeypatch.setattr("pyrogram_client.pyrogram_types.Message._parse", parse)
-    worker._convert_message_with_refetch = convert
+    worker._convert_message = convert
     result = [
         message async for message in worker._get_topic_history(
             chat_id=123, topic_id=42, limit=2,
