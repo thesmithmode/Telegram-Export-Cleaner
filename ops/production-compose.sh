@@ -20,7 +20,8 @@ deployment_preflight() {
     return 1
   fi
   version=${version#v}
-  if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+][A-Za-z0-9.-]+)?$ ]] ||
+  # Ubuntu appends package metadata, e.g. +ds1-0ubuntu1~24.04.1.
+  if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+][A-Za-z0-9.~-]+)?$ ]] ||
      [[ "$(printf '%s\n' "$minimum" "${version%%+*}" | sort -V | head -n 1)" != "$minimum" ]]; then
     echo "FAIL: Docker Compose $minimum or newer is required" >&2
     return 1

@@ -9,7 +9,7 @@
 ## Требования
 
 - Ubuntu 22.04 / Debian 12
-- Docker 24+ + Compose Plugin 2.39.4 или новее (`docker compose`, не `docker-compose`)
+- Docker 24+ + Compose Plugin 2.39.4 или новее (`docker compose`, не `docker-compose`). Версии пакетов Ubuntu с суффиксом после `+` поддерживаются; проверяются первые три числа.
 - 2 GB RAM минимум (рекомендуется 4 GB)
 - 20 GB диск (cache-data + dashboard.db)
 - Открытые порты: **22** (SSH), **80** (HTTP), **443** (HTTPS)
