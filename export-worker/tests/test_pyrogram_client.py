@@ -2654,11 +2654,13 @@ class TestPersistentPeerStorageAdapter:
         storage = self.make_adapter(cache_db)
         await storage.open()
         await self.store_channel(storage, 100, "expired_name")
-        storage._peer_cache.execute(
-            "UPDATE chat_peer_usernames SET updated_at = ? WHERE id = 100",
-            (int(time.time()) - 8 * 60 * 60 - 1,),
-        )
-        storage._peer_cache.commit()
+        await storage._run_peer_cache(lambda: (
+            storage._peer_cache.execute(
+                "UPDATE chat_peer_usernames SET updated_at = ? WHERE id = 100",
+                (int(time.time()) - 8 * 60 * 60 - 1,),
+            ),
+            storage._peer_cache.commit(),
+        ))
         await storage.close()
 
         reopened = self.make_adapter(cache_db)
@@ -2675,14 +2677,43 @@ class TestPersistentPeerStorageAdapter:
         await self.store_channel(storage, 10, "peer10", 10)
         await self.store_channel(storage, 11, "peer11", 11)
         await self.store_channel(storage, 12, "peer12", 12)
-        rows = storage._peer_cache.execute(
+        rows = await storage._run_peer_cache(lambda: storage._peer_cache.execute(
             "SELECT id FROM chat_peers ORDER BY id"
-        ).fetchall()
+        ).fetchall())
         assert rows == [(11,), (12,)]
         await self.store_channel(storage, 12, None, 12)
-        assert storage._peer_cache.execute(
+        assert await storage._run_peer_cache(lambda: storage._peer_cache.execute(
             "SELECT id FROM chat_peers ORDER BY id"
-        ).fetchall() == [(11,)]
+        ).fetchall()) == [(11,)]
+        await storage.close()
+
+    @pytest.mark.asyncio
+    async def test_sqlite_lock_does_not_block_event_loop(self, tmp_path):
+        import sqlite3
+        import asyncio
+
+        storage = self.make_adapter(tmp_path / "messages.db")
+        await storage.open()
+        lock = sqlite3.connect(tmp_path / storage.PEER_CACHE_FILENAME, timeout=1)
+        lock.execute("BEGIN EXCLUSIVE")
+        lock.execute("UPDATE chat_peers SET updated_at = updated_at")
+        write = asyncio.create_task(self.store_channel(storage, 500, "locked_name"))
+        ticks = 0
+
+        async def heartbeat():
+            nonlocal ticks
+            while not write.done():
+                ticks += 1
+                await asyncio.sleep(0.01)
+
+        beat = asyncio.create_task(heartbeat())
+        await asyncio.sleep(0.12)
+        lock.rollback()
+        lock.close()
+        await write
+        await beat
+        assert ticks >= 5
+        assert (await storage.get_peer_by_username("locked_name")).access_hash == 99
         await storage.close()
 
     @pytest.mark.asyncio
