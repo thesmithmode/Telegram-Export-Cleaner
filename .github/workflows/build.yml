@@ -78,19 +78,6 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Start exact Java image under production Compose
-        env:
-          TEC_JAVA_IMAGE_TAG: ${{ steps.meta.outputs.version }}
-        run: bash ops/check-java-production-image.sh "$TEC_JAVA_IMAGE_TAG"
-
-      - name: Push checked Java image
-        env:
-          TEC_JAVA_IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
-        run: |
-          while IFS= read -r tag; do
-            if [ -n "$tag" ]; then docker push "$tag"; fi
-          done <<< "$TEC_JAVA_IMAGE_TAGS"
-
       - name: Extract python-worker metadata
         id: python_meta
         uses: docker/metadata-action@v5
@@ -100,17 +87,31 @@ jobs:
             type=raw,value=latest
             type=sha,prefix=,format=short
 
-      - name: Build and push Python worker
+      - name: Build Python worker
         uses: docker/build-push-action@v6
         with:
           context: ./export-worker
           file: export-worker/Dockerfile
           build-contexts: redis-scripts=./src/main/resources/redis
-          push: true
+          load: true
           tags: ${{ steps.python_meta.outputs.tags }}
           labels: ${{ steps.python_meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Start exact Java and Python images under production Compose
+        env:
+          TEC_JAVA_IMAGE_TAG: ${{ steps.meta.outputs.version }}
+        run: bash ops/check-java-production-image.sh "$TEC_JAVA_IMAGE_TAG" with-worker
+
+      - name: Push checked Java and Python images
+        env:
+          TEC_JAVA_IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+          TEC_WORKER_IMAGE_TAGS: ${{ steps.python_meta.outputs.tags }}
+        run: |
+          while IFS= read -r tag; do
+            if [ -n "$tag" ]; then docker push "$tag"; fi
+          done <<< "$(printf '%s\n%s\n' "$TEC_JAVA_IMAGE_TAGS" "$TEC_WORKER_IMAGE_TAGS")"
 
   # ─── 3. Деплой на сервер ─────────────────────────────────────────────────────
   deploy:
@@ -478,7 +479,7 @@ jobs:
               exit 1
             fi
             CANDIDATE_WORKER_MAY_HAVE_RUN=1
-            if ! docker start "$CANDIDATE_WORKER_ID" >/dev/null; then
+            if ! deployment_start_candidate_worker "$CANDIDATE_WORKER_ID" candidate_compose; then
               # A failed start command alone does not prove the container never ran.
               # Only accept a positive stay-created signal from the exact candidate.
               if CANDIDATE_STATE=$(docker inspect --format='{{.State.Status}} {{.State.StartedAt}}' "$CANDIDATE_WORKER_ID") &&

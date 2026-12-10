@@ -50,6 +50,16 @@ previous_image_matches() {
   [[ -n "$running_id" && "$expected_id" == "$running_id" ]]
 }
 
+# Compose supplies environment-backed secrets at start, not at create.
+deployment_start_candidate_worker() {
+  local expected=$1
+  shift
+  [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || return 1
+  [[ "$(docker inspect --format '{{.Id}}' telegram-export-worker)" == "$expected" ]] || return 1
+  "$@" start python-worker || return 1
+  [[ "$(docker inspect --format '{{.Id}}' telegram-export-worker)" == "$expected" ]]
+}
+
 deployment_promote() {
   # Rename a symlink atomically. The resolved Compose/env pair is never mixed
   # with files from another release, including if this process is interrupted.
