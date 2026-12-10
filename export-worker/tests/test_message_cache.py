@@ -1331,6 +1331,11 @@ class TestEviction:
             assert 0 < pages <= 256
             assert os.stat(cache.db_path).st_size < size_before
             assert await cache.reclaim_idle_pages() > 0
+            for _ in range(20):
+                if await cache.reclaim_idle_pages() == 0:
+                    break
+            async with cache._db.execute("PRAGMA freelist_count") as cursor:
+                assert await cursor.fetchone() == (0,)
         finally:
             await cache.close()
 

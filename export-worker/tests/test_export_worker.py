@@ -1034,6 +1034,53 @@ async def test_job_watchdog_allows_forty_minutes_of_real_progress(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_job_watchdog_does_not_pause_delivery_for_unrelated_telegram_cooldown(monkeypatch):
+    worker = ExportWorker()
+    clock = [100.0]
+    monkeypatch.setattr("main.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("main.TelegramClient._global_flood_until", 130.0)
+    monkeypatch.setattr(worker, "_JOB_IDLE_TIMEOUT_SECONDS", 3.0)
+    state = {
+        "task_id": "job", "stage": "send", "deadline": 200.0,
+        "last_progress": 100.0, "idle_anchor": 100.0, "idle_last_check": 100.0,
+        "idle_elapsed": 0.0, "idle_pause_until": 100.0, "timeout_reason": None,
+    }
+
+    async def advance(seconds):
+        clock[0] += seconds
+
+    monkeypatch.setattr("main.asyncio.sleep", advance)
+    with pytest.raises(TimeoutError, match="no progress"):
+        await worker._job_timeout_watchdog(state)
+    assert clock[0] == 103.0
+    assert state["timeout_reason"] == "idle"
+
+
+@pytest.mark.asyncio
+async def test_deadline_wrapper_cleans_up_processing_when_worker_is_stopped():
+    worker = ExportWorker()
+    job = ExportRequest(task_id="shutdown", user_id=1, chat_id=2)
+    entered, finished = asyncio.Event(), asyncio.Event()
+
+    async def process(_job):
+        entered.set()
+        try:
+            await asyncio.Future()
+        finally:
+            finished.set()
+
+    worker.process_job = process
+    task = asyncio.create_task(worker._process_job_with_deadline(job))
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert finished.is_set()
+    assert worker._executing_job is None
+    assert worker._job_timeout_state is None
+
+
+@pytest.mark.asyncio
 async def test_initialize_refuses_staging_recovery_with_pending_delivery(tmp_path, monkeypatch):
     worker = ExportWorker()
     monkeypatch.setattr("main.settings.CACHE_DB_PATH", str(tmp_path / "messages.db"))
@@ -3095,3 +3142,26 @@ async def test_queue_position_requests_are_spaced_and_same_task_is_cooled_down()
     assert len(sent_at) == 3
     assert all(later - earlier >= 0.2 for earlier, later in zip(sent_at, sent_at[1:]))
     assert sent_at[-1] - sent_at[0] >= 0.4
+
+
+@pytest.mark.asyncio
+async def test_queue_update_skips_unchanged_bucket_and_bounds_tracked_tasks(monkeypatch):
+    worker = _queue_position_worker([])
+    worker._QUEUE_POSITION_MAX_TRACKED_TASKS = 1
+    now = [1000.0]
+    monkeypatch.setattr("main.time.monotonic", lambda: now[0])
+    first = _queue_position_job("first")
+    next_job = _queue_position_job("next")
+
+    await worker._notify_queue_position(first, 5, 50, "2-5")
+    now[0] += 65
+    await worker._notify_queue_position(first, 3, 45, "2-5")
+    assert worker.java_client.update_queue_position.await_count == 1
+
+    await worker._notify_queue_position(first, 1, 45, "1")
+    now[0] += 1
+    await worker._notify_queue_position(next_job, 2, 45, "2-5")
+
+    assert worker.java_client.update_queue_position.await_count == 3
+    assert dict(worker._queue_position_last_bucket) == {"next": "2-5"}
+    assert list(worker._queue_position_last_update) == ["next"]
