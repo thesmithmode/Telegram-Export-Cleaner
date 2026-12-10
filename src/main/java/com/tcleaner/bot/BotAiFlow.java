@@ -35,6 +35,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 @Service
@@ -108,6 +109,13 @@ public class BotAiFlow {
         }
     }
 
+    private enum RecapStage {
+        QUEUED(false), PREPARING(false), PROVIDER(false), DELIVERING(false),
+        DONE(true), FAILED(true), CANCELLED(true);
+        final boolean terminal;
+        RecapStage(boolean terminal) { this.terminal = terminal; }
+    }
+
     private static final class Job {
         final AtomicBoolean cancelled = new AtomicBoolean();
         final String id = UUID.randomUUID().toString();
@@ -115,6 +123,10 @@ public class BotAiFlow {
         volatile boolean started;
         FutureTask<Void> task;
         volatile ScheduledFuture<?> timeout;
+        final AtomicReference<RecapStage> stage = new AtomicReference<>(RecapStage.QUEUED);
+        final AtomicBoolean updatePending = new AtomicBoolean();
+        volatile int statusMessageId;
+        volatile String lastStatus;
 
         Job(Instant deadline) {
             this.deadline = deadline;
@@ -136,6 +148,8 @@ public class BotAiFlow {
     private final ThreadPoolExecutor keyChecks = new ThreadPoolExecutor(2, 2, 0, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(8));
     private final ScheduledThreadPoolExecutor deadlines = new ScheduledThreadPoolExecutor(1);
+    private final ThreadPoolExecutor recapNotices = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(16));
     private final ThreadPoolExecutor notices = new ThreadPoolExecutor(2, 2, 0, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(16), new ThreadPoolExecutor.DiscardPolicy());
     private final AiVault vault;
@@ -589,6 +603,8 @@ public class BotAiFlow {
                 Arrays.fill(key, (byte) 0);
             }
         } catch (AiProviders.Failure ex) {
+            LOG.info("Key setup failed stage=catalog provider={} error={} status={} code={}",
+                    provider, ex.error(), ex.providerStatus(), ex.providerCode());
             keyFailure(owner, flow, "error_" + ex.error().name().toLowerCase(java.util.Locale.ROOT));
         } catch (RuntimeException ex) {
             keyFailure(owner, flow, "unavailable");
@@ -649,7 +665,7 @@ public class BotAiFlow {
                 if (validationAdmission == null) {
                     providers.get(flow.provider).probeRecap(key, flow.model);
                 } else {
-                    var decision = validationAdmission.acquire(owner, flow.provider);
+                    var decision = validationAdmission.acquireProbe(owner, flow.provider);
                     if (!decision.admitted()) {
                         probeAdmissionDenied(owner, flow);
                         return;
@@ -678,6 +694,8 @@ public class BotAiFlow {
                 Arrays.fill(key, (byte) 0);
             }
         } catch (AiProviders.Failure ex) {
+            LOG.info("Key setup failed stage=probe provider={} error={} status={} code={}",
+                    flow.provider, ex.error(), ex.providerStatus(), ex.providerCode());
             probeFailure(owner, flow, "error_" + ex.error().name().toLowerCase(java.util.Locale.ROOT),
                     ex.error() == AiProviders.Error.AUTH);
         } catch (RuntimeException ex) {
@@ -1189,8 +1207,10 @@ public class BotAiFlow {
                 if (flow.recoveryId != null) {
                     vault.forgetRecap(owner, flow.recoveryId);
                 }
-                send(owner, label(owner, "queued"),
-                        List.of(row(label(owner, "cancel_action"), "ai:cancelrecap:" + job.id)));
+                String status = recapStatus(owner, job);
+                job.lastStatus = status;
+                job.statusMessageId = messenger.sendAiStatusGetId(owner, status, recapStatusKeyboard(owner, job));
+                requestRecapStatus(owner, job);
             }
         } catch (RejectedExecutionException ex) {
             stopTimeout(job);
@@ -1199,15 +1219,85 @@ public class BotAiFlow {
         }
     }
 
+    private String recapStatus(long owner, Job job) {
+        return switch (job.stage.get()) {
+            case QUEUED -> {
+                int position = 1;
+                boolean waiting = false;
+                for (Object queued : requests.getQueue().toArray()) {
+                    if (queued == job.task) {
+                        waiting = true;
+                        break;
+                    }
+                    position++;
+                }
+                yield waiting ? label(owner, "recap_waiting_position", position) : label(owner, "queued");
+            }
+            case PREPARING -> label(owner, "recap_preparing");
+            case PROVIDER -> label(owner, "recap_provider");
+            case DELIVERING -> label(owner, "recap_delivering");
+            case DONE -> label(owner, "recap_done");
+            case FAILED -> label(owner, "recap_failed");
+            case CANCELLED -> label(owner, "cancelled");
+        };
+    }
+
+    private InlineKeyboardMarkup recapStatusKeyboard(long owner, Job job) {
+        var rows = job.stage.get().terminal ? List.<InlineKeyboardRow>of()
+                : List.of(row(label(owner, "cancel_action"), "ai:cancelrecap:" + job.id));
+        return InlineKeyboardMarkup.builder().keyboard(rows).build();
+    }
+
+    private void advanceRecap(long owner, Job job, RecapStage next) {
+        job.stage.getAndUpdate(previous -> previous.terminal ? previous : next);
+        requestRecapStatus(owner, job);
+    }
+
+    private void requestRecapStatus(long owner, Job job) {
+        if (job.statusMessageId <= 0 || !job.updatePending.compareAndSet(false, true)) {
+            return;
+        }
+        // Separate from the bounded model worker and analysis deadline executors.
+        try {
+            recapNotices.execute(() -> {
+                String status = null;
+                try {
+                    status = recapStatus(owner, job);
+                    if (!status.equals(job.lastStatus)
+                            && messenger.tryEditMessage(owner, job.statusMessageId, status, recapStatusKeyboard(owner, job))) {
+                        job.lastStatus = status;
+                    }
+                } finally {
+                    job.updatePending.set(false);
+                }
+                if (status != null && !status.equals(recapStatus(owner, job)) && job.stage.get().terminal) {
+                    // A final state arriving during the last edit must win, even after removal from jobs.
+                    requestRecapStatus(owner, job);
+                }
+            });
+        } catch (RejectedExecutionException ex) {
+            job.updatePending.set(false);
+        }
+    }
+
+    @Scheduled(fixedDelay = 5_000)
+    void refreshRecapPositions() {
+        jobs.forEach(this::requestRecapStatus);
+    }
+
     private void expireAnalysis(long owner, Job job, Flow flow) {
         boolean notify;
         synchronized (job) {
             notify = jobs.remove(owner, job) && !job.cancelled.get();
+            if (notify) {
+                job.stage.getAndUpdate(previous -> previous.terminal ? previous : RecapStage.FAILED);
+            }
             job.cancelled.set(true);
         }
         requests.remove(job.task);
         job.task.cancel(true);
         if (notify) {
+            advanceRecap(owner, job, RecapStage.FAILED);
             notices.execute(() -> sendRecovery(owner, flow, "analysis_timeout", true));
         }
     }
@@ -1225,6 +1315,7 @@ public class BotAiFlow {
         long startedAt = System.nanoTime();
         try {
             checkActive(job);
+            advanceRecap(owner, job, RecapStage.PREPARING);
             if (!matchesActiveProfile(owner, flow)) {
                 reportJob(owner, job, "expired");
                 return;
@@ -1243,6 +1334,7 @@ public class BotAiFlow {
                 }) == null) {
                     throw new CancellationException();
                 }
+                advanceRecap(owner, job, RecapStage.PROVIDER);
                 String answer = provider.generateRecap(key, flow.model, flow.instruction,
                         new String(content, StandardCharsets.UTF_8));
                 if (answer.contains(new String(key, StandardCharsets.US_ASCII))) {
@@ -1250,8 +1342,10 @@ public class BotAiFlow {
                     return;
                 }
                 checkActive(job);
+                advanceRecap(owner, job, RecapStage.DELIVERING);
                 if (deliver(owner, job, answer)) {
                     checkActive(job);
+                    advanceRecap(owner, job, RecapStage.DONE);
                     sendRecovery(owner, flow, null, false);
                 } else {
                     reportRetry(owner, job, flow, "unavailable");
@@ -1283,6 +1377,7 @@ public class BotAiFlow {
         } catch (RuntimeException ex) {
             reportJob(owner, job, "unavailable");
         } finally {
+            advanceRecap(owner, job, job.cancelled.get() ? RecapStage.CANCELLED : RecapStage.FAILED);
             stopTimeout(job);
             jobs.remove(owner, job);
         }
@@ -1448,8 +1543,10 @@ public class BotAiFlow {
                 return null;
             }
             notice = job.started ? CancelNotice.STARTED : CancelNotice.QUEUED;
+            job.stage.getAndUpdate(previous -> previous.terminal ? previous : RecapStage.CANCELLED);
             jobs.remove(owner, job);
         }
+        requestRecapStatus(owner, job);
         // The fixed-size executor still owns any provider call already in progress.
         removeQueuedAnalysis(job);
         return notice;
@@ -1512,6 +1609,7 @@ public class BotAiFlow {
         keyChecks.shutdownNow();
         deadlines.shutdownNow();
         notices.shutdownNow();
+        recapNotices.shutdownNow();
     }
 
     private void replace(long owner, Flow flow) {
