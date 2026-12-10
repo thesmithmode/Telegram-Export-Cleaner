@@ -371,7 +371,7 @@ class RedisFenceIntegrationTest(unittest.TestCase):
                     "recovered-ambiguous")
             self.assertEqual(command("EVAL", recovery_lua, "3",
                                      "telegram_export_processing", "telegram_export",
-                                     "telegram_export_recovery_review"), "3")
+                                     "telegram_export_recovery_review", "3", "1000", "2592000"), "3")
             self.assertEqual(command("LRANGE", "telegram_export_recovery_review",
                                      "0", "-1"), payload_json)
             review_records = command("LRANGE",
@@ -451,7 +451,7 @@ class RedisFenceIntegrationTest(unittest.TestCase):
             command("SET", "job:sending:active-send", "active-send")
             self.assertEqual(command("EVAL", recovery_lua, "3",
                                      "telegram_export_processing", "telegram_export",
-                                     "telegram_export_recovery_review"), "3")
+                                     "telegram_export_recovery_review", "3", "1000", "2592000"), "3")
             self.assertEqual(command("EXISTS", "job:sending:active-send"), "1")
             self.assertEqual(command("EXISTS", "job:delivery-started:active-send"), "0")
             result = subprocess.run([str(SCRIPT)], env=guard_env, text=True,
