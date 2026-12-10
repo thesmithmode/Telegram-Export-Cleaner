@@ -270,9 +270,8 @@ class TestCountCancellation:
             await worker._await_count_with_cancellation(job, completed_count)
 
     @pytest.mark.asyncio
-    async def test_count_heartbeat_runs_while_request_is_pending(self):
+    async def test_count_request_wait_does_not_fake_progress(self):
         worker = ExportWorker()
-        worker._COUNT_HEARTBEAT_INTERVAL_SECONDS = 0
         worker._CANCEL_POLL_INTERVAL_SECONDS = 0.001
         worker.is_cancelled = AsyncMock(return_value=False)
         worker.heartbeat = AsyncMock()
@@ -318,7 +317,7 @@ class TestCountCancellation:
         assert count_stopped.is_set()
 
     @pytest.mark.asyncio
-    async def test_result_send_keepalive_renews_marker_and_heartbeat(self):
+    async def test_result_send_keepalive_renews_marker_without_faking_progress(self):
         worker = ExportWorker()
         worker.control_redis = AsyncMock()
         worker._SEND_HEARTBEAT_INTERVAL_SECONDS = 0.01
@@ -326,17 +325,15 @@ class TestCountCancellation:
         keepalive = asyncio.create_task(worker._keep_result_send_claim_alive("export_send"))
         try:
             for _ in range(10):
-                if worker.control_redis.expire.await_count and worker.heartbeat.await_count:
+                if worker.control_redis.expire.await_count:
                     break
                 await asyncio.sleep(0.01)
         finally:
             keepalive.cancel()
             await asyncio.gather(keepalive, return_exceptions=True)
 
-        worker.control_redis.expire.assert_awaited_with(
-            "job:sending:export_send", worker._SEND_MARKER_TTL_SECONDS
-        )
-        worker.heartbeat.assert_awaited_with("export_send", stage="send")
+        assert call("job:sending:export_send", worker._SEND_MARKER_TTL_SECONDS) in worker.control_redis.expire.await_args_list
+        worker.heartbeat.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_process_job_finalizes_cancelled_empty_export_result(self):
@@ -949,6 +946,90 @@ async def test_process_job_deadline_distinguishes_early_timeout_delivery_cancel_
     await worker._process_job_with_deadline(job)
     worker._handle_unexpected_error.assert_awaited_once()
     assert worker._executing_job is None
+
+
+def test_message_count_timeout_budget_is_bounded_and_never_shortens_base():
+    assert ExportWorker._timeout_for_message_count(1800, None) == 1800
+    assert ExportWorker._timeout_for_message_count(1800, 0) == 1800
+    assert ExportWorker._timeout_for_message_count(1800, 100_000) == 2600
+    assert ExportWorker._timeout_for_message_count(1800, 10_000_000) == 6 * 60 * 60
+
+    worker = ExportWorker()
+    worker._job_timeout_state = {
+        "task_id": "budget", "started": 100.0, "base_timeout": 1800.0,
+        "deadline": 1900.0, "idle_pause_until": 100.0,
+    }
+    worker._apply_known_message_count(100_000)
+    assert worker._job_timeout_state["deadline"] == 2700.0
+
+
+@pytest.mark.asyncio
+async def test_job_watchdog_excludes_known_floodwait_from_idle_budget_but_not_absolute(monkeypatch):
+    worker = ExportWorker()
+    clock = [100.0]
+    monkeypatch.setattr("main.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr(worker, "_JOB_IDLE_TIMEOUT_SECONDS", 3.0)
+    monkeypatch.setattr(worker, "_JOB_WATCHDOG_POLL_SECONDS", 1.0)
+
+    async def advance(seconds):
+        clock[0] += seconds
+
+    monkeypatch.setattr("main.asyncio.sleep", advance)
+    worker._job_timeout_state = {
+        "task_id": "flood", "idle_pause_until": 100.0, "started": 100.0,
+        "base_timeout": 20.0, "deadline": 120.0,
+    }
+    await worker._floodwait_callback("flood", None)(5)
+    assert worker._job_timeout_state["idle_pause_until"] == 105.0
+    state = {
+        "stage": "fetch",
+        "deadline": 120.0,
+        "last_progress": 100.0,
+        "idle_anchor": 100.0,
+        "idle_last_check": 100.0,
+        "idle_elapsed": 0.0,
+        "idle_pause_until": 105.0,
+        "timeout_reason": None,
+    }
+    with pytest.raises(TimeoutError, match="no progress"):
+        await worker._job_timeout_watchdog(state)
+    assert clock[0] == 108.0
+    assert state["timeout_reason"] == "idle"
+
+    clock[0] = 100.0
+    state.update(deadline=103.0, idle_last_check=100.0, idle_elapsed=0.0,
+                 idle_pause_until=110.0, timeout_reason=None)
+    with pytest.raises(TimeoutError, match="absolute"):
+        await worker._job_timeout_watchdog(state)
+    assert state["timeout_reason"] == "absolute"
+
+
+@pytest.mark.asyncio
+async def test_job_watchdog_allows_forty_minutes_of_real_progress(monkeypatch):
+    worker = ExportWorker()
+    clock = [100.0]
+    monkeypatch.setattr("main.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("main.TelegramClient._global_flood_until", 0)
+    state = {
+        "task_id": "large", "stage": "fetch",
+        "started": 100.0, "base_timeout": 1800.0, "deadline": 1900.0,
+        "last_progress": 100.0, "idle_anchor": 100.0, "idle_last_check": 100.0,
+        "idle_elapsed": 0.0, "idle_pause_until": 100.0, "timeout_reason": None,
+    }
+    worker._job_timeout_state = state
+    worker._apply_known_message_count(100_000)
+
+    async def advance(_seconds):
+        clock[0] += 60
+        worker._mark_job_progress("large", "fetch")
+        if clock[0] >= 2500:
+            raise asyncio.CancelledError()
+
+    monkeypatch.setattr("main.asyncio.sleep", advance)
+    with pytest.raises(asyncio.CancelledError):
+        await worker._job_timeout_watchdog(state)
+    assert clock[0] == 2500
+    assert state["timeout_reason"] is None
 
 
 @pytest.mark.asyncio
@@ -2764,11 +2845,8 @@ class TestHeartbeat:
             "worker:heartbeat:task_abc"
         )
 
-    async def test_cancel_checker_emits_heartbeat_as_side_effect(self):
-        """Главный инвариант: cancel-poll и heartbeat ходят парой.
-        Pyrogram-слой зовёт is_cancelled_fn каждые 200 сообщений и каждую
-        секунду в FloodWait → автоматически получаем heartbeat на той же
-        частоте без отдельного таймера."""
+    async def test_cancel_checker_renews_leases_without_faking_progress(self):
+        """Cancel polling keeps ownership alive without reporting work progress."""
         worker = ExportWorker()
         worker.control_redis = AsyncMock()
         worker.control_redis.get = AsyncMock(return_value=None)  # не отменено
@@ -2777,18 +2855,16 @@ class TestHeartbeat:
         result = await check()
 
         assert result is False
-        # heartbeat SET вызван
         set_calls = worker.control_redis.set.call_args_list
-        assert any(
-            call_args[0][0] == "worker:heartbeat:task_abc"
-            for call_args in set_calls
-        ), "cancel-poll должен эмитить heartbeat как side-effect"
+        assert not any(c.args[0] == "worker:heartbeat:task_abc" for c in set_calls)
+        # Processing and queue leases are renewed.
+        assert any(c.args[0] == "job:processing:task_abc" for c in set_calls)
+        assert any(c.args[0] == "queue_msg:task_abc" for c in worker.control_redis.expire.call_args_list)
         # cancel-get тоже вызван
         worker.control_redis.get.assert_called_once_with("cancel_export:task_abc")
 
-    async def test_cancel_checker_heartbeat_failure_does_not_break_cancel(self):
-        """Если heartbeat сломался — cancel всё равно должен работать.
-        Это критично: отмена важнее мониторинга."""
+    async def test_cancel_checker_lease_failure_does_not_break_cancel(self):
+        """Lease observability failures must not block cancellation."""
         worker = ExportWorker()
         worker.control_redis = AsyncMock()
         worker.control_redis.set = AsyncMock(side_effect=ConnectionError("down"))
@@ -2797,7 +2873,25 @@ class TestHeartbeat:
         check = worker._make_cancel_checker("task_abc")
         result = await check()
 
-        assert result is True, "cancel должен работать даже если heartbeat упал"
+        assert result is True
+        worker.control_redis.get.assert_called_once_with("cancel_export:task_abc")
+
+    async def test_cancel_checker_does_not_emit_heartbeat_as_side_effect(self):
+        """An idle wait must not look like useful work to liveness observers."""
+        worker = ExportWorker()
+        worker.control_redis = AsyncMock()
+        worker.control_redis.get = AsyncMock(return_value=None)
+
+        check = worker._make_cancel_checker("task_abc")
+        result = await check()
+
+        assert result is False
+        set_calls = worker.control_redis.set.call_args_list
+        assert not any(
+            call_args.args[0] == "worker:heartbeat:task_abc"
+            for call_args in set_calls
+        )
+        worker.control_redis.get.assert_called_once_with("cancel_export:task_abc")
 
     async def test_cleanup_job_clears_heartbeat(self):
         """После завершения job — убираем heartbeat, чтобы observer видел

@@ -98,7 +98,6 @@ class _JsonlMessageIterator:
 class ExportWorker:
 
     _CANCEL_POLL_INTERVAL_SECONDS = 0.25
-    _COUNT_HEARTBEAT_INTERVAL_SECONDS = 15.0
     _CANCELLED_REQUEST_SHUTDOWN_TIMEOUT_SECONDS = 0.25
     _SEND_MARKER_TTL_SECONDS = 60 * 60
     _SEND_HEARTBEAT_INTERVAL_SECONDS = 30.0
@@ -130,6 +129,83 @@ class ExportWorker:
         self._delivery_journal: Optional[DeliveryJournal] = None
         self._pending_deliveries: dict[str, dict] = {}
         self._next_delivery_retry = 0.0
+        self._job_timeout_state: Optional[dict] = None
+
+    # A quiet page can be slow, but an actually idle worker should eventually
+    # release its lease. Known Telegram FloodWaits suspend only this watchdog;
+    # the absolute job budget continues to run.
+    _JOB_IDLE_TIMEOUT_SECONDS = 600.0
+    _JOB_MAX_TIMEOUT_SECONDS = 6 * 60 * 60
+    _JOB_WATCHDOG_POLL_SECONDS = 1.0
+    _LEASE_RENEW_INTERVAL_SECONDS = 30.0
+
+    @classmethod
+    def _timeout_for_message_count(cls, base_timeout: float, count: Optional[int]) -> float:
+        if count is None:
+            return float(base_timeout)
+        return max(
+            float(base_timeout),
+            min(cls._JOB_MAX_TIMEOUT_SECONDS, 600.0 + max(0, count) / 50.0),
+        )
+
+    def _mark_job_progress(self, task_id: str, stage: Optional[StageType] = None) -> None:
+        state = self._job_timeout_state
+        if state is None or state["task_id"] != task_id:
+            return
+        state["last_progress"] = time.monotonic()
+        if stage:
+            state["stage"] = stage
+
+    def _pause_idle_watchdog_for_floodwait(self, task_id: str, wait_seconds: int) -> None:
+        state = self._job_timeout_state
+        if state is None or state["task_id"] != task_id:
+            return
+        until = time.monotonic() + max(0, wait_seconds)
+        state["idle_pause_until"] = max(state["idle_pause_until"], until)
+
+    def _apply_known_message_count(self, count: Optional[int]) -> None:
+        state = self._job_timeout_state
+        if state is None or count is None:
+            return
+        proposed = state["started"] + self._timeout_for_message_count(state["base_timeout"], count)
+        state["deadline"] = max(state["deadline"], proposed)
+
+    def _floodwait_callback(self, task_id: str, tracker: Optional[ProgressTracker]):
+        async def on_floodwait(seconds: int) -> None:
+            self._pause_idle_watchdog_for_floodwait(task_id, seconds)
+            if tracker:
+                await tracker.on_floodwait(seconds)
+        return on_floodwait
+
+    async def _job_timeout_watchdog(self, state: dict) -> None:
+        """Raise once the absolute budget or unpaused idle budget is exhausted."""
+        while True:
+            now = time.monotonic()
+            if now >= state["deadline"]:
+                state["timeout_reason"] = "absolute"
+                raise TimeoutError("Job absolute deadline exceeded")
+            paused_until = state["idle_pause_until"]
+            if state["stage"] not in ("convert", "send"):
+                paused_until = max(paused_until, TelegramClient._global_flood_until)
+            if now < paused_until:
+                state["idle_elapsed"] = 0.0
+                state["idle_last_check"] = max(now, paused_until)
+            else:
+                # Account for time since last check, excluding a pause that
+                # ended between watchdog ticks.
+                last_check = state["idle_last_check"]
+                idle_elapsed = max(0.0, now - last_check)
+                if last_check < paused_until:
+                    idle_elapsed = max(0.0, now - paused_until)
+                state["idle_elapsed"] += idle_elapsed
+                state["idle_last_check"] = now
+                if state["last_progress"] > state["idle_anchor"]:
+                    state["idle_elapsed"] = 0.0
+                    state["idle_anchor"] = state["last_progress"]
+                if state["idle_elapsed"] >= self._JOB_IDLE_TIMEOUT_SECONDS:
+                    state["timeout_reason"] = "idle"
+                    raise TimeoutError("Job made no progress for 600 seconds")
+            await asyncio.sleep(min(self._JOB_WATCHDOG_POLL_SECONDS, max(0.0001, state["deadline"] - now)))
 
     @property
     def _redis_ops(self) -> RedisOps:
@@ -195,15 +271,18 @@ class ExportWorker:
         """
         batch: list[ExportedMessage] = []
         fetched_count = initial_count
+        self._mark_job_progress(job.task_id, "fetch")
         try:
             async for msg in message_iter:
                 batch.append(msg)
                 fetched_count += 1
+                self._mark_job_progress(job.task_id, "fetch")
                 if on_each_msg is not None:
                     on_each_msg(msg)
                 if len(batch) >= self._CACHE_BATCH_SIZE:
                     if await self._flush_batch_and_check_cancel(job, batch):
                         return None
+                    await self.heartbeat(job.task_id, stage="fetch")
                 if tracker:
                     await tracker.track(fetched_count)
         except ExportCancelled:
@@ -253,12 +332,15 @@ class ExportWorker:
         task interrupts the awaited RPC; the bounded wait below never waits on
         a request that does not cooperate with asyncio cancellation.
         """
+        self._mark_job_progress(job.task_id, "count")
+        await self.heartbeat(job.task_id, stage="count")
         request_task = asyncio.ensure_future(count_request)
-        last_heartbeat = time.monotonic()
+        last_lease_renewal = time.monotonic()
         try:
             while True:
                 if request_task.done():
                     result = await request_task
+                    self._apply_known_message_count(result)
                     if await self.is_cancelled(job.task_id):
                         raise ExportCancelled("cancelled while counting Telegram history")
                     return result
@@ -286,9 +368,9 @@ class ExportWorker:
                     raise ExportCancelled("cancelled while counting Telegram history")
 
                 now = time.monotonic()
-                if now - last_heartbeat >= self._COUNT_HEARTBEAT_INTERVAL_SECONDS:
-                    await self.heartbeat(job.task_id, stage="count")
-                    last_heartbeat = now
+                if now - last_lease_renewal >= self._LEASE_RENEW_INTERVAL_SECONDS:
+                    await self._renew_job_leases(job.task_id)
+                    last_lease_renewal = now
 
                 await asyncio.wait(
                     {request_task},
@@ -339,7 +421,7 @@ class ExportWorker:
             await self._redis_ops.safe_expire(
                 marker_key, self._SEND_MARKER_TTL_SECONDS, on_error_level="debug"
             )
-            await self.heartbeat(task_id, stage="send")
+            await self._renew_job_leases(task_id)
 
     async def _bail_if_cancelled_after_counting(self, job: ExportRequest) -> bool:
         """Cancel-check между tracker.counting() и get_messages_count.
@@ -359,6 +441,7 @@ class ExportWorker:
     _HEARTBEAT_TTL_SECONDS: int = 120
 
     async def heartbeat(self, task_id: str, stage: Optional[StageType] = None) -> None:
+        self._mark_job_progress(task_id, stage)
         payload = json.dumps({"ts": int(time.time()), "stage": stage or ""})
         await self._redis_ops.safe_set(
             RedisKeys.heartbeat(task_id),
@@ -390,6 +473,27 @@ class ExportWorker:
                 RedisKeys.active_export(job.user_id), task_id, 3600
             )
 
+    async def _renew_job_leases(self, task_id: str) -> None:
+        """Keep queue and cancellation leases alive without reporting progress."""
+        state = self._job_timeout_state
+        remaining = max(1, int(state["deadline"] - time.monotonic())) if state else settings.JOB_TIMEOUT
+        ttl = max(int(settings.JOB_TIMEOUT), remaining)
+        payload = json.dumps({"ts": int(time.time()), "stage": state.get("stage", "") if state else ""})
+        await self._redis_ops.safe_set_if_absent_or_same(
+            RedisKeys.ACTIVE_PROCESSING_JOB, task_id,
+            ex=self._ACTIVE_PROCESSING_JOB_TTL_SECONDS,
+            on_error_level="debug",
+        )
+        await self._redis_ops.safe_set(
+            f"job:processing:{task_id}", payload, ex=ttl, on_error_level="debug"
+        )
+        await self._redis_ops.safe_expire(f"queue_msg:{task_id}", 24 * 60 * 60)
+        job = self._executing_job
+        if job is not None and job.task_id == task_id and job.user_id:
+            await self._redis_ops.safe_expire_if_value(
+                RedisKeys.active_export(job.user_id), task_id, 3600
+            )
+
     async def clear_heartbeat(self, task_id: str) -> None:
         await self._redis_ops.safe_delete(
             RedisKeys.heartbeat(task_id),
@@ -397,10 +501,10 @@ class ExportWorker:
         )
 
     def _make_cancel_checker(self, task_id: str):
-        # Piggyback heartbeat на cancel-poll: cancel вызывается с нужной частотой
-        # (каждые 200 сообщений, каждую секунду в FloodWait) — отдельного таймера не нужно.
+        # Renew ownership while polling cancellation, but never turn a wait into
+        # apparent work progress or a liveness heartbeat.
         async def _check() -> bool:
-            await self.heartbeat(task_id, stage="fetch")
+            await self._renew_job_leases(task_id)
             return await self.is_cancelled(task_id)
         return _check
 
@@ -1007,6 +1111,7 @@ class ExportWorker:
                 await self._finalize_cancelled_job(job)
                 return False
             raise RuntimeError(f"Could not claim result-send stage for {job.task_id}")
+        await self.heartbeat(job.task_id, stage="send")
 
         payload = SendResponsePayload(
                 language=job.language,
@@ -1478,7 +1583,7 @@ class ExportWorker:
                 min_id=0,
                 from_date=gap_from_dt,
                 to_date=gap_to_dt,
-                on_floodwait=tracker.on_floodwait if tracker else None,
+                on_floodwait=self._floodwait_callback(job.task_id, tracker),
                 topic_id=job.topic_id,
                 is_cancelled_fn=self._make_cancel_checker(job.task_id),
                 require_complete=True,
@@ -1616,7 +1721,7 @@ class ExportWorker:
             limit=job.limit,
             offset_id=0,
             min_id=cache_max_id,
-            on_floodwait=tracker.on_floodwait if tracker else None,
+            on_floodwait=self._floodwait_callback(job.task_id, tracker),
             topic_id=job.topic_id,
             is_cancelled_fn=self._make_cancel_checker(job.task_id),
             require_complete=True,
@@ -1653,7 +1758,7 @@ class ExportWorker:
                 limit=0,
                 offset_id=gap_high + 1,
                 min_id=gap_low - 1,
-                on_floodwait=tracker.on_floodwait if tracker else None,
+                on_floodwait=self._floodwait_callback(job.task_id, tracker),
                 topic_id=job.topic_id,
                 is_cancelled_fn=self._make_cancel_checker(job.task_id),
                 require_complete=True,
@@ -1693,7 +1798,7 @@ class ExportWorker:
                     limit=0,
                     offset_id=cache_min_id,
                     min_id=0,
-                    on_floodwait=tracker.on_floodwait if tracker else None,
+                    on_floodwait=self._floodwait_callback(job.task_id, tracker),
                     topic_id=job.topic_id,
                     is_cancelled_fn=self._make_cancel_checker(job.task_id),
                     require_complete=True,
@@ -1834,12 +1939,13 @@ class ExportWorker:
                 min_id=0,
                 from_date=from_date,
                 to_date=to_date,
-                on_floodwait=tracker.on_floodwait if tracker else None,
+                on_floodwait=self._floodwait_callback(job.task_id, tracker),
                 topic_id=job.topic_id,
                 is_cancelled_fn=self._make_cancel_checker(job.task_id),
                 require_complete=True,
             ):
                 count += 1
+                self._mark_job_progress(job.task_id, "fetch")
                 min_seen_id = message.id if min_seen_id is None else min(min_seen_id, message.id)
                 max_seen_id = max(max_seen_id, message.id)
                 if use_cache:
@@ -1860,6 +1966,8 @@ class ExportWorker:
                     await tracker.track(count)
                 elif count % 10_000 == 0:
                     logger.info(f"  Exported {count} messages...")
+                if count % self._CACHE_BATCH_SIZE == 0:
+                    await self.heartbeat(job.task_id, stage="fetch")
 
         except ExportCancelled:
             # Сохраняем частично скачанный батч, чтобы не терять прогресс
@@ -2021,14 +2129,38 @@ class ExportWorker:
             await self.java_client.update_queue_position(user_chat_id, msg_id, position, total)
 
     async def _process_job_with_deadline(self, job: ExportRequest) -> None:
-        deadline = asyncio.timeout(settings.JOB_TIMEOUT)
+        started = time.monotonic()
+        state = {
+            "task_id": job.task_id,
+            "started": started,
+            "base_timeout": float(settings.JOB_TIMEOUT),
+            "deadline": started + float(settings.JOB_TIMEOUT),
+            "last_progress": started,
+            "idle_anchor": started,
+            "idle_last_check": started,
+            "idle_elapsed": 0.0,
+            "idle_pause_until": started,
+            "timeout_reason": None,
+            "stage": "",
+        }
+        self._job_timeout_state = state
         self._executing_job = job
+        process_task = asyncio.create_task(self.process_job(job), name=f"export-{job.task_id}")
+        watchdog_task = asyncio.create_task(self._job_timeout_watchdog(state))
         try:
-            async with deadline:
-                await self.process_job(job)
+            done, _ = await asyncio.wait(
+                {process_task, watchdog_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if process_task in done:
+                await process_task
+            else:
+                await watchdog_task
         except TimeoutError:
-            if not deadline.expired():
+            if state["timeout_reason"] is None:
                 raise
+            if not process_task.done():
+                process_task.cancel()
+                await asyncio.gather(process_task, return_exceptions=True)
             logger.warning("Export %s exceeded its execution deadline", job.task_id)
             # Do not mark an interrupted upload as failed: Telegram may have
             # accepted it. Leave staging and its delivery fence intact for
@@ -2043,7 +2175,13 @@ class ExportWorker:
                 else:
                     await self._handle_unexpected_error(job, TimeoutError("Job deadline exceeded"))
         finally:
+            watchdog_task.cancel()
+            await asyncio.gather(watchdog_task, return_exceptions=True)
+            if not process_task.done():
+                process_task.cancel()
+                await asyncio.gather(process_task, return_exceptions=True)
             self._executing_job = None
+            self._job_timeout_state = None
 
     _LIVENESS_FILE = Path("/tmp/tec-worker-heartbeat")
 
