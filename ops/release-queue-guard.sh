@@ -11,10 +11,17 @@ DRAIN_TIMEOUT_SECONDS=${DRAIN_TIMEOUT_SECONDS:-25}
 
 log() { printf '%s\n' "release-queue-guard: $*" >&2; }
 
-# Compose sets REDISCLI_AUTH in the live Redis container. Do not fetch, pass or
-# print it. -e and exact reply checks make authentication/ACL errors fail closed.
+# Read the mounted password within Redis. Older Compose releases used
+# REDISCLI_AUTH in the container environment, which redis-cli still honors.
 redis() {
-  timeout 3s docker exec telegram-export-redis redis-cli -e --raw "$@" 2>/dev/null
+  timeout 3s docker exec telegram-export-redis sh -c '
+    set -e
+    if [ -r /run/secrets/REDIS_PASSWORD ]; then
+      REDISCLI_AUTH=$(cat /run/secrets/REDIS_PASSWORD)
+      export REDISCLI_AUTH
+    fi
+    exec redis-cli -e --raw "$@"
+  ' sh "$@" 2>/dev/null
 }
 
 snapshot() {
