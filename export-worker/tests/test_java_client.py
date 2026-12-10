@@ -2801,3 +2801,92 @@ async def test_multipart_limit_rejects_oversized_export_before_upload(tmp_path):
             send.assert_not_awaited()
     finally:
         await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind,attempts", [("missing_delay", 1), ("repeated_429", 3), ("read_timeout", 1)])
+async def test_document_upload_does_not_repeat_an_ambiguous_or_exhausted_request(kind, attempts):
+    import io
+    import httpx
+
+    client = JavaBotClient()
+    post = AsyncMock()
+    if kind == "read_timeout":
+        post.side_effect = httpx.ReadTimeout("The response may have been lost")
+    else:
+        response = {} if kind == "missing_delay" else {"parameters": {"retry_after": 1}}
+        post.return_value = httpx.Response(429, json=response)
+    try:
+        with patch.object(client._http_client, "post", post), patch("java_client.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            assert not await client._send_single_file(1, "task", io.BytesIO(b"data"), "file.txt", "")
+        assert post.await_count == attempts
+        assert sleep.await_count == attempts - 1
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_file_splitter_never_sends_part_21(tmp_path):
+    original = tmp_path / "source.txt"
+    original.write_bytes(b"a" * 20)
+    client = JavaBotClient()
+
+    async def many_small_parts(*args, **kwargs):
+        for part in range(21):
+            path = tmp_path / f"part-{part}.txt"
+            path.write_bytes(b"a")
+            yield path
+
+    try:
+        with patch("java_client.TELEGRAM_MAX_FILE_SIZE_BYTES", 10), patch.object(
+            client, "_split_file_by_size", many_small_parts
+        ), patch.object(
+            client, "_send_single_file", new_callable=AsyncMock, return_value=True
+        ) as send:
+            assert not await client._send_file_path_to_user(1, "task", original, "out.txt")
+        assert send.await_count == 20
+        assert not list(tmp_path.glob("part-*.txt"))
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_linked_json_staging_refuses_full_disk_before_writing(tmp_path):
+    client, settings_patch = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
+    try:
+        with patch.object(client, "_has_free_disk_for_write", return_value=False):
+            with pytest.raises(OSError, match="Not enough free disk space"):
+                await client._stream_to_temp_json([], 0, preserve_links=True)
+        assert not list(tmp_path.iterdir())
+    finally:
+        settings_patch.stop()
+
+
+@pytest.mark.asyncio
+async def test_linked_json_staging_rechecks_reserve_in_long_stream(tmp_path):
+    client, settings_patch = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
+    try:
+        message = ExportedMessage(id=1, date="2025-01-01T00:00:00", text="sample")
+        with patch("java_client._DISK_FREE_CHECK_INTERVAL_BYTES", 1), patch.object(
+            client, "_has_free_disk_for_write", side_effect=[True, True, False]
+        ) as free:
+            with pytest.raises(OSError, match="exhausted the disk reserve"):
+                await client._stream_to_temp_json([message, message], 2, preserve_links=True)
+        assert free.call_count == 3
+        assert not list(tmp_path.iterdir())
+    finally:
+        settings_patch.stop()
+
+
+@pytest.mark.asyncio
+async def test_queue_position_failure_through_java_is_best_effort():
+    client, settings_patch = _make_client()
+    try:
+        client._http_client.post.side_effect = TimeoutError("test Java outage")
+        await client.update_queue_position(9, 3, 5, 6, task_id="queue-test", bot_user_id=42)
+        call = client._http_client.post.await_args
+        assert call.args[0].endswith("/api/worker/queue-position")
+        assert call.kwargs["data"]["taskId"] == "queue-test"
+        assert "cancelButtonText" not in call.kwargs["data"]
+    finally:
+        settings_patch.stop()
