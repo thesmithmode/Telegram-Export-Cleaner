@@ -92,6 +92,53 @@ class BotMessengerTest {
     }
 
     @Test
+    void interruptedSlotWaitPreservesInterruptAndDoesNotSend() {
+        var redis = mock(org.springframework.data.redis.core.StringRedisTemplate.class);
+        var keys = List.of("{tec-bot-api}:global", "{tec-bot-api}:chat:42");
+        when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class),
+                org.mockito.ArgumentMatchers.eq(keys))).thenReturn(1L);
+        var outbound = new BotMessenger(mockTelegramClient, "synthetic", redis);
+        Thread.currentThread().interrupt();
+        try {
+            org.junit.jupiter.api.Assertions.assertThrows(
+                    TelegramApiException.class, () -> outbound.awaitBotApiSlot("42"));
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        org.mockito.Mockito.verifyNoInteractions(mockTelegramClient);
+    }
+
+    @Test
+    void interruptionDuringExplicit429DoesNotReplayTheMessage() throws TelegramApiException {
+        setupMessenger();
+        var exception = mock(TelegramApiRequestException.class);
+        var parameters = mock(org.telegram.telegrambots.meta.api.objects.ResponseParameters.class);
+        when(exception.getErrorCode()).thenReturn(429);
+        when(exception.getParameters()).thenReturn(parameters);
+        when(parameters.getRetryAfter()).thenReturn(1);
+        when(mockTelegramClient.execute(any(SendMessage.class))).thenThrow(exception);
+        Thread.currentThread().interrupt();
+        try {
+            assertEquals(0, botMessenger.sendGetId(42L, "interrupted"));
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        verify(mockTelegramClient).execute(any(SendMessage.class));
+    }
+
+    @Test
+    void missing429ParametersDoesNotReplayTheMessage() throws TelegramApiException {
+        setupMessenger();
+        var exception = mock(TelegramApiRequestException.class);
+        when(exception.getErrorCode()).thenReturn(429);
+        when(mockTelegramClient.execute(any(SendMessage.class))).thenThrow(exception);
+        assertEquals(0, botMessenger.sendGetId(42L, "no delay"));
+        verify(mockTelegramClient).execute(any(SendMessage.class));
+    }
+
+    @Test
     void retriesAnExplicitShortRateLimit() throws TelegramApiException {
         setupMessenger();
         var exception = mock(TelegramApiRequestException.class);

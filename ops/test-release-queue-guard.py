@@ -53,8 +53,9 @@ class ReleaseQueueGuardTests(unittest.TestCase):
                     esac
                     ;;
                   exec)
-                    [[ "$2 $3 $4 $5" == 'telegram-export-redis redis-cli -e --raw' ]] || exit 99
-                    shift 5
+                    [[ "$2 $3 $4 $6" == 'telegram-export-redis sh -c sh' ]] || exit 99
+                    [[ "$5" == *'/run/secrets/REDIS_PASSWORD'* ]] || exit 99
+                    shift 6
                     case "$1" in
                       INFO)
                         echo "redis-info" >> "$FAKE_LOG"
@@ -412,7 +413,7 @@ class RedisFenceIntegrationTest(unittest.TestCase):
                       *) exit 99 ;;
                     esac
                     ;;
-                  exec) shift 3; exec redis-cli -s "$TEST_REDIS_SOCKET" "$@" ;;
+                  exec) shift 6; exec redis-cli -e --raw -s "$TEST_REDIS_SOCKET" "$@" ;;
                   stop) echo "$*" >> "$TEST_LOG" ;;
                   *) exit 99 ;;
                 esac
@@ -503,7 +504,7 @@ class RedisFenceIntegrationTest(unittest.TestCase):
                       *) exit 99 ;;
                     esac
                     ;;
-                  exec) shift 3; exec redis-cli -s "$TEST_REDIS_SOCKET" "$@" ;;
+                  exec) shift 6; exec redis-cli -e --raw -s "$TEST_REDIS_SOCKET" "$@" ;;
                   stop)
                     touch "$TEST_STOP_STARTED"
                     for _ in {1..100}; do

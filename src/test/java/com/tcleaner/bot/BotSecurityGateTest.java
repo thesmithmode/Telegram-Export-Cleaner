@@ -79,6 +79,18 @@ class BotSecurityGateTest {
     }
 
     @Test
+    void recordsRedisFailuresWhileKeepingBlacklistFailOpen() {
+        var registry = new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+        var observedGate = new BotSecurityGate(redisMock, registry);
+        when(redisMock.hasKey("bot:blocked:9")).thenThrow(new RuntimeException("fixture"));
+        when(redisMock.hasKey("bot:blocked:10")).thenReturn(true);
+
+        assertThat(observedGate.isBlocked(9L)).isFalse();
+        assertThat(observedGate.isBlocked(10L)).isTrue();
+        assertThat(registry.get("tec.security.blacklist.redis.errors").counter().count()).isEqualTo(1);
+    }
+
+    @Test
     void aiLimiterIsSeparateFromNormalExportFloodProtection() {
         for (int i = 0; i < 10; i++) {
             assertThat(gate.isAiFlooded(100L)).isFalse();

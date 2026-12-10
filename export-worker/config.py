@@ -1,4 +1,5 @@
 
+import os
 from typing import Optional
 from pydantic import ConfigDict, field_validator, model_validator
 from pydantic_settings import BaseSettings
@@ -7,6 +8,7 @@ class Settings(BaseSettings):
 
     model_config = ConfigDict(
         env_file=".env",
+        secrets_dir="/run/secrets" if os.path.isdir("/run/secrets") else None,
         case_sensitive=True,
         extra="ignore",  # Ignore unknown env vars like TELEGRAM_BOT_TOKEN
     )
