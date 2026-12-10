@@ -2418,3 +2418,36 @@ def test_cache_budget_keeps_space_for_exports(monkeypatch, tmp_path):
         512 * 2**20, 500 * 2**20, 12 * 2**20
     ))
     assert cache._effective_cache_target(64 * 2**20) == 44 * 2**20
+
+
+def test_legacy_rebuild_keeps_rows_and_a_recoverable_backup(tmp_path):
+    import sqlite3
+    from compact_legacy_cache import compact
+
+    db = tmp_path / "cache.db"
+    backup = tmp_path / "backup.db"
+    with sqlite3.connect(db) as conn:
+        conn.executescript(
+            "CREATE TABLE messages(body TEXT); CREATE TABLE chat_meta(id);"
+            "CREATE TABLE chat_id_ranges(id); INSERT INTO messages VALUES ('fixture');"
+        )
+    assert compact(db, backup)
+    assert backup.stat().st_mode & 0o777 == 0o600
+    for path, mode in [(db, 2), (backup, 0)]:
+        with sqlite3.connect(path) as conn:
+            assert conn.execute("PRAGMA auto_vacuum").fetchone() == (mode,)
+            assert conn.execute("SELECT body FROM messages").fetchall() == [("fixture",)]
+    assert not compact(db, backup)
+
+
+def test_refuses_unrelated_database_without_creating_backup(tmp_path):
+    import sqlite3
+    from compact_legacy_cache import compact
+
+    db = tmp_path / "unrelated.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE unrelated(id)")
+    backup = tmp_path / "backup.db"
+    with pytest.raises(ValueError, match="Not a Telegram message cache"):
+        compact(db, backup)
+    assert not backup.exists()
