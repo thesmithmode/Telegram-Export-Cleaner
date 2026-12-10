@@ -87,7 +87,7 @@ Rollback не сбрасывает кеш; новых Redis/SQL-запросов
 
 SSR (Thymeleaf, `templates/dashboard/`) рендерит каркас, данные и Chart.js — через fetch к JSON API.
 
-Chart.js не в репо (`.gitignore`). Dockerfile скачивает `chart.min.js` (`ARG CHART_JS_VERSION=4.4.1`) при сборке образа.
+Chart.js поставляется локально из закреплённого Maven WebJar. Сборка Docker не загружает JavaScript с CDN.
 
 ## Config
 
@@ -127,3 +127,5 @@ dashboard.auth.admin.telegram-id=${DASHBOARD_ADMIN_TG_ID:0}
 Запрет хранится в `bot_users.feedback_blocked` в SQLite и переживает деплой.
 Миграции запускаются через `db.changelog-root.yaml`, который включает
 неизменённый прежний master SQL и отдельную миграцию feedback.
+
+В production Traefik и Java соединены выделенной сетью `telegram-cleaner_dashboard-edge`. Tomcat принимает forwarded-заголовки только с точного IP Traefik в этой сети. Если подсеть `192.168.252.0/29` занята, вместе задайте `TEC_DASHBOARD_EDGE_SUBNET` и `TEC_DASHBOARD_EDGE_PROXY_IP`. Лимит Traefik использует адрес TCP-клиента, поскольку соединения приходят напрямую.

@@ -304,6 +304,10 @@ class ExportWorker:
                 )
             raise
 
+    async def _find_delivery_receipt(self, task_id: str, filename: str) -> Optional[int]:
+        value = await self.control_redis.hget(f"job:delivery-receipts:{task_id}", filename)
+        return int(value) if value is not None else None
+
     async def _record_delivery_receipt(self, task_id: str, filename: str, message_id: int) -> None:
         key = f"job:delivery-receipts:{task_id}"
         async with self.control_redis.pipeline(transaction=True) as pipe:
@@ -1190,6 +1194,8 @@ class ExportWorker:
             self.java_client = await create_java_client()
 
             self.java_client.delivery_receipt = self._record_delivery_receipt
+            self.java_client.delivery_receipt_lookup = self._find_delivery_receipt
+            self.java_client.bot_rate_redis = self.control_redis
             self.telegram_client.redis_client = self.control_redis
 
             logger.info("4️⃣  Initializing message cache (SQLite)...")

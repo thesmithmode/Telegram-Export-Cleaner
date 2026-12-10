@@ -13,6 +13,7 @@ from datetime import datetime
 from typing import Optional, Union, AsyncIterator, Callable, Awaitable
 
 import httpx
+from redis.exceptions import RedisError
 
 from worker_i18n import msg
 from config import settings
@@ -72,7 +73,23 @@ def configure_httpx_logging() -> None:
 
 configure_httpx_logging()
 
+# Same Redis protocol as BotMessenger. Only one bot token is configured per
+# deployment, and both processes use the same Redis database.
+_BOT_API_GLOBAL = "{tec-bot-api}:global"
+_BOT_API_SLOT = """
+local delay = redis.call('PTTL', KEYS[1])
+if #KEYS == 2 then delay = math.max(delay, redis.call('PTTL', KEYS[2])) end
+if delay > 0 then return delay end
+redis.call('PSETEX', KEYS[1], 40, '1')
+if #KEYS == 2 then redis.call('PSETEX', KEYS[2], 1000, '1') end
+return 0
+"""
+
+
 class JavaBotClient:
+    # Configured by the worker, optional for standalone API clients.
+    bot_rate_redis = None
+    delivery_receipt_lookup = None
 
     def __init__(self, timeout: int = 3600, max_retries: int = 3):
         self.delivery_receipt = None
@@ -94,6 +111,28 @@ class JavaBotClient:
         # Telegram uploads use a separate set of inactivity limits.
         self._tg_timeout = httpx.Timeout(timeout=300.0, read=300.0, write=300.0, connect=30.0)
         logger.info(f"Java API Client initialized (O(1) Memory, Timeout: {self.timeout}s)")
+
+    async def _post(self, url: str, **kwargs):
+        if self.bot_rate_redis is not None and url.startswith("https://api.telegram.org/"):
+            values = kwargs.get("data") or kwargs.get("json") or {}
+            chat = values.get("chat_id")
+            keys = [_BOT_API_GLOBAL]
+            if chat is not None:
+                keys.append("{tec-bot-api}:chat:" + str(chat))
+            try:
+                async with asyncio.timeout(8):
+                    while True:
+                        delay = await self.bot_rate_redis.eval(_BOT_API_SLOT, len(keys), *keys)
+                        if delay <= 0:
+                            break
+                        await asyncio.sleep(delay / 1000)
+            except TimeoutError as exc:
+                raise httpx.PoolTimeout("Bot API rate-limit admission timed out") from exc
+            except RedisError:
+                # A Redis outage must not suppress all failure notifications.
+                # Telegram's explicit 429 handling still applies.
+                logger.warning("Bot API rate limiter unavailable in Redis")
+        return await self._http_client.post(url, **kwargs)
 
     async def send_response(self, payload: SendResponsePayload) -> bool:
         if payload.status == "failed":
@@ -941,7 +980,7 @@ class JavaBotClient:
             size = os.path.getsize(file_path)
             if size <= 0:
                 return
-            response = await self._http_client.post(
+            response = await self._post(
                 f"{self.base_url}/api/internal/ai/offers",
                 headers=self._java_api_headers(),
                 json={"owner": owner, "messageId": message_id, "bytes": size,
@@ -964,7 +1003,7 @@ class JavaBotClient:
             if response.status_code != 200:
                 return
             offer = response.json()
-            markup = await self._http_client.post(
+            markup = await self._post(
                 f"https://api.telegram.org/bot{self.bot_token}/editMessageReplyMarkup",
                 json={
                     "chat_id": owner,
@@ -1152,8 +1191,14 @@ class JavaBotClient:
     async def _send_single_file(self, chat_id, task_id, document, filename, caption, sent_messages=None) -> bool:
         url = f"https://api.telegram.org/bot{self.bot_token}/sendDocument"
         try:
+            if self.delivery_receipt_lookup is not None:
+                confirmed_id = await self.delivery_receipt_lookup(task_id, filename)
+                if confirmed_id is not None:
+                    if sent_messages is not None:
+                        sent_messages[:] = [confirmed_id]
+                    return True
             for attempt in range(3):
-                response = await self._http_client.post(
+                response = await self._post(
                     url,
                     data={"chat_id": chat_id, "caption": caption},
                     files={"document": (filename, document, "text/plain")},
@@ -1214,7 +1259,7 @@ class JavaBotClient:
         }.get(error_code, "failure")
         text = msg(language, key, task_id)
         try:
-            await self._http_client.post(
+            await self._post(
                 url, data={"chat_id": chat_id, "text": text}, timeout=self._tg_timeout
             )
         except Exception as e:
@@ -1229,7 +1274,7 @@ class JavaBotClient:
         to_str = self._format_date_human(to_date)
         text = msg(language, "subscription_empty", chat_label, from_str, to_str)
         try:
-            response = await self._http_client.post(
+            response = await self._post(
                 url, data={"chat_id": chat_id, "text": text}, timeout=self._tg_timeout
             )
             if response.status_code == 200:
@@ -1260,7 +1305,7 @@ class JavaBotClient:
         period = self._format_period(from_date, to_date, language)
         text = msg(language, "empty_with_dates", period) if period else msg(language, "empty")
         try:
-            response = await self._http_client.post(
+            response = await self._post(
                 url, data={"chat_id": chat_id, "text": text}, timeout=self._tg_timeout
             )
             if response.status_code == 200:
@@ -1335,7 +1380,7 @@ class JavaBotClient:
             if cancel_button_text:
                 data["cancelButtonText"] = cancel_button_text
             try:
-                response = await self._http_client.post(
+                response = await self._post(
                     f"{self.base_url}/api/worker/queue-position",
                     data=data,
                     headers=self._java_api_headers(),
@@ -1364,7 +1409,7 @@ class JavaBotClient:
             keyboard = self._cancel_keyboard(task_id, cancel_button_text)
             if keyboard:
                 data["reply_markup"] = keyboard
-            await self._http_client.post(
+            await self._post(
                 url,
                 data=data,
                 timeout=self._tg_timeout,
@@ -1424,7 +1469,7 @@ class JavaBotClient:
                 }
                 if keyboard:
                     data["reply_markup"] = keyboard
-                resp = await self._http_client.post(
+                resp = await self._post(
                     url,
                     data=data,
                     timeout=self._tg_timeout,
@@ -1440,7 +1485,7 @@ class JavaBotClient:
                 data = {"chat_id": user_chat_id, "text": text}
                 if keyboard:
                     data["reply_markup"] = keyboard
-                resp = await self._http_client.post(
+                resp = await self._post(
                     url,
                     data=data,
                     timeout=self._tg_timeout,

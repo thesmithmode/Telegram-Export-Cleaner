@@ -57,6 +57,41 @@ class BotMessengerTest {
     }
 
     @Test
+    void outgoingMessagesAndEditsShareTheRedisChatSlot() throws TelegramApiException {
+        var redis = mock(org.springframework.data.redis.core.StringRedisTemplate.class);
+        var keys = List.of("{tec-bot-api}:global", "{tec-bot-api}:chat:42");
+        when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class),
+                org.mockito.ArgumentMatchers.eq(keys))).thenReturn(1L, 0L, 0L, 0L);
+        var outbound = new BotMessenger(mockTelegramClient, "synthetic", redis);
+        var message = new Message();
+        message.setMessageId(31);
+        when(mockTelegramClient.execute(any(SendMessage.class))).thenReturn(message);
+        when(mockTelegramClient.execute(any(EditMessageText.class))).thenReturn(message);
+
+        assertEquals(31, outbound.sendGetId(42L, "fixture"));
+        assertTrue(outbound.tryEditMessage(42L, 31, "edited", null));
+        outbound.awaitBotApiSlot("42");
+        verify(redis, times(4)).execute(any(org.springframework.data.redis.core.script.RedisScript.class),
+                org.mockito.ArgumentMatchers.eq(keys));
+    }
+
+    @Test
+    void rateLimiterFailsOpenOnRedisOutageButDoesNotWaitAnUnboundedTime() throws TelegramApiException {
+        var redis = mock(org.springframework.data.redis.core.StringRedisTemplate.class);
+        var keys = List.of("{tec-bot-api}:global");
+        when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class),
+                org.mockito.ArgumentMatchers.eq(keys)))
+                .thenThrow(new org.springframework.dao.DataAccessResourceFailureException("fixture"))
+                .thenReturn(null, 10_000L);
+        var outbound = new BotMessenger(mockTelegramClient, "synthetic", redis);
+
+        assertDoesNotThrow(() -> outbound.awaitBotApiSlot(null));
+        assertDoesNotThrow(() -> outbound.awaitBotApiSlot(null));
+        org.junit.jupiter.api.Assertions.assertThrows(
+                TelegramApiException.class, () -> outbound.awaitBotApiSlot(null));
+    }
+
+    @Test
     void retriesAnExplicitShortRateLimit() throws TelegramApiException {
         setupMessenger();
         var exception = mock(TelegramApiRequestException.class);

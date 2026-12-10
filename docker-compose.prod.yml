@@ -121,8 +121,10 @@ services:
     depends_on:
       - socket-proxy
     networks:
-      - traefik-proxy
-      - docker-proxy
+      traefik-proxy: {}
+      docker-proxy: {}
+      dashboard-edge:
+        ipv4_address: ${TEC_DASHBOARD_EDGE_PROXY_IP:-192.168.252.2}
     restart: unless-stopped
     mem_limit: 128m
     cpus: '0.1'
@@ -140,11 +142,15 @@ services:
     image: ghcr.io/thesmithmode/telegram-export-cleaner:${IMAGE_TAG:?IMAGE_TAG обязателен — задайте SHA образа}
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,mode=1777,size=128m
     container_name: telegram-export-java-bot
     labels:
       - "project=telegram-cleaner"
       # ── Traefik routing ──────────────────────────────────────────────────
       - "traefik.enable=true"
+      - "traefik.docker.network=telegram-cleaner_dashboard-edge"
       # Dashboard router: только /dashboard/** — /api/** остаётся internal
       - "traefik.http.routers.dashboard.rule=Host(`${TRAEFIK_DASHBOARD_DOMAIN}`) && PathPrefix(`/dashboard`) && !Path(`/dashboard/mini-app/ai-settings`) && !PathPrefix(`/dashboard/mini-app/api/ai`)"
       - "traefik.http.routers.dashboard.entrypoints=websecure"
@@ -159,9 +165,8 @@ services:
       - "traefik.http.middlewares.sec-headers.headers.contentTypeNosniff=true"
       - "traefik.http.middlewares.sec-headers.headers.referrerPolicy=strict-origin-when-cross-origin"
       # ── Rate-limit middleware (per-IP) ───────────────────────────────────
-      # 20 req/s в среднем, burst 40. IP берётся из X-Forwarded-For
-      # (depth=1, за Let's Encrypt HTTP-01 proxy нет, клиентский IP идёт напрямую
-      # в Traefik → RemoteAddr). Превышение → 429 Too Many Requests.
+      # This edge receives public connections directly. Use the TCP peer
+      # (Traefik default), never an untrusted X-Forwarded-For value.
       - "traefik.http.middlewares.dashboard-ratelimit.ratelimit.average=20"
       - "traefik.http.middlewares.dashboard-ratelimit.ratelimit.burst=40"
       - "traefik.http.middlewares.dashboard-ratelimit.ratelimit.period=1s"
@@ -191,6 +196,7 @@ services:
       - STATS_STREAM_CONSUMER=${STATS_STREAM_CONSUMER:-java-bot-1}
       - STATS_STREAM_MAXLEN=${STATS_STREAM_MAXLEN:-100000}
       - TRAEFIK_DASHBOARD_DOMAIN=${TRAEFIK_DASHBOARD_DOMAIN}
+      - TEC_TRUSTED_EDGE_IP=${TEC_DASHBOARD_EDGE_PROXY_IP:-192.168.252.2}
       # TON-адрес для секции "Поддержать" на /dashboard/about. Пусто → секция скрыта.
       - DONATE_TON=${DONATE_TON:-}
     volumes:
@@ -201,7 +207,7 @@ services:
       # директорию готовит админ: chown 100:101 и chmod 700; файлы создаются с umask 077.
       - ${HOST_DATA_PATH:-/var/lib/telegram-cleaner}/dashboard:/data/stats
     networks:
-      - traefik-proxy
+      - dashboard-edge
       - internal
     restart: unless-stopped
     healthcheck:
@@ -225,6 +231,9 @@ services:
     image: ghcr.io/thesmithmode/telegram-export-python-worker:${IMAGE_TAG:?IMAGE_TAG обязателен — задайте SHA образа}
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,mode=1777,size=32m
     container_name: telegram-export-worker
     labels:
       - "project=telegram-cleaner"
@@ -324,6 +333,14 @@ networks:
   # Сервисы которые должны быть доступны снаружи подключаются к этой сети.
   traefik-proxy:
     external: true
+  # Only this edge and java-bot share this subnet. Override both settings
+  # together if the small default subnet overlaps a network on the host.
+  dashboard-edge:
+    name: telegram-cleaner_dashboard-edge
+    internal: true
+    ipam:
+      config:
+        - subnet: ${TEC_DASHBOARD_EDGE_SUBNET:-192.168.252.0/29}
   # internal: java-bot ↔ worker ↔ redis (только внутренний трафик)
   internal:
     name: telegram-cleaner_internal

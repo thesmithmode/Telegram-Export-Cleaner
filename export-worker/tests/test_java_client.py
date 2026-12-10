@@ -2890,3 +2890,60 @@ async def test_queue_position_failure_through_java_is_best_effort():
         assert "cancelButtonText" not in call.kwargs["data"]
     finally:
         settings_patch.stop()
+
+
+@pytest.mark.asyncio
+async def test_bot_api_slot_shares_redis_keys_and_leaves_java_calls_alone():
+    client, settings_patch = _make_client()
+    client.bot_rate_redis = AsyncMock()
+    client.bot_rate_redis.eval.side_effect = [20, 0, 0]
+    try:
+        with patch("java_client.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            telegram = "https://api.telegram.org/botsynthetic/sendMessage"
+            await client._post(telegram, data={"chat_id": 42})
+            await client._post(telegram, json={"chat_id": 42})
+            await client._post("http://java-bot:8080/api/convert", data={"chat_id": 42})
+        sleep.assert_awaited_once_with(.02)
+        assert [args.args[1:] for args in client.bot_rate_redis.eval.await_args_list] == [
+            (2, "{tec-bot-api}:global", "{tec-bot-api}:chat:42")
+        ] * 3
+        assert client._http_client.post.await_count == 3
+    finally:
+        settings_patch.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outage", [True, False])
+async def test_bot_api_slot_only_fails_open_for_redis_outage(outage):
+    import httpx
+    from redis.exceptions import ConnectionError
+
+    client, settings_patch = _make_client()
+    client.bot_rate_redis = AsyncMock()
+    client.bot_rate_redis.eval.side_effect = ConnectionError("synthetic") if outage else TimeoutError()
+    try:
+        if outage:
+            await client._post("https://api.telegram.org/botsynthetic/sendMessage")
+            client._http_client.post.assert_awaited_once()
+        else:
+            with pytest.raises(httpx.PoolTimeout):
+                await client._post("https://api.telegram.org/botsynthetic/sendMessage")
+            client._http_client.post.assert_not_awaited()
+    finally:
+        settings_patch.stop()
+
+
+@pytest.mark.asyncio
+async def test_confirmed_part_is_not_uploaded_twice():
+    import io
+
+    client, settings_patch = _make_client()
+    client.delivery_receipt_lookup = AsyncMock(return_value=701)
+    try:
+        sent = []
+        assert await client._send_single_file(42, "original-task", io.BytesIO(b"x"), "part1.txt", "", sent)
+        assert sent == [701]
+        client.delivery_receipt_lookup.assert_awaited_once_with("original-task", "part1.txt")
+        client._http_client.post.assert_not_awaited()
+    finally:
+        settings_patch.stop()

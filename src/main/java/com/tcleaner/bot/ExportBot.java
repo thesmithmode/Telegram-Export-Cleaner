@@ -199,6 +199,9 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
 
     private CompletableFuture<Void> enqueueUpdate(Update update) {
         long owner = extractUserId(update);
+        if (owner <= 0) {
+            return CompletableFuture.completedFuture(null);
+        }
         boolean cancel = isCancel(update);
         if (cancel && !isOwnersPrivateChat(update.getMessage(), owner)) {
             return CompletableFuture.completedFuture(null);
