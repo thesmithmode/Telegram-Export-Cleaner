@@ -3232,3 +3232,15 @@ async def test_queue_update_skips_unchanged_bucket_and_bounds_tracked_tasks(monk
     assert worker.java_client.update_queue_position.await_count == 3
     assert dict(worker._queue_position_last_bucket) == {"next": "2-5"}
     assert list(worker._queue_position_last_update) == ["next"]
+
+
+@pytest.mark.asyncio
+async def test_queue_position_cooldown_does_not_hide_job_start():
+    worker = _queue_position_worker([])
+    job = _queue_position_job("started-after-position")
+
+    await worker._notify_queue_position(job, 1, 3, "1")
+    await worker._notify_queue_position(job, 0, 3)
+    await worker._notify_queue_position(job, 0, 3)
+
+    assert [entry.args[2] for entry in worker.java_client.update_queue_position.await_args_list] == [1, 0]
