@@ -28,6 +28,19 @@ import redis.asyncio as redis
 
 logger = logging.getLogger(__name__)
 
+try:
+    from pyrogram.errors import FloodPremiumWait
+except ImportError:  # Older Pyrogram installs only expose FloodWait.
+    FloodPremiumWait = FloodWait
+
+_FLOOD_WAIT_ERRORS = (FloodWait, FloodPremiumWait)
+
+
+def _flood_seconds(error: FloodWait | FloodPremiumWait) -> int:
+    seconds = getattr(error, "seconds", None)
+    return int(error.value if seconds is None else seconds)
+
+
 
 class ExportCancelled(Exception):
     """Raised from inside long-running Telegram API waits when the user cancels.
@@ -476,8 +489,8 @@ class TelegramClient:
             kwargs["sleep_threshold"] = -1
             try:
                 return await original_invoke(query, *args, **kwargs)
-            except FloodWait as exc:
-                await self._record_global_floodwait(exc.value)
+            except _FLOOD_WAIT_ERRORS as exc:
+                await self._record_global_floodwait(_flood_seconds(exc))
                 raise
 
         self.client.invoke = guarded_invoke
@@ -580,7 +593,7 @@ class TelegramClient:
                 if len(cache) > self._RICH_PAGE_CACHE_MAX:
                     cache.popitem(last=False)
             return text
-        except FloodWait:
+        except _FLOOD_WAIT_ERRORS:
             # The surrounding history loops already implement bounded,
             # cancellable FloodWait retries.  Never turn rate limiting into a
             # silently missing article.
@@ -737,7 +750,7 @@ class TelegramClient:
 
                         except ExportCancelled:
                             raise
-                        except FloodWait:
+                        except _FLOOD_WAIT_ERRORS:
                             raise
                         except Exception as e:
                             skipped_messages += 1
@@ -750,7 +763,7 @@ class TelegramClient:
                     # Iterator exhausted successfully
                     break
 
-                except FloodWait as e:
+                except _FLOOD_WAIT_ERRORS as e:
                     # Rate limited by Telegram API - respect their wait time
                     if retry_count >= max_retries:
                         logger.error(
@@ -766,12 +779,12 @@ class TelegramClient:
                     # Respect Telegram's minimum FloodWait duration. Local
                     # backoff may extend it, but must never cap it.
                     wait_time = max(
-                        e.value, settings.RETRY_BASE_DELAY * (2 ** retry_count)
+                        _flood_seconds(e), settings.RETRY_BASE_DELAY * (2 ** retry_count)
                     )
 
                     retry_count += 1
                     logger.warning(
-                        f"Rate limited (FloodWait {e.value}s). "
+                        f"Rate limited (FloodWait {_flood_seconds(e)}s). "
                         f"Retry {retry_count}/{max_retries} after {wait_time}s. "
                         f"Will resume from message {last_offset_id} "
                         f"(have seen {len(seen_message_ids)} unique messages)"
@@ -910,7 +923,7 @@ class TelegramClient:
                             parsed = await pyrogram_types.Message._parse(
                                 self.client, raw_msg, users, chats,
                             )
-                        except FloodWait:
+                        except _FLOOD_WAIT_ERRORS:
                             raise
                         except Exception as e:
                             skipped_messages += 1
@@ -985,7 +998,7 @@ class TelegramClient:
 
                     retry_count = 0
 
-                except FloodWait as e:
+                except _FLOOD_WAIT_ERRORS as e:
                     if retry_count >= max_retries:
                         raise
 
@@ -993,11 +1006,11 @@ class TelegramClient:
                     # exponential backoff may increase it, but must never cap
                     # it and cause an immediate repeat FloodWait.
                     wait_time = max(
-                        e.value, settings.RETRY_BASE_DELAY * (2 ** retry_count)
+                        _flood_seconds(e), settings.RETRY_BASE_DELAY * (2 ** retry_count)
                     )
                     retry_count += 1
                     logger.warning(
-                        f"Rate limited (FloodWait {e.value}s) in topic export. "
+                        f"Rate limited (FloodWait {_flood_seconds(e)}s) in topic export. "
                         f"Retry {retry_count}/{max_retries} after {wait_time}s."
                     )
                     await cancellable_floodwait_sleep(
@@ -1292,13 +1305,13 @@ class TelegramClient:
         self,
         fallback_name: str,
         chat_id: int,
-        floodwait: FloodWait,
+        floodwait: FloodWait | FloodPremiumWait,
         is_cancelled_fn: Optional[CancelCheck] = None,
     ) -> None:
         # Wait the full Telegram-specified interval before retrying resolution.
-        wait_time = int(floodwait.value) + 1
+        wait_time = _flood_seconds(floodwait) + 1
         logger.warning(
-            f"FloodWait {floodwait.value}s during {fallback_name} chat={chat_id}; "
+            f"FloodWait {_flood_seconds(floodwait)}s during {fallback_name} chat={chat_id}; "
             f"sleeping {wait_time}s before continuing resolution"
         )
         await cancellable_floodwait_sleep(
@@ -1332,7 +1345,7 @@ class TelegramClient:
                     logger.warning(f"Failed to save canonical mapping: {redis_err}")
             return (True, chat_info, None)
 
-        except FloodWait as fw:
+        except _FLOOD_WAIT_ERRORS as fw:
             await self._sleep_for_resolve_floodwait(
                 "fallback 1 (get_dialogs)", chat_id, fw, is_cancelled_fn
             )
@@ -1387,7 +1400,7 @@ class TelegramClient:
             except ChannelPrivate:
                 logger.error(f"❌ Channel {chat_id} is private (raw MTProto)")
                 # Не возвращаем сразу — попробуем fallback 3
-            except FloodWait as fw:
+            except _FLOOD_WAIT_ERRORS as fw:
                 await self._sleep_for_resolve_floodwait(
                     "fallback 2 (GetChannels)", chat_id, fw, is_cancelled_fn
                 )
