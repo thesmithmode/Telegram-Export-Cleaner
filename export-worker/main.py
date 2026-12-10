@@ -2140,9 +2140,13 @@ class ExportWorker:
             now = time.monotonic()
             async with self._queue_position_dispatch_lock:
                 last = self._queue_position_last_update.get(task_id)
-                if last is not None and now - last < self._QUEUE_POSITION_MIN_TASK_INTERVAL_SECONDS:
+                last_bucket = self._queue_position_last_bucket.get(task_id)
+                # A start is a state change, not another queue-position edit.
+                # Bypass the per-task cooldown once, but keep the shared pacing.
+                starting = position == 0 and last_bucket is not None
+                if not starting and last is not None and now - last < self._QUEUE_POSITION_MIN_TASK_INTERVAL_SECONDS:
                     return
-                if position_bucket is not None and self._queue_position_last_bucket.get(task_id) == position_bucket:
+                if position_bucket is not None and last_bucket == position_bucket:
                     return
                 wait = self._queue_position_next_allowed_at - now
                 if wait > 0:
@@ -2154,6 +2158,8 @@ class ExportWorker:
                 if position_bucket is not None:
                     self._queue_position_last_bucket[task_id] = position_bucket
                     self._queue_position_last_bucket.move_to_end(task_id)
+                elif starting:
+                    self._queue_position_last_bucket.pop(task_id, None)
                 while len(self._queue_position_last_update) > self._QUEUE_POSITION_MAX_TRACKED_TASKS:
                     oldest, _ = self._queue_position_last_update.popitem(last=False)
                     self._queue_position_last_bucket.pop(oldest, None)
