@@ -9,7 +9,7 @@
   - Bean Validation (jakarta.validation) на `/api/convert`
   - Thymeleaf (SSR дашборд)
   - Caffeine (in-memory cache)
-- Python 3.11 (Pyrogram worker, httpx, redis.asyncio)
+- Python 3.11 (Kurigram worker, `pyrogram` import namespace, httpx, redis.asyncio)
 - Redis 7
 - Docker Compose v2
 
