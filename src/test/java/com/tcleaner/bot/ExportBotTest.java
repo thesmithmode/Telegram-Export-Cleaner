@@ -121,6 +121,31 @@ class ExportBotTest {
     }
 
     @Test
+    void blacklistOutageDoesNotSendPrivateNoticeForGroupUpdates() {
+        when(securityGateMock.isBlocked(57L)).thenReturn(true);
+        Update group = createTextMessageUpdate(57L, "/start");
+        group.getMessage().setChat(Chat.builder().id(-100L).type("supergroup").build());
+
+        bot.consume(group);
+        bot.consume(createCallbackUpdate(57L, -100L, "supergroup", ExportBot.CB_EXPORT_ALL));
+
+        verify(securityGateMock, never()).claimBlacklistUnavailableNotice();
+        verify(messengerMock, never()).send(anyLong(), anyString());
+    }
+
+    @Test
+    void blacklistOutageRefusesCancellationAndNotifiesItsOwner() {
+        when(securityGateMock.isBlocked(57L)).thenReturn(true);
+        when(securityGateMock.claimBlacklistUnavailableNotice()).thenReturn(true);
+
+        bot.consume(createTextMessageUpdate(57L, "/cancel"));
+
+        verify(messengerMock, timeout(2000)).send(
+                57L, i18n.msg(BotLanguage.RU, "bot.error.export_unavailable"));
+        verify(jobProducerMock, never()).currentExportReservation(57L);
+    }
+
+    @Test
     void slowCancelBlacklistCheckDoesNotHoldUpTheRestOfThePollingBatch() throws Exception {
         org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", mock(BotAiFlow.class));
         var checking = new CountDownLatch(1);

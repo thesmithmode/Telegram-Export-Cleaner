@@ -441,8 +441,9 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
 
     private void processOrdinaryUpdate(Update update, long userId, BotWorkAdmission admission) {
         try {
-            boolean blocked = userId > 0 && securityGate.isBlocked(userId);
-            if (blocked || (userId > 0 && isRateLimited(update, userId))) {
+            // enqueueUpdate admits work only for a valid owner.
+            boolean blocked = securityGate.isBlocked(userId);
+            if (blocked || isRateLimited(update, userId)) {
                 if (blocked && ((update.hasMessage() && isOwnersPrivateChat(update.getMessage(), userId))
                         || (update.hasCallbackQuery() && isPrivateChatCallback(update.getCallbackQuery())))) {
                     maybeNotifyBlacklistOutage(userId);

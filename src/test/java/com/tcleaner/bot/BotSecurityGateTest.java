@@ -108,6 +108,8 @@ class BotSecurityGateTest {
             verify(redisMock, never()).hasKey("bot:blocked:42");
             assertThat(timedGate.claimBlacklistUnavailableNotice()).isTrue();
             assertThat(timedGate.claimBlacklistUnavailableNotice()).isFalse();
+            clock.set(java.time.Duration.ofSeconds(1).toNanos());
+            assertThat(timedGate.claimBlacklistUnavailableNotice()).isTrue();
             clock.set(java.time.Duration.ofSeconds(30).toNanos());
             assertThat(timedGate.isBlocked(43L)).isFalse();
             assertThat(timedGate.claimBlacklistUnavailableNotice()).isFalse();
@@ -115,6 +117,70 @@ class BotSecurityGateTest {
             release.countDown();
             timedGate.stopBlacklistChecks();
         }
+    }
+
+    @Test
+    void onlyOneCallerProbesRedisAndFailedProbeRenewsBackoff() throws Exception {
+        var clock = new java.util.concurrent.atomic.AtomicLong();
+        var timedGate = new BotSecurityGate(redisMock, clock::get);
+        var probeStarted = new java.util.concurrent.CountDownLatch(1);
+        var releaseProbe = new java.util.concurrent.CountDownLatch(1);
+        when(redisMock.hasKey("bot:blocked:41")).thenReturn(null);
+        when(redisMock.hasKey("bot:blocked:42")).thenAnswer(call -> {
+            probeStarted.countDown();
+            releaseProbe.await();
+            return null;
+        });
+        when(redisMock.hasKey("bot:blocked:44")).thenReturn(false);
+        try (var callers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            try {
+                assertThat(timedGate.isBlocked(41L)).isTrue();
+                clock.set(java.time.Duration.ofSeconds(30).toNanos());
+                var probe = callers.submit(() -> timedGate.isBlocked(42L));
+                assertThat(probeStarted.await(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                assertThat(timedGate.isBlocked(43L)).isTrue();
+                releaseProbe.countDown();
+                assertThat(probe.get()).isTrue();
+                assertThat(timedGate.isBlocked(43L)).isTrue();
+                verify(redisMock, never()).hasKey("bot:blocked:43");
+                clock.set(java.time.Duration.ofSeconds(60).toNanos());
+                assertThat(timedGate.isBlocked(44L)).isFalse();
+            } finally {
+                releaseProbe.countDown();
+                timedGate.stopBlacklistChecks();
+            }
+        }
+    }
+
+    @Test
+    void aLateNegativeReplyCannotBypassAnOpenBreaker() throws Exception {
+        var checking = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        when(redisMock.hasKey("bot:blocked:1")).thenAnswer(call -> {
+            checking.countDown();
+            release.await();
+            return false;
+        });
+        when(redisMock.hasKey("bot:blocked:2")).thenReturn(null);
+        try (var callers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            try {
+                var first = callers.submit(() -> gate.isBlocked(1L));
+                assertThat(checking.await(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                assertThat(gate.isBlocked(2L)).isTrue();
+                release.countDown();
+                assertThat(first.get()).isTrue();
+            } finally {
+                release.countDown();
+                gate.stopBlacklistChecks();
+            }
+        }
+    }
+
+    @Test
+    void aCheckThatCannotBeScheduledDoesNotAuthorizeWork() {
+        gate.stopBlacklistChecks();
+        assertThat(gate.isBlocked(41L)).isTrue();
+        verify(redisMock, never()).hasKey(anyString());
     }
 
     @Test
