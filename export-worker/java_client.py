@@ -1272,7 +1272,7 @@ class JavaBotClient:
             logger.debug("Java API connectivity check failed: %s", e)
             return False
 
-    async def notify_user_failure(self, chat_id, task_id, error, error_code=None, language=None):
+    async def notify_user_failure(self, chat_id, task_id, error, error_code=None, language=None) -> bool:
         url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
         # Provider details are diagnostic data, often untranslated or sensitive.
         # Map the known codes to localized public explanations instead of echoing the failure.
@@ -1292,10 +1292,12 @@ class JavaBotClient:
                 url, data={"chat_id": chat_id, "text": text}, timeout=self._tg_timeout,
                 _terminal_message=True,
             )
-            if response.status_code != 200:
-                logger.warning("Failure notice not delivered (Bot API status %s)", response.status_code)
+            if response.status_code == 200:
+                return True
+            logger.warning("Failure notice not delivered (Bot API status %s)", response.status_code)
         except Exception as e:
             logger.warning(f"Failed to notify user {chat_id} about failure: {_safe_err(e)}")
+        return False
 
     async def notify_subscription_empty(
         self, chat_id: int, chat_label: str, from_date: Optional[str], to_date: Optional[str], language=None,
