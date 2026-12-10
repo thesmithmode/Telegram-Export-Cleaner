@@ -866,6 +866,7 @@ class QueueConsumer:
                                     return redis.error_reply('WRONGTYPE recovery attempts ' .. attempts_key)
                                 end
                                 recovery_attempts = redis.call('INCR', attempts_key)
+                                redis.call('EXPIRE', attempts_key, tonumber(ARGV[3]))
                                 if recovery_attempts < tonumber(ARGV[1]) then
                                     redis.call('LMOVE', KEYS[1], KEYS[2], 'LEFT', 'RIGHT')
                                     redis.call('SREM', 'staging:jobs', id)

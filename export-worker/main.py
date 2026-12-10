@@ -102,6 +102,7 @@ class ExportWorker:
     _CANCEL_POLL_INTERVAL_SECONDS = 0.25
     _CANCELLED_REQUEST_SHUTDOWN_TIMEOUT_SECONDS = 0.25
     _SEND_MARKER_TTL_SECONDS = 60 * 60
+    _DELIVERY_STARTED_TTL_SECONDS = 7 * 24 * 60 * 60
     _SEND_HEARTBEAT_INTERVAL_SECONDS = 30.0
     _CANCEL_FINALIZATION_RETRY_INTERVAL_SECONDS = 1.0
     _CLAIM_SEND_STAGE_SCRIPT = (
@@ -1137,7 +1138,16 @@ class ExportWorker:
         receipt = None
         send_keepalive = None
         if self.control_redis:
-            await self.control_redis.set(f"job:delivery-started:{job.task_id}", job.task_id)
+            # Once delivery can start, recovery must never automatically resend.
+            # Give staging metadata the same lifetime first: missing or expiring
+            # metadata routes to review even after the delivery marker expires.
+            await self.control_redis.expire(
+                f"staging:meta:{job.task_id}", self._DELIVERY_STARTED_TTL_SECONDS
+            )
+            await self.control_redis.set(
+                f"job:delivery-started:{job.task_id}", job.task_id,
+                ex=self._DELIVERY_STARTED_TTL_SECONDS,
+            )
             send_keepalive = asyncio.create_task(
                 self._keep_result_send_claim_alive(job.task_id)
             )
