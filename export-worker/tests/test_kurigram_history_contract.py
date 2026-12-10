@@ -201,7 +201,7 @@ async def test_topic_history_requests_only_remaining_limit_after_floodwait(monke
         side_effect=[page(topic_messages[0]), FloodWait(1), page(topic_messages[1])]
     )
 
-    async def parse(_chat_id, raw, _users, _chats):
+    async def parse(_client, raw, _users, _chats):
         return raw
 
     async def convert(_chat_id, message):
@@ -209,7 +209,7 @@ async def test_topic_history_requests_only_remaining_limit_after_floodwait(monke
 
         return ExportedMessage(id=message.id, date=message.date.isoformat(), text="ok")
 
-    worker._parse_topic_message_with_refetch = parse
+    monkeypatch.setattr("pyrogram_client.pyrogram_types.Message._parse", parse)
     worker._convert_message_with_refetch = convert
     result = [
         message async for message in worker._get_topic_history(
