@@ -163,7 +163,7 @@ services:
     # Environment-backed secrets use writable secret mounts on Compose 2.39.4.
     # Keep cap_drop/no-new-privileges and tmpfs while allowing those mounts.
     tmpfs:
-      - /tmp:rw,nosuid,nodev,mode=1777,size=128m
+      - /tmp:rw,nosuid,nodev,noexec,mode=1777,size=128m
     container_name: telegram-export-java-bot
     labels:
       - "project=telegram-cleaner"
