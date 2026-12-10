@@ -559,9 +559,16 @@ class TelegramClient:
                 except Exception as exc:
                     logger.warning("Could not read Telegram FloodWait deadline: %s", type(exc).__name__)
 
-            remaining = max(deadline_mono - now_mono, deadline_epoch - time.time())
+            redis_remaining = deadline_epoch - time.time()
+            remaining = max(deadline_mono - now_mono, redis_remaining)
             if remaining <= 0:
                 return
+            if redis_remaining > deadline_mono - now_mono:
+                # Expose an already-active Redis wait to the local job
+                # watchdog even before history emits its first page.
+                type(self)._global_flood_until = max(
+                    type(self)._global_flood_until, now_mono + redis_remaining,
+                )
             if is_cancelled_fn is None:
                 await cancellable_floodwait_sleep(remaining)
             else:

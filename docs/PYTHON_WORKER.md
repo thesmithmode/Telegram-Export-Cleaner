@@ -189,7 +189,12 @@ Compose значения по-прежнему можно передавать �
 
 Обычно нужны: `TELEGRAM_SESSION_STRING`, `REDIS_HOST/PORT/DB/PASSWORD`, `JAVA_API_BASE_URL` (default `http://java-bot:8080`), `CACHE_ENABLED/DB_PATH/MAX_DISK_GB` (default 25.0), `EXPORT_ARTIFACT_CACHE_ENABLED/EXPORT_ARTIFACT_DIR/EXPORT_ARTIFACT_MIN_BYTES/EXPORT_ARTIFACT_MAX_DISK_GB`, `EXPORT_TEMP_DIR/EXPORT_MIN_FREE_DISK_MB`, `JOB_TIMEOUT/MAX_RETRIES`, `STATS_STREAM_KEY` (default `stats:events`).
 
-`JOB_TIMEOUT` ограничивает время выполнения задачи (по умолчанию 1800 с), без ожидания в очереди.
+`JOB_TIMEOUT` задаёт базовый предел выполнения задачи (по умолчанию 1800 с),
+без ожидания в очереди. Известный объём истории может увеличить этот бюджет
+до `min(6 часов, 10 минут + число сообщений / 50 секунд⁻¹)`, не уменьшая базовый
+предел. Worker отдельно останавливает задачу после 10 минут без прогресса.
+Ожидание Telegram при FloodWait не считается простоем, но не продлевает
+абсолютный дедлайн. Продление Redis-аренды само по себе не считается прогрессом.
 Клиент Java прерывает чтение после не более 600 с без данных. Если дедлайн истёк
 после начала отправки, staging-маркер сохраняется для проверки доставки при
 восстановлении, без автоматической повторной отправки. Heartbeat выполняющейся
