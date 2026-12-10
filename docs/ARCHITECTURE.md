@@ -15,9 +15,18 @@
 - Web Dashboard `/dashboard/**` (Thymeleaf + JSON API, SQLite)
 - Stats ingestion из Redis Streams (`stats:events`) → SQLite dashboard.db
 
+Java подтверждает Telegram long-polling обновления только до последнего
+обработанного элемента непрерывной последовательности полученных ID. /cancel
+по-прежнему может обрабатываться раньше обычного обновления, но не подтверждает
+его вместо него. Новая копия Java не хранит payload обновлений и не подтверждает
+апдейты из памяти старого процесса. Telegram может повторить уже обработанное
+обновление, если процесс остановился до передачи нового offset. Пока старый
+апдейт не обработан, Telegram возвращает не более 100 неподтверждённых обновлений
+за запрос, что ограничивает окно просмотра будущих команд.
+
 **export-worker (Python)**
 - `QueueConsumer` — получение задач из Redis
-- `TelegramClient` (Pyrogram) — экспорт сообщений
+- `TelegramClient` (Kurigram, совместимый `pyrogram` namespace) — экспорт сообщений
 - `MessageCache` — кэш в SQLite
 - `JavaBotClient` — отправка JSON в `/api/convert`
 

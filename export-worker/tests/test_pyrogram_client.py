@@ -651,6 +651,33 @@ class TestTelegramClientFloodWait:
         TelegramClient._global_flood_until = 0
 
     @pytest.mark.asyncio
+    async def test_premium_flood_respects_the_server_seconds(self, monkeypatch):
+        import pyrogram_client
+
+        class PremiumWaitFixture(Exception):
+            seconds = 123
+
+        premium_wait = pyrogram_client.FloodPremiumWait
+        if premium_wait is FloodWait:
+            premium_wait = PremiumWaitFixture
+            monkeypatch.setattr(pyrogram_client, "_FLOOD_WAIT_ERRORS", (FloodWait, premium_wait))
+            error = premium_wait()
+        else:
+            error = premium_wait(123)
+        client = TelegramClient.__new__(TelegramClient)
+        client.client = AsyncMock()
+        client._invoke_wrapped = False
+        client._wait_for_global_floodwait = AsyncMock()
+        client._record_global_floodwait = AsyncMock()
+        client.client.invoke.side_effect = error
+        client._install_global_floodwait_guard()
+
+        with pytest.raises(premium_wait):
+            await client.client.invoke("query")
+
+        client._record_global_floodwait.assert_awaited_once_with(123)
+
+    @pytest.mark.asyncio
     async def test_global_floodwait_deadline_delays_next_rpc(self):
         client = TelegramClient.__new__(TelegramClient)
         client.redis_client = None
@@ -2321,7 +2348,7 @@ class TestPublicExportBoundary:
         assert info["username"] == "collectible_name"
 
 
-class TestPersistentChatPeerMemoryStorage:
+class TestPersistentPeerStorageAdapter:
     @staticmethod
     def session_string(fill: bytes = b"A"):
         import base64
@@ -2340,6 +2367,34 @@ class TestPersistentChatPeerMemoryStorage:
         )
         return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
 
+    @classmethod
+    def make_adapter(cls, cache_db, fill: bytes = b"A"):
+        from pyrogram import Client
+        from pyrogram_client import PersistentPeerStorageAdapter
+
+        session = cls.session_string(fill)
+        library_storage = Client(
+            name="worker",
+            api_id=12345,
+            api_hash="a" * 32,
+            session_string=session,
+        ).storage
+        return PersistentPeerStorageAdapter(library_storage, session, str(cache_db))
+
+    @staticmethod
+    async def store_channel(storage, peer_id, username, access_hash=99):
+        if hasattr(storage._storage, "update_usernames"):
+            # Kurigram 2.2.28: peer records and usernames are separate calls.
+            await storage.update_peers([(peer_id, access_hash, "channel", None)])
+            await storage.update_usernames(
+                [(peer_id, [username] if username else [])]
+            )
+        else:
+            # Pyrogram 2.0.106: username remains in the five-field peer tuple.
+            await storage.update_peers([
+                (peer_id, access_hash, "channel", username, None)
+            ])
+
     @pytest.mark.asyncio
     async def test_reopens_only_group_and_channel_peers_with_secure_permissions(self, tmp_path):
         import sqlite3
@@ -2347,21 +2402,27 @@ class TestPersistentChatPeerMemoryStorage:
 
         from pyrogram import utils
         from pyrogram.raw.types import InputPeerChannel
-        from pyrogram_client import PersistentChatPeerMemoryStorage
 
         cache_db = tmp_path / "messages.db"
         string = self.session_string()
-        first = PersistentChatPeerMemoryStorage("worker", string, str(cache_db))
+        first = self.make_adapter(cache_db)
         await first.open()
-        await first.update_peers([
-            (100, 99, "channel", "public_name", "should-not-persist"),
-            (200, 0, "group", None, None),
-            (300, 555, "user", "private_user", "+19990000000"),
-        ])
+        await self.store_channel(first, 100, "public_name")
+        if hasattr(first._storage, "update_usernames"):
+            await first.update_peers([(200, 0, "group", None)])
+            await first.update_peers([(300, 555, "user", "+19990000000")])
+            await first.update_usernames([(300, ["private_user"])])
+        else:
+            await first.update_peers([
+                (200, 0, "group", None, None),
+                (300, 555, "user", "private_user", "+19990000000"),
+            ])
         assert await first.auth_key() == b"A" * 256
         await first.close()
 
-        sidecar = tmp_path / PersistentChatPeerMemoryStorage.PEER_CACHE_FILENAME
+        from pyrogram_client import PersistentPeerStorageAdapter
+
+        sidecar = tmp_path / PersistentPeerStorageAdapter.PEER_CACHE_FILENAME
         assert stat.S_IMODE(sidecar.stat().st_mode) == 0o600
         sidecar_bytes = sidecar.read_bytes()
         assert string.encode("ascii") not in sidecar_bytes
@@ -2372,11 +2433,15 @@ class TestPersistentChatPeerMemoryStorage:
         persisted = connection.execute(
             "SELECT id, type, username FROM chat_peers ORDER BY id"
         ).fetchall()
+        persisted_names = connection.execute(
+            "SELECT id, username FROM chat_peer_usernames ORDER BY id"
+        ).fetchall()
         connection.close()
         assert columns == {"id", "access_hash", "type", "username", "updated_at"}
         assert persisted == [(100, "channel", "public_name")]
+        assert persisted_names == [(100, "public_name")]
 
-        reopened = PersistentChatPeerMemoryStorage("worker", string, str(cache_db))
+        reopened = self.make_adapter(cache_db)
         await reopened.open()
         peer = await reopened.get_peer_by_id(100)
         assert isinstance(peer, InputPeerChannel)
@@ -2391,15 +2456,13 @@ class TestPersistentChatPeerMemoryStorage:
 
     @pytest.mark.asyncio
     async def test_session_rotation_invalidates_persisted_peers(self, tmp_path):
-        from pyrogram_client import PersistentChatPeerMemoryStorage
-
         cache_db = tmp_path / "messages.db"
-        first = PersistentChatPeerMemoryStorage("worker", self.session_string(b"A"), str(cache_db))
+        first = self.make_adapter(cache_db, b"A")
         await first.open()
-        await first.update_peers([(100, 99, "channel", "public_name", None)])
+        await self.store_channel(first, 100, "public_name")
         await first.close()
 
-        rotated = PersistentChatPeerMemoryStorage("worker", self.session_string(b"B"), str(cache_db))
+        rotated = self.make_adapter(cache_db, b"B")
         await rotated.open()
         with pytest.raises(KeyError):
             await rotated.get_peer_by_id(100)
@@ -2409,20 +2472,18 @@ class TestPersistentChatPeerMemoryStorage:
     async def test_expired_persisted_username_is_not_resolvable(self, tmp_path):
         import time
 
-        from pyrogram_client import PersistentChatPeerMemoryStorage
-
         cache_db = tmp_path / "messages.db"
-        storage = PersistentChatPeerMemoryStorage("worker", self.session_string(), str(cache_db))
+        storage = self.make_adapter(cache_db)
         await storage.open()
-        await storage.update_peers([(100, 99, "channel", "expired_name", None)])
+        await self.store_channel(storage, 100, "expired_name")
         storage._peer_cache.execute(
-            "UPDATE chat_peers SET updated_at = ? WHERE id = 100",
-            (int(time.time()) - storage.USERNAME_TTL - 1,),
+            "UPDATE chat_peer_usernames SET updated_at = ? WHERE id = 100",
+            (int(time.time()) - 8 * 60 * 60 - 1,),
         )
         storage._peer_cache.commit()
         await storage.close()
 
-        reopened = PersistentChatPeerMemoryStorage("worker", self.session_string(), str(cache_db))
+        reopened = self.make_adapter(cache_db)
         await reopened.open()
         with pytest.raises(KeyError):
             await reopened.get_peer_by_username("expired_name")
@@ -2430,23 +2491,17 @@ class TestPersistentChatPeerMemoryStorage:
 
     @pytest.mark.asyncio
     async def test_peer_cache_is_bounded(self, tmp_path):
-        from pyrogram_client import PersistentChatPeerMemoryStorage
-
-        storage = PersistentChatPeerMemoryStorage(
-            "worker", self.session_string(), str(tmp_path / "messages.db")
-        )
+        storage = self.make_adapter(tmp_path / "messages.db")
         storage.MAX_PERSISTED_PEERS = 2
         await storage.open()
-        await storage.update_peers([
-            (10, 10, "channel", "peer10", None),
-            (11, 11, "channel", "peer11", None),
-            (12, 12, "channel", "peer12", None),
-        ])
+        await self.store_channel(storage, 10, "peer10", 10)
+        await self.store_channel(storage, 11, "peer11", 11)
+        await self.store_channel(storage, 12, "peer12", 12)
         rows = storage._peer_cache.execute(
             "SELECT id FROM chat_peers ORDER BY id"
         ).fetchall()
         assert rows == [(11,), (12,)]
-        await storage.update_peers([(12, 12, "channel", None, None)])
+        await self.store_channel(storage, 12, None, 12)
         assert storage._peer_cache.execute(
             "SELECT id FROM chat_peers ORDER BY id"
         ).fetchall() == [(11,)]
@@ -2454,27 +2509,73 @@ class TestPersistentChatPeerMemoryStorage:
 
     @pytest.mark.asyncio
     async def test_peer_cache_io_failure_keeps_memory_session_working(self, tmp_path):
-        from pyrogram_client import PersistentChatPeerMemoryStorage
-
-        storage = PersistentChatPeerMemoryStorage(
-            "worker", self.session_string(), str(tmp_path / "messages.db")
-        )
+        storage = self.make_adapter(tmp_path / "messages.db")
         storage._open_peer_cache = lambda: (_ for _ in ()).throw(OSError("unavailable"))
         await storage.open()
         assert storage._peer_cache is None
-        await storage.update_peers([(100, 99, "channel", "fresh_name", None)])
+        await self.store_channel(storage, 100, "fresh_name")
         assert (await storage.get_peer_by_username("fresh_name")).access_hash == 99
         await storage.close()
 
     def test_string_session_client_installs_persistent_peer_storage(self, tmp_path):
-        from pyrogram_client import PersistentChatPeerMemoryStorage
+        from pyrogram_client import PersistentPeerStorageAdapter
 
         with (
             patch("pyrogram_client.settings.TELEGRAM_SESSION_STRING", self.session_string()),
             patch("pyrogram_client.settings.CACHE_DB_PATH", str(tmp_path / "messages.db")),
         ):
             telegram = TelegramClient()
-        assert isinstance(telegram.client.storage, PersistentChatPeerMemoryStorage)
+        assert isinstance(telegram.client.storage, PersistentPeerStorageAdapter)
+
+    @pytest.mark.asyncio
+    async def test_kurigram_four_field_peer_tuple_and_separate_usernames(self, tmp_path):
+        from pyrogram import utils
+        from pyrogram.raw.types import InputPeerChannel
+        from pyrogram.storage.sqlite_storage import get_input_peer
+        from pyrogram_client import PersistentPeerStorageAdapter
+
+        class KurigramStorageStub:
+            async def open(self):
+                pass
+
+            async def close(self):
+                pass
+
+            async def update_peers(self, peers):
+                assert all(len(peer) == 4 for peer in peers)
+
+            async def update_usernames(self, usernames):
+                self.usernames = list(usernames)
+
+            async def get_peer_by_id(self, peer_id):
+                return None
+
+            async def get_peer_by_username(self, username):
+                return None
+
+        cache_db = tmp_path / "messages.db"
+        string = self.session_string()
+        first = PersistentPeerStorageAdapter(
+            KurigramStorageStub(), string, str(cache_db)
+        )
+        await first.open()
+        await first.update_peers([(777, 888, "channel", "+15550000000")])
+        await first.update_usernames([(777, ["public_alias", "active_alias"])])
+        await first.close()
+
+        # The lower-level helper used by both libraries has the same signature
+        # and produces the same Telegram InputPeer for the persisted row.
+        expected = get_input_peer(777, 888, "channel")
+        assert isinstance(expected, InputPeerChannel)
+        assert expected.channel_id == utils.get_channel_id(777)
+        reopened = PersistentPeerStorageAdapter(
+            KurigramStorageStub(), string, str(cache_db)
+        )
+        await reopened.open()
+        assert await reopened.get_peer_by_id(777) == expected
+        assert await reopened.get_peer_by_username("public_alias") == expected
+        assert await reopened.get_peer_by_username("active_alias") == expected
+        await reopened.close()
 
 
 class TestGlobalCooldownCoverage:
