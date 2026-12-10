@@ -892,6 +892,16 @@ class QueueConsumer:
                         -- checked above so the move cannot silently discard it.
                         redis.call('RPUSH', review_meta_key, review_record)
                         redis.call('LMOVE', KEYS[1], KEYS[3], 'LEFT', 'RIGHT')
+                        if reason == 'delivery_may_have_started' and matched
+                            and type(job.user_id) == 'number' and job.user_id > 0 then
+                            -- The old delivery stays quarantined. Let the user
+                            -- explicitly request another export, but only remove
+                            -- the reservation if it still belongs to this task.
+                            local active = 'active_export:' .. string.format('%.0f', job.user_id)
+                            if redis.pcall('GET', active) == id then
+                                redis.call('DEL', active)
+                            end
+                        end
                         if type(id) == 'string' then
                             redis.call('SREM', 'staging:jobs', id)
                             redis.call('DEL', 'staging:meta:' .. id,
