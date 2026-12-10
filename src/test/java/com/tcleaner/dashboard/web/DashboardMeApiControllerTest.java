@@ -25,10 +25,10 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
 
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.redirectedUrl;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.redirectedUrlPattern;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
@@ -137,7 +137,7 @@ class DashboardMeApiControllerTest {
     void overviewAnonymous() throws Exception {
         mockMvc.perform(get("/dashboard/api/me/overview"))
                 .andExpect(status().is3xxRedirection())
-                .andExpect(redirectedUrlPattern("**/dashboard/login"));
+                .andExpect(redirectedUrl("/dashboard/login"));
     }
 
     // ─── /chats ─────────────────────────────────────────────────────────────

@@ -29,7 +29,6 @@ import static org.springframework.security.test.web.servlet.request.SecurityMock
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.redirectedUrl;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.redirectedUrlPattern;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
@@ -105,7 +104,7 @@ class DashboardAccessIsolationIntegrationTest {
     @DisplayName("GET /dashboard: anon→/login, USER=403, ADMIN→/overview")
     void rootRouting() throws Exception {
         mockMvc.perform(get("/dashboard"))
-                .andExpect(redirectedUrlPattern("**/dashboard/login"));
+                .andExpect(redirectedUrl("/dashboard/login"));
         mockMvc.perform(get("/dashboard").with(user(USER_42)))
                 .andExpect(status().isForbidden());
         mockMvc.perform(get("/dashboard").with(user(ADMIN)))
@@ -154,7 +153,7 @@ class DashboardAccessIsolationIntegrationTest {
                 "/dashboard/api/me/overview"}) {
             mockMvc.perform(get(url))
                     .andExpect(status().is3xxRedirection())
-                    .andExpect(redirectedUrlPattern("**/dashboard/login"));
+                    .andExpect(redirectedUrl("/dashboard/login"));
         }
     }
 
