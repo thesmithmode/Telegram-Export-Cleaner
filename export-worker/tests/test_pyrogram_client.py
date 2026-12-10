@@ -625,7 +625,7 @@ class TestTelegramClientDateFiltering:
         client = TelegramClient()
         client.is_connected = True
 
-        async def mock_generator(chat_id=None, limit=None, offset_id=None):
+        async def mock_generator(chat_id=None, limit=None, **kwargs):
             # aware datetime
             yield MagicMock(id=3, date=datetime(2025, 1, 3, tzinfo=timezone.utc), entities=None, media=None,
                           from_user=None, forward_from=None, forward_sender_name=None,
@@ -667,7 +667,7 @@ class TestTelegramClientFloodWait:
         with pytest.raises(FloodWait):
             await client.client.invoke("query", sleep_threshold=60)
 
-        assert original_invoke.await_args.kwargs["sleep_threshold"] == -1
+        assert original_invoke.await_args.kwargs["sleep_threshold"] == 0
         client.redis_client.eval.assert_awaited_once()
         args = client.redis_client.eval.await_args.args
         assert args[1] == 1
@@ -2224,7 +2224,7 @@ class TestRichPageFallback:
 
         assert result == "Article body"
         client.client.invoke.assert_awaited_once()
-        assert client.client.invoke.await_args.kwargs["sleep_threshold"] == -1
+        assert client.client.invoke.await_args.kwargs["sleep_threshold"] == 0
 
     @pytest.mark.asyncio
     async def test_fetches_cached_page_from_wrapped_rpc_response(self):
@@ -2778,7 +2778,7 @@ class TestGlobalCooldownCoverage:
         assert client.client.invoke is wrapped
         assert await client.client.invoke("request") == "ok"
         client._wait_for_global_floodwait.assert_awaited_once()
-        original_invoke.assert_awaited_once_with("request", sleep_threshold=-1)
+        original_invoke.assert_awaited_once_with("request", sleep_threshold=0)
 
 
 class TestCoverageEdges:
