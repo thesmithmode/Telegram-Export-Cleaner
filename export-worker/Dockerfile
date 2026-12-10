@@ -1,26 +1,20 @@
+# syntax=docker/dockerfile:1
 # Export Worker Container
 # Telegram message export service using Pyrogram
 
-FROM python:3.11-slim
-
-# LABEL нужен для фильтрованного docker prune в CI/CD — чтобы не снести образы
-# других проектов на том же хосте.
-LABEL project=telegram-cleaner
-
-# Set working directory
-WORKDIR /app
-
-# Install system dependencies
-RUN apt-get update && apt-get install -y \
-    gcc \
-    procps \
+FROM python:3.11-slim AS wheels
+WORKDIR /build
+RUN apt-get update && apt-get install -y --no-install-recommends gcc \
     && rm -rf /var/lib/apt/lists/*
-
-# Copy requirements
 COPY requirements.txt .
+RUN pip wheel --no-cache-dir --wheel-dir /wheels -r requirements.txt
 
-# Install Python dependencies
-RUN pip install --no-cache-dir -r requirements.txt
+FROM python:3.11-slim
+LABEL project=telegram-cleaner
+WORKDIR /app
+COPY requirements.txt .
+RUN --mount=type=bind,from=wheels,source=/wheels,target=/wheels \
+    pip install --no-cache-dir --no-index --find-links=/wheels -r requirements.txt
 
 # Copy application code
 COPY . .
@@ -35,8 +29,8 @@ ENV PYTHONUNBUFFERED=1
 ENV LOG_LEVEL=INFO
 
 # Health check
-HEALTHCHECK --interval=15s --timeout=5s --retries=3 --start-period=10s \
-    CMD pid=$(pgrep -f 'python.*main.py' | head -1) && [ -n "$pid" ] && grep -qE "^State:[[:space:]]*[RS]" /proc/$pid/status || exit 1
+HEALTHCHECK --interval=15s --timeout=5s --retries=3 --start-period=10m \
+    CMD python -c "import os,time; raise SystemExit(time.time() - os.stat('/tmp/tec-worker-heartbeat').st_mtime > 45)"
 
 # Graceful shutdown
 STOPSIGNAL SIGTERM

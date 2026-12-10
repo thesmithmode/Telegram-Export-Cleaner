@@ -16,25 +16,58 @@ public class BotSecurityGate {
     private static final Logger log = LoggerFactory.getLogger(BotSecurityGate.class);
 
     private static final String BLOCKED_KEY_PREFIX = "bot:blocked:";
-    private static final int FLOOD_LIMIT = 3;
+    private static final int FLOOD_CAPACITY = 8;
+    private static final long NANOS_PER_TOKEN = Duration.ofSeconds(1).toNanos();
     private static final Duration FLOOD_WINDOW = Duration.ofSeconds(5);
 
     private final StringRedisTemplate redis;
+    private final java.util.function.LongSupplier nanoTime;
 
-    private final Cache<Long, AtomicInteger> floodCounters = Caffeine.newBuilder()
-            .expireAfterWrite(FLOOD_WINDOW)
+    private static final class FloodBucket {
+        private long updatedAt;
+        private long credit = FLOOD_CAPACITY * NANOS_PER_TOKEN;
+
+        private FloodBucket(long now) {
+            updatedAt = now;
+        }
+
+        synchronized boolean isFlooded(long now) {
+            long elapsed = Math.max(0, now - updatedAt);
+            if (elapsed > 0) {
+                credit += Math.min(elapsed, FLOOD_CAPACITY * NANOS_PER_TOKEN - credit);
+                updatedAt = now;
+            }
+            if (credit < NANOS_PER_TOKEN) {
+                return true;
+            }
+            credit -= NANOS_PER_TOKEN;
+            return false;
+        }
+    }
+
+    private final Cache<Long, FloodBucket> floodCounters = Caffeine.newBuilder()
+            .expireAfterAccess(Duration.ofSeconds(FLOOD_CAPACITY))
+            .maximumSize(20_000)
             .build();
 
     private final Cache<Long, AtomicInteger> aiFloodCounters = Caffeine.newBuilder()
             .expireAfterWrite(FLOOD_WINDOW)
+            .maximumSize(20_000)
             .build();
 
     private final Cache<Long, AtomicInteger> subscriptionFloodCounters = Caffeine.newBuilder()
             .expireAfterWrite(FLOOD_WINDOW)
+            .maximumSize(20_000)
             .build();
 
+    @org.springframework.beans.factory.annotation.Autowired
     public BotSecurityGate(StringRedisTemplate redis) {
+        this(redis, System::nanoTime);
+    }
+
+    BotSecurityGate(StringRedisTemplate redis, java.util.function.LongSupplier nanoTime) {
         this.redis = redis;
+        this.nanoTime = nanoTime;
     }
 
     public boolean isBlocked(long userId) {
@@ -55,11 +88,7 @@ public class BotSecurityGate {
     }
 
     public boolean isFlooded(long userId) {
-        AtomicInteger counter = floodCounters.get(userId, k -> new AtomicInteger(0));
-        int count = counter.incrementAndGet();
-        if (count == FLOOD_LIMIT + 1) {
-            log.warn("Flood from userId={}: {} messages in {}s window", userId, count, FLOOD_WINDOW.getSeconds());
-        }
-        return count > FLOOD_LIMIT;
+        FloodBucket bucket = floodCounters.get(userId, key -> new FloodBucket(nanoTime.getAsLong()));
+        return bucket.isFlooded(nanoTime.getAsLong());
     }
 }

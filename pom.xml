@@ -17,6 +17,7 @@
 
     <properties>
         <java.version>21</java.version>
+        <tomcat.version>10.1.63</tomcat.version>
         <telegrambots.version>9.5.0</telegrambots.version>
         <sqlite-jdbc.version>3.46.1.3</sqlite-jdbc.version>
         <hibernate.version>6.6.4.Final</hibernate.version>
@@ -122,12 +123,6 @@
             <groupId>org.telegram</groupId>
             <artifactId>telegrambots-client</artifactId>
             <version>${telegrambots.version}</version>
-        </dependency>
-
-        <!-- Redis (Jedis client for advanced operations) -->
-        <dependency>
-            <groupId>redis.clients</groupId>
-            <artifactId>jedis</artifactId>
         </dependency>
 
         <!-- Jackson for JSON parsing -->

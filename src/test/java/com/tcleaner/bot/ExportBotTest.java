@@ -1471,71 +1471,22 @@ class ExportBotTest {
     }
 
     @Nested
-    @DisplayName("Валидация dashboard.mini-app.url в конструкторе")
     class MiniAppUrlValidation {
+        @org.junit.jupiter.params.ParameterizedTest
+        @org.junit.jupiter.params.provider.ValueSource(strings = {
+                "http://localhost/dashboard", "https://localhost:8080/dashboard",
+                "https://127.0.0.1/dashboard", "http://example.com/dashboard",
+                "https://0.0.0.0/dashboard", "https:///dashboard", "//example.com/dashboard",
+                "not a uri at all", "https://user@example.com/dashboard"
+        })
+        void invalidUrlDisablesAdminMenuWithoutPreventingStartup(String url) {
+            ExportBot candidate = buildBot(url);
+            org.springframework.test.util.ReflectionTestUtils.setField(candidate, "dashboardAdmin", 42L);
 
-        @Test
-        @DisplayName("http://localhost/... падает — Telegram Mini App требует публичный HTTPS")
-        void rejectsLocalhostUrl() {
-            assertThatThrownBy(() -> buildBot("http://localhost/dashboard/mini-app"))
-                    .isInstanceOf(IllegalStateException.class)
-                    .hasMessageContaining("dashboard.mini-app.url");
-        }
+            candidate.registerBotCommands();
 
-        @Test
-        @DisplayName("https://localhost:8080/... тоже падает — даже HTTPS с localhost не принимается")
-        void rejectsHttpsLocalhostUrl() {
-            assertThatThrownBy(() -> buildBot("https://localhost:8080/dashboard/mini-app"))
-                    .isInstanceOf(IllegalStateException.class);
-        }
-
-        @Test
-        @DisplayName("https://127.0.0.1/... падает")
-        void rejectsLoopbackIpUrl() {
-            assertThatThrownBy(() -> buildBot("https://127.0.0.1/dashboard/mini-app"))
-                    .isInstanceOf(IllegalStateException.class);
-        }
-
-        @Test
-        @DisplayName("http:// (без TLS) падает — Telegram требует HTTPS")
-        void rejectsPlainHttpUrl() {
-            assertThatThrownBy(() -> buildBot("http://example.com/dashboard/mini-app"))
-                    .isInstanceOf(IllegalStateException.class);
-        }
-
-        @Test
-        @DisplayName("https://0.0.0.0/ — банлист non-routable")
-        void rejectsAnyAddress() {
-            assertThatThrownBy(() -> buildBot("https://0.0.0.0/dashboard/mini-app"))
-                    .isInstanceOf(IllegalStateException.class);
-        }
-
-        @Test
-        @DisplayName("URL без host (только path) — host==empty → reject")
-        void rejectsUrlWithoutHost() {
-            assertThatThrownBy(() -> buildBot("https:///dashboard/mini-app"))
-                    .isInstanceOf(IllegalStateException.class);
-        }
-
-        @Test
-        @DisplayName("URL без scheme (только path) — scheme==null branch → reject")
-        void rejectsUrlWithoutScheme() {
-            assertThatThrownBy(() -> buildBot("//example.com/dashboard"))
-                    .isInstanceOf(IllegalStateException.class);
-        }
-
-        @Test
-        @DisplayName("Полностью невалидный URI (не парсится) → IllegalStateException")
-        void rejectsUnparseableUri() {
-            assertThatThrownBy(() -> buildBot("not a uri at all"))
-                    .isInstanceOf(IllegalStateException.class);
-        }
-
-        @Test
-        @DisplayName("Публичный HTTPS URL принимается")
-        void acceptsPublicHttpsUrl() {
-            assertThatCode(() -> buildBot("https://tec.searchingforgamesforever.online/dashboard/mini-app"))
-                    .doesNotThrowAnyException();
+            verify(messengerMock).resetChatMenuButton();
+            verify(messengerMock, never()).setAdminChatMenuButton(anyLong(), anyString());
         }
     }
 
@@ -1827,7 +1778,7 @@ class ExportBotTest {
             bot.consume(createCallbackUpdate(123L, ExportBot.CB_EXPORT_ALL));
 
             verify(messengerMock, never()).editMessage(anyLong(), anyInt(), any(), any());
-            verify(messengerMock, never()).answerCallback(any());
+            verify(messengerMock).answerCallback("cb_" + ExportBot.CB_EXPORT_ALL);
         }
 
         @Test

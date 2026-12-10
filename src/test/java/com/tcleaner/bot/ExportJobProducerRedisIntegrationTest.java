@@ -111,6 +111,29 @@ class ExportJobProducerRedisIntegrationTest {
     }
 
     @Test
+    void enqueueCreatesReservationPayloadAndQueueEntryTogether() {
+        String task = producer.enqueue(userId, userId, 123L);
+        taskIds.add(task);
+        assertThat(redis.opsForValue().get(activeExportKey())).isEqualTo(task);
+        String payload = redis.opsForValue().get("job_json:" + task);
+        assertThat(payload).contains(task);
+        assertThat(redis.opsForList().range(queueName, 0, -1)).containsExactly(payload);
+        assertThat(redis.opsForValue().get("job_queue:" + task)).isEqualTo(queueName);
+        assertThat(redis.opsForValue().get("queue_msg_ref_state:" + task)).isEqualTo("pending");
+    }
+
+    @Test
+    void enqueueDoesNotReserveAnExportWithAFullQueue() {
+        redis.opsForList().rightPushAll(queueName, java.util.Collections.nCopies(1000, "fixture"));
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> producer.enqueue(userId, userId, 123L))
+                .isInstanceOf(java.util.concurrent.RejectedExecutionException.class)
+                .hasMessageContaining("заполнена");
+        assertThat(redis.hasKey(activeExportKey())).isFalse();
+        assertThat(redis.opsForList().size(queueName)).isEqualTo(1000L);
+    }
+
+    @Test
     void queuedCancellationCommitsRemovalTerminalMarkerAndEventTogether() throws Exception {
         String taskId = seedQueuedExport("atomic_cancel");
         String newOwner = newTaskId("new_owner");

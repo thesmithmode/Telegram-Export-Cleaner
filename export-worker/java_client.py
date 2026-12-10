@@ -81,19 +81,17 @@ class JavaBotClient:
         self.max_retries = max_retries
         self.bot_token = settings.TELEGRAM_BOT_TOKEN
 
-        # /api/convert: write фаза — multi-GB upload (write=300s между чанками,
-        # не суммарно). read=None — Java может долго парсить и стримить cleaned-text
-        # обратно; точечного нижнего предела на read нет, suggested timeout
-        # покрывается общим timeout=self.timeout.
+        # These are per-I/O inactivity limits. The worker separately enforces
+        # a wall-clock deadline across the whole job.
         custom_timeout = httpx.Timeout(
             timeout=float(self.timeout),
-            read=None,
+            read=min(float(self.timeout), 600.0),
             write=300.0,
-            connect=30.0
+            connect=30.0,
+            pool=30.0,
         )
         self._http_client = httpx.AsyncClient(timeout=custom_timeout)
-        # Отдельный клиент для Telegram Bot API: ограниченное чтение, чтобы зависший
-        # сетевой запрос не повисал бесконечно (read=None из основного клиента не подходит).
+        # Telegram uploads use a separate set of inactivity limits.
         self._tg_timeout = httpx.Timeout(timeout=300.0, read=300.0, write=300.0, connect=30.0)
         logger.info(f"Java API Client initialized (O(1) Memory, Timeout: {self.timeout}s)")
 
@@ -773,7 +771,7 @@ class JavaBotClient:
                                 return output_path
                         else:
                             logger.error("Java export API returned status %d", response.status_code)
-                            if response.status_code == 400:
+                            if 400 <= response.status_code < 500 and response.status_code not in (408, 429):
                                 return None
 
             except (FileNotFoundError, PermissionError) as fs_err:
@@ -1148,12 +1146,25 @@ class JavaBotClient:
     async def _send_single_file(self, chat_id, task_id, document, filename, caption, sent_messages=None) -> bool:
         url = f"https://api.telegram.org/bot{self.bot_token}/sendDocument"
         try:
-            response = await self._http_client.post(
-                url,
-                data={"chat_id": chat_id, "caption": caption},
-                files={"document": (filename, document, "text/plain")},
-                timeout=self._tg_timeout,
-            )
+            for attempt in range(3):
+                response = await self._http_client.post(
+                    url,
+                    data={"chat_id": chat_id, "caption": caption},
+                    files={"document": (filename, document, "text/plain")},
+                    timeout=self._tg_timeout,
+                )
+                if response.status_code != 429 or attempt == 2:
+                    break
+                try:
+                    retry_after = response.json()["parameters"]["retry_after"]
+                except (ValueError, KeyError, TypeError):
+                    break
+                # A 429 is an explicit rejection. Never repeat an upload on an
+                # ambiguous transport error, or earlier than Telegram permits.
+                if type(retry_after) is not int or not 1 <= retry_after <= 60:
+                    break
+                await asyncio.sleep(retry_after)
+                document.seek(0)
             if response.status_code == 200 and (sent_messages is not None or self.delivery_receipt):
                 try:
                     message_id = int(response.json()["result"]["message_id"])
@@ -1505,12 +1516,14 @@ class ProgressTracker:
         self._last_reported_at = time.time()
         self._last_reported_pct = 0
         self._baseline_count = 0
-        self._message_id = await self._send_progress_update(
+        message_id = await self._send_progress_update(
             self._user_chat_id, self._task_id, 0, total=total, started=True,
             topic_name=self._topic_name,
             progress_message_id=self._message_id,
             cancel_button_text=self._cancel_button_text,
         )
+        if message_id is not None:
+            self._message_id = message_id
 
     async def set_total(self, total):
         # total=0/None — Telegram не смог подсчитать. Чтобы не зависнуть на
