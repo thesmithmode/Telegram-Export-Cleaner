@@ -217,7 +217,14 @@ class WorkerStartupRollbackTests(unittest.TestCase):
         rollback = workflow.split("            rollback() {\n", 1)[1].split("\n            }", 1)[0]
         launch = workflow.split('            echo "Запускаем python-worker..."\n', 1)[1]
         launch = launch.split('            WORKER_OK=""', 1)[0]
-        command = "rollback() {\n" + textwrap.dedent(rollback) + "\n}\n" + textwrap.dedent(launch)
+        compose_helpers = SCRIPT.parent / "production-compose.sh"
+        command = (
+            f"DEPLOY_ROOT={str(SCRIPT.parent.parent)!r}\n"
+            "DEPLOY_CANDIDATE=$DEPLOY_ROOT\n"
+            "DEPLOY_PREVIOUS=$DEPLOY_ROOT\n"
+            f"source {str(compose_helpers)!r}\n"
+            "rollback() {\n" + textwrap.dedent(rollback) + "\n}\n" + textwrap.dedent(launch)
+        )
         with tempfile.TemporaryDirectory() as work:
             folder = Path(work)
             trace = folder / "docker-calls"
@@ -282,6 +289,7 @@ class WorkerStartupRollbackTests(unittest.TestCase):
                 "PATH": f"{folder}:{os.environ['PATH']}", "TRACE": str(trace), "SCENARIO": scenario,
                 "FIXTURE_ID": "a" * 64, "DRAIN_TIMEOUT_SECONDS": "0",
                 "PREV_JAVA_ID": "previous-java", "PREV_WORKER_ID": "previous-worker",
+                "RELEASE_GUARD": str(SCRIPT),
             }
             result = subprocess.run(["bash", "-ec", command], env=env, cwd=SCRIPT.parent.parent,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
@@ -315,7 +323,7 @@ class StatsSnapshotTests(unittest.TestCase):
     def test_stats_snapshot_distinguishes_missing_stream_from_redis_failure(self):
         workflow = (SCRIPT.parent.parent / ".github/workflows/build.yml").read_text()
         start = workflow.index("            stats_snapshot() {")
-        end = workflow.index("            chmod 700 ops/backup-cache.sh", start)
+        end = workflow.index("            stats_snapshot before-deploy", start)
         snapshot = textwrap.dedent(workflow[start:end])
         for scenario, expected, unexpected in (
             ("success", "fixture-group", "WARN:"),
@@ -343,7 +351,7 @@ class StatsSnapshotTests(unittest.TestCase):
                 """).lstrip())
                 docker.chmod(0o700)
                 result = subprocess.run(
-                    ["bash", "-euc", snapshot],
+                    ["bash", "-euc", snapshot + "\nstats_snapshot before-deploy\n"],
                     env=os.environ | {
                         "PATH": f"{folder}:{os.environ['PATH']}",
                         "HOST_DATA_PATH": work,
