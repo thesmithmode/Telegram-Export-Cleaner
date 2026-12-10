@@ -78,6 +78,8 @@ configure_httpx_logging()
 # deployment, and both processes use the same Redis database.
 _BOT_API_GLOBAL = "{tec-bot-api}:global"
 _BOT_API_BACKGROUND = "{tec-bot-api}:background"
+_PROGRESS_ADMISSION_TIMEOUT = 1.25  # chat slot is 1s; never queue routine updates
+_PROGRESS_REQUEST_TIMEOUT = 3.0
 _worker_dir = Path(__file__).resolve().parent
 _script_path = _worker_dir / "redis" / "bot-api-slot.lua"
 if not _script_path.is_file():
@@ -116,6 +118,8 @@ class JavaBotClient:
     async def _post(self, url: str, **kwargs):
         terminal_message = kwargs.pop("_terminal_message", False)
         background = kwargs.pop("_background", False)
+        wait_for_progress_slot = kwargs.pop("_wait_for_progress_slot", False)
+        abort_if = kwargs.pop("_abort_if", None)
 
         async def admit_bot_api_call() -> None:
             if self.bot_rate_redis is None or not url.startswith("https://api.telegram.org/"):
@@ -128,10 +132,14 @@ class JavaBotClient:
             try:
                 if background:
                     keys.append(_BOT_API_BACKGROUND)
-                    delay = await self.bot_rate_redis.eval(_BOT_API_SLOT, len(keys), *keys, "background")
-                    if delay <= 0:
-                        return
-                    raise httpx.PoolTimeout("Bot API background update dropped")
+                    async with asyncio.timeout(_PROGRESS_ADMISSION_TIMEOUT if wait_for_progress_slot else None):
+                        while True:
+                            delay = await self.bot_rate_redis.eval(_BOT_API_SLOT, len(keys), *keys, "background")
+                            if delay <= 0:
+                                return
+                            if not wait_for_progress_slot:
+                                raise httpx.PoolTimeout("Bot API background update dropped")
+                            await asyncio.sleep(delay / 1000)
                 async with asyncio.timeout(30 if terminal_message else 8):
                     while True:
                         delay = await self.bot_rate_redis.eval(_BOT_API_SLOT, len(keys), *keys)
@@ -148,6 +156,11 @@ class JavaBotClient:
                 logger.warning("Bot API rate limiter unavailable in Redis")
 
         await admit_bot_api_call()
+        if abort_if and await abort_if():
+            return None
+        if wait_for_progress_slot:
+            async with asyncio.timeout(_PROGRESS_REQUEST_TIMEOUT):
+                return await self._http_client.post(url, **kwargs)
         response = await self._http_client.post(url, **kwargs)
         if terminal_message and url.endswith("/sendMessage") and response.status_code == 429:
             try:
@@ -1479,6 +1492,8 @@ class JavaBotClient:
         topic_name: Optional[str] = None,
         cancel_button_text: Optional[str] = None,
         language=None,
+        wait_for_slot: bool = False,
+        cancelled_fn: Optional[Callable[[], Awaitable[bool]]] = None,
     ):
         if counting:
             text = msg(language, "counting")
@@ -1499,6 +1514,7 @@ class JavaBotClient:
             text += "\n" + msg(language, "topic", topic_name)
 
         keyboard = self._cancel_keyboard(task_id, cancel_button_text)
+        admission = {"_wait_for_progress_slot": True, "_abort_if": cancelled_fn} if wait_for_slot else {}
         try:
             if progress_message_id:
                 url = f"https://api.telegram.org/bot{self.bot_token}/editMessageText"
@@ -1514,7 +1530,10 @@ class JavaBotClient:
                     data=data,
                     timeout=self._tg_timeout,
                     _background=True,
+                    **admission,
                 )
+                if resp is None:
+                    return None
                 if resp.status_code == 200:
                     return progress_message_id
                 if resp.status_code == 400 and "message is not modified" in resp.text.lower():
@@ -1531,8 +1550,9 @@ class JavaBotClient:
                     data=data,
                     timeout=self._tg_timeout,
                     _background=True,
+                    **admission,
                 )
-                if resp.status_code == 200:
+                if resp is not None and resp.status_code == 200:
                     return resp.json().get("result", {}).get("message_id")
                 return None
         except Exception as e:
@@ -1578,6 +1598,7 @@ class ProgressTracker:
         self._baseline_count = 0
         self._last_count: int = 0
         self._total_adjustment_logged = False
+        self._bar_delivered = False
 
     async def _send_progress_update(self, *args, **kwargs):
         # A late progress edit must not overwrite the user's cancellation-pending
@@ -1586,6 +1607,8 @@ class ProgressTracker:
             return self._message_id
         if self._language:
             kwargs["language"] = self._language
+        if kwargs.get("wait_for_slot") and self._cancelled_fn:
+            kwargs["cancelled_fn"] = self._cancelled_fn
         return await self._client.send_progress_update(*args, **kwargs)
 
     def _raise_total_to_observed(self, count: int) -> None:
@@ -1614,9 +1637,11 @@ class ProgressTracker:
             topic_name=self._topic_name,
             progress_message_id=self._message_id,
             cancel_button_text=self._cancel_button_text,
+            **({"wait_for_slot": True} if total is not None else {}),
         )
         if message_id is not None:
             self._message_id = message_id
+            self._bar_delivered = total is not None
 
     async def set_total(self, total):
         # total=0/None — Telegram не смог подсчитать. Чтобы не зависнуть на
@@ -1638,7 +1663,7 @@ class ProgressTracker:
         self._total = total
         self._raise_total_to_observed(self._last_count)
         if self._message_id:
-            await self._send_progress_update(
+            mid = await self._send_progress_update(
                 self._user_chat_id,
                 self._task_id,
                 message_count=self._baseline_count,
@@ -1646,7 +1671,10 @@ class ProgressTracker:
                 progress_message_id=self._message_id,
                 topic_name=self._topic_name,
                 cancel_button_text=self._cancel_button_text,
+                **({"wait_for_slot": True} if not self._bar_delivered else {}),
             )
+            if mid is not None:
+                self._bar_delivered = True
 
     async def seed(self, cached_count: int) -> None:
         if not self._total or cached_count <= 0:
@@ -1666,6 +1694,7 @@ class ProgressTracker:
         )
         if mid:
             self._message_id = mid
+            self._bar_delivered = True
 
     async def track(self, count):
         self._last_count = count
@@ -1718,6 +1747,7 @@ class ProgressTracker:
         )
         if mid:
             self._message_id = mid
+            self._bar_delivered = True
 
     async def counting(self) -> None:
         # Показываем пользователю что worker запрашивает total у Telegram.
@@ -1761,6 +1791,7 @@ class ProgressTracker:
             progress_message_id=self._message_id,
             topic_name=self._topic_name,
             cancel_button_text=self._cancel_button_text,
+            wait_for_slot=True,
         )
 
     @property
