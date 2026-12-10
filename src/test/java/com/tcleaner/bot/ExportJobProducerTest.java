@@ -96,6 +96,15 @@ class ExportJobProducerTest {
     }
 
     @Test
+    void distinguishesInvalidWorkerSessionFromGenericEnqueueFailure() {
+        stubInteractiveEnqueue(-4L);
+
+        assertThrows(ExportJobProducer.WorkerUnavailableException.class,
+                () -> jobProducer.enqueue(17L, 17L, "@channel"));
+        verify(listOps, never()).rightPush(anyString(), anyString());
+    }
+
+    @Test
     void enqueueUsesDurablePayloadWhenRedisLosesTheReply() {
         when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString(),
                 eq("3600"), eq("604800"), eq("1000"))).thenAnswer(call -> {

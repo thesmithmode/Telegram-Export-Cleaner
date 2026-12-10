@@ -96,7 +96,7 @@ public class ExportJobProducer {
                         return used + (payload_bytes * 2) + 4096 + reserve < maximum
                     end
                     if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
-                    if redis.call('EXISTS', KEYS[8]) == 1 then return -2 end
+                    if redis.call('EXISTS', KEYS[8]) == 1 then return -4 end
                     local size = redis.call('LLEN', KEYS[5]) + redis.call('LLEN', KEYS[6])
                     if size >= tonumber(ARGV[5]) then return -1 end
                     if not has_memory_headroom(string.len(ARGV[2])) then return -3 end
@@ -372,12 +372,21 @@ public class ExportJobProducer {
             throw new java.util.concurrent.RejectedExecutionException(
                     "Redis требует резерв памяти для завершения текущих экспортов");
         }
+        if (Long.valueOf(-4).equals(result)) {
+            throw new WorkerUnavailableException();
+        }
         if (!Long.valueOf(1).equals(result)) {
             throw new org.springframework.dao.DataAccessResourceFailureException("Не удалось поставить экспорт в очередь");
         }
         log.info("Задача {} добавлена в очередь {} (chat_id={}, cached={})", taskId, targetQueue, chatId, cached);
         publishExportStarted(taskId, userId, chatId, topicId, fromDate, toDate, keywords, excludeKeywords);
         return taskId;
+    }
+
+    static final class WorkerUnavailableException extends RuntimeException {
+        WorkerUnavailableException() {
+            super("Export worker is unavailable");
+        }
     }
 
     public boolean isLikelyCached(Object chatId) {
