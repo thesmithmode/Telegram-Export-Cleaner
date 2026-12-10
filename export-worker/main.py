@@ -449,36 +449,15 @@ class ExportWorker:
             ex=self._HEARTBEAT_TTL_SECONDS,
             on_error_level="debug",
         )
-        # Extend active_processing_job синхронно с heartbeat — пока worker
-        # активно работает, scheduler видит "занят". При FloodWait/зависании
-        # heartbeat не вызывается, ключ протухает (~180с), scheduler разблокируется.
-        await self._redis_ops.safe_set_if_absent_or_same(
-            RedisKeys.ACTIVE_PROCESSING_JOB, task_id,
-            ex=self._ACTIVE_PROCESSING_JOB_TTL_SECONDS,
-            on_error_level="debug",
-        )
-        # Extend job:processing:{task_id} — TTL=JOB_TIMEOUT(1800с) истёк бы для
-        # экспортов длиннее 30 мин. Java getActiveExport видел бы "ключ ушёл",
-        # чистил бы active_export, юзер думал бы что бронь слетела. Heartbeat
-        # extend держит ключ живым на всём протяжении долгого job.
-        await self._redis_ops.safe_set(
-            f"job:processing:{task_id}", payload,
-            ex=settings.JOB_TIMEOUT,
-            on_error_level="debug",
-        )
-        await self._redis_ops.safe_expire(f"queue_msg:{task_id}", 24 * 60 * 60)
-        job = self._executing_job
-        if job is not None and job.task_id == task_id and job.user_id:
-            await self._redis_ops.safe_expire_if_value(
-                RedisKeys.active_export(job.user_id), task_id, 3600
-            )
+        await self._renew_job_leases(task_id, payload=payload)
 
-    async def _renew_job_leases(self, task_id: str) -> None:
+    async def _renew_job_leases(self, task_id: str, *, payload: Optional[str] = None) -> None:
         """Keep queue and cancellation leases alive without reporting progress."""
         state = self._job_timeout_state
         remaining = max(1, int(state["deadline"] - time.monotonic())) if state else settings.JOB_TIMEOUT
         ttl = max(int(settings.JOB_TIMEOUT), remaining)
-        payload = json.dumps({"ts": int(time.time()), "stage": state.get("stage", "") if state else ""})
+        if payload is None:
+            payload = json.dumps({"ts": int(time.time()), "stage": state["stage"] if state else ""})
         await self._redis_ops.safe_set_if_absent_or_same(
             RedisKeys.ACTIVE_PROCESSING_JOB, task_id,
             ex=self._ACTIVE_PROCESSING_JOB_TTL_SECONDS,
