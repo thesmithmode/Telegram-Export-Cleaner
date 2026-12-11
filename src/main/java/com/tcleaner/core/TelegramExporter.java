@@ -59,22 +59,33 @@ public class TelegramExporter {
         log.debug("Streaming-обработка файла: {}", inputPath);
         validateInputFile(inputPath);
         try (InputStream input = Files.newInputStream(inputPath)) {
-            return processStream(input, filter, out, preserveLinks);
+            return processStream(input, filter, out, preserveLinks, false);
         }
     }
 
     public int processStream(InputStream input, MessageFilter filter, Writer out, boolean preserveLinks)
             throws IOException {
+        return processStream(input, filter, out, preserveLinks, true);
+    }
+
+    private int processStream(InputStream input, MessageFilter filter, Writer out,
+                              boolean preserveLinks, boolean requireExport) throws IOException {
         int written = 0;
         try (JsonParser parser = objectMapper.getFactory().createParser(input)) {
             // Ищем поле "messages" на верхнем уровне
-            if (!advanceToMessagesArray(parser)) {
+            if (!advanceToMessagesArray(parser, requireExport)) {
+                if (requireExport) {
+                    throw new TelegramExporterException("INVALID_JSON", "Ожидается массив messages");
+                }
                 log.warn("В экспорте отсутствует массив messages");
                 return 0;
             }
 
             // Итерируем элементы массива по одному
             while (parser.nextToken() != JsonToken.END_ARRAY) {
+                if (requireExport && parser.currentToken() != JsonToken.START_OBJECT) {
+                    throw new TelegramExporterException("INVALID_JSON", "Ожидается объект сообщения");
+                }
                 JsonNode message = objectMapper.readTree(parser);
                 if (filter != null && !filter.matches(message)) {
                     continue;
@@ -90,7 +101,14 @@ public class TelegramExporter {
             // Полный tree-парсер раньше отклонял malformed JSON после messages.
             // Разбираем оставшиеся поля корневого объекта до его конца, чтобы
             // streaming путь не принял усечённый файл за успешный экспорт.
-            consumeRemainderOfRootObject(parser);
+            consumeRemainderOfRootObject(parser, requireExport);
+            if (requireExport && parser.nextToken() != null) {
+                throw new TelegramExporterException("INVALID_JSON", "Лишние данные после экспорта");
+            }
+        } catch (com.fasterxml.jackson.core.JsonProcessingException ex) {
+            throw new TelegramExporterException("INVALID_JSON", "Невалидный JSON", ex);
+        } catch (IOException ex) {
+            throw ex;
         } catch (TelegramExporterException ex) {
             throw ex;
         } catch (Exception ex) {
@@ -102,7 +120,7 @@ public class TelegramExporter {
         return written;
     }
 
-    private boolean advanceToMessagesArray(JsonParser parser) throws IOException {
+    private boolean advanceToMessagesArray(JsonParser parser, boolean strict) throws IOException {
         JsonToken token = parser.nextToken();
         if (!JsonToken.START_OBJECT.equals(token)) {
             // root.get("messages") на non-object root всегда возвращает null.
@@ -117,6 +135,9 @@ public class TelegramExporter {
                 if (JsonToken.START_ARRAY.equals(valueToken)) {
                     return true;
                 }
+                if (strict) {
+                    return false;
+                }
                 log.warn("Поле messages не является массивом в экспорте");
             }
 
@@ -127,8 +148,11 @@ public class TelegramExporter {
         return false;
     }
 
-    private void consumeRemainderOfRootObject(JsonParser parser) throws IOException {
+    private void consumeRemainderOfRootObject(JsonParser parser, boolean strict) throws IOException {
         while (parser.nextFieldName() != null) {
+            if (strict && "messages".equals(parser.currentName())) {
+                throw new TelegramExporterException("INVALID_JSON", "Повторяющийся массив messages");
+            }
             parser.nextToken();
             parser.skipChildren();
         }

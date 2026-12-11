@@ -85,36 +85,43 @@ public class TelegramController {
         // Фильтр готовим СРАЗУ, чтобы ошибки валидации вылетели до работы с файлами
         MessageFilter filter = MessageFilter.fromParameters(startDate, endDate, keywords, excludeKeywords);
 
+        // A multipart part can be reopened. Measure the exact UTF-8 output before
+        // committing headers, without buffering a second export on disk or in RAM.
+        // Content-Length lets ordinary clients detect a late transport failure.
+        boolean worker = taskId != null && !taskId.isBlank();
+        long bytes = convertTo(file, filter, preserveLinks, OutputStream.nullOutputStream());
         StreamingResponseBody responseBody = outputStream -> {
-            CountingOutputStream counting = new CountingOutputStream(outputStream);
-            try {
-                // Spring keeps the multipart data alive for async dispatch.
-                // Read the original part rather than staging a second copy.
-                try (InputStream input = file.getInputStream();
-                     BufferedWriter writer = new BufferedWriter(
-                             new OutputStreamWriter(counting, StandardCharsets.UTF_8))) {
-                    exporter.processStream(input, filter, writer, preserveLinks);
-                    // Python checks the sentinel because HTTP headers may already be sent
-                    // when streaming fails.
-                    writer.write(SENTINEL);
-                }
-                long sentinelBytes = SENTINEL.getBytes(StandardCharsets.UTF_8).length;
-                publishBytesMeasured(taskId, counting.getByteCount() - sentinelBytes);
-            } catch (Exception e) {
-                log.error("Export streaming failed: {}", e.getClass().getSimpleName());
+            long sent = convertTo(file, filter, preserveLinks, outputStream);
+            if (sent != bytes) {
+                throw new IOException("Conversion size changed between passes");
+            }
+            if (worker) {
+                outputStream.write(SENTINEL.getBytes(StandardCharsets.US_ASCII));
+                outputStream.flush();
+                publishBytesMeasured(taskId, sent);
             }
         };
 
         return ResponseEntity.ok()
+                .contentLength(bytes + (worker ? SENTINEL.length() : 0))
                 .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=output.txt")
                 .contentType(MediaType.TEXT_PLAIN)
                 .body(responseBody);
     }
 
-    private void publishBytesMeasured(String taskId, long bytesWritten) {
-        if (taskId == null || taskId.isBlank()) {
-            return;
+    private long convertTo(MultipartFile file, MessageFilter filter, boolean preserveLinks, OutputStream output)
+            throws IOException {
+        CountingOutputStream counting = new CountingOutputStream(output);
+        try (InputStream input = file.getInputStream()) {
+            // The servlet owns output. Never close or flush a partial body on failure.
+            var writer = new BufferedWriter(new OutputStreamWriter(counting, StandardCharsets.UTF_8));
+            exporter.processStream(input, filter, writer, preserveLinks);
+            writer.flush();
         }
+        return counting.getByteCount();
+    }
+
+    private void publishBytesMeasured(String taskId, long bytesWritten) {
         StatsStreamPublisher publisher = statsPublisherProvider.getIfAvailable();
         if (publisher == null) {
             return;
@@ -166,11 +173,6 @@ public class TelegramController {
         @Override
         public void flush() throws IOException {
             delegate.flush();
-        }
-
-        @Override
-        public void close() throws IOException {
-            delegate.close();
         }
 
         long getByteCount() {
