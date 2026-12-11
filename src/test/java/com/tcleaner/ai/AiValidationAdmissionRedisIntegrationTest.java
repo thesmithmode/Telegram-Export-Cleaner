@@ -134,6 +134,32 @@ class AiValidationAdmissionRedisIntegrationTest {
     }
 
     @Test
+    void openRouterLeaseCoversKeyAndAllCatalogPagesWithoutExtendingProbeOrOtherProviders() {
+        long account = newAccount();
+        var catalog = acquire(account, "openrouter");
+        assertThat(catalog.admitted()).isTrue();
+        // Both timestamps come from the same Redis TIME call. No wall-clock sleeps.
+        assertThat(leaseDuration(account, "last_start")).isGreaterThan(12_000L + 120_000L);
+        assertThat(admission.acquire(account, "openrouter").status())
+                .isEqualTo(AiValidationAdmission.Status.ALREADY_RUNNING);
+        catalog.lease().close();
+
+        var probe = admission.acquireProbe(account, "openrouter");
+        assertThat(probe.admitted()).isTrue();
+        activeLeases.add(probe.lease());
+        assertThat(leaseDuration(account, "last_probe_start")).isEqualTo(120_000L);
+
+        long other = newAccount();
+        assertThat(acquire(other, "openai").admitted()).isTrue();
+        assertThat(leaseDuration(other, "last_start")).isEqualTo(120_000L);
+    }
+
+    private long leaseDuration(long account, String startField) {
+        var state = redis.opsForHash().entries(USER_KEY_PREFIX + account);
+        return Long.parseLong((String) state.get("lease_until")) - Long.parseLong((String) state.get(startField));
+    }
+
+    @Test
     void firstInteractiveProbeFollowsCatalogImmediatelyButASecondProbeIsRateLimited() {
         long accountId = newAccount();
         var catalog = acquire(accountId, "openrouter");
