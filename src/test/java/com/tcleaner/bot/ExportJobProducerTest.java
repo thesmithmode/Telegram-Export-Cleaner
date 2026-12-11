@@ -1127,7 +1127,7 @@ class ExportJobProducerTest {
         @DisplayName("getUserQueueLength: null размер одной очереди трактуется как 0")
         void getUserQueueLength_withNullSize_usesOtherQueueSize() {
             when(listOps.size("telegram_export")).thenReturn(null, 2L);
-            when(listOps.size("telegram_export_express")).thenReturn(3L, null);
+            when(listOps.size("telegram_export_express")).thenReturn(3L, (Long) null);
 
             assertEquals(3L, jobProducer.getUserQueueLength());
             assertEquals(2L, jobProducer.getUserQueueLength());

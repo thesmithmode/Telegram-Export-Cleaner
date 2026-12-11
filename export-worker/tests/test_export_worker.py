@@ -3566,3 +3566,13 @@ async def test_count_rpc_is_not_left_open_if_cancelled_during_initial_heartbeat(
         assert request.cr_frame is None
     finally:
         request.close()
+
+
+async def test_cancel_during_heartbeat_cancels_already_scheduled_count():
+    worker = ExportWorker()
+    worker.heartbeat = AsyncMock(side_effect=asyncio.CancelledError)
+    job = ExportRequest(task_id="scheduled-cancel", user_id=1, chat_id=100)
+    pending = asyncio.get_running_loop().create_future()
+    with pytest.raises(asyncio.CancelledError):
+        await worker._await_count_with_cancellation(job, pending)
+    assert pending.cancelled()
