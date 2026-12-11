@@ -89,6 +89,66 @@ class ProductionComposeTests(unittest.TestCase):
             }
             return result, trace.read_text().splitlines() if trace.exists() else [], files
 
+    def test_backup_error_never_publishes_or_rotates_an_empty_database(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "cache").mkdir()
+            (base / "cache/messages.db").write_bytes(b"fixture")
+            (base / "backups").mkdir()
+            previous = base / "backups/messages-old.db.gz"
+            previous.write_bytes(b"last good backup")
+            fake = base / "sqlite3"
+            fake.write_text('''#!/bin/bash
+if [[ "$2" == .backup* ]]; then
+    file=${2:9:-1}
+    touch "$file"
+    exit 1
+fi
+echo ok
+''')
+            fake.chmod(0o700)
+            result = subprocess.run(["bash", str(LIBRARY.with_name("backup-cache.sh"))],
+                env=os.environ | {"PATH": tmp + ":" + os.environ["PATH"], "TELEGRAM_CLEANER_BASE": tmp,
+                                  "BACKUP_LOCKFILE": tmp + "/lock", "BACKUP_KEEP": "1"},
+                capture_output=True, timeout=5)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(list((base / "backups").iterdir()), [previous])
+            self.assertEqual(previous.read_bytes(), b"last good backup")
+
+    def test_interruption_after_worker_removal_restores_checkpoint(self):
+        workflow = (LIBRARY.parent.parent / ".github/workflows/build.yml").read_text()
+        switch = workflow.split("            RELEASE_GUARD_HANDOFF=$(mktemp)", 1)[1]
+        switch = switch.split('            HEALTH_OK=""', 1)[0]
+        for signal in ("HUP", "INT", "TERM"):
+            with self.subTest(signal=signal):
+                result, _, _ = self.run_function('''
+                RELEASE_GUARD_HANDOFF=$(mktemp)
+                RELEASE_GUARD=true
+                candidate_compose() { echo removed-worker; }
+                rollback() { echo restored-checkpoint; }
+                ''' + textwrap.dedent(switch) + '\nkill -' + signal + ' $$')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("removed-worker", result.stdout)
+                self.assertEqual(result.stdout.count("restored-checkpoint"), 1, result.stdout)
+
+    def test_compose_clients_share_overridden_database_and_stream(self):
+        import json
+        root = LIBRARY.parent.parent
+        for name, database in (("docker-compose.yml", "1"), ("docker-compose.prod.yml", "0")):
+            with self.subTest(compose=name):
+                config = subprocess.run(
+                    ["docker", "compose", "--env-file", "/dev/null", "-f", str(root / name),
+                     "config", "--format", "json"], capture_output=True, check=True, text=True, timeout=15,
+                    env=os.environ | {"REDIS_DB": database, "STATS_STREAM_KEY": "fixture:events",
+                        "REDIS_PASSWORD": "fixture", "JAVA_API_KEY": "fixture", "IMAGE_TAG": "ci",
+                        "TELEGRAM_API_ID": "123", "TELEGRAM_API_HASH": "fixture",
+                        "TELEGRAM_SESSION_STRING": "fixture", "TELEGRAM_BOT_TOKEN": "fixture"})
+                services = json.loads(config.stdout)["services"]
+                for service in ("java-bot", "export-worker" if database == "1" else "python-worker"):
+                    env = services[service]["environment"]
+                    self.assertEqual(env.get("REDIS_DB", "0"), database)
+                    self.assertEqual(env.get("STATS_STREAM_KEY"), "fixture:events")
+
     def test_preflight_validates_candidate_without_replacing_previous_files(self):
         result, calls, files = self.run_function(":")
         self.assertEqual(result.returncode, 0, result.stdout)

@@ -25,6 +25,21 @@ import static org.mockito.Mockito.when;
 class BotExportStatusNotifierTest {
 
     @Test
+    void referenceStoredBetweenMissingReadAndFinalMarkerIsStillEdited() {
+        var producer = mock(ExportJobProducer.class);
+        var messenger = mock(BotMessenger.class);
+        runTaskMessageActions(messenger);
+        var users = mock(BotUserUpserter.class);
+        when(users.resolveLanguage(42L)).thenReturn(BotLanguage.EN);
+        when(producer.getQueueMessageRef("export_race")).thenReturn(null,
+                new ExportJobProducer.QueueMessageRef(42L, 7));
+        when(producer.isQueueMessageRefFinal("export_race")).thenReturn(true);
+        var notifier = new BotExportStatusNotifier(producer, messenger, new BotI18n(messageSource()), users);
+        notifier.handle(cancelledTask("export_race"));
+        verify(messenger).tryEditMessageWithoutKeyboardWithOutcome(42L, 7, "✅ Export export_race cancelled.");
+    }
+
+    @Test
     void manualCompletionWaitsForReferenceUnlessItIsFinal() {
         var producer = mock(ExportJobProducer.class);
         var messenger = mock(BotMessenger.class);

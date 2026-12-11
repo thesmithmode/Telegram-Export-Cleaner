@@ -108,6 +108,46 @@ class BotAiFlowTest {
     }
 
 
+
+    @Test
+    void terminalRecapEditRetriesEvenAfterAnalysisWasRemoved() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var ready = new CountDownLatch(1);
+        var attempts = new AtomicInteger();
+        org.mockito.Mockito.doReturn(135).when(messenger).sendAiStatusGetId(eq(OWNER), anyString(), any());
+        when(messenger.tryEditMessage(eq(OWNER), eq(135), anyString(), any())).thenAnswer(call ->
+                !call.getArgument(2, String.class).contains("Recap sent") || attempts.incrementAndGet() > 1);
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenAnswer(call -> {
+            ready.await(3, TimeUnit.SECONDS);
+            return "Complete";
+        });
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:summary:"));
+        ready.countDown();
+        awaitAnalysisWorkers();
+        org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(4))
+                .untilAsserted(() -> assertThat(attempts.get()).isEqualTo(2));
+        verify(adapter).generateRecap(any(), any(), anyString(), eq(EXPORT));
+    }
+
+    @Test
+    void catalogSupportsSearchAndFreeFilterWithoutChangingTheProfile() {
+        var free = new AiProviders.Model("Free-Choice", 10000, java.math.BigDecimal.ZERO, java.math.BigDecimal.ZERO);
+        when(adapter.listTextModels(any())).thenReturn(List.of(MODEL, free));
+        beginSetup(OWNER);
+        flow.message(message(OWNER, FAKE));
+        awaitModels();
+        callback(OWNER, lastButton("ai:free:"));
+        assertThat(lastMarkup().getKeyboard().stream().flatMap(List::stream)
+                .map(button -> button.getText())).contains("Free-Choice").doesNotContain("fixture");
+        callback(OWNER, lastButton("ai:search:"));
+        assertThat(flow.message(message(OWNER, "choice"))).isTrue();
+        callback(OWNER, lastButton("ai:model:"));
+        callback(OWNER, lastButton("ai:probe:"));
+        verifySaved(OWNER);
+        verify(adapter).probeRecap(any(), eq(free));
+    }
+
     @Test
     void deliveredAnswerCannotExpireOrBeCancelledDuringFollowUp() throws Exception {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
@@ -2168,7 +2208,7 @@ class BotAiFlowTest {
         callback(OWNER, lastButton("ai:model:"));
         String oldProbe = lastButton("ai:probe:");
         callback(OWNER, lastButton("ai:backmodels:"));
-        callback(OWNER, secondPage);
+        assertThat(lastButton("ai:model:")).endsWith(":9");
         callback(OWNER, lastButton("ai:model:"));
         callback(OWNER, oldProbe);
         verify(adapter, never()).probeRecap(any(), any());
