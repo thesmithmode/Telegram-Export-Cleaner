@@ -374,4 +374,39 @@ class BotSubscriptionNavigationTest {
         return ChatSubscription.builder().id(3L).chatRefId(8L).botUserId(OWNER)
                 .periodHours(24).desiredTimeMsk("09:00").status(status).build();
     }
+
+    @Test
+    void malformedTopicNeverCreatesAChannelWideSubscription() {
+        assertThat(commands.handle(message("/subscribe", OWNER))).isTrue();
+        assertThat(commands.handle(reply("https://t.me/channel_new/2147483648", OWNER, REPLY_MESSAGE))).isTrue();
+        verify(chats, never()).upsert(anyString(), anyString(), any(), any(), any());
+        verify(messenger, times(2)).askSensitiveReply(anyLong(), anyString());
+    }
+
+    @Test
+    void pastedTopicMessageKeepsTheTopicButNotTheSurroundingPrivateNote() {
+        when(chats.upsert(anyString(), anyString(), any(), any(), any()))
+                .thenReturn(Chat.builder().id(90L).topicId(371).build());
+        assertThat(commands.handle(message("/subscribe", OWNER))).isTrue();
+        assertThat(commands.handle(reply("note-A https://t.me/channel_new/371/998?single end",
+                OWNER, REPLY_MESSAGE))).isTrue();
+        var raw = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(chats).upsert(org.mockito.ArgumentMatchers.eq("channel_new"), raw.capture(),
+                org.mockito.ArgumentMatchers.eq(371), any(), any());
+        assertThat(raw.getValue()).contains("channel_new").doesNotContain("note-A", "998", "single", "end");
+    }
+
+    @Test
+    void anotherSubscriberNeverReceivesLegacyPrivateNotesFromTheSharedChat() {
+        var active = saved(SubscriptionStatus.ACTIVE);
+        when(subscriptions.listForUser(OWNER)).thenReturn(List.of(active));
+        when(subscriptions.findOwned(OWNER, active.getId())).thenReturn(Optional.of(active));
+        when(chatRepository.findById(active.getChatRefId())).thenReturn(Optional.of(Chat.builder()
+                .canonicalChatId("channel_new").chatIdRaw("note-A https://t.me/channel_new/371")
+                .topicId(371).build()));
+        push(BotSubscriptionCommands.OPEN);
+        assertThat(labels()).contains("🟢 @channel_new/371");
+        click("🟢 @channel_new/371");
+        assertThat(text).contains("@channel_new/371").doesNotContain("note-A");
+    }
 }

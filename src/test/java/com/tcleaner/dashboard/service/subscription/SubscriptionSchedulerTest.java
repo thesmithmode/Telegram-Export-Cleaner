@@ -751,4 +751,36 @@ class SubscriptionSchedulerTest {
         sub.setLastRunAt(now.minusSeconds(300));
         assertThat(scheduler.isPeriodElapsed(sub, now)).isFalse();
     }
+
+    @Test
+    void delayedCompletionDoesNotMoveTheNextCalendarWindow() {
+        Instant first = Instant.parse("2026-03-21T06:55:00Z");
+        var sub = activeSub(1L, 100L, 200L, 24, "10:00",
+                first.minus(Duration.ofHours(24)), first.plus(Duration.ofMinutes(30)));
+        sub.setLastRunAt(first);
+        Instant next = first.plus(Duration.ofDays(1));
+        assertThat(scheduler.isInDesiredWindow(sub, next.minusSeconds(1))).isFalse();
+        assertThat(scheduler.isInDesiredWindow(sub, next)).isTrue();
+        assertThat(scheduler.isPeriodElapsed(sub, next)).isTrue();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = { -240, 0, 1500 })
+    void successiveInclusiveExportsStartOneSecondAfterPreviousEnd(int driftSeconds) {
+        Instant previousEnd = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS)
+                .minus(Duration.ofDays(1)).minusSeconds(driftSeconds);
+        var sub = activeSub(1L, 100L, 200L, 24, mskHhMm(4),
+                previousEnd.minus(Duration.ofDays(2)), previousEnd.plusSeconds(5));
+        sub.setLastRunAt(previousEnd);
+        when(repository.findDueForRun(any())).thenReturn(List.of(sub));
+        when(chatRepository.findAllById(any())).thenReturn(List.of(chat(200L, "@testchat")));
+        when(subscriptionService.claimRun(anyLong(), eq(1L), any())).thenReturn(true);
+
+        scheduler.runDueSubscriptions();
+
+        String start = DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(
+                LocalDateTime.ofInstant(previousEnd.plusSeconds(1), ZoneOffset.UTC));
+        verify(jobProducer).enqueueSubscription(eq(100L), eq(100L), eq("@testchat"), isNull(),
+                eq(start), anyString(), eq(1L), eq(false));
+    }
 }

@@ -235,6 +235,8 @@ class CoverageRound4BranchTests {
                     .status(ExportStatus.COMPLETED)
                     .startedAt(Instant.now())
                     .build();
+            BotUser recipient = BotUser.builder().botUserId(1L).totalBytes(100L).build();
+            when(userUpserter.upsert(anyLong(), any(), any(), any())).thenReturn(recipient);
             when(events.findByTaskId("tb")).thenReturn(Optional.of(existing));
             when(events.save(any(ExportEvent.class))).thenAnswer(inv -> inv.getArgument(0));
 
@@ -243,6 +245,7 @@ class CoverageRound4BranchTests {
                     .bytesCount(5000L).build());
 
             assertThat(existing.getBytesCount()).isEqualTo(5000L);
+            assertThat(recipient.getTotalBytes()).isEqualTo(5100L);
             // статус не меняется
             assertThat(existing.getStatus()).isEqualTo(ExportStatus.COMPLETED);
         }

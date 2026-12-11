@@ -725,4 +725,27 @@ class SubscriptionServiceTest {
         assertThat(sub.getUpdatedAt()).isEqualTo(sub.getCreatedAt());
         assertThat(sub.getLastConfirmAt()).isEqualTo(sub.getCreatedAt());
     }
+
+    @Test
+    void resumeStartsNewConfirmationWindowEvenAfterOldReminderExpiredWhilePaused() {
+        var sub = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "10:00", null);
+        Instant oldSent = Instant.now().minusSeconds(72 * 3600).truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        sub.setLastConfirmAt(oldSent.minusSeconds(8 * 86400));
+        sub.setConfirmSentAt(oldSent);
+        sub.setConfirmToken("old-reminder");
+        subscriptionRepo.saveAndFlush(sub);
+        subscriptionService.pause(sub.getId());
+        subscriptionRepo.flush();
+        entityManager.clear();
+
+        Instant before = Instant.now().minusSeconds(1);
+        var resumed = subscriptionService.resume(sub.getId());
+        assertThat(resumed.getConfirmSentAt()).isNull();
+        assertThat(resumed.getConfirmToken()).isNull();
+        assertThat(resumed.getLastConfirmAt()).isAfter(before);
+        assertThat(subscriptionService.archiveIfStillDue(sub.getId(), oldSent,
+                Instant.now().minusSeconds(48 * 3600))).isFalse();
+        assertThatThrownBy(() -> subscriptionService.confirmReceived(sub.getId(), "old-reminder"))
+                .isInstanceOf(java.util.NoSuchElementException.class);
+    }
 }
