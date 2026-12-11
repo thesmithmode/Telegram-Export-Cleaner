@@ -834,7 +834,7 @@ class BotMessengerTest {
         var sent = new Message();
         sent.setMessageId(31);
         var keyboard = InlineKeyboardMarkup.builder().keyboard(List.of()).build();
-        when(mockTelegramClient.execute(any(SendMessage.class))).thenReturn(sent, null)
+        when(mockTelegramClient.execute(any(SendMessage.class))).thenReturn(sent, (Message) null)
                 .thenThrow(new TelegramApiException("network down"));
         assertEquals(31, botMessenger.sendAiStatusGetId(42L, "Position: 2", keyboard));
         assertEquals(0, botMessenger.sendAiStatusGetId(42L, "Position: 2", keyboard));

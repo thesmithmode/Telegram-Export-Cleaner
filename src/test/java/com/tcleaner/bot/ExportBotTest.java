@@ -1228,7 +1228,7 @@ class ExportBotTest {
 
             verify(messengerMock).sendWithKeyboard(
                     eq(123L),
-                    contains("Бот предназначен"),
+                    eq(i18n.msg(BotLanguage.RU, "bot.start.help")),
                     any(InlineKeyboardMarkup.class));
         }
 
@@ -1472,7 +1472,7 @@ class ExportBotTest {
                     eq(123L),
                     contains("Please choose your language"),
                     any(InlineKeyboardMarkup.class));
-            verify(messengerMock, never()).send(eq(123L), contains("Бот предназначен"));
+            verify(messengerMock, never()).send(eq(123L), eq(i18n.msg(BotLanguage.RU, "bot.start.help")));
         }
 
         @Test
@@ -1529,7 +1529,7 @@ class ExportBotTest {
 
             verify(messengerMock).sendWithKeyboard(
                     eq(123L),
-                    contains("This bot is intended"),
+                    eq(i18n.msg(BotLanguage.EN, "bot.start.help")),
                     any(InlineKeyboardMarkup.class));
         }
     }

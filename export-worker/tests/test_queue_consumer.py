@@ -1059,3 +1059,23 @@ async def test_invalid_claim_event_keeps_safe_context_without_validation_input(c
     assert event["subscription_id"] == 88 and event["source"] == "subscription"
     assert event["topic_id"] == 5 and event["bot_user_id"] == 42
     assert event.get("chat_id_raw") == (None if chat == "secret:fixture" else str(chat))
+
+
+@pytest.mark.parametrize("bound", ["2026-03-02T04:29:59", "invalid-date"])
+async def test_rejected_subscription_preserves_only_valid_window_in_both_outcomes(bound):
+    queue = QueueConsumer()
+    queue.redis_client = AsyncMock()
+    raw = json.dumps({"task_id": "bad_window", "source": "subscription", "subscription_id": 11,
+                      "user_id": 5, "to_date": bound})
+    await queue._move_to_dlq(raw, "bad job", queue.staging_subscription_name)
+    args = queue.redis_client.eval.await_args.args
+    cancel, failure = (json.loads(item) for item in args[-4:-2])
+    assert [cancel["type"], failure["type"]] == ["export.cancelled", "export.failed"]
+    for event in (cancel, failure):
+        assert event["subscription_id"] == 11
+        if bound == "invalid-date":
+            assert "to_date" not in event
+        else:
+            assert event["to_date"] == bound
+            job = ExportRequest(task_id="valid", chat_id=100, user_id=5, to_date=bound)
+            assert queue._delivery_event_context(job)["to_date"] == bound
