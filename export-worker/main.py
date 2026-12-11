@@ -479,7 +479,7 @@ class ExportWorker:
         )
         await self._redis_ops.safe_expire(f"queue_msg:{task_id}", 24 * 60 * 60)
         job = self._executing_job
-        if job is not None and job.task_id == task_id and job.user_id:
+        if job is not None and job.task_id == task_id and job.user_id and job.source != "subscription":
             await self._redis_ops.safe_expire_if_value(
                 RedisKeys.active_export(job.user_id), task_id, 3600
             )
@@ -755,7 +755,7 @@ class ExportWorker:
         # Java-бот ставит этот ключ при постановке в очередь (TTL 60 мин), но после
         # OOM-рестарта воркер восстанавливает задачу из staging — без обновления ключ
         # может истечь и /cancel вернёт "Нет активного экспорта".
-        if job.user_id:
+        if job.user_id and job.source != "subscription":
             await self._redis_ops.safe_set_if_absent_or_same(
                 RedisKeys.active_export(job.user_id), job.task_id, ex=3600,
                 blocked_by_key=f"cancel_export:{job.task_id}",
@@ -2303,6 +2303,12 @@ class ExportWorker:
 
                     if self.session_invalid:
                         await asyncio.sleep(30)
+                        continue
+
+                    # Never recover a journalled job as unclaimed work while
+                    # its terminal result is waiting for Redis.
+                    if self._pending_deliveries and self.queue_consumer.recovery_pending is True:
+                        await asyncio.sleep(1)
                         continue
 
                     # Get next job (blocking)

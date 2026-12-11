@@ -1069,3 +1069,16 @@ async def test_conflicting_claim_is_reported_without_consuming_other_metadata(ca
     assert await consumer.get_job() is None
     assert "Quarantined queue payload" in caplog.text
     consumer.redis_client.set.assert_not_called()
+
+
+async def test_claim_after_error_defers_until_recovery_has_scanned_every_lane():
+    consumer = QueueConsumer()
+    consumer.redis_client = AsyncMock()
+    consumer.redis_client.eval.side_effect = [
+        RuntimeError("reply lost"), RuntimeError("recovery offline"),
+        0, 0, 0, [consumer.staging_name, '{"task_id":"ok","user_id":42,"chat_id":3}'],
+    ]
+    assert await consumer.get_job() is None
+    assert await consumer.get_job() is None
+    assert (await consumer.get_job()).task_id == "ok"
+    assert [c.args[1] for c in consumer.redis_client.eval.await_args_list] == [8, 3, 3, 3, 3, 8]

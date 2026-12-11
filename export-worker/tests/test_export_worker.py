@@ -3325,7 +3325,7 @@ async def test_crash_during_conversion_leaves_staging_recoverable(direct, monkey
 
     worker = ExportWorker()
     worker.control_redis = AsyncMock()
-    worker.java_client = JavaBotClient()
+    worker.java_client = JavaBotClient.__new__(JavaBotClient)
     worker._claim_result_send = AsyncMock(return_value=True)
     worker._covers_history = AsyncMock(return_value=True)
     worker.heartbeat = AsyncMock()
@@ -3341,3 +3341,63 @@ async def test_crash_during_conversion_leaves_staging_recoverable(direct, monkey
     worker._claim_result_send.assert_not_awaited()
     worker.control_redis.expire.assert_not_awaited()
     worker.control_redis.set.assert_not_awaited()
+
+
+async def test_failed_access_pending_redis_retries_from_journal_without_second_notice(tmp_path):
+    job = ExportRequest(task_id="failed-access", user_id=42, user_chat_id=42,
+                        source="subscription", subscription_id=77, chat_id=900, topic_id=5)
+    worker = ExportWorker()
+    worker._delivery_journal = DeliveryJournal(tmp_path / "finalizations.db")
+    worker.java_client = AsyncMock()
+    worker.telegram_client = AsyncMock()
+    worker.telegram_client.verify_and_get_info.return_value = (False, None, "CHANNEL_PRIVATE")
+    worker.queue_consumer = AsyncMock()
+    worker.queue_consumer.mark_job_failed.return_value = False
+    worker._cleanup_job = AsyncMock()
+    assert not (await worker._verify_and_normalize_chat(job))[0]
+    worker.java_client.send_response.assert_awaited_once()
+    worker._cleanup_job.assert_not_awaited()
+
+    restarted = ExportWorker()
+    restarted._delivery_journal = DeliveryJournal(tmp_path / "finalizations.db")
+    restarted._pending_deliveries = restarted._delivery_journal.pending()
+    assert job.task_id in restarted._pending_deliveries
+    restarted.queue_consumer = AsyncMock()
+    restarted.queue_consumer.mark_job_failed.return_value = True
+    restarted._cleanup_job = AsyncMock()
+    await restarted._resume_confirmed_deliveries()
+    restarted.queue_consumer.mark_job_failed.assert_awaited_once()
+    event_job = restarted.queue_consumer.mark_job_failed.await_args.kwargs["job"]
+    assert (event_job.chat_id, event_job.topic_id, event_job.subscription_id) == (900, 5, 77)
+    restarted.queue_consumer.mark_job_completed.assert_not_awaited()
+    restarted._cleanup_job.assert_awaited_once()
+    assert not restarted._delivery_journal.pending()
+
+
+async def test_completed_stream_wrong_type_does_not_commit_marker_or_drop_staging(monkeypatch):
+    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
+    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+    queue = QueueConsumer()
+    queue.redis_client = redis
+    job = ExportRequest(task_id="completed-stream", chat_id=900, user_id=42)
+    raw = job.model_dump_json()
+    from queue_consumer import settings
+
+    async def finalize():
+        return await queue.mark_job_completed(job.task_id, bot_user_id=42, messages_count=1,
+                                              retry_existing=True, job=job)
+    try:
+        await redis.set(settings.STATS_STREAM_KEY, "wrong-type")
+        await redis.rpush(queue.staging_name, raw)
+        await redis.set("staging:meta:" + job.task_id, json.dumps({
+            "queue": queue.staging_name, "payload": raw,
+        }))
+        assert not await finalize()
+        assert not await redis.exists("job:completed:" + job.task_id)
+        assert await redis.llen(queue.staging_name) == 1
+        await redis.delete(settings.STATS_STREAM_KEY)
+        assert await finalize()
+        assert await finalize()
+        assert await redis.xlen(settings.STATS_STREAM_KEY) == 1
+    finally:
+        await redis.aclose()
