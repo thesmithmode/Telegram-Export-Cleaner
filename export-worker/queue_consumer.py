@@ -202,6 +202,7 @@ class QueueConsumer:
         self.subscription_queue_name = self.queue_name + settings.REDIS_SUBSCRIPTION_QUEUE_SUFFIX
         self.redis_client: Optional[redis.Redis] = None
         self._interactive_claims = 0
+        self.recovery_pending = False
 
         # Staging queues: jobs are atomically moved here via LMOVE before processing.
         # If the worker crashes, jobs remaining in staging are recovered on restart.
@@ -299,6 +300,13 @@ class QueueConsumer:
             raise RuntimeError("Not connected to Redis")
 
         try:
+            # One consumer, one in-flight job. A lost EVAL reply may mean
+            # LMOVE already committed. Drain unresolved staging before claiming
+            # another job, including after a partial startup recovery.
+            if self.recovery_pending:
+                await self.recover_staging_jobs()
+                if self.recovery_pending:
+                    return None
             foreground = (
                 self.express_queue_name, self.staging_express_name,
                 self.queue_name, self.staging_name,
@@ -307,10 +315,12 @@ class QueueConsumer:
             # Interactive lanes remain preferred, but cannot starve pending
             # subscriptions indefinitely under continuous load.
             slots = background + foreground if self._interactive_claims >= 8 else foreground + background
+            self.recovery_pending = True
             claimed = await self.redis_client.eval(
                 _CLAIM_JOB_SCRIPT, 8, *slots, "staging:jobs", f"{self.queue_name}_dead",
                 MAX_DLQ_ENTRIES, DLQ_TTL_SECONDS,
             )
+            self.recovery_pending = False
             if not claimed:
                 return None
             dest_queue, job_json = claimed
@@ -783,6 +793,7 @@ class QueueConsumer:
             return {"jobs": [], "total_count": 0}
 
     async def recover_staging_jobs(self) -> int:
+        self.recovery_pending = True
         if not self.redis_client:
             return 0
 
@@ -929,6 +940,7 @@ class QueueConsumer:
                         recovered += 1
                     if outcome == 3:
                         logger.warning("Staged export preserved for delivery review (%s)", staging)
+            self.recovery_pending = False
             if recovered:
                 logger.info("Recovered %d staged exports", recovered)
         except Exception as e:
