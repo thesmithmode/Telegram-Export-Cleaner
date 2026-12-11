@@ -1,5 +1,6 @@
 
 import logging
+import re
 import json
 import asyncio
 from typing import Optional
@@ -22,15 +23,28 @@ RECOVERY_REVIEW_TTL_SECONDS = 30 * 24 * 60 * 60
 QUEUE_MSG_REF_STATE_TTL_SECONDS = 7 * 24 * 60 * 60
 MAX_PENDING_RETURN = 100  # Max number of pending jobs to deserialize (prevents OOM)
 
-_MOVE_TO_DLQ_SCRIPT = """
-local kind = redis.call('TYPE', KEYS[1])
-if type(kind) == 'table' then kind = kind.ok end
-if kind ~= 'none' and kind ~= 'list' then
-    return redis.error_reply('WRONGTYPE dead-letter queue ' .. KEYS[1])
+_FINALIZE_RESULT_SCRIPT = """
+local function check_type(key, expected)
+    local actual = redis.call('TYPE', key)
+    if type(actual) == 'table' then actual = actual.ok end
+    return actual == 'none' or actual == expected
 end
-redis.call('RPUSH', KEYS[1], ARGV[1])
-redis.call('LTRIM', KEYS[1], -tonumber(ARGV[2]), -1)
-redis.call('EXPIRE', KEYS[1], tonumber(ARGV[3]))
+if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
+if redis.call('EXISTS', KEYS[1]) == 1 then return 2 end
+if not check_type(KEYS[3], 'stream') or not check_type(KEYS[4], 'set')
+    or not check_type(KEYS[5], 'list') then
+    return redis.error_reply('WRONGTYPE terminal event destination')
+end
+if (redis.call('GET', KEYS[6]) or '') ~= ARGV[5] then return 0 end
+redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
+local event = redis.pcall('XADD', KEYS[3], 'MAXLEN', '~', 100000, '*', 'payload', ARGV[4])
+if type(event) == 'table' and event.err then
+    redis.call('DEL', KEYS[1])
+    return event
+end
+redis.call('SREM', KEYS[4], ARGV[1])
+if ARGV[5] ~= '' then redis.call('LREM', KEYS[5], 1, ARGV[6]) end
+redis.call('DEL', KEYS[6], KEYS[7], KEYS[8], KEYS[9])
 return 1
 """
 
@@ -103,34 +117,43 @@ end
 return nil
 """
 
-_DISCARD_CLAIM_SCRIPT = """
-local function key_type(key)
-    local value = redis.call('TYPE', key)
-    if type(value) == 'table' then return value.ok else return value end
+_MOVE_TO_DLQ_SCRIPT = """
+local function check_type(key, expected)
+    local actual = redis.call('TYPE', key)
+    if type(actual) == 'table' then actual = actual.ok end
+    return actual == 'none' or actual == expected
 end
-local queue_type = key_type(KEYS[2])
-local jobs_type = key_type(KEYS[1])
-local meta_type = key_type(KEYS[3])
-if queue_type ~= 'none' and queue_type ~= 'list' then
-    return redis.error_reply('WRONGTYPE claim staging queue ' .. KEYS[2])
+if not check_type(KEYS[1], 'list') then
+    return redis.error_reply('WRONGTYPE dead-letter queue')
 end
-if jobs_type ~= 'none' and jobs_type ~= 'set' then
-    return redis.error_reply('WRONGTYPE claim staging set ' .. KEYS[1])
+if not check_type(KEYS[4], 'list') or not check_type(KEYS[3], 'set') then
+    return redis.error_reply('WRONGTYPE claim staging queue or set')
 end
-if meta_type ~= 'none' and meta_type ~= 'string' then
-    return redis.error_reply('WRONGTYPE claim metadata ' .. KEYS[3])
-end
-local removed = redis.call('LREM', KEYS[2], 1, ARGV[1])
-if removed > 0 and ARGV[2] ~= '' then
-    local raw = redis.call('GET', KEYS[3])
+-- Lost EVAL reply: do not duplicate either the evidence or its event.
+if not redis.call('LPOS', KEYS[4], ARGV[5]) then return 0 end
+local matched = false
+if ARGV[6] ~= '' then
+    local raw = redis.call('GET', KEYS[5])
     local valid, meta = pcall(cjson.decode, raw or '')
-    if valid and type(meta) == 'table'
-       and meta.queue == KEYS[2] and meta.payload == ARGV[1] then
-        redis.call('SREM', KEYS[1], ARGV[2])
-        redis.call('DEL', KEYS[3])
+    matched = valid and type(meta) == 'table'
+        and meta.queue == KEYS[4] and meta.payload == ARGV[5]
+end
+redis.call('RPUSH', KEYS[1], ARGV[1])
+if matched and ARGV[4] ~= '' then
+    local event = redis.pcall('XADD', KEYS[2], 'MAXLEN', '~', 100000, '*', 'payload', ARGV[4])
+    if type(event) == 'table' and event.err then
+        redis.call('RPOP', KEYS[1])
+        return event
     end
 end
-return removed
+redis.call('LTRIM', KEYS[1], -tonumber(ARGV[2]), -1)
+redis.call('EXPIRE', KEYS[1], tonumber(ARGV[3]))
+redis.call('LREM', KEYS[4], 1, ARGV[5])
+if matched then
+    redis.call('SREM', KEYS[3], ARGV[6])
+    redis.call('DEL', KEYS[5], 'staging:recovery-attempts:' .. ARGV[6])
+end
+return 1
 """
 
 _FINALIZE_CANCELLED_SCRIPT = """
@@ -202,6 +225,7 @@ class QueueConsumer:
         self.subscription_queue_name = self.queue_name + settings.REDIS_SUBSCRIPTION_QUEUE_SUFFIX
         self.redis_client: Optional[redis.Redis] = None
         self._interactive_claims = 0
+        self._pending_rejection: Optional[tuple[str, str, str]] = None
         self.recovery_pending = False
 
         # Staging queues: jobs are atomically moved here via LMOVE before processing.
@@ -300,6 +324,9 @@ class QueueConsumer:
             raise RuntimeError("Not connected to Redis")
 
         try:
+            if self._pending_rejection:
+                await self._move_to_dlq(*self._pending_rejection)
+                return None
             # One consumer, one in-flight job. A lost EVAL reply may mean
             # LMOVE already committed. Drain unresolved staging before claiming
             # another job, including after a partial startup recovery.
@@ -339,16 +366,13 @@ class QueueConsumer:
                 logger.debug(f"Got job from queue: {job.task_id}")
                 return job
 
-            except json.JSONDecodeError as e:
-                logger.error(f"Failed to parse job JSON: {e}. Moving to DLQ.")
-                await self._discard_claim(dest_queue, job_json)
-                await self._move_to_dlq(job_json, f"JSON parse error: {e}")
+            except json.JSONDecodeError:
+                await self._move_to_dlq(job_json, "JSON parse error", dest_queue)
                 return None
-
-            except Exception as e:
-                logger.error(f"Failed to create ExportRequest: {e}. Moving to DLQ.")
-                await self._discard_claim(dest_queue, job_json)
-                await self._move_to_dlq(job_json, f"Validation error: {e}")
+            except (TypeError, ValueError):
+                # Pydantic error strings may include raw inputs. Keep those
+                # confined to the original payload in the restricted DLQ.
+                await self._move_to_dlq(job_json, "Validation error", dest_queue)
                 return None
 
         except (redis.ConnectionError, redis.TimeoutError) as e:
@@ -365,49 +389,40 @@ class QueueConsumer:
             logger.error(f"Error getting job from queue: {e}", exc_info=True)
             return None
 
-    async def _move_to_dlq(self, job_json: str, reason: str) -> None:
+    async def _move_to_dlq(self, job_json: str, reason: str, staging_queue: str) -> None:
+        self._pending_rejection = (job_json, reason, staging_queue)
         if not self.redis_client:
             return
         try:
-            dlq_entry = json.dumps({
-                "raw": job_json,
-                "reason": reason,
-                "timestamp": datetime.now().isoformat(),
-            })
-            dlq_name = f"{self.queue_name}_dead"
+            raw = json.loads(job_json)
+        except (TypeError, ValueError):
+            raw = None
+        raw = raw if isinstance(raw, dict) else {}
+        task_id = raw.get("task_id") if isinstance(raw.get("task_id"), str) else ""
+        event = ""
+        if re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", task_id):
+            data = self._failed_event(task_id, f"DLQ: {reason}", None, None, None)
+            for field in ("topic_id", "subscription_id", "user_id"):
+                if type(raw.get(field)) is int:
+                    data["bot_user_id" if field == "user_id" else field] = raw[field]
+            if raw.get("source") in ("api", "bot", "subscription"):
+                data["source"] = raw["source"]
+            chat = raw.get("chat_id")
+            if type(chat) is int or (isinstance(chat, str) and re.fullmatch(
+                r"-?[0-9]{1,20}|@?[a-zA-Z][a-zA-Z0-9_]{3,31}", chat,
+            )):
+                data["chat_id_raw"] = str(chat)
+            event = json.dumps(data)
+        entry = json.dumps({"raw": job_json, "reason": reason, "timestamp": datetime.now().isoformat()})
+        try:
             await self.redis_client.eval(
-                _MOVE_TO_DLQ_SCRIPT, 1, dlq_name, dlq_entry,
-                MAX_DLQ_ENTRIES, DLQ_TTL_SECONDS,
+                _MOVE_TO_DLQ_SCRIPT, 5, f"{self.queue_name}_dead", settings.STATS_STREAM_KEY,
+                "staging:jobs", staging_queue, f"staging:meta:{task_id}",
+                entry, MAX_DLQ_ENTRIES, DLQ_TTL_SECONDS, event, job_json, task_id,
             )
-            logger.warning(f"Moved invalid job to DLQ '{dlq_name}': {reason}")
-        except Exception as e:
-            logger.error(f"Failed to move job to DLQ: {e}")
-
-        # Публикуем export.failed, чтобы Java пометил event FAILED — иначе QUEUED висит вечно.
-        # task_id пытаемся извлечь из сырого job_json (если он parseable даже при validation-error).
-        try:
-            raw = json.loads(job_json)
-            task_id = raw.get("task_id")
-            if task_id:
-                await self._publish_failed_event(task_id, f"DLQ: {reason}")
-        except Exception as e:
-            logger.debug(f"DLQ stats-event publish skipped: {e}")
-
-    async def _discard_claim(self, staging_queue: str, job_json: str) -> None:
-        """Remove a rejected payload and only its matching recovery metadata."""
-        if not self.redis_client:
-            return
-        task_id = ""
-        try:
-            raw = json.loads(job_json)
-            if isinstance(raw, dict) and isinstance(raw.get("task_id"), str):
-                task_id = raw["task_id"]
-        except (json.JSONDecodeError, TypeError):
-            pass
-        await self.redis_client.eval(
-            _DISCARD_CLAIM_SCRIPT, 3, "staging:jobs", staging_queue,
-            f"staging:meta:{task_id}" if task_id else "", job_json, task_id,
-        )
+            self._pending_rejection = None
+        except Exception as exc:
+            logger.error("Dead-letter transfer pending: %s", exc)
 
     async def _track_staging_job(self, task_id: str) -> None:
         if self.redis_client:
@@ -656,33 +671,40 @@ class QueueConsumer:
         event.update(self._delivery_event_context(job))
         event.update(type="export.completed", task_id=task_id, status="completed",
                      ts=ts.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        return await self._commit_terminal_event(
+            task_id, terminal_key, ts.isoformat(), event, retry_existing=retry_existing,
+        )
+
+    async def _commit_terminal_event(
+        self, task_id: str, terminal_key: str, value: str, event: dict, *, retry_existing: bool,
+    ) -> bool:
+        """Check exact metadata and commit outcome in Lua, without WATCH on shared streams."""
         if not self.redis_client:
             return False
         meta_key = f"staging:meta:{task_id}"
+        opposite = "completed" if event["status"] == "failed" else "failed"
         try:
-            async with self.redis_client.pipeline(transaction=True) as pipe:
-                await pipe.watch(terminal_key, meta_key)
-                if await pipe.get(terminal_key):
-                    # An earlier EXEC committed both the marker and the stream event.
-                    return retry_existing
-                raw = await pipe.get(meta_key)
-                meta = json.loads(raw) if raw else None
-                if raw and (
-                    not isinstance(meta, dict)
-                    or not isinstance(meta.get("queue"), str)
-                    or not isinstance(meta.get("payload"), str)
-                ):
-                    raise ValueError("staging metadata needs string queue and payload")
-                pipe.multi()
-                self._queue_terminal_cleanup(pipe, task_id, meta)
-                # Retain this marker for the same window as the delivery receipts.
-                pipe.set(terminal_key, ts.isoformat(), ex=QUEUE_MSG_REF_STATE_TTL_SECONDS)
-                pipe.xadd(settings.STATS_STREAM_KEY, {"payload": json.dumps(event)},
-                          maxlen=100_000, approximate=True)
-                await pipe.execute()
-            return True
+            raw = await self.redis_client.get(meta_key)
+            meta = json.loads(raw) if raw else {"queue": self.staging_name, "payload": ""}
+            if (
+                not isinstance(meta, dict)
+                or meta.get("queue") not in (
+                    self.staging_name, self.staging_express_name, self.staging_subscription_name,
+                )
+                or not isinstance(meta.get("payload"), str)
+            ):
+                raise ValueError("invalid staging metadata")
+            result = await self.redis_client.eval(
+                _FINALIZE_RESULT_SCRIPT, 9, terminal_key, f"job:{opposite}:{task_id}",
+                settings.STATS_STREAM_KEY, "staging:jobs", meta["queue"], meta_key,
+                f"job:processing:{task_id}", f"job:delivery-started:{task_id}",
+                f"staging:recovery-attempts:{task_id}",
+                task_id, value, QUEUE_MSG_REF_STATE_TTL_SECONDS, json.dumps(event),
+                raw or "", meta["payload"],
+            )
+            return result == 1 or (result == 2 and retry_existing)
         except Exception as e:
-            logger.warning("Could not finalize confirmed delivery %s: %s", task_id, e)
+            logger.warning("Could not finalize %s: %s", terminal_key, e)
             return False
 
     async def publish_cancelled_event(self, task_id: str, bot_user_id: int) -> None:
@@ -709,46 +731,27 @@ class QueueConsumer:
                               subscription_id: Optional[int] = None,
                               bot_user_id: Optional[int] = None,
                               *, job: Optional[ExportRequest] = None) -> bool:
-        ok = await self._finalize_job(
-            task_id,
-            terminal_key=f"job:failed:{task_id}",
-            terminal_value=json.dumps({
-                "error": error,
-                "timestamp": datetime.now().isoformat(),
-            }),
+        event = self._failed_event(task_id, error, subscription_id, bot_user_id, job)
+        return await self._commit_terminal_event(
+            task_id, f"job:failed:{task_id}",
+            json.dumps({"error": error, "timestamp": datetime.now(timezone.utc).isoformat()}),
+            event, retry_existing=job is not None,
         )
-        if ok:
-            logger.debug(f"Marked job failed: {task_id}")
-            await self._publish_failed_event(task_id, error, subscription_id, bot_user_id, job=job)
-        return ok
 
-    async def _publish_failed_event(self, task_id: str, error: str,
-                                    subscription_id: Optional[int] = None,
-                                    bot_user_id: Optional[int] = None,
-                                    *, job: Optional[ExportRequest] = None) -> None:
-        """XADD export.failed в stats:events. Ошибки здесь не должны ронять основной flow."""
-        try:
-            event_data: dict = {
-                "type": "export.failed",
-                "task_id": task_id,
-                "status": "failed",
-                "error": error,
-                "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            }
-            if subscription_id is not None:
-                event_data["subscription_id"] = subscription_id
-            if bot_user_id is not None:
-                event_data["bot_user_id"] = bot_user_id
-            event_data.update(self._delivery_event_context(job))
-            payload = json.dumps(event_data)
-            await self.redis_client.xadd(
-                settings.STATS_STREAM_KEY,
-                {"payload": payload},
-                maxlen=100_000,
-                approximate=True,
-            )
-        except Exception as e:
-            logger.debug(f"stats xadd failed for {task_id}: {e}")
+    def _failed_event(self, task_id, error, subscription_id, bot_user_id, job) -> dict:
+        event_data: dict = {
+            "type": "export.failed",
+            "task_id": task_id,
+            "status": "failed",
+            "error": error,
+            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        if subscription_id is not None:
+            event_data["subscription_id"] = subscription_id
+        if bot_user_id is not None:
+            event_data["bot_user_id"] = bot_user_id
+        event_data.update(self._delivery_event_context(job))
+        return event_data
 
     async def get_pending_jobs(self) -> dict:
         if not self.redis_client:
