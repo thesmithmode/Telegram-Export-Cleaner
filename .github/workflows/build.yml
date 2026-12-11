@@ -349,6 +349,8 @@ jobs:
             echo "Rollback checkpoint: java=${PREV_JAVA_ID:-none} worker=${PREV_WORKER_ID:-none}"
 
             rollback() {
+              trap - EXIT
+              trap '' HUP INT TERM
               if [ "$CANDIDATE_WORKER_MAY_HAVE_RUN" = "1" ]; then
                 if ! "$RELEASE_GUARD"; then
                   echo "FAIL: candidate worker is not proven idle; not rolling back over possible in-flight work"
@@ -390,7 +392,15 @@ jobs:
             CANDIDATE_WORKER_MAY_HAVE_RUN=0
 
             # Do not let the candidate claim jobs until Java / routing pass.
-            trap - EXIT
+            # Cover every exit after the old worker has stopped. Once the release
+            # pointer changes, the candidate owns the stack even if a signal arrives.
+            restore_unpromoted() {
+              trap - EXIT
+              if [[ ! "$DEPLOY_ROOT/.production-current" -ef "$DEPLOY_CANDIDATE" ]]; then
+                rollback
+              fi
+            }
+            trap restore_unpromoted EXIT
             rm -f -- "$RELEASE_GUARD_HANDOFF"
             if ! candidate_compose up -d --remove-orphans --scale python-worker=0; then
               echo "FAIL: docker compose up failed; restoring previous images"
@@ -529,6 +539,7 @@ jobs:
               rollback
               exit 1
             fi
+            trap - EXIT
             stats_snapshot after-deploy
 
             # Clean up only our project images (avoid deleting other containers on server).

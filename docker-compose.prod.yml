@@ -284,6 +284,7 @@ services:
       - REDIS_HOST=redis
       - REDIS_PORT=6379
       - REDIS_DB=0
+      - STATS_STREAM_KEY=${STATS_STREAM_KEY:-stats:events}
       - REDIS_QUEUE_NAME=telegram_export
       - WORKER_NAME=export-worker-prod
       - MAX_WORKERS=1

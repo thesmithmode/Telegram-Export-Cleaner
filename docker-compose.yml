@@ -71,6 +71,8 @@ services:
     environment:
       - REDIS_HOST=redis
       - REDIS_PORT=6379
+      - REDIS_DB=${REDIS_DB:-0}
+      - STATS_STREAM_KEY=${STATS_STREAM_KEY:-stats:events}
       - AI_ANALYSIS_ENABLED=${AI_ANALYSIS_ENABLED:-false}
       - AI_MASTER_KEY=${AI_MASTER_KEY:-}
       - AI_PREVIOUS_MASTER_KEY=${AI_PREVIOUS_MASTER_KEY:-}
@@ -149,6 +151,7 @@ services:
       - REDIS_HOST=redis
       - REDIS_PORT=6379
       - REDIS_DB=${REDIS_DB:-0}
+      - STATS_STREAM_KEY=${STATS_STREAM_KEY:-stats:events}
       - REDIS_QUEUE_NAME=${REDIS_QUEUE_NAME:-telegram_export}
       - TELEGRAM_PHONE_NUMBER=${TELEGRAM_PHONE_NUMBER:-}
       - TELEGRAM_SESSION_STRING=${TELEGRAM_SESSION_STRING:-}
