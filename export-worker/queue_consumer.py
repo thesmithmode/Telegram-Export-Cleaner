@@ -445,6 +445,13 @@ class QueueConsumer:
                     data["bot_user_id" if field == "user_id" else field] = raw[field]
             if raw.get("source") in ("api", "bot", "subscription"):
                 data["source"] = raw["source"]
+            # Even a rejected subscription can have a valid window. Copy
+            # only validated dates, never arbitrary content from the DLQ.
+            if isinstance(raw.get("to_date"), str):
+                try:
+                    data["to_date"] = ExportRequest.validate_date(raw["to_date"])
+                except ValueError:
+                    pass
             chat = raw.get("chat_id")
             if type(chat) is int or (isinstance(chat, str) and re.fullmatch(
                 r"-?[0-9]{1,20}|@?[a-zA-Z][a-zA-Z0-9_]{3,31}", chat,
@@ -686,7 +693,10 @@ class QueueConsumer:
     def _delivery_event_context(job: Optional[ExportRequest]) -> dict:
         if job is None:
             return {}
-        return {"chat_id_raw": str(job.chat_id), "topic_id": job.topic_id, "source": job.source}
+        context = {"chat_id_raw": str(job.chat_id), "topic_id": job.topic_id, "source": job.source}
+        if job.to_date is not None:
+            context["to_date"] = job.to_date
+        return context
 
     async def mark_job_completed(self, task_id: str,
                                   bot_user_id: Optional[int] = None,

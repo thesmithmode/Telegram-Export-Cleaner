@@ -12,7 +12,7 @@ import java.util.regex.Pattern;
 public final class BotInputParser {
 
     private static final Pattern TME_LINK_PATTERN =
-            Pattern.compile("https?://t\\.me/([^\\s?#<>]+)", Pattern.CASE_INSENSITIVE);
+            Pattern.compile("(?:https?://|^)t\\.me/([^\\s?#<>]+)", Pattern.CASE_INSENSITIVE);
     private static final Pattern PUBLIC_PATH =
             Pattern.compile("([a-zA-Z][a-zA-Z0-9_]{3,})(?:/([^/]+)(?:/([^/]+))?)?/?");
     private static final Pattern TRAILING_PUNCTUATION = Pattern.compile("[.,!;:…)\\]}>]+$");

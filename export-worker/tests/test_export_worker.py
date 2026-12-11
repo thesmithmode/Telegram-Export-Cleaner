@@ -946,7 +946,6 @@ async def test_liveness_and_waiting_lease_background_loops(tmp_path, monkeypatch
     worker.control_redis = AsyncMock()
     worker.control_redis.info.return_value = {"used_memory": 123, "maxmemory": 1024}
     await worker._publish_liveness()
-    worker.control_redis.info.assert_awaited_once_with("memory")
     assert not marker.exists()
     worker.control_redis.set.assert_awaited_once_with("worker:session_invalid", "1", ex=60)
 
@@ -961,6 +960,7 @@ async def test_liveness_and_waiting_lease_background_loops(tmp_path, monkeypatch
     monkeypatch.setattr("main.asyncio.sleep", stop_lease_loop)
     await worker._renew_waiting_leases()
     worker.queue_consumer.renew_waiting_export_leases.assert_awaited_once()
+    worker.control_redis.info.assert_awaited_once_with("memory")
 
 
 @pytest.mark.asyncio
@@ -1277,6 +1277,11 @@ async def test_fallback_cache_batch_cancel_and_tracker_finalize_error_cleanup(tm
     assert list(tmp_path.iterdir()) == []
 
 
+async def _empty_history(**kwargs):
+    for message in ():
+        yield message
+
+
 async def _await_synthetic_count(job, request):
     return await request
 
@@ -1291,7 +1296,7 @@ def _wire_id_cache_worker(worker):
     worker._create_tracker = AsyncMock(return_value=None)
     worker._bail_if_cancelled_after_counting = AsyncMock(return_value=False)
     worker._await_count_with_cancellation = _await_synthetic_count
-    worker.telegram_client = AsyncMock()
+    worker.telegram_client = AsyncMock(get_chat_history=_empty_history)
     worker.telegram_client.get_messages_count.return_value = 5
     worker._run_batch_loop = AsyncMock(return_value=None)
     worker.is_cancelled = AsyncMock(return_value=False)
@@ -1346,7 +1351,7 @@ async def test_date_cache_gap_cancel_and_final_cancel_paths():
         worker._await_count_with_cancellation = _await_synthetic_count
         worker._run_batch_loop = AsyncMock(return_value=None)
         worker.is_cancelled = AsyncMock(return_value=False)
-        worker.telegram_client = AsyncMock()
+        worker.telegram_client = AsyncMock(get_chat_history=_empty_history)
         worker.telegram_client.get_messages_count.return_value = 2
         return worker
 

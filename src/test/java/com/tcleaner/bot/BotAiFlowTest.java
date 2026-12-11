@@ -1330,6 +1330,23 @@ class BotAiFlowTest {
     }
 
     @Test
+    void credentialChangeDuringSharedAdmissionStopsThePaidProbe() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        when(validationAdmission.acquireProbe(OWNER, "openai")).thenAnswer(call -> {
+            vault.saveProfile(OWNER, "openai", bytes(REPLACEMENT), MODEL);
+            return new AiValidationAdmission.Decision(AiValidationAdmission.Status.ADMITTED, () -> { });
+        });
+        callback(OWNER, replaceAction(OWNER, "openai"));
+        flow.message(message(OWNER, FAKE));
+        awaitModels();
+        selectAndProbe(OWNER);
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("This action expired"), isNull());
+        verify(adapter, never()).probeRecap(any(), any());
+        assertThat(vault.openKey(OWNER, vault.credentials(OWNER).getFirst())).isEqualTo(bytes(REPLACEMENT));
+    }
+
+    @Test
     void authorizationRepromptRetainsOriginalReplacementRevision() {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         String originalRevision = vault.credentials(OWNER).getFirst().revision();

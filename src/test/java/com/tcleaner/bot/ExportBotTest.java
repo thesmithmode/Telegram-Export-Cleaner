@@ -1200,7 +1200,8 @@ class ExportBotTest {
             bot.consume(createCallbackUpdate(123L, ExportBot.CB_DATE_RANGE));
             bot.consume(createTextMessageUpdate(123L, "2024-01-01"));
 
-            verify(messengerMock, atLeastOnce()).send(123L, i18n.msg(BotLanguage.RU, "bot.error.invalid_date_format"));
+            verify(messengerMock, atLeastOnce()).sendWithKeyboard(eq(123L),
+                    contains(i18n.msg(BotLanguage.RU, "bot.error.invalid_date_format")), any());
         }
 
         @Test
@@ -1211,7 +1212,8 @@ class ExportBotTest {
             bot.consume(createTextMessageUpdate(123L, "01.01.2024"));
             bot.consume(createTextMessageUpdate(123L, "31-12-2024"));
 
-            verify(messengerMock, atLeastOnce()).send(123L, i18n.msg(BotLanguage.RU, "bot.error.invalid_date_format"));
+            verify(messengerMock, atLeastOnce()).sendWithKeyboard(eq(123L),
+                    contains(i18n.msg(BotLanguage.RU, "bot.error.invalid_date_format")), any());
         }
     }
 
@@ -1887,7 +1889,8 @@ class ExportBotTest {
             bot.consume(createTextMessageUpdate(53L, "@chan"));
             bot.consume(createCallbackUpdate(53L, ExportBot.CB_EXPORT_ALL));
 
-            verify(messengerMock).send(53L, i18n.msg(BotLanguage.RU, "bot.error.export_unavailable"));
+            verify(messengerMock).editMessage(eq(53L), anyInt(),
+                    contains(i18n.msg(BotLanguage.RU, "bot.error.export_unavailable")), any());
         }
 
         @Test
@@ -1899,7 +1902,8 @@ class ExportBotTest {
             bot.consume(createTextMessageUpdate(53L, "@chan"));
             bot.consume(createCallbackUpdate(53L, ExportBot.CB_EXPORT_ALL));
 
-            verify(messengerMock).send(eq(53L), anyString());
+            verify(messengerMock).editMessage(eq(53L), anyInt(),
+                    contains(i18n.msg(BotLanguage.RU, "bot.error.queue_fail")), any());
         }
     }
 

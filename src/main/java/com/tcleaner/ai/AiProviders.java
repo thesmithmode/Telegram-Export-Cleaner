@@ -262,13 +262,27 @@ public class AiProviders {
     public static boolean looksLikeKey(String token) {
         return token != null && token.matches("[a-zA-Z0-9_~-][a-zA-Z0-9_.~-]{19,511}")
                 && token.chars().anyMatch(Character::isLetter)
-                && (token.startsWith("AQ.") || token.chars().anyMatch(Character::isDigit)
+                && (token.startsWith("AQ.") || token.startsWith("AIza") || token.chars().anyMatch(Character::isDigit)
                     || token.contains("-") || token.contains("_"));
     }
 
-    public static boolean recognizableKey(String token) {
-        return looksLikeKey(token) && (detect(token) != null || token.startsWith("sk-")
-                || token.matches("[a-fA-F0-9]{32}\\.[a-zA-Z0-9]{16}"));
+    // Match complete tokens inside pasted assignments, headers and quoted configuration.
+    // A variable name or an arbitrary long identifier alone is not evidence of a secret.
+    private static final java.util.regex.Pattern KEY_TOKEN = java.util.regex.Pattern.compile(
+            "(?<![a-zA-Z0-9_~-])(?:(?:sk-|AQ\\.)[a-zA-Z0-9_.~-]{17,509}"
+                    + "|AIza[a-zA-Z0-9_.~-]{16,508}|[a-fA-F0-9]{32}\\.[a-zA-Z0-9]{16})(?![a-zA-Z0-9_~-])");
+
+    public static boolean recognizableKey(String text) {
+        if (text == null) {
+            return false;
+        }
+        var candidates = KEY_TOKEN.matcher(text);
+        while (candidates.find()) {
+            if (looksLikeKey(candidates.group())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public static String detect(String value) {

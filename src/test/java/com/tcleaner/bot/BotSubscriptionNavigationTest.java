@@ -29,6 +29,7 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -195,7 +196,8 @@ class BotSubscriptionNavigationTest {
         assertThat(commands.handleCallback(noSenderCallback)).isTrue();
 
         push("subs:1:delete:yes");
-        verify(messenger).send(OWNER, "Этот экран подписки устарел. Откройте список подписок заново.");
+        verify(messenger).sendWithKeyboard(eq(OWNER),
+                eq("Этот экран подписки устарел. Откройте список подписок заново."), any(InlineKeyboardMarkup.class));
         verify(subscriptions, never()).delete(anyLong());
     }
 
@@ -277,7 +279,8 @@ class BotSubscriptionNavigationTest {
 
         assertThat(commands.handle(reply("@channel_new", OWNER, REPLY_MESSAGE))).isFalse();
         push(cancelData);
-        verify(messenger).send(OWNER, "Этот экран подписки устарел. Откройте список подписок заново.");
+        verify(messenger).sendWithKeyboard(eq(OWNER),
+                eq("Этот экран подписки устарел. Откройте список подписок заново."), any(InlineKeyboardMarkup.class));
     }
 
     @Test
