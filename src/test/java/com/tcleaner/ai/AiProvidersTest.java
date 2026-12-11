@@ -20,6 +20,48 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class AiProvidersTest {
     private static final String FAKE = "fake_credential_123456789012345678";
 
+    @Test
+    void geminiAuthKeysAreRecognizedEvenOutsideTheCredentialFlow() {
+        String key = "AQ.synthetic_fixture_1234567890123456789";
+        assertThat(AiProviders.recognizableKey(key)).isTrue();
+        assertThat(AiProviders.detect(key)).isEqualTo("google");
+        assertThat(AiProviders.accepts("google", key)).isTrue();
+        assertThat(AiProviders.accepts("zai", key)).isFalse();
+    }
+
+    @Test
+    void anthropicResourceDenialDoesNotInvalidateTheCredential() {
+        var adapter = new AiProviders(new ObjectMapper(), request -> reply(403, """
+                {"type":"error","error":{"type":"permission_error","message":"restricted"}}
+                """), "", "").get("anthropic");
+        assertThatThrownBy(() -> adapter.probeRecap(bytes(FAKE), adapter.models().getFirst()))
+                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                        failure -> assertThat(failure.error()).isEqualTo(AiProviders.Error.POLICY));
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"openai", "anthropic", "minimax", "google"})
+    void rejectsNonblankPartialAnswersEvenDuringProbe(String provider) {
+        String response = switch (provider) {
+            case "openai" -> """
+                    {"status":"incomplete","output":[{"type":"message","content":[{"type":"output_text","text":"OK"}]}]}
+                    """;
+            case "google" -> """
+                    {"candidates":[{"finishReason":"MAX_TOKENS","content":{"parts":[{"text":"OK"}]}}]}
+                    """;
+            default -> """
+                    {"stop_reason":"max_tokens","content":[{"type":"text","text":"OK"}]}
+                    """;
+        };
+        var adapter = new AiProviders(new ObjectMapper(), request -> reply(200, response), "", "").get(provider);
+        var model = adapter.models().getFirst();
+        assertThatThrownBy(() -> adapter.probeRecap(bytes(FAKE), model))
+                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                        failure -> assertThat(failure.error()).isEqualTo(AiProviders.Error.RESPONSE));
+        assertThatThrownBy(() -> adapter.generateRecap(bytes(FAKE), model, "Summarize", "fixture"))
+                .isInstanceOf(AiProviders.Failure.class);
+    }
+
     @ParameterizedTest
     @CsvSource({
         "openai,sk-proj-synthetic_not_a_real_key1234,openai",
@@ -117,7 +159,7 @@ class AiProvidersTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"101,RESPONSE", "401,AUTH", "403,AUTH", "429,QUOTA", "402,QUOTA", "404,MODEL", "503,OVERLOAD", "504,TIMEOUT", "502,NETWORK", "400,RESPONSE", "200,RESPONSE"})
+    @CsvSource({"101,RESPONSE", "401,AUTH", "403,CATALOG_FORBIDDEN", "429,QUOTA", "402,QUOTA", "404,MODEL", "503,OVERLOAD", "504,TIMEOUT", "502,NETWORK", "400,RESPONSE", "200,RESPONSE"})
     void errorsNeverCarryResponseBodiesOrKeys(int status, AiProviders.Error expected) {
         var providers = new AiProviders(new ObjectMapper(), request -> reply(status, "{\"error\":\"" + FAKE + "\"}"),
                 "", "");

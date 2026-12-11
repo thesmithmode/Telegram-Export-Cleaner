@@ -64,6 +64,7 @@ class ExportBotCallbackHandlerTest {
     private ExportBotCallbackHandler handler;
     private com.tcleaner.dashboard.service.FeedbackService feedbackServiceMock;
     private BotSessionRegistry sessionRegistry;
+    private ExportBotCommandHandler cmdHandler;
 
     @BeforeEach
     void setUp() {
@@ -81,7 +82,7 @@ class ExportBotCallbackHandlerTest {
         BotKeyboards keyboards = new BotKeyboards(i18n);
         sessionRegistry = new BotSessionRegistry();
 
-        ExportBotCommandHandler cmdHandler = new ExportBotCommandHandler(
+        cmdHandler = new ExportBotCommandHandler(
                 jobProducerMock, messengerMock, i18n, keyboards,
                 sessionRegistry, userUpserterMock, new QueueDisplayBuilder(i18n));
 
@@ -89,6 +90,91 @@ class ExportBotCallbackHandlerTest {
         handler = new ExportBotCallbackHandler(
                 jobProducerMock, messengerMock, i18n, keyboards,
                 sessionRegistry, userUpserterMock, subscriptionServiceMock, cmdHandler, feedbackServiceMock);
+    }
+
+    private InlineKeyboardMarkup chooseTarget(String target) {
+        org.mockito.Mockito.clearInvocations(messengerMock);
+        cmdHandler.handleMessageText(42L, 42L, target, BotWorkAdmission.IMMEDIATE);
+        var keyboard = org.mockito.ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
+        verify(messengerMock).sendWithKeyboard(eq(42L), anyString(), keyboard.capture());
+        return keyboard.getValue();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void oldRangeCardCannotExportOrClearNewTarget(boolean back) {
+        var rows = chooseTarget("@channel_a").getKeyboard();
+        String action = (back ? rows.getLast() : rows.getFirst()).getFirst().getCallbackData();
+        chooseTarget("@channel_b");
+        handler.handleCallbackSafe(makeCallback(42L, action));
+        verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString());
+        assertEquals("channel_b", sessionRegistry.get(42L).getChatId());
+        assertEquals(UserSession.State.AWAITING_DATE_CHOICE, sessionRegistry.get(42L).getState());
+    }
+
+    @Test
+    void topicIsVisibleInRangeAndAcceptanceCards() {
+        var keyboard = chooseTarget("https://t.me/channel_a/371");
+        when(jobProducerMock.enqueue(eq(42L), eq(42L), eq("channel_a"), eq(371), isNull(), isNull(), anyString()))
+                .thenReturn("export_topic");
+        handler.handleCallbackSafe(makeCallback(42L, keyboard.getKeyboard().getFirst().getFirst().getCallbackData()));
+        verify(messengerMock).sendWithKeyboard(eq(42L), contains("@channel_a/371"), any());
+        verify(messengerMock).tryEditMessageWithOutcome(eq(42L), eq(10), contains("@channel_a/371"), any());
+    }
+
+    @Test
+    void rejectedQueueEditStoresReplacementCardOnly() {
+        var keyboard = chooseTarget("@channel_a");
+        when(jobProducerMock.enqueue(eq(42L), eq(42L), eq("channel_a"), isNull(), isNull(), isNull(), anyString()))
+                .thenReturn("export_card");
+        when(messengerMock.tryEditMessageWithOutcome(eq(42L), eq(10), anyString(), any()))
+                .thenReturn(BotMessenger.EditOutcome.PERMANENT_FAILURE);
+        when(messengerMock.sendWithKeyboardGetId(eq(42L), contains("export_card"), any())).thenReturn(123);
+        handler.handleCallbackSafe(makeCallback(42L, keyboard.getKeyboard().getFirst().getFirst().getCallbackData()));
+        verify(jobProducerMock).storeQueueMsgId("export_card", 42L, 123);
+        verify(jobProducerMock, never()).storeQueueMsgId("export_card", 42L, 10);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void mainMenuNeverLeavesAnInvisibleDatePrompt(boolean language) {
+        var session = sessionRegistry.get(42L);
+        session.setChatId("channel_a");
+        session.setState(UserSession.State.AWAITING_TO_DATE);
+        handler.handleCallbackSafe(makeCallback(42L, language ? ExportBot.CB_LANG_PREFIX + "ru" : BotKeyboards.SETTINGS_BACK));
+        assertEquals(UserSession.State.IDLE, session.getState());
+        assertNull(session.getChatId());
+    }
+
+    @Test
+    void impossibleCalendarDateIsRejected() {
+        assertNull(BotInputParser.parseDate("29.02.2025"));
+        assertNull(BotInputParser.parseDate("31.04.2025"));
+        assertNull(BotInputParser.parseDate("01.01.0000"));
+        assertEquals(java.time.LocalDate.of(2024, 2, 29), BotInputParser.parseDate("29.02.2024"));
+    }
+
+    @Test
+    void endBeforeStartKeepsTheStartDateAndAllowsCorrection() {
+        var session = sessionRegistry.get(42L);
+        session.setChatId("channel_a");
+        session.setState(UserSession.State.AWAITING_FROM_DATE);
+        cmdHandler.handleMessageText(42L, 42L, "02.03.2025", BotWorkAdmission.IMMEDIATE);
+        cmdHandler.handleMessageText(42L, 42L, "01.03.2025", BotWorkAdmission.IMMEDIATE);
+        verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString());
+        assertEquals(UserSession.State.AWAITING_TO_DATE, session.getState());
+        assertEquals("2025-03-02T00:00:00", session.getFromDate());
+        cmdHandler.handleMessageText(42L, 42L, "02.03.2025", BotWorkAdmission.IMMEDIATE);
+        verify(jobProducerMock).enqueue(eq(42L), eq(42L), eq("channel_a"), isNull(), anyString(), anyString(), anyString());
+    }
+
+    @Test
+    void lateCancelDoesNotReplaceFinalStatusOrItsReference() {
+        when(jobProducerMock.requestCancelIfCurrent(42L, "export_done"))
+                .thenReturn(new ExportJobProducer.CancelRequestResult(ExportJobProducer.CancelStatus.NOT_ACTIVE, false));
+        handler.handleCallbackSafe(makeCallback(42L, ExportBot.CB_CANCEL_EXPORT + ":export_done"));
+        verify(messengerMock, never()).editMessageWithoutKeyboard(eq(42L), eq(10), anyString());
+        verify(jobProducerMock, never()).storeQueueMsgId(anyString(), anyLong(), anyInt());
     }
 
     @Test

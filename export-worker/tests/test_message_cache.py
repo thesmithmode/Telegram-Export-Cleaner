@@ -287,7 +287,7 @@ class TestExportLines:
         finally:
             await c.close()
 
-    async def test_iter_export_lines_date_path_skips_corrupt_legacy_row(
+    async def test_iter_export_lines_date_path_rejects_corrupt_legacy_row(
         self, cache, caplog
     ):
         await cache._db.execute(
@@ -301,8 +301,8 @@ class TestExportLines:
         )
         await cache._db.commit()
 
-        with caplog.at_level("WARNING"):
-            lines = [
+        with pytest.raises(RuntimeError, match="corrupt cached message"):
+            [
                 line async for line in cache.iter_export_lines(
                     123,
                     from_date="2025-01-01",
@@ -310,14 +310,12 @@ class TestExportLines:
                 )
             ]
 
-        assert lines == []
-        assert any("Deserialize error during export line backfill" in r.message for r in caplog.records)
         async with cache._db.execute(
             "SELECT format_version FROM messages WHERE chat_id=? AND msg_id=?",
             (123, 1),
         ) as cur:
             row = await cur.fetchone()
-        assert row[0] == 1
+        assert row[0] == 0
 
     async def test_schema_migration_adds_legacy_export_columns(self, tmp_path):
         db_path = str(tmp_path / "legacy_schema.db")
@@ -2720,3 +2718,16 @@ def test_legacy_rebuild_removes_an_incomplete_backup_and_leaves_original(tmp_pat
     assert not backup.exists()
     with original_connect(db) as conn:
         assert conn.execute("PRAGMA auto_vacuum").fetchone() == (0,)
+
+async def test_edit_invalidates_full_and_incremental_artifact(cache, tmp_path):
+    cache.artifact_min_bytes = 1
+    cache.artifact_enabled = True
+    await cache.store_messages(123, _make_messages([1, 2]))
+    source = tmp_path / "source.txt"
+    source.write_text("msg_1\nmsg_2\n")
+    assert await cache.save_full_export_artifact(123, 0, 2, 2, str(source))
+    await cache.store_messages(123, [_make_msg(3)])
+    assert await cache.get_latest_full_export_artifact(123, 0, 3, 3)
+    await cache.store_messages(123, [_make_msg(1, "edited")])
+    assert await cache.get_full_export_artifact(123, 0, 2, 2) is None
+    assert await cache.get_latest_full_export_artifact(123, 0, 3, 3) is None

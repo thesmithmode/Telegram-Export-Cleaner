@@ -107,6 +107,92 @@ class BotAiFlowTest {
         flow.shutdown();
     }
 
+
+    @Test
+    void deliveredAnswerCannotExpireOrBeCancelledDuringFollowUp() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var sending = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn("Delivered");
+        when(messenger.sendSensitive(eq(OWNER), eq("Continue with this export"), any())).thenAnswer(call -> {
+            sending.countDown();
+            release.await(5, TimeUnit.SECONDS);
+            return true;
+        });
+        try {
+            callback(OWNER, "ai:export:" + register(EXPORT));
+            callback(OWNER, lastButton("ai:summary:"));
+            assertThat(sending.await(3, TimeUnit.SECONDS)).isTrue();
+            var deadlines = (java.util.concurrent.ScheduledThreadPoolExecutor)
+                    org.springframework.test.util.ReflectionTestUtils.getField(flow, "deadlines");
+            var timer = deadlines.getQueue().peek();
+            if (timer != null) {
+                timer.run();
+            }
+            assertThat(flow.stopAnalysis(OWNER)).isNull();
+            verify(messenger, org.mockito.Mockito.after(300).never()).sendSensitive(eq(OWNER),
+                    org.mockito.ArgumentMatchers.contains("two-minute analysis limit"), any());
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void anotherQuestionStillPromptsAfterKeyReplacement() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var saved = vault.activeProfile(OWNER).orElseThrow();
+        String id = vault.rememberRecap(OWNER, register(EXPORT), saved.credential(), "Old question", false, MODEL);
+        vault.saveProfile(OWNER, "openai", bytes(REPLACEMENT), MODEL);
+        callback(OWNER, "ai:another:" + id);
+        callback(OWNER, lastButton("ai:pickprofile:"));
+        verify(messenger).askSensitiveReply(eq(OWNER), anyString());
+        verify(adapter, never()).generateRecap(any(), any(), anyString(), anyString());
+    }
+
+    @Test
+    void oneOffCatalogExplainsForbiddenListingAndKeepsProfileChoice() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        when(adapter.listTextCatalog(any())).thenReturn(
+                new AiProviders.CatalogResult(List.of(), AiProviders.CatalogState.FORBIDDEN));
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:pickrecap:"));
+        callback(OWNER, lastButton("ai:pickprofile:"));
+        callback(OWNER, lastButton("ai:oncemodels:"));
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.contains("does not allow this account"), any());
+        assertThat(vault.activeProfile(OWNER)).isPresent();
+    }
+
+    @Test
+    void recapHasDirectModelAndRepeatableProfileChoice() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        assertThat(lastButton("ai:oncemodels:")).isNotBlank();
+        callback(OWNER, lastButton("ai:pickrecap:"));
+        callback(OWNER, lastButton("ai:pickprofile:"));
+        assertThat(lastMarkup().getKeyboard().stream().flatMap(List::stream)
+                .map(button -> button.getCallbackData())).anyMatch(data -> data.startsWith("ai:pickrecap:"));
+    }
+
+    @Test
+    void retryAfterTelegramFailureDeliversOnlyTheUnsentPartWithoutRegeneration() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String first = "x".repeat(3500);
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn(first + "tail");
+        when(messenger.sendSensitive(OWNER, "tail", null)).thenReturn(false, true);
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:summary:"));
+        awaitAnalysisWorkers();
+        String resend = lastButton("ai:redeliver:");
+        callback(OTHER, resend);
+        callback(OWNER, resend);
+        callback(OWNER, resend);
+        awaitAnalysisWorkers();
+        verify(messenger).sendSensitive(OWNER, first, null);
+        verify(messenger, org.mockito.Mockito.times(2)).sendSensitive(OWNER, "tail", null);
+        verify(adapter).generateRecap(any(), any(), anyString(), eq(EXPORT));
+    }
+
     @Test
     void setupAndSingleRecapRequestAreIsolatedByOwner(CapturedOutput output) {
         beginSetup(OWNER);
@@ -399,6 +485,8 @@ class BotAiFlowTest {
         verify(producer).storeQueueMsgId("synthetic_job", OWNER, 51);
         verify(messenger).sendWithKeyboardGetId(eq(OWNER), anyString(), org.mockito.ArgumentMatchers.argThat(keyboard ->
                 keyboard.getKeyboard().getFirst().getFirst().getCallbackData().equals("cancel_export:synthetic_job")));
+        vault.rememberRecap(OWNER, id, vault.activeProfile(OWNER).orElseThrow().credential(),
+                "Later parent question", false, MODEL);
         String shortExport = register("Short fixture");
         when(sources.lookup(OWNER, shortExport)).thenReturn(Optional.of(next));
         when(adapter.generateRecap(any(), eq(MODEL), eq("Fixture question"), eq("Short fixture")))
