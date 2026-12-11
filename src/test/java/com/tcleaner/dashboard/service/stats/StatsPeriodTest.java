@@ -144,4 +144,18 @@ class StatsPeriodTest {
         assertThat(new StatsPeriod(thursday, thursday, StatsPeriod.Granularity.WEEK).allPeriodKeys())
                 .containsExactly("2026-W00");
     }
+
+    @Test
+    void includesEverySqliteWeekEvenIfTheYearChangesBetweenMondays() {
+        var period = new StatsPeriod(LocalDate.of(2025, 12, 28), LocalDate.of(2026, 1, 5),
+                StatsPeriod.Granularity.WEEK);
+        assertThat(period.allPeriodKeys()).containsExactly("2025-W51", "2025-W52", "2026-W00", "2026-W01");
+    }
+
+    @Test
+    void lastRepresentableDateDoesNotOverflowAfterLastBucket() {
+        for (var unit : StatsPeriod.Granularity.values()) {
+            assertThat(new StatsPeriod(LocalDate.MAX, LocalDate.MAX, unit).allPeriodKeys()).hasSize(1);
+        }
+    }
 }
