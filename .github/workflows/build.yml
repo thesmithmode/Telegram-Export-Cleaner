@@ -354,9 +354,13 @@ jobs:
               exit 1
             fi
 
-            PREV_JAVA_ID=$(docker inspect --format='{{.Image}}' telegram-export-java-bot 2>/dev/null || echo "")
-            PREV_WORKER_ID=$(docker inspect --format='{{.Image}}' telegram-export-worker 2>/dev/null || echo "")
-            if [[ -n "$PREV_JAVA_ID" || -n "$PREV_WORKER_ID" ]]; then
+            # Only a successful inventory can establish that this is a first install.
+            inventory=$(docker ps -a --format '{{.Names}}') || exit 1
+            PREV_JAVA_ID=
+            PREV_WORKER_ID=
+            if grep -Eq '^telegram-export-(java-bot|worker)$' <<< "$inventory"; then
+              PREV_JAVA_ID=$(docker inspect --format='{{.Image}}' telegram-export-java-bot) || exit 1
+              PREV_WORKER_ID=$(docker inspect --format='{{.Image}}' telegram-export-worker) || exit 1
               if [[ -z "$PREV_JAVA_ID" || -z "$PREV_WORKER_ID" ]] ||
                  ! previous_image_matches java-bot "$PREV_JAVA_ID" ||
                  ! previous_image_matches python-worker "$PREV_WORKER_ID" ||

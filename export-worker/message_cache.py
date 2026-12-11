@@ -916,8 +916,17 @@ class MessageCache:
     ) -> None:
         if not self.enabled or self._db is None or high_id < low_id:
             return
-        await self._add_coverage_range(int(chat_id), topic_id, low_id, high_id)
-        await self._db.commit()
+        # Trim alone says nothing about Telegram. Once we actually re-read
+        # an evicted gap, even an empty result invalidates the old TXT prefix.
+        try:
+            obsolete = await self._invalidate_artifacts_from(int(chat_id), topic_id, low_id)
+            await self._add_coverage_range(int(chat_id), topic_id, low_id, high_id)
+            await self._db.commit()
+        except BaseException:
+            await self._db.rollback()
+            raise
+        for path in obsolete:
+            self._unlink_artifact_file(path)
         if topic_id == 0:
             await self._publish_cache_ranges_to_redis(int(chat_id))
 

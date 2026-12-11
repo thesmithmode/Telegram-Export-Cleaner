@@ -101,6 +101,10 @@ class _LineCache:
         self.latest_artifact_hits += 1
         return self.latest_artifact
 
+    async def count_messages(self, chat_id, low_id, high_id, topic_id):
+        assert (chat_id, low_id, high_id, topic_id) == (100, 0, 10, 0)
+        return 1
+
     async def save_full_export_artifact(self, **kwargs):
         self.saved_artifacts.append(kwargs)
         return None
@@ -3214,13 +3218,13 @@ async def test_missing_bot_token_cannot_confirm_a_telegram_delivery(tmp_path, ro
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("removal", ["cap", "reconfigured_cap", "date_refresh", "ttl"])
+@pytest.mark.parametrize("removal", ["cap", "reconfigured_cap", "date_refresh", "ttl", "legacy_trim"])
 async def test_full_export_never_extends_a_prefix_missing_from_refreshed_history(tmp_path, removal):
     from pathlib import Path
     from message_cache import MessageCache
 
     cache = MessageCache(
-        db_path=str(tmp_path / "history.db"), max_messages_per_chat=2 if removal == "cap" else 10,
+        db_path=str(tmp_path / "history.db"), max_messages_per_chat=2 if removal in ("cap", "legacy_trim") else 10,
         max_disk_bytes=32 * 1024 * 1024, artifact_enabled=True,
         artifact_dir=str(tmp_path / "artifacts"), artifact_min_bytes=1,
     )
@@ -3272,7 +3276,9 @@ async def test_full_export_never_extends_a_prefix_missing_from_refreshed_history
                 assert await cache.count_messages(100, 1, 1, topic_id=7) == 0
                 # One new post, and the newly read historical gap is now empty.
                 await cache.store_messages(100, rows(4), topic_id=7)
-                await cache.mark_id_range_checked(100, 1, 1, topic_id=7)
+                if removal != "legacy_trim":
+                    await cache.mark_id_range_checked(100, 1, 1, topic_id=7)
+                    assert await cache.get_latest_full_export_artifact(100, 7, 4, 3) is None
                 await send(4)
                 assert delivered[1] == "20250102 row-2\n20250103 row-3\n20250104 row-4\n"
     finally:

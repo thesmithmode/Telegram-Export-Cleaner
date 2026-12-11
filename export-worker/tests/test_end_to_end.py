@@ -1411,6 +1411,11 @@ async def test_accepted_cancel_wins_while_invalid_claim_awaits_dead_letter(stage
     async with redis.pipeline(transaction=True) as pipe:
         await pipe.set(cancelled, "1").delete(active).execute()
     assert await redis.llen(consumer.queue_name) == 0
+    # Failed XADD under the cancellation branch must roll back both markers.
+    assert await consumer.get_job() is None
+    assert await redis.get(cancelled) == "1"
+    assert not await redis.exists(dead, f"job:completed:{task}", f"job:cancelled_event:{task}", f"job:failed:{task}")
+    assert await redis.lrange(consumer.staging_name, 0, -1) == [raw]
     await redis.delete(stream)
     evaluate = redis.eval
 

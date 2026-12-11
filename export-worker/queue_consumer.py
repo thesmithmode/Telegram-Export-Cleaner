@@ -144,38 +144,52 @@ end
 if not check_type(KEYS[4], 'list') or not check_type(KEYS[3], 'set') then
     return redis.error_reply('WRONGTYPE claim staging queue or set')
 end
+local cancel_event, failure_event, payload, task = ARGV[4], ARGV[5], ARGV[6], ARGV[7]
 -- Lost EVAL reply: do not duplicate either the evidence or its event.
-if not redis.call('LPOS', KEYS[4], ARGV[5]) then return 0 end
+if not redis.call('LPOS', KEYS[4], payload) then return 0 end
 local matched = false
-if ARGV[6] ~= '' then
+if task ~= '' then
     local raw = redis.call('GET', KEYS[5])
     local valid, meta = pcall(cjson.decode, raw or '')
     matched = valid and type(meta) == 'table'
-        and meta.queue == KEYS[4] and meta.payload == ARGV[5]
+        and meta.queue == KEYS[4] and meta.payload == payload
 end
 redis.call('RPUSH', KEYS[1], ARGV[1])
-if matched and ARGV[4] ~= '' then
-    -- Java checks this marker before accepting a persistent cancellation.
-    -- Publish it only for the exact rejected claim, together with the event.
-    local failed_key = 'job:failed:' .. ARGV[6]
-    local marker = redis.pcall('SET', failed_key, ARGV[4], 'EX', ARGV[3], 'NX')
+if matched and failure_event ~= '' then
+    -- Decide against CANCEL_IF_CURRENT in this script, including on an XADD
+    -- retry. The DLQ keeps the rejected bytes regardless of the user outcome.
+    local cancelled = redis.call('EXISTS', 'cancel_export:' .. task) == 1
+    local outcome = cancelled and cancel_event or failure_event
+    local terminal = (cancelled and 'job:completed:' or 'job:failed:') .. task
+    local cancel_key = 'job:cancelled_event:' .. task
+    local marker = redis.pcall('SET', terminal, outcome, 'EX', ARGV[3], 'NX')
     if type(marker) == 'table' and marker.err then
         redis.call('RPOP', KEYS[1])
         return marker
     end
-    local event = redis.pcall('XADD', KEYS[2], 'MAXLEN', '~', 100000, '*', 'payload', ARGV[4])
+    local cancel_marker = false
+    if cancelled then
+        cancel_marker = redis.pcall('SET', cancel_key, '1', 'EX', ARGV[3], 'NX')
+        if type(cancel_marker) == 'table' and cancel_marker.err then
+            if marker then redis.call('DEL', terminal) end
+            redis.call('RPOP', KEYS[1])
+            return cancel_marker
+        end
+    end
+    local event = redis.pcall('XADD', KEYS[2], 'MAXLEN', '~', 100000, '*', 'payload', outcome)
     if type(event) == 'table' and event.err then
-        if marker then redis.call('DEL', failed_key) end
+        if marker then redis.call('DEL', terminal) end
+        if cancel_marker then redis.call('DEL', cancel_key) end
         redis.call('RPOP', KEYS[1])
         return event
     end
 end
 redis.call('LTRIM', KEYS[1], -tonumber(ARGV[2]), -1)
 redis.call('EXPIRE', KEYS[1], tonumber(ARGV[3]))
-redis.call('LREM', KEYS[4], 1, ARGV[5])
+redis.call('LREM', KEYS[4], 1, payload)
 if matched then
-    redis.call('SREM', KEYS[3], ARGV[6])
-    redis.call('DEL', KEYS[5], 'staging:recovery-attempts:' .. ARGV[6], 'cancel_export:' .. ARGV[6])
+    redis.call('SREM', KEYS[3], task)
+    redis.call('DEL', KEYS[5], 'staging:recovery-attempts:' .. task, 'cancel_export:' .. task)
 end
 return 1
 """
@@ -423,7 +437,7 @@ class QueueConsumer:
             raw = None
         raw = raw if isinstance(raw, dict) else {}
         task_id = raw.get("task_id") if isinstance(raw.get("task_id"), str) else ""
-        event = ""
+        event = cancel_event = ""
         if re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", task_id):
             data = self._failed_event(task_id, f"DLQ: {reason}", None, None, None)
             for field in ("topic_id", "subscription_id", "user_id"):
@@ -437,12 +451,16 @@ class QueueConsumer:
             )):
                 data["chat_id_raw"] = str(chat)
             event = json.dumps(data)
+            # Avoid Lua cjson rounding large Telegram IDs on re-encoding.
+            data.pop("error", None)
+            data.update(type="export.cancelled", status="cancelled")
+            cancel_event = json.dumps(data)
         entry = json.dumps({"raw": job_json, "reason": reason, "timestamp": datetime.now().isoformat()})
         try:
             await self.redis_client.eval(
                 _MOVE_TO_DLQ_SCRIPT, 5, f"{self.queue_name}_dead", settings.STATS_STREAM_KEY,
                 "staging:jobs", staging_queue, f"staging:meta:{task_id}",
-                entry, MAX_DLQ_ENTRIES, DLQ_TTL_SECONDS, event, job_json, task_id,
+                entry, MAX_DLQ_ENTRIES, DLQ_TTL_SECONDS, cancel_event, event, job_json, task_id,
             )
             self._pending_rejection = None
         except Exception as exc:

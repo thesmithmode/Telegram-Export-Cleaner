@@ -129,6 +129,8 @@ public class BotAiFlow {
         final AtomicBoolean cancelled = new AtomicBoolean();
         final String id = UUID.randomUUID().toString();
         final Instant deadline;
+        final String redeliveryId;
+        volatile boolean deliveryExpired;
         volatile boolean started;
         FutureTask<Void> task;
         volatile ScheduledFuture<?> timeout;
@@ -138,8 +140,9 @@ public class BotAiFlow {
         volatile String lastStatus;
         int terminalRetries;
 
-        Job(Instant deadline) {
+        Job(Instant deadline, String redeliveryId) {
             this.deadline = deadline;
+            this.redeliveryId = redeliveryId;
         }
     }
 
@@ -1327,6 +1330,11 @@ public class BotAiFlow {
     }
 
     private void recover(long owner, String rawId, String action, BotWorkAdmission admission) {
+        Job active = jobs.get(owner);
+        if (active != null && rawId.equals(active.redeliveryId)) {
+            say(owner, "busy");
+            return;
+        }
         var saved = vault.recovery(owner, validatedId(rawId));
         if (saved.isEmpty()) {
             say(owner, "expired");
@@ -1388,7 +1396,7 @@ public class BotAiFlow {
     }
 
     private void dispatch(long owner, Flow flow, BotWorkAdmission admission) {
-        Job job = new Job(now.get().plus(ANALYSIS_TIMEOUT));
+        Job job = new Job(now.get().plus(ANALYSIS_TIMEOUT), flow.unsent == null ? null : flow.recoveryId);
         job.task = new FutureTask<>(() -> analyze(owner, job, flow, admission), null);
         Boolean registered = admission.start(() -> jobs.putIfAbsent(owner, job) == null);
         if (registered == null) {
@@ -1406,7 +1414,7 @@ public class BotAiFlow {
             if (job.cancelled.get()) {
                 removeQueuedAnalysis(job);
             } else {
-                if (flow.recoveryId != null) {
+                if (flow.recoveryId != null && job.redeliveryId == null) {
                     vault.forgetRecap(owner, flow.recoveryId);
                 }
                 String status = recapStatus(owner, job);
@@ -1506,6 +1514,15 @@ public class BotAiFlow {
 
     private void expireAnalysis(long owner, Job job, Flow flow) {
         synchronized (job) {
+            if (job.cancelled.get()) {
+                return;
+            }
+            // Only the sender knows whether Telegram accepted the in-flight part.
+            // Never interrupt it or wait for network I/O on the shared timer.
+            if (job.stage.get() == RecapStage.DELIVERING) {
+                job.deliveryExpired = true;
+                return;
+            }
             if (!jobs.remove(owner, job)) {
                 return;
             }
@@ -1515,14 +1532,19 @@ public class BotAiFlow {
         requests.remove(job.task);
         job.task.cancel(true);
         requestRecapStatus(owner, job);
-        notices.execute(() -> sendRecovery(owner, flow, "analysis_timeout", true));
+        if (job.redeliveryId == null) {
+            notices.execute(() -> sendRecovery(owner, flow, "analysis_timeout", true));
+        } else {
+            notices.execute(() -> send(owner, label(owner, "delivery_failed"),
+                    List.of(row(label(owner, "redeliver"), "ai:redeliver:" + job.redeliveryId))));
+        }
     }
 
     private void checkActive(Job job) {
         if (job.cancelled.get()) {
             throw new CancellationException();
         }
-        if (!job.deadline.isAfter(now.get())) {
+        if (job.deliveryExpired || !job.deadline.isAfter(now.get())) {
             throw new AnalysisDeadlineExceeded();
         }
     }
@@ -1570,7 +1592,7 @@ public class BotAiFlow {
                 }
             }
         } catch (AnalysisDeadlineExceeded ex) {
-            reportRetry(owner, job, flow, "analysis_timeout");
+            reportRetry(owner, job, flow, flow.unsent == null ? "analysis_timeout" : "delivery_failed");
         } catch (CancellationException ignored) {
             // The chat already received the cancellation result.
         } catch (AiProviders.Failure ex) {
@@ -1606,8 +1628,8 @@ public class BotAiFlow {
         OwnerLock lock = lockOwner(owner);
         try {
             synchronized (job) {
-                // Cancellation and timeout remove the job under the same monitor.
-                if (!jobs.remove(owner, job)) {
+                // A cancelled redelivery keeps its slot until the sender exits.
+                if (job.cancelled.get() || !jobs.remove(owner, job)) {
                     return;
                 }
             }
@@ -1729,7 +1751,14 @@ public class BotAiFlow {
     }
 
     private void deliver(long owner, Job job, Flow flow, String answer) {
-        advanceRecap(owner, job, RecapStage.DELIVERING);
+        synchronized (job) {
+            if (job.cancelled.get()) {
+                return;
+            }
+            flow.unsent = answer;
+            job.stage.set(RecapStage.DELIVERING);
+        }
+        requestRecapStatus(owner, job);
         for (int from = 0; from < answer.length();) {
             synchronized (job) {
                 checkActive(job);
@@ -1738,18 +1767,20 @@ public class BotAiFlow {
             if (end < answer.length() && Character.isHighSurrogate(answer.charAt(end - 1))) {
                 end--;
             }
-            flow.unsent = answer.substring(from);
             if (!messenger.sendSensitive(owner, answer.substring(from, end), null)) {
                 reportRetry(owner, job, flow, "delivery_failed");
                 return;
             }
             from = end;
-        }
-        synchronized (job) {
-            if (!jobs.remove(owner, job)) {
+            flow.unsent = from == answer.length() ? null : answer.substring(from);
+            if (job.redeliveryId != null && !vault.advanceDelivery(owner, job.redeliveryId, flow.unsent)) {
                 return;
             }
-            flow.unsent = null;
+        }
+        synchronized (job) {
+            if (job.cancelled.get() || !jobs.remove(owner, job)) {
+                return;
+            }
             stopTimeout(job);
             job.stage.set(RecapStage.DONE);
         }
@@ -1768,8 +1799,12 @@ public class BotAiFlow {
         }
         CancelNotice notice;
         synchronized (job) {
-            if (!jobs.remove(owner, job)) {
+            if (job.cancelled.get() || jobs.get(owner) != job) {
                 return null;
+            }
+            // Keep the slot until the sender checkpoints the acknowledged suffix.
+            if (job.redeliveryId == null || job.stage.get() != RecapStage.DELIVERING) {
+                jobs.remove(owner, job);
             }
             job.cancelled.set(true);
             notice = job.started ? CancelNotice.STARTED : CancelNotice.QUEUED;

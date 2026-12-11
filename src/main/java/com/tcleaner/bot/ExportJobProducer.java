@@ -235,13 +235,25 @@ public class ExportJobProducer {
                     return 1
                     """,
             Long.class);
+    // A single Redis snapshot avoids counting a job twice when it moves to processing.
+    static final long EXPRESS_POSITION = -1L;
+    private static final DefaultRedisScript<Long> USER_QUEUE_POSITION = new DefaultRedisScript<>(
+            """
+            local payload = redis.call('GET', KEYS[1])
+            if not payload then return 0 end
+            if redis.call('GET', KEYS[2]) == KEYS[4] then return -1 end
+            local ahead = redis.call('LPOS', KEYS[3], payload)
+            if not ahead then return 0 end
+            return ahead + 1 + redis.call('LLEN', KEYS[4]) + redis.call('EXISTS', KEYS[5])
+            """, Long.class);
     private static final DefaultRedisScript<Long> STORE_QUEUE_MSG_IF_CURRENT = new DefaultRedisScript<>(
             "if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end "
                     + "redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3]) "
                     + "redis.call('SET', KEYS[3], 'stored', 'EX', ARGV[4]) return 1",
             Long.class);
     private static final DefaultRedisScript<Long> STORE_QUEUE_MSG = new DefaultRedisScript<>(
-            "redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2]); "
+            // A retry after a lost reply must not replace a newer Telegram card.
+            "redis.call('SET', KEYS[1], ARGV[1], 'NX', 'EX', ARGV[2]); "
                     + "redis.call('SET', KEYS[2], 'stored', 'EX', ARGV[3]); return 1",
             Long.class);
     private static final DefaultRedisScript<Long> FINALIZE_QUEUE_MSG_REF = new DefaultRedisScript<>(
@@ -419,7 +431,7 @@ public class ExportJobProducer {
     }
 
     /**
-     * Returns the pending count shown in interactive bot queue messages.
+     * Returns the aggregate interactive backlog, independent of any specific task.
      * Background subscription jobs are deliberately excluded because users cannot
      * see or manage those jobs from their export message.
      */
@@ -433,13 +445,26 @@ public class ExportJobProducer {
         return Boolean.TRUE.equals(redis.hasKey(ACTIVE_PROCESSING_JOB_KEY));
     }
 
+    /** One-based rank, EXPRESS_POSITION for a cache hint, or zero once claimed. */
+    long getUserQueuePosition(String taskId) {
+        Long rank = redis.execute(USER_QUEUE_POSITION,
+                List.of(JOB_JSON_PREFIX + taskId, "job_queue:" + taskId, queueName,
+                        queueName + EXPRESS_QUEUE_SUFFIX, ACTIVE_PROCESSING_JOB_KEY));
+        return rank == null ? 0 : rank;
+    }
+
     public boolean storeQueueMsgId(String taskId, long userChatId, int msgId) {
+        var keys = List.of("queue_msg:" + taskId, QUEUE_MSG_REF_STATE_PREFIX + taskId);
+        String ref = userChatId + ":" + msgId;
+        String ttl = String.valueOf(TimeUnit.HOURS.toSeconds(QUEUE_MSG_TTL_HOURS));
+        String stateTtl = String.valueOf(TimeUnit.DAYS.toSeconds(QUEUE_MSG_REF_STATE_TTL_DAYS));
         try {
-            Long stored = redis.execute(STORE_QUEUE_MSG,
-                    List.of("queue_msg:" + taskId, QUEUE_MSG_REF_STATE_PREFIX + taskId),
-                    userChatId + ":" + msgId,
-                    String.valueOf(TimeUnit.HOURS.toSeconds(QUEUE_MSG_TTL_HOURS)),
-                    String.valueOf(TimeUnit.DAYS.toSeconds(QUEUE_MSG_REF_STATE_TTL_DAYS)));
+            Long stored;
+            try {
+                stored = redis.execute(STORE_QUEUE_MSG, keys, ref, ttl, stateTtl);
+            } catch (org.springframework.dao.DataAccessException firstFailure) {
+                stored = redis.execute(STORE_QUEUE_MSG, keys, ref, ttl, stateTtl);
+            }
             return Long.valueOf(1L).equals(stored);
         } catch (Exception ex) {
             log.warn("Не удалось сохранить ссылку на сообщение taskId={}: {}", taskId, ex.getMessage());

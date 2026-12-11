@@ -533,6 +533,13 @@ class JavaBotClient:
         current_count = int(cache_context["message_count"])
         if previous_max_id >= current_max_id or previous_count > current_count:
             return None
+        # The total can grow even when a trimmed prefix lost messages. Count
+        # only the rows covered by this artifact, including non-text messages.
+        prefix_count = await cache.count_messages(
+            cache_context["chat_id"], 0, previous_max_id, topic_id=cache_context.get("topic_id", 0)
+        )
+        if prefix_count != previous_count:
+            return None
 
         fd, output_path = self._mkstemp(suffix=".txt", prefix="tg_direct_inc_")
         appended = 0
