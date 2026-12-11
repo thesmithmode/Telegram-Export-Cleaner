@@ -25,6 +25,40 @@ import static org.mockito.Mockito.when;
 class BotExportStatusNotifierTest {
 
     @Test
+    void manualCompletionWaitsForReferenceUnlessItIsFinal() {
+        var producer = mock(ExportJobProducer.class);
+        var messenger = mock(BotMessenger.class);
+        var notifier = new BotExportStatusNotifier(producer, messenger, new BotI18n(messageSource()),
+                mock(BotUserUpserter.class));
+        var event = StatsEventPayload.builder().type(StatsEventType.EXPORT_COMPLETED)
+                .taskId("export_fast").botUserId(42L).source("bot").build();
+        assertThrows(IllegalStateException.class, () -> notifier.handle(event));
+        when(producer.isQueueMessageRefFinal("export_fast")).thenReturn(true);
+        assertDoesNotThrow(() -> notifier.handle(event));
+        event.setTaskId("export_subscription");
+        event.setSource("subscription");
+        assertDoesNotThrow(() -> notifier.handle(event));
+        org.mockito.Mockito.verifyNoInteractions(messenger);
+    }
+
+    @Test
+    void temporaryCompletionEditFailureRemainsRetryable() {
+        var producer = mock(ExportJobProducer.class);
+        var messenger = mock(BotMessenger.class);
+        runTaskMessageActions(messenger);
+        var users = mock(BotUserUpserter.class);
+        when(users.resolveLanguage(42L)).thenReturn(BotLanguage.EN);
+        when(producer.getQueueMessageRef("export_fast")).thenReturn(new ExportJobProducer.QueueMessageRef(42L, 7));
+        when(messenger.tryEditMessageWithoutKeyboardWithOutcome(anyLong(), anyInt(), anyString()))
+                .thenReturn(BotMessenger.EditOutcome.RETRYABLE_FAILURE, BotMessenger.EditOutcome.PERMANENT_FAILURE);
+        var notifier = new BotExportStatusNotifier(producer, messenger, new BotI18n(messageSource()), users);
+        var event = StatsEventPayload.builder().type(StatsEventType.EXPORT_COMPLETED)
+                .taskId("export_fast").botUserId(42L).source("bot").build();
+        assertThrows(IllegalStateException.class, () -> notifier.handle(event));
+        assertDoesNotThrow(() -> notifier.handle(event));
+    }
+
+    @Test
     void queueProgressUsesTheOwnersLanguageForBothMessageAndButton() {
         var producer = mock(ExportJobProducer.class);
         var messenger = mock(BotMessenger.class);
