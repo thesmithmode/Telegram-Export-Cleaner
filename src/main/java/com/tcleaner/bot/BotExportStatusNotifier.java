@@ -42,19 +42,23 @@ public class BotExportStatusNotifier {
         if (payload.getTaskId() == null || payload.getTaskId().isBlank()) {
             return;
         }
-        ExportJobProducer.QueueMessageRef message = resolveMessage(payload);
-        if (message == null) {
+        if (resolveMessage(payload) == null) {
             return;
         }
 
         messenger.withTaskMessageLock(payload.getTaskId(), () -> {
-            if (type == StatsEventType.EXPORT_FAILED) {
-                messenger.removeInlineKeyboard(message.chatId(), message.messageId());
+            // Cancellation can replace the reference while this event waits behind a progress edit.
+            var message = resolveMessage(payload);
+            if (message == null) {
                 return;
             }
             long userId = payload.getBotUserId() == null ? message.chatId() : payload.getBotUserId();
             BotLanguage lang = userUpserter.resolveLanguage(userId);
-            String messageKey = type == StatsEventType.EXPORT_CANCELLED ? "bot.cancel.ok" : "bot.task.completed";
+            String messageKey = switch (type) {
+                case EXPORT_CANCELLED -> "bot.cancel.ok";
+                case EXPORT_FAILED -> "bot.task.failed";
+                default -> "bot.task.completed";
+            };
             String text = i18n.msg(lang, messageKey, payload.getTaskId());
             BotMessenger.EditOutcome outcome = messenger.tryEditMessageWithoutKeyboardWithOutcome(
                     message.chatId(), message.messageId(), text);
@@ -74,9 +78,11 @@ public class BotExportStatusNotifier {
         if (message != null || Boolean.TRUE.equals(payload.getQueueMessageRefFinal())) {
             return message;
         }
-        // Only interactive jobs reserve a message. Older cancellation events may lack a source.
-        if (!"bot".equals(payload.getSource())
-                && !(payload.getSource() == null && payload.getType() == StatsEventType.EXPORT_CANCELLED)) {
+        // Some worker failures and older events carry an owner but no source.
+        if (payload.getSubscriptionId() != null || "subscription".equals(payload.getSource())
+                || "api".equals(payload.getSource())
+                || (payload.getBotUserId() == null && !"bot".equals(payload.getSource())
+                    && payload.getType() != StatsEventType.EXPORT_CANCELLED)) {
             return null;
         }
         if (!jobProducer.isQueueMessageRefFinal(taskId)) {
