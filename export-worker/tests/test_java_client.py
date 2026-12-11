@@ -3284,3 +3284,80 @@ async def test_full_export_never_extends_a_prefix_missing_from_refreshed_history
     finally:
         config_patch.stop()
         await cache.close()
+
+
+@pytest.mark.parametrize("fail_at", ["initial", "append", "never"])
+async def test_incremental_reserve_is_rechecked_before_writing_a_large_row(tmp_path, monkeypatch, fail_at):
+    from types import SimpleNamespace
+    from pathlib import Path
+
+    base = tmp_path / "existing.txt"
+    base.write_bytes(b"first")
+    cache = _LineCache(lines=[None, "next row"], latest_artifact=(str(base), 5, 10, 1))
+    context = {"chat_id": 100, "topic_id": 0, "coverage_max_id": 11, "message_count": 2}
+    client, patcher = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
+    monkeypatch.setattr(java_client, "_DISK_FREE_CHECK_INTERVAL_BYTES", 8)
+    checks = MagicMock(side_effect=[fail_at != "initial", fail_at != "append"])
+    monkeypatch.setattr(client, "_has_free_disk_for_write", checks)
+    try:
+        request = client._try_extend_full_export_artifact(SimpleNamespace(task_id="copy"), cache, context)
+        if fail_at == "never":
+            result = Path(await request)
+            assert result.read_bytes() == b"first\nnext row\n"
+            result.unlink()
+        else:
+            with pytest.raises(OSError):
+                await request
+        assert checks.call_count == (1 if fail_at == "initial" else 2)
+        assert base.read_bytes() == b"first"
+        assert not list(tmp_path.glob("tg_direct_inc_*"))
+    finally:
+        patcher.stop()
+
+
+@pytest.mark.parametrize("content", ["abcdef", "abcdёж"])
+@pytest.mark.parametrize("exhausted", ["new_part", "writing"])
+async def test_plain_split_cleans_up_if_space_runs_out_during_utf8_split(
+    tmp_path, monkeypatch, content, exhausted,
+):
+    path = tmp_path / "original.txt"
+    path.write_text(content, encoding="utf-8")
+    client, patcher = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
+    monkeypatch.setattr(java_client, "_DISK_FREE_CHECK_INTERVAL_BYTES", 4 if exhausted == "writing" else 32)
+    monkeypatch.setattr(client, "_has_free_disk_for_write", MagicMock(side_effect=[True, False]))
+    parts = []
+    try:
+        with pytest.raises(OSError):
+            async for part in client._split_file_by_size(str(path), 5):
+                with open(part, encoding="utf-8") as handle:
+                    parts.append(handle.read())
+                os.unlink(part)
+        assert parts == ([] if exhausted == "writing" else [content[:5] if content.isascii() else "abcd"])
+        assert path.read_text(encoding="utf-8") == content
+        assert not list(tmp_path.glob("tg_part_*"))
+    finally:
+        patcher.stop()
+
+
+@pytest.mark.parametrize("parts", [1, 2])
+@pytest.mark.parametrize("cached", [True, False])
+async def test_only_the_last_confirmed_part_commits_the_entire_document(tmp_path, monkeypatch, cached, parts):
+    import httpx
+
+    client, patcher = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
+    path = tmp_path / "result.txt"
+    path.write_bytes(b"abcd" * parts)
+    monkeypatch.setattr(java_client, "TELEGRAM_MAX_FILE_SIZE_BYTES", 4)
+    client.delivery_receipt_lookup = AsyncMock(return_value=71 if cached else None)
+    client._post = AsyncMock(return_value=httpx.Response(200, json={"ok": True, "result": {"message_id": 71}}))
+    confirmations = []
+    try:
+        with java_client.on_document_confirmed(
+            lambda size: confirmations.append((size, client.delivery_receipt_lookup.await_count))
+        ):
+            assert await client._send_file_path_to_user(1, "task", str(path), "out.txt")
+        assert confirmations == [(4 * parts, parts)]
+        assert client._post.await_count == (0 if cached else parts)
+        assert not list(tmp_path.glob("tg_part_*"))
+    finally:
+        patcher.stop()

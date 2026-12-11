@@ -273,16 +273,9 @@ public class AiProviders {
                     + "|AIza[a-zA-Z0-9_.~-]{16,508}|[a-fA-F0-9]{32}\\.[a-zA-Z0-9]{16})(?![a-zA-Z0-9_~-])");
 
     public static boolean recognizableKey(String text) {
-        if (text == null) {
-            return false;
-        }
-        var candidates = KEY_TOKEN.matcher(text);
-        while (candidates.find()) {
-            if (looksLikeKey(candidates.group())) {
-                return true;
-            }
-        }
-        return false;
+        // A precisely shaped credential must be protected even if local
+        // validation would reject it as a new profile (e.g. no digits).
+        return text != null && KEY_TOKEN.matcher(text).find();
     }
 
     public static String detect(String value) {

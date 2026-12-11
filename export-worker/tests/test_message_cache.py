@@ -2769,3 +2769,27 @@ async def test_cache_hit_persists_last_access_and_releases_writer_without_anothe
             assert (await cursor.fetchone())[0] > 0
         await other.execute("BEGIN IMMEDIATE")
         await other.rollback()
+
+
+@pytest.mark.parametrize("unavailable", [True, False])
+async def test_artifact_copy_failure_preserves_existing_snapshot(cache, tmp_path, unavailable):
+    from types import SimpleNamespace
+    from pathlib import Path
+
+    cache.artifact_enabled = True
+    cache.artifact_min_bytes = 1
+    cache.artifact_dir = str(tmp_path / "snapshots")
+    source = tmp_path / "ready.txt"
+    source.write_text("original")
+    saved, size = await cache.save_full_export_artifact(100, 0, 1, 1, str(source))
+    source.write_text("replacement")
+    with patch("message_cache.shutil.disk_usage") as usage:
+        if unavailable:
+            usage.side_effect = OSError("filesystem unavailable")
+        else:
+            usage.return_value = SimpleNamespace(free=0)
+        assert await cache.save_full_export_artifact(100, 0, 2, 2, str(source)) is None
+    assert Path(saved).read_text() == "original"
+    assert size == 8
+    assert source.read_text() == "replacement"
+    assert not list(tmp_path.rglob("*.tmp"))
