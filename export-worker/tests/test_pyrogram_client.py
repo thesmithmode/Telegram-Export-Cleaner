@@ -3251,3 +3251,29 @@ class TestNumericDialogBudget:
             assert not await worker.redis_client.keys("tg:numeric_miss:*")
         finally:
             await worker.redis_client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["canonical", "raw"])
+async def test_numeric_export_cannot_follow_a_reassigned_public_username(route):
+    requested_id = -1001234567890
+    unrelated_id = -1001234567891
+    client = TelegramClient()
+    client.client = AsyncMock()
+    client.redis_client = AsyncMock()
+    client.redis_client.get.return_value = "former_public_name"
+    client.client.invoke.return_value = SimpleNamespace(chats=[
+        SimpleNamespace(id=1234567890, username="former_public_name"),
+    ])
+    client.client.get_chat.return_value = SimpleNamespace(
+        id=unrelated_id, title="Another channel", username="former_public_name", type="channel",
+    )
+
+    if route == "canonical":
+        result = await client._resolve_via_canonical_mapping(requested_id)
+    else:
+        result, _ = await client._resolve_via_raw_channel(requested_id, None)
+
+    client.client.get_chat.assert_awaited_once_with("former_public_name")
+    assert result == (False, None, "CHAT_NOT_ACCESSIBLE")
+    client.redis_client.set.assert_not_awaited()
