@@ -628,24 +628,24 @@ public class AiProviders {
         output.append(part.path("text").asText(""));
     }
 
-    private static int responseLimit(HttpRequest request) {
+    private static boolean openRouterGet(HttpRequest request, String path) {
         URI uri = request.uri();
-        // User catalogs contain model metadata; all other responses retain the ordinary cap.
         return "GET".equals(request.method()) && "https".equals(uri.getScheme())
                 && "openrouter.ai".equalsIgnoreCase(uri.getRawAuthority())
-                && "/api/v1/models/user".equals(uri.getRawPath()) ? 2_097_152 : 262_144;
+                && path.equals(uri.getRawPath());
     }
 
     static Transport network() {
         HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(8))
                 .followRedirects(HttpClient.Redirect.NEVER).build();
         return request -> {
-            var response = client.sendAsync(request, ignored -> new BoundedResponse(responseLimit(request)));
+            boolean catalog = openRouterGet(request, "/api/v1/models/user");
+            // Bound the entire response, including a stalled body after successful headers.
+            Duration wait = catalog || openRouterGet(request, "/api/v1/key")
+                    ? request.timeout().orElse(OpenRouterAdapter.READ_TIMEOUT) : Duration.ofSeconds(65);
+            var response = client.sendAsync(request, ignored -> new BoundedResponse(catalog ? 2_097_152 : 262_144));
             try {
-                long waitMillis = request.uri().getRawPath().equals("/api/v1/models/user")
-                        && "openrouter.ai".equalsIgnoreCase(request.uri().getHost())
-                        ? Math.max(1, request.timeout().orElse(Duration.ofSeconds(12)).toMillis()) : 65_000;
-                var result = response.get(waitMillis, java.util.concurrent.TimeUnit.MILLISECONDS);
+                var result = response.get(wait.toNanos(), java.util.concurrent.TimeUnit.NANOSECONDS);
                 return new Reply(result.statusCode(), result.body());
             } catch (java.util.concurrent.TimeoutException ex) {
                 throw new java.net.http.HttpTimeoutException("Response deadline exceeded");
