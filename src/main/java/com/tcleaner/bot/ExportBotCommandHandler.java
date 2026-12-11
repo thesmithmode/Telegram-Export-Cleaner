@@ -81,6 +81,7 @@ public class ExportBotCommandHandler {
             getSession(userId).reset();
             handleStart(chatId, userId);
         } else if (text.startsWith("/settings")) {
+            sessionRegistry.resetExisting(userId);
             handleSettings(chatId, userId);
         } else if (text.matches("(?s)^/feedback(?:\\s.*)?$")) {
             handleFeedback(chatId, userId, text.substring("/feedback".length()).strip());
@@ -155,10 +156,14 @@ public class ExportBotCommandHandler {
         String chatDisplay = session.getChatDisplay();
         String dateInfo = queueDisplayBuilder.dateInfo(lang, session);
 
-        boolean fromCache = jobProducer.isLikelyCached(targetIdentifier);
-        long pendingInQueue = jobProducer.getUserQueueLength();
-        boolean hasActiveJob = jobProducer.hasActiveProcessingJob();
-        String queueInfo = queueDisplayBuilder.build(lang, fromCache, pendingInQueue, hasActiveJob);
+        String queueInfo = "";
+        try {
+            queueInfo = queueDisplayBuilder.build(lang, jobProducer.isLikelyCached(targetIdentifier),
+                    jobProducer.getUserQueueLength(), jobProducer.hasActiveProcessingJob());
+        } catch (org.springframework.dao.DataAccessException ex) {
+            // The reservation is already committed. Queue position is optional.
+            log.warn("Queue position unavailable for accepted task {}", taskId, ex);
+        }
 
         String resultText = i18n.msg(lang, "bot.task.accepted",
                 taskId, chatDisplay, dateInfo, queueInfo);
@@ -171,13 +176,9 @@ public class ExportBotCommandHandler {
                                 .build()))
                 .build();
 
-        int sentMsgId;
-        if (editMessageId > 0) {
-            messenger.editMessage(chatId, editMessageId, resultText, cancelKeyboard);
-            sentMsgId = editMessageId;
-        } else {
-            sentMsgId = messenger.sendWithKeyboardGetId(chatId, resultText, cancelKeyboard);
-        }
+        boolean edited = editMessageId > 0 && messenger.tryEditMessageWithOutcome(
+                chatId, editMessageId, resultText, cancelKeyboard) == BotMessenger.EditOutcome.UPDATED;
+        int sentMsgId = edited ? editMessageId : messenger.sendWithKeyboardGetId(chatId, resultText, cancelKeyboard);
         if (sentMsgId > 0) {
             if (!jobProducer.storeQueueMsgId(taskId, chatId, sentMsgId)) {
                 jobProducer.markQueueMessageRefFinal(taskId, true);
@@ -245,7 +246,7 @@ public class ExportBotCommandHandler {
         return new ExportCancellation(taskId, result);
     }
 
-    void resetCancelledSession(long owner) {
+    void resetSession(long owner) {
         sessionRegistry.resetExisting(owner);
     }
 
@@ -275,12 +276,16 @@ public class ExportBotCommandHandler {
                 case TOO_LATE -> i18n.msg(lang, "bot.cancel.too_late");
                 case NOT_ACTIVE -> i18n.msg(lang, "bot.cancel.no_active");
             };
+            if (!result.accepted()) {
+                messenger.sendGetId(owner, text);
+                return;
+            }
             var message = jobProducer.getQueueMessageRef(taskId);
             if (message != null) {
                 messenger.editMessageWithoutKeyboard(message.chatId(), message.messageId(), text);
             } else {
                 int fallback = messenger.sendGetId(owner, text);
-                if (result.accepted() && fallback > 0) {
+                if (fallback > 0) {
                     // The initial send owns a pending reference, even if it finishes after cancellation.
                     if (jobProducer.isQueueMessageRefFinal(taskId) && jobProducer.getQueueMessageRef(taskId) == null) {
                         jobProducer.storeQueueMsgId(taskId, owner, fallback);
@@ -337,14 +342,16 @@ public class ExportBotCommandHandler {
         }
 
         UserSession session = getSession(userId);
+        session.reset();
         session.setChatId(eligibility.canonicalIdentifier());
         session.setTopicId(eligibility.topicId());
-        session.setChatDisplay(chatDisplay(chatInfo, eligibility.displayName()));
+        session.setChatDisplay(ChatEligibilityService.withTopic(
+                chatDisplay(chatInfo, eligibility.displayName()), eligibility.topicId()));
         session.setState(UserSession.State.AWAITING_DATE_CHOICE);
 
         messenger.sendWithKeyboard(chatId,
                 i18n.msg(lang, "bot.prompt.choose_range", session.getChatDisplay()),
-                keyboards.dateChoiceKeyboard(lang));
+                keyboards.rangeKeyboard(lang, session));
     }
 
     static boolean isExportableChat(ChatFullInfo chatInfo) {
@@ -382,7 +389,7 @@ public class ExportBotCommandHandler {
         messenger.sendWithKeyboard(chatId,
                 i18n.msg(lang, "bot.prompt.from_date_set", date.format(BotInputParser.dateFormat()))
                         + i18n.msg(lang, "bot.prompt.to_date_inline"),
-                keyboards.toDateKeyboard(lang));
+                keyboards.rangeKeyboard(lang, session));
     }
 
     private void handleToDateInput(long chatId, long userId, String text, BotWorkAdmission admission) {
@@ -392,7 +399,13 @@ public class ExportBotCommandHandler {
             messenger.send(chatId, i18n.msg(lang, "bot.error.invalid_date_format"));
             return;
         }
-        getSession(userId).setToDate(date.atTime(END_OF_DAY).toString());
+        UserSession session = getSession(userId);
+        if (session.getFromDate() != null && date.isBefore(LocalDateTime.parse(session.getFromDate()).toLocalDate())) {
+            messenger.sendWithKeyboard(chatId, i18n.msg(lang, "bot.error.reversed_dates"),
+                    keyboards.rangeKeyboard(lang, session));
+            return;
+        }
+        session.setToDate(date.atTime(END_OF_DAY).toString());
         startExport(chatId, userId, 0, admission);
     }
 

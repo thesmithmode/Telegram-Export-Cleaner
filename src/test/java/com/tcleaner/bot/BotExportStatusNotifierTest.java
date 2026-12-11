@@ -211,14 +211,14 @@ class BotExportStatusNotifierTest {
 
         BotExportStatusNotifier notifier = new BotExportStatusNotifier(
                 producer, messenger, new BotI18n(messageSource()), userUpserter);
-        when(messenger.tryEditMessageWithoutKeyboard(123L, 78,
-                "✅ Экспорт export_2 завершён.")).thenReturn(true);
+        when(messenger.tryEditMessageWithoutKeyboardWithOutcome(123L, 78,
+                "✅ Экспорт export_2 завершён.")).thenReturn(BotMessenger.EditOutcome.UPDATED);
         notifier.handle(StatsEventPayload.builder()
                 .type(StatsEventType.EXPORT_COMPLETED)
                 .taskId("export_2")
                 .build());
 
-        verify(messenger).tryEditMessageWithoutKeyboard(123L, 78, "✅ Экспорт export_2 завершён.");
+        verify(messenger).tryEditMessageWithoutKeyboardWithOutcome(123L, 78, "✅ Экспорт export_2 завершён.");
     }
 
     @Test
@@ -288,7 +288,7 @@ class BotExportStatusNotifierTest {
 
         assertDoesNotThrow(() -> notifier.handle(cancelled));
 
-        verify(producer).getQueueMessageRef("export_expired_queue_message_ref");
+        verify(producer, org.mockito.Mockito.times(2)).getQueueMessageRef("export_expired_queue_message_ref");
         verify(producer).isQueueMessageRefFinal("export_expired_queue_message_ref");
         verify(messenger, never()).tryEditMessageWithoutKeyboardWithOutcome(
                 anyLong(), anyInt(), anyString());
