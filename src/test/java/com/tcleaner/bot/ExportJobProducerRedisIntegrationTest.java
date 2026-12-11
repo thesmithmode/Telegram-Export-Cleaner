@@ -96,6 +96,7 @@ class ExportJobProducerRedisIntegrationTest {
             List<String> ownedKeys = new ArrayList<>();
             for (String taskId : taskIds) {
                 ownedKeys.add("job_json:" + taskId);
+                ownedKeys.add("subscription:accepted:" + taskId);
                 ownedKeys.add("job_queue:" + taskId);
                 ownedKeys.add("queue_msg:" + taskId);
                 ownedKeys.add("queue_msg_ref_state:" + taskId);
@@ -463,6 +464,7 @@ class ExportJobProducerRedisIntegrationTest {
                 "2026-01-02T10:00:00", 123L, false);
         taskIds.add(retry);
         assertThat(retry).isEqualTo(first);
+        assertThat(redis.getExpire("subscription:accepted:" + first)).isGreaterThan(Duration.ofDays(7).toSeconds());
         assertThat(redis.opsForList().size(queueName + "_subscription")).isZero();
         String next = producer.enqueueSubscription(userId, userId, "@fixture", 42, "2026-01-02T10:00:00",
                 "2026-01-03T10:00:00", 123L, false);

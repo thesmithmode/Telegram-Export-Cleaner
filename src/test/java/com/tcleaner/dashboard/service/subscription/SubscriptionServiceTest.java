@@ -667,4 +667,34 @@ class SubscriptionServiceTest {
         verify(producer, times(1)).enqueueSubscription(BOT_USER_ID, BOT_USER_ID, "-100123456789", null,
                 format.format(end.minusHours(24)), format.format(end), sub.getId(), false);
     }
+
+    @Test
+    void deliveredConfirmationCanBeConsumedOnlyOnceAndOnlyByTheMatchingButton() {
+        var sub = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "10:00", null);
+        assertThat(subscriptionService.markConfirmSentIfUnchanged(sub.getId(), sub.getLastConfirmAt(), "new"))
+                .isTrue();
+        assertThatThrownBy(() -> subscriptionService.confirmReceived(sub.getId(), "old"))
+                .isInstanceOf(java.util.NoSuchElementException.class);
+        assertThatThrownBy(() -> subscriptionService.confirmReceived(sub.getId()))
+                .isInstanceOf(java.util.NoSuchElementException.class);
+        var confirmed = subscriptionService.confirmReceived(sub.getId(), "new");
+        assertThat(confirmed.getConfirmToken()).isNull();
+        assertThat(confirmed.getConfirmSentAt()).isNull();
+        assertThatThrownBy(() -> subscriptionService.confirmReceived(sub.getId(), "new"))
+                .isInstanceOf(java.util.NoSuchElementException.class);
+    }
+
+    @Test
+    void pausedRunCannotBeDispatchedAfterResumeAndLateAcknowledgmentsCannotClearAnotherRun() {
+        var sub = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "10:00", null);
+        subscriptionRepo.flush();
+        assertThat(subscriptionService.claimRun(sub.getId(), sub.getVersion())).isTrue();
+        var pending = subscriptionRepo.findById(sub.getId()).orElseThrow();
+        assertThat(pending.isDispatchPending()).isTrue();
+        assertThat(subscriptionService.finishDispatch(sub.getId(), pending.getLastRunAt().minusSeconds(1))).isFalse();
+        subscriptionService.pause(sub.getId());
+        var resumed = subscriptionService.resume(sub.getId());
+        assertThat(resumed.isDispatchPending()).isFalse();
+        assertThat(subscriptionService.finishDispatch(sub.getId(), pending.getLastRunAt())).isFalse();
+    }
 }

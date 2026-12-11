@@ -107,35 +107,45 @@ public class SubscriptionScheduler {
 
     private boolean processCandidate(ChatSubscription sub, Chat chat, Instant now) {
         MDC.put("subscription_id", String.valueOf(sub.getId()));
-        boolean claimed = false;
         try {
-            if (!isInDesiredWindow(sub, now)) {
-                return false;
-            }
-            if (!isPeriodElapsed(sub, now)) {
-                return false;
-            }
-
-            claimed = subscriptionService.claimRun(sub.getId(), sub.getVersion());
-            if (!claimed) {
-                return false;
+            Instant startedAt = now.truncatedTo(ChronoUnit.SECONDS);
+            if (sub.isDispatchPending()) {
+                // Recreate exactly the same interval after a crash or a lost Redis reply.
+                if (!repository.existsByIdAndVersionAndStatusAndDispatchPendingTrue(sub.getId(), sub.getVersion(),
+                        com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE)) {
+                    return false;
+                }
+                startedAt = sub.getLastRunAt();
+                if (startedAt.isBefore(now.minus(Duration.ofDays(7)))) {
+                    errorsCounter.increment();
+                    log.error("Subscription {} dispatch expired before acknowledgment", sub.getId());
+                    subscriptionService.finishDispatch(sub.getId(), startedAt);
+                    return false;
+                }
+            } else {
+                if (!isInDesiredWindow(sub, now) || !isPeriodElapsed(sub, now)) {
+                    return false;
+                }
+                if (!subscriptionService.claimRun(sub.getId(), sub.getVersion(), startedAt)) {
+                    return false;
+                }
             }
             if (chat == null) {
-                throw new IllegalStateException("Chat not found: " + sub.getChatRefId());
-            }
-            enqueueOne(sub, chat, now);
-            return true;
-        } catch (Exception e) {
-            errorsCounter.increment();
-            log.error("Subscription {} processing failed: {}", sub.getId(), e.getMessage());
-            if (!claimed) {
+                errorsCounter.increment();
+                log.error("Chat not found for subscription {}", sub.getId());
+                if (subscriptionService.finishDispatch(sub.getId(), startedAt)) {
+                    subscriptionService.recordFailure(sub.getId());
+                }
                 return false;
             }
-            try {
-                subscriptionService.recordFailure(sub.getId());
-            } catch (Exception ex) {
-                log.error("Failed to record failure for sub {}: {}", sub.getId(), ex.getMessage());
-            }
+            enqueueOne(sub, chat, startedAt);
+            subscriptionService.finishDispatch(sub.getId(), startedAt);
+            return true;
+        } catch (Exception e) {
+            // Redis may have accepted the job. A retry uses the same dispatch identity,
+            // so an ambiguous response must not pause the subscription as a failed export.
+            errorsCounter.increment();
+            log.error("Subscription {} dispatch failed: {}", sub.getId(), e.getMessage());
             return false;
         } finally {
             MDC.remove("subscription_id");
@@ -190,11 +200,13 @@ public class SubscriptionScheduler {
         // Диапазон строим в UTC: worker (ensure_utc) трактует naive datetime как UTC.
         // Если отправлять МСК без offset, последние 3 часа (МСК) выпадают из выборки.
         LocalDateTime ldtUtc = LocalDateTime.ofInstant(now, ZoneOffset.UTC).truncatedTo(ChronoUnit.SECONDS);
-        String fromIso = ldtUtc.minusHours(sub.getPeriodHours()).format(DateTimeFormatter.ISO_LOCAL_DATE_TIME);
+        int hours = sub.isDispatchPending() ? sub.getDispatchPeriodHours() : sub.getPeriodHours();
+        boolean preserveLinks = sub.isDispatchPending() ? sub.isDispatchPreserveLinks() : sub.isPreserveLinks();
+        String fromIso = ldtUtc.minusHours(hours).format(DateTimeFormatter.ISO_LOCAL_DATE_TIME);
         String toIso = ldtUtc.format(DateTimeFormatter.ISO_LOCAL_DATE_TIME);
 
         String taskId = jobProducer.enqueueSubscription(sub.getBotUserId(), sub.getBotUserId(),
-                chatIdentifier, chat.getTopicId(), fromIso, toIso, sub.getId(), sub.isPreserveLinks());
+                chatIdentifier, chat.getTopicId(), fromIso, toIso, sub.getId(), preserveLinks);
         log.info("Subscription {} enqueued as {} for chat {}", sub.getId(), taskId, chatIdentifier);
     }
 }

@@ -131,6 +131,7 @@ public class SubscriptionService {
             if (s.getStatus() == SubscriptionStatus.ARCHIVED) {
                 throw new IllegalStateException("archived subscription cannot be paused");
             }
+            s.setDispatchPending(false);
             s.setStatus(SubscriptionStatus.PAUSED);
         });
     }
@@ -163,7 +164,10 @@ public class SubscriptionService {
 
     @Transactional
     public ChatSubscription archive(long id) {
-        ChatSubscription saved = mutate(id, s -> s.setStatus(SubscriptionStatus.ARCHIVED));
+        ChatSubscription saved = mutate(id, s -> {
+            s.setDispatchPending(false);
+            s.setStatus(SubscriptionStatus.ARCHIVED);
+        });
         log.info("Subscription archived: id={}", id);
         return saved;
     }
@@ -171,7 +175,17 @@ public class SubscriptionService {
     /** Only the first scheduler holding this exact active snapshot can enqueue it. */
     @Transactional
     public boolean claimRun(long id, long expectedVersion) {
-        return repository.claimRun(id, expectedVersion, Instant.now()) == 1;
+        return claimRun(id, expectedVersion, Instant.now());
+    }
+
+    @Transactional
+    public boolean claimRun(long id, long expectedVersion, Instant startedAt) {
+        return repository.claimRun(id, expectedVersion, startedAt) == 1;
+    }
+
+    @Transactional
+    public boolean finishDispatch(long id, Instant startedAt) {
+        return repository.finishDispatch(id, startedAt) == 1;
     }
 
     @Transactional
@@ -200,6 +214,7 @@ public class SubscriptionService {
             s.setConsecutiveFailures(failures);
             s.setLastFailureAt(Instant.now());
             if (failures >= 2) {
+                s.setDispatchPending(false);
                 s.setStatus(SubscriptionStatus.PAUSED);
                 log.warn("Subscription paused after consecutive failures: id={} failures={}", id, failures);
             }
@@ -209,7 +224,12 @@ public class SubscriptionService {
     /** Marks a delivered confirmation only if the owner has not confirmed or changed this row meanwhile. */
     @Transactional
     public boolean markConfirmSentIfUnchanged(long id, Instant expectedLastConfirmAt) {
-        return repository.markConfirmSentIfUnchanged(id, expectedLastConfirmAt, Instant.now()) == 1;
+        return markConfirmSentIfUnchanged(id, expectedLastConfirmAt, null);
+    }
+
+    @Transactional
+    public boolean markConfirmSentIfUnchanged(long id, Instant expectedLastConfirmAt, String token) {
+        return repository.markConfirmSentIfUnchanged(id, expectedLastConfirmAt, Instant.now(), token) == 1;
     }
 
     /** Archives a subscription only if its same active confirmation is still overdue. */
@@ -226,8 +246,17 @@ public class SubscriptionService {
 
     @Transactional
     public ChatSubscription confirmReceived(long id) {
+        return confirmReceived(id, null);
+    }
+
+    @Transactional
+    public ChatSubscription confirmReceived(long id, String token) {
         return mutate(id, s -> {
             requireActive(s);
+            if (s.getConfirmSentAt() == null || !java.util.Objects.equals(s.getConfirmToken(), token)) {
+                throw new NoSuchElementException("Confirmation is no longer pending");
+            }
+            s.setConfirmToken(null);
             s.setLastConfirmAt(Instant.now());
             s.setConfirmSentAt(null);
         });
