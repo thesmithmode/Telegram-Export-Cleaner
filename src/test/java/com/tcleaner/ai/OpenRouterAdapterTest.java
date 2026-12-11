@@ -22,6 +22,41 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class OpenRouterAdapterTest {
     private static final String KEY = "sk-or-v1-synthetic_openrouter_key_0123456789";
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "openrouter_free_tier_per_day", "openrouter_in_flight_budget", "openrouter_key_limit"
+    })
+    void knownQuotaSourcesRetainOnlyTheStableIdentifier(String source) {
+        var adapter = new OpenRouterAdapter(new ObjectMapper(), request -> reply(429, """
+                {"error":{"metadata":{"limit_source":"%s","raw":"PRIVATE_DETAIL"}}}
+                """.formatted(source)));
+        assertThatThrownBy(() -> adapter.verify(KEY.getBytes(StandardCharsets.US_ASCII)))
+                .isInstanceOfSatisfying(AiProviders.Failure.class, failure -> {
+                    assertThat(failure.error()).isEqualTo(AiProviders.Error.QUOTA);
+                    assertThat(failure.diagnosticCode()).isEqualTo(source);
+                    assertThat(failure.getMessage()).doesNotContain("PRIVATE_DETAIL", KEY);
+                });
+    }
+
+    @Test
+    void optionalCatalogFieldsCanBeNullButUnknownPricesAreNeverZero() {
+        var adapter = new OpenRouterAdapter(new ObjectMapper(), request -> request.uri().getPath().endsWith("/key")
+                ? reply(200, "{\"data\":{}}") : reply(200, """
+                {"data":[
+                 {"id":"vendor/unknown","context_length":4096,"expiration_date":" ","endpoints":null,
+                  "architecture":{"input_modalities":null,"output_modalities":null},
+                  "pricing":{"prompt":null,"completion":" "}},
+                 {"id":"vendor/future","context_length":4096,"expiration_date":"2999-01-01T00:00:00Z"},
+                 {"id":"vendor/expired","context_length":4096,"expiration_date":"not a date"}
+                ]}
+                """));
+        var models = adapter.listTextModels(KEY.getBytes(StandardCharsets.US_ASCII));
+        assertThat(models).extracting(AiProviders.Model::id)
+                .containsExactly("openrouter/free", "vendor/future", "vendor/unknown");
+        assertThat(models.getLast().inputPrice()).isNull();
+        assertThat(models.getLast().outputPrice()).isNull();
+    }
+
     @Test
     void neverAdvertisesPerRequestOrReasoningChargesAsFree() {
         for (String field : List.of("request", "internal_reasoning")) {

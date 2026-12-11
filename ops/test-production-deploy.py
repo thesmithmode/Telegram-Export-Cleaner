@@ -131,6 +131,21 @@ echo ok
                 self.assertIn("removed-worker", result.stdout)
                 self.assertEqual(result.stdout.count("restored-checkpoint"), 1, result.stdout)
 
+    def test_candidate_secrets_are_private_even_if_ssh_deploy_never_starts(self):
+        workflow = (LIBRARY.parent.parent / ".github/workflows/build.yml").read_text()
+        before_copy = workflow.split("      - name: Copy deployment files to server", 1)[0]
+        self.assertIn('mkdir -m 700 -- "$candidate"', before_copy)
+        self.assertIn('.deploy-${{ github.run_id }}-${{ github.run_attempt }}', before_copy)
+        self.assertIn('umask 077', before_copy)
+
+    def test_java_migration_has_at_least_the_compose_grace_period(self):
+        import re
+        workflow = (LIBRARY.parent.parent / ".github/workflows/build.yml").read_text()
+        readiness = workflow.split('            HEALTH_OK=""', 1)[1].split('if [ -z "$HEALTH_OK"', 1)[0]
+        tries = int(re.search(r'seq 1 (\d+)', readiness)[1])
+        delay = int(re.search(r'sleep (\d+)', readiness)[1])
+        self.assertGreaterEqual((tries - 1) * delay, 150)
+
     def test_only_current_main_can_publish_latest_and_deploy(self):
         workflow = (LIBRARY.parent.parent / ".github/workflows/build.yml").read_text()
         build, deploy = workflow.split("\n  deploy:", 1)
