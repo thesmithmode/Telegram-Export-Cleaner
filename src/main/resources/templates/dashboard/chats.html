@@ -13,6 +13,7 @@
     </div>
 
     <div th:replace="~{dashboard/fragments/period-filter :: period-filter}"></div>
+    <p class="tec-caption" th:text="#{stats.processed}"></p>
 
     <div th:replace="~{dashboard/fragments/chart-block :: chart(
             id='chart-top-chats', title=#{chats.chart.topChats}, height=320)}"></div>

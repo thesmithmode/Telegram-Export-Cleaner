@@ -12,7 +12,10 @@ import java.util.regex.Pattern;
 public final class BotInputParser {
 
     private static final Pattern TME_LINK_PATTERN =
-            Pattern.compile("https?://t\\.me/([a-zA-Z][a-zA-Z0-9_]{3,})(?:/(\\d{1,10}))?");
+            Pattern.compile("https?://t\\.me/([^\\s?#<>]+)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern PUBLIC_PATH =
+            Pattern.compile("([a-zA-Z][a-zA-Z0-9_]{3,})(?:/([^/]+)(?:/([^/]+))?)?/?");
+    private static final Pattern TRAILING_PUNCTUATION = Pattern.compile("[.,!;:…)\\]}>]+$");
 
     private static final Pattern USERNAME_PATTERN =
             Pattern.compile("^@([a-zA-Z][a-zA-Z0-9_]{3,})$");
@@ -31,7 +34,7 @@ public final class BotInputParser {
         if (input == null) {
             return null;
         }
-        return parseTmeLink(input)[0];
+        return parseTarget(input).username();
     }
 
     /**
@@ -41,7 +44,7 @@ public final class BotInputParser {
         if (input == null) {
             return null;
         }
-        return parseTopicId(parseTmeLink(input)[1]);
+        return parseTarget(input).topicId();
     }
 
     /**
@@ -65,7 +68,7 @@ public final class BotInputParser {
     }
 
     private static Integer parseTopicId(String raw) {
-        if (raw == null) {
+        if (raw == null || raw.length() > 10 || !raw.matches("[0-9]+")) {
             return null;
         }
         try {
@@ -76,16 +79,23 @@ public final class BotInputParser {
         }
     }
 
-    /** Один проход regex: [username, rawTopicId]. */
-    private static String[] parseTmeLink(String input) {
-        Matcher matcher = TME_LINK_PATTERN.matcher(input);
-        if (matcher.find()) {
-            return new String[]{matcher.group(1), matcher.group(2)};
+    record Target(String username, Integer topicId, boolean valid) {}
+
+    /** A malformed topic is not a request for the entire channel. */
+    static Target parseTarget(String input) {
+        Matcher link = TME_LINK_PATTERN.matcher(input);
+        if (link.find()) {
+            String path = TRAILING_PUNCTUATION.matcher(link.group(1)).replaceFirst("");
+            Matcher parts = PUBLIC_PATH.matcher(path);
+            if (!parts.matches() || "joinchat".equalsIgnoreCase(parts.group(1))) {
+                return new Target(null, null, false);
+            }
+            Integer topic = parseTopicId(parts.group(2));
+            boolean valid = (parts.group(2) == null || topic != null)
+                    && (parts.group(3) == null || parseTopicId(parts.group(3)) != null);
+            return new Target(parts.group(1), topic, valid);
         }
-        Matcher usernameMatcher = USERNAME_PATTERN.matcher(input);
-        if (usernameMatcher.matches()) {
-            return new String[]{usernameMatcher.group(1), null};
-        }
-        return new String[]{null, null};
+        Matcher handle = USERNAME_PATTERN.matcher(input);
+        return handle.matches() ? new Target(handle.group(1), null, true) : new Target(null, null, false);
     }
 }

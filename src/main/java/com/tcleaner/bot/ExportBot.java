@@ -70,7 +70,7 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
     private static final int MAX_PENDING_CANCEL_DECISIONS = 256;
     // Each deferred cancel behind an ordinary update has a distinct FIFO predecessor.
     private static final int MAX_PENDING_CANCEL_CONTINUATIONS = MAX_PENDING_UPDATES + MAX_PENDING_CANCEL_DECISIONS;
-    private static final Pattern CANCEL_COMMAND = Pattern.compile("^/cancel(?:@([a-zA-Z0-9_]+))?(?:\\s|$)");
+    private static final Pattern COMMAND = Pattern.compile("^(/\\w+)(?:@(\\S+))?(?=\\s|$)");
 
     private static final class PendingUpdates {
         CompletableFuture<Void> tail = CompletableFuture.completedFuture(null);
@@ -364,12 +364,12 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
         if (!update.hasMessage() || !update.getMessage().hasText()) {
             return false;
         }
-        var command = CANCEL_COMMAND.matcher(update.getMessage().getText().strip());
-        if (!command.find()) {
-            return false;
-        }
-        String addressedTo = command.group(1);
-        return addressedTo == null || addressedTo.equalsIgnoreCase(botUsername);
+        var command = COMMAND.matcher(update.getMessage().getText().strip());
+        return command.find() && "/cancel".equals(command.group(1)) && addressedToUs(command.group(2));
+    }
+
+    private boolean addressedToUs(String recipient) {
+        return recipient == null || recipient.equalsIgnoreCase(botUsername);
     }
 
     private static boolean isOwnersPrivateChat(Message message, long owner) {
@@ -547,6 +547,18 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
 
         if (message.getFrom() == null) {
             return;
+        }
+        // Route only the addressed command. Strip the recipient once for every dialog,
+        // keeping arguments (including @handles inside them) untouched.
+        if (message.hasText()) {
+            String input = message.getText().strip();
+            var command = COMMAND.matcher(input);
+            if (command.find() && command.group(2) != null) {
+                if (!addressedToUs(command.group(2))) {
+                    return;
+                }
+                message.setText(command.group(1) + input.substring(command.end()));
+            }
         }
         if (aiFlow != null && aiFlow.message(message, admission)) {
             return;

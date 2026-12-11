@@ -16,3 +16,9 @@ ALTER TABLE chat_subscriptions ADD COLUMN dispatch_preserve_links BOOLEAN NOT NU
 ALTER TABLE chat_subscriptions ADD COLUMN confirm_token TEXT;
 
 --rollback ALTER TABLE chat_subscriptions DROP COLUMN confirm_token;
+
+--changeset app:subscription-dispatch-from-at
+-- NULL pending windows predate inclusive boundary tracking. Reconstruct them from the saved period.
+ALTER TABLE chat_subscriptions ADD COLUMN dispatch_from_at TEXT;
+
+--rollback ALTER TABLE chat_subscriptions DROP COLUMN dispatch_from_at;

@@ -379,7 +379,12 @@ public class BotMessenger {
     }
 
     public void editMessage(long chatId, int messageId, String text, InlineKeyboardMarkup keyboard) {
-        tryEditMessage(chatId, messageId, text, keyboard);
+        // Navigation may have rotated the prompt token before this edit. If the
+        // old card cannot be changed, the new buttons must still be reachable.
+        if (!tryEditMessage(chatId, messageId, text, keyboard)
+                && keyboard != null && !keyboard.getKeyboard().isEmpty()) {
+            sendWithKeyboard(chatId, text, keyboard);
+        }
     }
 
     public boolean tryEditMessage(long chatId, int messageId, String text,
