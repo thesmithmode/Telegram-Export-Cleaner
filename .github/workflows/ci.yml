@@ -248,7 +248,18 @@ jobs:
           cache: 'maven'
 
       - name: Build JAR (skip tests)
-        run: mvn package -DskipTests -q
+        run: |
+          # Retry only artifact downloads rejected by Maven Central. A genuine
+          # compiler or packaging failure must fail the smoke immediately.
+          set -o pipefail
+          for delay in 0 15 45; do
+            sleep "$delay"
+            if mvn package -DskipTests -q 2>&1 | tee "$RUNNER_TEMP/package.log"; then
+              exit 0
+            fi
+            grep -Eq 'Could not transfer artifact .*status code: (429|502|503|504)' "$RUNNER_TEMP/package.log" || exit 1
+          done
+          exit 1
 
       - name: Generate smoke API key
         run: echo "JAVA_API_KEY=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
@@ -279,6 +290,7 @@ jobs:
           echo $! > /tmp/smoke-app.pid
 
       - name: Wait for /api/health
+        id: ready
         run: |
           echo "Waiting for app to start (max 60s)..."
           for i in $(seq 1 20); do
@@ -341,7 +353,7 @@ jobs:
           [ "$FAIL" = "0" ] || exit 1
 
       - name: Check HTTP conversion framing and malformed multipart recovery
-        if: success() || failure()
+        if: "!cancelled() && steps.ready.outcome == 'success'"
         run: python3 ops/check-conversion-http.py
 
       - name: Stop JAR
