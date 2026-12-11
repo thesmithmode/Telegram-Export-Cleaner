@@ -27,69 +27,99 @@ STAMP="$(date -u +%Y%m%dT%H%M%S.%NZ)-$$"
 LOCKFILE="${BACKUP_LOCKFILE:-/var/run/telegram-cleaner-backup.lock}"
 KEEP="${BACKUP_KEEP:-3}"
 
+# Bash arithmetic interprets expressions and leading zeros. Require a positive
+# decimal integer and reject overflow before writing or deleting anything.
+if [[ ! $KEEP =~ ^0*([1-9][0-9]*)$ ]]; then
+    echo "FATAL: BACKUP_KEEP must be a positive decimal integer" >&2
+    exit 1
+fi
+
+KEEP=${BASH_REMATCH[1]}
+if (( ${#KEEP} > 19 )) || { (( ${#KEEP} == 19 )) && [[ "$KEEP" > 9223372036854775807 ]]; }; then
+    echo "FATAL: BACKUP_KEEP exceeds the signed integer range" >&2
+    exit 1
+fi
+
 mkdir -p "$BACKUPS" || { echo "[$(date -u +%FT%TZ)] FATAL: mkdir $BACKUPS failed" >&2; exit 1; }
 chmod 700 "$BACKUPS" || { echo "[$(date -u +%FT%TZ)] FATAL: chmod 700 $BACKUPS failed" >&2; exit 1; }
 
-exec 9> "$LOCKFILE"
-if ! flock -n 9; then
-    echo "[$(date -u +%FT%TZ)] WARN: another backup is running, cannot acquire lock" >&2
+# The deploy shell may have passed us an unrelated fd 9.
+if ! exec 9> "$LOCKFILE" || ! flock -n 9; then
+    echo "[$(date -u +%FT%TZ)] ERROR: cannot open or acquire backup lock $LOCKFILE" >&2
     exit 1
 fi
 
 had_error=0
 
-backup_db() {
+backup_db() (
     local src="$1" name="$2"
     if [[ ! -f "$src" ]]; then
         echo "[$(date -u +%FT%TZ)] WARN: $src not found, skipping $name"
         return 0
     fi
-    local tmp="$BACKUPS/${name}-${STAMP}.db.tmp"
+    if [[ ! -s "$src" ]]; then
+        echo "ERROR: empty SQLite source $src" >&2
+        return 1
+    fi
+    src=$(realpath -- "$src") || return 1
+    work=$(mktemp -d "$BACKUPS/.${name}.XXXXXXXX") || return 1
+    trap 'rm -rf -- "$work"' EXIT
+    local tmp="$work/snapshot.db" archive="$work/snapshot.db.gz"
     local out="$BACKUPS/${name}-${STAMP}.db.gz"
     local start=$SECONDS
 
-    if ! sqlite3 "$src" ".backup '$tmp'"; then
+    # A fixed target avoids interpolating filesystem paths into SQLite commands.
+    if ! (cd "$work" && sqlite3 "$src" ".backup 'snapshot.db'") || [[ ! -s "$tmp" ]]; then
         echo "[$(date -u +%FT%TZ)] ERROR: SQLite backup failed for $name" >&2
-        rm -f -- "$tmp"
         return 1
     fi
-    chmod 600 "$tmp" || { echo "[$(date -u +%FT%TZ)] ERROR: chmod 600 failed for $name tmp backup" >&2; rm -f "$tmp"; return 1; }
+    chmod 600 "$tmp" || { echo "[$(date -u +%FT%TZ)] ERROR: chmod 600 failed for $name tmp backup" >&2; return 1; }
 
     # Integrity check before compressing — catch corruption early.
     # PRAGMA integrity_check returns "ok" or one error per line.
     local integrity
     if ! integrity=$(sqlite3 "$tmp" "PRAGMA integrity_check;" 2>&1) || [[ "$integrity" != "ok" ]]; then
         echo "[$(date -u +%FT%TZ)] ERROR: integrity check failed for $name: $integrity" >&2
-        rm -f "$tmp"
         return 1
     fi
 
-    gzip -f "$tmp" || { echo "[$(date -u +%FT%TZ)] ERROR: gzip failed for $name" >&2; rm -f "$tmp"; return 1; }
-    mv "${tmp}.gz" "$out" || { echo "[$(date -u +%FT%TZ)] ERROR: mv failed for $name" >&2; return 1; }
-    chmod 600 "$out" || { echo "[$(date -u +%FT%TZ)] ERROR: chmod 600 failed for $name backup" >&2; rm -f "$out"; return 1; }
+    # Compare the complete decompressed stream with the checked snapshot before
+    # publishing it. A valid gzip stream alone might contain the wrong data.
+    if ! gzip -c -- "$tmp" > "$archive" || ! gzip -dc -- "$archive" | cmp -s -- "$tmp" -; then
+        echo "ERROR: compression or archive verification failed for $name" >&2
+        return 1
+    fi
+    if ! chmod 600 "$archive" || ! mv -T -- "$archive" "$out"; then
+        echo "ERROR: cannot publish $out" >&2
+        return 1
+    fi
 
     local elapsed=$((SECONDS - start))
     local size
     size=$(du -h "$out" | cut -f1)
     echo "[$(date -u +%FT%TZ)] OK: $name -> $out ($size, ${elapsed}s)"
 
-    # NULL-safe rotation: ls/parsing рушится на пробелах/newline в имени.
-    # find -printf '%T@ %p\0' разделяет nul-байтом, sort/cut/head операют над
-    # этим разделителем; имена остаются нетронутыми.
-    local total
-    total=$(find "$BACKUPS" -maxdepth 1 -type f -name "${name}-*.db.gz" -printf '.' | wc -c)
-    if [[ "$total" -gt "$KEEP" ]]; then
-        local to_delete=$((total - KEEP))
-        find "$BACKUPS" -maxdepth 1 -type f -name "${name}-*.db.gz" -printf '%T@\t%p\0' \
-            | sort -z -n \
-            | head -z -n "$to_delete" \
-            | cut -z -f2 \
-            | while IFS= read -r -d '' old; do
-                rm -f -- "$old"
-                echo "[$(date -u +%FT%TZ)] rotated out: $old"
-            done
+    # Finish listing before deleting anything. Always retain this checkpoint,
+    # even if older archives have future mtimes after a clock correction.
+    if ! find "$BACKUPS" -maxdepth 1 -type f -name "${name}-*.db.gz" \
+            ! -name "${out##*/}" -printf '%T@\t%p\0' | LC_ALL=C sort -z -nr > "$work/rotation"; then
+        echo "ERROR: cannot list backups for $name" >&2
+        return 1
     fi
-}
+    local retained=1 entry old
+    while IFS= read -r -d '' entry; do
+        if (( retained < KEEP )); then
+            ((retained+=1))
+            continue
+        fi
+        old=${entry#*$'\t'}
+        if ! rm -f -- "$old"; then
+            echo "ERROR: cannot rotate $old" >&2
+            return 1
+        fi
+        echo "[$(date -u +%FT%TZ)] rotated out: $old"
+    done < "$work/rotation"
+)
 
 backup_db "$BASE/cache/messages.db"      "messages" || had_error=1
 backup_db "$BASE/dashboard/dashboard.db" "dashboard" || had_error=1
