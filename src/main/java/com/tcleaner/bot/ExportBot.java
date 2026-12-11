@@ -339,7 +339,7 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
     private void finishCancellation(long owner, CancelDecision decision) {
         boolean cleared = aiFlow != null && aiFlow.clearCancelledFlow(owner);
         if (decision.export() != null && decision.export().result().accepted()) {
-            commandHandler.resetCancelledSession(owner);
+            commandHandler.resetSession(owner);
         }
         if (decision.analysis() == null) {
             cancelNotices.execute(() -> notifyCancellation(owner, decision, cleared));
@@ -511,6 +511,9 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
             }
             publishBotUserSeen(callback.getFrom());
             if (subscriptionCommands != null && subscriptionCommands.handleCallback(callback)) {
+                if (BotSubscriptionCommands.OPEN.equals(callback.getData())) {
+                    commandHandler.resetSession(callback.getFrom().getId());
+                }
                 return;
             }
             if (aiFlow == null || !aiFlow.callback(callback, (Message) callback.getMessage(), admission)) {
@@ -537,6 +540,7 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
             return;
         }
         if (subscriptionCommands != null && subscriptionCommands.handle(message)) {
+            commandHandler.resetSession(message.getFrom().getId());
             return;
         }
         if (message.hasText()) {

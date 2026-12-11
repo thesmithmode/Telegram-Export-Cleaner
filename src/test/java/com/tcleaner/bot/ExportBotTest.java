@@ -64,6 +64,7 @@ class ExportBotTest {
     private BotI18n i18n;
     private SimpleMeterRegistry meterRegistry;
     private ExportBot bot;
+    private BotSessionRegistry sessionRegistry;
 
     @BeforeEach
     void setUp() {
@@ -96,6 +97,8 @@ class ExportBotTest {
         when(jobProducerMock.isLikelyCached(any())).thenReturn(false);
         when(jobProducerMock.getQueueLength()).thenReturn(0L);
         when(jobProducerMock.hasActiveProcessingJob()).thenReturn(false);
+        when(messengerMock.tryEditMessageWithOutcome(anyLong(), anyInt(), anyString(), any()))
+                .thenReturn(BotMessenger.EditOutcome.UPDATED);
         when(messengerMock.sendWithKeyboardGetId(anyLong(), anyString(), any())).thenReturn(42);
         when(messengerMock.sendGetId(anyLong(), anyString())).thenReturn(43);
         when(messengerMock.getChatInfo(anyString())).thenAnswer(invocation -> {
@@ -399,9 +402,11 @@ class ExportBotTest {
             bot.consume(List.of(createCallbackUpdate(123L, ExportBot.CB_EXPORT_ALL)));
             assertThat(held.await(5, TimeUnit.SECONDS)).isTrue();
             bot.consume(List.of(createTextMessageUpdate(123L, "/cancel@fixture_bot"),
-                    createTextMessageUpdate(123L, "@after_cancel"),
-                    createCallbackUpdate(123L, ExportBot.CB_EXPORT_ALL)));
+                    createTextMessageUpdate(123L, "@after_cancel")));
             release.countDown();
+            // The new callback can only be issued after Telegram receives the new card.
+            verify(messengerMock, timeout(3000)).sendWithKeyboard(eq(123L), contains("@after_cancel"), any());
+            bot.consume(List.of(createCallbackUpdate(123L, ExportBot.CB_EXPORT_ALL)));
 
             verify(jobProducerMock, timeout(3000)).enqueue(eq(123L), eq(123L), eq("after_cancel"),
                     isNull(), isNull(), isNull(), anyString());
@@ -422,8 +427,8 @@ class ExportBotTest {
         doAnswer(call -> {
             sending.countDown();
             assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
-            return null;
-        }).when(messengerMock).editMessage(eq(123L), eq(777), anyString(), any());
+            return BotMessenger.EditOutcome.UPDATED;
+        }).when(messengerMock).tryEditMessageWithOutcome(eq(123L), eq(777), anyString(), any());
         when(jobProducerMock.currentExportReservation(123L)).thenReturn("export_test_id");
         when(jobProducerMock.requestCancelIfCurrent(123L, "export_test_id")).thenReturn(
                 new ExportJobProducer.CancelRequestResult(ExportJobProducer.CancelStatus.REQUESTED, false));
@@ -544,7 +549,7 @@ class ExportBotTest {
 
     private ExportBot buildBot(String miniAppUrl) {
         BotKeyboards keyboards = new BotKeyboards(i18n);
-        BotSessionRegistry sessionRegistry = new BotSessionRegistry();
+        sessionRegistry = new BotSessionRegistry();
         QueueDisplayBuilder qdBuilder = new QueueDisplayBuilder(i18n);
 
         ExportBotCommandHandler cmdHandler = new ExportBotCommandHandler(
@@ -953,7 +958,7 @@ class ExportBotTest {
 
             verify(jobProducerMock).enqueue(123L, 123L, "my_channel", null, null, null, "❌ Отменить экспорт");
             ArgumentCaptor<InlineKeyboardMarkup> keyboard = ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
-            verify(messengerMock).editMessage(
+            verify(messengerMock).tryEditMessageWithOutcome(
                     eq(123L), anyInt(), contains("Задача принята"), keyboard.capture());
             assertThat(keyboard.getValue().getKeyboard().get(0).get(0).getCallbackData())
                     .isEqualTo(ExportBot.CB_CANCEL_EXPORT + ":export_test_id");
@@ -965,7 +970,7 @@ class ExportBotTest {
             bot.consume(createTextMessageUpdate(123L, "@crypto_hd"));
             bot.consume(createCallbackUpdate(123L, ExportBot.CB_EXPORT_ALL));
 
-            verify(messengerMock).editMessage(
+            verify(messengerMock).tryEditMessageWithOutcome(
                     eq(123L), anyInt(), contains("@crypto_hd"), any(InlineKeyboardMarkup.class));
         }
 
@@ -1042,8 +1047,8 @@ class ExportBotTest {
 
             verify(jobProducerMock).requestCancelIfCurrent(123L, "export_old_id");
             verify(jobProducerMock, never()).cancelExport(anyLong());
-            verify(messengerMock).editMessageWithoutKeyboard(
-                    eq(123L), anyInt(), contains("активн"));
+            verify(messengerMock).send(eq(123L), contains("активн"));
+            verify(messengerMock, never()).editMessageWithoutKeyboard(eq(123L), anyInt(), anyString());
         }
 
         @Test
@@ -1115,7 +1120,7 @@ class ExportBotTest {
             bot.consume(createCallbackUpdate(123L, ExportBot.CB_DATE_RANGE));
             bot.consume(createTextMessageUpdate(123L, "2024-01-01"));
 
-            verify(messengerMock, atLeastOnce()).send(eq(123L), contains("Неверный формат"));
+            verify(messengerMock, atLeastOnce()).send(123L, i18n.msg(BotLanguage.RU, "bot.error.invalid_date_format"));
         }
 
         @Test
@@ -1126,7 +1131,7 @@ class ExportBotTest {
             bot.consume(createTextMessageUpdate(123L, "01.01.2024"));
             bot.consume(createTextMessageUpdate(123L, "31-12-2024"));
 
-            verify(messengerMock, atLeastOnce()).send(eq(123L), contains("Неверный формат"));
+            verify(messengerMock, atLeastOnce()).send(123L, i18n.msg(BotLanguage.RU, "bot.error.invalid_date_format"));
         }
     }
 
@@ -1604,7 +1609,7 @@ class ExportBotTest {
         CallbackQuery cb = new CallbackQuery();
         cb.setId("cb_" + data);
         cb.setFrom(user);
-        cb.setData(data);
+        cb.setData(BotKeyboards.isRangeAction(data) ? sessionRegistry.get(userId).bind(data) : data);
         cb.setMessage(callbackMessage);
 
         update.setCallbackQuery(cb);

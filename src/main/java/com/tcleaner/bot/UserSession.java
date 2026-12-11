@@ -1,6 +1,7 @@
 package com.tcleaner.bot;
 
 import java.time.Instant;
+import java.util.UUID;
 
 public class UserSession {
 
@@ -9,6 +10,13 @@ public class UserSession {
         AWAITING_DATE_CHOICE,
         AWAITING_FROM_DATE,
         AWAITING_TO_DATE
+    }
+
+    // A new token for each prompt also invalidates old cards after Back or a restart.
+    private String promptToken = UUID.randomUUID().toString();
+
+    synchronized String bind(String action) {
+        return action + ":" + promptToken;
     }
 
     private State state = State.IDLE;
@@ -24,6 +32,7 @@ public class UserSession {
     }
 
     public synchronized void setState(State state) {
+        promptToken = UUID.randomUUID().toString();
         this.state = state;
         touch();
     }
@@ -82,7 +91,7 @@ public class UserSession {
     }
 
     public synchronized void reset() {
-        this.state = State.IDLE;
+        setState(State.IDLE);
         this.chatId = null;
         this.chatDisplay = null;
         this.topicId = null;

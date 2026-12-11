@@ -113,6 +113,38 @@ class ExportBotCallbackHandlerTest {
     }
 
     @Test
+    void returningToSameStepDoesNotReviveOldOrUnscopedButtons() {
+        var keyboard = chooseTarget("@channel_a");
+        var rows = keyboard.getKeyboard();
+        String export = rows.getFirst().getFirst().getCallbackData();
+        var session = sessionRegistry.get(42L);
+        handler.handleCallbackSafe(makeCallback(42L, ExportBot.CB_DATE_RANGE));
+        handler.handleCallbackSafe(makeCallback(42L, ExportBot.CB_BACK_TO_DATE_CHOICE));
+        for (String action : List.of(export, ExportBot.CB_EXPORT_ALL, ExportBot.CB_BACK_TO_MAIN)) {
+            var callback = makeCallback(42L, action);
+            callback.setData(action);
+            handler.handleCallbackSafe(callback);
+        }
+        verify(messengerMock, org.mockito.Mockito.times(3)).send(eq(42L), contains("истекла"));
+        verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString());
+        assertEquals(UserSession.State.AWAITING_DATE_CHOICE, session.getState());
+        assertEquals("channel_a", session.getChatId());
+    }
+
+    @Test
+    void transientQueueEditFailureWithNoReplacementFinalizesTheMissingReference() {
+        var keyboard = chooseTarget("@channel_a");
+        when(jobProducerMock.enqueue(eq(42L), eq(42L), eq("channel_a"), isNull(), isNull(), isNull(), anyString()))
+                .thenReturn("export_card");
+        when(messengerMock.tryEditMessageWithOutcome(eq(42L), eq(10), anyString(), any()))
+                .thenReturn(BotMessenger.EditOutcome.RETRYABLE_FAILURE);
+        handler.handleCallbackSafe(makeCallback(42L, keyboard.getKeyboard().getFirst().getFirst().getCallbackData()));
+        verify(messengerMock).sendWithKeyboardGetId(eq(42L), contains("export_card"), any());
+        verify(jobProducerMock).markQueueMessageRefFinal("export_card", true);
+        verify(jobProducerMock, never()).storeQueueMsgId(anyString(), anyLong(), anyInt());
+    }
+
+    @Test
     void commandCancellationRefusalLeavesCompletedCardIntact() {
         when(jobProducerMock.getQueueMessageRef("export_done"))
                 .thenReturn(new ExportJobProducer.QueueMessageRef(42L, 10));
@@ -310,7 +342,7 @@ class ExportBotCallbackHandlerTest {
         CallbackQuery cb = new CallbackQuery();
         cb.setId("cb_id");
         cb.setFrom(user);
-        cb.setData(data);
+        cb.setData(data != null && BotKeyboards.isRangeAction(data) ? sessionRegistry.get(userId).bind(data) : data);
         cb.setMessage(msg);
         return cb;
     }
@@ -512,7 +544,8 @@ class ExportBotCallbackHandlerTest {
 
             verify(jobProducerMock).requestCancelIfCurrent(10L, "export_old");
             verify(jobProducerMock, never()).cancelExport(anyLong());
-            verify(messengerMock).editMessageWithoutKeyboard(eq(10L), anyInt(), contains("активн"));
+            verify(messengerMock).send(eq(10L), contains("активн"));
+            verify(messengerMock, never()).editMessageWithoutKeyboard(eq(10L), anyInt(), anyString());
         }
 
         @Test
@@ -524,8 +557,8 @@ class ExportBotCallbackHandlerTest {
 
             handler.handleCallbackSafe(makeCallback(12L, ExportBot.CB_CANCEL_EXPORT + ":export_sending"));
 
-            verify(messengerMock).editMessageWithoutKeyboard(
-                    eq(12L), anyInt(), contains("результата уже началась"));
+            verify(messengerMock).send(eq(12L), contains("результата уже началась"));
+            verify(messengerMock, never()).editMessageWithoutKeyboard(eq(12L), anyInt(), anyString());
             verify(jobProducerMock, never()).completeCancelRequest(anyLong(), anyString(), any(), anyBoolean());
         }
 
@@ -792,14 +825,16 @@ class ExportBotCallbackHandlerTest {
             handler.handleCallbackSafe(makeCallback(60L, ExportBot.CB_CANCEL_EXPORT + ":"));
             verify(jobProducerMock, never()).cancelExport(anyLong());
             verify(jobProducerMock, never()).cancelExportIfCurrent(anyLong(), anyString());
-            verify(messengerMock).editMessageWithoutKeyboard(eq(60L), anyInt(), contains("активн"));
+            verify(messengerMock).send(eq(60L), contains("активн"));
+            verify(messengerMock, never()).editMessageWithoutKeyboard(eq(60L), anyInt(), anyString());
 
             when(jobProducerMock.requestCancelIfCurrent(61L, "export_x"))
                     .thenReturn(new ExportJobProducer.CancelRequestResult(
                             ExportJobProducer.CancelStatus.NOT_ACTIVE, false));
             handler.handleCallbackSafe(makeCallback(61L, ExportBot.CB_CANCEL_EXPORT + ":export_x"));
             verify(jobProducerMock, never()).cancelExport(eq(61L));
-            verify(messengerMock).editMessageWithoutKeyboard(eq(61L), anyInt(), contains("активн"));
+            verify(messengerMock).send(eq(61L), contains("активн"));
+            verify(messengerMock, never()).editMessageWithoutKeyboard(eq(61L), anyInt(), anyString());
         }
 
         @Test
