@@ -621,4 +621,27 @@ class SubscriptionControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.length()").value(0));
     }
+
+    @Test
+    void adminCanRequestPageBeyondTheOriginalFiveHundredRows() throws Exception {
+        when(subscriptionService.listAll(any(Pageable.class))).thenAnswer(invocation -> {
+            Pageable page = invocation.getArgument(0);
+            return new PageImpl<>(List.of(stubSubscription(page.getOffset() == 500 ? 1L : 501L, 2L)), page, 501);
+        });
+        mockMvc.perform(get("/dashboard/api/subscriptions").param("page", "1").param("size", "500")
+                        .with(user(ADMIN)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content[0].id").value(1))
+                .andExpect(jsonPath("$.totalPages").value(2))
+                .andExpect(jsonPath("$.totalElements").value(501))
+                .andExpect(jsonPath("$.number").value(1));
+    }
+
+    @Test
+    void archivedPauseConflictIsRecoverableInTheDashboard() throws Exception {
+        when(subscriptionService.findById(10L)).thenReturn(Optional.of(stubSubscription(10L, 1L)));
+        when(subscriptionService.pause(10L)).thenThrow(new IllegalStateException("archived"));
+        mockMvc.perform(patch("/dashboard/api/subscriptions/10/pause").with(user(ADMIN)).with(csrf()))
+                .andExpect(status().isConflict());
+    }
 }
