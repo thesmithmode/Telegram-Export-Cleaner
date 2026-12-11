@@ -1181,3 +1181,96 @@ async def test_bot_api_shared_redis_slots_use_global_and_chat_keys():
     finally:
         await first.aclose()
         await second.aclose()
+
+
+@pytest.fixture
+async def staged_queue(monkeypatch):
+    import os
+    from uuid import uuid4
+
+    import redis.asyncio as aioredis
+    from queue_consumer import QueueConsumer, settings
+
+    if os.getenv("GITHUB_ACTIONS") != "true":
+        pytest.skip("requires the disposable Redis service in the GitHub Actions E2E job")
+    prefix = "claim-" + uuid4().hex
+    monkeypatch.setattr(settings, "REDIS_QUEUE_NAME", prefix)
+    monkeypatch.setattr(settings, "STATS_STREAM_KEY", prefix + ":stats")
+    redis = aioredis.from_url("redis://localhost:6379/15", decode_responses=True)
+    try:
+        assert await redis.ping()
+        consumer = QueueConsumer()
+        consumer.redis_client = redis
+        job = ExportRequest(task_id=prefix, chat_id=900, user_id=42,
+                            topic_id=15, source="subscription", subscription_id=88)
+        await redis.rpush(consumer.subscription_queue_name, job.model_dump_json())
+        yield consumer, redis, job
+    finally:
+        await redis.aclose()
+
+
+@pytest.mark.parametrize("lost_reply", [True, False])
+async def test_live_worker_recovers_unreturned_claim(staged_queue, lost_reply):
+    from redis.exceptions import ConnectionError
+
+    consumer, redis, job = staged_queue
+    evaluate = redis.eval
+
+    async def lose_claim_reply(*args):
+        assert await evaluate(*args)
+        raise ConnectionError("claim committed but reply lost")
+
+    if lost_reply:
+        with patch.object(redis, "eval", side_effect=lose_claim_reply), \
+                patch.object(consumer, "_reconnect", return_value=True):
+            assert await consumer.get_job() is None
+    else:
+        assert await consumer.get_job() == job
+        with patch.object(redis, "eval", side_effect=ConnectionError("startup recovery unavailable")):
+            assert await consumer.recover_staging_jobs() == 0
+    assert await redis.llen(consumer.staging_subscription_name) == 1
+    assert await consumer.get_job() == job
+    assert await redis.llen(consumer.staging_subscription_name) == 1
+    assert await consumer.get_job() is None
+
+
+async def test_failure_stream_error_is_retryable_and_idempotent(staged_queue):
+    from queue_consumer import settings
+
+    consumer, redis, job = staged_queue
+    assert await consumer.get_job() == job
+    stream = settings.STATS_STREAM_KEY
+    await redis.set(stream, "wrong-type")
+
+    async def fail():
+        return await consumer.mark_job_failed(
+            job.task_id, "failed", job.subscription_id, job.user_id, job=job,
+        )
+
+    assert not await fail()
+    assert not await redis.exists("job:failed:" + job.task_id)
+    assert await redis.llen(consumer.staging_subscription_name) == 1
+    await redis.delete(stream)
+    assert await fail()
+    await fail()
+    assert await redis.llen(consumer.staging_subscription_name) == 0
+    assert await redis.exists("job:failed:" + job.task_id)
+    [(event_id, record)] = await redis.xrange(stream)
+    event = json.loads(record["payload"])
+    assert event["type"] == "export.failed"
+    assert event["chat_id_raw"] == "900"
+    assert event["topic_id"] == 15
+    assert event["source"] == "subscription"
+    assert event["subscription_id"] == 88
+
+
+async def test_subscription_never_blocks_interactive_export(staged_queue):
+    from main import ExportWorker
+
+    consumer, redis, job = staged_queue
+    worker = ExportWorker()
+    worker.control_redis = redis
+    worker.queue_consumer = consumer
+    assert await consumer.get_job() == job
+    assert not await worker._setup_processing(job)
+    assert not await redis.exists("active_export:42")

@@ -687,6 +687,17 @@ class ExportBotTest {
     }
 
     @Test
+    void openingSubscriptionListLeavesTheManualDateWizard() {
+        var commands = mock(BotSubscriptionCommands.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "subscriptionCommands", commands);
+        beginDateRange();
+        when(commands.handleCallback(any())).thenReturn(true);
+        bot.consume(createCallbackUpdate(123L, BotSubscriptionCommands.OPEN));
+        bot.consume(createTextMessageUpdate(123L, "@fresh_channel"));
+        verify(messengerMock).sendWithKeyboard(eq(123L), contains("@fresh_channel"), any());
+    }
+
+    @Test
     void subscriptionButtonsReachTheWizardWithoutConsumingOrdinaryExportLinks() {
         var chats = mock(com.tcleaner.dashboard.service.ingestion.ChatUpserter.class);
         var chat = com.tcleaner.dashboard.domain.Chat.builder().id(71L).build();

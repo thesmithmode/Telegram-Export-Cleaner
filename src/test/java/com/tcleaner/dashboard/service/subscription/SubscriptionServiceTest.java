@@ -143,6 +143,24 @@ class SubscriptionServiceTest {
                 .isInstanceOf(java.util.NoSuchElementException.class);
     }
 
+
+    @Test
+    void archivedSubscriptionCannotBePausedOrConfirmedByStaleActions() {
+        var sub = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "10:00", null);
+        subscriptionService.archive(sub.getId());
+        assertThatThrownBy(() -> subscriptionService.pause(sub.getId())).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> subscriptionService.confirmReceived(sub.getId()))
+                .isInstanceOf(java.util.NoSuchElementException.class);
+    }
+
+    @Test
+    void secondLateFailureNeverRevivesArchive() {
+        var sub = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "10:00", null);
+        subscriptionService.recordFailure(sub.getId());
+        subscriptionService.archive(sub.getId());
+        assertThat(subscriptionService.recordFailure(sub.getId()).getStatus()).isEqualTo(SubscriptionStatus.ARCHIVED);
+    }
+
     // ─── Happy path: pause ─────────────────────────────────────────────────────
 
     @Test

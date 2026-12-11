@@ -21,6 +21,15 @@ class AiProvidersTest {
     private static final String FAKE = "fake_credential_123456789012345678";
 
     @Test
+    void offersDocumentedKimiVariantsWhenPresentInLiveCatalog() {
+        var provider = new AiProviders(new ObjectMapper(), request -> reply(200, """
+                {"data":[{"id":"kimi-k3.1-pro-highspeed"},{"id":"kimi-k2.7-code"}]}
+                """), "", "").get("moonshot");
+        assertThat(provider.listTextModels(bytes(FAKE))).extracting(AiProviders.Model::id)
+                .containsExactly("kimi-k2.7-code", "kimi-k3.1-pro-highspeed");
+    }
+
+    @Test
     void geminiAuthKeysAreRecognizedEvenOutsideTheCredentialFlow() {
         String key = "AQ.synthetic_fixture_1234567890123456789";
         assertThat(AiProviders.recognizableKey(key)).isTrue();
@@ -37,6 +46,42 @@ class AiProvidersTest {
         assertThatThrownBy(() -> adapter.probeRecap(bytes(FAKE), adapter.models().getFirst()))
                 .isInstanceOfSatisfying(AiProviders.Failure.class,
                         failure -> assertThat(failure.error()).isEqualTo(AiProviders.Error.POLICY));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"1001,TIMEOUT","1002,QUOTA","1004,AUTH","1008,QUOTA","2049,AUTH","9999,RESPONSE"})
+    void minimaxBusinessErrorsOverrideAnyPartialText(int status, AiProviders.Error expected) {
+        var adapter = new AiProviders(new ObjectMapper(), request -> reply(200, """
+                {"content":[{"type":"text","text":"partial"}],"base_resp":{"status_code":%d}}
+                """.formatted(status)), "", "").get("minimax");
+        assertThatThrownBy(() -> adapter.probeRecap(bytes(FAKE), adapter.models().getFirst()))
+                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                        failure -> assertThat(failure.error()).isEqualTo(expected));
+    }
+
+    @Test
+    void geminiAndClaudeRespectReportedOutputLimits() {
+        var providers = new AiProviders(new ObjectMapper(), request -> reply(200, """
+                {"models":[{"name":"models/gemini-text","supportedGenerationMethods":["generateContent"],
+                            "inputTokenLimit":9000,"outputTokenLimit":77}],
+                 "data":[{"id":"claude-test","max_input_tokens":9000,"max_tokens":77}]}
+                """), "", "");
+        for (String id : List.of("google", "anthropic")) {
+            var model = providers.get(id).listTextModels(bytes(FAKE)).getFirst();
+            assertThat(model.outputTokens()).isEqualTo(77);
+            assertThat(model.inputBudget()).isEqualTo(8923);
+        }
+    }
+
+    @Test
+    void rejectsScalarsAndIncompleteMessageItems() {
+        assertGenerationError(200, """
+                {"output":[{"type":"message","status":"incomplete","content":[{"type":"output_text","text":"OK"}]}]}
+                """, AiProviders.Error.RESPONSE);
+        assertGenerationError(200, """
+                {"output":[{"content":[{"type":"output_text","text":123}]}]}
+                """, AiProviders.Error.RESPONSE);
+        assertGenerationError(200, "not json", AiProviders.Error.RESPONSE);
     }
 
     @ParameterizedTest
@@ -122,7 +167,7 @@ class AiProvidersTest {
     @CsvSource({
         "openai,/v1/responses,Authorization",
         "anthropic,/v1/messages,x-api-key",
-        "google,/v1beta/models/gemini-2.5-flash:generateContent,x-goog-api-key",
+        "google,/v1beta/models/gemini-3.5-flash-lite:generateContent,x-goog-api-key",
         "zai,/api/paas/v4/chat/completions,Authorization",
         "minimax,/anthropic/v1/messages,x-api-key",
         "moonshot,/v1/chat/completions,Authorization",
@@ -370,7 +415,7 @@ class AiProvidersTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"429,1305,OVERLOAD", "429,1113,QUOTA", "429,1302,QUOTA", "429,1308,QUOTA", "429,1311,QUOTA",
+    @CsvSource({"429,1305,OVERLOAD", "429,1113,QUOTA", "429,1302,QUOTA", "429,1308,QUOTA", "429,1311,POLICY",
             "400,1261,CONTEXT", "400,1211,MODEL", "400,1212,MODEL", "400,9999,RESPONSE"})
     void glmDistinguishesServiceOverloadFromAccountAndRequestErrors(int status, String code,
                                                                      AiProviders.Error expected) {

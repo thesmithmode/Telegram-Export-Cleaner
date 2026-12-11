@@ -113,6 +113,27 @@ class ExportBotCallbackHandlerTest {
     }
 
     @Test
+    void commandCancellationRefusalLeavesCompletedCardIntact() {
+        when(jobProducerMock.getQueueMessageRef("export_done"))
+                .thenReturn(new ExportJobProducer.QueueMessageRef(42L, 10));
+        var rejected = new ExportJobProducer.CancelRequestResult(ExportJobProducer.CancelStatus.TOO_LATE, false);
+        cmdHandler.notifyExportCancellation(42L,
+                new ExportBotCommandHandler.ExportCancellation("export_done", rejected), false);
+        verify(messengerMock, never()).editMessageWithoutKeyboard(eq(42L), eq(10), anyString());
+        verify(messengerMock).sendGetId(eq(42L), contains("результата уже началась"));
+    }
+
+    @Test
+    void settingsCommandLeavesDateModeImmediately() {
+        var session = sessionRegistry.get(42L);
+        session.setChatId("channel_a");
+        session.setState(UserSession.State.AWAITING_FROM_DATE);
+        cmdHandler.handleMessageText(42L, 42L, "/settings", BotWorkAdmission.IMMEDIATE);
+        assertEquals(UserSession.State.IDLE, session.getState());
+        assertNull(session.getChatId());
+    }
+
+    @Test
     void topicIsVisibleInRangeAndAcceptanceCards() {
         var keyboard = chooseTarget("https://t.me/channel_a/371");
         when(jobProducerMock.enqueue(eq(42L), eq(42L), eq("channel_a"), eq(371), isNull(), isNull(), anyString()))

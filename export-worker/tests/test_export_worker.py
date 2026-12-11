@@ -3105,7 +3105,7 @@ class TestPublicChatWorkerBoundary:
         worker.java_client.send_response.assert_awaited_once()
         assert worker.java_client.send_response.await_args.args[0].error_code == "PUBLIC_CHAT_REQUIRED"
         worker.queue_consumer.mark_job_failed.assert_awaited_once_with(
-            job.task_id, worker.java_client.send_response.await_args.args[0].error, 7, 123,
+            job.task_id, worker.java_client.send_response.await_args.args[0].error, 7, 123, job=job,
         )
         worker._cleanup_job.assert_awaited_once_with(job)
 
@@ -3317,3 +3317,27 @@ async def test_recovery_review_retries_unaccepted_notice_without_finalizing_twic
     worker._cleanup_job.assert_awaited_once_with(job)
     assert worker.java_client.notify_user_failure.await_count == 2
     assert state[marker] == "1"
+
+
+@pytest.mark.parametrize("direct", [True, False])
+async def test_crash_during_conversion_leaves_staging_recoverable(direct, monkeypatch):
+    from java_client import JavaBotClient
+
+    worker = ExportWorker()
+    worker.control_redis = AsyncMock()
+    worker.java_client = JavaBotClient()
+    worker._claim_result_send = AsyncMock(return_value=True)
+    worker._covers_history = AsyncMock(return_value=True)
+    worker.heartbeat = AsyncMock()
+    worker.message_cache = MagicMock(enabled=True)
+    worker._last_export_direct_cache_eligible = direct
+    worker._last_export_cache_context = None
+    monkeypatch.setattr("main.settings.WORKER_DIRECT_CACHE_EXPORT", direct)
+    job = ExportRequest(task_id="convert-crash", user_id=42, user_chat_id=42, chat_id=100)
+    method = "_stream_messages_to_cleaned_text" if direct else "_stream_to_temp_json"
+    with patch.object(worker.java_client, method, side_effect=asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError):
+            await worker._send_completed_result(job, 1, [], None)
+    worker._claim_result_send.assert_not_awaited()
+    worker.control_redis.expire.assert_not_awaited()
+    worker.control_redis.set.assert_not_awaited()

@@ -12,7 +12,7 @@ class TestMessageConversionPerformance:
 
     def test_single_message_conversion_speed(self):
         # Create mock message
-        message = Mock()
+        message = Mock(caption_entities=None)
         message.id = 1
         message.date = datetime.now()
         message.text = "Test message"
@@ -40,7 +40,7 @@ class TestMessageConversionPerformance:
     def test_batch_message_conversion_speed(self):
         messages = []
         for i in range(100):
-            msg = Mock()
+            msg = Mock(caption_entities=None)
             msg.id = i
             msg.date = datetime.now()
             msg.text = f"Message {i}"
@@ -71,7 +71,7 @@ class TestMessageConversionPerformance:
     def test_large_batch_conversion(self):
         messages = []
         for i in range(1000):
-            msg = Mock()
+            msg = Mock(caption_entities=None)
             msg.id = i
             msg.date = datetime.now()
             msg.text = f"Message {i}"
@@ -147,7 +147,7 @@ class TestConcurrency:
         # Create mock messages
         messages = []
         for i in range(10):
-            msg = Mock()
+            msg = Mock(caption_entities=None)
             msg.id = i
             msg.date = datetime.now()
             msg.text = f"Message {i}"
@@ -280,7 +280,7 @@ class TestExportRateBenchmark:
         # Simulate exporting 100 messages
         messages = []
         for i in range(100):
-            msg = Mock()
+            msg = Mock(caption_entities=None)
             msg.id = i
             msg.date = datetime.now()
             msg.text = f"Message {i}"
