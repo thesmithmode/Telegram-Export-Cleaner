@@ -25,6 +25,36 @@ import static org.mockito.Mockito.when;
 class BotExportStatusNotifierTest {
 
     @Test
+    void terminalMessageThatExpiredWhileWaitingForTheLockIsNotEdited() {
+        var producer = mock(ExportJobProducer.class);
+        var messenger = mock(BotMessenger.class);
+        runTaskMessageActions(messenger);
+        when(producer.getQueueMessageRef("export_expired"))
+                .thenReturn(new ExportJobProducer.QueueMessageRef(42L, 7)).thenReturn(null);
+        when(producer.isQueueMessageRefFinal("export_expired")).thenReturn(true);
+        var notifier = new BotExportStatusNotifier(producer, messenger, new BotI18n(messageSource()),
+                mock(BotUserUpserter.class));
+        assertDoesNotThrow(() -> notifier.handle(cancelledTask("export_expired")));
+        verify(messenger, never()).tryEditMessageWithoutKeyboardWithOutcome(anyLong(), anyInt(), anyString());
+    }
+
+    @Test
+    void apiAndLegacySubscriptionFailuresNeverWaitForAnInteractiveCard() {
+        var producer = mock(ExportJobProducer.class);
+        var messenger = mock(BotMessenger.class);
+        var notifier = new BotExportStatusNotifier(producer, messenger, new BotI18n(messageSource()),
+                mock(BotUserUpserter.class));
+        var event = StatsEventPayload.builder().type(StatsEventType.EXPORT_FAILED)
+                .taskId("fixture").botUserId(42L).source("api").build();
+        notifier.handle(event);
+        event.setSource(null);
+        event.setSubscriptionId(12L);
+        notifier.handle(event);
+        verify(producer, never()).isQueueMessageRefFinal(anyString());
+        org.mockito.Mockito.verifyNoInteractions(messenger);
+    }
+
+    @Test
     void terminalEditResolvesTheLatestReferenceInsideTheTaskLock() {
         var producer = mock(ExportJobProducer.class);
         var messenger = mock(BotMessenger.class);
@@ -230,7 +260,7 @@ class BotExportStatusNotifierTest {
         assertThrows(IllegalStateException.class, () -> notifier.handle(cancelled));
         assertDoesNotThrow(() -> notifier.handle(cancelled));
 
-        verify(producer, org.mockito.Mockito.times(2)).getQueueMessageRef("export_waiting_for_message");
+        verify(producer, org.mockito.Mockito.times(3)).getQueueMessageRef("export_waiting_for_message");
         verify(producer).isQueueMessageRefFinal("export_waiting_for_message");
         verify(messenger).tryEditMessageWithoutKeyboardWithOutcome(
                 123L, 82, "✅ Экспорт export_waiting_for_message отменён.");
@@ -277,10 +307,12 @@ class BotExportStatusNotifierTest {
         notifier.handle(StatsEventPayload.builder().type(StatsEventType.EXPORT_FAILED)
                 .taskId("export_failed").build());
 
-        verify(producer).getQueueMessageRef("export_failed");
-        verify(messenger).removeInlineKeyboard(123L, 79);
-        verify(messenger, never()).editMessageWithoutKeyboard(anyLong(), anyInt(), anyString());
-        verify(userUpserter, never()).resolveLanguage(anyLong());
+        verify(producer, org.mockito.Mockito.times(2)).getQueueMessageRef("export_failed");
+        verify(messenger).tryEditMessageWithoutKeyboardWithOutcome(123L, 79,
+                new BotI18n(messageSource()).msg(BotLanguage.EN, "bot.task.failed", "export_failed"));
+        verify(userUpserter).resolveLanguage(123L);
+        verify(producer, never()).getQueueMessageRef("export_started");
+        verify(producer, never()).getQueueMessageRef(" ");
     }
 
     @Test
