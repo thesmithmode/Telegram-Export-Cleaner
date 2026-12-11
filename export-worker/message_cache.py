@@ -142,6 +142,19 @@ class MessageCache:
             CREATE INDEX IF NOT EXISTS idx_msg_ts
                 ON messages(chat_id, topic_id, msg_ts, msg_id);
 
+            -- Only identifiers of previously cached rows in the current gap.
+            -- REPLACE fires INSERT even for unchanged messages. A rolled-back
+            -- batch also rolls back the corresponding candidate removals.
+            CREATE TEMP TABLE date_candidates (
+                chat_id INTEGER, topic_id INTEGER, msg_id INTEGER,
+                PRIMARY KEY (chat_id, topic_id, msg_id)
+            ) WITHOUT ROWID;
+            CREATE TEMP TRIGGER date_refresh_seen AFTER INSERT ON main.messages
+            BEGIN
+                DELETE FROM date_candidates WHERE chat_id=NEW.chat_id
+                    AND topic_id=NEW.topic_id AND msg_id=NEW.msg_id;
+            END;
+
             CREATE TABLE IF NOT EXISTS chat_id_ranges (
                 chat_id   INTEGER NOT NULL,
                 topic_id  INTEGER NOT NULL DEFAULT 0,
@@ -200,6 +213,13 @@ class MessageCache:
         await self._migrate_schema_if_needed()
         await self._migrate_canonical_content_if_needed()
         await self._migrate_date_coverage_if_needed()
+        # Pre-upgrade TXT files may already contain an edited or skipped row.
+        # Keep canonical rows and coverage, rebuild derived files on demand.
+        async with self._db.execute(
+            "INSERT OR IGNORE INTO cache_metadata(key, value) VALUES ('artifact_invalidation', '1')"
+        ) as cur:
+            if cur.rowcount:
+                await self._db.execute("DELETE FROM export_artifacts")
         await self._db.commit()
         await self._cleanup_orphan_artifacts()
         # SQLite commit must happen first.  Redis hints are only routing
@@ -565,6 +585,11 @@ class MessageCache:
             )
 
         try:
+            # Even a same-ID edit leaves max_id and count unchanged. Retain
+            # incremental prefixes only for strictly newer batches.
+            obsolete = await self._invalidate_artifacts_from(
+                chat_id_int, topic_id, min(msg.id for msg in messages)
+            )
             # INSERT OR REPLACE: newest import always wins
             store_batch = settings.CACHE_STORE_BATCH_SIZE
             for i in range(0, len(rows), store_batch):
@@ -605,7 +630,7 @@ class MessageCache:
 
             # Единственный commit — атомарно фиксирует ВСЁ или НИЧЕГО
             await self._db.commit()
-        except Exception:
+        except BaseException:
             # При любой ошибке откатываем всё, чтобы не оставлять messages
             # без ranges/meta (это ломало бы 3-path кэш при следующем запросе).
             try:
@@ -620,6 +645,8 @@ class MessageCache:
                 )
             raise
 
+        for path in obsolete:
+            self._unlink_artifact_file(path)
         logger.debug(
             f"Cached {len(messages)} msgs for chat {chat_id_int} (total: {actual_count})"
         )
@@ -741,7 +768,7 @@ class MessageCache:
                         try:
                             yield self._deserialize(row[0])
                         except Exception as exc:
-                            logger.warning(f"Deserialize error (chat {chat_id_int}): {exc}")
+                            raise RuntimeError(f"corrupt cached message in chat {chat_id_int}") from exc
 
     async def get_messages(
         self, chat_id: Union[int, str], low_id: int, high_id: int,
@@ -812,19 +839,17 @@ class MessageCache:
                     updates = []
                     lines = []
                     for msg_id, data, formatted_line, filter_text, format_version in rows:
-                        if format_version != EXPORT_TEXT_FORMAT_VERSION:
+                        # Older workers poisoned failed backfills with a current
+                        # version and NULL text. Validate these rows as well.
+                        if format_version != EXPORT_TEXT_FORMAT_VERSION or formatted_line is None:
                             try:
                                 msg = self._deserialize(data)
-                                formatted_line, filter_text, format_version = build_export_cache_fields(msg)
+                                formatted_line, filter_text, _ = build_export_cache_fields(msg)
                             except Exception as exc:
-                                logger.warning(
-                                    "Deserialize error during export line backfill "
-                                    "(chat %s, msg %s): %s",
-                                    chat_id_int, msg_id, exc,
-                                )
-                                formatted_line = None
-                                filter_text = None
-                                format_version = EXPORT_TEXT_FORMAT_VERSION
+                                raise RuntimeError(
+                                    f"corrupt cached message {msg_id} in chat {chat_id_int}"
+                                ) from exc
+                        if format_version != EXPORT_TEXT_FORMAT_VERSION:
                             updates.append((
                                 formatted_line,
                                 filter_text,
@@ -965,7 +990,7 @@ class MessageCache:
                         try:
                             yield self._deserialize(row[0])
                         except Exception as exc:
-                            logger.warning(f"Deserialize error (chat {chat_id_int}): {exc}")
+                            raise RuntimeError(f"corrupt cached message in chat {chat_id_int}") from exc
 
     async def get_messages_by_date(
         self, chat_id: Union[int, str], from_date: str, to_date: str,
@@ -1016,6 +1041,60 @@ class MessageCache:
         if not cached:
             return [(from_date, to_date)]
         return self._compute_missing_date_ranges(cached, from_date, to_date)
+
+    async def begin_date_refresh(
+        self, chat_id: int, topic_id: int, start: datetime, end: datetime,
+    ) -> None:
+        """Snapshot only pre-existing IDs, before the single worker starts this gap."""
+        if self._db is None:
+            return
+        await self._db.execute("DELETE FROM date_candidates")
+        await self._db.execute(
+            "INSERT INTO date_candidates SELECT chat_id, topic_id, msg_id FROM messages"
+            " WHERE chat_id=? AND topic_id=? AND msg_ts BETWEEN ? AND ?",
+            (int(chat_id), topic_id, int(start.timestamp()), int(end.timestamp())),
+        )
+        await self._db.commit()
+
+    async def finish_date_refresh(self, chat_id: int, topic_id: int) -> None:
+        """Only after normal exhaustion: remaining candidates were absent from Telegram."""
+        if self._db is None:
+            return
+        scope = (int(chat_id), topic_id)
+        async with self._db.execute(
+            "SELECT MIN(msg_id) FROM date_candidates WHERE chat_id=? AND topic_id=?", scope
+        ) as cur:
+            first = (await cur.fetchone())[0]
+        if first is None:
+            return
+        try:
+            obsolete = await self._invalidate_artifacts_from(*scope, first)
+            await self._db.execute(
+                "DELETE FROM messages WHERE chat_id=? AND topic_id=? AND msg_id IN"
+                " (SELECT msg_id FROM date_candidates WHERE chat_id=? AND topic_id=?)",
+                scope + scope,
+            )
+            # Keep checked ID coverage (including proven empty gaps), but
+            # visible ranges must still start and end at an actual message.
+            async with self._db.execute(
+                "SELECT MIN(m.msg_id), MAX(m.msg_id) FROM chat_id_ranges r"
+                " JOIN messages m ON m.chat_id=r.chat_id AND m.topic_id=r.topic_id"
+                " AND m.msg_id BETWEEN r.min_id AND r.max_id"
+                " WHERE r.chat_id=? AND r.topic_id=? GROUP BY r.min_id", scope,
+            ) as cur:
+                visible = await cur.fetchall()
+            await self._db.execute("DELETE FROM chat_id_ranges WHERE chat_id=? AND topic_id=?", scope)
+            await self._db.executemany(
+                "INSERT INTO chat_id_ranges VALUES (?, ?, ?, ?)",
+                [scope + tuple(bounds) for bounds in visible],
+            )
+            await self._db.execute("DELETE FROM date_candidates")
+            await self._refresh_chat_meta(*scope)  # commits the entire reconciliation
+        except BaseException:
+            await self._db.rollback()
+            raise
+        for path in obsolete:
+            self._unlink_artifact_file(path)
 
     async def mark_date_range_checked(
         self, chat_id: Union[int, str], from_date: str, to_date: str,
@@ -1217,6 +1296,16 @@ class MessageCache:
         ) as cur:
             row = await cur.fetchone()
         return int(row[0] if row else 0)
+
+    async def _invalidate_artifacts_from(
+        self, chat_id: int, topic_id: int, first_id: int,
+    ) -> list[str]:
+        # Metadata shares the caller's transaction. Unlink only after commit.
+        async with self._db.execute(
+            "DELETE FROM export_artifacts WHERE chat_id=? AND topic_id=?"
+            " AND coverage_max_id>=? RETURNING file_path", (chat_id, topic_id, first_id),
+        ) as cur:
+            return [row[0] for row in await cur.fetchall()]
 
     async def get_full_export_artifact(
         self,
