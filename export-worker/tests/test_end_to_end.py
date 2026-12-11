@@ -680,7 +680,7 @@ class TestExportWorkerE2E:
                 )
             await redis.setex("active_export:42", 3600, job.task_id)
 
-            # Same seven-key Lua request protocol as ExportJobProducer.requestCancel:
+            # Same eight-key Lua request protocol as ExportJobProducer.requestCancel:
             # Java writes cancel_export:{taskId} and frees only the matching
             # active_export reservation. The worker then owns terminalization.
             accepted = await redis.eval(
@@ -689,10 +689,10 @@ class TestExportWorkerE2E:
                 "if redis.call('EXISTS', KEYS[3]) == 1 or redis.call('EXISTS', KEYS[4]) == 1 "
                 "or redis.call('EXISTS', KEYS[6]) == 1 then "
                 "redis.call('DEL', KEYS[1]); return 0 end; "
-                "if redis.call('EXISTS', KEYS[5], KEYS[7]) > 0 then return 2 end; "
+                "if redis.call('EXISTS', KEYS[5], KEYS[7], KEYS[8]) > 0 then return 2 end; "
                 "redis.call('SET', KEYS[2], '1'); "
                 "redis.call('DEL', KEYS[1]); return 1",
-                7,
+                8,
                 f"active_export:{job.user_id}",
                 f"cancel_export:{job.task_id}",
                 f"job:completed:{job.task_id}",
@@ -700,6 +700,7 @@ class TestExportWorkerE2E:
                 f"job:sending:{job.task_id}",
                 f"job:cancelled_event:{job.task_id}",
                 f"job:delivery-started:{job.task_id}",
+                f"recovery:review:blocked:{job.task_id}",
                 job.task_id,
             )
             assert accepted == 1

@@ -3380,6 +3380,7 @@ async def test_crash_during_conversion_leaves_staging_recoverable(direct, monkey
     worker = ExportWorker()
     worker.control_redis = AsyncMock()
     worker.java_client = JavaBotClient.__new__(JavaBotClient)
+    worker.java_client.bot_token = "test-token"
     worker._claim_result_send = AsyncMock(return_value=True)
     worker._covers_history = AsyncMock(return_value=True)
     worker.heartbeat = AsyncMock()
