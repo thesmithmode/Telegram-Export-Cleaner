@@ -73,7 +73,7 @@ async def test_delivery_recovery_evidence_expires_without_extending_staging_meta
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("committed", [False, True], ids=["before-exec", "lost-exec-reply"])
+@pytest.mark.parametrize("committed", [False, True], ids=["before-eval", "lost-eval-reply"])
 @pytest.mark.parametrize("restart", [False, True], ids=["live-retry", "restart"])
 async def test_confirmed_delivery_is_finalized_after_redis_recovers(
     tmp_path, monkeypatch, committed, restart,
@@ -105,26 +105,18 @@ async def test_confirmed_delivery_is_finalized_after_redis_recovers(
         "queue": queue.staging_name, "payload": payload,
     }))
     await redis.set(f"job:delivery-started:{job.task_id}", job.task_id)
-    original_pipeline = redis.pipeline
+    original_eval = redis.eval
     unavailable = True
     exec_attempted = False
 
-    def pipeline(*args, **kwargs):
+    async def eval_with_disconnect(*args, **kwargs):
         nonlocal exec_attempted
-        pipe = original_pipeline(*args, **kwargs)
-        execute = pipe.execute
-
-        async def execute_with_disconnect(*execute_args, **execute_kwargs):
-            nonlocal exec_attempted
-            if unavailable:
-                if committed and not exec_attempted:
-                    await execute(*execute_args, **execute_kwargs)
-                exec_attempted = True
-                raise RedisConnectionError("synthetic disconnect")
-            return await execute(*execute_args, **execute_kwargs)
-
-        pipe.execute = execute_with_disconnect
-        return pipe
+        if unavailable:
+            if committed and not exec_attempted:
+                await original_eval(*args, **kwargs)
+            exec_attempted = True
+            raise RedisConnectionError("synthetic disconnect")
+        return await original_eval(*args, **kwargs)
 
     real_get = redis.get
 
@@ -133,7 +125,7 @@ async def test_confirmed_delivery_is_finalized_after_redis_recovers(
             raise RedisConnectionError("synthetic disconnect")
         return await real_get(key, *args, **kwargs)
 
-    monkeypatch.setattr(redis, "pipeline", pipeline)
+    monkeypatch.setattr(redis, "eval", eval_with_disconnect)
     monkeypatch.setattr(redis, "get", get)
     try:
         assert await worker.process_job(job) is True
@@ -141,7 +133,7 @@ async def test_confirmed_delivery_is_finalized_after_redis_recovers(
         assert worker.jobs_processed == 0
         worker._cleanup_job.assert_not_awaited()
 
-        # Verify the simulated failure happened on the intended side of EXEC.
+        # Verify the simulated failure happened on the intended side of EVAL.
         assert bool(await redis.exists(f"job:completed:{job.task_id}")) is committed
         assert bool(await redis.llen(queue.staging_name)) is not committed
 
@@ -3383,6 +3375,11 @@ async def test_failed_access_pending_redis_retries_from_journal_without_second_n
     restarted._delivery_journal = DeliveryJournal(tmp_path / "finalizations.db")
     restarted._pending_deliveries = restarted._delivery_journal.pending()
     assert job.task_id in restarted._pending_deliveries
+    persisted = restarted._pending_deliveries[job.task_id]
+    assert set(persisted) == {"job", "failure_code"}
+    assert set(persisted["job"]) == {
+        "task_id", "user_id", "chat_id", "topic_id", "source", "subscription_id",
+    }
     restarted.queue_consumer = AsyncMock()
     restarted.queue_consumer.mark_job_failed.return_value = True
     restarted._cleanup_job = AsyncMock()

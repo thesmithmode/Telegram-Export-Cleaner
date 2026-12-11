@@ -1,4 +1,4 @@
-"""Local durable handoff from confirmed Telegram delivery to Redis finalization."""
+"""Local durable handoff from confirmed delivery or export failure to Redis finalization."""
 
 import json
 import sqlite3
