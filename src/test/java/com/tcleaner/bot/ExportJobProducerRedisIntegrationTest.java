@@ -226,6 +226,33 @@ class ExportJobProducerRedisIntegrationTest {
     }
 
     @Test
+    void rankIncludesPriorityJobsButNotSubscriptionsOrLaterArrivals() {
+        seedQueuedExport("earlier");
+        String task = seedQueuedExport("target");
+        seedQueuedExport("later");
+        redis.opsForList().rightPush(queueName + "_subscription", "background");
+        redis.opsForList().rightPush(queueName + "_express", "priority");
+        assertThat(producer.getUserQueuePosition(task)).isEqualTo(3);
+        String payload = redis.opsForValue().get("job_json:" + task);
+        redis.opsForList().remove(queueName, 1, payload);
+        assertThat(producer.getUserQueuePosition(task)).isZero();
+        redis.opsForValue().set("job_queue:" + task, queueName + "_express");
+        redis.opsForList().rightPush(queueName + "_express", payload);
+        assertThat(producer.getUserQueuePosition(task)).isEqualTo(ExportJobProducer.EXPRESS_POSITION);
+        redis.delete("job_json:" + task);
+        assertThat(producer.getUserQueuePosition(task)).isZero();
+    }
+
+    @Test
+    void replayOfInitialReferencePreservesTheCurrentCard() {
+        String task = seedQueuedExport("reference");
+        assertThat(producer.storeQueueMsgId(task, userId, 17)).isTrue();
+        assertThat(producer.storeQueueMsgIdIfCurrent(userId, task, userId, 18)).isTrue();
+        assertThat(producer.storeQueueMsgId(task, userId, 17)).isTrue();
+        assertThat(producer.getQueueMessageRef(task).messageId()).isEqualTo(18);
+    }
+
+    @Test
     void laterArrivalsDoNotMoveTheInitialCardBehindThem() {
         var controlled = org.mockito.Mockito.spy(producer);
         var messenger = mock(BotMessenger.class);

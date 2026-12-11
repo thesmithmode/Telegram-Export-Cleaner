@@ -27,7 +27,7 @@ class BotQueueDeliveryTest {
         when(users.resolveLanguage(42L)).thenReturn(BotLanguage.EN);
         when(producer.enqueue(42L, 42L, "fixture", null, null, null,
                 i18n.msg(BotLanguage.EN, "bot.button.cancel_export"))).thenReturn("export_fixture");
-        when(producer.getUserQueueLength()).thenThrow(new DataAccessResourceFailureException("offline"));
+        when(producer.getUserQueuePosition("export_fixture")).thenThrow(new DataAccessResourceFailureException("offline"));
         when(messenger.sendWithKeyboardGetId(eq(42L), contains("export_fixture"), any())).thenReturn(7);
         when(producer.storeQueueMsgId("export_fixture", 42L, 7)).thenReturn(true);
 
