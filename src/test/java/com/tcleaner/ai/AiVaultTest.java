@@ -165,6 +165,32 @@ class AiVaultTest {
     }
 
     @Test
+    void pendingAnswerAndShorterQuestionAreScopedEncryptedRotatableAndExpiring() {
+        var export = vault.register(42, FIXTURE);
+        var credential = new AiVault.Credential("openai", "revision", true);
+        var model = new AiProviders.Model("fixture", 1024, null, null);
+        String id = vault.rememberRecap(42, export, credential, "first question", true, model, "private tail");
+        vault.pinQuestion(42, id);
+        vault.pinQuestion(42, id);
+        assertThatThrownBy(() -> vault.pinQuestion(41, id)).isInstanceOf(AiVault.Unavailable.class);
+        assertThat(vault.shorterQuestion(41, id)).isEmpty();
+        assertThat(vault.unsentAnswer(41, id)).isEmpty();
+        byte[] ciphertext = db.queryForObject("SELECT unsent FROM ai_recap_recovery WHERE id = ?", byte[].class, id);
+        assertThat(new String(ciphertext, StandardCharsets.ISO_8859_1)).doesNotContain("private tail");
+        var next = key();
+        assertThat(new AiVault(db, next, master).rewrapStoredData().snapshotsRewrapped()).isEqualTo(4);
+        var after = new AiVault(db, next, "");
+        assertThat(after.unsentAnswer(42, id)).contains("private tail");
+        after.forgetRecap(42, id);
+        assertThat(after.unsentAnswer(42, id)).isEmpty();
+        assertThat(after.shorterQuestion(42, id)).contains("first question");
+        db.update("UPDATE ai_shorter_questions SET expires_at = 0");
+        assertThat(after.shorterQuestion(42, id)).isEmpty();
+        after.purgeExpired();
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM ai_shorter_questions", Integer.class)).isZero();
+    }
+
+    @Test
     void shorterExportSourceIsOwnerScopedAndSurvivesRotation() {
         var sources = new AiShorterExportService(db, new ObjectMapper(), vault);
         var id = vault.offer(42, 17, 100);

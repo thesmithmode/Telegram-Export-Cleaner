@@ -512,7 +512,8 @@ class BotAiFlowTest {
         callback(OWNER, "ai:export:" + register(EXPORT));
         callback(OWNER, lastButton("ai:summary:"));
         verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
-                org.mockito.ArgumentMatchers.contains("AI analysis or this export is unavailable"), any(InlineKeyboardMarkup.class));
+                org.mockito.ArgumentMatchers.contains("Telegram did not confirm delivery"), any(InlineKeyboardMarkup.class));
+        assertThat(lastButton("ai:redeliver:")).startsWith("ai:redeliver:");
         assertThat(lastButton("ai:retry:")).startsWith("ai:retry:");
         verify(messenger, never()).sendSensitive(eq(OWNER), eq("Continue with this export"), any());
     }
