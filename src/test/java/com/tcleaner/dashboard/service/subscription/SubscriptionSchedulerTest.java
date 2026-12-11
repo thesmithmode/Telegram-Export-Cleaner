@@ -737,4 +737,18 @@ class SubscriptionSchedulerTest {
         verify(jobProducer, never()).enqueueSubscription(anyLong(), anyLong(), anyString(), isNull(),
                 anyString(), anyString(), anyLong(), eq(false));
     }
+
+    @Test
+    void firstRunWaitsForStartAndOlderFailuresDoNotDelayTheNextRun() {
+        Instant now = Instant.parse("2026-03-22T07:00:00Z");
+        var sub = activeSub(1L, 100L, 200L, 24, "10:00", now.plusSeconds(60), null);
+        assertThat(scheduler.isPeriodElapsed(sub, now)).isFalse();
+
+        sub.setSinceDate(now.minusSeconds(400000));
+        sub.setLastSuccessAt(now.minusSeconds(90000));
+        sub.setLastFailureAt(now.minusSeconds(180000));
+        assertThat(scheduler.isPeriodElapsed(sub, now)).isTrue();
+        sub.setLastRunAt(now.minusSeconds(300));
+        assertThat(scheduler.isPeriodElapsed(sub, now)).isFalse();
+    }
 }

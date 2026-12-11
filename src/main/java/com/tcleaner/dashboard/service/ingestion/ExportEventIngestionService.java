@@ -21,7 +21,7 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeParseException;
 
 // Идемпотентность по UNIQUE(task_id): late-arriving completed до started → merge COALESCE(new, old).
-// total_* счётчики инкрементируются только при первом переходе в terminal — двойной счёт исключён.
+// Экспорт учитывается один раз, сообщения и байты — по разнице вкладов успешных событий.
 @Service
 public class ExportEventIngestionService {
 
@@ -129,13 +129,15 @@ public class ExportEventIngestionService {
             }
             eventRepository.save(created);
             statsCacheInvalidator.afterExportWrite(created.getBotUserId());
-            maybeBumpUserTotals(user, null, created);
+            recordFirstOutcome(user, created);
             updateSubscriptionOnTerminal(created);
             return;
         }
 
         ExportStatus prev = existing.getStatus();
         Long prevSubscriptionId = existing.getSubscriptionId();
+        long previousMessages = successfulCount(prev, existing.getMessagesCount());
+        long previousBytes = successfulCount(prev, existing.getBytesCount());
         coalesce(payload.getMessagesCount(), existing::setMessagesCount);
         coalesce(payload.getBytesCount(), existing::setBytesCount);
         coalesce(parseDate(payload.getFromDate()), existing::setFromDate);
@@ -176,18 +178,24 @@ public class ExportEventIngestionService {
             BotUser user = botUserUpserter.upsert(
                     saved.getBotUserId(), payload.getUsername(),
                     payload.getDisplayName(), payload.getTs());
-            maybeBumpUserTotals(user, prev, saved);
+            recordFirstOutcome(user, saved);
             updateSubscriptionOnTerminal(saved);
-        } else if (shouldApplyLateSubscriptionOutcome(
+            return;
+        }
+
+        // Measurements may arrive after completion. A delivery result may also
+        // supersede a conversion result. Replays with identical values are a no-op.
+        long messageDelta = successfulCount(saved.getStatus(), saved.getMessagesCount()) - previousMessages;
+        long byteDelta = successfulCount(saved.getStatus(), saved.getBytesCount()) - previousBytes;
+        if (messageDelta != 0 || byteDelta != 0) {
+            BotUser user = botUserUpserter.upsert(
+                    saved.getBotUserId(), payload.getUsername(),
+                    payload.getDisplayName(), payload.getTs());
+            user.setTotalMessages(user.getTotalMessages() + messageDelta);
+            user.setTotalBytes(user.getTotalBytes() + byteDelta);
+        }
+        if (shouldApplyLateSubscriptionOutcome(
                 prev, desiredStatus, prevSubscriptionId, payload.getSubscriptionId())) {
-            if (prev == ExportStatus.FAILED
-                    && desiredStatus == ExportStatus.COMPLETED
-                    && deliveryOutcomeCorrection) {
-                BotUser user = botUserUpserter.upsert(
-                        saved.getBotUserId(), payload.getUsername(),
-                        payload.getDisplayName(), payload.getTs());
-                addSuccessfulRetryMetrics(user, saved);
-            }
             updateSubscriptionOnTerminal(saved);
         }
     }
@@ -210,34 +218,17 @@ public class ExportEventIngestionService {
         }
     }
 
-    private void maybeBumpUserTotals(BotUser user, ExportStatus prev, ExportEvent event) {
-        if (!isTerminal(event.getStatus())) {
-            return;
-        }
-        if (prev != null && isTerminal(prev)) {
-            return;
-        }
-        if (event.getStatus() == ExportStatus.CANCELLED) {
-            return;
-        }
-        user.setTotalExports(user.getTotalExports() + 1);
-        if (event.getStatus() == ExportStatus.COMPLETED) {
-            if (event.getMessagesCount() != null) {
-                user.setTotalMessages(user.getTotalMessages() + event.getMessagesCount());
-            }
-            if (event.getBytesCount() != null) {
-                user.setTotalBytes(user.getTotalBytes() + event.getBytesCount());
-            }
+    private static void recordFirstOutcome(BotUser user, ExportEvent event) {
+        ExportStatus status = event.getStatus();
+        if (status == ExportStatus.COMPLETED || status == ExportStatus.FAILED) {
+            user.setTotalExports(user.getTotalExports() + 1);
+            user.setTotalMessages(user.getTotalMessages() + successfulCount(status, event.getMessagesCount()));
+            user.setTotalBytes(user.getTotalBytes() + successfulCount(status, event.getBytesCount()));
         }
     }
 
-    private static void addSuccessfulRetryMetrics(BotUser user, ExportEvent event) {
-        if (event.getMessagesCount() != null) {
-            user.setTotalMessages(user.getTotalMessages() + event.getMessagesCount());
-        }
-        if (event.getBytesCount() != null) {
-            user.setTotalBytes(user.getTotalBytes() + event.getBytesCount());
-        }
+    private static long successfulCount(ExportStatus status, Long value) {
+        return status == ExportStatus.COMPLETED && value != null ? value : 0L;
     }
 
     private static boolean hasMinimalFieldsForInsert(StatsEventPayload p) {
