@@ -1786,6 +1786,40 @@ class TestThreePathCaching:
         assert payload.status == "completed"
         assert payload.task_id == "date_hit_task"
 
+    @pytest.mark.parametrize("outcome", ["empty", "edited", "cancelled"])
+    async def test_open_gap_reconciles_only_exhausted_interval(self, worker_with_cache, outcome):
+        from datetime import datetime, timezone
+
+        worker = worker_with_cache
+        worker._create_tracker = AsyncMock(return_value=None)
+        worker.telegram_client.get_messages_count.return_value = 1
+        day = datetime.now(timezone.utc).date().isoformat()
+        job = ExportRequest(task_id="refresh", user_id=1, user_chat_id=1, chat_id=555002,
+                            from_date=day + "T10:00:00", to_date=day + "T11:00:00",
+                            period_preset="24h")
+        original = [ExportedMessage(id=i, date=f"{day}T{hour}:30:00", text="old")
+                    for i, hour in enumerate(["09", "10", "10", "11"], 1)]
+        await worker.message_cache.store_messages(job.chat_id, original)
+
+        async def history(**kwargs):
+            assert kwargs["require_complete"]
+            if outcome != "empty":
+                yield ExportedMessage(id=3, date=day + "T10:30:00", text="edited")
+            if outcome == "cancelled":
+                raise ExportCancelled()
+
+        worker.telegram_client.get_chat_history = history
+        if outcome == "cancelled":
+            with pytest.raises(ExportCancelled):
+                await worker._export_with_date_cache(job)
+            expected = [1, 2, 3, 4]
+        else:
+            count, rows = await worker._export_with_date_cache(job)
+            assert count == int(outcome == "edited")
+            assert [m.text async for m in rows] == ["edited"] * count
+            expected = [1, 3, 4] if count else [1, 4]
+        assert [m.id async for m in worker.message_cache.iter_messages(job.chat_id, 1, 4)] == expected
+
     @pytest.mark.asyncio
     async def test_date_partial_miss_fetches_only_missing_gap(self, worker_with_cache):
         worker = worker_with_cache

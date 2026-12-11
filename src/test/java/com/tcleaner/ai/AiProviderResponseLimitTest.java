@@ -79,7 +79,8 @@ class AiProviderResponseLimitTest {
     @Test
     @SuppressWarnings("unchecked")
     void stalledKeyAndCatalogBodiesRespectTheirRequestTimeoutAndCancelTheExchange() {
-        for (String endpoint : List.of("https://openrouter.ai/api/v1/key", CATALOG + "?offset=200")) {
+        for (String endpoint : List.of("https://openrouter.ai/api/v1/key", CATALOG + "?offset=200",
+                "https://api.anthropic.com/v1/models?after_id=fixture")) {
             HttpClient client = mock(HttpClient.class);
             var pending = new CompletableFuture<HttpResponse<byte[]>>() {
                 @Override public HttpResponse<byte[]> get(long timeout, TimeUnit unit) throws TimeoutException {

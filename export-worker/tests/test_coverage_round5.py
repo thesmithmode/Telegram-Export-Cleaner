@@ -546,9 +546,8 @@ class TestMessageCacheExceptionPaths:
             (123, 0, 1, 0, b"corrupt-bytes"),
         )
         await real_cache._db.commit()
-        # iter_messages: deserialize должен бросить и попасть в except (458-459)
-        items = [m async for m in real_cache.iter_messages(123, 0, 100)]
-        assert items == []  # broken row пропущен
+        with pytest.raises(RuntimeError, match="corrupt cached message"):
+            await real_cache.get_messages(123, 0, 100)
 
     async def test_iter_messages_by_date_deserialize_error_logged(self, real_cache):
         await real_cache._db.execute(
@@ -558,9 +557,8 @@ class TestMessageCacheExceptionPaths:
              b"corrupt-bytes"),
         )
         await real_cache._db.commit()
-        items = [m async for m in real_cache.iter_messages_by_date(
-            123, "2025-01-01", "2025-01-10")]
-        assert items == []  # broken row пропущен (lines 563-564)
+        with pytest.raises(RuntimeError, match="corrupt cached message"):
+            await real_cache.get_messages_by_date(123, "2025-01-01", "2025-01-10")
 
     async def test_store_messages_rollback_failure_logged(self, real_cache):
         """executemany бросает → rollback вызывается → rollback тоже падает (361-364)."""
