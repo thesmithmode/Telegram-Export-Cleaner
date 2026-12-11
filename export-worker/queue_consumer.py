@@ -79,6 +79,15 @@ for i = 1, #KEYS - 2, 2 do
             if jobs_type ~= 'none' and jobs_type ~= 'set' then
                 return redis.error_reply('WRONGTYPE staging set ' .. KEYS[7])
             end
+            -- Recovery releases set membership before requeueing an
+            -- undelivered job. An identical second ready payload does not
+            -- own the staged job, even when its JSON matches byte for byte.
+            if redis.call('SISMEMBER', KEYS[7], id) == 1
+               or redis.call('EXISTS', 'job:completed:' .. id, 'job:failed:' .. id,
+                   'job:sending:' .. id, 'job:delivery-started:' .. id,
+                   'recovery:review:blocked:' .. id) > 0 then
+                return quarantine(KEYS[i], item, 'Duplicate export task')
+            end
             local meta_key = 'staging:meta:' .. id
             local meta_type = redis.call('TYPE', meta_key)
             if type(meta_type) == 'table' then meta_type = meta_type.ok end
@@ -903,6 +912,11 @@ class QueueConsumer:
                             recovery_attempts = recovery_attempts,
                             reason = reason,
                         })
+                        -- Review removes the normal delivery markers. Preserve a
+                        -- short-lived ID fence against duplicate ready payloads.
+                        if type(id) == 'string' then
+                            redis.call('SET', 'recovery:review:blocked:' .. id, '1', 'EX', ARGV[3])
+                        end
                         -- Record reconciliation evidence before moving the payload.
                         -- The exact payload remains staged if the destination write
                         -- fails; the metadata list key and destination types are
