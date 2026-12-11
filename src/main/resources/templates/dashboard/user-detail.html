@@ -12,6 +12,7 @@
     <h1 th:text="#{userDetail.heading}">Пользователь</h1>
 
     <div th:replace="~{dashboard/fragments/period-filter :: period-filter}"></div>
+    <p class="tec-caption" th:text="#{stats.delivered}"></p>
 
     <div class="kpi-grid">
         <div class="kpi" id="kpi-exports">
@@ -28,6 +29,7 @@
         </div>
     </div>
 
+    <p class="tec-caption" th:text="#{stats.processed}"></p>
     <div th:replace="~{dashboard/fragments/chart-block :: chart(
             id='chart-timeseries', title=#{userDetail.chart.timeseries}, height=260)}"></div>
 

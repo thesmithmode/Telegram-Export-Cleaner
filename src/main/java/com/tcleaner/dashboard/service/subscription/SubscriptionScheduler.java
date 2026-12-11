@@ -109,6 +109,7 @@ public class SubscriptionScheduler {
         MDC.put("subscription_id", String.valueOf(sub.getId()));
         try {
             Instant startedAt = now.truncatedTo(ChronoUnit.SECONDS);
+            Instant from;
             if (sub.isDispatchPending()) {
                 // Recreate exactly the same interval after a crash or a lost Redis reply.
                 if (!repository.existsByIdAndVersionAndStatusAndDispatchPendingTrue(sub.getId(), sub.getVersion(),
@@ -116,6 +117,11 @@ public class SubscriptionScheduler {
                     return false;
                 }
                 startedAt = sub.getLastRunAt();
+                from = sub.getDispatchFromAt();
+                if (from == null) {
+                    // A claim written by the previous release used a fixed-length window.
+                    from = startedAt.minus(Duration.ofHours(sub.getDispatchPeriodHours()));
+                }
                 if (startedAt.isBefore(now.minus(Duration.ofDays(7)))) {
                     errorsCounter.increment();
                     log.error("Subscription {} dispatch expired before acknowledgment", sub.getId());
@@ -126,7 +132,8 @@ public class SubscriptionScheduler {
                 if (!isInDesiredWindow(sub, now) || !isPeriodElapsed(sub, now)) {
                     return false;
                 }
-                if (!subscriptionService.claimRun(sub.getId(), sub.getVersion(), startedAt)) {
+                from = rangeStart(sub, startedAt);
+                if (!subscriptionService.claimRun(sub.getId(), sub.getVersion(), startedAt, from)) {
                     return false;
                 }
             }
@@ -138,7 +145,7 @@ public class SubscriptionScheduler {
                 }
                 return false;
             }
-            enqueueOne(sub, chat, startedAt);
+            enqueueOne(sub, chat, from, startedAt);
             subscriptionService.finishDispatch(sub.getId(), startedAt);
             return true;
         } catch (Exception e) {
@@ -170,11 +177,11 @@ public class SubscriptionScheduler {
     }
 
     boolean isPeriodElapsed(ChatSubscription sub, Instant now) {
-        // Якорь — последнее "событие" по подписке: успех, попытка или провал.
-        // Без учёта lastRunAt scheduler зацикливался каждые 5 мин, пока worker не завершится
-        // и ingestion не проставит lastSuccessAt. lastFailureAt аналогично блокирует повтор
-        // до следующего окна периода (consecutive_failures=2 → PAUSED обрабатывается отдельно).
-        Instant anchor = latest(sub.getLastSuccessAt(), sub.getLastRunAt(), sub.getLastFailureAt());
+        // A slow delivery must not move the next slot. Older rows may lack a claim timestamp.
+        Instant anchor = sub.getLastRunAt();
+        if (anchor == null) {
+            anchor = latest(sub.getLastSuccessAt(), sub.getLastFailureAt());
+        }
         if (anchor == null) {
             return now.isAfter(sub.getSinceDate()) && inWindow(sub, now, true);
         }
@@ -192,7 +199,22 @@ public class SubscriptionScheduler {
         return max;
     }
 
-    private void enqueueOne(ChatSubscription sub, Chat chat, Instant now) {
+    static Instant rangeStart(ChatSubscription sub, Instant end) {
+        Duration period = Duration.ofHours(sub.getPeriodHours());
+        Instant previous = sub.getLastRunAt();
+        Instant success = sub.getLastSuccessAt();
+        Instant failure = sub.getLastFailureAt();
+        // Both Telegram bounds are inclusive to one second. Continue only from a delivered window.
+        // On first run, failed or unknown delivery, or a long interruption, use one regular period.
+        if (previous != null && success != null && !success.isBefore(previous)
+                && (failure == null || failure.isBefore(success))
+                && !previous.isBefore(end.minus(period.multipliedBy(2))) && previous.isBefore(end)) {
+            return previous.truncatedTo(ChronoUnit.SECONDS).plusSeconds(1);
+        }
+        return end.minus(period);
+    }
+
+    private void enqueueOne(ChatSubscription sub, Chat chat, Instant from, Instant now) {
         String chatIdentifier = chat.getCanonicalChatId();
 
         // Усекаем до секунд: Python worker валидирует формат до HH:MM:SS,
@@ -200,9 +222,9 @@ public class SubscriptionScheduler {
         // Диапазон строим в UTC: worker (ensure_utc) трактует naive datetime как UTC.
         // Если отправлять МСК без offset, последние 3 часа (МСК) выпадают из выборки.
         LocalDateTime ldtUtc = LocalDateTime.ofInstant(now, ZoneOffset.UTC).truncatedTo(ChronoUnit.SECONDS);
-        int hours = sub.isDispatchPending() ? sub.getDispatchPeriodHours() : sub.getPeriodHours();
         boolean preserveLinks = sub.isDispatchPending() ? sub.isDispatchPreserveLinks() : sub.isPreserveLinks();
-        String fromIso = ldtUtc.minusHours(hours).format(DateTimeFormatter.ISO_LOCAL_DATE_TIME);
+        String fromIso = LocalDateTime.ofInstant(from, ZoneOffset.UTC).truncatedTo(ChronoUnit.SECONDS)
+                .format(DateTimeFormatter.ISO_LOCAL_DATE_TIME);
         String toIso = ldtUtc.format(DateTimeFormatter.ISO_LOCAL_DATE_TIME);
 
         String taskId = jobProducer.enqueueSubscription(sub.getBotUserId(), sub.getBotUserId(),

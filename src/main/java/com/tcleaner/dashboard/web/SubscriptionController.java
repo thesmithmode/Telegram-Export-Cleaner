@@ -1,6 +1,6 @@
 package com.tcleaner.dashboard.web;
 
-import com.tcleaner.bot.BotInputParser;
+import com.tcleaner.bot.ChatEligibilityService;
 import com.tcleaner.dashboard.auth.DashboardUserDetails;
 import com.tcleaner.dashboard.domain.BotUser;
 import com.tcleaner.dashboard.domain.Chat;
@@ -56,17 +56,20 @@ public class SubscriptionController {
     private final ChatRepository chatRepository;
     private final BotUserRepository botUserRepository;
     private final BotUserAccessPolicy accessPolicy;
+    private final ChatEligibilityService eligibility;
 
     public SubscriptionController(SubscriptionService subscriptionService,
                                   ChatUpserter chatUpserter,
                                   ChatRepository chatRepository,
                                   BotUserRepository botUserRepository,
-                                  BotUserAccessPolicy accessPolicy) {
+                                  BotUserAccessPolicy accessPolicy,
+                                  ChatEligibilityService eligibility) {
         this.subscriptionService = subscriptionService;
         this.chatUpserter = chatUpserter;
         this.chatRepository = chatRepository;
         this.botUserRepository = botUserRepository;
         this.accessPolicy = accessPolicy;
+        this.eligibility = eligibility;
     }
 
     public record SubscriptionPage(List<SubscriptionDto> content, int number, int totalPages, long totalElements) {}
@@ -141,16 +144,14 @@ public class SubscriptionController {
             throw new ResponseStatusException(UNAUTHORIZED, "Account not bound to a Telegram user");
         }
 
-        String input = request.chatIdentifier().trim();
-        String username = BotInputParser.extractUsername(input);
-        Integer topicId = BotInputParser.extractTopicId(input);
-
-        if (username == null) {
+        var target = eligibility.check(request.chatIdentifier());
+        if (!target.eligible()) {
             throw new ResponseStatusException(BAD_REQUEST,
                     "Invalid chat identifier: use a public @username or t.me link");
         }
 
-        Chat chat = chatUpserter.upsert(username, input, topicId, null, Instant.now());
+        Chat chat = chatUpserter.upsert(target.canonicalIdentifier(), target.displayName(),
+                target.topicId(), null, Instant.now());
 
         ChatSubscription created;
         try {
@@ -265,10 +266,10 @@ public class SubscriptionController {
     }
 
     private String formatChatDisplay(Chat chat) {
-        if (chat.getChatTitle() != null && !chat.getChatTitle().isBlank()) {
-            return chat.getChatTitle() + " (" + chat.getChatIdRaw() + ")";
-        }
-        return chat.getChatIdRaw();
+        String name = ChatEligibilityService.storedDisplayName(
+                chat.getCanonicalChatId(), chat.getChatIdRaw(), chat.getTopicId());
+        return chat.getChatTitle() == null || chat.getChatTitle().isBlank()
+                ? name : chat.getChatTitle() + " (" + name + ")";
     }
 
     private String formatUserDisplay(BotUser user) {

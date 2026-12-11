@@ -36,17 +36,17 @@ class BotSubscriptionCommandsTest {
         when(messenger.getChatInfo("@sample_channel")).thenReturn(channelInfo);
         when(chats.upsert(eq("sample_channel"), eq("@sample_channel"), isNull(), eq("Sample"), any()))
                 .thenReturn(Chat.builder().id(71L).build());
-        when(subscriptions.create(42L, 71L, 24, "09:00", null, true))
+        when(subscriptions.createReviewed(42L, 71L, 24, "09:00", true, null))
                 .thenReturn(subscription(77L, 42L, 71L, SubscriptionStatus.ACTIVE, 24, "09:00", true));
         when(messenger.sendWithKeyboardGetId(eq(42L), anyString(), any())).thenReturn(100);
 
         assertTrue(commands.handle(command(42L, "/subscribe @sample_channel 24 09:00")));
-        verify(subscriptions, never()).create(anyLong(), anyLong(), anyInt(), anyString(), any(), anyBoolean());
+        verify(subscriptions, never()).createReviewed(anyLong(), anyLong(), anyInt(), anyString(), anyBoolean(), any());
 
         click(commands, 42L, 100, "links:on");
-        verify(subscriptions, never()).create(anyLong(), anyLong(), anyInt(), anyString(), any(), anyBoolean());
+        verify(subscriptions, never()).createReviewed(anyLong(), anyLong(), anyInt(), anyString(), anyBoolean(), any());
         click(commands, 42L, 100, "create");
-        verify(subscriptions).create(42L, 71L, 24, "09:00", null, true);
+        verify(subscriptions).createReviewed(42L, 71L, 24, "09:00", true, null);
     }
 
     @Test
@@ -85,21 +85,21 @@ class BotSubscriptionCommandsTest {
         when(messenger.getChatInfo("@sample_channel")).thenReturn(channelInfo);
         when(chats.upsert(eq("sample_channel"), eq("@sample_channel"), isNull(), eq("Sample"), any()))
                 .thenReturn(Chat.builder().id(71L).build());
-        when(subscriptions.create(42L, 71L, 24, "09:23", null, false))
+        when(subscriptions.createReviewed(42L, 71L, 24, "09:23", false, null))
                 .thenReturn(subscription(77L, 42L, 71L, SubscriptionStatus.ACTIVE, 24, "09:23", false));
 
         open(commands, 42L, 200);
         click(commands, 42L, 200, "new");
         assertTrue(commands.handle(reply(42L, "@sample_channel", 301)));
-        verify(subscriptions, never()).create(anyLong(), anyLong(), anyInt(), anyString(), any(), anyBoolean());
+        verify(subscriptions, never()).createReviewed(anyLong(), anyLong(), anyInt(), anyString(), anyBoolean(), any());
         click(commands, 42L, 200, "period:0");
         click(commands, 42L, 200, "hour:9");
         click(commands, 42L, 200, "minute_start:20");
         click(commands, 42L, 200, "minute:3");
         click(commands, 42L, 200, "links:off");
-        verify(subscriptions, never()).create(anyLong(), anyLong(), anyInt(), anyString(), any(), anyBoolean());
+        verify(subscriptions, never()).createReviewed(anyLong(), anyLong(), anyInt(), anyString(), anyBoolean(), any());
         click(commands, 42L, 200, "create");
-        verify(subscriptions).create(42L, 71L, 24, "09:23", null, false);
+        verify(subscriptions).createReviewed(42L, 71L, 24, "09:23", false, null);
     }
 
     @Test
@@ -175,7 +175,7 @@ class BotSubscriptionCommandsTest {
         click(commands, 42L, 200, "new");
         assertTrue(commands.handleCallback(callback(42L, 42L, 200, "subs:" + oldGeneration + ":new")));
         click(commands, 42L, 200, "cancel");
-        verify(subscriptions, never()).create(anyLong(), anyLong(), anyInt(), anyString(), any(), anyBoolean());
+        verify(subscriptions, never()).createReviewed(anyLong(), anyLong(), anyInt(), anyString(), anyBoolean(), any());
     }
 
     @Test
@@ -200,7 +200,7 @@ class BotSubscriptionCommandsTest {
         assertTrue(commands.handle(reply(42L, "@sample_channel", 302)));
         verify(messenger).getChatInfo("@sample_channel");
         verify(chats).upsert(eq("sample_channel"), eq("@sample_channel"), isNull(), eq("Sample"), any());
-        verify(subscriptions, never()).create(anyLong(), anyLong(), anyInt(), anyString(), any(), anyBoolean());
+        verify(subscriptions, never()).createReviewed(anyLong(), anyLong(), anyInt(), anyString(), anyBoolean(), any());
     }
 
     @Test
@@ -220,7 +220,7 @@ class BotSubscriptionCommandsTest {
         assertTrue(commands.handle(command(42L, "/subscribe @other_channel 48 10:30")));
         verify(messenger, never()).getChatInfo(anyString());
         verify(chats, never()).upsert(anyString(), anyString(), any(), any(), any());
-        verify(subscriptions, never()).create(anyLong(), anyLong(), anyInt(), anyString(), any(), anyBoolean());
+        verify(subscriptions, never()).createReviewed(anyLong(), anyLong(), anyInt(), anyString(), anyBoolean(), any());
     }
 
     @Test
@@ -295,7 +295,7 @@ class BotSubscriptionCommandsTest {
         verify(messenger).send(42L, i18n.msg(com.tcleaner.core.BotLanguage.EN, "bot.subscription.manage_usage"));
         assertTrue(commands.handle(command(42L, "/subscribe https://t.me/+private 24 09:00")));
         verify(chats, never()).upsert(anyString(), anyString(), any(), any(), any());
-        verify(subscriptions, never()).create(anyLong(), anyLong(), anyInt(), anyString(), any(), anyBoolean());
+        verify(subscriptions, never()).createReviewed(anyLong(), anyLong(), anyInt(), anyString(), anyBoolean(), any());
     }
 
     private static void open(BotSubscriptionCommands commands,long owner,int messageId) {

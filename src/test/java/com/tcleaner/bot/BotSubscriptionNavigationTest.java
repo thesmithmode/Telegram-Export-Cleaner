@@ -135,7 +135,7 @@ class BotSubscriptionNavigationTest {
 
         assertThat(labels()).containsExactly("Новая выгрузка", "📅 Подписки", "⚙️ Настройки",
                 i18n.msg(BotLanguage.RU, "bot.button.feedback"));
-        verify(subscriptions, never()).create(anyLong(), anyLong(), anyInt(), anyString(), any(), anyBoolean());
+        verify(subscriptions, never()).createReviewed(anyLong(), anyLong(), anyInt(), anyString(), anyBoolean(), any());
         verify(subscriptions, never()).delete(anyLong());
     }
 
@@ -205,7 +205,7 @@ class BotSubscriptionNavigationTest {
         assertThat(commands.handle(message("/subscribe @channel_new 25 09:00", OWNER))).isTrue();
         assertThat(commands.handle(message("/subscribe @channel_new 24 24:00", OWNER))).isTrue();
         verify(messenger, times(3)).send(OWNER, i18n.msg(BotLanguage.RU, "bot.subscription.manage_usage"));
-        verify(subscriptions, never()).create(anyLong(), anyLong(), anyInt(), anyString(), any(), anyBoolean());
+        verify(subscriptions, never()).createReviewed(anyLong(), anyLong(), anyInt(), anyString(), anyBoolean(), any());
     }
 
     @Test
@@ -408,5 +408,21 @@ class BotSubscriptionNavigationTest {
         assertThat(labels()).contains("🟢 @channel_new/371");
         click("🟢 @channel_new/371");
         assertThat(text).contains("@channel_new/371").doesNotContain("note-A");
+    }
+
+    @Test
+    void replacementConfirmationIdentifiesExactlyThePausedSubscriptionOnTheReview() {
+        var paused = saved(SubscriptionStatus.PAUSED);
+        when(subscriptions.listForUser(OWNER)).thenReturn(List.of(paused));
+        when(chats.upsert(anyString(), anyString(), any(), any(), any()))
+                .thenReturn(Chat.builder().id(90L).build());
+        when(subscriptions.createReviewed(OWNER, 90L, 24, "09:00", false, paused.getId()))
+                .thenReturn(saved(SubscriptionStatus.ACTIVE));
+
+        assertThat(commands.handle(message("/subscribe @channel_new 24 09:00", OWNER))).isTrue();
+        click("📄 Без ссылок");
+        assertThat(text).contains("Подписка на паузе будет архивирована.");
+        click("✅ Создать подписку");
+        verify(subscriptions).createReviewed(OWNER, 90L, 24, "09:00", false, paused.getId());
     }
 }

@@ -77,10 +77,10 @@ public class ExportBotCommandHandler {
     }
 
     void handleMessageText(long chatId, long userId, String text, BotWorkAdmission admission) {
-        if (text.startsWith("/start")) {
+        if (text.matches("(?s)^/start(?:\\s.*)?$")) {
             getSession(userId).reset();
             handleStart(chatId, userId);
-        } else if (text.startsWith("/settings")) {
+        } else if (text.matches("(?s)^/settings(?:\\s.*)?$")) {
             sessionRegistry.resetExisting(userId);
             handleSettings(chatId, userId);
         } else if (text.matches("(?s)^/feedback(?:\\s.*)?$")) {
@@ -351,10 +351,7 @@ public class ExportBotCommandHandler {
             return;
         }
 
-        String identifier = BotInputParser.extractUsername(input);
-        Integer topicId = BotInputParser.extractTopicId(input);
-        ChatEligibilityService.ChatEligibility eligibility =
-                chatEligibilityService.check(input, identifier, topicId);
+        var eligibility = chatEligibilityService.check(input);
         if (!eligibility.eligible()) {
             if ("private_chat_forbidden".equals(eligibility.errorCode())) {
                 getSession(userId).reset();

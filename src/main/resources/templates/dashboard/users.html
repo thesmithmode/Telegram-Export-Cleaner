@@ -14,6 +14,7 @@
     </div>
 
     <div th:replace="~{dashboard/fragments/period-filter :: period-filter}"></div>
+    <p class="tec-caption" id="users-metric-note" th:attr="data-all=#{stats.delivered},data-period=#{stats.processed}" th:text="#{stats.processed}"></p>
 
     <div class="table-wrap">
         <table class="data-table" id="users-table">

@@ -44,11 +44,11 @@ public interface ChatSubscriptionRepository extends JpaRepository<ChatSubscripti
 
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query("UPDATE ChatSubscription s SET s.lastRunAt = :startedAt, s.dispatchPending = true, s.updatedAt = :startedAt, "
-            + "s.dispatchPeriodHours = s.periodHours, s.dispatchPreserveLinks = s.preserveLinks, "
+            + "s.dispatchFromAt = :fromAt, s.dispatchPeriodHours = s.periodHours, s.dispatchPreserveLinks = s.preserveLinks, "
             + "s.version = s.version + 1 WHERE s.id = :id AND s.version = :expectedVersion AND s.dispatchPending = false "
             + "AND s.status = com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE")
     int claimRun(@Param("id") long id, @Param("expectedVersion") long expectedVersion,
-                 @Param("startedAt") Instant startedAt);
+                 @Param("startedAt") Instant startedAt, @Param("fromAt") Instant fromAt);
 
     boolean existsByIdAndVersionAndStatusAndDispatchPendingTrue(long id, long version, SubscriptionStatus status);
 

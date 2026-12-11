@@ -65,6 +65,9 @@ public class ChatSubscription {
     @Column(name = "dispatch_pending", nullable = false)
     private boolean dispatchPending;
 
+    @Column(name = "dispatch_from_at")
+    private Instant dispatchFromAt;
+
     @Column(name = "dispatch_period_hours")
     private Integer dispatchPeriodHours;
 

@@ -28,4 +28,28 @@ class ChatEligibilityServiceTest {
         assertThat(result.errorCode()).isEqualTo("private_chat_forbidden");
         assertThat(result.canonicalIdentifier()).isNull();
     }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"https://t.me/channel_new/371/", "HTTPS://T.ME/channel_new/371?single",
+            "Please export (https://t.me/channel_new/371/998).", "https://t.me/channel_new/371#post"})
+    void pastedTopicOrPostWithinTopicKeepsItsCompleteIdentity(String input) {
+        var target = eligibility.check(input);
+        assertThat(target.eligible()).isTrue();
+        assertThat(target.displayName()).isEqualTo("@channel_new");
+        assertThat(target.topicId()).isEqualTo(371);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"https://t.me/channel_new/371/0", "https://t.me/channel_new/371/title",
+            "https://t.me/channel_new//123", "https://t.me/channel_new/371/12/45",
+            "note https://t.me/joinchat/invite", "https://t.me/channel_new/+123"})
+    void invalidSuffixDoesNotFallBackToAValidPrefix(String input) {
+        assertThat(eligibility.check(input).eligible()).isFalse();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"note-A https://t.me/channel_new/371?single", "channel_new", "@channel_new"})
+    void legacyDisplayUsesOnlyTheHandleAndTheStoredTopic(String raw) {
+        assertThat(ChatEligibilityService.storedDisplayName(null, raw, 371)).isEqualTo("@channel_new/371");
+    }
 }

@@ -70,8 +70,8 @@
 
     /**
      * Вычисляет следующий запуск локально в браузере.
-     * Якорь — последнее событие подписки (success / run / failure), чтобы
-     * не показывать "Ожидается первый запуск" пока идёт/провалился первый экспорт.
+     * Как в SubscriptionScheduler, считаем от времени старта, независимо от задержки доставки.
+     * Для старых строк без времени запуска используем последнее известное событие.
      */
     const MAX_JOB_MS = 4 * 60 * 60 * 1000; // 4 часа — максимальная длительность экспорта
 
@@ -88,11 +88,23 @@
             return I18N.inProgress;
         }
 
-        const anchor = Math.max(success || 0, run || 0, failure || 0);
+        const anchor = run || Math.max(success || 0, failure || 0);
         if (!anchor) { return I18N.firstRun; }
 
-        const next = new Date(anchor + sub.periodHours * 3600 * 1000);
-        return formatDateMsk(next.toISOString());
+        // Match the five-minute polling cadence and the overnight window.
+        const minute = 60 * 1000;
+        const tick = 5 * minute;
+        const earliest = anchor + sub.periodHours * 60 * minute - tick;
+        const next = Math.ceil(Math.max(earliest, Date.now()) / tick) * tick;
+        const [hour, min] = sub.desiredTimeMsk.split(":").map(Number);
+        const desired = hour * 60 + min;
+        const start = (desired + 1440 - 5) % 1440;
+        const end = (desired + 360) % 1440;
+        const [h, m] = formatMsk(next).split(":").map(Number);
+        const current = h * 60 + m;
+        const open = start > end ? current >= start || current < end : current >= start;
+        const wait = open ? 0 : (start - current + 1440) % 1440;
+        return formatDateMsk(next + Math.ceil(wait / 5) * tick);
     }
 
     function statusInfo(status) {

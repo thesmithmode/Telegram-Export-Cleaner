@@ -22,7 +22,13 @@ public class ChatEligibilityService {
     private static final Pattern PERSONAL_DEEP_LINK = Pattern.compile(
             "^tg://(?:user|resolve)\\?.*", Pattern.CASE_INSENSITIVE);
 
-    public ChatEligibility check(String rawInput, String canonicalIdentifier, Integer topicId) {
+    public ChatEligibility check(String rawInput) {
+        String input = rawInput == null ? "" : rawInput.strip();
+        var target = BotInputParser.parseTarget(input);
+        return check(input, target.valid() ? target.username() : null, target.topicId());
+    }
+
+    ChatEligibility check(String rawInput, String canonicalIdentifier, Integer topicId) {
         if (rawInput == null || rawInput.isBlank()) {
             return ChatEligibility.invalid();
         }
@@ -44,6 +50,19 @@ public class ChatEligibilityService {
                 || INTERNAL_PRIVATE_LINK.matcher(input).matches()
                 || PERSONAL_DEEP_LINK.matcher(input).matches()
                 || normalized.startsWith("tg://privatepost");
+    }
+
+    /** Never echo raw pasted notes or query strings from a shared legacy chat row. */
+    public static String storedDisplayName(String canonical, String raw, Integer topicId) {
+        String name = canonical == null || canonical.isBlank() ? raw : canonical;
+        if (name == null || name.isBlank()) {
+            return "—";
+        }
+        if (NUMERIC_CHAT_ID.matcher(name).matches()) {
+            return withTopic(name, topicId);
+        }
+        String username = name.matches("[a-zA-Z][a-zA-Z0-9_]{3,}") ? name : BotInputParser.extractUsername(name);
+        return username == null ? "—" : withTopic("@" + username, topicId);
     }
 
     static String withTopic(String name, Integer topicId) {

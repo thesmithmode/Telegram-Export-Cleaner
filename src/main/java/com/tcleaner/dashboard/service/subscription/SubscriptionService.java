@@ -41,6 +41,21 @@ public class SubscriptionService {
     @Transactional
     public ChatSubscription create(long botUserId, long chatRefId, int periodHours,
                                    String desiredTimeMsk, Instant sinceDate, boolean preserveLinks) {
+        return createInternal(botUserId, chatRefId, periodHours, desiredTimeMsk,
+                sinceDate, preserveLinks, false, null);
+    }
+
+    /** Compare the reviewed replacement with the current row in the creation transaction. */
+    @Transactional
+    public ChatSubscription createReviewed(long botUserId, long chatRefId, int periodHours,
+                                           String desiredTimeMsk, boolean preserveLinks, Long expectedPausedId) {
+        return createInternal(botUserId, chatRefId, periodHours, desiredTimeMsk,
+                null, preserveLinks, true, expectedPausedId);
+    }
+
+    private ChatSubscription createInternal(long botUserId, long chatRefId, int periodHours,
+                                            String desiredTimeMsk, Instant sinceDate, boolean preserveLinks,
+                                            boolean reviewed, Long expectedPausedId) {
         validateSchedule(periodHours, desiredTimeMsk);
         Instant now = Instant.now();
         if (sinceDate == null) {
@@ -58,6 +73,10 @@ public class SubscriptionService {
         // A single paused subscription is the implicit replacement. With several, none
         // is implied, so leave all of them available for explicit management in the bot.
         var pausedSubscriptions = repository.findAllByBotUserIdAndStatus(botUserId, SubscriptionStatus.PAUSED);
+        Long replacement = pausedSubscriptions.size() == 1 ? pausedSubscriptions.getFirst().getId() : null;
+        if (reviewed && !java.util.Objects.equals(expectedPausedId, replacement)) {
+            throw new IllegalStateException("paused subscription changed since review");
+        }
         if (pausedSubscriptions.size() == 1) {
             var paused = pausedSubscriptions.getFirst();
             paused.setStatus(SubscriptionStatus.ARCHIVED);
@@ -151,8 +170,12 @@ public class SubscriptionService {
         if (existingActive.isPresent()) {
             throw new IllegalStateException("user already has an active subscription");
         }
+        Instant now = Instant.now();
         subscription.setStatus(SubscriptionStatus.ACTIVE);
-        subscription.setUpdatedAt(Instant.now());
+        subscription.setConfirmSentAt(null);
+        subscription.setConfirmToken(null);
+        subscription.setLastConfirmAt(now);
+        subscription.setUpdatedAt(now);
         return repository.save(subscription);
     }
 
@@ -180,7 +203,12 @@ public class SubscriptionService {
 
     @Transactional
     public boolean claimRun(long id, long expectedVersion, Instant startedAt) {
-        return repository.claimRun(id, expectedVersion, startedAt) == 1;
+        return claimRun(id, expectedVersion, startedAt, null);
+    }
+
+    @Transactional
+    public boolean claimRun(long id, long expectedVersion, Instant startedAt, Instant from) {
+        return repository.claimRun(id, expectedVersion, startedAt, from) == 1;
     }
 
     @Transactional

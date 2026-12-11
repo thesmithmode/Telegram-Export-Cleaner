@@ -203,4 +203,17 @@ class ManualExportNavigationTest {
         assertThat(keyboard.getKeyboard().stream().flatMap(List::stream).map(button -> button.getCallbackData()))
                 .contains(session.bind(ExportBot.CB_FROM_START), session.bind(ExportBot.CB_BACK_TO_DATE_CHOICE));
     }
+
+    @Test
+    void unchangedNavigationAndFailedStatusEditsNeverDuplicateTheMessage() throws TelegramApiException {
+        var client = mock(TelegramClient.class);
+        when(client.execute(any(EditMessageText.class)))
+                .thenThrow(new TelegramApiException("Bad Request: message is not modified"))
+                .thenThrow(new TelegramApiException("status unavailable"));
+        var outbound = new BotMessenger(client, "synthetic");
+        outbound.editMessage(OWNER, 7, "Menu", keyboards.mainMenuKeyboard(language));
+        outbound.editMessageWithoutKeyboard(OWNER, 8, "Finished");
+        outbound.editMessage(OWNER, 9, "Finished", null);
+        verify(client, never()).execute(any(SendMessage.class));
+    }
 }

@@ -78,6 +78,7 @@ class BotSubscriptionCommands {
         private long generation;
         private Set<String> actions = Set.of();
         private Long chatRef;
+        private Long reviewedPausedId;
         private String channel;
         private Long subscriptionId;
         private int periodIndex;
@@ -115,7 +116,7 @@ class BotSubscriptionCommands {
         User user = message.getFrom();
         String input = message.getText().strip();
         String[] parts = input.split("\\s+");
-        String command = parts[0].split("@", 2)[0];
+        String command = parts[0];
         Flow flow = flows.get(user.getId());
         boolean channelReply = !input.startsWith("/") && flow != null && flow.chatId == message.getChatId()
                 && flow.replyId > 0 && message.getReplyToMessage() != null
@@ -220,7 +221,7 @@ class BotSubscriptionCommands {
     }
 
     private void selectChannel(Flow flow, User user, BotLanguage lang, String input) {
-        var target = eligibility.check(input, BotInputParser.extractUsername(input), BotInputParser.extractTopicId(input));
+        var target = eligibility.check(input);
         if (!target.eligible()) {
             show(flow, lang, Screen.BAD_CHANNEL, null);
             return;
@@ -232,7 +233,7 @@ class BotSubscriptionCommands {
         }
         Instant now = Instant.now();
         users.upsert(flow.owner, user.getUserName(), QueueDisplayBuilder.displayName(user), now);
-        Chat chat = chats.upsert(target.canonicalIdentifier(), input, target.topicId(),
+        Chat chat = chats.upsert(target.canonicalIdentifier(), target.displayName(), target.topicId(),
                 info == null ? null : info.getTitle(), now);
         flow.chatRef = chat.getId();
         flow.channel = ChatEligibilityService.withTopic(target.displayName(), target.topicId());
@@ -285,8 +286,8 @@ class BotSubscriptionCommands {
                 show(flow, lang, Screen.REVIEW, null);
             }
             case "create" -> {
-                var created = subscriptions.create(flow.owner, flow.chatRef, PERIODS.get(flow.periodIndex),
-                        time(flow), null, flow.links);
+                var created = subscriptions.createReviewed(flow.owner, flow.chatRef, PERIODS.get(flow.periodIndex),
+                        time(flow), flow.links, flow.reviewedPausedId);
                 showCard(flow, lang, created);
             }
             case "pause" -> changeStatus(flow, lang, SubscriptionStatus.ACTIVE);
@@ -395,8 +396,8 @@ class BotSubscriptionCommands {
             return flow.channel;
         }
         return chatRepository.findById(subscription.getChatRefId())
-                .map(chat -> ChatEligibilityService.withTopic(
-                        chat.getChatIdRaw().replaceFirst("^https?://t\\.me/([^/]+).*$", "@$1"), chat.getTopicId()))
+                .map(chat -> ChatEligibilityService.storedDisplayName(
+                        chat.getCanonicalChatId(), chat.getChatIdRaw(), chat.getTopicId()))
                 .orElse(String.valueOf(subscription.getChatRefId()));
     }
 
@@ -449,8 +450,10 @@ class BotSubscriptionCommands {
                     i18n.msg(lang, TEXT + "period." + PERIODS.indexOf(subscription.getPeriodHours())),
                     subscription.getDesiredTimeMsk(), linkValue(lang, subscription.isPreserveLinks()));
             case REVIEW -> {
-                String notice = visibleSubscriptions(flow.owner).stream()
-                        .filter(row -> row.getStatus() == SubscriptionStatus.PAUSED).count() == 1
+                var paused = visibleSubscriptions(flow.owner).stream()
+                        .filter(row -> row.getStatus() == SubscriptionStatus.PAUSED).toList();
+                flow.reviewedPausedId = paused.size() == 1 ? paused.getFirst().getId() : null;
+                String notice = flow.reviewedPausedId != null
                         ? i18n.msg(lang, TEXT + "paused_replace") : "";
                 yield i18n.msg(lang, key, flow.channel, i18n.msg(lang, TEXT + "period." + flow.periodIndex),
                         time(flow), linkValue(lang, flow.links), notice);
