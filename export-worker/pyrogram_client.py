@@ -1801,6 +1801,16 @@ class TelegramClient:
             logger.error(f"Cache sync retry failed for chat {chat_id}: {retry_error}")
         return None, False
 
+    def _validate_numeric_fallback(self, chat_info: dict, requested_id: int) -> Optional[str]:
+        # A username can move to another public channel while the cached
+        # mapping or even the preceding GetChannels result is still in use.
+        rejection = self._validate_public_export_chat(chat_info, requested_id)
+        if rejection:
+            return rejection
+        if chat_info["id"] != requested_id:
+            return "CHAT_NOT_ACCESSIBLE"
+        return None
+
     async def _resolve_via_raw_channel(
         self, chat_id: int, is_cancelled_fn: Optional[CancelCheck],
     ):
@@ -1829,7 +1839,7 @@ class TelegramClient:
                     chat = await self.client.get_chat(chat_id)
                 logger.info(f"Resolved public channel {chat_id} via raw MTProto")
                 chat_info = await self._export_chat_info(chat)
-                rejection = self._validate_public_export_chat(chat_info, chat_id)
+                rejection = self._validate_numeric_fallback(chat_info, chat_id)
                 if rejection:
                     return (False, None, rejection), False
                 # Сохранить canonical mapping
@@ -1878,7 +1888,7 @@ class TelegramClient:
             chat = await self.client.get_chat(username)
             logger.info(f"Resolved chat {chat_id} via canonical mapping → @{username}")
             chat_info = await self._export_chat_info(chat)
-            rejection = self._validate_public_export_chat(chat_info, chat_id)
+            rejection = self._validate_numeric_fallback(chat_info, chat_id)
             if rejection:
                 return (False, None, rejection)
             return (True, chat_info, None)

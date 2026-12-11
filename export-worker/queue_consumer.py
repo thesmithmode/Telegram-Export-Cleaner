@@ -155,8 +155,17 @@ if ARGV[6] ~= '' then
 end
 redis.call('RPUSH', KEYS[1], ARGV[1])
 if matched and ARGV[4] ~= '' then
+    -- Java checks this marker before accepting a persistent cancellation.
+    -- Publish it only for the exact rejected claim, together with the event.
+    local failed_key = 'job:failed:' .. ARGV[6]
+    local marker = redis.pcall('SET', failed_key, ARGV[4], 'EX', ARGV[3], 'NX')
+    if type(marker) == 'table' and marker.err then
+        redis.call('RPOP', KEYS[1])
+        return marker
+    end
     local event = redis.pcall('XADD', KEYS[2], 'MAXLEN', '~', 100000, '*', 'payload', ARGV[4])
     if type(event) == 'table' and event.err then
+        if marker then redis.call('DEL', failed_key) end
         redis.call('RPOP', KEYS[1])
         return event
     end
