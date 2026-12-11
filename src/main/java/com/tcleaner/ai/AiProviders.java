@@ -55,7 +55,7 @@ public class AiProviders {
     public static final class Failure extends RuntimeException {
         private final Error error;
         private final Integer providerStatus;
-        private final String providerCode;
+        private final String diagnosticCode;
         public Failure(Error error) {
             this(error, (String) null);
         }
@@ -63,7 +63,7 @@ public class AiProviders {
             super(error.name());
             this.error = error;
             this.providerStatus = null;
-            this.providerCode = diagnosticCode;
+            this.diagnosticCode = diagnosticCode;
         }
         private Failure(Error error, int status, String code) {
             this(error, status, "Z.ai", code);
@@ -72,7 +72,7 @@ public class AiProviders {
             super(error.name() + " (HTTP " + status + (code == null ? "" : ", " + providerName + " code " + code) + ")");
             this.error = error;
             this.providerStatus = status;
-            this.providerCode = code;
+            this.diagnosticCode = code;
         }
 
         public Error error() {
@@ -83,8 +83,15 @@ public class AiProviders {
             return providerStatus;
         }
 
+        /** Safe diagnostic identifier, either locally generated or derived from the provider. */
+        public String diagnosticCode() {
+            return diagnosticCode;
+        }
+
+        /** @deprecated Use diagnosticCode(); this value is not necessarily provider-issued. */
+        @Deprecated
         public String providerCode() {
-            return providerCode;
+            return diagnosticCode();
         }
     }
 
@@ -635,8 +642,13 @@ public class AiProviders {
         return request -> {
             var response = client.sendAsync(request, ignored -> new BoundedResponse(responseLimit(request)));
             try {
-                var result = response.get(65, java.util.concurrent.TimeUnit.SECONDS);
+                long waitMillis = request.uri().getRawPath().equals("/api/v1/models/user")
+                        && "openrouter.ai".equalsIgnoreCase(request.uri().getHost())
+                        ? Math.max(1, request.timeout().orElse(Duration.ofSeconds(12)).toMillis()) : 65_000;
+                var result = response.get(waitMillis, java.util.concurrent.TimeUnit.MILLISECONDS);
                 return new Reply(result.statusCode(), result.body());
+            } catch (java.util.concurrent.TimeoutException ex) {
+                throw new java.net.http.HttpTimeoutException("Response deadline exceeded");
             } catch (java.util.concurrent.ExecutionException ex) {
                 // Preserve the typed error from the body subscriber or HttpClient.
                 if (ex.getCause() instanceof Exception cause) {
