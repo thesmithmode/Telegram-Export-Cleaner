@@ -638,4 +638,33 @@ class SubscriptionServiceTest {
         assertThat(subscriptionService.listForUser(BOT_USER_ID, PageRequest.of(0, 10)).getTotalElements())
                 .isEqualTo(1);
     }
+
+    @Test
+    void confirmationWithoutAnOutstandingPromptCannotRefreshTheDeadline() {
+        var sub = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "10:00", null);
+        assertThatThrownBy(() -> subscriptionService.confirmReceived(sub.getId()))
+                .isInstanceOf(java.util.NoSuchElementException.class);
+    }
+
+    @Test
+    void restartAfterClaimAndBeforeEnqueueRecoversExactlyOneOriginalWindow() {
+        var sub = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "10:00", null);
+        subscriptionRepo.flush();
+        assertThat(subscriptionService.claimRun(sub.getId(), sub.getVersion())).isTrue();
+        entityManager.clear();
+        var claimed = subscriptionRepo.findById(sub.getId()).orElseThrow();
+        var producer = mock(com.tcleaner.bot.ExportJobProducer.class);
+        when(producer.enqueueSubscription(anyLong(), anyLong(), anyString(), any(), anyString(), anyString(),
+                anyLong(), org.mockito.ArgumentMatchers.anyBoolean())).thenReturn("sub_fixture");
+        var scheduler = new SubscriptionScheduler(subscriptionRepo, subscriptionService, producer, chatRepo,
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+        scheduler.runDueSubscriptions();
+        entityManager.clear();
+        scheduler.runDueSubscriptions();
+        var end = java.time.LocalDateTime.ofInstant(claimed.getLastRunAt(), java.time.ZoneOffset.UTC)
+                .truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        var format = java.time.format.DateTimeFormatter.ISO_LOCAL_DATE_TIME;
+        verify(producer, times(1)).enqueueSubscription(BOT_USER_ID, BOT_USER_ID, "-100123456789", null,
+                format.format(end.minusHours(24)), format.format(end), sub.getId(), false);
+    }
 }
