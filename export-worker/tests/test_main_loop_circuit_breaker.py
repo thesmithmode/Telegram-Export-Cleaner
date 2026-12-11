@@ -103,34 +103,23 @@ async def test_main_loop_resets_counter_on_success(monkeypatch):
     worker.cleanup.assert_awaited()
 
 
-@pytest.mark.skip(
-    reason="TODO: CancelledError из patched asyncio.sleep утекает наружу worker.run() "
-    "вместо обработки в except asyncio.CancelledError. Формула backoff в main.py:1304 "
-    "(`min(60.0, 2.0 ** consecutive_errors)`) совпадает с ожиданием теста. Нужен глубокий "
-    "разбор pytest-asyncio + patch('asyncio.sleep') interaction. Активирован при подключении "
-    "файла в argv — pre-existing tech debt, не блокер для текущей итерации coverage."
-)
 @pytest.mark.asyncio
 async def test_main_loop_uses_exponential_backoff(monkeypatch):
-    """Backoff между ошибками растёт экспоненциально, capped 60s."""
-    threshold = 100  # высокий чтобы не выйти
-    monkeypatch.setattr(main_module.settings, "MAIN_LOOP_MAX_CONSECUTIVE_ERRORS", threshold, raising=False)
-
-    sleep_calls = []
-    cancel_after = 5
-
-    async def fake_sleep(seconds):
-        sleep_calls.append(seconds)
-        if len(sleep_calls) >= cancel_after:
-            raise asyncio.CancelledError()
-
-    worker = _build_worker_with_failing_queue(error_count=0)
-
-    with patch("asyncio.sleep", new=fake_sleep):
+    """Observe the 60s cap twice, then cancel at the next queue read."""
+    monkeypatch.setattr(main_module.settings, "MAIN_LOOP_MAX_CONSECUTIVE_ERRORS", 10)
+    worker = _build_worker_with_failing_queue(error_count=7)
+    worker.queue_consumer.get_job.side_effect = [
+        *[RuntimeError("upstream") for _ in range(7)], asyncio.CancelledError(),
+    ]
+    # Background tasks have independent sleep schedules.
+    worker._publish_liveness = AsyncMock()
+    worker._renew_waiting_leases = AsyncMock()
+    worker._review_recovery_queue = AsyncMock()
+    with patch("asyncio.sleep", new_callable=AsyncMock) as sleep:
         await worker.run()
 
-    # 2^1=2, 2^2=4, 2^3=8, 2^4=16, 2^5=32 — растёт
-    assert sleep_calls == [2.0, 4.0, 8.0, 16.0, 32.0]
+    assert [call.args[0] for call in sleep.await_args_list] == [2, 4, 8, 16, 32, 60, 60]
+    worker.cleanup.assert_awaited_once()
 
 
 @pytest.mark.asyncio
