@@ -100,3 +100,25 @@ deployment_check_dashboard() (
   done
   return 1
 )
+
+# Check the actual bind mounts, including stopped containers. No previous
+# containers is the first-install case. Docker errors must not look like it.
+deployment_check_data_mounts() {
+  local base=$1 containers name directory destination source
+  containers=$(docker ps -a --format '{{.Names}}') || return 1
+  while read -r name directory destination; do
+    if ! grep -Fxq "$name" <<< "$containers"; then
+      continue
+    fi
+    source=$(docker inspect --format \
+      "{{range .Mounts}}{{if and (eq .Destination \"$destination\") (eq .Type \"bind\")}}{{.Source}}{{end}}{{end}}" \
+      "$name") || return 1
+    if [[ -z "$source" || ! "$source" -ef "$base/$directory" ]]; then
+      echo "FAIL: HOST_DATA_PATH does not match the previous $name data mount" >&2
+      return 1
+    fi
+  done <<'MOUNTS'
+telegram-export-java-bot dashboard /data/stats
+telegram-export-worker cache /data/cache
+MOUNTS
+}

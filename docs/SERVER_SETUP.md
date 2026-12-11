@@ -177,6 +177,8 @@ sidecar `recovery:review:meta:telegram_export_recovery_review`; recovery
 
 Значение `TELEGRAM_CLEANER_BASE` должно совпадать с `HOST_DATA_PATH` из `.env`. Если репозиторий или данные размещены в других каталогах, обновите оба абсолютных пути в cron-команде.
 
+Перед резервным копированием при деплое сверяются каталоги dashboard и cache с bind mounts существующих контейнеров, включая остановленные. При расхождении деплой прерывается. Перенос данных на другой диск требует отдельной миграции.
+
 Production pipeline запускает этот backup автоматически до первого
 `docker compose up` и прерывает deploy при любой ошибке snapshot или integrity
 check. Для отдельного ручного создания backup:

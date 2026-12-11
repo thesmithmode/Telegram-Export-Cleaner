@@ -300,6 +300,7 @@ jobs:
                 exit 1
                 ;;
             esac
+            deployment_check_data_mounts "$HOST_DATA_PATH" || exit 1
             # Bounded, read-only evidence for stats ingestion before/after deploy.
             # No payloads, user IDs or credentials are printed.
             stats_snapshot() {
