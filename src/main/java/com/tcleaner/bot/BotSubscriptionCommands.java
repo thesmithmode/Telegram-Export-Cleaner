@@ -178,7 +178,10 @@ class BotSubscriptionCommands {
             String prefix = flow == null ? "" : PREFIX + flow.generation + ":";
             if (flow == null || expired(flow) || flow.messageId != message.getMessageId()
                     || !data.startsWith(prefix) || !flow.actions.contains(data.substring(prefix.length()))) {
-                messenger.send(chatId, i18n.msg(lang, TEXT + "stale"));
+                var reopen = InlineKeyboardButton.builder().text(i18n.msg(lang, TEXT + "open"))
+                        .callbackData(OPEN).build();
+                messenger.sendWithKeyboard(chatId, i18n.msg(lang, TEXT + "stale"),
+                        InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(reopen)).build());
                 return true;
             }
             transition(flow, data.substring(prefix.length()), user, lang);
@@ -438,7 +441,14 @@ class BotSubscriptionCommands {
             flow.messageId = messenger.sendWithKeyboardGetId(flow.chatId, text, keyboard);
         }
         if (screen == Screen.CHANNEL || screen == Screen.BAD_CHANNEL) {
-            flow.replyId = messenger.askSensitiveReply(flow.chatId, i18n.msg(lang, TEXT + "reply_channel"));
+            String prompt = i18n.msg(lang, TEXT + "reply_channel");
+            flow.replyId = messenger.askSensitiveReply(flow.chatId, prompt);
+            if (flow.replyId <= 0 && flow.messageId > 0) {
+                // Keep the addressable card even if Telegram also refuses the hint edit.
+                // Ordinary messages must remain available for manual exports.
+                flow.replyId = flow.messageId;
+                messenger.tryEditMessage(flow.chatId, flow.messageId, text + "\n\n" + prompt, keyboard);
+            }
         }
     }
 

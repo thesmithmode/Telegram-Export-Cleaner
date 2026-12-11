@@ -24,13 +24,14 @@ public class BotKeyboards {
     static final String SETTINGS_LINKS_DISABLE = "settings:links:off";
     static final String FEEDBACK = "feedback:write";
     static final String NEW_EXPORT = "export:new";
+    static final String RETRY_EXPORT = "retry_export";
     static final String KEEP_FROM = "keep_from";
     static final String CANCEL_REMINDER = "cancel_reminder:";
     static final String SETTINGS_BACK = "settings:back";
 
     static boolean isRangeAction(String action) {
         return switch (action) {
-            case KEEP_FROM, ExportBot.CB_EXPORT_ALL, ExportBot.CB_DATE_RANGE, ExportBot.CB_FROM_START, ExportBot.CB_TO_TODAY,
+            case RETRY_EXPORT, KEEP_FROM, ExportBot.CB_EXPORT_ALL, ExportBot.CB_DATE_RANGE, ExportBot.CB_FROM_START, ExportBot.CB_TO_TODAY,
                     ExportBot.CB_LAST_24H, ExportBot.CB_LAST_3D, ExportBot.CB_LAST_7D, ExportBot.CB_LAST_30D,
                     ExportBot.CB_BACK_TO_MAIN, ExportBot.CB_BACK_TO_DATE_CHOICE, ExportBot.CB_BACK_TO_FROM_DATE -> true;
             default -> false;
@@ -42,6 +43,12 @@ public class BotKeyboards {
             case AWAITING_DATE_CHOICE -> dateChoiceKeyboard(lang);
             case AWAITING_FROM_DATE -> fromDateKeyboard(lang, session.getFromDate());
             case AWAITING_TO_DATE -> toDateKeyboard(lang);
+            case AWAITING_RETRY -> InlineKeyboardMarkup.builder()
+                    .keyboardRow(new InlineKeyboardRow(button(lang, "bot.ai.retry", RETRY_EXPORT)))
+                    .keyboardRow(new InlineKeyboardRow(
+                            button(lang, "bot.button.back", ExportBot.CB_BACK_TO_DATE_CHOICE),
+                            button(lang, "bot.button.main_menu", ExportBot.CB_BACK_TO_MAIN)))
+                    .build();
             case IDLE -> throw new IllegalStateException("No active export prompt");
         };
         keyboard.getKeyboard().forEach(row -> row.forEach(button ->

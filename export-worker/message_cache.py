@@ -1443,6 +1443,15 @@ class MessageCache:
         chat_id_int = int(chat_id)
         root = self._artifact_root()
         root.mkdir(parents=True, exist_ok=True)
+        # Keep the existing artifact until its replacement is durable. This
+        # optional copy must leave room for the journal and SQLite writes.
+        reserve = max(0, settings.EXPORT_MIN_FREE_DISK_MB) * 1024 * 1024
+        try:
+            if shutil.disk_usage(root).free < file_size + reserve:
+                return None
+        except OSError as exc:
+            logger.warning("Skipping TXT cache copy: cannot check free space: %s", exc)
+            return None
         final_path = self._artifact_file_path(
             chat_id_int, topic_id, coverage_max_id, message_count,
         )

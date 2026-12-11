@@ -167,6 +167,11 @@ public class ExportBotCallbackHandler {
         }
 
         switch (data) {
+            case BotKeyboards.RETRY_EXPORT -> {
+                if (requireState(chatId, session, lang, UserSession.State.AWAITING_RETRY)) {
+                    commandHandler.startExport(chatId, userId, messageId, admission, session.retryPreset());
+                }
+            }
             case ExportBot.CB_EXPORT_ALL -> {
                 if (!requireState(chatId, session, lang, UserSession.State.AWAITING_DATE_CHOICE)) {
                     return;
@@ -244,7 +249,7 @@ public class ExportBotCallbackHandler {
                         keyboards.mainMenuKeyboard(lang));
             }
             case ExportBot.CB_BACK_TO_DATE_CHOICE -> {
-                if (!requireState(chatId, session, lang,
+                if (!requireState(chatId, session, lang, UserSession.State.AWAITING_RETRY,
                         UserSession.State.AWAITING_FROM_DATE, UserSession.State.AWAITING_TO_DATE)) {
                     return;
                 }

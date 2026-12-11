@@ -353,6 +353,17 @@ class AiProvidersTest {
     }
 
     @Test
+    void recognizesPastedSettingsWithoutBlockingQuestionsAboutTheirNames() {
+        assertThat(AiProviders.recognizableKey("export GOOGLE_API_KEY='AIza" + "k".repeat(35) + "'")).isTrue();
+        assertThat(AiProviders.recognizableKey("config:\n  token: " + "ab".repeat(16) + "." + "s".repeat(16))).isTrue();
+        assertThat(AiProviders.recognizableKey("What does Authorization: Bearer mean?")).isFalse();
+        assertThat(AiProviders.recognizableKey("Show GOOGLE_API_KEY and ANTHROPIC_API_KEY in this export")).isFalse();
+        assertThat(AiProviders.recognizableKey("Authorization: Bearer sk-...")).isFalse();
+        assertThat(AiProviders.recognizableKey("Which task-release_notes_december_2026 was approved?")).isFalse();
+        assertThat(AiProviders.recognizableKey(null)).isFalse();
+    }
+
+    @Test
     void recognizesOnlyProviderPrefixesOrTheDocumentedOpaqueKeyShape() {
         assertThat(AiProviders.recognizableKey("sk-ant-fixture_12345678901234567890")).isTrue();
         assertThat(AiProviders.recognizableKey("sk-generic-fixture_12345678901234567890")).isTrue();

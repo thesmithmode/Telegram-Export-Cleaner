@@ -18,6 +18,8 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.time.format.DateTimeParseException;
 
 // Идемпотентность по UNIQUE(task_id): late-arriving completed до started → merge COALESCE(new, old).
@@ -130,7 +132,7 @@ public class ExportEventIngestionService {
             eventRepository.save(created);
             statsCacheInvalidator.afterExportWrite(created.getBotUserId());
             recordFirstOutcome(user, created);
-            updateSubscriptionOnTerminal(created);
+            updateSubscriptionOnTerminal(created, payload);
             return;
         }
 
@@ -179,7 +181,7 @@ public class ExportEventIngestionService {
                     saved.getBotUserId(), payload.getUsername(),
                     payload.getDisplayName(), payload.getTs());
             recordFirstOutcome(user, saved);
-            updateSubscriptionOnTerminal(saved);
+            updateSubscriptionOnTerminal(saved, payload);
             return;
         }
 
@@ -196,26 +198,49 @@ public class ExportEventIngestionService {
         }
         if (shouldApplyLateSubscriptionOutcome(
                 prev, desiredStatus, prevSubscriptionId, payload.getSubscriptionId())) {
-            updateSubscriptionOnTerminal(saved);
+            updateSubscriptionOnTerminal(saved, payload);
         }
     }
 
     // CANCELLED не трогаем — юзер сам отменил, consecutive_failures не растёт.
-    private void updateSubscriptionOnTerminal(ExportEvent event) {
+    private void updateSubscriptionOnTerminal(ExportEvent event, StatsEventPayload payload) {
         Long subscriptionId = event.getSubscriptionId();
-        if (subscriptionId == null) {
+        if (subscriptionId == null || (event.getStatus() != ExportStatus.COMPLETED
+                && event.getStatus() != ExportStatus.FAILED)) {
+            return;
+        }
+        // A reclaimed stream entry still belongs in export history and totals. Only the
+        // latest dispatch may change the delivery cursor and consecutive failure count.
+        Instant boundary = subscriptionBoundary(payload);
+        if (boundary != null && subscriptionService.findById(subscriptionId)
+                .map(sub -> sub.getLastRunAt())
+                .filter(run -> boundary.isBefore(run.truncatedTo(ChronoUnit.SECONDS))).isPresent()) {
             return;
         }
         try {
             if (event.getStatus() == ExportStatus.COMPLETED) {
                 subscriptionService.recordSuccess(subscriptionId);
-            } else if (event.getStatus() == ExportStatus.FAILED) {
+            } else {
                 subscriptionService.recordFailure(subscriptionId);
             }
         } catch (RuntimeException ex) {
             log.warn("Не удалось обновить lifecycle подписки {} по событию task={}: {}",
                     subscriptionId, event.getTaskId(), ex.getMessage());
         }
+    }
+
+    private static Instant subscriptionBoundary(StatsEventPayload payload) {
+        // The scheduler sends a UTC local timestamp, inclusive to one second. A retry
+        // may be published after the next job started, so prefer that exact window.
+        String end = payload.getToDate();
+        if (end != null && end.length() > 10) {
+            try {
+                return LocalDateTime.parse(end).toInstant(ZoneOffset.UTC);
+            } catch (DateTimeParseException ignored) {
+                // Older workers may supply only a date or no usable window.
+            }
+        }
+        return payload.getTs();
     }
 
     private static void recordFirstOutcome(BotUser user, ExportEvent event) {

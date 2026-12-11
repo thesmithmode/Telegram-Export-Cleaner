@@ -40,7 +40,7 @@ from queue_consumer import (
     create_queue_consumer,
 )
 from redis_ops import RedisKeys, RedisOps
-from java_client import JavaBotClient, ProgressTracker, _safe_err, create_java_client
+from java_client import JavaBotClient, ProgressTracker, _safe_err, create_java_client, on_document_confirmed
 from message_cache import MessageCache
 from delivery_journal import DeliveryJournal
 from models import ExportRequest, ExportedMessage, SendResponsePayload
@@ -1052,6 +1052,10 @@ class ExportWorker:
         receipt["job"] = job.model_dump(include={
             "task_id", "user_id", "chat_id", "topic_id", "source", "subscription_id",
         })
+        # Terminal events may be published after a restart, long after the
+        # original subscription window. Old receipts simply omit this field.
+        if job.to_date is not None:
+            receipt["job"]["to_date"] = job.to_date
         self._note_terminal_result(job.task_id)
         self._pending_deliveries[job.task_id] = receipt
         if self._delivery_journal:
@@ -1191,13 +1195,18 @@ class ExportWorker:
             )
             await self.heartbeat(job.task_id, stage="send")
 
+        def confirm_document(size: int) -> None:
+            nonlocal receipt
+            if receipt is None:
+                receipt = self._remember_confirmed_delivery(job, msg_count, size)
+
         payload._before_delivery = before_delivery
         try:
             workspace = (
                 linked_export_workspace(settings.EXPORT_TEMP_DIR)
                 if job.preserve_links else nullcontext()
             )
-            with workspace:
+            with workspace, on_document_confirmed(confirm_document):
                 if empty_subscription:
                     if job.user_chat_id:
                         await payload.begin_delivery()
@@ -1215,7 +1224,7 @@ class ExportWorker:
                     )
                 else:
                     success = await self.java_client.send_response(payload)
-                if success:
+                if success and receipt is None:
                     receipt = self._remember_confirmed_delivery(
                         job, msg_count,
                         direct_bytes_count if direct_cache_export else payload.converted_bytes,
@@ -2052,7 +2061,13 @@ class ExportWorker:
             await self.message_cache.finish_date_refresh(job.chat_id, tid)
 
         if spool_file is not None:
-            spool_file.close()
+            try:
+                spool_file.close()
+            except OSError:
+                # Buffered writes can first fail on close, before ownership
+                # of the file is transferred to the JSONL iterator.
+                discard_spool()
+                raise
 
         if (
             use_cache
@@ -2278,11 +2293,17 @@ class ExportWorker:
                 return
             # Do not mark an interrupted upload as failed: Telegram may have
             # accepted it. Leave staging and its delivery fence intact for
-            # restart recovery, including any locally journaled confirmation.
+            # recovery on the next poll, without waiting for a restart.
             async with asyncio.timeout(30):
-                if self.control_redis and await self.control_redis.exists(
-                    f"job:delivery-started:{job.task_id}"
+                # Once the local send stage has started, schedule recovery
+                # even if Redis is temporarily unreachable at the deadline.
+                if state["stage"] == "send" or (
+                    self.control_redis and await self.control_redis.exists(
+                        f"job:delivery-started:{job.task_id}"
+                    )
                 ):
+                    if self.queue_consumer:
+                        self.queue_consumer.recovery_pending = True
                     logger.warning("Delivery of %s is unconfirmed; preserving staging", job.task_id)
                 elif await self.is_cancelled(job.task_id):
                     await self._finalize_cancelled_job(job)
