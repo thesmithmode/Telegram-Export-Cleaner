@@ -226,6 +226,29 @@ class ExportJobProducerRedisIntegrationTest {
     }
 
     @Test
+    void laterArrivalsDoNotMoveTheInitialCardBehindThem() {
+        var controlled = org.mockito.Mockito.spy(producer);
+        var messenger = mock(BotMessenger.class);
+        var users = mock(BotUserUpserter.class);
+        var sessions = new BotSessionRegistry();
+        var i18n = new BotI18n(new BotI18nConfig().botMessageSource());
+        var lang = com.tcleaner.core.BotLanguage.EN;
+        when(users.resolveLanguage(userId)).thenReturn(lang);
+        var commands = new ExportBotCommandHandler(controlled, messenger, i18n,
+                new BotKeyboards(i18n), sessions, users, new QueueDisplayBuilder(i18n));
+        org.mockito.Mockito.doAnswer(call -> {
+            String id = seedQueuedExport("first");
+            redis.opsForList().rightPush(queueName, "later arrival");
+            return id;
+        }).when(controlled).enqueue(userId, userId, "fixture", null, null, null,
+                i18n.msg(lang, "bot.button.cancel_export"));
+        commands.handleMessageText(userId, userId, "@fixture", BotWorkAdmission.IMMEDIATE);
+        commands.startExport(userId, userId, 0, BotWorkAdmission.IMMEDIATE);
+        verify(messenger).sendWithKeyboardGetId(org.mockito.ArgumentMatchers.eq(userId),
+                org.mockito.ArgumentMatchers.contains(i18n.msg(lang, "bot.queue.starting")), any());
+    }
+
+    @Test
     void acceptedCancelCannotExpireWhileThePayloadRemainsQueued() throws Exception {
         String taskId = seedQueuedExport("durable_cancel");
         assertThat(producer.requestCancelIfCurrent(userId, taskId).accepted()).isTrue();
