@@ -350,13 +350,13 @@ class OpenRouterAdapterTest {
     void catalogPaginatesAfterAFullPageAndStopsAtTheFirstShortPage() {
         AtomicInteger pages = new AtomicInteger();
         String repeatedModel = "{\"id\":\"vendor/paged\",\"context_length\":8192}";
-        String fullPage = "{\"data\":[" + (repeatedModel + ",").repeat(999) + repeatedModel + "]}";
+        String fullPage = "{\"data\":[" + (repeatedModel + ",").repeat(199) + repeatedModel + "]}";
         var providers = new AiProviders(new ObjectMapper(), request -> {
             if (request.uri().getPath().endsWith("/key")) {
                 return reply(200, "{\"data\":{}}");
             }
             int page = pages.getAndIncrement();
-            assertThat(request.uri().getRawQuery()).contains("offset=" + (page * 1000));
+            assertThat(request.uri().getRawQuery()).isEqualTo("limit=200&offset=" + (page * 200) + "&output_modalities=text");
             return reply(200, page == 0 ? fullPage : "{\"data\":[]}");
         }, "", "");
 
@@ -370,7 +370,7 @@ class OpenRouterAdapterTest {
     void catalogFailsClosedWhenEveryPageIsFull() {
         AtomicInteger pages = new AtomicInteger();
         String repeatedModel = "{\"id\":\"vendor/paged\",\"context_length\":8192}";
-        String fullPage = "{\"data\":[" + (repeatedModel + ",").repeat(999) + repeatedModel + "]}";
+        String fullPage = "{\"data\":[" + (repeatedModel + ",").repeat(199) + repeatedModel + "]}";
         var providers = new AiProviders(new ObjectMapper(), request -> {
             if (request.uri().getPath().endsWith("/key")) {
                 return reply(200, "{\"data\":{}}");

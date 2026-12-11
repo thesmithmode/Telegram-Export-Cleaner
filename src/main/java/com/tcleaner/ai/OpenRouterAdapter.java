@@ -17,7 +17,8 @@ import java.util.Map;
 final class OpenRouterAdapter implements AiProviders.Adapter {
     private static final String BASE = "https://openrouter.ai/api/v1";
     private static final String CHAT_ENDPOINT = "/api/v1/chat/completions";
-    private static final String TEXT_MODELS_QUERY = "?limit=1000&offset=%d&output_modalities=text";
+    private static final int CATALOG_PAGE_SIZE = 200;
+    private static final String TEXT_MODELS_QUERY = "?limit=%d&offset=%d&output_modalities=text";
     private static final int MAX_PAGES = 20;
     // Free Router can select models with differing context limits (up to 200k); cap our planner's budget.
     private static final AiProviders.Model FREE_ROUTER = new AiProviders.Model("openrouter/free", 24_576,
@@ -68,10 +69,10 @@ final class OpenRouterAdapter implements AiProviders.Adapter {
             if (System.nanoTime() >= deadline || Thread.currentThread().isInterrupted()) {
                 throw new AiProviders.Failure(AiProviders.Error.NETWORK);
             }
-            int offset = page * 1000;
+            int offset = page * CATALOG_PAGE_SIZE;
             JsonNode catalog;
             try {
-                catalog = call(secret, "/models/user" + TEXT_MODELS_QUERY.formatted(offset), null);
+                catalog = call(secret, "/models/user" + TEXT_MODELS_QUERY.formatted(CATALOG_PAGE_SIZE, offset), null);
             } catch (AiProviders.Failure ex) {
                 if (ex.error() == AiProviders.Error.CATALOG_FORBIDDEN) {
                     return new AiProviders.CatalogResult(List.of(), AiProviders.CatalogState.FORBIDDEN);
@@ -88,7 +89,7 @@ final class OpenRouterAdapter implements AiProviders.Adapter {
                     models.putIfAbsent(model.id(), model);
                 }
             }
-            if (entries.size() < 1000) {
+            if (entries.size() < CATALOG_PAGE_SIZE) {
                 var result = new ArrayList<AiProviders.Model>(models.values());
                 result.sort(Comparator.comparingInt(OpenRouterAdapter::priceCategory)
                         .thenComparing(AiProviders.Model::id));
@@ -263,12 +264,20 @@ final class OpenRouterAdapter implements AiProviders.Adapter {
             throw ex;
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
-            throw new AiProviders.Failure(AiProviders.Error.NETWORK);
+            throw new AiProviders.Failure(AiProviders.Error.NETWORK, requestStage(route) + "_interrupted");
         } catch (java.net.http.HttpTimeoutException ex) {
-            throw new AiProviders.Failure(AiProviders.Error.TIMEOUT);
+            throw new AiProviders.Failure(AiProviders.Error.TIMEOUT, requestStage(route) + "_timeout");
+        } catch (com.fasterxml.jackson.core.JsonProcessingException ex) {
+            throw new AiProviders.Failure(AiProviders.Error.RESPONSE, requestStage(route) + "_invalid_json");
         } catch (Exception ex) {
-            throw new AiProviders.Failure(AiProviders.Error.NETWORK);
+            // Diagnostics may name the endpoint group and exception class, never messages, data or credentials.
+            throw new AiProviders.Failure(AiProviders.Error.NETWORK, requestStage(route) + "_"
+                    + ex.getClass().getSimpleName().toLowerCase(java.util.Locale.ROOT));
         }
+    }
+
+    private static String requestStage(String route) {
+        return route.equals("/key") ? "key" : route.startsWith("/models/user?") ? "catalog" : "recap";
     }
 
     private AiProviders.Failure httpFailure(int status, String route, boolean generation, byte[] raw) {
