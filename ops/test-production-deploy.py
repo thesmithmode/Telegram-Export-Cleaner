@@ -131,6 +131,48 @@ echo ok
                 self.assertIn("removed-worker", result.stdout)
                 self.assertEqual(result.stdout.count("restored-checkpoint"), 1, result.stdout)
 
+    def test_only_current_main_can_publish_latest_and_deploy(self):
+        workflow = (LIBRARY.parent.parent / ".github/workflows/build.yml").read_text()
+        build, deploy = workflow.split("\n  deploy:", 1)
+        self.assertNotIn("type=raw,value=latest", build)
+        self.assertEqual(build.count("latest=false"), 2)
+        self.assertLess(deploy.index("deployment_require_head"), deploy.index("Copy deployment files"))
+        self.assertLess(deploy.index("deployment_promote"), deploy.index("Publish latest"))
+        for candidate, remote, allowed in (("a", "b", False), ("a", "a", True), ("a", "", False)):
+            with self.subTest(candidate=candidate, remote=remote):
+                result, _, _ = self.run_function(f'''
+                    git() {{ echo "{remote*40} refs/heads/main"; }}
+                    deployment_require_head "{candidate*40}"
+                    echo mutated
+                ''')
+                self.assertEqual("mutated" in result.stdout, allowed, result.stdout)
+
+    def test_redirect_cannot_mask_a_broken_https_dashboard(self):
+        workflow = (LIBRARY.parent.parent / ".github/workflows/build.yml").read_text()
+        smoke = workflow.split('            case "$DOMAIN" in', 1)[1]
+        smoke = 'case "$DOMAIN" in' + smoke.split('            echo "=== END TRAEFIK DIAGNOSTICS', 1)[0]
+        for status, body, valid in (("404", "", False), ("502", "", False), ("200", "default", False),
+                                    ("200", '<h1 class="login-form__title">Telegram Export Cleaner</h1>', True)):
+            with self.subTest(status=status, body=body):
+                stub = '''
+                    DOMAIN=fixture.example
+                    rollback() { echo rollback; }
+                    sleep() { :; }
+                    curl() {
+                        if [[ "$*" != *"https://fixture.example/dashboard/login"* ]]; then echo 301; return; fi
+                        [[ "$*" == *"--resolve fixture.example:443:127.0.0.1"* ]] || return 1
+                        while (( $# )); do
+                            if [[ "$1" == "-o" ]]; then echo "$BODY" > "$2"; break; fi
+                            shift
+                        done
+                        echo "$STATUS"
+                    }
+                '''
+                result, _, _ = self.run_function(
+                    f"STATUS={status}\nBODY='{body}'\n" + stub + smoke + "\necho start-worker")
+                self.assertEqual("start-worker" in result.stdout, valid, result.stdout)
+                self.assertEqual("rollback" in result.stdout, not valid, result.stdout)
+
     def test_compose_clients_share_overridden_database_and_stream(self):
         import json
         root = LIBRARY.parent.parent

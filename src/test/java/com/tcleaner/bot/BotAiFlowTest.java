@@ -937,6 +937,55 @@ class BotAiFlowTest {
     }
 
     @Test
+    void delayedTapOnFailedProbeCannotTriggerASecondBillableCall() {
+        org.mockito.Mockito.doThrow(new AiProviders.Failure(AiProviders.Error.NETWORK))
+                .when(adapter).probeRecap(any(), eq(MODEL));
+        beginSetup(OWNER);
+        flow.message(message(OWNER, FAKE));
+        awaitModels();
+        callback(OWNER, lastButton("ai:model:"));
+        String probe = lastButton("ai:probe:");
+        callback(OWNER, probe);
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("Could not complete the provider request"),
+                any(InlineKeyboardMarkup.class));
+        String retry = lastButton("ai:retryprobe:");
+        callback(OWNER, probe);
+        verify(adapter, org.mockito.Mockito.after(300).times(1)).probeRecap(any(), any());
+        callback(OWNER, retry);
+        verify(adapter, timeout(2000).times(2)).probeRecap(any(), any());
+        org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(2))
+                .untilAsserted(() -> assertThat(lastButton("ai:retryprobe:")).isNotEqualTo(retry));
+        callback(OWNER, retry);
+        verify(adapter, org.mockito.Mockito.after(300).times(2)).probeRecap(any(), any());
+    }
+
+    @Test
+    void anotherQuestionSurvivesReconnectingWhenNoProfileRemains() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var saved = vault.activeProfile(OWNER).orElseThrow().credential();
+        String id = vault.rememberRecap(OWNER, register(EXPORT), saved, "Old question", false, MODEL);
+        vault.delete(OWNER, saved.provider(), saved.revision());
+        callback(OWNER, "ai:another:" + id);
+        var markup = lastMarkup();
+        assertThat(markup.getKeyboard().stream().flatMap(List::stream)
+                .map(button -> button.getCallbackData())).contains("ai:add", "ai:another:" + id);
+        beginSetup(OWNER);
+        flow.message(message(OWNER, REPLACEMENT));
+        awaitModels();
+        selectAndProbe(OWNER);
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("API key saved"), any(InlineKeyboardMarkup.class));
+        assertThat(lastMarkup().getKeyboard().stream().flatMap(List::stream)
+                .map(button -> button.getCallbackData())).contains("ai:another:" + id);
+        callback(OWNER, "ai:another:" + id);
+        callback(OWNER, lastButton("ai:pickprofile:"));
+        verify(messenger).askSensitiveReply(eq(OWNER),
+                org.mockito.ArgumentMatchers.contains("analysis instruction"));
+        verify(adapter, never()).generateRecap(any(), any(), anyString(), anyString());
+    }
+
+    @Test
     void replacementProbeFailureOffersRetryAndKeepsTheOldCredentialUntilSuccess() {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         var original = vault.activeProfile(OWNER).orElseThrow();
