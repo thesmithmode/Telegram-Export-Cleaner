@@ -1345,3 +1345,36 @@ async def test_ready_replay_cannot_start_a_second_delivery(staged_queue, state):
     else:
         assert await redis.get(f"job:{state}:{job.task_id}") == "1"
     assert await consumer.get_job() == next_job
+
+
+@pytest.mark.asyncio
+async def test_dead_letter_has_a_terminal_marker_before_a_late_cancel(monkeypatch):
+    import uuid
+    import redis.asyncio as aioredis
+    from queue_consumer import QueueConsumer, settings
+
+    redis = aioredis.from_url("redis://localhost:6379/14", decode_responses=True)
+    suffix = uuid.uuid4().hex
+    task = f"invalid_{suffix}"
+    owner = 3100000000000 + int(suffix[:8], 16)
+    active = f"active_export:{owner}"
+    failed = f"job:failed:{task}"
+    monkeypatch.setattr(settings, "REDIS_QUEUE_NAME", f"deadletter_{suffix}")
+    monkeypatch.setattr(settings, "STATS_STREAM_KEY", f"events_{suffix}")
+    queue = QueueConsumer()
+    queue.redis_client = redis
+    try:
+        # Valid task ID and owner, but schema migration left the chat ID absent.
+        await redis.set(active, task, ex=3600)
+        await redis.rpush(queue.queue_name, json.dumps({"task_id": task, "user_id": owner}))
+        assert await queue.get_job() is None
+        assert await redis.llen(f"{queue.queue_name}_dead") == 1
+        assert await redis.xlen(settings.STATS_STREAM_KEY) == 1
+        # The Java cancellation script checks this marker before it can create
+        # a persistent cancel_export for a payload that no worker can claim.
+        assert await redis.ttl(failed) > 0
+    finally:
+        await redis.delete(active, failed, queue.queue_name, queue.staging_name, f"{queue.queue_name}_dead",
+                           f"staging:meta:{task}", settings.STATS_STREAM_KEY)
+        await redis.srem("staging:jobs", task)
+        await redis.aclose()

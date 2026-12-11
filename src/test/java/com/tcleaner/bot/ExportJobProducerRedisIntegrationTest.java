@@ -105,6 +105,7 @@ class ExportJobProducerRedisIntegrationTest {
                 ownedKeys.add("job:failed:" + taskId);
                 ownedKeys.add("job:sending:" + taskId);
                 ownedKeys.add("job:delivery-started:" + taskId);
+                ownedKeys.add("recovery:review:blocked:" + taskId);
                 ownedKeys.add("cancel_export:" + taskId);
                 ownedKeys.add("job:cancelled_event:" + taskId);
                 ownedKeys.add("staging:meta:" + taskId);
@@ -233,10 +234,11 @@ class ExportJobProducerRedisIntegrationTest {
         assertThat(redis.opsForList().size(queueName)).isEqualTo(1L);
     }
 
-    @Test
-    void expiredSendingLeaseCannotCancelAnUnconfirmedDelivery() throws Exception {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"job:delivery-started:", "recovery:review:blocked:"})
+    void expiredSendingLeaseCannotCancelAnUnconfirmedDelivery(String prefix) throws Exception {
         String taskId = seedQueuedExport("uncertain_delivery");
-        String fence = "job:delivery-started:" + taskId;
+        String fence = prefix + taskId;
         redis.opsForValue().set(fence, taskId);
         assertThat(producer.requestCancelIfCurrent(userId, taskId).status())
                 .isEqualTo(ExportJobProducer.CancelStatus.TOO_LATE);
