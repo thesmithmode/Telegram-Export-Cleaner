@@ -598,6 +598,8 @@ class TestExportWithDateCache:
         w.message_cache.evict_if_needed = AsyncMock()
         w.message_cache.count_messages_by_date = AsyncMock(return_value=0)
         w.message_cache.mark_date_range_checked = AsyncMock()
+        w.message_cache.begin_date_refresh = AsyncMock()
+        w.message_cache.finish_date_refresh = AsyncMock()
 
         async def _iter(*a, **kw):
             if False:

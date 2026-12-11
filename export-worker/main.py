@@ -1593,6 +1593,7 @@ class ExportWorker:
                 is_cancelled_fn=self._make_cancel_checker(job.task_id),
                 require_complete=True,
             )
+            await self.message_cache.begin_date_refresh(job.chat_id, tid, gap_from_dt, gap_to_dt)
             gap_fetched = 0
             try:
                 new_count = await self._run_batch_loop(
@@ -1616,6 +1617,7 @@ class ExportWorker:
             # uncovered because chat_date_ranges has day-level granularity.
             if await self.is_cancelled(job.task_id):
                 return None
+            await self.message_cache.finish_date_refresh(job.chat_id, tid)
             covered_to = min(gap_to, last_closed_day)
             if (gap_from, gap_to) not in edges and gap_from <= covered_to:
                 await self.message_cache.mark_date_range_checked(
