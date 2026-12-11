@@ -1,9 +1,9 @@
 
-from typing import AsyncIterator, List, Literal, Optional, Union
+from typing import AsyncIterator, Awaitable, Callable, List, Literal, Optional, Union
 from datetime import datetime
 from enum import Enum
 from typing_extensions import TypedDict
-from pydantic import BaseModel, Field, ConfigDict, field_validator
+from pydantic import BaseModel, Field, ConfigDict, PrivateAttr, field_validator
 
 
 class FromIdInfo(TypedDict):
@@ -195,6 +195,13 @@ class SendResponsePayload(BaseModel):
     # 2.x не умеет сгенерировать схему для AsyncIterator. Валидация поля и так
     # не нужна — сериализация идёт через _stream_to_temp_json напрямую.
     model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    # Worker-local, excluded from validation, serialization and API schemas.
+    _before_delivery: Optional[Callable[[], Awaitable[None]]] = PrivateAttr(default=None)
+
+    async def begin_delivery(self) -> None:
+        if self._before_delivery is not None:
+            await self._before_delivery()
 
     task_id: str = Field(..., description="Unique task ID")
     status: str = Field(
