@@ -383,7 +383,62 @@ class OpenRouterAdapterTest {
                 .listTextModels(KEY.getBytes(StandardCharsets.US_ASCII)))
                 .isInstanceOfSatisfying(AiProviders.Failure.class,
                         ex -> assertThat(ex.error()).isEqualTo(AiProviders.Error.RESPONSE));
-        assertThat(pages.get()).isEqualTo(20);
+        assertThat(pages.get()).isEqualTo(2);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {199, 200, 201, 3999, 4000, 4001})
+    void catalogHandlesPageBoundaries(int count) {
+        var mapper = new ObjectMapper();
+        AtomicInteger pages = new AtomicInteger();
+        var adapter = new OpenRouterAdapter(mapper, request -> {
+            if (request.uri().getPath().endsWith("/key")) {
+                return reply(200, "{\"data\":{}}");
+            }
+            int offset = pages.getAndIncrement() * 200;
+            var envelope = mapper.createObjectNode();
+            var data = envelope.putArray("data");
+            for (int i = offset; i < Math.min(offset + 200, count); i++) {
+                data.addObject().put("id", "vendor/model-" + i).put("context_length", 8192);
+            }
+            return reply(200, envelope.toString());
+        });
+        assertThat(adapter.listTextModels(KEY.getBytes(StandardCharsets.US_ASCII))).hasSize(count + 1);
+        assertThat(pages.get()).isEqualTo(count / 200 + 1);
+    }
+
+    @Test
+    void catalogAllowsMoreThanThirtySecondsButRejectsExhaustedBudget() {
+        var mapper = new ObjectMapper();
+        for (boolean exhaust : List.of(false, true)) {
+            var clock = new java.util.concurrent.atomic.AtomicLong();
+            AtomicInteger pages = new AtomicInteger();
+            var adapter = new OpenRouterAdapter(mapper, request -> {
+                if (request.uri().getPath().endsWith("/key")) {
+                    return reply(200, "{\"data\":{}}");
+                }
+                int page = pages.getAndIncrement();
+                clock.addAndGet(java.time.Duration.ofSeconds(11).toNanos());
+                var envelope = mapper.createObjectNode();
+                var data = envelope.putArray("data");
+                if (exhaust || page < 3) {
+                    for (int i = 0; i < 200; i++) {
+                        data.addObject().put("id", "vendor/model-" + (page * 200 + i))
+                                .put("context_length", 8192);
+                    }
+                }
+                return reply(200, envelope.toString());
+            }, clock::get);
+            if (exhaust) {
+                assertThatThrownBy(() -> adapter.listTextModels(KEY.getBytes(StandardCharsets.US_ASCII)))
+                        .isInstanceOfSatisfying(AiProviders.Failure.class, ex -> {
+                            assertThat(ex.error()).isEqualTo(AiProviders.Error.TIMEOUT);
+                            assertThat(ex.diagnosticCode()).isEqualTo("catalog_deadline");
+                        });
+            } else {
+                assertThat(adapter.listTextModels(KEY.getBytes(StandardCharsets.US_ASCII))).hasSize(601);
+            }
+        }
     }
 
     @Test
