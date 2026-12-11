@@ -111,7 +111,7 @@ final class OpenRouterAdapter implements AiProviders.Adapter {
             }
             for (JsonNode entry : entries) {
                 AiProviders.Model model = eligibleTextModel(entry);
-                if (model != null && (!freeTier || freeTierCandidate(model, entry.path("pricing")))) {
+                if (model != null && (!freeTier || freeTierCandidate(model))) {
                     models.putIfAbsent(model.id(), model);
                 }
             }
@@ -151,16 +151,24 @@ final class OpenRouterAdapter implements AiProviders.Adapter {
         int output = maxOutput > 0 ? Math.min(AiAnalysis.OUTPUT_TOKENS, maxOutput) : AiAnalysis.OUTPUT_TOKENS;
         int inputBudget = Math.max(1, context - output);
         JsonNode pricing = entry.path("pricing");
-        return new AiProviders.Model(id, inputBudget, perMillion(pricing.path("prompt")),
-                perMillion(pricing.path("completion")), output, false);
+        // The two token rates cannot express additional charges. Do not promise a free
+        // request or show an incomplete estimate when either component is billable.
+        boolean extra = hasExtraCharge(pricing.path("request")) || hasExtraCharge(pricing.path("internal_reasoning"));
+        return new AiProviders.Model(id, inputBudget, extra ? null : perMillion(pricing.path("prompt")),
+                extra ? null : perMillion(pricing.path("completion")), output, false);
     }
 
-    private static boolean freeTierCandidate(AiProviders.Model model, JsonNode pricing) {
+    private static boolean hasExtraCharge(JsonNode rate) {
+        if (rate.isMissingNode()) {
+            return false;
+        }
+        BigDecimal value = perMillion(rate);
+        return value == null || value.signum() != 0;
+    }
+
+    private static boolean freeTierCandidate(AiProviders.Model model) {
         // OpenRouter documents that other zero-price model IDs can still require funds.
-        JsonNode perRequest = pricing.path("request");
-        BigDecimal requestPrice = perMillion(perRequest);
-        return model.id().endsWith(":free") && priceCategory(model) == 0
-                && (perRequest.isMissingNode() || requestPrice != null && requestPrice.signum() == 0);
+        return model.id().endsWith(":free") && priceCategory(model) == 0;
     }
 
     private static int priceCategory(AiProviders.Model model) {
@@ -257,15 +265,7 @@ final class OpenRouterAdapter implements AiProviders.Adapter {
                 Map.of("role", "user", "content", prompt));
         JsonNode result = call(secret, "/chat/completions", Map.of(
                 "model", model.id(), "messages", messages, "max_tokens", model.outputTokens(), "stream", false));
-        JsonNode choice = result.path("choices").path(0);
-        if ("length".equals(choice.path("finish_reason").asText())) {
-            throw new AiProviders.Failure(AiProviders.Error.RESPONSE);
-        }
-        String content = choice.path("message").path("content").asText("");
-        if (content.isBlank()) {
-            throw new AiProviders.Failure(AiProviders.Error.RESPONSE);
-        }
-        return content.strip();
+        return AiProviders.chatText(result);
     }
 
     private JsonNode call(byte[] secret, String route, Object body) {
@@ -324,7 +324,7 @@ final class OpenRouterAdapter implements AiProviders.Adapter {
         String code = null;
         // Never propagate provider messages or metadata.raw to user-facing text or logs.
         JsonNode detail = null;
-        if (status == 400 && generation || status == 429 || status == 402) {
+        if (status == 400 && generation || status == 429 || status == 402 || status == 403) {
             try {
                 JsonNode payload = json.readTree(raw);
                 if (payload != null) {
@@ -334,12 +334,19 @@ final class OpenRouterAdapter implements AiProviders.Adapter {
                 // Non-JSON intermediaries still get a safe error categorization.
             }
         }
-        if (status == 401 || status == 403 && route.endsWith("/key")) {
+        String limitSource = detail == null ? "" : detail.path("metadata").path("limit_source").asText("");
+        if (status == 401) {
             error = AiProviders.Error.AUTH;
         } else if (status == 403) {
-            error = route.startsWith("/models/user") ? AiProviders.Error.CATALOG_FORBIDDEN : AiProviders.Error.POLICY;
+            switch (limitSource) {
+                case "openrouter_guardrail_budget", "openrouter_workspace_budget", "openrouter_key_limit" -> {
+                    code = limitSource;
+                    error = AiProviders.Error.QUOTA;
+                }
+                default -> error = route.startsWith("/models/user")
+                        ? AiProviders.Error.CATALOG_FORBIDDEN : AiProviders.Error.POLICY;
+            }
         } else if (status == 402 || status == 429) {
-            String limitSource = detail == null ? "" : detail.path("metadata").path("limit_source").asText("");
             switch (limitSource) {
                 case "upstream_provider_shared_pool", "openrouter_free_tier_per_minute", "openrouter_free_tier_per_day",
                      "openrouter_in_flight_budget", "openrouter_key_limit", "openrouter_credits" -> code = limitSource;

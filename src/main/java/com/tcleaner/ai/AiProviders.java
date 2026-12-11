@@ -122,13 +122,14 @@ public class AiProviders {
 
         default void probe(byte[] secret, Model model) {
             Model shortReply = new Model(model.id(), model.inputBudget(), model.inputPrice(),
-                    model.outputPrice(), 32, model.disableThinking());
+                    model.outputPrice(), Math.min(32, model.outputTokens()), model.disableThinking());
             generate(secret, shortReply, "Reply with OK.", "");
         }
     }
 
     private enum Protocol { RESPONSES, MESSAGES, GEMINI, CHAT }
 
+    private final java.util.function.LongSupplier nanoTime;
     private final ObjectMapper json;
     private final Transport transport;
     private final List<Adapter> adapters;
@@ -148,6 +149,12 @@ public class AiProviders {
     }
 
     AiProviders(ObjectMapper json, Transport transport, String customBase, String customModel) {
+        this(json, transport, customBase, customModel, System::nanoTime);
+    }
+
+    AiProviders(ObjectMapper json, Transport transport, String customBase, String customModel,
+                java.util.function.LongSupplier nanoTime) {
+        this.nanoTime = nanoTime;
         this.json = json;
         this.transport = transport;
         JsonNode catalog = readCatalog(json);
@@ -219,11 +226,6 @@ public class AiProviders {
                         profile.inputBudget(), profile.outputTokens()));
     }
 
-    private static Model withBudget(Model model, int budget) {
-        return new Model(model.id(), budget, model.inputPrice(), model.outputPrice(),
-                model.outputTokens(), model.disableThinking());
-    }
-
     private static Model withBudget(Model model, int budget, int outputTokens) {
         return new Model(model.id(), budget, model.inputPrice(), model.outputPrice(),
                 outputTokens > 0 ? outputTokens : model.outputTokens(), model.disableThinking());
@@ -232,7 +234,8 @@ public class AiProviders {
     public static boolean looksLikeKey(String token) {
         return token != null && token.matches("[a-zA-Z0-9_~-][a-zA-Z0-9_.~-]{19,511}")
                 && token.chars().anyMatch(Character::isLetter)
-                && (token.chars().anyMatch(Character::isDigit) || token.contains("-") || token.contains("_"));
+                && (token.startsWith("AQ.") || token.chars().anyMatch(Character::isDigit)
+                    || token.contains("-") || token.contains("_"));
     }
 
     public static boolean recognizableKey(String token) {
@@ -247,7 +250,7 @@ public class AiProviders {
         if (value.startsWith("sk-proj-") || value.startsWith("sk-svcacct-")) {
             return "openai";
         }
-        if (value.startsWith("AIza")) {
+        if (value.startsWith("AIza") || value.startsWith("AQ.")) {
             return "google";
         }
         // Generic sk-* and opaque/dotted tokens can belong to more than one issuer.
@@ -266,7 +269,7 @@ public class AiProviders {
                 && switch (provider) {
                     case "openai", "moonshot" -> token.startsWith("sk-");
                     case "anthropic" -> token.startsWith("sk-ant-");
-                    case "google" -> token.startsWith("AIza");
+                    case "google" -> "google".equals(inferred);
                     default -> true;
                 };
     }
@@ -349,12 +352,15 @@ public class AiProviders {
             var selected = new java.util.TreeMap<String, Model>();
             var cursors = new java.util.HashSet<String>();
             String route = "/models";
-            long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+            long deadline = nanoTime.getAsLong() + Duration.ofSeconds(30).toNanos();
             for (int page = 0; page < 20; page++) {
-                if (System.nanoTime() >= deadline || Thread.currentThread().isInterrupted()) {
+                if (Thread.currentThread().isInterrupted()) {
                     throw new Failure(Error.NETWORK);
                 }
-                JsonNode response = call(secret, route, null);
+                long remaining = remainingNanos(deadline);
+                JsonNode response = call(secret, route, null,
+                        Duration.ofNanos(Math.min(remaining, Duration.ofSeconds(8).toNanos())));
+                remainingNanos(deadline);
                 JsonNode entries = response.path(protocol == Protocol.GEMINI ? "models" : "data");
                 if (!entries.isArray()) {
                     throw new Failure(Error.RESPONSE);
@@ -371,6 +377,7 @@ public class AiProviders {
                     if (response.path("has_more").asBoolean()) {
                         throw new Failure(Error.RESPONSE);
                     }
+                    remainingNanos(deadline);
                     return List.copyOf(selected.values());
                 }
                 if (!cursors.add(next)) {
@@ -380,6 +387,14 @@ public class AiProviders {
                         + java.net.URLEncoder.encode(next, StandardCharsets.UTF_8);
             }
             throw new Failure(Error.RESPONSE);
+        }
+
+        private long remainingNanos(long deadline) {
+            long remaining = deadline - nanoTime.getAsLong();
+            if (remaining <= 0) {
+                throw new Failure(Error.TIMEOUT);
+            }
+            return remaining;
         }
 
         private Model textModel(JsonNode entry) {
@@ -410,8 +425,10 @@ public class AiProviders {
             String budgetField = protocol == Protocol.GEMINI ? "inputTokenLimit"
                     : "moonshot".equals(id) ? "context_length" : "max_input_tokens";
             int advertised = entry.path(budgetField).asInt();
-            int budget = advertised > 0 ? Math.max(1, advertised - model.outputTokens()) : model.inputBudget();
-            return withBudget(model, budget);
+            int limit = entry.path(protocol == Protocol.GEMINI ? "outputTokenLimit" : "max_tokens").asInt();
+            int output = limit > 0 ? Math.min(limit, model.outputTokens()) : model.outputTokens();
+            int budget = advertised > 0 ? Math.max(1, advertised - output) : model.inputBudget();
+            return withBudget(model, budget, output);
         }
 
         @Override
@@ -456,7 +473,7 @@ public class AiProviders {
                     boolean kimiK3 = "moonshot".equals(id) && model.id().startsWith("kimi-k3");
                     Map<String, Object> request = new java.util.LinkedHashMap<>(Map.of(
                             "model", model.id(), "messages", messages,
-                            kimiK3 ? "max_completion_tokens" : "max_tokens", model.outputTokens(),
+                            "moonshot".equals(id) ? "max_completion_tokens" : "max_tokens", model.outputTokens(),
                             "stream", false));
                     if (kimiK3) {
                         request.put("reasoning_effort", "low");
@@ -468,30 +485,35 @@ public class AiProviders {
             };
             StringBuilder output = new StringBuilder();
             switch (protocol) {
-                case RESPONSES -> result.path("output").forEach(item -> item.path("content").forEach(part -> {
-                    if ("output_text".equals(part.path("type").asText())) {
-                        appendText(output, part);
-                    }
-                }));
-                case MESSAGES -> result.path("content").forEach(part -> {
-                    if ("text".equals(part.path("type").asText())) {
-                        appendText(output, part);
-                    }
-                });
-                case GEMINI -> result.path("candidates").path(0).path("content").path("parts")
-                        .forEach(part -> {
-                            if (!part.path("thought").asBoolean()) {
+                case RESPONSES -> {
+                    requireComplete(result.path("status"), "completed");
+                    for (JsonNode item : result.path("output")) {
+                        requireComplete(item.path("status"), "completed");
+                        for (JsonNode part : item.path("content")) {
+                            if ("output_text".equals(part.path("type").asText())) {
                                 appendText(output, part);
                             }
-                        });
-                case CHAT -> {
-                    JsonNode choice = result.path("choices").path(0);
-                    if ("length".equals(choice.path("finish_reason").asText())) {
-                        throw new Failure(Error.RESPONSE);
+                        }
                     }
-                    output.append(choice.path("message").path("content").asText(""));
                 }
-                default -> throw new Failure(Error.RESPONSE);
+                case MESSAGES -> {
+                    requireComplete(result.path("stop_reason"), "end_turn");
+                    for (JsonNode part : result.path("content")) {
+                        if ("text".equals(part.path("type").asText())) {
+                            appendText(output, part);
+                        }
+                    }
+                }
+                case GEMINI -> {
+                    JsonNode candidate = result.at("/candidates/0");
+                    requireComplete(candidate.path("finishReason"), "STOP");
+                    for (JsonNode part : candidate.at("/content/parts")) {
+                        if (!part.path("thought").asBoolean()) {
+                            appendText(output, part);
+                        }
+                    }
+                }
+                case CHAT -> { return chatText(result); }
             }
             if (output.toString().isBlank()) {
                 throw new Failure(Error.RESPONSE);
@@ -500,9 +522,13 @@ public class AiProviders {
         }
 
         private JsonNode call(byte[] secret, String route, Object body) {
+            return call(secret, route, body, Duration.ofSeconds(body == null ? 8 : 60));
+        }
+
+        private JsonNode call(byte[] secret, String route, Object body, Duration timeout) {
             try {
                 var request = HttpRequest.newBuilder(URI.create(base + route))
-                        .timeout(Duration.ofSeconds(body == null ? 8 : 60))
+                        .timeout(timeout)
                         .header("Accept", "application/json");
                 String auth = new String(secret, StandardCharsets.US_ASCII);
                 switch (protocol) {
@@ -516,16 +542,22 @@ public class AiProviders {
                 }
                 Reply response = transport.send(request.build());
                 int code = response.status();
-                if (code == 401 || code == 403
+                if (code == 403) {
+                    throw zaiFailure(body == null ? Error.CATALOG_FORBIDDEN : Error.POLICY, code, response.body());
+                }
+                if (code == 401
                         || protocol == Protocol.GEMINI && code == 400 && geminiInvalidKey(response.body())) {
                     throw zaiFailure(Error.AUTH, code, response.body());
                 }
                 if (code == 402 || code == 429) {
                     if ("zai".equals(id)) {
                         String reason = zaiErrorCode(response.body());
-                        // 1305 is Z.ai overload, not the user's quota/balance.
-                        throw new Failure(code == 429 && "1305".equals(reason) ? Error.OVERLOAD : Error.QUOTA,
-                                code, reason);
+                        Error error = code == 429 ? switch (reason) {
+                            case "1305" -> Error.OVERLOAD;
+                            case "1311", "1315" -> Error.POLICY;
+                            default -> Error.QUOTA;
+                        } : Error.QUOTA;
+                        throw new Failure(error, code, reason);
                     }
                     throw new Failure(Error.QUOTA);
                 }
@@ -559,8 +591,19 @@ public class AiProviders {
                             : code >= 500 ? Error.NETWORK : Error.RESPONSE, code, response.body());
                 }
                 JsonNode result = json.readTree(response.body());
-                if (result == null || !result.isObject() || result.hasNonNull("error")
-                        || result.path("base_resp").path("status_code").asInt() != 0) {
+                if (result == null || !result.isObject()) {
+                    throw zaiFailure(Error.RESPONSE, code, response.body());
+                }
+                JsonNode businessCode = result.at("/base_resp/status_code");
+                if (!businessCode.isMissingNode() && businessCode.asInt(-1) != 0) {
+                    throw new Failure("minimax".equals(id) ? switch (businessCode.asInt()) {
+                        case 1001 -> Error.TIMEOUT;
+                        case 1002, 1008 -> Error.QUOTA;
+                        case 1004, 2049 -> Error.AUTH;
+                        default -> Error.RESPONSE;
+                    } : Error.RESPONSE);
+                }
+                if (result.hasNonNull("error")) {
                     throw zaiFailure(Error.RESPONSE, code, response.body());
                 }
                 return result;
@@ -569,6 +612,8 @@ public class AiProviders {
             } catch (InterruptedException ex) {
                 Thread.currentThread().interrupt();
                 throw new Failure(Error.NETWORK);
+            } catch (com.fasterxml.jackson.core.JsonProcessingException ex) {
+                throw new Failure(Error.RESPONSE);
             } catch (java.net.http.HttpTimeoutException ex) {
                 throw new Failure(Error.TIMEOUT);
             } catch (Exception ex) {
@@ -621,11 +666,32 @@ public class AiProviders {
         }
     }
 
+    private static void requireComplete(JsonNode status, String expected) {
+        // Some compatible endpoints omit this field. Never accept explicit partial or failed states.
+        if (!status.isMissingNode() && !expected.equals(status.textValue())) {
+            throw new Failure(Error.RESPONSE);
+        }
+    }
+
+    static String chatText(JsonNode result) {
+        JsonNode choice = result.at("/choices/0");
+        requireComplete(choice.path("finish_reason"), "stop");
+        String text = choice.at("/message/content").textValue();
+        if (choice.hasNonNull("error") || text == null || text.isBlank()) {
+            throw new Failure(Error.RESPONSE);
+        }
+        return text.strip();
+    }
+
     private static void appendText(StringBuilder output, JsonNode part) {
         if (!output.isEmpty()) {
             output.append('\n');
         }
-        output.append(part.path("text").asText(""));
+        String text = part.path("text").textValue();
+        if (text == null) {
+            throw new Failure(Error.RESPONSE);
+        }
+        output.append(text);
     }
 
     private static boolean openRouterGet(HttpRequest request, String path) {
@@ -641,8 +707,7 @@ public class AiProviders {
         return request -> {
             boolean catalog = openRouterGet(request, "/api/v1/models/user");
             // Bound the entire response, including a stalled body after successful headers.
-            Duration wait = catalog || openRouterGet(request, "/api/v1/key")
-                    ? request.timeout().orElse(OpenRouterAdapter.READ_TIMEOUT) : Duration.ofSeconds(65);
+            Duration wait = request.timeout().orElse(Duration.ofSeconds(60));
             var response = client.sendAsync(request, ignored -> new BoundedResponse(catalog ? 2_097_152 : 262_144));
             try {
                 var result = response.get(wait.toNanos(), java.util.concurrent.TimeUnit.NANOSECONDS);
