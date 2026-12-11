@@ -714,7 +714,10 @@ class AiProvidersTest {
             assertThat(transport.send(small).body()).isEqualTo(bytes("fixture"));
             assertThat(transport.send(redirect).status()).isEqualTo(302);
             assertThat(called.get()).isEqualTo(1);
-            assertThatThrownBy(() -> transport.send(large)).isInstanceOf(java.util.concurrent.ExecutionException.class);
+            assertThatThrownBy(() -> transport.send(large)).isInstanceOfSatisfying(AiProviders.Failure.class, failure -> {
+                assertThat(failure.error()).isEqualTo(AiProviders.Error.RESPONSE);
+                assertThat(failure.providerCode()).isEqualTo("response_too_large");
+            });
         } finally {
             server.stop(0);
         }
