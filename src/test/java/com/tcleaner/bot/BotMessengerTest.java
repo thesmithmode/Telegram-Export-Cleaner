@@ -827,4 +827,19 @@ class BotMessengerTest {
         assertEquals(null, menu.getValue().getChatId());
     }
 
+
+    @Test
+    void aiStatusCardReturnsIdWithoutResendingOnAnUnclearResponse() throws TelegramApiException {
+        setupMessenger();
+        var sent = new Message();
+        sent.setMessageId(31);
+        var keyboard = InlineKeyboardMarkup.builder().keyboard(List.of()).build();
+        when(mockTelegramClient.execute(any(SendMessage.class))).thenReturn(sent, null)
+                .thenThrow(new TelegramApiException("network down"));
+        assertEquals(31, botMessenger.sendAiStatusGetId(42L, "Position: 2", keyboard));
+        assertEquals(0, botMessenger.sendAiStatusGetId(42L, "Position: 2", keyboard));
+        assertEquals(0, botMessenger.sendAiStatusGetId(42L, "Position: 2", keyboard));
+        verify(mockTelegramClient, times(3)).execute(any(SendMessage.class));
+    }
+
 }
