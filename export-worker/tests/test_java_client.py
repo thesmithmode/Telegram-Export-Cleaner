@@ -656,7 +656,7 @@ class TestSendResponse:
             ) as mock_send, patch.object(
                 client, "notify_user_failure", new_callable=AsyncMock
             ) as mock_notify_failure:
-                client._http_client.post = AsyncMock(return_value=MagicMock(status_code=200))
+                client._http_client.post = AsyncMock(return_value=MagicMock(status_code=200, json=lambda: {"ok": True, "result": {"message_id": 42}}))
 
                 result = await client.send_response(
                     SendResponsePayload(
@@ -697,7 +697,7 @@ class TestSendResponse:
         # класс с собственным aclose — getattr(..., "aclose", None) его найдёт.
         client, p = _make_client()
         try:
-            client._http_client.post = AsyncMock(return_value=MagicMock(status_code=200))
+            client._http_client.post = AsyncMock(return_value=MagicMock(status_code=200, json=lambda: {"ok": True, "result": {"message_id": 42}}))
 
             class TrackedAsyncIter:
                 def __init__(self):
@@ -736,7 +736,7 @@ class TestSendResponse:
         # уведомление пользователю всё равно должно уйти.
         client, p = _make_client()
         try:
-            client._http_client.post = AsyncMock(return_value=MagicMock(status_code=200))
+            client._http_client.post = AsyncMock(return_value=MagicMock(status_code=200, json=lambda: {"ok": True, "result": {"message_id": 42}}))
 
             class FailingAclose:
                 def __aiter__(self):
@@ -1872,7 +1872,7 @@ class TestNotifyUserFailure:
     async def test_sends_localized_failure_and_task_id_without_raw_error(self):
         client, p = _make_client()
         try:
-            client._http_client.post = AsyncMock(return_value=MagicMock(status_code=200))
+            client._http_client.post = AsyncMock(return_value=MagicMock(status_code=200, json=lambda: {"ok": True, "result": {"message_id": 42}}))
 
             assert await client.notify_user_failure(123, "task_1", "Chat not accessible") is True
 
@@ -2713,7 +2713,7 @@ async def test_confirmed_telegram_upload_survives_receipt_storage_failure():
     import httpx
 
     client = JavaBotClient()
-    post = AsyncMock(return_value=httpx.Response(200, json={"result": {"message_id": 123}}))
+    post = AsyncMock(return_value=httpx.Response(200, json={"ok": True, "result": {"message_id": 123}}))
     client.delivery_receipt = AsyncMock(side_effect=RuntimeError("Redis unavailable"))
     try:
         with patch.object(client._http_client, "post", post):
@@ -2799,7 +2799,7 @@ async def test_send_document_retries_only_explicit_short_telegram_rate_limit(ret
     client = JavaBotClient()
     responses = [httpx.Response(429, json={"parameters": {"retry_after": retry_after}})]
     if retries:
-        responses.append(httpx.Response(200, json={"result": {"message_id": 321}}))
+        responses.append(httpx.Response(200, json={"ok": True, "result": {"message_id": 321}}))
     post = AsyncMock(side_effect=responses)
     sent = []
     try:

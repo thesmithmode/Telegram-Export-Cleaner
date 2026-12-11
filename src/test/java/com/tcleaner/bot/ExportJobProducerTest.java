@@ -331,20 +331,20 @@ class ExportJobProducerTest {
 
             when(valueOps.get("active_export:" + userId)).thenReturn(taskId);
 
-            when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString())).thenReturn(1L);
+            when(redis.execute(any(RedisScript.class), anyList(), anyString())).thenReturn(1L);
             jobProducer.cancelExport(userId);
 
             verify(redis).execute(any(RedisScript.class), eq(List.of("active_export:" + userId,
                     "cancel_export:" + taskId, "job:completed:" + taskId, "job:failed:" + taskId,
-                    "job:sending:" + taskId, "job:cancelled_event:" + taskId)),
-                    eq(taskId), eq("3600"));
+                    "job:sending:" + taskId, "job:cancelled_event:" + taskId, "job:delivery-started:" + taskId)),
+                    eq(taskId));
         }
 
         @Test
         @DisplayName("Очередная отмена завершается одной Lua-фиксацией со статусом и событием")
         void queuedCancelUsesAtomicTerminalAndEventScript() throws Exception {
             String taskId = "export_known_queue";
-            when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString())).thenReturn(1L);
+            when(redis.execute(any(RedisScript.class), anyList(), anyString())).thenReturn(1L);
             when(redis.execute(any(RedisScript.class), anyList(), eq(taskId), anyString(),
                     eq("86400"), anyString(), eq("100000"))).thenReturn(1L);
 
@@ -413,7 +413,7 @@ class ExportJobProducerTest {
         @DisplayName("Известная очередь не подтверждает остановку, если payload не найден")
         void knownQueueMissingPayloadDoesNotMarkTaskStopped() {
             String taskId = "export_queue_race";
-            when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString())).thenReturn(1L);
+            when(redis.execute(any(RedisScript.class), anyList(), anyString())).thenReturn(1L);
 
             ExportJobProducer.CancelRequestResult result = jobProducer.requestCancelIfCurrent(36L, taskId);
 
@@ -440,7 +440,7 @@ class ExportJobProducerTest {
             long userId = 33333L;
             String taskId = "export_fallback";
 
-            when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString())).thenReturn(1L);
+            when(redis.execute(any(RedisScript.class), anyList(), anyString())).thenReturn(1L);
             ExportJobProducer.CancelRequestResult result = jobProducer.requestCancelIfCurrent(userId, taskId);
 
             assertTrue(result.accepted());
@@ -451,7 +451,7 @@ class ExportJobProducerTest {
         @DisplayName("Fallback request does not claim the task was removed")
         void fallbackRequestWaitsForFinalizer() {
             String taskId = "export_fallback_main";
-            when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString())).thenReturn(1L);
+            when(redis.execute(any(RedisScript.class), anyList(), anyString())).thenReturn(1L);
 
             ExportJobProducer.CancelRequestResult result = jobProducer.requestCancelIfCurrent(33L, taskId);
 
@@ -463,7 +463,7 @@ class ExportJobProducerTest {
         @DisplayName("Fallback request does not claim express queue removal")
         void fallbackExpressRequestWaitsForFinalizer() {
             String taskId = "export_fallback_express";
-            when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString())).thenReturn(1L);
+            when(redis.execute(any(RedisScript.class), anyList(), anyString())).thenReturn(1L);
 
             ExportJobProducer.CancelRequestResult result = jobProducer.requestCancelIfCurrent(34L, taskId);
 
@@ -492,13 +492,13 @@ class ExportJobProducerTest {
         @Test
         @DisplayName("cancelExportIfCurrent: совпавший taskId ставит флаг отмены")
         void cancelIfCurrentMatchSetsFlag() {
-            when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString())).thenReturn(1L);
+            when(redis.execute(any(RedisScript.class), anyList(), anyString())).thenReturn(1L);
             assertTrue(jobProducer.cancelExportIfCurrent(9L, "export_abc"));
 
             verify(redis).execute(any(RedisScript.class), eq(List.of("active_export:9", "cancel_export:export_abc",
                     "job:completed:export_abc", "job:failed:export_abc", "job:sending:export_abc",
-                    "job:cancelled_event:export_abc")),
-                    eq("export_abc"), eq("3600"));
+                    "job:cancelled_event:export_abc", "job:delivery-started:export_abc")),
+                    eq("export_abc"));
             verify(redis, never()).delete("active_export:9");
         }
     }
@@ -506,7 +506,7 @@ class ExportJobProducerTest {
     @Test
     @DisplayName("Устаревший callback не удаляет payload или очередь новой задачи")
     void staleCancellationDoesNotTouchAnotherExport() {
-        when(redis.execute(any(RedisScript.class), anyList(), eq("export_old"), eq("3600")))
+        when(redis.execute(any(RedisScript.class), anyList(), eq("export_old")))
                 .thenReturn(0L);
         assertFalse(jobProducer.cancelExportIfCurrent(19L, "export_old"));
         verify(listOps, never()).remove(anyString(), anyLong(), anyString());
@@ -516,7 +516,7 @@ class ExportJobProducerTest {
     @Test
     @DisplayName("Отмена уже отправляемого результата отклоняется без снятия active_export")
     void cancellationIsRejectedAfterResultSendingStarts() {
-        when(redis.execute(any(RedisScript.class), anyList(), eq("export_sending"), eq("3600")))
+        when(redis.execute(any(RedisScript.class), anyList(), eq("export_sending")))
                 .thenReturn(2L);
 
         ExportJobProducer.CancelRequestResult result =
@@ -525,7 +525,7 @@ class ExportJobProducerTest {
         assertEquals(ExportJobProducer.CancelStatus.TOO_LATE, result.status());
         assertFalse(result.accepted());
         ArgumentCaptor<RedisScript> scriptCaptor = ArgumentCaptor.forClass(RedisScript.class);
-        verify(redis).execute(scriptCaptor.capture(), anyList(), eq("export_sending"), eq("3600"));
+        verify(redis).execute(scriptCaptor.capture(), anyList(), eq("export_sending"));
         assertTrue(scriptCaptor.getValue().getScriptAsString().contains("EXISTS', KEYS[5]"));
         verify(valueOps, never()).set(eq("cancel_export:export_sending"), anyString(), anyLong(), any());
         verify(redis, never()).delete("active_export:9");
@@ -916,7 +916,7 @@ class ExportJobProducerTest {
             String taskId = "export_stat_test";
             when(valueOps.get("active_export:100")).thenReturn(taskId);
 
-            when(redis.execute(any(RedisScript.class), anyList(), eq(taskId), eq("3600"))).thenReturn(1L);
+            when(redis.execute(any(RedisScript.class), anyList(), eq(taskId))).thenReturn(1L);
             when(redis.execute(any(RedisScript.class), anyList(), eq(taskId), anyString(),
                     eq("86400"), anyString(), eq("100000"))).thenReturn(1L);
             producerWithPublisher.cancelExport(100L);
@@ -936,7 +936,7 @@ class ExportJobProducerTest {
         void cancelClaimedTaskWaitsForWorkerEvent() {
             String taskId = "export_claimed_test";
             when(valueOps.get("active_export:102")).thenReturn(taskId);
-            when(redis.execute(any(RedisScript.class), anyList(), eq(taskId), eq("3600"))).thenReturn(1L);
+            when(redis.execute(any(RedisScript.class), anyList(), eq(taskId))).thenReturn(1L);
 
             producerWithPublisher.cancelExport(102L);
 
