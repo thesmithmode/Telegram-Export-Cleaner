@@ -640,4 +640,26 @@ class SubscriptionSchedulerTest {
         sub.setLastSuccessAt(now.minus(Duration.ofHours(24)).plusSeconds(300));
         assertThat(scheduler.isPeriodElapsed(sub, now)).isTrue();
     }
+
+    @Test
+    void concurrentSchedulerThatSelectedTheSameVersionCannotEnqueueTwice() {
+        var sub = activeSub(234L, 80L, 800L, 24, mskHhMm(4),
+                Instant.now().minus(Duration.ofHours(25)), null);
+        sub.setVersion(5L);
+        var newer = activeSub(234L, 80L, 800L, 24, sub.getDesiredTimeMsk(), sub.getSinceDate(), null);
+        newer.setVersion(6L);
+        newer.setLastRunAt(Instant.now());
+        when(repository.findDueForRun(any())).thenReturn(List.of(sub));
+        when(chatRepository.findAllById(any())).thenReturn(List.of(chat(800L, "@chat800")));
+        org.mockito.Mockito.lenient().when(repository.findById(234L)).thenReturn(Optional.of(newer));
+        var realService = new SubscriptionService(repository);
+        var staleScheduler = new SubscriptionScheduler(repository, realService, jobProducer, chatRepository,
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+
+        staleScheduler.runDueSubscriptions();
+
+        verify(jobProducer, never()).enqueueSubscription(anyLong(), anyLong(), anyString(), isNull(),
+                anyString(), anyString(), anyLong(), eq(false));
+        verify(repository, never()).save(any(ChatSubscription.class));
+    }
 }
