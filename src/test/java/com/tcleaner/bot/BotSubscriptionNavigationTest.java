@@ -133,7 +133,7 @@ class BotSubscriptionNavigationTest {
         click("◀️ Назад");
         click("◀️ Назад");
 
-        assertThat(labels()).containsExactly("📅 Подписки", "⚙️ Настройки");
+        assertThat(labels()).containsExactly("Новая выгрузка", "📅 Подписки", "⚙️ Настройки");
         verify(subscriptions, never()).create(anyLong(), anyLong(), anyInt(), anyString(), any(), anyBoolean());
         verify(subscriptions, never()).delete(anyLong());
     }

@@ -111,9 +111,9 @@ public class ExportBotCallbackHandler {
         }
         if (ExportBot.CB_SETTINGS_LANGUAGE.equals(data)) {
             sessionRegistry.resetExisting(userId);
-            messenger.editMessage(chatId, messageId,
-                    i18n.msg(resolveLanguage(userId), "bot.start.choose_language"),
-                    keyboards.languageChoiceKeyboard());
+            BotLanguage current = resolveLanguage(userId);
+            messenger.editMessage(chatId, messageId, i18n.msg(current, "bot.start.choose_language"),
+                    keyboards.languageChoiceKeyboard(current));
             return;
         }
         if (BotKeyboards.SETTINGS_BACK.equals(data)) {
@@ -138,6 +138,20 @@ public class ExportBotCallbackHandler {
 
         BotLanguage lang = resolveLanguage(userId);
         UserSession session = getSession(userId);
+
+        if (BotKeyboards.NEW_EXPORT.equals(data)) {
+            session.reset();
+            messenger.editMessage(chatId, messageId, i18n.msg(lang, "bot.prompt.target"),
+                    keyboards.targetKeyboard(lang, session));
+            return;
+        }
+        if (data.startsWith(BotKeyboards.CANCEL_REMINDER)) {
+            String taskId = data.substring(BotKeyboards.CANCEL_REMINDER.length());
+            var cancellation = commandHandler.cancelExport(userId, taskId);
+            messenger.removeInlineKeyboard(chatId, messageId);
+            commandHandler.notifyExportCancellation(userId, cancellation, false);
+            return;
+        }
 
         String action = data.split(":", 2)[0];
         if (BotKeyboards.isRangeAction(action)) {
@@ -191,6 +205,15 @@ public class ExportBotCallbackHandler {
                                 + i18n.msg(lang, "bot.prompt.from_date"),
                         keyboards.rangeKeyboard(lang, session));
             }
+            case BotKeyboards.KEEP_FROM -> {
+                if (!requireState(chatId, session, lang, UserSession.State.AWAITING_FROM_DATE)
+                        || session.getFromDate() == null) {
+                    return;
+                }
+                session.setState(UserSession.State.AWAITING_TO_DATE);
+                messenger.editMessage(chatId, messageId, commandHandler.toDatePrompt(lang, session),
+                        keyboards.rangeKeyboard(lang, session));
+            }
             case ExportBot.CB_FROM_START -> {
                 if (!requireState(chatId, session, lang,
                         UserSession.State.AWAITING_FROM_DATE, UserSession.State.AWAITING_TO_DATE)) {
@@ -208,8 +231,7 @@ public class ExportBotCallbackHandler {
                 if (!requireState(chatId, session, lang, UserSession.State.AWAITING_TO_DATE)) {
                     return;
                 }
-                session.setToDate(null);
-                commandHandler.startExport(chatId, userId, messageId, admission);
+                commandHandler.finishDateRange(chatId, userId, messageId, null, admission);
             }
             case ExportBot.CB_BACK_TO_MAIN -> {
                 session.reset();
