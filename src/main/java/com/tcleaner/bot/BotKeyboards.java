@@ -22,6 +22,7 @@ public class BotKeyboards {
 
     static final String SETTINGS_LINKS_ENABLE = "settings:links:on";
     static final String SETTINGS_LINKS_DISABLE = "settings:links:off";
+    static final String FEEDBACK = "feedback:write";
     static final String NEW_EXPORT = "export:new";
     static final String KEEP_FROM = "keep_from";
     static final String CANCEL_REMINDER = "cancel_reminder:";
@@ -136,6 +137,7 @@ public class BotKeyboards {
                 .keyboardRow(new InlineKeyboardRow(button(lang, "bot.subui.open", BotSubscriptionCommands.OPEN)))
                 .keyboardRow(new InlineKeyboardRow(
                         button(lang, "bot.settings.title", ExportBot.CB_SETTINGS_OPEN)))
+                .keyboardRow(new InlineKeyboardRow(button(lang, "bot.button.feedback", FEEDBACK)))
                 .build();
     }
 
