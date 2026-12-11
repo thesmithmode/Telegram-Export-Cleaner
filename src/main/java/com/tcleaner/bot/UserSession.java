@@ -20,12 +20,22 @@ public class UserSession {
     }
 
     private State state = State.IDLE;
+    private int feedbackReplyId;
     private String chatId;
     private String chatDisplay;
     private Integer topicId;
     private String fromDate;
     private String toDate;
     private Instant lastAccess = Instant.now();
+
+    synchronized void expectFeedback(int messageId) {
+        feedbackReplyId = messageId;
+        touch();
+    }
+
+    synchronized boolean isFeedbackReply(Integer messageId) {
+        return feedbackReplyId > 0 && Integer.valueOf(feedbackReplyId).equals(messageId);
+    }
 
     public synchronized State getState() {
         return state;
@@ -92,6 +102,7 @@ public class UserSession {
 
     public synchronized void reset() {
         setState(State.IDLE);
+        this.feedbackReplyId = 0;
         this.chatId = null;
         this.chatDisplay = null;
         this.topicId = null;

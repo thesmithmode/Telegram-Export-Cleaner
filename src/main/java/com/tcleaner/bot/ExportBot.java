@@ -512,7 +512,7 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
             publishBotUserSeen(callback.getFrom());
             if (subscriptionCommands != null && subscriptionCommands.handleCallback(callback)) {
                 if (BotSubscriptionCommands.OPEN.equals(callback.getData())) {
-                    commandHandler.resetSession(callback.getFrom().getId());
+                    leaveInputDialogs(callback.getFrom().getId());
                 }
                 return;
             }
@@ -525,7 +525,8 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
                 }
                 return;
             }
-            if (aiFlow != null && (BotKeyboards.NEW_EXPORT.equals(action) || CB_SETTINGS_OPEN.equals(action))) {
+            if (aiFlow != null && (BotKeyboards.NEW_EXPORT.equals(action) || CB_SETTINGS_OPEN.equals(action)
+                    || BotKeyboards.SETTINGS_BACK.equals(action) || BotKeyboards.FEEDBACK.equals(action))) {
                 // Explicit navigation closes an input prompt, never an already submitted analysis.
                 aiFlow.clearCancelledFlow(owner);
             }
@@ -550,13 +551,25 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
         if (aiFlow != null && aiFlow.message(message, admission)) {
             return;
         }
+        if (message.hasText() && message.getReplyToMessage() != null
+                && commandHandler.handleFeedbackReply(message.getFrom().getId(),
+                        message.getReplyToMessage().getMessageId(), message.getText().strip())) {
+            return;
+        }
         if (subscriptionCommands != null && subscriptionCommands.handle(message)) {
-            commandHandler.resetSession(message.getFrom().getId());
+            leaveInputDialogs(message.getFrom().getId());
             return;
         }
         if (message.hasText()) {
             commandHandler.handleMessageText(
                     message.getChatId(), message.getFrom().getId(), message.getText().trim(), admission);
+        }
+    }
+
+    private void leaveInputDialogs(long owner) {
+        commandHandler.resetSession(owner);
+        if (aiFlow != null) {
+            aiFlow.clearCancelledFlow(owner);
         }
     }
 

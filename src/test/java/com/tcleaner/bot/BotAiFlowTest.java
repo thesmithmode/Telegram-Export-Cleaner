@@ -75,6 +75,8 @@ class BotAiFlowTest {
         when(users.getLanguage(anyLong())).thenReturn(Optional.of("en"));
         messenger = mock(BotMessenger.class);
         when(messenger.sendSensitive(anyLong(), anyString(), any())).thenReturn(true);
+        when(messenger.tryEditMessageWithOutcome(anyLong(), anyInt(), anyString(), any()))
+                .thenReturn(BotMessenger.EditOutcome.UPDATED);
         when(messenger.sendAiStatusGetId(anyLong(), anyString(), any())).thenAnswer(call -> {
             messenger.sendSensitive(call.getArgument(0), call.getArgument(1), call.getArgument(2));
             return 0;
@@ -174,6 +176,41 @@ class BotAiFlowTest {
         callback(OWNER, lastButton("ai:probe:"));
         verifySaved(OWNER);
         verify(adapter).probeRecap(any(), eq(free));
+    }
+
+    @Test
+    void emptySearchCanBeClearedAndCurrentModelCanBeLocatedWithoutAProbe() {
+        var models = java.util.stream.IntStream.range(0, 10)
+                .mapToObj(i -> new AiProviders.Model("fixture-" + i, 28_000, null, null)).toList();
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), models.getLast());
+        when(adapter.listTextModels(any())).thenReturn(models);
+        callback(OWNER, "ai:keys");
+        callback(OWNER, lastButton("ai:configure:"));
+        awaitModels();
+        callback(OWNER, lastButton("ai:current:"));
+        assertThat(lastButton("ai:model:")).endsWith(":9");
+        callback(OWNER, lastButton("ai:search:"));
+        callback(OWNER, lastButton("ai:backsearch:"));
+        assertThat(lastButton("ai:model:")).endsWith(":9");
+        callback(OWNER, lastButton("ai:search:"));
+        assertThat(flow.message(message(OWNER, "no such fixture"))).isTrue();
+        assertThat(lastMarkup().getKeyboard().stream().flatMap(List::stream)
+                .map(button -> button.getCallbackData())).noneMatch(data -> data.startsWith("ai:model:"));
+        callback(OWNER, lastButton("ai:resetsearch:"));
+        assertThat(lastButton("ai:model:")).endsWith(":7");
+        verify(adapter, never()).probeRecap(any(), any());
+    }
+
+    @Test
+    void snapshotShowsLoadingAndReusesThatCardForTheModeChoice() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        org.mockito.Mockito.doReturn(717).when(messenger).sendAiStatusGetId(eq(OWNER), anyString(), any());
+        when(messenger.readExportDocument(eq("snapshot"), anyInt())).thenReturn(bytes(EXPORT));
+        openOfferedDocument(OWNER, "snapshot");
+        awaitAnalysisWorkers();
+        verify(messenger).sendAiStatusGetId(eq(OWNER), eq("Loading the export…"), any());
+        verify(messenger).tryEditMessageWithOutcome(eq(OWNER), eq(717),
+                org.mockito.ArgumentMatchers.contains("Choose a mode"), any());
     }
 
     @Test
@@ -2470,7 +2507,7 @@ class BotAiFlowTest {
 
     private String lastEditedButton(int screenId, String prefix) {
         return org.mockito.Mockito.mockingDetails(messenger).getInvocations().stream()
-                .filter(call -> call.getMethod().getName().equals("editMessage"))
+                .filter(call -> call.getMethod().getName().equals("tryEditMessageWithOutcome"))
                 .filter(call -> call.getArgument(1, Integer.class) == screenId)
                 .map(call -> (InlineKeyboardMarkup) call.getArgument(3))
                 .flatMap(markup -> markup.getKeyboard().stream().flatMap(List::stream))
@@ -2648,20 +2685,20 @@ class BotAiFlowTest {
         callback(OWNER, "ai:keys", 712);
         callback(OWNER, "ai:add", 712);
         var keyboard = org.mockito.ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
-        verify(messenger).editMessage(eq(OWNER), eq(712),
+        verify(messenger).tryEditMessageWithOutcome(eq(OWNER), eq(712),
                 org.mockito.ArgumentMatchers.startsWith("Which service issued"), keyboard.capture());
         String issuer = keyboard.getValue().getKeyboard().getFirst().getFirst().getCallbackData();
         callback(OWNER, issuer, 712);
         verify(messenger).askSensitiveReply(eq(OWNER), anyString());
         assertThat(flow.message(message(OWNER, FAKE))).isTrue();
-        verify(messenger, timeout(2000)).editMessage(eq(OWNER), eq(712), eq("Choose a model"), keyboard.capture());
+        verify(messenger, timeout(2000)).tryEditMessageWithOutcome(eq(OWNER), eq(712), eq("Choose a model"), keyboard.capture());
         String model = keyboard.getValue().getKeyboard().getFirst().getFirst().getCallbackData();
         callback(OWNER, model, 712);
-        verify(messenger).editMessage(eq(OWNER), eq(712),
+        verify(messenger).tryEditMessageWithOutcome(eq(OWNER), eq(712),
                 org.mockito.ArgumentMatchers.contains("fixture"), keyboard.capture());
         String probe = keyboard.getValue().getKeyboard().getFirst().getFirst().getCallbackData();
         callback(OWNER, probe, 712);
-        verify(messenger, timeout(2000)).editMessage(eq(OWNER), eq(712),
+        verify(messenger, timeout(2000)).tryEditMessageWithOutcome(eq(OWNER), eq(712),
                 org.mockito.ArgumentMatchers.startsWith("API key saved"), any(InlineKeyboardMarkup.class));
         assertThat(vault.activeProfile(OWNER).orElseThrow().modelId()).isEqualTo(MODEL.id());
         verify(messenger, never()).sendSensitive(eq(OWNER), anyString(), any());
@@ -2671,11 +2708,11 @@ class BotAiFlowTest {
     void backFromProviderSelectionRestoresKeysWithoutStartingAnExportOrAskingForAKey() {
         callback(OWNER, "ai:add", 712);
         var keyboard = org.mockito.ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
-        verify(messenger).editMessage(eq(OWNER), eq(712),
+        verify(messenger).tryEditMessageWithOutcome(eq(OWNER), eq(712),
                 org.mockito.ArgumentMatchers.startsWith("Which service issued"), keyboard.capture());
         String back = keyboard.getValue().getKeyboard().getLast().getFirst().getCallbackData();
         callback(OWNER, back, 712);
-        verify(messenger).editMessage(eq(OWNER), eq(712),
+        verify(messenger).tryEditMessageWithOutcome(eq(OWNER), eq(712),
                 org.mockito.ArgumentMatchers.contains("Manage API keys"), any(InlineKeyboardMarkup.class));
         verify(messenger, never()).askSensitiveReply(eq(OWNER), anyString());
         verify(messenger, never()).sendSensitive(eq(OWNER), anyString(), any());
@@ -2687,7 +2724,7 @@ class BotAiFlowTest {
         String issuer = lastEditedButton(712, "ai:issuer:");
         callback(OWNER, issuer, 713);
         callback(OWNER, lastEditedButton(712, "ai:cancelkey:"), 713);
-        verify(messenger, never()).editMessage(eq(OWNER), eq(713), anyString(), any());
+        verify(messenger, never()).tryEditMessageWithOutcome(eq(OWNER), eq(713), anyString(), any());
         verify(messenger, never()).askSensitiveReply(eq(OWNER), anyString());
         callback(OWNER, "ai:keys", 712);
         callback(OWNER, issuer, 712);
@@ -2701,7 +2738,7 @@ class BotAiFlowTest {
         callback(OWNER, lastEditedButton(712, "ai:issuer:"), 712);
         assertThat(flow.message(message(OWNER, "not a key"))).isTrue();
         verify(messenger, org.mockito.Mockito.times(2)).askSensitiveReply(eq(OWNER), anyString());
-        verify(messenger).editMessage(eq(OWNER), eq(712),
+        verify(messenger).tryEditMessageWithOutcome(eq(OWNER), eq(712),
                 org.mockito.ArgumentMatchers.startsWith("That does not look like the selected API key"), any());
         verify(messenger, never()).sendSensitive(eq(OWNER), anyString(), any());
     }
@@ -2728,7 +2765,7 @@ class BotAiFlowTest {
         callback(OWNER, lastEditedButton(722, "ai:profileback:"), 722);
         callback(OWNER, lastEditedButton(722, "ai:oncemodels:"), 722);
         var markup = org.mockito.ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
-        verify(messenger, timeout(2000)).editMessage(eq(OWNER), eq(722), eq("Choose a model"), markup.capture());
+        verify(messenger, timeout(2000)).tryEditMessageWithOutcome(eq(OWNER), eq(722), eq("Choose a model"), markup.capture());
         callback(OWNER, lastEditedButton(722, "ai:recapback:"), 722);
         assertThat(lastEditedButton(722, "ai:oncemodels:")).startsWith("ai:oncemodels:");
         verify(messenger, org.mockito.Mockito.times(1)).sendSensitive(eq(OWNER), anyString(), any());
@@ -2743,7 +2780,7 @@ class BotAiFlowTest {
         callback(OWNER, lastButton("ai:pickrecap:"), 722);
         callback(OWNER, lastEditedButton(722, "ai:pickprofile:"), 722);
         callback(OWNER, lastEditedButton(722, "ai:oncemodels:"), 722);
-        verify(messenger, timeout(2000)).editMessage(eq(OWNER), eq(722),
+        verify(messenger, timeout(2000)).tryEditMessageWithOutcome(eq(OWNER), eq(722),
                 org.mockito.ArgumentMatchers.startsWith("No compatible text models"), any());
         verify(messenger, org.mockito.Mockito.times(1)).sendSensitive(eq(OWNER), anyString(), any());
     }
