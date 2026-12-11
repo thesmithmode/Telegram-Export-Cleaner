@@ -40,7 +40,7 @@ public class AiProviders {
 
     public enum Verification { VERIFIED, DEFERRED }
 
-    public enum Error { AUTH, QUOTA, MODEL, NETWORK, TIMEOUT, OVERLOAD, CATALOG_FORBIDDEN, RESPONSE, CONTEXT, POLICY }
+    public enum Error { AUTH, QUOTA, MODEL, NETWORK, TIMEOUT, OVERLOAD, CATALOG_FORBIDDEN, RESPONSE, CONTEXT, POLICY, OUTPUT_LIMIT }
 
     public enum CatalogState { AVAILABLE, FORBIDDEN }
 
@@ -95,6 +95,25 @@ public class AiProviders {
         }
     }
 
+    /** Same per-request ceiling for the confirmation screen and the provider payload. */
+    public static int probeOutputTokens(String provider, Model model) {
+        String id = model.id();
+        boolean reasoning = !model.disableThinking() && switch (provider) {
+            case "openai" -> id.matches("(gpt-5|o[134])([.-].*)?");
+            case "google" -> id.startsWith("gemini-2.5-pro") || id.equals("gemini-2.5-flash")
+                    || id.matches("gemini-3(\\.[0-9]+)?-(pro|flash)(-preview.*)?");
+            case "minimax" -> id.equals("MiniMax-M4") || id.equals("MiniMax-M3.1-Flash");
+            case "moonshot" -> id.startsWith("kimi-k3") || id.startsWith("kimi-k2.7-code");
+            case "zai" -> id.equals("glm-5.3") || id.equals("glm-4.7");
+            default -> false;
+        };
+        return reasoning ? extendedProbeOutputTokens(model) : Math.min(128, model.outputTokens());
+    }
+
+    public static int extendedProbeOutputTokens(Model model) {
+        return Math.min(1024, model.outputTokens());
+    }
+
     public interface Adapter {
         String id();
         String label();
@@ -115,8 +134,17 @@ public class AiProviders {
         }
 
         default void probeRecap(byte[] secret, Model model) {
+            probeWithLimit(secret, model, probeOutputTokens(id(), model));
+        }
+
+        /** Only called after a separate confirmation, never as an automatic retry. */
+        default void probeExtendedRecap(byte[] secret, Model model) {
+            probeWithLimit(secret, model, extendedProbeOutputTokens(model));
+        }
+
+        private void probeWithLimit(byte[] secret, Model model, int limit) {
             Model shortReply = new Model(model.id(), model.inputBudget(), model.inputPrice(),
-                    model.outputPrice(), Math.min(128, model.outputTokens()), model.disableThinking());
+                    model.outputPrice(), limit, model.disableThinking());
             generateRecap(secret, shortReply, "Reply with OK.", "");
         }
 
@@ -486,6 +514,10 @@ public class AiProviders {
             StringBuilder output = new StringBuilder();
             switch (protocol) {
                 case RESPONSES -> {
+                    if ("incomplete".equals(result.path("status").textValue())
+                            && "max_output_tokens".equals(result.at("/incomplete_details/reason").textValue())) {
+                        throw new Failure(Error.OUTPUT_LIMIT);
+                    }
                     requireComplete(result.path("status"), "completed");
                     for (JsonNode item : result.path("output")) {
                         requireComplete(item.path("status"), "completed");
@@ -497,7 +529,7 @@ public class AiProviders {
                     }
                 }
                 case MESSAGES -> {
-                    requireComplete(result.path("stop_reason"), "end_turn");
+                    requireComplete(result.path("stop_reason"), "end_turn", "max_tokens");
                     for (JsonNode part : result.path("content")) {
                         if ("text".equals(part.path("type").asText())) {
                             appendText(output, part);
@@ -506,7 +538,7 @@ public class AiProviders {
                 }
                 case GEMINI -> {
                     JsonNode candidate = result.at("/candidates/0");
-                    requireComplete(candidate.path("finishReason"), "STOP");
+                    requireComplete(candidate.path("finishReason"), "STOP", "MAX_TOKENS");
                     for (JsonNode part : candidate.at("/content/parts")) {
                         if (!part.path("thought").asBoolean()) {
                             appendText(output, part);
@@ -571,6 +603,7 @@ public class AiProviders {
                     String reason = providerErrorCode(response.body());
                     if ("zai".equals(id)) {
                         switch (reason) {
+                            case "1301" -> throw zaiFailure(Error.POLICY, code, response.body());
                             case "1261" -> throw zaiFailure(Error.CONTEXT, code, response.body());
                             case "1211", "1212" -> throw zaiFailure(Error.MODEL, code, response.body());
                             default -> { /* The other 400 errors use the common parsing below. */ }
@@ -587,7 +620,7 @@ public class AiProviders {
                 }
                 if (code < 200 || code >= 300) {
                     throw zaiFailure(code == 503 || code == 529 ? Error.OVERLOAD
-                            : code == 504 ? Error.TIMEOUT
+                            : code == 408 || code == 504 ? Error.TIMEOUT
                             : code >= 500 ? Error.NETWORK : Error.RESPONSE, code, response.body());
                 }
                 JsonNode result = json.readTree(response.body());
@@ -600,6 +633,8 @@ public class AiProviders {
                         case 1001 -> Error.TIMEOUT;
                         case 1002, 1008 -> Error.QUOTA;
                         case 1004, 2049 -> Error.AUTH;
+                        case 1026, 1027, 1046 -> Error.POLICY;
+                        case 2022 -> Error.MODEL;
                         default -> Error.RESPONSE;
                     } : Error.RESPONSE);
                 }
@@ -666,6 +701,13 @@ public class AiProviders {
         }
     }
 
+    private static void requireComplete(JsonNode status, String expected, String limit) {
+        if (limit.equals(status.textValue())) {
+            throw new Failure(Error.OUTPUT_LIMIT);
+        }
+        requireComplete(status, expected);
+    }
+
     private static void requireComplete(JsonNode status, String expected) {
         // Some compatible endpoints omit this field. Never accept explicit partial or failed states.
         if (!status.isMissingNode() && !expected.equals(status.textValue())) {
@@ -675,9 +717,12 @@ public class AiProviders {
 
     static String chatText(JsonNode result) {
         JsonNode choice = result.at("/choices/0");
-        requireComplete(choice.path("finish_reason"), "stop");
+        if (choice.hasNonNull("error")) {
+            throw new Failure(Error.RESPONSE);
+        }
+        requireComplete(choice.path("finish_reason"), "stop", "length");
         String text = choice.at("/message/content").textValue();
-        if (choice.hasNonNull("error") || text == null || text.isBlank()) {
+        if (text == null || text.isBlank()) {
             throw new Failure(Error.RESPONSE);
         }
         return text.strip();
