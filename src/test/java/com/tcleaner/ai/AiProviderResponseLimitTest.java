@@ -14,6 +14,8 @@ import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Flow;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -75,6 +77,25 @@ class AiProviderResponseLimitTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    void stalledKeyAndCatalogBodiesRespectTheirRequestTimeoutAndCancelTheExchange() {
+        for (String endpoint : List.of("https://openrouter.ai/api/v1/key", CATALOG + "?offset=200")) {
+            HttpClient client = mock(HttpClient.class);
+            var pending = new CompletableFuture<HttpResponse<byte[]>>() {
+                @Override public HttpResponse<byte[]> get(long timeout, TimeUnit unit) throws TimeoutException {
+                    assertThat(unit.toMillis(timeout)).isEqualTo(750L);
+                    throw new TimeoutException();
+                }
+            };
+            when(client.sendAsync(any(HttpRequest.class), any(HttpResponse.BodyHandler.class))).thenReturn(pending);
+            var transport = transportFor(client);
+            var request = HttpRequest.newBuilder(URI.create(endpoint)).timeout(Duration.ofMillis(750)).build();
+            assertThatThrownBy(() -> transport.send(request)).isInstanceOf(HttpTimeoutException.class);
+            assertThat(pending.isCancelled()).isTrue();
+        }
+    }
+
+    @Test
     void diagnosesKeyTransportFailureWithoutExposingTheMessage() {
         var adapter = new OpenRouterAdapter(new ObjectMapper(), request -> {
             throw new java.net.UnknownHostException("PRIVATE_FIXTURE");
@@ -102,10 +123,6 @@ class AiProviderResponseLimitTest {
     @SuppressWarnings("unchecked")
     private static AiProviders.Transport syntheticTransport(byte[] catalogBody, boolean timeout) {
         HttpClient client = mock(HttpClient.class);
-        HttpClient.Builder builder = mock(HttpClient.Builder.class);
-        when(builder.connectTimeout(any(Duration.class))).thenReturn(builder);
-        when(builder.followRedirects(HttpClient.Redirect.NEVER)).thenReturn(builder);
-        when(builder.build()).thenReturn(client);
         when(client.sendAsync(any(HttpRequest.class), any(HttpResponse.BodyHandler.class))).thenAnswer(call -> {
             HttpRequest request = call.getArgument(0);
             boolean metadata = request.headers().firstValue("Authorization").isPresent()
@@ -131,6 +148,14 @@ class AiProviderResponseLimitTest {
                 return response;
             }).toCompletableFuture();
         });
+        return transportFor(client);
+    }
+
+    private static AiProviders.Transport transportFor(HttpClient client) {
+        HttpClient.Builder builder = mock(HttpClient.Builder.class);
+        when(builder.connectTimeout(any(Duration.class))).thenReturn(builder);
+        when(builder.followRedirects(HttpClient.Redirect.NEVER)).thenReturn(builder);
+        when(builder.build()).thenReturn(client);
         try (var factories = mockStatic(HttpClient.class)) {
             factories.when(HttpClient::newBuilder).thenReturn(builder);
             return AiProviders.network();

@@ -5,8 +5,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 
 import java.net.http.HttpRequest;
+import java.net.http.HttpTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -439,6 +441,50 @@ class OpenRouterAdapterTest {
                 assertThat(adapter.listTextModels(KEY.getBytes(StandardCharsets.US_ASCII))).hasSize(601);
             }
         }
+    }
+
+    @Test
+    void transportTimeoutAtTheEndOfTheCatalogBudgetReportsTheOverallDeadline() {
+        var clock = new java.util.concurrent.atomic.AtomicLong();
+        var pages = new AtomicInteger();
+        var adapter = new OpenRouterAdapter(new ObjectMapper(), request -> {
+            if (request.uri().getPath().endsWith("/key")) {
+                return reply(200, "{\"data\":{}}");
+            }
+            int page = pages.getAndIncrement();
+            if (page == 10) {
+                assertThat(request.timeout()).hasValue(Duration.ofSeconds(10));
+                clock.addAndGet(Duration.ofSeconds(10).toNanos());
+                throw new HttpTimeoutException("fixture");
+            }
+            clock.addAndGet(Duration.ofSeconds(11).toNanos());
+            return fullPage(page);
+        }, clock::get);
+        assertThatThrownBy(() -> adapter.listTextCatalog(KEY.getBytes(StandardCharsets.US_ASCII)))
+                .isInstanceOfSatisfying(AiProviders.Failure.class, failure -> {
+                    assertThat(failure.error()).isEqualTo(AiProviders.Error.TIMEOUT);
+                    assertThat(failure.diagnosticCode()).isEqualTo("catalog_deadline");
+                });
+        assertThat(pages.get()).isEqualTo(11);
+    }
+
+    @Test
+    void stopsAfterOneHundredDistinctFullPagesWithoutReturningPartialModels() {
+        var pages = new AtomicInteger();
+        var adapter = new OpenRouterAdapter(new ObjectMapper(), request ->
+                request.uri().getPath().endsWith("/key") ? reply(200, "{\"data\":{}}")
+                        : fullPage(pages.getAndIncrement()), () -> 0L);
+        assertThatThrownBy(() -> adapter.listTextCatalog(KEY.getBytes(StandardCharsets.US_ASCII)))
+                .isInstanceOfSatisfying(AiProviders.Failure.class, failure -> {
+                    assertThat(failure.error()).isEqualTo(AiProviders.Error.RESPONSE);
+                    assertThat(failure.diagnosticCode()).isEqualTo("catalog_page_limit");
+                });
+        assertThat(pages.get()).isEqualTo(100);
+    }
+
+    private static AiProviders.Reply fullPage(int page) {
+        String model = "{\"id\":\"vendor/model-" + page + "\",\"context_length\":8192}";
+        return reply(200, "{\"data\":[" + (model + ",").repeat(199) + model + "]}");
     }
 
     @Test
