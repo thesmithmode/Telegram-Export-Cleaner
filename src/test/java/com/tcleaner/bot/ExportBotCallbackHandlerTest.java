@@ -663,6 +663,17 @@ class ExportBotCallbackHandlerTest {
     class SubConfirmCallback {
 
         @Test
+        void oldPromptWithoutPendingConfirmationCannotChangeTheSubscription() {
+            ChatSubscription sub = new ChatSubscription();
+            sub.setBotUserId(23L);
+            sub.setStatus(com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE);
+            when(subscriptionServiceMock.findById(5L)).thenReturn(Optional.of(sub));
+            handler.handleCallbackSafe(makeCallback(23L, ExportBot.CB_SUB_CONFIRM_PREFIX + "5"));
+            verify(subscriptionServiceMock, never()).confirmReceived(anyLong());
+            verify(messengerMock).editMessage(eq(23L), anyInt(), anyString(), isNull());
+        }
+
+        @Test
         @DisplayName("Некорректный id (не число): сообщение об ошибке")
         void invalidId() {
             handler.handleCallbackSafe(makeCallback(20L, ExportBot.CB_SUB_CONFIRM_PREFIX + "abc"));

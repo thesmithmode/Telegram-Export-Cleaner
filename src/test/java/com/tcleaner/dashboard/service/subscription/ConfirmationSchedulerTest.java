@@ -315,4 +315,25 @@ class ConfirmationSchedulerTest {
         verify(keyboards).subConfirmKeyboard(BotLanguage.EN, SUB_ID_2);
         verify(messenger).trySendWithKeyboardOutcome(BOT_USER_ID_2, "en-text", kb);
     }
+
+    @Test
+    void twoPromptsForTheSameSubscriptionCannotShareTheSameConfirmationButton() {
+        var sender = new ConfirmationScheduler(repository, subscriptionService, messenger,
+                i18n, new BotKeyboards(i18n), userUpserter, new SimpleMeterRegistry());
+        var sub = sub(Long.MAX_VALUE, BOT_USER_ID_1);
+        when(repository.findDueForConfirmation(any())).thenReturn(List.of(sub));
+        when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.EN);
+        when(i18n.msg(eq(BotLanguage.EN), anyString())).thenReturn("Confirm");
+        successfulConfirmationSend();
+        sender.sendConfirmationPrompts(Instant.now());
+        sub.setLastConfirmAt(Instant.now());
+        sender.sendConfirmationPrompts(Instant.now());
+        var captured = org.mockito.ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
+        verify(messenger, org.mockito.Mockito.times(2)).trySendWithKeyboardOutcome(
+                eq(BOT_USER_ID_1), eq("Confirm"), captured.capture());
+        var callbacks = captured.getAllValues().stream()
+                .map(k -> k.getKeyboard().getFirst().getFirst().getCallbackData()).toList();
+        org.assertj.core.api.Assertions.assertThat(callbacks).doesNotHaveDuplicates()
+                .allMatch(value -> value.startsWith("sub_confirm:") && value.length() <= 64);
+    }
 }

@@ -451,4 +451,23 @@ class ExportJobProducerRedisIntegrationTest {
             return result;
         }
     }
+
+    @Test
+    void retryAfterRedisAcceptedTheRunAndLostTheReplyCannotRequeueAConsumedJob() {
+        String first = producer.enqueueSubscription(userId, userId, "@fixture", 42, "2026-01-01T10:00:00",
+                "2026-01-02T10:00:00", 123L, false);
+        taskIds.add(first);
+        assertThat(redis.opsForList().leftPop(queueName + "_subscription")).contains(first);
+        redis.delete(List.of("job_json:" + first, "job_queue:" + first));
+        String retry = producer.enqueueSubscription(userId, userId, "@fixture", 42, "2026-01-01T10:00:00",
+                "2026-01-02T10:00:00", 123L, false);
+        taskIds.add(retry);
+        assertThat(retry).isEqualTo(first);
+        assertThat(redis.opsForList().size(queueName + "_subscription")).isZero();
+        String next = producer.enqueueSubscription(userId, userId, "@fixture", 42, "2026-01-02T10:00:00",
+                "2026-01-03T10:00:00", 123L, false);
+        taskIds.add(next);
+        assertThat(next).isNotEqualTo(first);
+        assertThat(redis.opsForList().leftPop(queueName + "_subscription")).contains(next);
+    }
 }
