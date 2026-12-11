@@ -1237,6 +1237,31 @@ class BotAiFlowTest {
     }
 
     @Test
+    void differentKeyOffersSetupAndReturnsToTheQuestionEvenWithAnExistingProfile() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String id = vault.rememberRecap(OWNER, register(EXPORT), vault.credentials(OWNER).getFirst(),
+                "Original question", false, MODEL);
+        callback(OWNER, "ai:otherkey:" + id);
+        assertThat(lastMarkup().getKeyboard().stream().flatMap(List::stream)
+                .map(button -> button.getCallbackData())).contains("ai:add");
+        beginSetup(OWNER);
+        flow.message(message(OWNER, REPLACEMENT));
+        awaitModels();
+        selectAndProbe(OWNER);
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("API key saved"), any(InlineKeyboardMarkup.class));
+        assertThat(lastMarkup().getKeyboard().stream().flatMap(List::stream)
+                .map(button -> button.getCallbackData())).contains("ai:otherkey:" + id);
+        callback(OWNER, "ai:otherkey:" + id);
+        callback(OWNER, lastButton("ai:pickprofile:"));
+        verify(adapter, never()).generateRecap(any(), any(), anyString(), anyString());
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn("Answer");
+        callback(OWNER, lastButton("ai:resume:"));
+        awaitAnalysisWorkers();
+        verify(adapter).generateRecap(any(), eq(MODEL), eq("Original question"), eq(EXPORT));
+    }
+
+    @Test
     void anotherQuestionSurvivesReconnectingWhenNoProfileRemains() {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         var saved = vault.activeProfile(OWNER).orElseThrow().credential();
@@ -1290,6 +1315,21 @@ class BotAiFlowTest {
     }
 
     @Test
+    void staleReplacementButtonCannotCollectAnotherSecretOrDiscardTheNewQuestion() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String old = replaceAction(OWNER, "openai");
+        vault.saveProfile(OWNER, "openai", bytes(REPLACEMENT), MODEL);
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:custom:"));
+        callback(OWNER, old, 712);
+        verify(messenger, org.mockito.Mockito.times(1)).askSensitiveReply(eq(OWNER), anyString());
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn("Answer");
+        assertThat(flow.message(message(OWNER, "Current question"))).isTrue();
+        awaitAnalysisWorkers();
+        verify(adapter).generateRecap(any(), eq(MODEL), eq("Current question"), eq(EXPORT));
+    }
+
+    @Test
     void authorizationRepromptRetainsOriginalReplacementRevision() {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         String originalRevision = vault.credentials(OWNER).getFirst().revision();
@@ -1314,6 +1354,7 @@ class BotAiFlowTest {
                 .isEqualTo(bytes("sk-proj-concurrent_new_key_5678"));
         verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
                 org.mockito.ArgumentMatchers.startsWith("This action expired"), isNull());
+        verify(adapter, never()).probeRecap(any(), any());
     }
 
     @Test
@@ -1860,6 +1901,26 @@ class BotAiFlowTest {
         assertThat(flow.isInteractive(OWNER)).isFalse();
         assertThatThrownBy(() -> vault.export(OWNER, action.substring("ai:offer:".length())))
                 .isInstanceOf(AiVault.Unavailable.class);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "GOOGLE_API_KEY=AQ.syntheticFixtureOfAnotherProvider123456",
+            "Authorization: Bearer sk-or-v1-synthetic_openrouter_key123456",
+            "ANTHROPIC_API_KEY=\"sk-ant-synthetic_other_provider_key123456\""
+    })
+    void pastedKeyConfigurationNeverBecomesAPaidQuestionForAnotherProvider(String config) throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn("Answer");
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:custom:"));
+        assertThat(flow.message(message(OWNER, config))).isTrue();
+        awaitAnalysisWorkers();
+        verify(adapter, never()).generateRecap(any(), any(), anyString(), anyString());
+        verify(messenger).deleteSensitiveMessage(OWNER, 10);
+        assertThat(flow.message(message(OWNER, "What does GOOGLE_API_KEY mean?"))).isTrue();
+        awaitAnalysisWorkers();
+        verify(adapter).generateRecap(any(), eq(MODEL), eq("What does GOOGLE_API_KEY mean?"), eq(EXPORT));
     }
 
     @org.junit.jupiter.params.ParameterizedTest

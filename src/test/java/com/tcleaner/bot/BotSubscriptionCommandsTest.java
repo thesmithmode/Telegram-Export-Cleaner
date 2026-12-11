@@ -23,6 +23,46 @@ import static org.mockito.Mockito.*;
 class BotSubscriptionCommandsTest {
 
     @Test
+    void channelCardCanReceiveAnExplicitReplyWhenForceReplyDeliveryFails() {
+        var users = mock(BotUserUpserter.class);
+        var messenger = mock(BotMessenger.class);
+        var chats = mock(ChatUpserter.class);
+        var commands = new BotSubscriptionCommands(mock(SubscriptionService.class), chats,
+                mock(ChatRepository.class), users, new ChatEligibilityService(), messenger,
+                new BotI18n(new BotI18nConfig().botMessageSource()), mock(BotKeyboards.class));
+        when(users.resolveLanguage(42L)).thenReturn(com.tcleaner.core.BotLanguage.RU);
+        when(messenger.sendWithKeyboardGetId(eq(42L), anyString(), any())).thenReturn(200);
+        when(messenger.askSensitiveReply(eq(42L), anyString())).thenReturn(0);
+        when(messenger.getChatInfo("@sample_channel")).thenReturn(publicChat());
+        when(chats.upsert(eq("sample_channel"), eq("@sample_channel"), isNull(), eq("Sample"), any()))
+                .thenReturn(Chat.builder().id(71L).build());
+
+        assertTrue(commands.handle(command(42L, "/subscribe")));
+        assertFalse(commands.handle(command(42L, "@ordinary_export")));
+        assertFalse(commands.handle(reply(42L, "@ordinary_export", 199)));
+        assertTrue(commands.handle(reply(42L, "@sample_channel", 200)));
+        verify(chats).upsert(eq("sample_channel"), eq("@sample_channel"), isNull(), eq("Sample"), any());
+        assertFalse(commands.handle(reply(42L, "@sample_channel", 200)));
+    }
+
+    @Test
+    void staleDeleteAfterRestartOffersAButtonToReopenSubscriptions() {
+        var users = mock(BotUserUpserter.class);
+        var messenger = mock(BotMessenger.class);
+        var subscriptions = mock(SubscriptionService.class);
+        var commands = new BotSubscriptionCommands(subscriptions, mock(ChatUpserter.class),
+                mock(ChatRepository.class), users, new ChatEligibilityService(), messenger,
+                new BotI18n(new BotI18nConfig().botMessageSource()), mock(BotKeyboards.class));
+        when(users.resolveLanguage(42L)).thenReturn(com.tcleaner.core.BotLanguage.RU);
+
+        assertTrue(commands.handleCallback(callback(42L, 42L, 200, "subs:123:delete:yes")));
+        verify(subscriptions, never()).delete(anyLong());
+        verify(messenger).sendWithKeyboard(eq(42L), anyString(), argThat(keyboard ->
+                keyboard != null && keyboard.getKeyboard().stream().flatMap(java.util.Collection::stream)
+                        .anyMatch(button -> BotSubscriptionCommands.OPEN.equals(button.getCallbackData()))));
+    }
+
+    @Test
     void commandCreationRequiresLinkChoiceAndReviewConfirmation() {
         var subscriptions = mock(SubscriptionService.class);
         var chats = mock(ChatUpserter.class);

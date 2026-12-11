@@ -216,4 +216,71 @@ class ManualExportNavigationTest {
         outbound.editMessage(OWNER, 9, "Finished", null);
         verify(client, never()).execute(any(SendMessage.class));
     }
+
+    @ParameterizedTest
+    @EnumSource(BotLanguage.class)
+    void failedAdmissionOffersOneBoundRetryWithTheSameTopicAndDates(BotLanguage lang) {
+        language = lang;
+        when(producer.enqueue(eq(OWNER), eq(OWNER), eq("channel_a"), eq(371),
+                eq("2025-03-01T00:00:00"), eq("2025-03-05T23:59:59"), anyString()))
+                .thenThrow(new ExportJobProducer.WorkerUnavailableException()).thenReturn("accepted");
+        enter("https://t.me/channel_a/371");
+        click("bot.button.date_range");
+        enter("01.03.2025");
+        enter("05.03.2025");
+        assertThat(text).contains(i18n.msg(lang, "bot.error.export_unavailable"), "@channel_a/371",
+                "01.03.2025", "05.03.2025");
+        String retry = screen.getKeyboard().stream().flatMap(List::stream)
+                .filter(b -> b.getText().equals(i18n.msg(lang, "bot.ai.retry")))
+                .findFirst().orElseThrow().getCallbackData();
+        press(retry);
+        press(retry);
+        verify(producer, org.mockito.Mockito.times(2)).enqueue(eq(OWNER), eq(OWNER), eq("channel_a"),
+                eq(371), eq("2025-03-01T00:00:00"), eq("2025-03-05T23:59:59"), anyString());
+        assertThat(sessions.get(OWNER).getState()).isEqualTo(UserSession.State.IDLE);
+    }
+
+    @Test
+    void retryOfQuickPresetCannotBeUsedAgainstAnotherChat() {
+        when(producer.enqueue(eq(OWNER), eq(OWNER), eq("channel_a"), isNull(), anyString(), anyString(),
+                isNull(), isNull(), anyString(), eq("7d"))).thenThrow(new RuntimeException("offline"));
+        enter("@channel_a");
+        click("bot.button.last_7d");
+        assertThat(text).contains(i18n.msg(language, "bot.error.queue_fail"));
+        click("bot.ai.retry");
+        verify(producer, org.mockito.Mockito.times(2)).enqueue(eq(OWNER), eq(OWNER), eq("channel_a"),
+                isNull(), anyString(), anyString(), isNull(), isNull(), anyString(), eq("7d"));
+        var retry = screen.getKeyboard().getFirst().getFirst().getCallbackData();
+        click("bot.button.main_menu");
+        enter("@channel_b");
+        press(retry);
+        verify(producer, never()).enqueue(anyLong(), anyLong(), eq("channel_b"), any(), any(), any(),
+                any(), any(), any(), any());
+    }
+
+    @Test
+    void badDateOffersImmediateCorrectionAndExitOnTheLatestMessage() {
+        enter("@channel_a");
+        click("bot.button.date_range");
+        enter("31.02.2025");
+        assertThat(text).contains(i18n.msg(language, "bot.error.invalid_date_format"));
+        enter("01.03.2025");
+        enter("31.04.2025");
+        assertThat(text).contains("01.03.2025", i18n.msg(language, "bot.error.invalid_date_format"));
+        click("bot.button.main_menu");
+        click("bot.button.new_export");
+        assertThat(text).contains("https://t.me/");
+    }
+
+    @Test
+    void publicLinksInTheShortFormShownInChatKeepTheirTopic() {
+        enter("t.me/channel_a/371/999");
+        assertThat(text).contains("@channel_a/371");
+        click("bot.button.export_all");
+        verify(producer).enqueue(eq(OWNER), eq(OWNER), eq("channel_a"), eq(371), isNull(), isNull(), anyString());
+        for (String invalid : List.of("not.me/channel_a", "t.me/c/123/456", "t.me/+token",
+                "t.me/channel_a/0", "t.me/channel_a/9999999999999")) {
+            assertThat(new ChatEligibilityService().check(invalid).eligible()).isFalse();
+        }
+    }
 }

@@ -3540,3 +3540,16 @@ async def test_failure_after_accepted_cancel_commits_only_cancellation(monkeypat
         assert [json.loads(e[1]["payload"])["type"] for e in events] == ["export.cancelled"]
     finally:
         await redis.aclose()
+
+@pytest.mark.asyncio
+async def test_count_rpc_is_not_left_open_if_cancelled_during_initial_heartbeat():
+    worker = ExportWorker()
+    worker.heartbeat = AsyncMock(side_effect=asyncio.CancelledError)
+    job = ExportRequest(task_id="heartbeat-cancel", user_id=1, chat_id=100)
+    request = AsyncMock(return_value=4)()
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await worker._await_count_with_cancellation(job, request)
+        assert request.cr_frame is None
+    finally:
+        request.close()
