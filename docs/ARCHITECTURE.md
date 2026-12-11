@@ -84,6 +84,7 @@ Staging: `telegram_export_*_processing` — crash-safe. Worker при старт
 - `job:processing|completed|failed:{taskId}` — lifecycle маркеры
 - `canonical:{input}` → canonical chat ID (кэш нормализации)
 - `worker:heartbeat:{taskId}` — JSON `{ts, stage}` TTL 120s; отметка прогресса и стадии. Watchdog и продление аренды работают отдельно.
+- `ai:validation:user:{accountId}`, `ai:validation:inflight` и `ai:validation:provider:{providerId}` ограничивают параллельные проверки. Слот освобождается при выходе из проверки. Если процесс остановился, срок аренды для каталога OpenRouter составляет 147 секунд (12 на ключ, 120 на страницы и 15 в запасе). Для проверки выбранной модели и других провайдеров срок остаётся 120 секунд.
 - `stats:events` (Redis Stream) — события экспорта → Dashboard ingestion
 
 ---

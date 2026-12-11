@@ -55,7 +55,7 @@ public class AiProviders {
     public static final class Failure extends RuntimeException {
         private final Error error;
         private final Integer providerStatus;
-        private final String providerCode;
+        private final String diagnosticCode;
         public Failure(Error error) {
             this(error, (String) null);
         }
@@ -63,7 +63,7 @@ public class AiProviders {
             super(error.name());
             this.error = error;
             this.providerStatus = null;
-            this.providerCode = diagnosticCode;
+            this.diagnosticCode = diagnosticCode;
         }
         private Failure(Error error, int status, String code) {
             this(error, status, "Z.ai", code);
@@ -72,7 +72,7 @@ public class AiProviders {
             super(error.name() + " (HTTP " + status + (code == null ? "" : ", " + providerName + " code " + code) + ")");
             this.error = error;
             this.providerStatus = status;
-            this.providerCode = code;
+            this.diagnosticCode = code;
         }
 
         public Error error() {
@@ -83,8 +83,15 @@ public class AiProviders {
             return providerStatus;
         }
 
+        /** Safe diagnostic identifier, either locally generated or derived from the provider. */
+        public String diagnosticCode() {
+            return diagnosticCode;
+        }
+
+        /** @deprecated Use diagnosticCode(); this value is not necessarily provider-issued. */
+        @Deprecated
         public String providerCode() {
-            return providerCode;
+            return diagnosticCode();
         }
     }
 
@@ -621,22 +628,27 @@ public class AiProviders {
         output.append(part.path("text").asText(""));
     }
 
-    private static int responseLimit(HttpRequest request) {
+    private static boolean openRouterGet(HttpRequest request, String path) {
         URI uri = request.uri();
-        // User catalogs contain model metadata; all other responses retain the ordinary cap.
         return "GET".equals(request.method()) && "https".equals(uri.getScheme())
                 && "openrouter.ai".equalsIgnoreCase(uri.getRawAuthority())
-                && "/api/v1/models/user".equals(uri.getRawPath()) ? 2_097_152 : 262_144;
+                && path.equals(uri.getRawPath());
     }
 
     static Transport network() {
         HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(8))
                 .followRedirects(HttpClient.Redirect.NEVER).build();
         return request -> {
-            var response = client.sendAsync(request, ignored -> new BoundedResponse(responseLimit(request)));
+            boolean catalog = openRouterGet(request, "/api/v1/models/user");
+            // Bound the entire response, including a stalled body after successful headers.
+            Duration wait = catalog || openRouterGet(request, "/api/v1/key")
+                    ? request.timeout().orElse(OpenRouterAdapter.READ_TIMEOUT) : Duration.ofSeconds(65);
+            var response = client.sendAsync(request, ignored -> new BoundedResponse(catalog ? 2_097_152 : 262_144));
             try {
-                var result = response.get(65, java.util.concurrent.TimeUnit.SECONDS);
+                var result = response.get(wait.toNanos(), java.util.concurrent.TimeUnit.NANOSECONDS);
                 return new Reply(result.statusCode(), result.body());
+            } catch (java.util.concurrent.TimeoutException ex) {
+                throw new java.net.http.HttpTimeoutException("Response deadline exceeded");
             } catch (java.util.concurrent.ExecutionException ex) {
                 // Preserve the typed error from the body subscriber or HttpClient.
                 if (ex.getCause() instanceof Exception cause) {

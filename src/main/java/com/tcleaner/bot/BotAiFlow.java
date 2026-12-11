@@ -603,8 +603,8 @@ public class BotAiFlow {
                 Arrays.fill(key, (byte) 0);
             }
         } catch (AiProviders.Failure ex) {
-            LOG.info("Key setup failed stage=catalog provider={} error={} status={} code={}",
-                    provider, ex.error(), ex.providerStatus(), ex.providerCode());
+            LOG.info("Key setup failed stage=catalog provider={} error={} status={} diagnostic={}",
+                    provider, ex.error(), ex.providerStatus(), ex.diagnosticCode());
             keyFailure(owner, flow, "error_" + ex.error().name().toLowerCase(java.util.Locale.ROOT));
         } catch (RuntimeException ex) {
             keyFailure(owner, flow, "unavailable");
@@ -694,8 +694,8 @@ public class BotAiFlow {
                 Arrays.fill(key, (byte) 0);
             }
         } catch (AiProviders.Failure ex) {
-            LOG.info("Key setup failed stage=probe provider={} error={} status={} code={}",
-                    flow.provider, ex.error(), ex.providerStatus(), ex.providerCode());
+            LOG.info("Key setup failed stage=probe provider={} error={} status={} diagnostic={}",
+                    flow.provider, ex.error(), ex.providerStatus(), ex.diagnosticCode());
             probeFailure(owner, flow, "error_" + ex.error().name().toLowerCase(java.util.Locale.ROOT),
                     ex.error() == AiProviders.Error.AUTH);
         } catch (RuntimeException ex) {
@@ -1033,6 +1033,8 @@ public class BotAiFlow {
                         Arrays.fill(key, (byte) 0);
                     }
                 } catch (AiProviders.Failure ex) {
+                    LOG.info("One-off catalog failed provider={} error={} status={} diagnostic={}",
+                            flow.provider, ex.error(), ex.providerStatus(), ex.diagnosticCode());
                     error = "error_" + ex.error().name().toLowerCase(java.util.Locale.ROOT);
                 } catch (RuntimeException ex) {
                     error = "unavailable";
@@ -1361,8 +1363,8 @@ public class BotAiFlow {
         } catch (CancellationException ignored) {
             // The chat already received the cancellation result.
         } catch (AiProviders.Failure ex) {
-            LOG.info("Recap failed export={} provider={} model={} error={} status={} code={} elapsedMs={}",
-                    flow.exportId, flow.provider, flow.model.id(), ex.error(), ex.providerStatus(), ex.providerCode(),
+            LOG.info("Recap failed export={} provider={} model={} error={} status={} diagnostic={} elapsedMs={}",
+                    flow.exportId, flow.provider, flow.model.id(), ex.error(), ex.providerStatus(), ex.diagnosticCode(),
                     TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt));
             if (ex.error() == AiProviders.Error.AUTH) {
                 try {

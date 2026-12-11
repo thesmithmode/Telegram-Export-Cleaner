@@ -5,8 +5,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 
 import java.net.http.HttpRequest;
+import java.net.http.HttpTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -367,23 +369,121 @@ class OpenRouterAdapterTest {
     }
 
     @Test
-    void catalogFailsClosedWhenEveryPageIsFull() {
+    void catalogRejectsARepeatedFullPageBeforeRequestingAnother() {
         AtomicInteger pages = new AtomicInteger();
-        String repeatedModel = "{\"id\":\"vendor/paged\",\"context_length\":8192}";
-        String fullPage = "{\"data\":[" + (repeatedModel + ",").repeat(199) + repeatedModel + "]}";
-        var providers = new AiProviders(new ObjectMapper(), request -> {
+        var adapter = new OpenRouterAdapter(new ObjectMapper(), request -> {
             if (request.uri().getPath().endsWith("/key")) {
                 return reply(200, "{\"data\":{}}");
             }
             pages.incrementAndGet();
-            return reply(200, fullPage);
-        }, "", "");
+            return fullPage(0);
+        });
 
-        assertThatThrownBy(() -> providers.get("openrouter")
-                .listTextModels(KEY.getBytes(StandardCharsets.US_ASCII)))
-                .isInstanceOfSatisfying(AiProviders.Failure.class,
-                        ex -> assertThat(ex.error()).isEqualTo(AiProviders.Error.RESPONSE));
-        assertThat(pages.get()).isEqualTo(20);
+        assertThatThrownBy(() -> adapter.listTextModels(KEY.getBytes(StandardCharsets.US_ASCII)))
+                .isInstanceOfSatisfying(AiProviders.Failure.class, failure -> {
+                    assertThat(failure.error()).isEqualTo(AiProviders.Error.RESPONSE);
+                    assertThat(failure.diagnosticCode()).isEqualTo("catalog_repeated_page");
+                });
+        assertThat(pages.get()).isEqualTo(2);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {199, 200, 201, 3999, 4000, 4001})
+    void catalogHandlesPageBoundaries(int count) {
+        var mapper = new ObjectMapper();
+        AtomicInteger pages = new AtomicInteger();
+        var adapter = new OpenRouterAdapter(mapper, request -> {
+            if (request.uri().getPath().endsWith("/key")) {
+                return reply(200, "{\"data\":{}}");
+            }
+            int offset = pages.getAndIncrement() * 200;
+            var envelope = mapper.createObjectNode();
+            var data = envelope.putArray("data");
+            for (int i = offset; i < Math.min(offset + 200, count); i++) {
+                data.addObject().put("id", "vendor/model-" + i).put("context_length", 8192);
+            }
+            return reply(200, envelope.toString());
+        });
+        assertThat(adapter.listTextModels(KEY.getBytes(StandardCharsets.US_ASCII))).hasSize(count + 1);
+        assertThat(pages.get()).isEqualTo(count / 200 + 1);
+    }
+
+    @Test
+    void catalogAllowsMoreThanThirtySecondsButRejectsExhaustedBudget() {
+        var mapper = new ObjectMapper();
+        for (boolean exhaust : List.of(false, true)) {
+            var clock = new java.util.concurrent.atomic.AtomicLong();
+            AtomicInteger pages = new AtomicInteger();
+            var adapter = new OpenRouterAdapter(mapper, request -> {
+                if (request.uri().getPath().endsWith("/key")) {
+                    return reply(200, "{\"data\":{}}");
+                }
+                int page = pages.getAndIncrement();
+                clock.addAndGet(Duration.ofSeconds(11).toNanos());
+                var envelope = mapper.createObjectNode();
+                var data = envelope.putArray("data");
+                if (exhaust || page < 3) {
+                    for (int i = 0; i < 200; i++) {
+                        data.addObject().put("id", "vendor/model-" + (page * 200 + i))
+                                .put("context_length", 8192);
+                    }
+                }
+                return reply(200, envelope.toString());
+            }, clock::get);
+            if (exhaust) {
+                assertThatThrownBy(() -> adapter.listTextModels(KEY.getBytes(StandardCharsets.US_ASCII)))
+                        .isInstanceOfSatisfying(AiProviders.Failure.class, ex -> {
+                            assertThat(ex.error()).isEqualTo(AiProviders.Error.TIMEOUT);
+                            assertThat(ex.diagnosticCode()).isEqualTo("catalog_deadline");
+                        });
+            } else {
+                assertThat(adapter.listTextModels(KEY.getBytes(StandardCharsets.US_ASCII))).hasSize(601);
+            }
+        }
+    }
+
+    @Test
+    void transportTimeoutAtTheEndOfTheCatalogBudgetReportsTheOverallDeadline() {
+        var clock = new java.util.concurrent.atomic.AtomicLong();
+        var pages = new AtomicInteger();
+        var adapter = new OpenRouterAdapter(new ObjectMapper(), request -> {
+            if (request.uri().getPath().endsWith("/key")) {
+                return reply(200, "{\"data\":{}}");
+            }
+            int page = pages.getAndIncrement();
+            if (page == 10) {
+                assertThat(request.timeout()).hasValue(Duration.ofSeconds(10));
+                clock.addAndGet(Duration.ofSeconds(10).toNanos());
+                throw new HttpTimeoutException("fixture");
+            }
+            clock.addAndGet(Duration.ofSeconds(11).toNanos());
+            return fullPage(page);
+        }, clock::get);
+        assertThatThrownBy(() -> adapter.listTextCatalog(KEY.getBytes(StandardCharsets.US_ASCII)))
+                .isInstanceOfSatisfying(AiProviders.Failure.class, failure -> {
+                    assertThat(failure.error()).isEqualTo(AiProviders.Error.TIMEOUT);
+                    assertThat(failure.diagnosticCode()).isEqualTo("catalog_deadline");
+                });
+        assertThat(pages.get()).isEqualTo(11);
+    }
+
+    @Test
+    void stopsAfterOneHundredDistinctFullPagesWithoutReturningPartialModels() {
+        var pages = new AtomicInteger();
+        var adapter = new OpenRouterAdapter(new ObjectMapper(), request ->
+                request.uri().getPath().endsWith("/key") ? reply(200, "{\"data\":{}}")
+                        : fullPage(pages.getAndIncrement()), () -> 0L);
+        assertThatThrownBy(() -> adapter.listTextCatalog(KEY.getBytes(StandardCharsets.US_ASCII)))
+                .isInstanceOfSatisfying(AiProviders.Failure.class, failure -> {
+                    assertThat(failure.error()).isEqualTo(AiProviders.Error.RESPONSE);
+                    assertThat(failure.diagnosticCode()).isEqualTo("catalog_page_limit");
+                });
+        assertThat(pages.get()).isEqualTo(100);
+    }
+
+    private static AiProviders.Reply fullPage(int page) {
+        String model = "{\"id\":\"vendor/model-" + page + "\",\"context_length\":8192}";
+        return reply(200, "{\"data\":[" + (model + ",").repeat(199) + model + "]}");
     }
 
     @Test
