@@ -336,7 +336,8 @@ class ExportJobProducerTest {
 
             verify(redis).execute(any(RedisScript.class), eq(List.of("active_export:" + userId,
                     "cancel_export:" + taskId, "job:completed:" + taskId, "job:failed:" + taskId,
-                    "job:sending:" + taskId, "job:cancelled_event:" + taskId, "job:delivery-started:" + taskId)),
+                    "job:sending:" + taskId, "job:cancelled_event:" + taskId, "job:delivery-started:" + taskId,
+                    "recovery:review:blocked:" + taskId)),
                     eq(taskId));
         }
 
@@ -344,6 +345,9 @@ class ExportJobProducerTest {
         @DisplayName("Очередная отмена завершается одной Lua-фиксацией со статусом и событием")
         void queuedCancelUsesAtomicTerminalAndEventScript() throws Exception {
             String taskId = "export_known_queue";
+            when(redis.execute(any(RedisScript.class), eq(List.of(
+                    "queue_msg:" + taskId, "queue_msg_ref_state:" + taskId)),
+                    eq("false"), eq("604800"))).thenReturn(1L);
             when(redis.execute(any(RedisScript.class), anyList(), anyString())).thenReturn(1L);
             when(redis.execute(any(RedisScript.class), anyList(), eq(taskId), anyString(),
                     eq("86400"), anyString(), eq("100000"))).thenReturn(1L);
@@ -497,7 +501,8 @@ class ExportJobProducerTest {
 
             verify(redis).execute(any(RedisScript.class), eq(List.of("active_export:9", "cancel_export:export_abc",
                     "job:completed:export_abc", "job:failed:export_abc", "job:sending:export_abc",
-                    "job:cancelled_event:export_abc", "job:delivery-started:export_abc")),
+                    "job:cancelled_event:export_abc", "job:delivery-started:export_abc",
+                    "recovery:review:blocked:export_abc")),
                     eq("export_abc"));
             verify(redis, never()).delete("active_export:9");
         }

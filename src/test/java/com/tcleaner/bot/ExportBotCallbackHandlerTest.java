@@ -925,7 +925,8 @@ class ExportBotCallbackHandlerTest {
             when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class),
                     eq(List.of("active_export:" + userId, "cancel_export:export_abc",
                             "job:completed:export_abc", "job:failed:export_abc",
-                            "job:sending:export_abc", "job:cancelled_event:export_abc", "job:delivery-started:export_abc")),
+                            "job:sending:export_abc", "job:cancelled_event:export_abc", "job:delivery-started:export_abc",
+                            "recovery:review:blocked:export_abc")),
                     eq("export_abc"))).thenAnswer(inv -> {
                 ops.add("atomic:cancel-and-release");
                 return 1L;

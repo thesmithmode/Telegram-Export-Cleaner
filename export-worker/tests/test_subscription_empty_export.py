@@ -178,7 +178,8 @@ async def test_empty_subscription_records_actual_telegram_outcome(
     if outcome == "transport":
         post.side_effect = httpx.ReadError("Telegram connection dropped")
     else:
-        post.return_value = httpx.Response(outcome, json={"ok": outcome == 200})
+        body = {"ok": True, "result": {"message_id": 42}} if outcome == 200 else {"ok": False}
+        post.return_value = httpx.Response(outcome, json=body)
     monkeypatch.setattr(subscription_client._http_client, "post", post)
     worker._run_cache_aware_export = AsyncMock(return_value=(0, []))
 
@@ -225,7 +226,8 @@ async def test_manual_empty_export_records_actual_telegram_outcome(
     if outcome == "transport":
         post.side_effect = TimeoutError("synthetic Telegram timeout")
     else:
-        post.return_value = httpx.Response(outcome, json={"ok": outcome == 200})
+        body = {"ok": True, "result": {"message_id": 42}} if outcome == 200 else {"ok": False}
+        post.return_value = httpx.Response(outcome, json=body)
     monkeypatch.setattr(client._http_client, "post", post)
 
     if route == "converted":

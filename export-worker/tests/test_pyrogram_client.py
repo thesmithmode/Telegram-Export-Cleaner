@@ -2432,7 +2432,7 @@ class TestFallbackTypeGuard:
 
         mock_pyrogram = AsyncMock()
         mock_pyrogram.get_chat = AsyncMock(
-            return_value=MagicMock(title="My Group", type="supergroup", members_count=50)
+            return_value=SimpleNamespace(id=-100123456789, title="My Group", username="mychat", type="supergroup", members_count=50)
         )
         client.client = mock_pyrogram
 

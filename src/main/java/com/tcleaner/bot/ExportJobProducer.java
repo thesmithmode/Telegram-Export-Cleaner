@@ -168,7 +168,7 @@ public class ExportJobProducer {
                     + "if redis.call('EXISTS', KEYS[3]) == 1 or redis.call('EXISTS', KEYS[4]) == 1 "
                     + "or redis.call('EXISTS', KEYS[6]) == 1 then "
                     + "redis.call('DEL', KEYS[1]) return 0 end "
-                    + "if redis.call('EXISTS', KEYS[5], KEYS[7]) > 0 then return 2 end "
+                    + "if redis.call('EXISTS', KEYS[5], KEYS[7], KEYS[8]) > 0 then return 2 end "
                     + "redis.call('SET', KEYS[2], '1') "
                     + "redis.call('DEL', KEYS[1]) return 1",
             Long.class);
@@ -725,13 +725,13 @@ public class ExportJobProducer {
 
     private CancelRequestResult requestCancel(long userId, String taskId) {
         // A ready/staging list has no TTL. Cancellation must survive until the payload is finalized.
-        // The persistent delivery fence also covers a crashed worker whose sending lease ran out.
+        // Treat unconfirmed delivery as too late even after the worker moves it to manual review.
         // A stale callback cannot cancel a newer task, and a send in flight is never called cancelled.
         Long result = redis.execute(CANCEL_IF_CURRENT,
                 List.of(ACTIVE_EXPORT_PREFIX + userId, CANCEL_EXPORT_PREFIX + taskId,
                         "job:completed:" + taskId, "job:failed:" + taskId,
                         "job:sending:" + taskId, "job:cancelled_event:" + taskId,
-                        "job:delivery-started:" + taskId), taskId);
+                        "job:delivery-started:" + taskId, "recovery:review:blocked:" + taskId), taskId);
         if (Long.valueOf(2L).equals(result)) {
             return new CancelRequestResult(CancelStatus.TOO_LATE, false);
         }
