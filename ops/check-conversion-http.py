@@ -1,4 +1,5 @@
 """Real Tomcat, multipart parsing, Redis reservations and wire-level TXT framing."""
+import gzip
 import http.client
 import json
 import os
@@ -36,6 +37,8 @@ class ConversionHttpTests(unittest.TestCase):
         with self.subTest("malformed"):
             self.assertEqual(code, 400)
             self.assertEqual(headers.get_content_type(), "application/json")
+            if headers.get("Content-Encoding") == "gzip":
+                body = gzip.decompress(body)
             self.assertIn("message", json.loads(body))
         self.assertEqual(self.convert(key)[0], 200)
 
