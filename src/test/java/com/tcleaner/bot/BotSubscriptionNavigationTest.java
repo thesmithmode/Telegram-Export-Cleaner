@@ -280,6 +280,56 @@ class BotSubscriptionNavigationTest {
         verify(messenger).send(OWNER, "Этот экран подписки устарел. Откройте список подписок заново.");
     }
 
+    @Test
+    void unknownAndIncompleteManagementCommandsCannotChangeASubscription() {
+        when(subscriptions.findOwned(OWNER, 3L)).thenReturn(Optional.of(saved(SubscriptionStatus.ACTIVE)));
+        for (String action : List.of("delete", "edit 3 48", "remove 3", "pause 3 extra")) {
+            assertThat(commands.handle(message("/subscriptions " + action, OWNER))).isTrue();
+        }
+        verify(messenger, times(4)).send(OWNER, i18n.msg(BotLanguage.RU, "bot.subscription.manage_usage"));
+        verify(subscriptions, times(1)).findOwned(OWNER, 3L);
+        verify(subscriptions, never()).delete(anyLong());
+        verify(subscriptions, never()).pause(anyLong());
+    }
+
+    @Test
+    void failedManagementActionsShowLocalisedRecoveryInstructionsWithoutDatabaseDetails() {
+        when(subscriptions.findOwned(OWNER, 3L))
+                .thenThrow(new java.time.format.DateTimeParseException("invalid", "25:61", 0))
+                .thenThrow(new org.springframework.dao.OptimisticLockingFailureException("concurrent update"))
+                .thenThrow(new IllegalStateException("private database detail"));
+        for (int attempt = 0; attempt < 3; attempt++) {
+            assertThat(commands.handle(message("/subscriptions pause 3", OWNER))).isTrue();
+        }
+        verify(messenger).send(OWNER, i18n.msg(BotLanguage.RU, "bot.subscription.manage_usage"));
+        verify(messenger, times(2)).send(OWNER, i18n.msg(BotLanguage.RU, "bot.subui.conflict"));
+        verify(subscriptions, never()).pause(anyLong());
+    }
+
+    @Test
+    void ordinaryMessagesAndExpiredRepliesCannotSupplyAChannelAfterCleanup() {
+        assertThat(commands.handle(message("/subscribe", OWNER))).isTrue();
+        assertThat(commands.handle(message("@unrelated_chat", OWNER))).isFalse();
+        commands.evictExpiredFlows();
+        Map<?, ?> flows = (Map<?, ?>) ReflectionTestUtils.getField(commands, "flows");
+        ReflectionTestUtils.setField(flows.get(OWNER), "updatedAt", Instant.now().minusSeconds(10_800));
+        commands.evictExpiredFlows();
+        assertThat(flows).isEmpty();
+        assertThat(commands.handle(reply("@channel_new", OWNER, REPLY_MESSAGE))).isFalse();
+        verify(chats, never()).upsert(anyString(), anyString(), any(), any(), any());
+    }
+
+    @Test
+    void reviewDoesNotClaimAnActiveSubscriptionWillBeArchived() {
+        when(subscriptions.listForUser(OWNER)).thenReturn(List.of(), List.of(saved(SubscriptionStatus.ACTIVE)));
+        when(chats.upsert(anyString(), anyString(), any(), any(), any()))
+                .thenReturn(Chat.builder().id(90L).build());
+        assertThat(commands.handle(message("/subscribe @channel_new 48 09:47", OWNER))).isTrue();
+        click("🔗 Сохранять ссылки");
+        assertThat(text).contains("@channel_new").doesNotContain(i18n.msg(BotLanguage.RU, "bot.subui.paused_replace"));
+        verify(subscriptions, never()).delete(anyLong());
+    }
+
     private List<String> labels() {
         return markup.getKeyboard().stream().flatMap(List::stream).map(InlineKeyboardButton::getText).toList();
     }

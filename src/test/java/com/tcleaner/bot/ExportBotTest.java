@@ -619,6 +619,72 @@ class ExportBotTest {
     }
 
     @Test
+    void latePollingBatchAfterShutdownIsNotAcknowledged() {
+        bot.drainOnShutdown();
+        bot.consume(List.of(createTextMessageUpdate(123L, "/start")));
+        assertThat(bot.nextUpdatesRequest(0).getOffset()).isEqualTo(1);
+        verify(securityGateMock, never()).isBlocked(anyLong());
+    }
+
+    @Test
+    void incompleteTelegramUpdatesCannotReachTheExportOrCancelFlows() {
+        var anonymous = createCallbackUpdate(123L, BotKeyboards.NEW_EXPORT);
+        anonymous.getCallbackQuery().setFrom(null);
+        bot.consume(anonymous);
+        verify(securityGateMock, never()).isBlocked(anyLong());
+        var missingChat = createTextMessageUpdate(123L, "@sample_chat");
+        missingChat.getMessage().setChat(null);
+        bot.consume(missingChat);
+        var cancel = createTextMessageUpdate(123L, "/cancel");
+        cancel.getMessage().setChat(null);
+        bot.consume(cancel);
+        verify(securityGateMock).isBlocked(123L);
+        verify(messengerMock, never()).getChatInfo(anyString());
+        verify(jobProducerMock, never()).getActiveExport(anyLong());
+    }
+
+    @Test
+    void callbackWithoutDataCanBeAcknowledgedWithoutStartingAnAnalysis() {
+        var update = createCallbackUpdate(123L, "game");
+        update.getCallbackQuery().setData(null);
+        update.getCallbackQuery().setMessage(null);
+        bot.consume(update);
+        verify(messengerMock).answerCallback("cb_game");
+        verify(securityGateMock, never()).isAiFlooded(anyLong());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"ai:export:fixture", "ai:offer:fixture", "ai:add"})
+    void openingANewAiDialogLeavesDateEntry(String action) {
+        beginDateRange();
+        var ai = mock(BotAiFlow.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
+        when(ai.callback(any(), any(), any())).thenReturn(true);
+
+        bot.consume(createCallbackUpdate(123L, action));
+
+        verify(ai).callback(any(), any(), any());
+        assertThat(sessionRegistry.get(123L).getState()).isEqualTo(UserSession.State.IDLE);
+    }
+
+    @Test
+    void feedbackClosesAiInputButStaleSubscriptionAndUnrelatedButtonsDoNot() {
+        var ai = mock(BotAiFlow.class);
+        var subscriptions = mock(BotSubscriptionCommands.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "subscriptionCommands", subscriptions);
+        when(subscriptions.handleCallback(any())).thenReturn(true, false);
+        bot.consume(createCallbackUpdate(123L, "subs:old:delete:yes"));
+        bot.consume(createCallbackUpdate(123L, "unknown"));
+        verify(ai, never()).clearCancelledFlow(anyLong());
+
+        bot.consume(createCallbackUpdate(123L, BotKeyboards.FEEDBACK));
+
+        verify(ai).clearCancelledFlow(123L);
+        verify(ai, never()).stopAnalysis(anyLong());
+    }
+
+    @Test
     void dashboardMenuIsRegisteredOnlyForAdminChat() {
         org.springframework.test.util.ReflectionTestUtils.setField(bot, "dashboardAdmin", 42L);
         bot.registerBotCommands();
