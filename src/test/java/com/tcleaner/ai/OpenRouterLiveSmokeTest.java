@@ -16,8 +16,7 @@ class OpenRouterLiveSmokeTest {
     void freeRouterRecapsOneSyntheticExport() {
         String configuredKey = System.getenv("OPENROUTER_API_KEY");
         if (configuredKey == null || configuredKey.isBlank()) {
-            System.out.println("WARNING: OPENROUTER_API_KEY is not configured; skipping the live smoke request");
-            return;
+            fail("OPENROUTER_API_KEY is required for the explicitly requested live smoke");
         }
 
         byte[] key = configuredKey.getBytes(StandardCharsets.US_ASCII);
@@ -37,12 +36,7 @@ class OpenRouterLiveSmokeTest {
             }
             System.out.println("OpenRouter synthetic recap passed for " + freeRouter.id());
         } catch (AiProviders.Failure ex) {
-            if (ex.error() == AiProviders.Error.AUTH || ex.error() == AiProviders.Error.QUOTA
-                    || ex.error() == AiProviders.Error.NETWORK || ex.error() == AiProviders.Error.MODEL) {
-                System.out.println("WARNING: OpenRouter live smoke deferred after provider failure " + ex.getMessage());
-            } else {
-                fail("OpenRouter synthetic recap failed with " + ex.getMessage());
-            }
+            fail("OpenRouter synthetic recap failed with " + ex.getMessage());
         } finally {
             Arrays.fill(key, (byte) 0);
         }

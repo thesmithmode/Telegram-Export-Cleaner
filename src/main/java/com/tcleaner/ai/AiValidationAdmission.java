@@ -40,7 +40,9 @@ public class AiValidationAdmission {
             if blockedUntil > now then return 4 end
             if redis.call('ZCARD', global) >= tonumber(ARGV[2])
               or redis.call('ZCARD', provider) >= tonumber(ARGV[3]) then return 3 end
-            local lastStart = tonumber(redis.call('HGET', state, 'last_start') or '0')
+            -- Catalog and model probe are sequential steps of one setup. A manual probe is still rate-limited independently.
+            local startField = ARGV[7]
+            local lastStart = tonumber(redis.call('HGET', state, startField) or '0')
             if now - lastStart < 5000 then
               local previousReject = tonumber(redis.call('HGET', state, 'last_reject') or '0')
               local rapid = tonumber(redis.call('HGET', state, 'rapid_rejections') or '0')
@@ -63,7 +65,7 @@ public class AiValidationAdmission {
             redis.call('ZADD', global, expires, ARGV[1])
             redis.call('ZADD', provider, expires, ARGV[1])
             redis.call('HSET', state, 'lease', ARGV[1], 'lease_until', expires,
-              'lease_provider', ARGV[6], 'last_start', now, 'rapid_rejections', 0, 'last_reject', 0)
+              'lease_provider', ARGV[6], startField, now, 'rapid_rejections', 0, 'last_reject', 0)
             redis.call('EXPIRE', state, tonumber(ARGV[5]))
             redis.call('PEXPIRE', global, tonumber(ARGV[4]) + 60000)
             redis.call('PEXPIRE', provider, tonumber(ARGV[4]) + 60000)
@@ -100,6 +102,14 @@ public class AiValidationAdmission {
     }
 
     public Decision acquire(long accountId, String providerId) {
+        return acquire(accountId, providerId, "last_start");
+    }
+
+    public Decision acquireProbe(long accountId, String providerId) {
+        return acquire(accountId, providerId, "last_probe_start");
+    }
+
+    private Decision acquire(long accountId, String providerId, String startField) {
         if (accountId <= 0 || providerId == null || !providerId.matches("[a-z0-9_-]{1,40}")) {
             return new Decision(Status.UNAVAILABLE, null);
         }
@@ -109,7 +119,7 @@ public class AiValidationAdmission {
             Long result = redis.execute(ACQUIRE,
                     List.of(USER_PREFIX + accountId, GLOBAL_KEY, providerKey),
                     leaseId, Integer.toString(GLOBAL_LIMIT), Integer.toString(PROVIDER_LIMIT),
-                    Integer.toString(LEASE_MILLIS), Integer.toString(USER_STATE_TTL_SECONDS), providerId);
+                    Integer.toString(LEASE_MILLIS), Integer.toString(USER_STATE_TTL_SECONDS), providerId, startField);
             if (result == null) {
                 return new Decision(Status.UNAVAILABLE, null);
             }
