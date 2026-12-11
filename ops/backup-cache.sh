@@ -48,14 +48,17 @@ backup_db() {
     local out="$BACKUPS/${name}-${STAMP}.db.gz"
     local start=$SECONDS
 
-    sqlite3 "$src" ".backup '$tmp'"
+    if ! sqlite3 "$src" ".backup '$tmp'"; then
+        echo "[$(date -u +%FT%TZ)] ERROR: SQLite backup failed for $name" >&2
+        rm -f -- "$tmp"
+        return 1
+    fi
     chmod 600 "$tmp" || { echo "[$(date -u +%FT%TZ)] ERROR: chmod 600 failed for $name tmp backup" >&2; rm -f "$tmp"; return 1; }
 
     # Integrity check before compressing — catch corruption early.
     # PRAGMA integrity_check returns "ok" or one error per line.
     local integrity
-    integrity=$(sqlite3 "$tmp" "PRAGMA integrity_check;" 2>&1)
-    if [[ "$integrity" != "ok" ]]; then
+    if ! integrity=$(sqlite3 "$tmp" "PRAGMA integrity_check;" 2>&1) || [[ "$integrity" != "ok" ]]; then
         echo "[$(date -u +%FT%TZ)] ERROR: integrity check failed for $name: $integrity" >&2
         rm -f "$tmp"
         return 1
