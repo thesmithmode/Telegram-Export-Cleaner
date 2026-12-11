@@ -3,6 +3,7 @@ import asyncio
 import logging
 import os
 import shutil
+import stat
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -1043,7 +1044,7 @@ class MessageCache:
         return self._compute_missing_date_ranges(cached, from_date, to_date)
 
     async def begin_date_refresh(
-        self, chat_id: int, topic_id: int, start: datetime, end: datetime,
+        self, chat_id: int, topic_id: int, start: Optional[datetime], end: Optional[datetime],
     ) -> None:
         """Snapshot only pre-existing IDs, before the single worker starts this gap."""
         if self._db is None:
@@ -1052,7 +1053,8 @@ class MessageCache:
         await self._db.execute(
             "INSERT INTO date_candidates SELECT chat_id, topic_id, msg_id FROM messages"
             " WHERE chat_id=? AND topic_id=? AND msg_ts BETWEEN ? AND ?",
-            (int(chat_id), topic_id, int(start.timestamp()), int(end.timestamp())),
+            (int(chat_id), topic_id, int(start.timestamp()) if start else -62135596800,
+             int(end.timestamp()) if end else 253402300799),
         )
         await self._db.commit()
 
@@ -1307,6 +1309,18 @@ class MessageCache:
         ) as cur:
             return [row[0] for row in await cur.fetchall()]
 
+    def _artifact_matches(self, file_path: str, file_size: int, chat_id: int, topic_id: int,
+                          coverage_max_id: int, message_count: int) -> bool:
+        # Bind the file identity to the cache entry without reading an entire
+        # large TXT on every hit. Legacy files are rebuilt from canonical rows.
+        try:
+            info = os.lstat(file_path)
+        except OSError:
+            return False
+        expected = self._artifact_file_path(chat_id, topic_id, coverage_max_id, message_count)
+        return (stat.S_ISREG(info.st_mode) and info.st_size == file_size
+                and Path(file_path) == expected.with_suffix(f".{info.st_mtime_ns}.txt"))
+
     async def get_full_export_artifact(
         self,
         chat_id: Union[int, str],
@@ -1329,13 +1343,15 @@ class MessageCache:
             return None
 
         stored_coverage_max_id, stored_message_count, file_size, file_path = row
-        if not os.path.exists(file_path):
+        if not self._artifact_matches(file_path, file_size, chat_id_int, topic_id,
+                                      stored_coverage_max_id, stored_message_count):
             await self._db.execute(
                 "DELETE FROM export_artifacts"
                 " WHERE chat_id=? AND topic_id=? AND scope=? AND format_version=?",
                 (chat_id_int, topic_id, scope, EXPORT_TEXT_FORMAT_VERSION),
             )
             await self._db.commit()
+            self._unlink_artifact_file(file_path)
             return None
         if stored_coverage_max_id != coverage_max_id or stored_message_count != message_count:
             return None
@@ -1379,13 +1395,15 @@ class MessageCache:
             return None
 
         stored_coverage_max_id, stored_message_count, file_size, file_path = row
-        if not os.path.exists(file_path):
+        if not self._artifact_matches(file_path, file_size, chat_id_int, topic_id,
+                                      stored_coverage_max_id, stored_message_count):
             await self._db.execute(
                 "DELETE FROM export_artifacts"
                 " WHERE chat_id=? AND topic_id=? AND scope=? AND format_version=?",
                 (chat_id_int, topic_id, scope, EXPORT_TEXT_FORMAT_VERSION),
             )
             await self._db.commit()
+            self._unlink_artifact_file(file_path)
             return None
 
         await self._db.execute(
@@ -1426,6 +1444,7 @@ class MessageCache:
                 shutil.copyfileobj(src, dst, length=1024 * 1024)
                 dst.flush()
                 os.fsync(dst.fileno())
+            final_path = final_path.with_suffix(f".{tmp_path.stat().st_mtime_ns}.txt")
             os.replace(tmp_path, final_path)
             try:
                 dir_fd = os.open(root, os.O_RDONLY)
@@ -1562,6 +1581,7 @@ class MessageCache:
             "UPDATE chat_meta SET last_accessed=? WHERE chat_id=? AND topic_id=?",
             (time.time(), chat_id, topic_id),
         )
+        await self._db.commit()
 
     @asynccontextmanager
     async def protect_export(self, chat_id: int, topic_id: int):
