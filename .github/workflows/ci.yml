@@ -167,6 +167,15 @@ jobs:
       - name: Test production deploy helpers offline
         run: python3 ops/test-production-deploy.py
 
+      - name: Check SQLite backup and recovery offline
+        if: success() || failure()
+        run: |
+          if ! command -v sqlite3 >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y sqlite3
+          fi
+          python3 ops/test-backup-cache.py
+
       - name: Test release queue guard without production access
         run: |
           if ! command -v redis-server redis-cli >/dev/null; then
@@ -216,7 +225,7 @@ jobs:
   java-stack-smoke:
     name: Java Stack Smoke
     runs-on: ubuntu-latest
-    needs: [test]
+    # Independent JAR build keeps HTTP regressions visible even when unit tests fail.
     timeout-minutes: 5
     services:
       redis:
@@ -313,12 +322,7 @@ jobs:
 
           CORRECT_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
             -H "X-API-Key: $API_KEY" "$BASE/api/convert")
-          if [ "$CORRECT_CODE" = "401" ]; then
-            echo "FAIL [correct-key not 401]: got 401 — ApiKeyFilter rejected valid key"
-            FAIL=1
-          else
-            echo "PASS [correct-key not 401]: HTTP $CORRECT_CODE"
-          fi
+          check "valid key without multipart file" "400" "$CORRECT_CODE"
 
           IDEM_KEY="smoke-idem-test-key-1234567890"
           printf '%s' '{"messages":[]}' > "$RUNNER_TEMP/empty-export.json"
@@ -335,6 +339,10 @@ jobs:
               "$BASE/api/convert")"
 
           [ "$FAIL" = "0" ] || exit 1
+
+      - name: Check HTTP conversion framing and malformed multipart recovery
+        if: success() || failure()
+        run: python3 ops/check-conversion-http.py
 
       - name: Stop JAR
         if: always()
