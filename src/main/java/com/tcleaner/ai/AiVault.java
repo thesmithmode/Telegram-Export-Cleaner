@@ -110,7 +110,9 @@ public class AiVault {
         int credentials = rewrapCredentials();
         int snapshots = rewrapSnapshots()
                 + rewrapTransient("ai_export_sources", "metadata", "shorter-export")
-                + rewrapTransient("ai_recap_recovery", "instruction", "recap");
+                + rewrapTransient("ai_recap_recovery", "instruction", "recap")
+                + rewrapTransient("ai_shorter_questions", "instruction", "recap")
+                + rewrapTransient("ai_recap_recovery", "unsent", "delivery");
         return new RotationResult(credentials, snapshots);
     }
 
@@ -173,7 +175,7 @@ public class AiVault {
     }
 
     private int rewrapTransient(String table, String column, String purpose) {
-        List<StoredCipher> rows = db.query("SELECT id, owner, " + column + " FROM " + table + " ORDER BY id",
+        List<StoredCipher> rows = db.query("SELECT id, owner, " + column + " FROM " + table + " WHERE " + column + " IS NOT NULL ORDER BY id",
                 (rs, row) -> new StoredCipher(rs.getLong(2), rs.getString(1), null, rs.getBytes(3)));
         int changed = 0;
         for (StoredCipher row : rows) {
@@ -451,27 +453,79 @@ public class AiVault {
 
     public String rememberRecap(long owner, String exportId, Credential credential, String instruction,
                                 boolean retryable, AiProviders.Model model) {
+        return rememberRecap(owner, exportId, credential, instruction, retryable, model, null);
+    }
+
+    public String rememberRecap(long owner, String exportId, Credential credential, String instruction,
+                                boolean retryable, AiProviders.Model model, String unsent) {
         String id = UUID.randomUUID().toString();
-        byte[] plain = instruction.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] plain = instruction.getBytes(StandardCharsets.UTF_8);
+        byte[] answer = unsent == null ? null : unsent.getBytes(StandardCharsets.UTF_8);
         try {
             byte[] encrypted = seal(plain, "recap:" + owner + ":" + id);
             int changed = db.update("""
                     INSERT INTO ai_recap_recovery(id, owner, export_id, provider, revision, instruction,
-                                                  retryable, expires_at, model_id, input_budget, output_tokens, disable_thinking)
-                    SELECT ?, owner, id, ?, ?, ?, ?, expires_at, ?, ?, ?, ? FROM ai_exports
+                                                  retryable, expires_at, model_id, input_budget, output_tokens, disable_thinking, unsent)
+                    SELECT ?, owner, id, ?, ?, ?, ?, expires_at, ?, ?, ?, ?, ? FROM ai_exports
                     WHERE owner = ? AND id = ? AND expires_at > ?
                     ON CONFLICT(owner, export_id) DO UPDATE SET id = excluded.id, provider = excluded.provider,
                         revision = excluded.revision, instruction = excluded.instruction,
                         retryable = excluded.retryable, expires_at = excluded.expires_at, model_id = excluded.model_id,
                         input_budget = excluded.input_budget, output_tokens = excluded.output_tokens,
-                        disable_thinking = excluded.disable_thinking
+                        disable_thinking = excluded.disable_thinking, unsent = excluded.unsent
                     """, id, credential.provider(), credential.revision(), encrypted,
                     retryable ? 1 : 0, model.id(), model.inputBudget(), model.outputTokens(),
-                    model.disableThinking() ? 1 : 0, owner, exportId, Instant.now().getEpochSecond());
+                    model.disableThinking() ? 1 : 0, answer == null ? null : seal(answer, "delivery:" + owner + ":" + id),
+                    owner, exportId, Instant.now().getEpochSecond());
             if (changed != 1) {
                 throw new Unavailable();
             }
             return id;
+        } finally {
+            Arrays.fill(plain, (byte) 0);
+            if (answer != null) {
+                Arrays.fill(answer, (byte) 0);
+            }
+        }
+    }
+
+    // An enqueued shorter export must keep its original question even if another
+    // analysis supersedes the parent's buttons. Preserve the existing ciphertext and AAD.
+    public void pinQuestion(long owner, String id) {
+        int changed = db.update("""
+                INSERT INTO ai_shorter_questions(id, owner, export_id, instruction, expires_at)
+                SELECT id, owner, export_id, instruction, expires_at FROM ai_recap_recovery
+                WHERE owner = ? AND id = ? AND expires_at > ?
+                ON CONFLICT(id) DO UPDATE SET expires_at = excluded.expires_at
+                """, owner, id, Instant.now().getEpochSecond());
+        if (changed != 1) {
+            throw new Unavailable();
+        }
+    }
+
+    public java.util.Optional<String> shorterQuestion(long owner, String id) {
+        return db.query("""
+                SELECT q.instruction FROM ai_shorter_questions q JOIN ai_exports e
+                ON e.id = q.export_id AND e.owner = q.owner
+                WHERE q.owner = ? AND q.id = ? AND q.expires_at > ?
+                """, (rs, row) -> decryptText(rs.getBytes(1), "recap:" + owner + ":" + id),
+                owner, id, Instant.now().getEpochSecond()).stream().findFirst()
+                .or(() -> recovery(owner, id).map(Recovery::instruction));
+    }
+
+    public java.util.Optional<String> unsentAnswer(long owner, String id) {
+        return db.query("""
+                SELECT r.unsent FROM ai_recap_recovery r JOIN ai_exports e
+                ON e.id = r.export_id AND e.owner = r.owner
+                WHERE r.owner = ? AND r.id = ? AND r.expires_at > ? AND r.unsent IS NOT NULL
+                """, (rs, row) -> decryptText(rs.getBytes(1), "delivery:" + owner + ":" + id),
+                owner, id, Instant.now().getEpochSecond()).stream().findFirst();
+    }
+
+    private String decryptText(byte[] ciphertext, String binding) {
+        byte[] plain = open(ciphertext, binding);
+        try {
+            return new String(plain, StandardCharsets.UTF_8);
         } finally {
             Arrays.fill(plain, (byte) 0);
         }
@@ -503,6 +557,7 @@ public class AiVault {
     @Scheduled(fixedDelay = 600_000)
     public void purgeExpired() {
         long now = Instant.now().getEpochSecond();
+        db.update("DELETE FROM ai_shorter_questions WHERE expires_at <= ?", now);
         db.update("DELETE FROM ai_recap_recovery WHERE expires_at <= ?", now);
         db.update("DELETE FROM ai_exports WHERE expires_at <= ?", now);
         db.update("DELETE FROM ai_export_offers WHERE expires_at <= ?", now);

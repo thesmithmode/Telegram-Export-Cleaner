@@ -80,3 +80,14 @@ CREATE TABLE ai_export_sources (
     metadata BLOB NOT NULL
 );
 CREATE INDEX ai_export_sources_expiry ON ai_export_sources(expires_at);
+
+--changeset tcleaner:ai-recap-delivery
+ALTER TABLE ai_recap_recovery ADD COLUMN unsent BLOB;
+CREATE TABLE ai_shorter_questions (
+    id TEXT PRIMARY KEY,
+    owner INTEGER NOT NULL,
+    export_id TEXT NOT NULL,
+    instruction BLOB NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX ai_shorter_questions_expiry ON ai_shorter_questions(expires_at);
