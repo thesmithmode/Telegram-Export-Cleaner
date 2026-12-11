@@ -2,6 +2,8 @@ package com.tcleaner.dashboard.repository;
 
 import com.tcleaner.dashboard.domain.ChatSubscription;
 import com.tcleaner.dashboard.domain.SubscriptionStatus;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
@@ -21,6 +23,8 @@ public interface ChatSubscriptionRepository extends JpaRepository<ChatSubscripti
 
     List<ChatSubscription> findAllByBotUserId(Long botUserId);
 
+    Page<ChatSubscription> findAllByBotUserId(Long botUserId, Pageable pageable);
+
     List<ChatSubscription> findAllByStatus(SubscriptionStatus status);
 
     @Query("SELECT s FROM ChatSubscription s "
@@ -37,6 +41,13 @@ public interface ChatSubscriptionRepository extends JpaRepository<ChatSubscripti
             + "WHERE s.status = com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE "
             + "AND s.confirmSentAt IS NOT NULL AND s.confirmSentAt < :archiveCutoff")
     List<ChatSubscription> findDueForArchive(@Param("archiveCutoff") Instant archiveCutoff);
+
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query("UPDATE ChatSubscription s SET s.lastRunAt = :startedAt, s.updatedAt = :startedAt, "
+            + "s.version = s.version + 1 WHERE s.id = :id AND s.version = :expectedVersion "
+            + "AND s.status = com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE")
+    int claimRun(@Param("id") long id, @Param("expectedVersion") long expectedVersion,
+                 @Param("startedAt") Instant startedAt);
 
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query("UPDATE ChatSubscription s SET s.confirmSentAt = :sentAt, s.updatedAt = :sentAt, "

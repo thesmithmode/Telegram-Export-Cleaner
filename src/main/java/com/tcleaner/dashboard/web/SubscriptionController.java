@@ -14,8 +14,7 @@ import com.tcleaner.dashboard.security.BotUserAccessPolicy;
 import com.tcleaner.dashboard.service.ingestion.ChatUpserter;
 import com.tcleaner.dashboard.service.subscription.SubscriptionService;
 import jakarta.validation.Valid;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import com.tcleaner.dashboard.util.PaginationUtils;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
@@ -50,8 +49,6 @@ import static org.springframework.http.HttpStatus.UNAUTHORIZED;
 @RequestMapping("/dashboard/api/subscriptions")
 public class SubscriptionController {
 
-    private static final Logger log = LoggerFactory.getLogger(SubscriptionController.class);
-
     private static final int ADMIN_LIST_PAGE_SIZE = 500;
 
     private final SubscriptionService subscriptionService;
@@ -72,7 +69,30 @@ public class SubscriptionController {
         this.accessPolicy = accessPolicy;
     }
 
-    @GetMapping
+    public record SubscriptionPage(List<SubscriptionDto> content, int number, int totalPages, long totalElements) {}
+
+    @GetMapping(params = "page")
+    public SubscriptionPage listPage(
+            @AuthenticationPrincipal DashboardUserDetails principal,
+            @RequestParam int page,
+            @RequestParam(defaultValue = "100") int size,
+            @RequestParam(required = false) Long userId) {
+        if (principal.getDashboardRole() != DashboardRole.ADMIN) {
+            requireBoundUser(principal);
+            userId = principal.getBotUserId();
+        }
+        int pageSize = PaginationUtils.clamp(size, ADMIN_LIST_PAGE_SIZE);
+        if (page < 0 || (long) page * pageSize > Integer.MAX_VALUE) {
+            throw new ResponseStatusException(BAD_REQUEST, "Invalid subscription page");
+        }
+        var request = PageRequest.of(page, pageSize, Sort.by(Sort.Direction.DESC, "id"));
+        var result = userId == null ? subscriptionService.listAll(request)
+                : subscriptionService.listForUser(userId, request);
+        return new SubscriptionPage(toDtoList(result.getContent()), result.getNumber(),
+                result.getTotalPages(), result.getTotalElements());
+    }
+
+    @GetMapping(params = "!page")
     public List<SubscriptionDto> list(
             @AuthenticationPrincipal DashboardUserDetails principal,
             @RequestParam(required = false) Long userId) {
@@ -83,10 +103,6 @@ public class SubscriptionController {
             } else {
                 Page<ChatSubscription> page = subscriptionService.listAll(
                         PageRequest.of(0, ADMIN_LIST_PAGE_SIZE, Sort.by(Sort.Direction.DESC, "id")));
-                if (!page.isLast()) {
-                    log.warn("ADMIN /api/subscriptions truncated: {}/{} rows shown — UI ещё не пагинирует",
-                            page.getNumberOfElements(), page.getTotalElements());
-                }
                 subs = page.getContent();
             }
         } else {
@@ -166,6 +182,8 @@ public class SubscriptionController {
         try {
             ChatSubscription paused = subscriptionService.pause(sub.getId());
             return SubscriptionDto.fromEntity(paused, getChatDisplay(paused.getChatRefId()));
+        } catch (IllegalStateException e) {
+            throw new ResponseStatusException(CONFLICT, e.getMessage());
         } catch (NoSuchElementException e) {
             throw new ResponseStatusException(NOT_FOUND, e.getMessage());
         }
