@@ -2735,4 +2735,151 @@ class BotAiFlowTest {
         verify(router).probeRecap(any(), eq(freeModel));
     }
 
+
+    @Test
+    void failedDeliveryKeepsRecapStatusOnTheSameCardAndClearsCancelAction() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var sending = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        org.mockito.Mockito.doReturn(135).when(messenger).sendAiStatusGetId(eq(OWNER), anyString(), any());
+        when(messenger.tryEditMessage(eq(OWNER), eq(135), anyString(), any())).thenReturn(true);
+        when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT))).thenReturn("Synthetic result");
+        when(messenger.sendSensitive(OWNER, "Synthetic result", null)).thenAnswer(call -> {
+            sending.countDown();
+            assertThat(release.await(4, TimeUnit.SECONDS)).isTrue();
+            return false;
+        });
+        try {
+            callback(OWNER, "ai:export:" + register(EXPORT));
+            callback(OWNER, lastButton("ai:summary:"));
+            assertThat(sending.await(2, TimeUnit.SECONDS)).isTrue();
+            var calls = org.mockito.Mockito.mockingDetails(messenger).getInvocations();
+            boolean sendingWasInitial = calls.stream().anyMatch(inv -> inv.getMethod().getName().equals("sendAiStatusGetId")
+                    && inv.getArgument(1, String.class).contains("Sending the recap"));
+            if (!sendingWasInitial) {
+                verify(messenger, timeout(2000)).tryEditMessage(eq(OWNER), eq(135),
+                        org.mockito.ArgumentMatchers.contains("Sending the recap"), any());
+            }
+            release.countDown();
+            verify(messenger, timeout(2000)).tryEditMessage(eq(OWNER), eq(135),
+                    org.mockito.ArgumentMatchers.contains("Recap stopped"),
+                    org.mockito.ArgumentMatchers.argThat(keyboard -> keyboard.getKeyboard().isEmpty()));
+            verify(messenger, never()).tryEditMessage(eq(OWNER), eq(135),
+                    org.mockito.ArgumentMatchers.contains("Recap sent"), any());
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void cancellingARecapEditsTheOldCardAndDoesNotDeliverTheAnswer() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var active = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        org.mockito.Mockito.doReturn(136).when(messenger).sendAiStatusGetId(eq(OWNER), anyString(), any());
+        when(messenger.tryEditMessage(eq(OWNER), eq(136), anyString(), any())).thenReturn(true);
+        when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT))).thenAnswer(call -> {
+            active.countDown();
+            release.await(4, TimeUnit.SECONDS);
+            return "Unexpected cancelled answer";
+        });
+        try {
+            callback(OWNER, "ai:export:" + register(EXPORT));
+            callback(OWNER, lastButton("ai:summary:"));
+            assertThat(active.await(2, TimeUnit.SECONDS)).isTrue();
+            var card = org.mockito.ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
+            verify(messenger).sendAiStatusGetId(eq(OWNER), anyString(), card.capture());
+            callback(OWNER, card.getValue().getKeyboard().getFirst().getFirst().getCallbackData());
+            release.countDown();
+            verify(messenger, timeout(2000)).tryEditMessage(eq(OWNER), eq(136),
+                    org.mockito.ArgumentMatchers.contains("cancelled"),
+                    org.mockito.ArgumentMatchers.argThat(keyboard -> keyboard.getKeyboard().isEmpty()));
+            verify(messenger, never()).sendSensitive(OWNER, "Unexpected cancelled answer", null);
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = AiProviders.Error.class, names = {"AUTH", "QUOTA"})
+    void failedModelProbeDoesNotReplaceAnAlreadyVerifiedConnection(AiProviders.Error failure) {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var retained = vault.activeProfile(OWNER).orElseThrow().credential();
+        byte[] replacement = bytes(REPLACEMENT);
+        org.mockito.Mockito.doThrow(new AiProviders.Failure(failure)).when(adapter).probeRecap(
+                org.mockito.AdditionalMatchers.aryEq(replacement), eq(MODEL));
+        callback(OWNER, "ai:keys");
+        callback(OWNER, lastButton("ai:replace:"));
+        assertThat(flow.message(message(OWNER, REPLACEMENT))).isTrue();
+        awaitModels();
+        selectAndProbe(OWNER);
+        if (failure == AiProviders.Error.AUTH) {
+            verify(messenger, timeout(2000).times(2)).askSensitiveReply(eq(OWNER), anyString());
+        } else {
+            verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                    org.mockito.ArgumentMatchers.contains("quota"), any(InlineKeyboardMarkup.class));
+        }
+        assertThat(vault.activeProfile(OWNER).orElseThrow().credential().revision()).isEqualTo(retained.revision());
+    }
+
+
+    @Test
+    void cancelledRecapUpdatesItsCardEvenIfAnEarlierEditWasInFlight() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var provider = new CountDownLatch(1);
+        var releaseProvider = new CountDownLatch(1);
+        var blockedEdit = new CountDownLatch(1);
+        var releaseEdit = new CountDownLatch(1);
+        var editCalls = new AtomicInteger();
+        org.mockito.Mockito.doReturn(137).when(messenger).sendAiStatusGetId(eq(OWNER), anyString(), any());
+        when(messenger.tryEditMessage(eq(OWNER), eq(137), anyString(), any())).thenAnswer(call -> {
+            if (editCalls.incrementAndGet() == 1) {
+                blockedEdit.countDown();
+                assertThat(releaseEdit.await(4, TimeUnit.SECONDS)).isTrue();
+                return false; // A transient Telegram rejection must not suppress the final state.
+            }
+            return true;
+        });
+        when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT))).thenAnswer(call -> {
+            provider.countDown();
+            releaseProvider.await(4, TimeUnit.SECONDS);
+            return "No answer after cancel";
+        });
+        var executor = (java.util.concurrent.ThreadPoolExecutor)
+                org.springframework.test.util.ReflectionTestUtils.getField(flow, "requests");
+        var workersReady = new CountDownLatch(2);
+        var startRecap = new CountDownLatch(1);
+        Runnable occupy = () -> {
+            workersReady.countDown();
+            try {
+                startRecap.await(4, TimeUnit.SECONDS);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            }
+        };
+        executor.execute(occupy);
+        executor.execute(occupy);
+        try {
+            assertThat(workersReady.await(2, TimeUnit.SECONDS)).isTrue();
+            callback(OWNER, "ai:export:" + register(EXPORT));
+            callback(OWNER, lastButton("ai:summary:"));
+            startRecap.countDown();
+            assertThat(provider.await(2, TimeUnit.SECONDS)).isTrue();
+            assertThat(blockedEdit.await(2, TimeUnit.SECONDS)).isTrue();
+            var card = org.mockito.ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
+            verify(messenger).sendAiStatusGetId(eq(OWNER), anyString(), card.capture());
+            callback(OWNER, card.getValue().getKeyboard().getFirst().getFirst().getCallbackData());
+            releaseEdit.countDown();
+            releaseProvider.countDown();
+            verify(messenger, timeout(2000)).tryEditMessage(eq(OWNER), eq(137),
+                    org.mockito.ArgumentMatchers.contains("cancelled"),
+                    org.mockito.ArgumentMatchers.argThat(keyboard -> keyboard.getKeyboard().isEmpty()));
+            verify(messenger, never()).sendSensitive(OWNER, "No answer after cancel", null);
+        } finally {
+            startRecap.countDown();
+            releaseProvider.countDown();
+            releaseEdit.countDown();
+        }
+    }
+
 }
