@@ -697,4 +697,32 @@ class SubscriptionServiceTest {
         assertThat(resumed.isDispatchPending()).isFalse();
         assertThat(subscriptionService.finishDispatch(sub.getId(), pending.getLastRunAt())).isFalse();
     }
+
+    @Test
+    void scheduleChangeIsPersistedWithoutResettingConfirmationOrRunHistory() {
+        var sub = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", Instant.now().minusSeconds(3600));
+        Instant run = Instant.parse("2026-03-22T11:00:00Z");
+        sub.setLastRunAt(run);
+        sub.setLastConfirmAt(run);
+        subscriptionService.updateSchedule(BOT_USER_ID, sub.getId(), 48, "21:45");
+        entityManager.flush();
+        entityManager.clear();
+
+        var saved = subscriptionRepo.findById(sub.getId()).orElseThrow();
+        assertThat(saved.getPeriodHours()).isEqualTo(48);
+        assertThat(saved.getDesiredTimeMsk()).isEqualTo("21:45");
+        assertThat(saved.getLastConfirmAt()).isEqualTo(run);
+        assertThat(saved.getLastRunAt()).isEqualTo(run);
+    }
+
+    @Test
+    void repositoryProvidesTimestampsForSubscriptionsWithoutExplicitHistory() {
+        Instant before = Instant.now();
+        var sub = subscriptionRepo.saveAndFlush(ChatSubscription.builder()
+                .botUserId(BOT_USER_ID).chatRefId(chatRefId).periodHours(24).desiredTimeMsk("10:00")
+                .sinceDate(before).status(SubscriptionStatus.ACTIVE).consecutiveFailures(0).build());
+        assertThat(sub.getCreatedAt()).isBetween(before, Instant.now());
+        assertThat(sub.getUpdatedAt()).isEqualTo(sub.getCreatedAt());
+        assertThat(sub.getLastConfirmAt()).isEqualTo(sub.getCreatedAt());
+    }
 }

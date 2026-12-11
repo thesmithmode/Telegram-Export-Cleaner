@@ -370,26 +370,31 @@ class CoverageRound5Tests {
         @DisplayName("enqueueSubscription: publish бросает — swallowed, taskId возвращается")
         void enqueueSubscriptionPublishThrows() {
             when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class),
-                    org.mockito.ArgumentMatchers.argThat(keys -> keys.size() == 3
-                            && "telegram_queue_subscription".equals(keys.get(2))),
-                    anyString(), eq("3600"))).thenReturn(1L);
+                    anyList(), anyString(), eq("3600"))).thenReturn(1L);
             when(publisherProvider.getIfAvailable()).thenReturn(publisher);
             doThrow(new RuntimeException("stream err")).when(publisher).publish(any());
             String tid = producer.enqueueSubscription(1L, 1L, "@chan", "2025-01-01", "2025-01-02", 77L);
             assertThat(tid).startsWith("sub_");
+            verifySubscriptionDispatch(tid);
+            verify(publisher).publish(any());
         }
 
         @Test
         @DisplayName("enqueueSubscription: publisher == null — без publish")
         void enqueueSubscriptionPublisherNull() {
             when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class),
-                    org.mockito.ArgumentMatchers.argThat(keys -> keys.size() == 3
-                            && "telegram_queue_subscription".equals(keys.get(2))),
-                    anyString(), eq("3600"))).thenReturn(1L);
+                    anyList(), anyString(), eq("3600"))).thenReturn(1L);
             when(publisherProvider.getIfAvailable()).thenReturn(null);
             String tid = producer.enqueueSubscription(1L, 1L, "@chan", "2025-01-01", "2025-01-02", 77L);
             assertThat(tid).startsWith("sub_");
+            verifySubscriptionDispatch(tid);
             verify(publisher, never()).publish(any());
+        }
+
+        private void verifySubscriptionDispatch(String tid) {
+            verify(redis).execute(any(org.springframework.data.redis.core.script.RedisScript.class),
+                    eq(List.of("job_json:" + tid, "job_queue:" + tid, "telegram_queue_subscription",
+                            "subscription:accepted:" + tid)), anyString(), eq("3600"));
         }
     }
 

@@ -273,4 +273,14 @@ class DashboardPageControllerTest {
         mockMvc.perform(get("/dashboard/events").with(user(USER)))
                 .andExpect(status().isForbidden());
     }
+
+    @Test
+    void controllerRejectsAnonymousRootAndCrossUserDetailBeforePopulatingModel() {
+        var controller = new DashboardPageController(new com.tcleaner.dashboard.security.BotUserAccessPolicy());
+        var model = new org.springframework.ui.ExtendedModelMap();
+        org.assertj.core.api.Assertions.assertThat(controller.root(null)).isEqualTo("redirect:/dashboard/login");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> controller.userDetail(2L, USER, model))
+                .isInstanceOf(org.springframework.security.access.AccessDeniedException.class);
+        org.assertj.core.api.Assertions.assertThat(model.containsAttribute("botUserId")).isFalse();
+    }
 }
