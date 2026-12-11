@@ -666,4 +666,32 @@ class SubscriptionControllerTest {
                 .andExpect(jsonPath("$.content[0].botUserId").value(1));
         verify(subscriptionService).listForUser(1L, request);
     }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"https://t.me/valid_chat/12345678901",
+            "https://t.me/valid_chat/0", "https://t.me/joinchat/invite"})
+    void malformedTopicsAndPrivateInvitesAreRejectedBeforeTheSharedChatWrite(String input) throws Exception {
+        when(chatUpserter.upsert(any(), any(), any(), any(), any())).thenReturn(stubChat(100L));
+        when(subscriptionService.create(eq(1L), eq(100L), eq(24), eq("09:00"), any()))
+                .thenReturn(stubSubscription(10L, 1L));
+        var request = new CreateSubscriptionRequest(input, 24, "09:00", null);
+        mockMvc.perform(post("/dashboard/api/subscriptions")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(request))
+                        .with(DashboardTestUsers.controllerPrincipal(USER_1)).with(csrf()))
+                .andExpect(status().isBadRequest());
+        verifyNoInteractions(chatUpserter, subscriptionService);
+    }
+
+    @Test
+    void legacySharedChatDisplayNeverReturnsAnotherUsersPrivateNote() throws Exception {
+        when(subscriptionService.findById(10L)).thenReturn(Optional.of(stubSubscription(10L, 1L)));
+        when(chatRepository.findById(100L)).thenReturn(Optional.of(Chat.builder().id(100L)
+                .canonicalChatId("valid_chat").chatIdRaw("note-A https://t.me/valid_chat/371")
+                .topicId(371).chatTitle("My Chat").build()));
+        mockMvc.perform(get("/dashboard/api/subscriptions/10")
+                        .with(DashboardTestUsers.controllerPrincipal(USER_1)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.chatDisplay").value("My Chat (@valid_chat/371)"));
+    }
 }

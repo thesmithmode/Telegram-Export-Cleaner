@@ -104,6 +104,7 @@ class ExportJobProducerRedisIntegrationTest {
                 ownedKeys.add("job:completed:" + taskId);
                 ownedKeys.add("job:failed:" + taskId);
                 ownedKeys.add("job:sending:" + taskId);
+                ownedKeys.add("job:delivery-started:" + taskId);
                 ownedKeys.add("cancel_export:" + taskId);
                 ownedKeys.add("job:cancelled_event:" + taskId);
                 ownedKeys.add("staging:meta:" + taskId);
@@ -221,6 +222,26 @@ class ExportJobProducerRedisIntegrationTest {
             connection.serverCommands().setConfig(key, value);
             return null;
         });
+    }
+
+    @Test
+    void acceptedCancelCannotExpireWhileThePayloadRemainsQueued() throws Exception {
+        String taskId = seedQueuedExport("durable_cancel");
+        assertThat(producer.requestCancelIfCurrent(userId, taskId).accepted()).isTrue();
+        // Simulate process loss before the second script commits the event.
+        assertThat(redis.getExpire("cancel_export:" + taskId)).isEqualTo(-1L);
+        assertThat(redis.opsForList().size(queueName)).isEqualTo(1L);
+    }
+
+    @Test
+    void expiredSendingLeaseCannotCancelAnUnconfirmedDelivery() throws Exception {
+        String taskId = seedQueuedExport("uncertain_delivery");
+        String fence = "job:delivery-started:" + taskId;
+        redis.opsForValue().set(fence, taskId);
+        assertThat(producer.requestCancelIfCurrent(userId, taskId).status())
+                .isEqualTo(ExportJobProducer.CancelStatus.TOO_LATE);
+        assertThat(redis.hasKey("cancel_export:" + taskId)).isFalse();
+        assertThat(redis.opsForValue().get(activeExportKey())).isEqualTo(taskId);
     }
 
     @Test

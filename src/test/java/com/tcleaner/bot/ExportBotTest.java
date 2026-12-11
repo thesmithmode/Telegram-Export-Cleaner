@@ -2095,4 +2095,47 @@ class ExportBotTest {
             verify(securityGateMock, never()).isFlooded(anyLong());
         }
     }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"0", "2147483648", "12345678901", "abc", "37extra"})
+    void malformedTopicNeverOffersAnExportOfAnotherTarget(String suffix) {
+        bot.consume(createTextMessageUpdate(123L, "https://t.me/public_channel/" + suffix));
+        verify(messengerMock).send(123L, i18n.msg(BotLanguage.RU, "bot.error.invalid_format"));
+        verify(messengerMock, never()).getChatInfo(anyString());
+        verify(messengerMock, never()).sendWithKeyboard(anyLong(), anyString(), any());
+    }
+
+    @Test
+    void feedbackAddressedToThisBotIsRecognizedCaseInsensitively() {
+        var feedback = mock(FeedbackService.class);
+        var handler = org.springframework.test.util.ReflectionTestUtils.getField(bot, "commandHandler");
+        org.springframework.test.util.ReflectionTestUtils.setField(handler, "feedback", feedback);
+        when(feedback.submit(123L, "fixture")).thenReturn(FeedbackService.Result.SENT);
+        bot.consume(createTextMessageUpdate(123L, "/feedback@FIXTURE_bot fixture"));
+        verify(feedback).submit(123L, "fixture");
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"/start_typo", "/settings_typo",
+            "/start@other_bot", "/settings@other_bot"})
+    void unrelatedCommandDoesNotResetTheSelectedDateRange(String input) {
+        beginDateRange();
+        bot.consume(createTextMessageUpdate(123L, input));
+        finishDateRange();
+        verify(jobProducerMock).enqueue(eq(123L), eq(123L), eq("date_range_chat"), any(), any(), any(), anyString());
+    }
+
+    @Test
+    void subscriptionCommandAddressedToAnotherBotCannotChangeState() {
+        var commands = new BotSubscriptionCommands(subscriptionServiceMock,
+                mock(com.tcleaner.dashboard.service.ingestion.ChatUpserter.class),
+                mock(com.tcleaner.dashboard.repository.ChatRepository.class), userUpserterMock,
+                new ChatEligibilityService(), messengerMock, i18n, new BotKeyboards(i18n));
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "subscriptionCommands", commands);
+        var sub = com.tcleaner.dashboard.domain.ChatSubscription.builder().id(10L).botUserId(123L)
+                .status(com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE).build();
+        when(subscriptionServiceMock.findOwned(123L, 10L)).thenReturn(Optional.of(sub));
+        bot.consume(createTextMessageUpdate(123L, "/subscriptions@other_bot pause 10"));
+        verify(subscriptionServiceMock, never()).pause(10L);
+    }
 }
