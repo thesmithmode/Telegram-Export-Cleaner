@@ -235,7 +235,7 @@ class BotSubscriptionCommands {
         Chat chat = chats.upsert(target.canonicalIdentifier(), input, target.topicId(),
                 info == null ? null : info.getTitle(), now);
         flow.chatRef = chat.getId();
-        flow.channel = target.displayName();
+        flow.channel = ChatEligibilityService.withTopic(target.displayName(), target.topicId());
         show(flow, lang, flow.afterChannel, null);
     }
 
@@ -394,8 +394,9 @@ class BotSubscriptionCommands {
         if (subscription.getChatRefId().equals(flow.chatRef) && flow.channel != null) {
             return flow.channel;
         }
-        return chatRepository.findById(subscription.getChatRefId()).map(Chat::getChatIdRaw)
-                .map(raw -> raw.replaceFirst("^https?://t\\.me/([^/]+).*$", "@$1"))
+        return chatRepository.findById(subscription.getChatRefId())
+                .map(chat -> ChatEligibilityService.withTopic(
+                        chat.getChatIdRaw().replaceFirst("^https?://t\\.me/([^/]+).*$", "@$1"), chat.getTopicId()))
                 .orElse(String.valueOf(subscription.getChatRefId()));
     }
 

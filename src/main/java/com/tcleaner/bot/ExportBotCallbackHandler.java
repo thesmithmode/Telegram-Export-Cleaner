@@ -110,12 +110,14 @@ public class ExportBotCallbackHandler {
             return;
         }
         if (ExportBot.CB_SETTINGS_LANGUAGE.equals(data)) {
+            sessionRegistry.resetExisting(userId);
             messenger.editMessage(chatId, messageId,
                     i18n.msg(resolveLanguage(userId), "bot.start.choose_language"),
                     keyboards.languageChoiceKeyboard());
             return;
         }
         if (BotKeyboards.SETTINGS_BACK.equals(data)) {
+            sessionRegistry.resetExisting(userId);
             BotLanguage lang = resolveLanguage(userId);
             messenger.editMessage(chatId, messageId, i18n.msg(lang, "bot.start.help"),
                     keyboards.mainMenuKeyboard(lang));
@@ -124,6 +126,7 @@ public class ExportBotCallbackHandler {
         boolean enableLinks = BotKeyboards.SETTINGS_LINKS_ENABLE.equals(data);
         boolean disableLinks = BotKeyboards.SETTINGS_LINKS_DISABLE.equals(data);
         if (ExportBot.CB_SETTINGS_OPEN.equals(data) || enableLinks || disableLinks) {
+            sessionRegistry.resetExisting(userId);
             BotLanguage lang = resolveLanguage(userId);
             if (enableLinks || disableLinks) {
                 userUpserter.setPreserveLinks(userId, enableLinks);
@@ -135,6 +138,15 @@ public class ExportBotCallbackHandler {
 
         BotLanguage lang = resolveLanguage(userId);
         UserSession session = getSession(userId);
+
+        String action = data.split(":", 2)[0];
+        if (BotKeyboards.isRangeAction(action)) {
+            if (!session.bind(action).equals(data)) {
+                messenger.send(chatId, i18n.msg(lang, "bot.error.session_expired"));
+                return;
+            }
+            data = action;
+        }
 
         switch (data) {
             case ExportBot.CB_EXPORT_ALL -> {
@@ -177,7 +189,7 @@ public class ExportBotCallbackHandler {
                 messenger.editMessage(chatId, messageId,
                         i18n.msg(lang, "bot.prompt.from_range_header", session.getChatDisplay())
                                 + i18n.msg(lang, "bot.prompt.from_date"),
-                        keyboards.fromDateKeyboard(lang));
+                        keyboards.rangeKeyboard(lang, session));
             }
             case ExportBot.CB_FROM_START -> {
                 if (!requireState(chatId, session, lang,
@@ -190,7 +202,7 @@ public class ExportBotCallbackHandler {
                         i18n.msg(lang, "bot.prompt.from_range_header", session.getChatDisplay())
                                 + i18n.msg(lang, "bot.prompt.from_start_line")
                                 + i18n.msg(lang, "bot.prompt.to_date"),
-                        keyboards.toDateKeyboard(lang));
+                        keyboards.rangeKeyboard(lang, session));
             }
             case ExportBot.CB_TO_TODAY -> {
                 if (!requireState(chatId, session, lang, UserSession.State.AWAITING_TO_DATE)) {
@@ -215,7 +227,7 @@ public class ExportBotCallbackHandler {
                 session.setState(UserSession.State.AWAITING_DATE_CHOICE);
                 messenger.editMessage(chatId, messageId,
                         i18n.msg(lang, "bot.prompt.choose_range_short", session.getChatDisplay()),
-                        keyboards.dateChoiceKeyboard(lang));
+                        keyboards.rangeKeyboard(lang, session));
             }
             case ExportBot.CB_BACK_TO_FROM_DATE -> {
                 if (!requireState(chatId, session, lang, UserSession.State.AWAITING_TO_DATE)) {
@@ -226,7 +238,7 @@ public class ExportBotCallbackHandler {
                 messenger.editMessage(chatId, messageId,
                         i18n.msg(lang, "bot.prompt.from_range_header", session.getChatDisplay())
                                 + i18n.msg(lang, "bot.prompt.from_date"),
-                        keyboards.fromDateKeyboard(lang));
+                        keyboards.rangeKeyboard(lang, session));
             }
             default -> {
                 if (data.startsWith(ExportBot.CB_CANCEL_EXPORT + ":")) {
@@ -269,26 +281,20 @@ public class ExportBotCallbackHandler {
                                             BotLanguage lang, UserSession session) {
         String taskId = data.substring((ExportBot.CB_CANCEL_EXPORT + ":").length());
         if (taskId.isBlank()) {
-            messenger.editMessageWithoutKeyboard(chatId, messageId, i18n.msg(lang, "bot.cancel.no_active"));
+            messenger.send(chatId, i18n.msg(lang, "bot.cancel.no_active"));
             return;
         }
         ExportJobProducer.CancelRequestResult cancelResult =
                 jobProducer.requestCancelIfCurrent(userId, taskId);
-        boolean queueMessageRefStored = jobProducer.storeQueueMsgId(taskId, chatId, messageId);
-        messenger.withTaskMessageLock(taskId, () -> {
-            boolean alreadyCancelled = cancelResult.accepted() && jobProducer.isJobCancelled(taskId);
-            String responseText = alreadyCancelled
-                    ? i18n.msg(lang, "bot.cancel.ok", taskId)
-                    : switch (cancelResult.status()) {
-                        case REQUESTED -> i18n.msg(lang, "bot.cancel.requested", taskId);
-                        case TOO_LATE -> i18n.msg(lang, "bot.cancel.too_late");
-                        case NOT_ACTIVE -> i18n.msg(lang, "bot.cancel.no_active");
-                    };
-            messenger.editMessageWithoutKeyboard(chatId, messageId, responseText);
-        });
         if (!cancelResult.accepted()) {
+            // A late tap must not replace the completed card or its stored reference.
+            messenger.send(chatId, i18n.msg(lang, cancelResult.status() == ExportJobProducer.CancelStatus.TOO_LATE
+                    ? "bot.cancel.too_late" : "bot.cancel.no_active"));
             return;
         }
+        boolean queueMessageRefStored = jobProducer.storeQueueMsgId(taskId, chatId, messageId);
+        messenger.withTaskMessageLock(taskId, () -> messenger.editMessageWithoutKeyboard(chatId, messageId,
+                i18n.msg(lang, jobProducer.isJobCancelled(taskId) ? "bot.cancel.ok" : "bot.cancel.requested", taskId)));
         jobProducer.completeCancelRequest(userId, taskId, cancelResult, !queueMessageRefStored);
         if (jobProducer.isJobCancelled(taskId)) {
             messenger.withTaskMessageLock(taskId, () -> messenger.editMessageWithoutKeyboard(
@@ -311,6 +317,7 @@ public class ExportBotCallbackHandler {
             return;
         }
         log.info("Пользователь {} выбрал язык: {}", userId, picked.getCode());
+        sessionRegistry.resetExisting(userId);
         if (chatId == userId) {
             messenger.setChatCommands(chatId, i18n.commands(picked));
         }

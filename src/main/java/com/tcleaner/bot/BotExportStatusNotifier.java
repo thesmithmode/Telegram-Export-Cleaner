@@ -42,52 +42,49 @@ public class BotExportStatusNotifier {
         if (payload.getTaskId() == null || payload.getTaskId().isBlank()) {
             return;
         }
-        ExportJobProducer.QueueMessageRef message = jobProducer.getQueueMessageRef(payload.getTaskId());
+        ExportJobProducer.QueueMessageRef message = resolveMessage(payload);
         if (message == null) {
-            if (type == StatsEventType.EXPORT_CANCELLED) {
-                if (Boolean.TRUE.equals(payload.getQueueMessageRefFinal())
-                        || jobProducer.isQueueMessageRefFinal(payload.getTaskId())) {
-                    log.warn("No persisted task-message reference remains for cancelled task {}; " +
-                                    "continuing cancellation ingestion",
-                            payload.getTaskId());
-                    return;
-                }
-                // Keep the stream record pending until the command/callback has
-                // stored the message reference; otherwise the final status could
-                // be acknowledged before there is a message to update.
-                throw new IllegalStateException("No queue message for cancelled task " + payload.getTaskId());
-            }
             return;
         }
 
-        if (type == StatsEventType.EXPORT_CANCELLED || type == StatsEventType.EXPORT_COMPLETED) {
+        messenger.withTaskMessageLock(payload.getTaskId(), () -> {
+            if (type == StatsEventType.EXPORT_FAILED) {
+                messenger.removeInlineKeyboard(message.chatId(), message.messageId());
+                return;
+            }
             long userId = payload.getBotUserId() == null ? message.chatId() : payload.getBotUserId();
             BotLanguage lang = userUpserter.resolveLanguage(userId);
-            String messageKey = type == StatsEventType.EXPORT_CANCELLED
-                    ? "bot.cancel.ok" : "bot.task.completed";
-            messenger.withTaskMessageLock(payload.getTaskId(), () -> {
-                String text = i18n.msg(lang, messageKey, payload.getTaskId());
-                if (type == StatsEventType.EXPORT_CANCELLED) {
-                    BotMessenger.EditOutcome outcome = messenger.tryEditMessageWithoutKeyboardWithOutcome(
-                            message.chatId(), message.messageId(), text);
-                    if (outcome == BotMessenger.EditOutcome.RETRYABLE_FAILURE) {
-                        throw new IllegalStateException("Temporary Telegram failure while editing cancelled status");
-                    }
-                    if (outcome == BotMessenger.EditOutcome.PERMANENT_FAILURE) {
-                        // The export is already durably cancelled. An uneditable
-                        // message cannot recover, so continue to stats ingestion.
-                        log.warn("Cannot update Telegram message for cancelled task {} (chat={}, message={}); " +
-                                        "proceeding with cancellation ingestion",
-                                payload.getTaskId(), message.chatId(), message.messageId());
-                    }
-                } else {
-                    messenger.tryEditMessageWithoutKeyboard(
-                            message.chatId(), message.messageId(), text);
-                }
-            });
-        } else {
-            messenger.removeInlineKeyboard(message.chatId(), message.messageId());
+            String messageKey = type == StatsEventType.EXPORT_CANCELLED ? "bot.cancel.ok" : "bot.task.completed";
+            String text = i18n.msg(lang, messageKey, payload.getTaskId());
+            BotMessenger.EditOutcome outcome = messenger.tryEditMessageWithoutKeyboardWithOutcome(
+                    message.chatId(), message.messageId(), text);
+            if (outcome == BotMessenger.EditOutcome.RETRYABLE_FAILURE) {
+                throw new IllegalStateException("Temporary Telegram failure while editing terminal status");
+            }
+            if (outcome == BotMessenger.EditOutcome.PERMANENT_FAILURE) {
+                log.warn("Cannot update Telegram message for terminal task {} (chat={}, message={})",
+                        payload.getTaskId(), message.chatId(), message.messageId());
+            }
+        });
+    }
+
+    private ExportJobProducer.QueueMessageRef resolveMessage(StatsEventPayload payload) {
+        String taskId = payload.getTaskId();
+        var message = jobProducer.getQueueMessageRef(taskId);
+        if (message != null || Boolean.TRUE.equals(payload.getQueueMessageRefFinal())) {
+            return message;
         }
+        // Only interactive jobs reserve a message. Older cancellation events may lack a source.
+        if (!"bot".equals(payload.getSource())
+                && !(payload.getSource() == null && payload.getType() == StatsEventType.EXPORT_CANCELLED)) {
+            return null;
+        }
+        if (!jobProducer.isQueueMessageRefFinal(taskId)) {
+            throw new IllegalStateException("Waiting for queue message for terminal task " + taskId);
+        }
+        // The atomic store may have published both the reference and the final marker
+        // since the initial read. Re-read once so a fast worker cannot lose its edit.
+        return jobProducer.getQueueMessageRef(taskId);
     }
 
     /** Queue edits run through the same lock as /cancel and terminal event edits. */

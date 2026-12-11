@@ -46,6 +46,10 @@ public class ChatEligibilityService {
                 || normalized.startsWith("tg://privatepost");
     }
 
+    static String withTopic(String name, Integer topicId) {
+        return topicId == null ? name : name + "/" + topicId;
+    }
+
     public record ChatEligibility(
             boolean eligible,
             String errorCode,

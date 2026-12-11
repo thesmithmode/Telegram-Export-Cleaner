@@ -24,6 +24,27 @@ public class BotKeyboards {
     static final String SETTINGS_LINKS_DISABLE = "settings:links:off";
     static final String SETTINGS_BACK = "settings:back";
 
+    static boolean isRangeAction(String action) {
+        return switch (action) {
+            case ExportBot.CB_EXPORT_ALL, ExportBot.CB_DATE_RANGE, ExportBot.CB_FROM_START, ExportBot.CB_TO_TODAY,
+                    ExportBot.CB_LAST_24H, ExportBot.CB_LAST_3D, ExportBot.CB_LAST_7D, ExportBot.CB_LAST_30D,
+                    ExportBot.CB_BACK_TO_MAIN, ExportBot.CB_BACK_TO_DATE_CHOICE, ExportBot.CB_BACK_TO_FROM_DATE -> true;
+            default -> false;
+        };
+    }
+
+    InlineKeyboardMarkup rangeKeyboard(BotLanguage lang, UserSession session) {
+        var keyboard = switch (session.getState()) {
+            case AWAITING_DATE_CHOICE -> dateChoiceKeyboard(lang);
+            case AWAITING_FROM_DATE -> fromDateKeyboard(lang);
+            case AWAITING_TO_DATE -> toDateKeyboard(lang);
+            case IDLE -> throw new IllegalStateException("No active export prompt");
+        };
+        keyboard.getKeyboard().forEach(row -> row.forEach(button ->
+                button.setCallbackData(session.bind(button.getCallbackData()))));
+        return keyboard;
+    }
+
     private final BotI18n i18n;
     private final BooleanSupplier aiEnabled;
 

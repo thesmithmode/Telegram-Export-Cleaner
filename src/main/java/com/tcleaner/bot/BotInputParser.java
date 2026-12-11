@@ -17,7 +17,8 @@ public final class BotInputParser {
     private static final Pattern USERNAME_PATTERN =
             Pattern.compile("^@([a-zA-Z][a-zA-Z0-9_]{3,})$");
 
-    private static final DateTimeFormatter DATE_FORMAT = DateTimeFormatter.ofPattern("dd.MM.yyyy");
+    private static final DateTimeFormatter DATE_FORMAT = DateTimeFormatter.ofPattern("dd.MM.uuuu")
+            .withResolverStyle(java.time.format.ResolverStyle.STRICT);
 
     private BotInputParser() {
         // utility
@@ -51,8 +52,9 @@ public final class BotInputParser {
             return null;
         }
         try {
-            return LocalDate.parse(text.trim(), DATE_FORMAT);
-        } catch (Exception e) {
+            LocalDate date = LocalDate.parse(text.trim(), DATE_FORMAT);
+            return date.getYear() > 0 && date.getYear() <= 9999 ? date : null;
+        } catch (java.time.format.DateTimeParseException e) {
             return null;
         }
     }
