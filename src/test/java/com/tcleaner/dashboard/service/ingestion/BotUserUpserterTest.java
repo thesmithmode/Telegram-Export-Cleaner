@@ -148,4 +148,16 @@ class BotUserUpserterTest {
         assertThat(latest.getDisplayName()).isEqualTo("Fixture User");
         assertThat(latest.getLastSeen()).isEqualTo(first.plusSeconds(60));
     }
+
+    @Test
+    void linkPreferenceAndLanguageSurviveIndependentUpdates() {
+        assertThat(upserter.preservesLinks(9001L)).isFalse();
+        upserter.setPreserveLinks(9001L, true);
+        assertThat(upserter.getLanguage(9001L)).isEmpty();
+        upserter.setLanguage(9001L, "pt-BR");
+        assertThat(upserter.preservesLinks(9001L)).isTrue();
+        upserter.setPreserveLinks(9001L, false);
+        assertThat(upserter.preservesLinks(9001L)).isFalse();
+        assertThat(upserter.resolveLanguage(9001L)).isEqualTo(com.tcleaner.core.BotLanguage.PT_BR);
+    }
 }

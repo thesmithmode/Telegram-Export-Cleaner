@@ -181,7 +181,8 @@ class AiProvidersTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"1001,TIMEOUT","1002,QUOTA","1004,AUTH","1008,QUOTA","2049,AUTH","9999,RESPONSE"})
+    @CsvSource({"1001,TIMEOUT","1002,QUOTA","1004,AUTH","1008,QUOTA","2049,AUTH",
+            "1026,POLICY", "1027,POLICY", "1046,POLICY", "2022,MODEL", "9999,RESPONSE"})
     void minimaxBusinessErrorsOverrideAnyPartialText(int status, AiProviders.Error expected) {
         var adapter = new AiProviders(new ObjectMapper(), request -> reply(200, """
                 {"content":[{"type":"text","text":"partial"}],"base_resp":{"status_code":%d}}
@@ -203,6 +204,49 @@ class AiProvidersTest {
             assertThat(model.outputTokens()).isEqualTo(77);
             assertThat(model.inputBudget()).isEqualTo(8923);
         }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "minimax,MiniMax-M4,/max_tokens,1024", "minimax,MiniMax-M3.1-Flash,/max_tokens,1024",
+            "google,gemini-2.5-pro,/generationConfig/maxOutputTokens,1024",
+            "moonshot,kimi-k3,/max_completion_tokens,1024", "openai,gpt-5-mini,/max_output_tokens,1024",
+            "openai,gpt-4.1,/max_output_tokens,128", "moonshot,kimi-k2.6,/max_completion_tokens,128",
+            "zai,glm-4.7-flash,/max_tokens,128", "anthropic,claude-haiku-4-5,/max_tokens,128"
+    })
+    void budgetsReasoningDuringOneProbe(String provider, String id, String path, int expected) {
+        var calls = new AtomicInteger();
+        var json = new ObjectMapper();
+        var adapter = new AiProviders(json, request -> {
+            calls.incrementAndGet();
+            var payload = json.readTree(body(request.bodyPublisher().orElseThrow()));
+            assertThat(payload.at(path).asInt()).isEqualTo(expected);
+            return reply(200, """
+                    {"output":[{"content":[{"type":"output_text","text":"OK"}]}],
+                     "content":[{"type":"text","text":"OK"}],
+                     "choices":[{"message":{"content":"OK"}}],
+                     "candidates":[{"content":{"parts":[{"text":"OK"}]}}]}
+                    """);
+        }, "", "").get(provider);
+        adapter.probeRecap(bytes(FAKE), adapter.models().stream()
+                .filter(model -> model.id().equals(id)).findFirst().orElseThrow());
+        assertThat(calls).hasValue(1);
+    }
+
+    @Test
+    void incompleteReasoningExhaustingProbeBudgetIsDistinctFromOtherFailures() {
+        var calls = new AtomicInteger();
+        var adapter = new AiProviders(new ObjectMapper(), request -> {
+            calls.incrementAndGet();
+            return reply(200, """
+                    {"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},
+                     "output":[{"type":"reasoning","summary":[]}]}
+                    """);
+        }, "", "").get("openai");
+        assertThatThrownBy(() -> adapter.probeRecap(bytes(FAKE), adapter.models().getFirst()))
+                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                        failure -> assertThat(failure.error().name()).isEqualTo("OUTPUT_LIMIT"));
+        assertThat(calls).hasValue(1);
     }
 
     @Test
@@ -234,7 +278,8 @@ class AiProvidersTest {
         var model = adapter.models().getFirst();
         assertThatThrownBy(() -> adapter.probeRecap(bytes(FAKE), model))
                 .isInstanceOfSatisfying(AiProviders.Failure.class,
-                        failure -> assertThat(failure.error()).isEqualTo(AiProviders.Error.RESPONSE));
+                        failure -> assertThat(failure.error().name())
+                                .isEqualTo(provider.equals("openai") ? "RESPONSE" : "OUTPUT_LIMIT"));
         assertThatThrownBy(() -> adapter.generateRecap(bytes(FAKE), model, "Summarize", "fixture"))
                 .isInstanceOf(AiProviders.Failure.class);
     }
@@ -336,7 +381,7 @@ class AiProvidersTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"101,RESPONSE", "401,AUTH", "403,CATALOG_FORBIDDEN", "429,QUOTA", "402,QUOTA", "404,MODEL", "503,OVERLOAD", "504,TIMEOUT", "502,NETWORK", "400,RESPONSE", "200,RESPONSE"})
+    @CsvSource({"101,RESPONSE", "401,AUTH", "403,CATALOG_FORBIDDEN", "429,QUOTA", "402,QUOTA", "404,MODEL", "503,OVERLOAD", "408,TIMEOUT", "504,TIMEOUT", "502,NETWORK", "400,RESPONSE", "200,RESPONSE"})
     void errorsNeverCarryResponseBodiesOrKeys(int status, AiProviders.Error expected) {
         var providers = new AiProviders(new ObjectMapper(), request -> reply(status, "{\"error\":\"" + FAKE + "\"}"),
                 "", "");
@@ -548,7 +593,7 @@ class AiProvidersTest {
 
     @ParameterizedTest
     @CsvSource({"429,1305,OVERLOAD", "429,1113,QUOTA", "429,1302,QUOTA", "429,1308,QUOTA", "429,1311,POLICY",
-            "400,1261,CONTEXT", "400,1211,MODEL", "400,1212,MODEL", "400,9999,RESPONSE"})
+            "400,1301,POLICY", "400,1261,CONTEXT", "400,1211,MODEL", "400,1212,MODEL", "400,9999,RESPONSE"})
     void glmDistinguishesServiceOverloadFromAccountAndRequestErrors(int status, String code,
                                                                      AiProviders.Error expected) {
         var calls = new AtomicInteger();

@@ -206,7 +206,7 @@ class OpenRouterAdapterTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({"401,AUTH", "403,POLICY"})
+    @org.junit.jupiter.params.provider.CsvSource({"401,AUTH", "403,POLICY", "408,TIMEOUT"})
     void distinguishesRejectedApiKeyFromDeniedAccessWithoutListingModels(int status, AiProviders.Error expected) {
         var providers = new AiProviders(new ObjectMapper(), request -> {
             assertThat(request.uri().getPath()).isEqualTo("/api/v1/key");
@@ -364,7 +364,7 @@ class OpenRouterAdapterTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({"401,AUTH", "403,POLICY"})
+    @org.junit.jupiter.params.provider.CsvSource({"401,AUTH", "403,POLICY", "408,TIMEOUT"})
     void generationPolicyDenialIsRecoverableButInvalidKeyStillMeansAuthenticationFailure(
             int status, AiProviders.Error expected) {
         var providers = new AiProviders(new ObjectMapper(), request -> reply(status,
@@ -626,7 +626,8 @@ class OpenRouterAdapterTest {
             assertThatThrownBy(() -> providers.get("openrouter").probeRecap(
                     KEY.getBytes(StandardCharsets.US_ASCII), new AiProviders.Model("vendor/model", 8000, null, null)))
                     .isInstanceOfSatisfying(AiProviders.Failure.class,
-                            ex -> assertThat(ex.error()).isEqualTo(AiProviders.Error.RESPONSE));
+                            ex -> assertThat(ex.error().name())
+                                    .isEqualTo(choice.contains("length") ? "OUTPUT_LIMIT" : "RESPONSE"));
         }
     }
 
