@@ -937,6 +937,68 @@ class BotAiFlowTest {
     }
 
     @Test
+    void oldSummaryButtonCannotUseNewlySelectedModel() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var alternate = new AiProviders.Model("another-fixture", 28000, null, null);
+        when(adapter.listTextModels(any())).thenReturn(List.of(alternate));
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        String oldSummary = lastButton("ai:summary:");
+        callback(OWNER, lastButton("ai:oncemodels:"));
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq("Choose a model"), any());
+        callback(OWNER, lastButton("ai:oncemodel:"));
+        callback(OWNER, oldSummary);
+        verify(adapter, org.mockito.Mockito.after(300).never()).generateRecap(any(), any(), anyString(), anyString());
+        when(adapter.generateRecap(any(), eq(alternate), anyString(), eq(EXPORT))).thenReturn("OK");
+        callback(OWNER, lastButton("ai:summary:"));
+        verify(messenger, timeout(2000)).sendSensitive(OWNER, "OK", null);
+    }
+
+    @Test
+    void keyDeletionRequiresASecondTapOnTheCurrentConfirmation() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        callback(OWNER, "ai:keys", 712);
+        String remove = lastEditedButton(712, "ai:remove:");
+        callback(OWNER, remove, 712);
+        assertThat(vault.activeProfile(OWNER)).isPresent();
+        String confirm = lastEditedButton(712, "ai:delete:");
+        callback(OWNER, lastEditedButton(712, "ai:keys"), 712);
+        callback(OWNER, confirm, 712);
+        assertThat(vault.activeProfile(OWNER)).isPresent();
+        callback(OWNER, remove, 712);
+        callback(OTHER, lastEditedButton(712, "ai:delete:"), 712);
+        assertThat(vault.activeProfile(OWNER)).isPresent();
+        callback(OWNER, lastEditedButton(712, "ai:delete:"), 712);
+        assertThat(vault.credentials(OWNER)).isEmpty();
+    }
+
+    @Test
+    void cancelledSnapshotEndsTheLoadingCardAndRejectsLateClicks() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        org.mockito.Mockito.doReturn(717).when(messenger).sendAiStatusGetId(eq(OWNER), anyString(), any());
+        var started = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(messenger.readExportDocument(eq("snapshot"), anyInt())).thenAnswer(call -> {
+            started.countDown();
+            release.await(3, TimeUnit.SECONDS);
+            return bytes(EXPORT);
+        });
+        try {
+            openOfferedDocument(OWNER, "snapshot");
+            assertThat(started.await(2, TimeUnit.SECONDS)).isTrue();
+            var card = org.mockito.ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
+            verify(messenger).sendAiStatusGetId(eq(OWNER), anyString(), card.capture());
+            String stop = card.getValue().getKeyboard().getFirst().getFirst().getCallbackData();
+            callback(OWNER, stop, 717);
+            callback(OWNER, stop, 717);
+            verify(messenger).tryEditMessageWithoutKeyboardWithOutcome(eq(OWNER), eq(717), anyString());
+            verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith("This action expired"), isNull());
+            assertThat(flow.isInteractive(OWNER)).isFalse();
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
     void delayedTapOnFailedProbeCannotTriggerASecondBillableCall() {
         org.mockito.Mockito.doThrow(new AiProviders.Failure(AiProviders.Error.NETWORK))
                 .when(adapter).probeRecap(any(), eq(MODEL));
