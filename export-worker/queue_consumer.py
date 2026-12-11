@@ -29,6 +29,12 @@ local function check_type(key, expected)
     if type(actual) == 'table' then actual = actual.ok end
     return actual == 'none' or actual == expected
 end
+-- Java may accept cancellation at any point before the delivery fence.
+-- Decide in the same Redis operation as XADD so a racing failure cannot win.
+if KEYS[1] == 'job:failed:' .. ARGV[1] then
+    if redis.call('EXISTS', 'job:cancelled_event:' .. ARGV[1], KEYS[2]) == 2 then return 2 end
+    if redis.call('EXISTS', 'cancel_export:' .. ARGV[1]) == 1 then return 3 end
+end
 if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
 if redis.call('EXISTS', KEYS[1]) == 1 then return 2 end
 if not check_type(KEYS[3], 'stream') or not check_type(KEYS[4], 'set')
@@ -160,7 +166,7 @@ redis.call('EXPIRE', KEYS[1], tonumber(ARGV[3]))
 redis.call('LREM', KEYS[4], 1, ARGV[5])
 if matched then
     redis.call('SREM', KEYS[3], ARGV[6])
-    redis.call('DEL', KEYS[5], 'staging:recovery-attempts:' .. ARGV[6])
+    redis.call('DEL', KEYS[5], 'staging:recovery-attempts:' .. ARGV[6], 'cancel_export:' .. ARGV[6])
 end
 return 1
 """
@@ -711,6 +717,8 @@ class QueueConsumer:
                 task_id, value, QUEUE_MSG_REF_STATE_TTL_SECONDS, json.dumps(event),
                 raw or "", meta["payload"],
             )
+            if result == 3:
+                return await self.mark_job_cancelled(task_id, event["bot_user_id"])
             return result == 1 or (result == 2 and retry_existing)
         except Exception as e:
             logger.warning("Could not finalize %s: %s", terminal_key, e)
@@ -832,7 +840,7 @@ class QueueConsumer:
                             if redis.call('EXISTS', 'job:completed:' .. id, 'job:failed:' .. id) > 0 then
                                 redis.call('LPOP', KEYS[1])
                                 redis.call('DEL', 'staging:meta:' .. id, 'job:delivery-started:' .. id,
-                                    'staging:recovery-attempts:' .. id)
+                                    'staging:recovery-attempts:' .. id, 'cancel_export:' .. id)
                                 redis.call('SREM', 'staging:jobs', id)
                                 return 2
                             end
@@ -944,7 +952,7 @@ class QueueConsumer:
                             redis.call('SREM', 'staging:jobs', id)
                             redis.call('DEL', 'staging:meta:' .. id,
                                 'job:processing:' .. id, 'job:delivery-started:' .. id,
-                                'staging:recovery-attempts:' .. id)
+                                'staging:recovery-attempts:' .. id, 'cancel_export:' .. id)
                         end
                         return 3
                         """, 3, staging, ready, self.queue_name + "_recovery_review",

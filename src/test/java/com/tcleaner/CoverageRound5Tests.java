@@ -340,7 +340,7 @@ class CoverageRound5Tests {
         @DisplayName("cancelExport: request leaves queue mutation to atomic finalizer")
         void cancelTargetQueueWaitsForAtomicFinalizer() {
             when(valueOps.get(eq("active_export:5"))).thenReturn("task_x");
-            when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class), org.mockito.ArgumentMatchers.anyList(), eq("task_x"), eq("3600"))).thenReturn(1L);
+            when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class), org.mockito.ArgumentMatchers.anyList(), eq("task_x"))).thenReturn(1L);
             producer.cancelExport(5L);
             verify(listOps, never()).remove(anyString(), anyLong(), anyString());
             verify(redis, never()).delete(eq("active_export:5"));
@@ -350,7 +350,7 @@ class CoverageRound5Tests {
         @DisplayName("cancelExport: missing queue metadata does not mutate either queue early")
         void cancelFallbackWaitsForAtomicFinalizer() {
             when(valueOps.get(eq("active_export:5"))).thenReturn("task_y");
-            when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class), org.mockito.ArgumentMatchers.anyList(), eq("task_y"), eq("3600"))).thenReturn(1L);
+            when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class), org.mockito.ArgumentMatchers.anyList(), eq("task_y"))).thenReturn(1L);
             producer.cancelExport(5L);
             verify(listOps, never()).remove(anyString(), anyLong(), anyString());
         }
@@ -360,7 +360,7 @@ class CoverageRound5Tests {
         void cancelNoJson() {
             when(valueOps.get(eq("active_export:5"))).thenReturn("task_z");
             when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class),
-                    org.mockito.ArgumentMatchers.anyList(), eq("task_z"), eq("3600"))).thenReturn(1L);
+                    org.mockito.ArgumentMatchers.anyList(), eq("task_z"))).thenReturn(1L);
             producer.cancelExport(5L);
             verify(listOps, never()).remove(anyString(), anyLong(), anyString());
             verify(redis, never()).delete(eq("active_export:5"));

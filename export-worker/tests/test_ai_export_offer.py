@@ -58,7 +58,7 @@ async def test_analysis_offer_after_delivery(tmp_path, monkeypatch, caplog, case
                 return httpx.Response(500)
             if case == "malformed_telegram":
                 return httpx.Response(200, json={})
-            return httpx.Response(200, json={"result": {"message_id": len(calls)}})
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": len(calls)}})
         if request.url.path.endswith("/api/internal/ai/offers"):
             calls.append("metadata")
             assert json.loads(await request.aread()) == {
@@ -92,7 +92,8 @@ async def test_analysis_offer_after_delivery(tmp_path, monkeypatch, caplog, case
     await client._http_client.aclose()
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
         client._http_client = http
-        assert await client._deliver_export(payload, str(file), "synthetic.txt") is (case != "delivery_failed")
+        delivered = await client._deliver_export(payload, str(file), "synthetic.txt")
+        assert delivered is (case not in {"delivery_failed", "malformed_telegram"})
     assert calls == expected
     if case.startswith("button_"):
         assert "Optional AI analysis offer was not attached" in caplog.text
@@ -137,7 +138,7 @@ async def test_synthetic_messages_reach_delivered_document_but_not_offer_metadat
             return httpx.Response(200, content=TEXT + b"\n##OK##")
         if route == "sendDocument":
             assert TEXT in body
-            return httpx.Response(200, json={"result": {"message_id": 321}})
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 321}})
         if route == "offers":
             assert json.loads(body) == {"owner": 42, "messageId": 321, "bytes": len(TEXT)}
             return httpx.Response(200, json={"callback": f"ai:offer:{EXPORT_ID}", "label": "Run AI analysis"})

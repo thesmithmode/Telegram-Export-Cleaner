@@ -631,6 +631,11 @@ class ExportWorker:
         except Exception as e:
             logger.warning(f"Could not get resource stats: {e}")
 
+    def _note_terminal_result(self, task_id: str) -> None:
+        state = self._job_timeout_state
+        if state is not None and state["task_id"] == task_id:
+            state["terminal"] = True
+
     async def _cleanup_job(self, job: ExportRequest) -> None:
         await self.clear_active_export(job.user_id, job.task_id)
         await self.clear_active_processing_job(job.task_id)
@@ -668,6 +673,7 @@ class ExportWorker:
                 job.task_id,
             )
             return False
+        self._note_terminal_result(job.task_id)
         try:
             await self._cleanup_job(job)
         except Exception as cleanup_err:
@@ -1037,6 +1043,7 @@ class ExportWorker:
         receipt["job"] = job.model_dump(include={
             "task_id", "user_id", "chat_id", "topic_id", "source", "subscription_id",
         })
+        self._note_terminal_result(job.task_id)
         self._pending_deliveries[job.task_id] = receipt
         if self._delivery_journal:
             try:
@@ -1460,6 +1467,9 @@ class ExportWorker:
             return True
 
         except Exception as e:
+            if self._job_timeout_state and self._job_timeout_state.get("terminal"):
+                logger.warning("Post-result cleanup failed for %s", job.task_id, exc_info=True)
+                return True
             await self._handle_unexpected_error(job, e)
             return True
 
@@ -1950,6 +1960,13 @@ class ExportWorker:
                 with suppress(OSError):
                     spool_path.unlink(missing_ok=True)
 
+        # Exact subscription windows use this fallback instead of the calendar
+        # cache. Reconcile only the topic and interval read to exhaustion. Never
+        # infer deletion from a limited or offset Telegram page.
+        refresh = use_cache and (from_date is not None or to_date is not None)
+        if refresh:
+            await self.message_cache.begin_date_refresh(job.chat_id, tid, from_date, to_date)
+
         count = 0
         min_seen_id: Optional[int] = None
         max_seen_id = 0
@@ -2019,6 +2036,11 @@ class ExportWorker:
         # Flush remaining batch
         if batch and use_cache:
             await self.message_cache.store_messages(job.chat_id, batch, topic_id=tid)
+
+        if refresh:
+            if await self.is_cancelled(job.task_id):
+                return None
+            await self.message_cache.finish_date_refresh(job.chat_id, tid)
 
         if spool_file is not None:
             spool_file.close()
@@ -2240,6 +2262,11 @@ class ExportWorker:
                 process_task.cancel()
                 await asyncio.gather(process_task, return_exceptions=True)
             logger.warning("Export %s exceeded its execution deadline", job.task_id)
+            # The terminal Redis script clears the delivery fence before
+            # cleanup. Never replace a journalled result with a timeout if the
+            # deadline interrupted that commit or its acknowledgement.
+            if state.get("terminal"):
+                return
             # Do not mark an interrupted upload as failed: Telegram may have
             # accepted it. Leave staging and its delivery fence intact for
             # restart recovery, including any locally journaled confirmation.

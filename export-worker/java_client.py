@@ -185,6 +185,10 @@ class JavaBotClient:
                 )
             return True
 
+        if payload.user_chat_id and not self.bot_token:
+            logger.error("Missing Telegram delivery token for %s", payload.task_id)
+            return False
+
         # Нет сообщений за выбранный период — отдаём пользователю человеко-
         # читаемое уведомление через sendMessage и не ходим в Java.
         # Ранее пустой JSON {"messages":[]} проходил через /api/convert,
@@ -307,7 +311,7 @@ class JavaBotClient:
         cache=None,
         cache_context: Optional[dict] = None,
     ) -> tuple[bool, Optional[int]]:
-        if payload.status != "completed" or payload.actual_count == 0:
+        if payload.status != "completed" or payload.actual_count == 0 or (payload.user_chat_id and not self.bot_token):
             return await self.send_response(payload), None
 
         started_at = time.monotonic()
@@ -1237,6 +1241,21 @@ class JavaBotClient:
         )
 
 
+    @staticmethod
+    def _confirmed_message_id(response: httpx.Response) -> Optional[int]:
+        """Only an accepted Telegram Message confirms a terminal delivery."""
+        if response.status_code != 200:
+            return None
+        try:
+            body = response.json()
+        except ValueError:
+            return None
+        if not isinstance(body, dict) or body.get("ok") is not True:
+            return None
+        result = body.get("result")
+        message_id = result.get("message_id") if isinstance(result, dict) else None
+        return message_id if type(message_id) is int and message_id > 0 else None
+
     async def _send_single_file(self, chat_id, task_id, document, filename, caption, sent_messages=None) -> bool:
         url = f"https://api.telegram.org/bot{self.bot_token}/sendDocument"
         try:
@@ -1265,21 +1284,19 @@ class JavaBotClient:
                     break
                 await asyncio.sleep(retry_after)
                 document.seek(0)
-            if response.status_code == 200 and (sent_messages is not None or self.delivery_receipt):
+            message_id = self._confirmed_message_id(response)
+            if message_id is None:
+                if sent_messages is not None:
+                    sent_messages.clear()
+                return False
+            if sent_messages is not None:
+                sent_messages[:] = [message_id]
+            if self.delivery_receipt:
                 try:
-                    message_id = int(response.json()["result"]["message_id"])
-                except (ValueError, KeyError, TypeError):
-                    if sent_messages is not None:
-                        sent_messages.clear()
-                else:
-                    if sent_messages is not None:
-                        sent_messages[:] = [message_id]
-                    if self.delivery_receipt:
-                        try:
-                            await self.delivery_receipt(task_id, filename, message_id)
-                        except Exception:
-                            logger.warning("Telegram confirmed delivery but receipt storage failed for %s", task_id)
-            return response.status_code == 200
+                    await self.delivery_receipt(task_id, filename, message_id)
+                except Exception:
+                    logger.warning("Telegram confirmed delivery but receipt storage failed for %s", task_id)
+            return True
         except Exception as e:
             logger.error(f"Telegram upload failed: {_safe_err(e)}")
             return False
@@ -1312,7 +1329,7 @@ class JavaBotClient:
                 url, data={"chat_id": chat_id, "text": text}, timeout=self._tg_timeout,
                 _terminal_message=True,
             )
-            if response.status_code == 200:
+            if self._confirmed_message_id(response) is not None:
                 return True
             logger.warning("Failure notice not delivered (Bot API status %s)", response.status_code)
         except Exception as e:
@@ -1332,7 +1349,7 @@ class JavaBotClient:
                 url, data={"chat_id": chat_id, "text": text}, timeout=self._tg_timeout,
                 _terminal_message=True,
             )
-            if response.status_code == 200:
+            if self._confirmed_message_id(response) is not None:
                 return True
             logger.warning(
                 "Bot API rejected subscription notification for %s: HTTP %s",
@@ -1364,7 +1381,7 @@ class JavaBotClient:
                 url, data={"chat_id": chat_id, "text": text}, timeout=self._tg_timeout,
                 _terminal_message=True,
             )
-            if response.status_code == 200:
+            if self._confirmed_message_id(response) is not None:
                 return True
             logger.warning(
                 "Bot API rejected empty-export notification for %s: HTTP %s",
