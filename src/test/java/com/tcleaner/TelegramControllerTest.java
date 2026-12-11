@@ -65,7 +65,7 @@ class TelegramControllerTest {
         }).when(mockExporter).processStream(any(), any(), any(), eq(true));
 
         MockMultipartFile file = new MockMultipartFile("file", "test.json", "application/json", "{}".getBytes());
-        MvcResult result = mockMvc.perform(multipart("/api/convert").file(file).param("preserveLinks", "true"))
+        MvcResult result = mockMvc.perform(multipart("/api/convert").file(file).param("taskId", "worker").param("preserveLinks", "true"))
                 .andExpect(request().asyncStarted())
                 .andReturn();
 
@@ -93,9 +93,8 @@ class TelegramControllerTest {
         // Дожидаемся завершения и проверяем результат
         mockMvc.perform(asyncDispatch(mvcResult))
                 .andExpect(status().isOk())
-                // T23: успешный response теперь заканчивается sentinel "\n##OK##".
-                // Python java_client отрезает sentinel перед использованием контента.
-                .andExpect(content().string("HELLO FROM ASYNC\n##OK##"));
+                .andExpect(header().longValue("Content-Length", 16))
+                .andExpect(content().string("HELLO FROM ASYNC"));
     }
 
     @Test

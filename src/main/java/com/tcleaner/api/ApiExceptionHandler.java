@@ -9,7 +9,8 @@ import org.springframework.web.bind.annotation.ControllerAdvice;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 
-import java.io.IOException;
+import org.springframework.web.ErrorResponse;
+import org.springframework.web.multipart.MultipartException;
 import java.time.format.DateTimeParseException;
 import java.util.HashMap;
 import java.util.Map;
@@ -69,6 +70,13 @@ public class ApiExceptionHandler {
 
     @ExceptionHandler(Exception.class)
     public ResponseEntity<Map<String, String>> handleGenericException(Exception ex) {
+        if (ex instanceof ErrorResponse response) {
+            return ResponseEntity.status(response.getStatusCode()).headers(response.getHeaders())
+                    .body(Map.of("message", "Запрос не выполнен", "error", "http_" + response.getStatusCode().value()));
+        }
+        if (ex instanceof MultipartException) {
+            return ResponseEntity.badRequest().body(Map.of("message", "Ожидается multipart-файл"));
+        }
         log.error("CRITICAL ERROR: {} - {}", ex.getClass().getName(), ex.getMessage(), ex);
         Map<String, String> body = new HashMap<>();
         body.put("message", "Внутренняя ошибка сервера");
