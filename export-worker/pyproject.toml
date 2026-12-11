@@ -10,3 +10,8 @@
 # бы false-pass или непонятные ошибки.
 asyncio_mode = "auto"
 asyncio_loop_scope = "function"
+
+filterwarnings = [
+    "error:coroutine .* was never awaited:RuntimeWarning",
+    "error::pytest.PytestUnraisableExceptionWarning",
+]

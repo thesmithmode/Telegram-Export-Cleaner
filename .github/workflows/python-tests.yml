@@ -175,7 +175,7 @@ jobs:
       - name: Run E2E tests
         run: |
           cd export-worker
-          pytest tests/test_end_to_end.py -v --tb=short
+          pytest tests/test_end_to_end.py tests/test_export_acceptance.py -v --tb=short
 
   security-audit:
     name: Python Security Audit (pip-audit)

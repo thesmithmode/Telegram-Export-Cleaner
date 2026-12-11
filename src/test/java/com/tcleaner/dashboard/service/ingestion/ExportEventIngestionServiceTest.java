@@ -511,6 +511,32 @@ class ExportEventIngestionServiceTest {
     }
 
     @Test
+    void delayedPreviousDeliveryDoesNotMarkTheNewerFailedWindowAsDelivered() {
+        var sub = newActiveSubscription(USER_ID, 0);
+        Instant latestRun = Instant.now().minusSeconds(600).truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        Instant previousRun = latestRun.minusSeconds(86400);
+        sub.setLastRunAt(latestRun);
+        subscriptions.saveAndFlush(sub);
+
+        service.ingest(StatsEventPayload.builder().type(StatsEventType.EXPORT_FAILED)
+                .taskId("sub_latest").botUserId(USER_ID).canonicalChatId("-100888").chatIdRaw("-100888")
+                .source("subscription").subscriptionId(sub.getId()).ts(latestRun.plusSeconds(60))
+                .toDate(java.time.LocalDateTime.ofInstant(latestRun, java.time.ZoneOffset.UTC).toString()).build());
+        // A pending stream entry from yesterday is reclaimed after today's failure.
+        service.ingest(StatsEventPayload.builder().type(StatsEventType.EXPORT_COMPLETED)
+                .taskId("sub_previous").botUserId(USER_ID).canonicalChatId("-100888").chatIdRaw("-100888")
+                .source("subscription").subscriptionId(sub.getId()).ts(previousRun.plusSeconds(60))
+                .toDate(java.time.LocalDateTime.ofInstant(previousRun, java.time.ZoneOffset.UTC).toString()).build());
+
+        assertThat(events.findByTaskId("sub_previous").orElseThrow().getStatus()).isEqualTo(ExportStatus.COMPLETED);
+        assertThat(events.findByTaskId("sub_latest").orElseThrow().getStatus()).isEqualTo(ExportStatus.FAILED);
+        var after = subscriptions.findById(sub.getId()).orElseThrow();
+        assertThat(after.getConsecutiveFailures()).isEqualTo(1);
+        assertThat(after.getLastFailureAt()).isNotNull();
+        assertThat(after.getLastSuccessAt() == null || after.getLastSuccessAt().isBefore(latestRun)).isTrue();
+    }
+
+    @Test
     void lateUntaggedConversionFailureCannotOverwriteAlreadyCompletedDelivery() {
         var sub = newActiveSubscription(USER_ID, 1);
         service.ingest(started(sub.getId()));
