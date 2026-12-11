@@ -609,4 +609,16 @@ class SubscriptionServiceTest {
         assertThat(subscriptionService.recordFailure(sub.getId())).isNull();
         assertThat(subscriptionRepo.findById(sub.getId())).isEmpty();
     }
+
+    @Test
+    void archivedScheduleAndRunAreImmutableEvenWhenWorkWasAlreadySelected() {
+        var sub = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "10:00", null);
+        subscriptionService.archive(sub.getId());
+        assertThatThrownBy(() -> subscriptionService.updateSchedule(BOT_USER_ID, sub.getId(), 48, "12:00"))
+                .isInstanceOf(java.util.NoSuchElementException.class);
+        assertThatThrownBy(() -> subscriptionService.recordRunStarted(sub.getId()))
+                .isInstanceOf(java.util.NoSuchElementException.class);
+        assertThat(subscriptionService.recordSuccess(sub.getId()).getLastSuccessAt()).isNull();
+        assertThat(subscriptionService.recordFailure(sub.getId()).getConsecutiveFailures()).isZero();
+    }
 }

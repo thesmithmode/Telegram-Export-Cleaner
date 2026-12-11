@@ -630,4 +630,14 @@ class SubscriptionSchedulerTest {
 
         verify(chatRepository, never()).findAllById(any());
     }
+
+    @Test
+    void exactFiveMinuteBoundaryIsEligibleForFirstAndRecurringRuns() {
+        Instant now = ZonedDateTime.of(2026, 1, 15, 8, 55, 0, 0, MSK).toInstant();
+        var sub = activeSub(222L, 1L, 1L, 24, "09:00", now.minus(Duration.ofHours(30)), null);
+        assertThat(scheduler.isInDesiredWindow(sub, now)).isTrue();
+        assertThat(scheduler.isPeriodElapsed(sub, now)).isTrue();
+        sub.setLastSuccessAt(now.minus(Duration.ofHours(24)).plusSeconds(300));
+        assertThat(scheduler.isPeriodElapsed(sub, now)).isTrue();
+    }
 }
