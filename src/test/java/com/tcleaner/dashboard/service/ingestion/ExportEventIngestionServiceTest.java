@@ -369,6 +369,27 @@ class ExportEventIngestionServiceTest {
         assertThat(after.getLastFailureAt()).isNotNull();
         assertThat(after.getConsecutiveFailures()).isEqualTo(2);
         assertThat(after.getStatus()).isEqualTo(SubscriptionStatus.PAUSED);
+        var user = users.findById(USER_ID).orElseThrow();
+        assertThat(user.getTotalExports()).isEqualTo(1);
+        assertThat(user.getTotalMessages()).isZero();
+        assertThat(user.getTotalBytes()).isZero();
+    }
+
+    @Test
+    void lateByteCorrectionsReconcileCompletedTotalsWithoutCountingAnotherExport() {
+        service.ingest(started());
+        service.ingest(StatsEventPayload.builder().type(StatsEventType.EXPORT_COMPLETED)
+                .taskId(TASK).botUserId(USER_ID).messagesCount(10L).ts(TS.plusSeconds(10)).build());
+
+        for (long bytes : new long[]{4096L, 4096L, 3072L}) {
+            service.ingest(StatsEventPayload.builder().type(StatsEventType.EXPORT_BYTES_MEASURED)
+                    .taskId(TASK).bytesCount(bytes).ts(TS.plusSeconds(20)).build());
+            assertThat(events.findByTaskId(TASK).orElseThrow().getBytesCount()).isEqualTo(bytes);
+            var user = users.findById(USER_ID).orElseThrow();
+            assertThat(user.getTotalExports()).isEqualTo(1);
+            assertThat(user.getTotalMessages()).isEqualTo(10L);
+            assertThat(user.getTotalBytes()).isEqualTo(bytes);
+        }
     }
 
     @Test
