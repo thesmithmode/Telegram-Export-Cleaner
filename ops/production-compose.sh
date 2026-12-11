@@ -73,3 +73,30 @@ deployment_promote() {
   fi
   rmdir -- "$pending" || true
 }
+
+# Invoked on the Actions runner under the production concurrency lock.
+deployment_require_head() {
+  local expected=$1 remote
+  remote=$(git ls-remote --exit-code origin refs/heads/main) || return 1
+  if [[ ! "$expected" =~ ^[0-9a-f]{40}$ || "${remote%%[[:space:]]*}" != "$expected" ]]; then
+    echo "Refusing to release a superseded main revision" >&2
+    return 1
+  fi
+}
+
+# A redirect on port 80 only checks the global HTTP -> HTTPS rule.
+deployment_check_dashboard() (
+  local domain=$1 body status
+  body=$(mktemp) || return 1
+  trap 'rm -f -- "$body"' EXIT
+  for attempt in {1..10}; do
+    if status=$(curl --silent --show-error --noproxy '*' --connect-timeout 3 --max-time 6 \
+        --resolve "$domain:443:127.0.0.1" -o "$body" -w '%{http_code}' \
+        "https://$domain/dashboard/login") &&
+        [[ "$status" == 200 ]] && grep -Fq 'class="login-form__title">Telegram Export Cleaner</h1>' "$body"; then
+      return 0
+    fi
+    sleep 3
+  done
+  return 1
+)
