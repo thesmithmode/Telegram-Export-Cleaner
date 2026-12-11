@@ -119,6 +119,11 @@
         try {
             const readPeriod = window.Dashboard?.readPeriodFromUrl;
             const { period, from, to } = readPeriod ? readPeriod() : {};
+            const note = document.getElementById("users-metric-note");
+            if (note) {
+                note.textContent = !period || period.toLowerCase() === "all"
+                    ? note.dataset.all : note.dataset.period;
+            }
             const params = { limit: 200 };
             if (period) params.period = period;
             if (from) params.from = from;

@@ -748,4 +748,41 @@ class SubscriptionServiceTest {
         assertThatThrownBy(() -> subscriptionService.confirmReceived(sub.getId(), "old-reminder"))
                 .isInstanceOf(java.util.NoSuchElementException.class);
     }
+
+    @Test
+    void reviewedCreationOnlyReplacesTheExactPausedSubscription() {
+        var old = subscriptionService.createReviewed(BOT_USER_ID, chatRefId, 24, "10:00", false, null);
+        subscriptionService.pause(old.getId());
+        var next = subscriptionService.createReviewed(BOT_USER_ID, chatRefId, 48, "11:00", true, old.getId());
+        assertThat(next.isPreserveLinks()).isTrue();
+        assertThat(subscriptionService.findById(old.getId()).orElseThrow().getStatus())
+                .isEqualTo(SubscriptionStatus.ARCHIVED);
+        subscriptionService.pause(next.getId());
+        assertThatThrownBy(() -> subscriptionService.createReviewed(
+                BOT_USER_ID, chatRefId, 24, "12:00", false, old.getId()))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(subscriptionService.findById(next.getId()).orElseThrow().getStatus())
+                .isEqualTo(SubscriptionStatus.PAUSED);
+    }
+
+    @Test
+    void restartRetainsAdjustedWindowEvenIfSettingsChange() {
+        var sub = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "10:00", null, true);
+        subscriptionRepo.flush();
+        Instant end = Instant.now().minusSeconds(10).truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        Instant from = end.minusSeconds(90000).plusSeconds(1);
+        assertThat(subscriptionService.claimRun(sub.getId(), sub.getVersion(), end, from)).isTrue();
+        subscriptionService.updateSchedule(BOT_USER_ID, sub.getId(), 48, "11:00");
+        subscriptionService.updateLinks(BOT_USER_ID, sub.getId(), false);
+        subscriptionRepo.flush();
+        entityManager.clear();
+        var producer = mock(com.tcleaner.bot.ExportJobProducer.class);
+        var scheduler = new SubscriptionScheduler(subscriptionRepo, subscriptionService, producer, chatRepo,
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+        scheduler.runDueSubscriptions();
+        var format = java.time.format.DateTimeFormatter.ISO_LOCAL_DATE_TIME.withZone(java.time.ZoneOffset.UTC);
+        verify(producer).enqueueSubscription(BOT_USER_ID, BOT_USER_ID, "-100123456789", null,
+                format.format(from), format.format(end), sub.getId(), true);
+        assertThat(subscriptionRepo.findById(sub.getId()).orElseThrow().isDispatchPending()).isFalse();
+    }
 }
