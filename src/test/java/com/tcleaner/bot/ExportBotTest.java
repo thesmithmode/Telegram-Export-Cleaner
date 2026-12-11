@@ -298,7 +298,7 @@ class ExportBotTest {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {
-            "ai:summary:fixture", "ai:resume:fixture", "ai:retry:fixture", "ai:smaller:fixture"
+            "ai:summary:fixture", "ai:resume:fixture", "ai:retry:fixture", "ai:redeliver:fixture", "ai:smaller:fixture"
     })
     void analysisConfirmationIsDispatchedThroughThePrivateCallbackFlow(String data) {
         var ai = mock(BotAiFlow.class);
