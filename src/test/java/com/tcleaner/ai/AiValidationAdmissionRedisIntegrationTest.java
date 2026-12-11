@@ -133,6 +133,25 @@ class AiValidationAdmissionRedisIntegrationTest {
         assertThat(acquire(newAccount(), "google").status()).isEqualTo(AiValidationAdmission.Status.ADMITTED);
     }
 
+    @Test
+    void firstInteractiveProbeFollowsCatalogImmediatelyButASecondProbeIsRateLimited() {
+        long accountId = newAccount();
+        var catalog = acquire(accountId, "openrouter");
+        assertThat(catalog.status()).isEqualTo(AiValidationAdmission.Status.ADMITTED);
+        assertThat(admission.acquireProbe(accountId, "openrouter").status())
+                .isEqualTo(AiValidationAdmission.Status.ALREADY_RUNNING);
+        catalog.lease().close();
+
+        var probe = admission.acquireProbe(accountId, "openrouter");
+        assertThat(probe.status()).isEqualTo(AiValidationAdmission.Status.ADMITTED);
+        activeLeases.add(probe.lease());
+        probe.lease().close();
+        assertThat(admission.acquireProbe(accountId, "openrouter").status())
+                .isEqualTo(AiValidationAdmission.Status.WAIT);
+        assertThat(admission.acquire(accountId, "openrouter").status())
+                .isEqualTo(AiValidationAdmission.Status.WAIT);
+    }
+
     private long newAccount() {
         long accountId = accountSequence.incrementAndGet();
         testAccounts.add(accountId);

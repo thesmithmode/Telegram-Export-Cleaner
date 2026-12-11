@@ -75,6 +75,10 @@ class BotAiFlowTest {
         when(users.getLanguage(anyLong())).thenReturn(Optional.of("en"));
         messenger = mock(BotMessenger.class);
         when(messenger.sendSensitive(anyLong(), anyString(), any())).thenReturn(true);
+        when(messenger.sendAiStatusGetId(anyLong(), anyString(), any())).thenAnswer(call -> {
+            messenger.sendSensitive(call.getArgument(0), call.getArgument(1), call.getArgument(2));
+            return 0;
+        });
         when(messenger.deleteSensitiveMessage(anyLong(), anyInt())).thenReturn(true);
         when(messenger.askSensitiveReply(anyLong(), anyString())).thenReturn(99);
         var i18n = new BotI18n(new BotI18nConfig().botMessageSource());
@@ -91,6 +95,8 @@ class BotAiFlowTest {
         when(providers.recapModel(any())).thenAnswer(call -> fixtureModel(call.getArgument(0)));
         validationAdmission = mock(AiValidationAdmission.class);
         when(validationAdmission.acquire(anyLong(), anyString())).thenReturn(new AiValidationAdmission.Decision(
+                AiValidationAdmission.Status.ADMITTED, () -> { }));
+        when(validationAdmission.acquireProbe(anyLong(), anyString())).thenReturn(new AiValidationAdmission.Decision(
                 AiValidationAdmission.Status.ADMITTED, () -> { }));
         flow = new BotAiFlow(vault, providers, messenger, i18n, users, validationAdmission);
         controller = new AiExportController(vault, i18n, users);
@@ -2041,12 +2047,13 @@ class BotAiFlowTest {
         beginSetup(OWNER);
         flow.message(message(OWNER, FAKE));
         awaitModels();
-        when(validationAdmission.acquire(OWNER, "openai")).thenReturn(
+        when(validationAdmission.acquireProbe(OWNER, "openai")).thenReturn(
                 new AiValidationAdmission.Decision(AiValidationAdmission.Status.SATURATED, null));
 
         selectAndProbe(OWNER);
 
-        verify(validationAdmission, timeout(2000).times(2)).acquire(OWNER, "openai");
+        verify(validationAdmission).acquire(OWNER, "openai");
+        verify(validationAdmission, timeout(2000)).acquireProbe(OWNER, "openai");
         verify(adapter, never()).probeRecap(any(), any());
         assertThat(vault.activeProfile(OWNER)).isEmpty();
         assertThat(flow.isInteractive(OWNER)).isTrue();
@@ -2625,4 +2632,254 @@ class BotAiFlowTest {
         assertThat(label).contains("…").doesNotContain(longName);
         assertThat(label.codePointCount(0, label.length())).isEqualTo(64);
     }
+
+    @Test
+    void recapStatusUsesActualSharedQueuePosition() throws Exception {
+        var executor = (java.util.concurrent.ThreadPoolExecutor)
+                org.springframework.test.util.ReflectionTestUtils.getField(flow, "requests");
+        var running = new CountDownLatch(2);
+        var release = new CountDownLatch(1);
+        Runnable blocker = () -> {
+            running.countDown();
+            try {
+                release.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            }
+        };
+        executor.execute(blocker);
+        executor.execute(blocker);
+        try {
+            assertThat(running.await(2, TimeUnit.SECONDS)).isTrue();
+            executor.execute(() -> { }); // other work ahead in the same FIFO
+            vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+            when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT))).thenReturn("Verified recap");
+            callback(OWNER, "ai:export:" + register(EXPORT));
+            callback(OWNER, lastButton("ai:summary:"));
+            verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("Position: 2"),
+                    any(InlineKeyboardMarkup.class));
+            release.countDown();
+            verify(messenger, timeout(2000)).sendSensitive(OWNER, "Verified recap", null);
+        } finally {
+            release.countDown();
+        }
+    }
+
+
+    @Test
+    void recapEditsOneStatusCardForProviderAndDeliveryWithoutFakeEta() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var providerStarted = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        org.mockito.Mockito.doReturn(123).when(messenger).sendAiStatusGetId(eq(OWNER), anyString(), any());
+        when(messenger.tryEditMessage(eq(OWNER), eq(123), anyString(), any())).thenReturn(true);
+        when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT))).thenAnswer(call -> {
+            providerStarted.countDown();
+            assertThat(release.await(4, TimeUnit.SECONDS)).isTrue();
+            return "Delivered without a time estimate";
+        });
+        try {
+            callback(OWNER, "ai:export:" + register(EXPORT));
+            callback(OWNER, lastButton("ai:summary:"));
+            assertThat(providerStarted.await(2, TimeUnit.SECONDS)).isTrue();
+            // The async provider can enter before the initial Telegram card is sent.
+            var calls = org.mockito.Mockito.mockingDetails(messenger).getInvocations();
+            boolean providerWasInitial = calls.stream().anyMatch(inv -> inv.getMethod().getName().equals("sendAiStatusGetId")
+                    && inv.getArgument(1, String.class).contains("Waiting for the model"));
+            if (!providerWasInitial) {
+                verify(messenger, timeout(2000)).tryEditMessage(eq(OWNER), eq(123),
+                        org.mockito.ArgumentMatchers.argThat(value -> value != null
+                                && value.contains("Waiting for the model") && !value.contains("%")), any());
+            }
+            release.countDown();
+            verify(messenger, timeout(2000)).sendSensitive(OWNER, "Delivered without a time estimate", null);
+            verify(messenger, timeout(2000)).tryEditMessage(eq(OWNER), eq(123),
+                    org.mockito.ArgumentMatchers.contains("Recap sent"),
+                    org.mockito.ArgumentMatchers.argThat(keyboard -> keyboard.getKeyboard().isEmpty()));
+            verify(messenger).sendAiStatusGetId(eq(OWNER), anyString(), any());
+        } finally {
+            release.countDown();
+        }
+    }
+
+
+    @Test
+    void openingOpenRouterCatalogAndImmediatelyTestingTheFreeModelSavesTheKey() {
+        final String synthetic = "sk-or-v1-fixture_openrouter_credential123456";
+        var registry = mock(AiProviders.class);
+        var router = mock(AiProviders.Adapter.class);
+        var freeModel = new AiProviders.Model("openrouter/free", 24576, java.math.BigDecimal.ZERO, java.math.BigDecimal.ZERO);
+        when(router.id()).thenReturn("openrouter");
+        when(router.label()).thenReturn("OpenRouter");
+        when(router.listTextCatalog(any())).thenReturn(new AiProviders.CatalogResult(List.of(freeModel),
+                AiProviders.CatalogState.AVAILABLE));
+        when(registry.get("openrouter")).thenReturn(router);
+        when(registry.adapters()).thenReturn(List.of(router));
+        var users = mock(BotUserUpserter.class);
+        when(users.getLanguage(OWNER)).thenReturn(Optional.of("en"));
+        flow.shutdown();
+        flow = new BotAiFlow(vault, registry, messenger, new BotI18n(new BotI18nConfig().botMessageSource()),
+                users, validationAdmission);
+
+        beginSetup(OWNER);
+        assertThat(flow.message(message(OWNER, synthetic))).isTrue();
+        awaitModels();
+        // A second catalog operation would now be throttled; the separate, first probe may start.
+        when(validationAdmission.acquire(OWNER, "openrouter")).thenReturn(
+                new AiValidationAdmission.Decision(AiValidationAdmission.Status.WAIT, null));
+        selectAndProbe(OWNER);
+        verifySaved(OWNER);
+        assertThat(vault.activeProfile(OWNER).orElseThrow().modelId()).isEqualTo("openrouter/free");
+        verify(validationAdmission).acquire(OWNER, "openrouter");
+        verify(validationAdmission).acquireProbe(OWNER, "openrouter");
+        verify(router).probeRecap(any(), eq(freeModel));
+    }
+
+
+    @Test
+    void failedDeliveryKeepsRecapStatusOnTheSameCardAndClearsCancelAction() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var sending = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        org.mockito.Mockito.doReturn(135).when(messenger).sendAiStatusGetId(eq(OWNER), anyString(), any());
+        when(messenger.tryEditMessage(eq(OWNER), eq(135), anyString(), any())).thenReturn(true);
+        when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT))).thenReturn("Synthetic result");
+        when(messenger.sendSensitive(OWNER, "Synthetic result", null)).thenAnswer(call -> {
+            sending.countDown();
+            assertThat(release.await(4, TimeUnit.SECONDS)).isTrue();
+            return false;
+        });
+        try {
+            callback(OWNER, "ai:export:" + register(EXPORT));
+            callback(OWNER, lastButton("ai:summary:"));
+            assertThat(sending.await(2, TimeUnit.SECONDS)).isTrue();
+            var calls = org.mockito.Mockito.mockingDetails(messenger).getInvocations();
+            boolean sendingWasInitial = calls.stream().anyMatch(inv -> inv.getMethod().getName().equals("sendAiStatusGetId")
+                    && inv.getArgument(1, String.class).contains("Sending the recap"));
+            if (!sendingWasInitial) {
+                verify(messenger, timeout(2000)).tryEditMessage(eq(OWNER), eq(135),
+                        org.mockito.ArgumentMatchers.contains("Sending the recap"), any());
+            }
+            release.countDown();
+            verify(messenger, timeout(2000)).tryEditMessage(eq(OWNER), eq(135),
+                    org.mockito.ArgumentMatchers.contains("Recap stopped"),
+                    org.mockito.ArgumentMatchers.argThat(keyboard -> keyboard.getKeyboard().isEmpty()));
+            verify(messenger, never()).tryEditMessage(eq(OWNER), eq(135),
+                    org.mockito.ArgumentMatchers.contains("Recap sent"), any());
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void cancellingARecapEditsTheOldCardAndDoesNotDeliverTheAnswer() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var active = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        org.mockito.Mockito.doReturn(136).when(messenger).sendAiStatusGetId(eq(OWNER), anyString(), any());
+        when(messenger.tryEditMessage(eq(OWNER), eq(136), anyString(), any())).thenReturn(true);
+        when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT))).thenAnswer(call -> {
+            active.countDown();
+            release.await(4, TimeUnit.SECONDS);
+            return "Unexpected cancelled answer";
+        });
+        try {
+            callback(OWNER, "ai:export:" + register(EXPORT));
+            callback(OWNER, lastButton("ai:summary:"));
+            assertThat(active.await(2, TimeUnit.SECONDS)).isTrue();
+            var card = org.mockito.ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
+            verify(messenger).sendAiStatusGetId(eq(OWNER), anyString(), card.capture());
+            callback(OWNER, card.getValue().getKeyboard().getFirst().getFirst().getCallbackData());
+            release.countDown();
+            verify(messenger, timeout(2000)).tryEditMessage(eq(OWNER), eq(136),
+                    org.mockito.ArgumentMatchers.contains("cancelled"),
+                    org.mockito.ArgumentMatchers.argThat(keyboard -> keyboard.getKeyboard().isEmpty()));
+            verify(messenger, never()).sendSensitive(OWNER, "Unexpected cancelled answer", null);
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = AiProviders.Error.class, names = {"AUTH", "QUOTA"})
+    void failedModelProbeDoesNotReplaceAnAlreadyVerifiedConnection(AiProviders.Error failure) {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var retained = vault.activeProfile(OWNER).orElseThrow().credential();
+        byte[] replacement = bytes(REPLACEMENT);
+        org.mockito.Mockito.doThrow(new AiProviders.Failure(failure)).when(adapter).probeRecap(
+                org.mockito.AdditionalMatchers.aryEq(replacement), eq(MODEL));
+        callback(OWNER, "ai:keys");
+        callback(OWNER, lastButton("ai:replace:"));
+        assertThat(flow.message(message(OWNER, REPLACEMENT))).isTrue();
+        awaitModels();
+        selectAndProbe(OWNER);
+        if (failure == AiProviders.Error.AUTH) {
+            verify(messenger, timeout(2000).times(2)).askSensitiveReply(eq(OWNER), anyString());
+        } else {
+            verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                    org.mockito.ArgumentMatchers.contains("quota"), any(InlineKeyboardMarkup.class));
+        }
+        assertThat(vault.activeProfile(OWNER).orElseThrow().credential().revision()).isEqualTo(retained.revision());
+    }
+
+
+    @Test
+    void cancelledRecapUpdatesItsCardEvenIfAnEarlierEditWasInFlight() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var provider = new CountDownLatch(1);
+        var releaseProvider = new CountDownLatch(1);
+        var blockedEdit = new CountDownLatch(1);
+        var releaseEdit = new CountDownLatch(1);
+        var editCalls = new AtomicInteger();
+        org.mockito.Mockito.doReturn(137).when(messenger).sendAiStatusGetId(eq(OWNER), anyString(), any());
+        when(messenger.tryEditMessage(eq(OWNER), eq(137), anyString(), any())).thenAnswer(call -> {
+            if (editCalls.incrementAndGet() == 1) {
+                blockedEdit.countDown();
+                assertThat(releaseEdit.await(4, TimeUnit.SECONDS)).isTrue();
+                return false; // A transient Telegram rejection must not suppress the final state.
+            }
+            return true;
+        });
+        when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT))).thenAnswer(call -> {
+            provider.countDown();
+            releaseProvider.await(4, TimeUnit.SECONDS);
+            return "No answer after cancel";
+        });
+        var executor = (java.util.concurrent.ThreadPoolExecutor)
+                org.springframework.test.util.ReflectionTestUtils.getField(flow, "requests");
+        var workersReady = new CountDownLatch(2);
+        var startRecap = new CountDownLatch(1);
+        Runnable occupy = () -> {
+            workersReady.countDown();
+            try {
+                startRecap.await(4, TimeUnit.SECONDS);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            }
+        };
+        executor.execute(occupy);
+        executor.execute(occupy);
+        try {
+            assertThat(workersReady.await(2, TimeUnit.SECONDS)).isTrue();
+            callback(OWNER, "ai:export:" + register(EXPORT));
+            callback(OWNER, lastButton("ai:summary:"));
+            startRecap.countDown();
+            assertThat(provider.await(2, TimeUnit.SECONDS)).isTrue();
+            assertThat(blockedEdit.await(2, TimeUnit.SECONDS)).isTrue();
+            var card = org.mockito.ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
+            verify(messenger).sendAiStatusGetId(eq(OWNER), anyString(), card.capture());
+            callback(OWNER, card.getValue().getKeyboard().getFirst().getFirst().getCallbackData());
+            releaseEdit.countDown();
+            releaseProvider.countDown();
+            verify(messenger, timeout(2000)).tryEditMessage(eq(OWNER), eq(137),
+                    org.mockito.ArgumentMatchers.contains("cancelled"),
+                    org.mockito.ArgumentMatchers.argThat(keyboard -> keyboard.getKeyboard().isEmpty()));
+            verify(messenger, never()).sendSensitive(OWNER, "No answer after cancel", null);
+        } finally {
+            startRecap.countDown();
+            releaseProvider.countDown();
+            releaseEdit.countDown();
+        }
+    }
+
 }

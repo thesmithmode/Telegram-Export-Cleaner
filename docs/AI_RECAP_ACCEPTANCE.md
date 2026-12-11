@@ -10,3 +10,9 @@ CI and an adapter smoke request do not prove that the deployed Telegram bot can 
 6. Confirm the former Mini App credential endpoints reject requests and the admin dashboard is still authorized normally. A rollback must not reopen credential submission on the edge.
 
 Record the deployed versions, test operation IDs, observed outcomes and any explicitly unverified case. Never record test keys, authentication headers, export contents or raw provider bodies.
+
+## OpenRouter quota and queue checks
+
+- Routine CI uses fixtures for OpenRouter. The `OpenRouter Live Smoke` workflow is manual-only; confirming `run_live` sends one synthetic request to `openrouter/free`, with no automatic retries or paid fallback. Do not count a missing-key or failed run as a pass.
+- During setup, the first model check can start immediately after the catalog has finished. Same-step rapid attempts, concurrent requests and provider capacity limits remain guarded. Free-tier accounts see the free router and eligible free model variants.
+- In a busy bot, verify the displayed position among waiting tasks. While the provider works, the same card shows actual stages, not an invented percentage or ETA. Cancellation, timeout and success stop progress updates.
