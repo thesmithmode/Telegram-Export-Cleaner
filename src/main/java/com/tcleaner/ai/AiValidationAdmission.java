@@ -17,6 +17,9 @@ public class AiValidationAdmission {
     private static final int GLOBAL_LIMIT = 8;
     private static final int PROVIDER_LIMIT = 4;
     private static final int LEASE_MILLIS = 120_000;
+    // Leave room for Redis round trips, local processing and cleanup after the last HTTP request.
+    private static final long OPENROUTER_CATALOG_LEASE_MILLIS =
+            OpenRouterAdapter.VALIDATION_BUDGET.plusSeconds(15).toMillis();
     private static final int USER_STATE_TTL_SECONDS = 86_400;
 
     private static final RedisScript<Long> ACQUIRE = new DefaultRedisScript<>("""
@@ -102,14 +105,15 @@ public class AiValidationAdmission {
     }
 
     public Decision acquire(long accountId, String providerId) {
-        return acquire(accountId, providerId, "last_start");
+        long leaseMillis = "openrouter".equals(providerId) ? OPENROUTER_CATALOG_LEASE_MILLIS : LEASE_MILLIS;
+        return acquire(accountId, providerId, "last_start", leaseMillis);
     }
 
     public Decision acquireProbe(long accountId, String providerId) {
-        return acquire(accountId, providerId, "last_probe_start");
+        return acquire(accountId, providerId, "last_probe_start", LEASE_MILLIS);
     }
 
-    private Decision acquire(long accountId, String providerId, String startField) {
+    private Decision acquire(long accountId, String providerId, String startField, long leaseMillis) {
         if (accountId <= 0 || providerId == null || !providerId.matches("[a-z0-9_-]{1,40}")) {
             return new Decision(Status.UNAVAILABLE, null);
         }
@@ -119,7 +123,7 @@ public class AiValidationAdmission {
             Long result = redis.execute(ACQUIRE,
                     List.of(USER_PREFIX + accountId, GLOBAL_KEY, providerKey),
                     leaseId, Integer.toString(GLOBAL_LIMIT), Integer.toString(PROVIDER_LIMIT),
-                    Integer.toString(LEASE_MILLIS), Integer.toString(USER_STATE_TTL_SECONDS), providerId, startField);
+                    Long.toString(leaseMillis), Integer.toString(USER_STATE_TTL_SECONDS), providerId, startField);
             if (result == null) {
                 return new Decision(Status.UNAVAILABLE, null);
             }

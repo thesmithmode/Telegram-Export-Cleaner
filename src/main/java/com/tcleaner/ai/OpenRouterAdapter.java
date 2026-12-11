@@ -20,7 +20,10 @@ final class OpenRouterAdapter implements AiProviders.Adapter {
     private static final int CATALOG_PAGE_SIZE = 200;
     private static final String TEXT_MODELS_QUERY = "?limit=%d&offset=%d&output_modalities=text";
     private static final int MAX_PAGES = 100;
+    static final Duration READ_TIMEOUT = Duration.ofSeconds(12);
     private static final Duration CATALOG_BUDGET = Duration.ofSeconds(120);
+    // Account metadata is fetched before the pagination clock starts.
+    static final Duration VALIDATION_BUDGET = READ_TIMEOUT.plus(CATALOG_BUDGET);
     // Free Router can select models with differing context limits (up to 200k); cap our planner's budget.
     private static final AiProviders.Model FREE_ROUTER = new AiProviders.Model("openrouter/free", 24_576,
             BigDecimal.ZERO, BigDecimal.ZERO);
@@ -77,24 +80,23 @@ final class OpenRouterAdapter implements AiProviders.Adapter {
             if (Thread.currentThread().isInterrupted()) {
                 throw new AiProviders.Failure(AiProviders.Error.NETWORK, "catalog_interrupted");
             }
-            long remaining = deadline - nanoTime.getAsLong();
-            if (remaining <= 0) {
-                throw new AiProviders.Failure(AiProviders.Error.TIMEOUT, "catalog_deadline");
-            }
+            long remaining = remainingNanos(deadline);
             int offset = page * CATALOG_PAGE_SIZE;
             JsonNode catalog;
             try {
                 catalog = call(secret, "/models/user" + TEXT_MODELS_QUERY.formatted(CATALOG_PAGE_SIZE, offset), null,
-                        Duration.ofNanos(Math.min(remaining, Duration.ofSeconds(12).toNanos())));
+                        Duration.ofNanos(Math.min(remaining, READ_TIMEOUT.toNanos())));
             } catch (AiProviders.Failure ex) {
                 if (ex.error() == AiProviders.Error.CATALOG_FORBIDDEN) {
                     return new AiProviders.CatalogResult(List.of(), AiProviders.CatalogState.FORBIDDEN);
                 }
+                // A shortened final request can time out before returning a page.
+                if (ex.error() == AiProviders.Error.TIMEOUT && ex.providerStatus() == null) {
+                    remainingNanos(deadline);
+                }
                 throw ex;
             }
-            if (deadline - nanoTime.getAsLong() <= 0) {
-                throw new AiProviders.Failure(AiProviders.Error.TIMEOUT, "catalog_deadline");
-            }
+            remainingNanos(deadline);
             JsonNode entries = catalog.path("data");
             if (!entries.isArray()) {
                 throw new AiProviders.Failure(AiProviders.Error.RESPONSE);
@@ -117,10 +119,19 @@ final class OpenRouterAdapter implements AiProviders.Adapter {
                 var result = new ArrayList<AiProviders.Model>(models.values());
                 result.sort(Comparator.comparingInt(OpenRouterAdapter::priceCategory)
                         .thenComparing(AiProviders.Model::id));
+                remainingNanos(deadline);
                 return new AiProviders.CatalogResult(result, AiProviders.CatalogState.AVAILABLE);
             }
         }
         throw new AiProviders.Failure(AiProviders.Error.RESPONSE, "catalog_page_limit");
+    }
+
+    private long remainingNanos(long deadline) {
+        long remaining = deadline - nanoTime.getAsLong();
+        if (remaining <= 0) {
+            throw new AiProviders.Failure(AiProviders.Error.TIMEOUT, "catalog_deadline");
+        }
+        return remaining;
     }
 
     private AiProviders.Model eligibleTextModel(JsonNode entry) {
@@ -258,7 +269,7 @@ final class OpenRouterAdapter implements AiProviders.Adapter {
     }
 
     private JsonNode call(byte[] secret, String route, Object body) {
-        return call(secret, route, body, Duration.ofSeconds(body == null ? 12 : 60));
+        return call(secret, route, body, body == null ? READ_TIMEOUT : Duration.ofSeconds(60));
     }
 
     private JsonNode call(byte[] secret, String route, Object body, Duration timeout) {
