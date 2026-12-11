@@ -50,6 +50,12 @@ jobs:
       - name: Require Redis integration tests to pass
         run: python3 ops/check-java-redis-tests.py
 
+      - name: Summarize Java coverage even when regression tests fail
+        if: always() && hashFiles('target/jacoco.exec') != ''
+        run: |
+          if [ ! -f target/site/jacoco/jacoco.xml ]; then mvn -q jacoco:report; fi
+          python3 ops/report-java-coverage.py
+
       - name: Upload JaCoCo report
         if: always()
         uses: actions/upload-artifact@v4
