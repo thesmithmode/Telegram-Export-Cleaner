@@ -22,11 +22,14 @@ public class BotKeyboards {
 
     static final String SETTINGS_LINKS_ENABLE = "settings:links:on";
     static final String SETTINGS_LINKS_DISABLE = "settings:links:off";
+    static final String NEW_EXPORT = "export:new";
+    static final String KEEP_FROM = "keep_from";
+    static final String CANCEL_REMINDER = "cancel_reminder:";
     static final String SETTINGS_BACK = "settings:back";
 
     static boolean isRangeAction(String action) {
         return switch (action) {
-            case ExportBot.CB_EXPORT_ALL, ExportBot.CB_DATE_RANGE, ExportBot.CB_FROM_START, ExportBot.CB_TO_TODAY,
+            case KEEP_FROM, ExportBot.CB_EXPORT_ALL, ExportBot.CB_DATE_RANGE, ExportBot.CB_FROM_START, ExportBot.CB_TO_TODAY,
                     ExportBot.CB_LAST_24H, ExportBot.CB_LAST_3D, ExportBot.CB_LAST_7D, ExportBot.CB_LAST_30D,
                     ExportBot.CB_BACK_TO_MAIN, ExportBot.CB_BACK_TO_DATE_CHOICE, ExportBot.CB_BACK_TO_FROM_DATE -> true;
             default -> false;
@@ -36,7 +39,7 @@ public class BotKeyboards {
     InlineKeyboardMarkup rangeKeyboard(BotLanguage lang, UserSession session) {
         var keyboard = switch (session.getState()) {
             case AWAITING_DATE_CHOICE -> dateChoiceKeyboard(lang);
-            case AWAITING_FROM_DATE -> fromDateKeyboard(lang);
+            case AWAITING_FROM_DATE -> fromDateKeyboard(lang, session.getFromDate());
             case AWAITING_TO_DATE -> toDateKeyboard(lang);
             case IDLE -> throw new IllegalStateException("No active export prompt");
         };
@@ -77,16 +80,28 @@ public class BotKeyboards {
     }
 
     public InlineKeyboardMarkup fromDateKeyboard(BotLanguage lang) {
-        return InlineKeyboardMarkup.builder()
-                .keyboardRow(new InlineKeyboardRow(button(lang, "bot.button.from_start", ExportBot.CB_FROM_START)))
-                .keyboardRow(new InlineKeyboardRow(button(lang, "bot.button.back", ExportBot.CB_BACK_TO_DATE_CHOICE)))
+        return fromDateKeyboard(lang, null);
+    }
+
+    private InlineKeyboardMarkup fromDateKeyboard(BotLanguage lang, String previous) {
+        var markup = InlineKeyboardMarkup.builder();
+        if (previous != null) {
+            var date = java.time.LocalDateTime.parse(previous).toLocalDate();
+            markup.keyboardRow(new InlineKeyboardRow(InlineKeyboardButton.builder()
+                    .text(i18n.msg(lang, "bot.date.from", date.format(BotInputParser.dateFormat())))
+                    .callbackData(KEEP_FROM).build()));
+        }
+        return markup.keyboardRow(new InlineKeyboardRow(button(lang, "bot.button.from_start", ExportBot.CB_FROM_START)))
+                .keyboardRow(new InlineKeyboardRow(button(lang, "bot.button.back", ExportBot.CB_BACK_TO_DATE_CHOICE),
+                        button(lang, "bot.button.main_menu", ExportBot.CB_BACK_TO_MAIN)))
                 .build();
     }
 
     public InlineKeyboardMarkup toDateKeyboard(BotLanguage lang) {
         return InlineKeyboardMarkup.builder()
                 .keyboardRow(new InlineKeyboardRow(button(lang, "bot.button.to_today", ExportBot.CB_TO_TODAY)))
-                .keyboardRow(new InlineKeyboardRow(button(lang, "bot.button.back", ExportBot.CB_BACK_TO_FROM_DATE)))
+                .keyboardRow(new InlineKeyboardRow(button(lang, "bot.button.back", ExportBot.CB_BACK_TO_FROM_DATE),
+                        button(lang, "bot.button.main_menu", ExportBot.CB_BACK_TO_MAIN)))
                 .build();
     }
 
@@ -105,8 +120,19 @@ public class BotKeyboards {
                 button(lang, "bot.button.back", SETTINGS_BACK))).build();
     }
 
+    InlineKeyboardMarkup targetKeyboard(BotLanguage lang, UserSession session) {
+        return InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
+                button(lang, "bot.button.back", session.bind(ExportBot.CB_BACK_TO_MAIN)))).build();
+    }
+
+    InlineKeyboardMarkup activeExportKeyboard(BotLanguage lang, String taskId) {
+        return InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
+                button(lang, "bot.button.cancel_export", CANCEL_REMINDER + taskId))).build();
+    }
+
     public InlineKeyboardMarkup mainMenuKeyboard(BotLanguage lang) {
         return InlineKeyboardMarkup.builder()
+                .keyboardRow(new InlineKeyboardRow(button(lang, "bot.button.new_export", NEW_EXPORT)))
                 .keyboardRow(new InlineKeyboardRow(button(lang, "bot.subui.open", BotSubscriptionCommands.OPEN)))
                 .keyboardRow(new InlineKeyboardRow(
                         button(lang, "bot.settings.title", ExportBot.CB_SETTINGS_OPEN)))
@@ -129,6 +155,10 @@ public class BotKeyboards {
 
     /** Клавиатура выбора языка — 2 кнопки в ряд. Callback {@code lang:<code>}. */
     public InlineKeyboardMarkup languageChoiceKeyboard() {
+        return languageChoiceKeyboard(null);
+    }
+
+    InlineKeyboardMarkup languageChoiceKeyboard(BotLanguage returnLanguage) {
         InlineKeyboardMarkup.InlineKeyboardMarkupBuilder markup = InlineKeyboardMarkup.builder();
         List<InlineKeyboardButton> row = new ArrayList<>(2);
         for (BotLanguage lang : BotLanguage.allActive()) {
@@ -143,6 +173,9 @@ public class BotKeyboards {
         }
         if (!row.isEmpty()) {
             markup.keyboardRow(new InlineKeyboardRow(row));
+        }
+        if (returnLanguage != null) {
+            markup.keyboardRow(new InlineKeyboardRow(button(returnLanguage, "bot.button.back", ExportBot.CB_SETTINGS_OPEN)));
         }
         return markup.build();
     }
