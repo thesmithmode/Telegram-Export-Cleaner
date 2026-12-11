@@ -31,28 +31,28 @@ class QueueDisplayBuilderTest {
     class BuildQueueText {
 
         @Test
-        @DisplayName("fromCache=true — рендерит cached-сообщение независимо от очереди")
+        @DisplayName("express — рендерит cached-сообщение независимо от очереди")
         void cached() {
-            String result = builder.build(BotLanguage.RU, true, 5, true);
+            String result = builder.build(BotLanguage.RU, ExportJobProducer.EXPRESS_POSITION);
             assertThat(result).isNotBlank();
             // Контракт: cached-сообщение не содержит числовых позиций
             assertThat(result).doesNotContain("позиц");
             // A cache hint is chat-wide, and may refer to a different topic or date.
             assertThat(result).doesNotContain("результат будет быстро");
-            assertThat(builder.build(BotLanguage.EN, true, 5, true)).doesNotContain("result will be fast");
+            assertThat(builder.build(BotLanguage.EN, ExportJobProducer.EXPRESS_POSITION)).doesNotContain("result will be fast");
         }
 
         @Test
-        @DisplayName("pending=1, hasActive=false — текущая jobs одна, стартуем")
+        @DisplayName("Позиция 1 — текущая задача одна, стартуем")
         void startingWhenAlone() {
-            String result = builder.build(BotLanguage.RU, false, 1, false);
+            String result = builder.build(BotLanguage.RU, 1);
             assertThat(result).isNotBlank();
         }
 
         @Test
-        @DisplayName("pending=3, hasActive=true — впереди 3 (2 in queue + 1 active), сам 4-й")
+        @DisplayName("Позиция 4 — впереди 3 задачи")
         void positionCalculation() {
-            String result = builder.build(BotLanguage.RU, false, 3, true);
+            String result = builder.build(BotLanguage.RU, 4);
             // i18n позиция формата "{0}-я / впереди {1}" — проверяем что числа в строке
             assertThat(result).contains("4").contains("3");
         }

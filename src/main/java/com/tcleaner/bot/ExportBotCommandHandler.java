@@ -185,8 +185,7 @@ public class ExportBotCommandHandler {
 
         String queueInfo = "";
         try {
-            queueInfo = queueDisplayBuilder.build(lang, jobProducer.isLikelyCached(targetIdentifier),
-                    jobProducer.getUserQueueLength(), jobProducer.hasActiveProcessingJob());
+            queueInfo = queueDisplayBuilder.build(lang, jobProducer.getUserQueuePosition(taskId));
         } catch (org.springframework.dao.DataAccessException ex) {
             // The reservation is already committed. Queue position is optional.
             log.warn("Queue position unavailable for accepted task {}", taskId, ex);

@@ -165,6 +165,25 @@ class AiVaultTest {
     }
 
     @Test
+    void deliveryCheckpointsAreEncryptedAndCannotOverwriteNewerAnswers() {
+        var export = vault.register(42, FIXTURE);
+        var credential = new AiVault.Credential("openai", "revision", true);
+        var model = new AiProviders.Model("fixture", 1024, null, null);
+        String old = vault.rememberRecap(42, export, credential, "question", true, model, "first private tail");
+        assertThat(vault.advanceDelivery(41, old, "foreign")).isFalse();
+        assertThat(vault.advanceDelivery(42, old, "private tail")).isTrue();
+        assertThat(vault.unsentAnswer(42, old)).contains("private tail");
+        byte[] ciphertext = db.queryForObject("SELECT unsent FROM ai_recap_recovery WHERE id = ?", byte[].class, old);
+        assertThat(new String(ciphertext, StandardCharsets.ISO_8859_1)).doesNotContain("private tail");
+        String next = vault.rememberRecap(42, export, credential, "next", true, model, "new answer");
+        assertThat(vault.advanceDelivery(42, old, "late")).isFalse();
+        assertThat(vault.advanceDelivery(42, old, null)).isFalse();
+        assertThat(vault.unsentAnswer(42, next)).contains("new answer");
+        assertThat(vault.advanceDelivery(42, next, null)).isTrue();
+        assertThat(vault.recovery(42, next)).isEmpty();
+    }
+
+    @Test
     void pendingAnswerAndShorterQuestionAreScopedEncryptedRotatableAndExpiring() {
         var export = vault.register(42, FIXTURE);
         var credential = new AiVault.Credential("openai", "revision", true);

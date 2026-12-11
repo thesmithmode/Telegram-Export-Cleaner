@@ -522,6 +522,23 @@ public class AiVault {
                 owner, id, Instant.now().getEpochSecond()).stream().findFirst();
     }
 
+    /** A late acknowledgement must never overwrite a newer recovery for the same export. */
+    public boolean advanceDelivery(long owner, String id, String remaining) {
+        if (remaining == null) {
+            return db.update("DELETE FROM ai_recap_recovery WHERE owner = ? AND id = ? AND unsent IS NOT NULL",
+                    owner, id) == 1;
+        }
+        byte[] plain = remaining.getBytes(StandardCharsets.UTF_8);
+        try {
+            return db.update("""
+                    UPDATE ai_recap_recovery SET unsent = ?
+                    WHERE owner = ? AND id = ? AND unsent IS NOT NULL AND expires_at > ?
+                    """, seal(plain, "delivery:" + owner + ":" + id), owner, id, Instant.now().getEpochSecond()) == 1;
+        } finally {
+            Arrays.fill(plain, (byte) 0);
+        }
+    }
+
     private String decryptText(byte[] ciphertext, String binding) {
         byte[] plain = open(ciphertext, binding);
         try {
