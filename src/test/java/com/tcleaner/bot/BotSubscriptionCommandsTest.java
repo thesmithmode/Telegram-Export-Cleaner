@@ -33,7 +33,8 @@ class BotSubscriptionCommandsTest {
         when(users.resolveLanguage(42L)).thenReturn(com.tcleaner.core.BotLanguage.RU);
         when(messenger.sendWithKeyboardGetId(eq(42L), anyString(), any())).thenReturn(200);
         when(messenger.askSensitiveReply(eq(42L), anyString())).thenReturn(0);
-        when(messenger.getChatInfo("@sample_channel")).thenReturn(publicChat());
+        var sample = publicChat();
+        when(messenger.getChatInfo("@sample_channel")).thenReturn(sample);
         when(chats.upsert(eq("sample_channel"), eq("@sample_channel"), isNull(), eq("Sample"), any()))
                 .thenReturn(Chat.builder().id(71L).build());
 

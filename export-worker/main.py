@@ -343,8 +343,17 @@ class ExportWorker:
         task interrupts the awaited RPC; the bounded wait below never waits on
         a request that does not cooperate with asyncio cancellation.
         """
-        self._mark_job_progress(job.task_id, "count")
-        await self.heartbeat(job.task_id, stage="count")
+        try:
+            self._mark_job_progress(job.task_id, "count")
+            await self.heartbeat(job.task_id, stage="count")
+        except BaseException:
+            # Callers construct the count coroutine before this first suspension.
+            # Do not start a Telegram request if admission was interrupted.
+            if asyncio.iscoroutine(count_request):
+                count_request.close()
+            elif asyncio.isfuture(count_request):
+                count_request.cancel()
+            raise
         request_task = asyncio.ensure_future(count_request)
         last_lease_renewal = time.monotonic()
         try:

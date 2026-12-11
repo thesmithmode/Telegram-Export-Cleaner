@@ -283,4 +283,20 @@ class ManualExportNavigationTest {
             assertThat(new ChatEligibilityService().check(invalid).eligible()).isFalse();
         }
     }
+
+    @ParameterizedTest
+    @EnumSource(BotLanguage.class)
+    void firstLaunchExplainsTheResultAndLetsUsersStartWithoutTypingACommand(BotLanguage lang) {
+        language = lang;
+        when(users.getLanguage(OWNER)).thenReturn(Optional.empty());
+        enter("/start");
+        var languages = screen.getKeyboard().stream().flatMap(List::stream).toList();
+        assertThat(languages).hasSize(BotLanguage.allActive().size());
+        press(languages.stream().filter(button -> button.getText().equals(lang.getDisplayName()))
+                .findFirst().orElseThrow().getCallbackData());
+        verify(users).setLanguage(OWNER, lang.getCode());
+        assertThat(text).contains("TXT", "@rlod_tg", "t.me/rlod_tg/123");
+        click("bot.button.new_export");
+        assertThat(text).isEqualTo(i18n.msg(lang, "bot.prompt.target"));
+    }
 }
