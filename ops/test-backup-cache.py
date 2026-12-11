@@ -110,6 +110,26 @@ exec /usr/bin/rm "$@"
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assert_previous_only()
 
+    def test_cannot_inherit_the_deploy_lock_as_a_backup_lock(self):
+        # The production SSH shell already holds fd 9 on .production-deploy.lock.
+        result = subprocess.run(
+            ["bash", "-c", 'exec 9>.production-deploy.lock; exec bash "$1"', "test", str(SCRIPT)],
+            cwd=self.root, timeout=20, text=True, capture_output=True,
+            env=os.environ | {
+                "TELEGRAM_CLEANER_BASE": str(self.base),
+                "BACKUP_LOCKFILE": str(self.root / "missing/lock"),
+                "BACKUP_KEEP": "1",
+            },
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assert_previous_only()
+
+    def test_failed_publication_cleans_up_temporary_archives(self):
+        self.install("mv", "exit 1\n")
+        result = self.backup()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assert_previous_only()
+
     def test_missing_database_is_allowed_on_first_install(self):
         self.cache.unlink()
         result = self.backup()

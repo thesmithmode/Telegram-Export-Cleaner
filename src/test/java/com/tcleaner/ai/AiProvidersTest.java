@@ -20,6 +20,82 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class AiProvidersTest {
     private static final String FAKE = "fake_credential_123456789012345678";
 
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"anthropic", "openrouter"})
+    void interruptionDuringGenerationPreservesInterruptAndDoesNotRetry(String provider) {
+        var requests = new AtomicInteger();
+        var adapter = new AiProviders(new ObjectMapper(), request -> {
+            requests.incrementAndGet();
+            throw new InterruptedException(FAKE);
+        }, "", "").get(provider);
+        try {
+            assertThatThrownBy(() -> adapter.probeRecap(bytes(FAKE), adapter.models().getFirst()))
+                    .isInstanceOfSatisfying(AiProviders.Failure.class, failure -> {
+                        assertThat(failure.error()).isEqualTo(AiProviders.Error.NETWORK);
+                        assertThat(failure).hasNoCause().hasMessageNotContaining(FAKE);
+                    });
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+            assertThat(requests).hasValue(1);
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    void distinguishesProviderDeadlineFromBadResponseAndPreservesNoRequestDetails() {
+        var adapter = new AiProviders(new ObjectMapper(), request -> {
+            throw new java.net.http.HttpTimeoutException(FAKE);
+        }, "", "").get("openai");
+        assertThatThrownBy(() -> adapter.verify(bytes(FAKE)))
+                .isInstanceOfSatisfying(AiProviders.Failure.class, failure -> {
+                    assertThat(failure.error()).isEqualTo(AiProviders.Error.TIMEOUT);
+                    assertThat(failure).hasNoCause().hasMessageNotContaining(FAKE);
+                });
+        assertGenerationError(529, "", AiProviders.Error.OVERLOAD);
+        assertGenerationError(400, "bad gateway", AiProviders.Error.RESPONSE);
+    }
+
+    @Test
+    void invalidBundledCatalogStopsStartupBeforeAnyRequest() throws Exception {
+        var parser = org.mockito.Mockito.mock(ObjectMapper.class);
+        var mapper = new ObjectMapper();
+        org.mockito.Mockito.when(parser.readTree(org.mockito.ArgumentMatchers.any(java.io.InputStream.class)))
+                .thenReturn(mapper.readTree("{}"), mapper.readTree("""
+                        {"openai":[{"id":"invalid/model"}]}
+                        """))
+                .thenThrow(new java.io.IOException("bad resource"));
+        for (String message : List.of("Empty bundled AI model list", "Invalid bundled AI model ID",
+                "Cannot read the bundled AI model catalog")) {
+            assertThatThrownBy(() -> new AiProviders(parser, request -> {
+                throw new AssertionError("Unexpected transport");
+            }, "", "")).isInstanceOf(IllegalStateException.class).hasMessage(message);
+        }
+    }
+
+    @Test
+    void serializationFailureNeverSendsChatOrLeaksTheInput() throws Exception {
+        var mapper = org.mockito.Mockito.spy(new ObjectMapper());
+        var providers = new AiProviders(mapper, request -> {
+            throw new AssertionError("Transport must not see an invalid request");
+        }, "", "");
+        org.mockito.Mockito.doThrow(new com.fasterxml.jackson.core.JsonProcessingException(FAKE) {})
+                .when(mapper).writeValueAsString(org.mockito.ArgumentMatchers.any());
+        for (String id : List.of("openai", "openrouter")) {
+            var adapter = providers.get(id);
+            assertThatThrownBy(() -> adapter.generateRecap(bytes(FAKE), adapter.models().getFirst(), "ask", FAKE))
+                    .isInstanceOf(AiProviders.Failure.class).hasMessage("RESPONSE").hasNoCause();
+        }
+    }
+
+    @Test
+    void successfulMiniMaxBusinessCodeAndFinalStopReasonAllowOnlyVisibleText() {
+        var adapter = new AiProviders(new ObjectMapper(), request -> reply(200, """
+                {"base_resp":{"status_code":0},"stop_reason":"end_turn",
+                 "content":[{"type":"thinking","thinking":"private"},{"type":"text","text":"done"}]}
+                """), "", "").get("minimax");
+        assertThat(adapter.generateRecap(bytes(FAKE), adapter.models().getFirst(), "ask", "data")).isEqualTo("done");
+    }
+
     @Test
     void geminiPagesAreEncodedAndGenerationRequiresACompleteCandidate() {
         var calls = new AtomicInteger();
