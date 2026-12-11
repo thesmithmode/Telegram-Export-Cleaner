@@ -1,0 +1,146 @@
+"""Offline recovery tests. Run with python3 ops/test-backup-cache.py."""
+import gzip
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+
+
+SCRIPT = Path(__file__).with_name("backup-cache.sh").resolve()
+
+
+class BackupCacheTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.base = self.root / "fixture data"
+        self.cache = self.base / "cache/messages.db"
+        self.cache.parent.mkdir(parents=True)
+        self.backups = self.base / "backups"
+        self.backups.mkdir()
+        self.previous = self.backups / "messages-old.db.gz"
+        self.previous.write_bytes(gzip.compress(b"previous snapshot"))
+        os.utime(self.previous, (100, 100))
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.seed(self.cache, "cached")
+
+    @staticmethod
+    def seed(path, value):
+        db = sqlite3.connect(path)
+        try:
+            db.execute("CREATE TABLE fixture(value TEXT)")
+            db.execute("INSERT INTO fixture VALUES (?)", (value,))
+            db.commit()
+        finally:
+            db.close()
+
+    def install(self, command, script):
+        executable = self.bin / command
+        executable.write_text("#!/bin/bash\nset -eu\n" + script)
+        executable.chmod(0o700)
+
+    def backup(self, keep="1"):
+        return subprocess.run(
+            ["bash", str(SCRIPT)], cwd=self.root, timeout=20, text=True, capture_output=True,
+            env=os.environ | {
+                "PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
+                "TELEGRAM_CLEANER_BASE": str(self.base),
+                "BACKUP_LOCKFILE": str(self.root / "lock"),
+                "BACKUP_KEEP": keep,
+                "PREVIOUS": str(self.previous),
+            },
+        )
+
+    def assert_previous_only(self):
+        self.assertEqual(list(self.backups.iterdir()), [self.previous])
+        self.assertEqual(gzip.decompress(self.previous.read_bytes()), b"previous snapshot")
+
+    def test_invalid_retention_cannot_remove_the_last_checkpoint(self):
+        for keep in ["0", "-1", "1-1", "abc", "18446744073709551616"]:
+            with self.subTest(keep=keep):
+                result = self.backup(keep)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assert_previous_only()
+
+    def test_successful_compressor_exit_does_not_prove_archive_integrity(self):
+        for wrong_payload in [False, True]:
+            with self.subTest(wrong_payload=wrong_payload):
+                # Simulate both a broken stream and a valid gzip of unrelated data.
+                produce = "printf wrong" + (" | /usr/bin/gzip -c" if wrong_payload else "")
+                self.install("gzip", f"""
+case "$1" in
+    -f) {produce} > "$2.gz" ;;
+    -c) {produce} ;;
+    *) exec /usr/bin/gzip "$@" ;;
+esac
+""")
+                result = self.backup()
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assert_previous_only()
+
+    def test_rotation_failure_is_reported_with_both_archives_intact(self):
+        self.install("rm", """
+for file in "$@"; do
+    if [[ "$file" == "$PREVIOUS" ]]; then exit 1; fi
+done
+exec /usr/bin/rm "$@"
+""")
+        result = self.backup()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(self.previous, list(self.backups.iterdir()))
+        self.assertEqual(len(list(self.backups.glob("messages-*.db.gz"))), 2)
+        self.assertNotIn("rotated out:", result.stdout)
+
+    def test_failed_inventory_never_rotates_a_partial_list(self):
+        self.install("find", '/usr/bin/find "$@"\nexit 1\n')
+        result = self.backup()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertTrue(self.previous.is_file())
+
+    def test_empty_or_corrupt_source_does_not_replace_a_checkpoint(self):
+        for content in [b"", b"not a database"]:
+            with self.subTest(content=content):
+                self.cache.write_bytes(content)
+                result = self.backup()
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assert_previous_only()
+
+    def test_missing_database_is_allowed_on_first_install(self):
+        self.cache.unlink()
+        result = self.backup()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_previous_only()
+
+    def test_snapshots_are_restorable_and_rotation_is_per_database(self):
+        dashboard = self.base / "dashboard/dashboard.db"
+        dashboard.parent.mkdir()
+        self.seed(dashboard, "dashboard")
+        for _ in range(2):
+            result = self.backup("2")
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.backups.stat().st_mode & 0o777, 0o700)
+        self.assertFalse(self.previous.exists())
+        self.assertEqual(len(list(self.backups.iterdir())), 4)
+        for name, value in [("messages", "cached"), ("dashboard", "dashboard")]:
+            files = list(self.backups.glob(name + "-*.db.gz"))
+            self.assertEqual(len(files), 2)
+            for archive in files:
+                self.assertEqual(archive.stat().st_mode & 0o777, 0o600)
+                restored = self.root / archive.stem
+                with gzip.open(archive, "rb") as source, restored.open("wb") as target:
+                    shutil.copyfileobj(source, target)
+                db = sqlite3.connect(restored)
+                try:
+                    self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+                    self.assertEqual(db.execute("SELECT value FROM fixture").fetchone(), (value,))
+                finally:
+                    db.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
