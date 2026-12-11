@@ -2746,18 +2746,46 @@ async def test_quick_export_caption_is_forwarded(monkeypatch, from_date, to_date
 
 
 @pytest.mark.asyncio
-async def test_invalid_receipt_body_does_not_turn_confirmed_upload_into_failure():
+@pytest.mark.parametrize("body", [
+    b"{}", b'{"ok":', b'{"ok":false,"result":{"message_id":111}}',
+    b'{"ok":true,"result":{"message_id":0}}', b'{"ok":true,"result":{"message_id":true}}',
+])
+async def test_invalid_bot_api_receipt_neither_confirms_nor_replays_document(body):
     import io
     import httpx
 
     client = JavaBotClient()
     client.delivery_receipt = AsyncMock()
     ids = [99]
+    post = AsyncMock(return_value=httpx.Response(200, content=body))
     try:
-        with patch.object(client._http_client, "post", AsyncMock(return_value=httpx.Response(200, json={}))):
-            assert await client._send_single_file(42, "job", io.BytesIO(b"x"), "out.txt", "done", ids)
+        with patch.object(client._http_client, "post", post):
+            confirmed = await client._send_single_file(42, "job", io.BytesIO(b"x"), "out.txt", "done", ids)
+        post.assert_awaited_once()
+        assert not confirmed
         assert not ids
         client.delivery_receipt.assert_not_awaited()
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["subscription", "empty", "failure"])
+async def test_invalid_bot_api_notice_receipt_is_not_accepted_or_replayed(kind):
+    import httpx
+
+    client = JavaBotClient()
+    post = AsyncMock(return_value=httpx.Response(200, json={"ok": False}))
+    try:
+        with patch.object(client._http_client, "post", post):
+            if kind == "subscription":
+                confirmed = await client.notify_subscription_empty(42, "@channel", None, None)
+            elif kind == "empty":
+                confirmed = await client.notify_empty_export(42, "job", None, None)
+            else:
+                confirmed = await client.notify_user_failure(42, "job", "not available")
+        post.assert_awaited_once()
+        assert not confirmed
     finally:
         await client.aclose()
 
@@ -3160,3 +3188,25 @@ async def test_delivery_barrier_can_cancel_after_preparation_before_telegram(rou
     payload._before_delivery.assert_awaited_once()
     client._deliver_export.assert_not_awaited()
     client.notify_empty_export.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["empty", "converted", "direct"])
+async def test_missing_bot_token_cannot_confirm_a_telegram_delivery(tmp_path, route):
+    client, settings_patch = _make_client(TELEGRAM_BOT_TOKEN=None)
+    payload = SendResponsePayload(task_id="without_token", status="completed", user_chat_id=123,
+                                  actual_count=0 if route == "empty" else 1, messages=[])
+    output = tmp_path / "converted.txt"
+    output.write_text("synthetic data")
+    client._stream_to_temp_json = AsyncMock(return_value=str(tmp_path / "staging.json"))
+    client._upload_file_to_java = AsyncMock(return_value=str(output))
+    client._stream_messages_to_cleaned_text = AsyncMock(return_value=str(output))
+    try:
+        if route == "direct":
+            delivered, _ = await client.send_cached_response_direct(payload)
+        else:
+            delivered = await client.send_response(payload)
+        assert not delivered
+        client._http_client.post.assert_not_awaited()
+    finally:
+        settings_patch.stop()

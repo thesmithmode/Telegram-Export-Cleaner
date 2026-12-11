@@ -8,6 +8,7 @@ import pytest
 from redis.exceptions import ConnectionError as RedisConnectionError
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
+from config import settings
 from delivery_journal import DeliveryJournal
 from main import ExportWorker
 from java_client import ProgressTracker
@@ -1834,6 +1835,46 @@ class TestThreePathCaching:
         assert [m.id async for m in worker.message_cache.iter_messages(job.chat_id, 1, 4)] == expected
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("outcome", ["fresh", "empty", "error", "cancelled"])
+    async def test_subscription_exact_window_reconciles_only_its_completed_scope(self, worker_with_cache, outcome):
+        worker = worker_with_cache
+        worker._create_tracker = AsyncMock(return_value=None)
+        worker.telegram_client.get_messages_count.return_value = 1
+        job = ExportRequest(task_id="subscription_refresh", user_id=1, user_chat_id=1, chat_id=555002,
+                            source="subscription", subscription_id=7, topic_id=81, keywords="fresh",
+                            from_date="2025-01-02T10:00:00", to_date="2025-01-03T10:00:00")
+        rows = [ExportedMessage(id=i, date="2025-01-02T" + clock, text="old")
+                for i, clock in enumerate(("09:59:59", "10:00:00", "10:01:00", "10:02:00"), 1)]
+        rows.append(ExportedMessage(id=5, date="2025-01-03T10:00:01", text="later"))
+        cache = worker.message_cache
+        for topic in (81, 82):
+            await cache.store_messages(job.chat_id, rows, topic_id=topic)
+
+        async def history(**kwargs):
+            assert kwargs["topic_id"] == 81 and kwargs["require_complete"]
+            if outcome != "empty":
+                yield rows[3].model_copy(update={"text": "fresh"})
+                yield rows[2]  # Keywords apply to output, not cache reconciliation.
+            if outcome == "error":
+                raise OSError("history interrupted")
+            if outcome == "cancelled":
+                raise ExportCancelled()
+
+        worker.telegram_client.get_chat_history = history
+        if outcome in ("cancelled", "error"):
+            with pytest.raises(ExportCancelled if outcome == "cancelled" else OSError):
+                await worker._run_cache_aware_export(job, None)
+            expected = [1, 2, 3, 4, 5]
+        else:
+            count, result = await worker._run_cache_aware_export(job, None)
+            actual = [(m.id, m.text) async for m in result]
+            assert actual == ([(3, "old"), (4, "fresh")] if outcome == "fresh" else [])
+            assert count == len(actual)
+            expected = [1, 3, 4, 5] if outcome == "fresh" else [1, 5]
+        assert [m.id async for m in cache.iter_messages(job.chat_id, 1, 5, topic_id=81)] == expected
+        assert [m.id async for m in cache.iter_messages(job.chat_id, 1, 5, topic_id=82)] == [1, 2, 3, 4, 5]
+
+    @pytest.mark.asyncio
     async def test_date_partial_miss_fetches_only_missing_gap(self, worker_with_cache):
         worker = worker_with_cache
         CHAT_ID = 555002
@@ -3416,6 +3457,56 @@ async def test_completed_stream_wrong_type_does_not_commit_marker_or_drop_stagin
         await redis.delete(settings.STATS_STREAM_KEY)
         assert await finalize()
         assert await finalize()
+        assert await redis.xlen(settings.STATS_STREAM_KEY) == 1
+    finally:
+        await redis.aclose()
+
+
+@pytest.mark.asyncio
+async def test_watchdog_after_completed_commit_does_not_replace_success_with_timeout(tmp_path, monkeypatch):
+    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
+    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+    job = ExportRequest(task_id="completed-before-timeout", user_id=41, user_chat_id=41, chat_id=100)
+    worker = ExportWorker()
+    worker.control_redis = redis
+    worker.queue_consumer = QueueConsumer()
+    worker.queue_consumer.redis_client = redis
+    worker.java_client = AsyncMock()
+    journal = DeliveryJournal(tmp_path / "delivery-finalizations.db")
+    worker._delivery_journal = journal
+    committed = asyncio.Event()
+
+    async def stalled_cleanup(_job):
+        committed.set()
+        await asyncio.Event().wait()
+
+    async def confirmed(_job):
+        receipt = worker._remember_confirmed_delivery(_job, 3, 80)
+        await worker._commit_confirmed_delivery(_job, receipt)
+
+    async def watchdog(state):
+        await asyncio.wait_for(committed.wait(), 5)
+        assert await redis.exists(f"job:completed:{job.task_id}")
+        assert not await redis.exists(f"job:delivery-started:{job.task_id}")
+        state["timeout_reason"] = "absolute"
+        raise TimeoutError()
+
+    worker._cleanup_job = stalled_cleanup
+    worker.process_job = confirmed
+    worker._job_timeout_watchdog = watchdog
+    try:
+        await redis.set(f"job:delivery-started:{job.task_id}", job.task_id)
+        await asyncio.wait_for(worker._process_job_with_deadline(job), 10)
+        resumed = ExportWorker()
+        resumed.queue_consumer = worker.queue_consumer
+        resumed._cleanup_job = AsyncMock()
+        resumed._delivery_journal = journal
+        resumed._pending_deliveries.update(journal.pending())
+        await resumed._resume_confirmed_deliveries()
+        assert journal.pending() == {}
+        assert not resumed._pending_deliveries
+        worker.java_client.send_response.assert_not_awaited()
+        assert not await redis.exists(f"job:failed:{job.task_id}")
         assert await redis.xlen(settings.STATS_STREAM_KEY) == 1
     finally:
         await redis.aclose()
