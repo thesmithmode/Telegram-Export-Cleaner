@@ -3119,3 +3119,44 @@ async def test_confirmed_part_is_not_uploaded_twice():
         client._http_client.post.assert_not_awaited()
     finally:
         settings_patch.stop()
+
+
+@pytest.mark.parametrize("route", ["converted", "direct", "artifact", "empty", "filtered"])
+async def test_delivery_barrier_can_cancel_after_preparation_before_telegram(route, tmp_path):
+    from pyrogram_client import ExportCancelled
+
+    client = JavaBotClient.__new__(JavaBotClient)
+    client.bot_token = "test"
+    client._deliver_export = AsyncMock()
+    client.notify_empty_export = AsyncMock()
+    cleaned = tmp_path / "prepared.txt"
+    cleaned.write_text("completed")
+    source = tmp_path / "source.json"
+    payload = SendResponsePayload(task_id="claim", user_chat_id=123, status="completed",
+                                  messages=[], actual_count=int(route != "empty"))
+    payload._before_delivery = AsyncMock(side_effect=ExportCancelled("cancelled"))
+    cache = AsyncMock()
+    cache.get_full_export_artifact.return_value = (str(cleaned), 9)
+    client._stream_messages_to_cleaned_text = AsyncMock(
+        return_value=None if route == "filtered" else str(cleaned),
+    )
+    client._stream_to_temp_json = AsyncMock(return_value=str(source))
+    client._upload_file_to_java = AsyncMock(return_value=str(cleaned))
+    with pytest.raises(ExportCancelled):
+        if route in {"converted", "empty"}:
+            source.write_text("{}")
+            await client.send_response(payload)
+        else:
+            context = {"full_export": route == "artifact", "chat_id": 1,
+                       "coverage_max_id": 1, "message_count": 1}
+            await client.send_cached_response_direct(payload, cache, context)
+    if route == "converted":
+        client._upload_file_to_java.assert_awaited_once()
+        assert not source.exists()
+    if route in {"converted", "direct"}:
+        assert not cleaned.exists()
+    if route == "artifact":
+        assert cleaned.exists()
+    payload._before_delivery.assert_awaited_once()
+    client._deliver_export.assert_not_awaited()
+    client.notify_empty_export.assert_not_awaited()

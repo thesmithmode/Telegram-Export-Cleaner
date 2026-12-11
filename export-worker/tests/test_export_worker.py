@@ -57,6 +57,8 @@ async def test_delivery_recovery_evidence_expires_without_extending_staging_meta
     metadata = f"staging:meta:{job.task_id}"
 
     async def accept_result(_payload):
+        assert not await redis.exists(marker)
+        await _payload.begin_delivery()
         assert await redis.get(marker) == job.task_id
         assert 0 < await redis.pttl(metadata) <= await redis.pttl(marker) <= 7 * 24 * 60 * 60 * 1000
         return True
@@ -226,12 +228,28 @@ class TestQueueMessageReferencePersistence:
 
 class TestCancellationSendBarrier:
 
+    @pytest.fixture
+    def prepared_client(self, tmp_path):
+        from java_client import JavaBotClient
+        client = JavaBotClient.__new__(JavaBotClient)
+        client.bot_token = "test"
+        client.notify_empty_export = AsyncMock()
+        client._deliver_export = AsyncMock()
+        source = tmp_path / "source.json"
+        source.write_text("{}")
+        cleaned = tmp_path / "converted.txt"
+        cleaned.write_text("synthetic")
+        client._stream_to_temp_json = AsyncMock(return_value=str(source))
+        client._upload_file_to_java = AsyncMock(return_value=str(cleaned))
+        return client
+
     @pytest.mark.asyncio
-    async def test_cancel_before_send_claim_finalizes_without_sending_result(self):
+    @pytest.mark.parametrize("count", [0, 1])
+    async def test_cancel_before_send_claim_finalizes_without_sending_result(self, prepared_client, count):
         worker = ExportWorker()
         worker.control_redis = AsyncMock()
         worker.control_redis.eval = AsyncMock(return_value=0)
-        worker.java_client = AsyncMock()
+        worker.java_client = prepared_client
         worker._finalize_cancelled_job = AsyncMock()
         worker.is_cancelled = AsyncMock(return_value=True)
         worker.heartbeat = AsyncMock()
@@ -240,30 +258,33 @@ class TestCancellationSendBarrier:
             chat_id=100, limit=0,
         )
 
-        result = await worker._send_completed_result(job, 1, [], {"title": "Chat"})
+        result = await worker._send_completed_result(job, count, [], {"title": "Chat"})
 
         assert result is False
         worker._finalize_cancelled_job.assert_awaited_once_with(job)
-        worker.java_client.send_response.assert_not_awaited()
+        worker.java_client.notify_empty_export.assert_not_awaited()
+        worker.java_client._deliver_export.assert_not_awaited()
         eval_args = worker.control_redis.eval.await_args.args
         assert eval_args[2:4] == (
             f"cancel_export:{job.task_id}", f"job:sending:{job.task_id}"
         )
 
     @pytest.mark.asyncio
-    async def test_send_claim_failure_without_cancel_is_an_error(self):
+    @pytest.mark.parametrize("count", [0, 1])
+    async def test_send_claim_failure_without_cancel_is_an_error(self, prepared_client, count):
         worker = ExportWorker()
         worker.control_redis = AsyncMock()
         worker.control_redis.eval = AsyncMock(return_value=0)
         worker.is_cancelled = AsyncMock(return_value=False)
         worker.heartbeat = AsyncMock()
-        worker.java_client = AsyncMock()
-        job = ExportRequest(task_id="send_claim_failed", user_id=42, chat_id=100)
+        worker.java_client = prepared_client
+        job = ExportRequest(task_id="send_claim_failed", user_id=42, user_chat_id=42, chat_id=100)
 
         with pytest.raises(RuntimeError, match="Could not claim result-send stage"):
-            await worker._send_completed_result(job, 1, [], {"title": "Chat"})
+            await worker._send_completed_result(job, count, [], {"title": "Chat"})
 
-        worker.java_client.send_response.assert_not_awaited()
+        worker.java_client.notify_empty_export.assert_not_awaited()
+        worker.java_client._deliver_export.assert_not_awaited()
 
 
 class TestCancellationFinalizationDurability:
