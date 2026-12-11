@@ -19,17 +19,24 @@ final class OpenRouterAdapter implements AiProviders.Adapter {
     private static final String CHAT_ENDPOINT = "/api/v1/chat/completions";
     private static final int CATALOG_PAGE_SIZE = 200;
     private static final String TEXT_MODELS_QUERY = "?limit=%d&offset=%d&output_modalities=text";
-    private static final int MAX_PAGES = 20;
+    private static final int MAX_PAGES = 100;
+    private static final Duration CATALOG_BUDGET = Duration.ofSeconds(120);
     // Free Router can select models with differing context limits (up to 200k); cap our planner's budget.
     private static final AiProviders.Model FREE_ROUTER = new AiProviders.Model("openrouter/free", 24_576,
             BigDecimal.ZERO, BigDecimal.ZERO);
 
     private final ObjectMapper json;
     private final AiProviders.Transport transport;
+    private final java.util.function.LongSupplier nanoTime;
 
     OpenRouterAdapter(ObjectMapper json, AiProviders.Transport transport) {
+        this(json, transport, System::nanoTime);
+    }
+
+    OpenRouterAdapter(ObjectMapper json, AiProviders.Transport transport, java.util.function.LongSupplier nanoTime) {
         this.json = json;
         this.transport = transport;
+        this.nanoTime = nanoTime;
     }
 
     @Override public String id() { return "openrouter"; }
@@ -64,24 +71,41 @@ final class OpenRouterAdapter implements AiProviders.Adapter {
         boolean freeTier = keyData(secret).path("is_free_tier").asBoolean(false);
         var models = new java.util.TreeMap<String, AiProviders.Model>();
         models.put(FREE_ROUTER.id(), FREE_ROUTER);
-        long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+        long deadline = nanoTime.getAsLong() + CATALOG_BUDGET.toNanos();
+        var seenPages = new java.util.HashSet<List<String>>();
         for (int page = 0; page < MAX_PAGES; page++) {
-            if (System.nanoTime() >= deadline || Thread.currentThread().isInterrupted()) {
-                throw new AiProviders.Failure(AiProviders.Error.NETWORK);
+            if (Thread.currentThread().isInterrupted()) {
+                throw new AiProviders.Failure(AiProviders.Error.NETWORK, "catalog_interrupted");
+            }
+            long remaining = deadline - nanoTime.getAsLong();
+            if (remaining <= 0) {
+                throw new AiProviders.Failure(AiProviders.Error.TIMEOUT, "catalog_deadline");
             }
             int offset = page * CATALOG_PAGE_SIZE;
             JsonNode catalog;
             try {
-                catalog = call(secret, "/models/user" + TEXT_MODELS_QUERY.formatted(CATALOG_PAGE_SIZE, offset), null);
+                catalog = call(secret, "/models/user" + TEXT_MODELS_QUERY.formatted(CATALOG_PAGE_SIZE, offset), null,
+                        Duration.ofNanos(Math.min(remaining, Duration.ofSeconds(12).toNanos())));
             } catch (AiProviders.Failure ex) {
                 if (ex.error() == AiProviders.Error.CATALOG_FORBIDDEN) {
                     return new AiProviders.CatalogResult(List.of(), AiProviders.CatalogState.FORBIDDEN);
                 }
                 throw ex;
             }
+            if (deadline - nanoTime.getAsLong() <= 0) {
+                throw new AiProviders.Failure(AiProviders.Error.TIMEOUT, "catalog_deadline");
+            }
             JsonNode entries = catalog.path("data");
             if (!entries.isArray()) {
                 throw new AiProviders.Failure(AiProviders.Error.RESPONSE);
+            }
+            if (entries.size() >= CATALOG_PAGE_SIZE) {
+                var ids = new ArrayList<String>();
+                entries.forEach(entry -> ids.add(entry.path("id").asText("")));
+                ids.sort(String::compareTo);
+                if (!seenPages.add(List.copyOf(ids))) {
+                    throw new AiProviders.Failure(AiProviders.Error.RESPONSE, "catalog_repeated_page");
+                }
             }
             for (JsonNode entry : entries) {
                 AiProviders.Model model = eligibleTextModel(entry);
@@ -96,7 +120,7 @@ final class OpenRouterAdapter implements AiProviders.Adapter {
                 return new AiProviders.CatalogResult(result, AiProviders.CatalogState.AVAILABLE);
             }
         }
-        throw new AiProviders.Failure(AiProviders.Error.RESPONSE);
+        throw new AiProviders.Failure(AiProviders.Error.RESPONSE, "catalog_page_limit");
     }
 
     private AiProviders.Model eligibleTextModel(JsonNode entry) {
@@ -234,9 +258,13 @@ final class OpenRouterAdapter implements AiProviders.Adapter {
     }
 
     private JsonNode call(byte[] secret, String route, Object body) {
+        return call(secret, route, body, Duration.ofSeconds(body == null ? 12 : 60));
+    }
+
+    private JsonNode call(byte[] secret, String route, Object body, Duration timeout) {
         try {
             var request = HttpRequest.newBuilder(URI.create(BASE + route))
-                    .timeout(Duration.ofSeconds(body == null ? 12 : 60))
+                    .timeout(timeout)
                     .header("Accept", "application/json")
                     .header("Authorization", "Bearer " + new String(secret, StandardCharsets.US_ASCII));
             if (body != null) {
