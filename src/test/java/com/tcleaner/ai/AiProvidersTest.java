@@ -622,7 +622,7 @@ class AiProvidersTest {
         var zai = providers.get("zai");
         assertThatThrownBy(() -> zai.generateRecap(bytes(FAKE), zai.models().getFirst(), "question", "data"))
                 .isInstanceOfSatisfying(AiProviders.Failure.class,
-                        failure -> assertThat(failure.error()).isEqualTo(AiProviders.Error.RESPONSE));
+                        failure -> assertThat(failure.error().name()).isEqualTo("OUTPUT_LIMIT"));
     }
 
     @Test
@@ -759,7 +759,9 @@ class AiProvidersTest {
     @CsvSource({
             "anthropic,Prompt is too long: synthetic fixture",
             "openai,Maximum context length exceeded: synthetic fixture",
-            "google,Input token count exceeds the limit: synthetic fixture"
+            "google,Input token count exceeds the limit: synthetic fixture",
+            "google,The input token count (33000) exceeds the maximum number of tokens allowed (32768).",
+            "google,Unable to submit request because the input token count is 33001 but model only supports up to 32768"
     })
     void recapRecognizesContextErrorsWithoutProviderSpecificCode(String provider, String detail) {
         var json = new ObjectMapper();

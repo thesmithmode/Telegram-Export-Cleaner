@@ -361,7 +361,7 @@ final class OpenRouterAdapter implements AiProviders.Adapter {
             code = "context_length_exceeded";
         } else {
             error = status == 503 || status == 529 ? AiProviders.Error.OVERLOAD
-                    : status == 504 ? AiProviders.Error.TIMEOUT
+                    : status == 408 || status == 504 ? AiProviders.Error.TIMEOUT
                     : status >= 500 ? AiProviders.Error.NETWORK : AiProviders.Error.RESPONSE;
         }
         return new AiProviders.Failure(error, status, "OpenRouter", code);
