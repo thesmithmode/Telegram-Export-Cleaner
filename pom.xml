@@ -187,6 +187,11 @@
                 <version>3.2.5</version>
                 <configuration>
                     <argLine>@{argLine} -XX:+EnableDynamicAgentLoading</argLine>
+                    <!-- Provider live smoke runs only when targeted with -Dtest and its opt-in env. -->
+                    <excludes>
+                        <exclude>**/*$*</exclude>
+                        <exclude>**/*LiveSmokeTest.java</exclude>
+                    </excludes>
                     <!-- forkCount=1: фиксированное число форков. На CI runner (1-2 vCPU)
                          "1C" даёт 1 fork — то же самое; на dev-боксах с 8+ ядрами
                          "1C" может породить 8 параллельных JVM и убить heap. -->
