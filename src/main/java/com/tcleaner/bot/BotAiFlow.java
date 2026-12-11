@@ -268,6 +268,14 @@ public class BotAiFlow {
                     showKeys(owner, screenId, null);
                 }
                 case "large" -> say(owner, "too_large");
+                case "stopload" -> {
+                    Flow loading = flows.get(owner);
+                    if (loading != null && loading.step == Step.LOADING && loading.nonce.equals(args[2])) {
+                        clear(owner);
+                    } else {
+                        say(owner, "expired");
+                    }
+                }
                 case "add" -> chooseProvider(owner, screenId);
                 case "cancelkey" -> {
                     Flow flow = flows.get(owner);
@@ -833,6 +841,9 @@ public class BotAiFlow {
         }
         try {
             replace(owner, loading);
+            var keyboard = InlineKeyboardMarkup.builder()
+                    .keyboardRow(row(label(owner, "cancel_action"), action(loading, "stopload", ""))).build();
+            loading.screenId = messenger.sendAiStatusGetId(owner, label(owner, "loading"), keyboard);
         } catch (RuntimeException ex) {
             loading.download.cancelDownload();
             throw ex;
@@ -856,7 +867,7 @@ public class BotAiFlow {
                     if (isCurrent(owner, loading)) {
                         loading.download = null;
                         vault.materialize(owner, id, messageId, content);
-                        openExport(owner, id);
+                        openExport(owner, id, loading.screenId);
                     }
                 } finally {
                     unlockOwner(owner, ownerLock1);
@@ -877,7 +888,12 @@ public class BotAiFlow {
             if (isCurrent(owner, loading)) {
                 loading.download = null;
                 clear(owner);
-                say(owner, reason);
+                if (loading.screenId > 0) {
+                    screen(owner, loading.screenId, label(owner, reason), List.of(
+                            row(i18n.msg(language(owner), "bot.button.main_menu"), BotKeyboards.SETTINGS_BACK)));
+                } else {
+                    say(owner, reason);
+                }
             }
         } finally {
             unlockOwner(owner, lock);
@@ -889,11 +905,16 @@ public class BotAiFlow {
     }
 
     private void openExport(long owner, String exportId) {
+        openExport(owner, exportId, 0);
+    }
+
+    private void openExport(long owner, String exportId, int screenId) {
         var active = activeProfile(owner);
         byte[] content = vault.export(owner, exportId);
         Arrays.fill(content, (byte) 0);
         Flow flow = new Flow(Step.RECAP_CHOICE, now.get());
         flow.exportId = exportId;
+        flow.screenId = screenId;
         if (exportSources != null) {
             exportSources.lookup(owner, exportId).map(AiShorterExportService.Metadata::recoveryId)
                     .flatMap(id -> vault.shorterQuestion(owner, id)).ifPresent(question -> flow.instruction = question);
@@ -1794,6 +1815,9 @@ public class BotAiFlow {
             discardPending(old);
             if (old.download != null) {
                 old.download.cancelDownload();
+                if (old.screenId > 0) {
+                    messenger.tryEditMessageWithoutKeyboardWithOutcome(owner, old.screenId, label(owner, "cancelled"));
+                }
             }
             if (old.replyPromptId > 0) {
                 messenger.deleteSensitiveMessage(owner, old.replyPromptId);
