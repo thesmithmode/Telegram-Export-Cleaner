@@ -293,18 +293,9 @@ public class StatsStreamConsumer implements StreamListener<String, MapRecord<Str
         BotExportStatusNotifier notifier = botStatusNotifierProvider == null
                 ? null : botStatusNotifierProvider.getIfAvailable();
         if (notifier != null) {
-            try {
-                notifier.handle(payload);
-            } catch (Exception ex) {
-                log.warn("Не удалось обновить сообщение экспорта task_id={}: {}",
-                        payload.getTaskId(), ex.getMessage());
-                if (payload.getType() == StatsEventType.EXPORT_CANCELLED) {
-                    // Cancellation is user-facing durable state. Keep its stream
-                    // entry pending so the addressed retry can deliver it later.
-                    throw ex instanceof RuntimeException runtime
-                            ? runtime : new IllegalStateException(ex);
-                }
-            }
+            // Permanent Telegram rejections are handled by the notifier. A transient failure
+            // must reach onMessage before ingestion or ACK, for every terminal outcome.
+            notifier.handle(payload);
         }
         ExportEventIngestionService service = ingestionServiceProvider.getIfAvailable();
         if (service != null) {
