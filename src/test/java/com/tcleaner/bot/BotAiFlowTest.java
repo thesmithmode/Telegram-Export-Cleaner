@@ -2739,35 +2739,73 @@ class BotAiFlowTest {
     @Test
     void failedDeliveryKeepsRecapStatusOnTheSameCardAndClearsCancelAction() throws Exception {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var workers = (java.util.concurrent.ThreadPoolExecutor)
+                org.springframework.test.util.ReflectionTestUtils.getField(flow, "requests");
+        var occupied = new CountDownLatch(2);
+        var startRecap = new CountDownLatch(1);
+        var enteredProvider = new CountDownLatch(1);
+        var finishProvider = new CountDownLatch(1);
+        var olderEditPending = new CountDownLatch(1);
+        var finishOlderEdit = new CountDownLatch(1);
         var sending = new CountDownLatch(1);
-        var release = new CountDownLatch(1);
+        var finishSending = new CountDownLatch(1);
+        var edits = new AtomicInteger();
+
+        Runnable occupy = () -> {
+            occupied.countDown();
+            try {
+                startRecap.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            }
+        };
+        workers.execute(occupy);
+        workers.execute(occupy);
         org.mockito.Mockito.doReturn(135).when(messenger).sendAiStatusGetId(eq(OWNER), anyString(), any());
-        when(messenger.tryEditMessage(eq(OWNER), eq(135), anyString(), any())).thenReturn(true);
-        when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT))).thenReturn("Synthetic result");
+        when(messenger.tryEditMessage(eq(OWNER), eq(135), anyString(), any())).thenAnswer(call -> {
+            if (edits.getAndIncrement() == 0) {
+                olderEditPending.countDown();
+                assertThat(finishOlderEdit.await(5, TimeUnit.SECONDS)).isTrue();
+            }
+            return true;
+        });
+        when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT))).thenAnswer(call -> {
+            enteredProvider.countDown();
+            assertThat(finishProvider.await(5, TimeUnit.SECONDS)).isTrue();
+            return "Synthetic result";
+        });
         when(messenger.sendSensitive(OWNER, "Synthetic result", null)).thenAnswer(call -> {
             sending.countDown();
-            assertThat(release.await(4, TimeUnit.SECONDS)).isTrue();
+            assertThat(finishSending.await(5, TimeUnit.SECONDS)).isTrue();
             return false;
         });
         try {
+            assertThat(occupied.await(2, TimeUnit.SECONDS)).isTrue();
             callback(OWNER, "ai:export:" + register(EXPORT));
             callback(OWNER, lastButton("ai:summary:"));
+            startRecap.countDown();
+            assertThat(enteredProvider.await(2, TimeUnit.SECONDS)).isTrue();
+            assertThat(olderEditPending.await(2, TimeUnit.SECONDS)).isTrue();
+
+            // Change the stage while an earlier Telegram edit is in flight.
+            finishProvider.countDown();
             assertThat(sending.await(2, TimeUnit.SECONDS)).isTrue();
-            var calls = org.mockito.Mockito.mockingDetails(messenger).getInvocations();
-            boolean sendingWasInitial = calls.stream().anyMatch(inv -> inv.getMethod().getName().equals("sendAiStatusGetId")
-                    && inv.getArgument(1, String.class).contains("Sending the recap"));
-            if (!sendingWasInitial) {
-                verify(messenger, timeout(2000)).tryEditMessage(eq(OWNER), eq(135),
-                        org.mockito.ArgumentMatchers.contains("Sending the recap"), any());
-            }
-            release.countDown();
+            finishOlderEdit.countDown();
+            verify(messenger, timeout(2000)).tryEditMessage(eq(OWNER), eq(135),
+                    org.mockito.ArgumentMatchers.contains("Sending the recap"), any());
+
+            finishSending.countDown();
             verify(messenger, timeout(2000)).tryEditMessage(eq(OWNER), eq(135),
                     org.mockito.ArgumentMatchers.contains("Recap stopped"),
                     org.mockito.ArgumentMatchers.argThat(keyboard -> keyboard.getKeyboard().isEmpty()));
             verify(messenger, never()).tryEditMessage(eq(OWNER), eq(135),
                     org.mockito.ArgumentMatchers.contains("Recap sent"), any());
+            verify(messenger).sendAiStatusGetId(eq(OWNER), anyString(), any());
         } finally {
-            release.countDown();
+            startRecap.countDown();
+            finishProvider.countDown();
+            finishOlderEdit.countDown();
+            finishSending.countDown();
         }
     }
 

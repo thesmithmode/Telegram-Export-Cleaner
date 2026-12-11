@@ -1270,8 +1270,8 @@ public class BotAiFlow {
                 } finally {
                     job.updatePending.set(false);
                 }
-                if (status != null && !status.equals(recapStatus(owner, job)) && job.stage.get().terminal) {
-                    // A final state arriving during the last edit must win, even after removal from jobs.
+                if (status != null && !status.equals(recapStatus(owner, job))) {
+                    // Catch up any stage that changed during the edit, including the final state after job removal.
                     requestRecapStatus(owner, job);
                 }
             });
