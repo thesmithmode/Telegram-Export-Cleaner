@@ -1000,6 +1000,73 @@ class BotAiFlowTest {
     }
 
     @Test
+    void exhaustedExtendedProbeDoesNotOfferAnotherPaidRetryOfItself() {
+        var limit = new AiProviders.Failure(AiProviders.Error.OUTPUT_LIMIT);
+        org.mockito.Mockito.doThrow(limit).when(adapter).probeRecap(any(), eq(MODEL));
+        org.mockito.Mockito.doThrow(limit).when(adapter).probeExtendedRecap(any(), eq(MODEL));
+        beginSetup(OWNER);
+        flow.message(message(OWNER, FAKE));
+        awaitModels();
+        selectAndProbe(OWNER);
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.contains("output limit"), any(InlineKeyboardMarkup.class));
+        String longer = lastButton("ai:extended:");
+        callback(OWNER, longer);
+        verify(messenger, timeout(2000).times(2)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.contains("output limit"), any(InlineKeyboardMarkup.class));
+        assertThat(lastMarkup().getKeyboard().stream().flatMap(List::stream)
+                .map(button -> button.getCallbackData().split(":")[1])).containsExactly("backmodels", "cancelkey");
+        callback(OWNER, longer);
+        callback(OWNER, lastButton("ai:backmodels:"));
+        assertThat(lastButton("ai:model:")).endsWith(":0");
+        verify(adapter).probeExtendedRecap(any(), any());
+        assertThat(vault.credentials(OWNER)).isEmpty();
+    }
+
+    @Test
+    void missingCurrentModelAndFailedSearchPromptLeaveTheCatalogUsable() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var paid = new AiProviders.Model("different", 10000, java.math.BigDecimal.ONE, java.math.BigDecimal.ZERO);
+        when(adapter.listTextModels(any())).thenReturn(List.of(paid));
+        callback(OWNER, "ai:keys");
+        callback(OWNER, lastButton("ai:configure:"));
+        awaitModels();
+        callback(OWNER, lastButton("ai:position:"));
+        callback(OWNER, lastButton("ai:current:"));
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("model is unavailable"), isNull());
+        when(messenger.askSensitiveReply(eq(OWNER), anyString())).thenReturn(0);
+        callback(OWNER, lastButton("ai:search:"));
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("this export is unavailable"), isNull());
+        callback(OWNER, lastButton("ai:free:"));
+        callback(OWNER, lastButton("ai:all:"));
+        callback(OWNER, lastButton("ai:model:"));
+        assertThat(lastButton("ai:probe:")).isNotBlank();
+        verify(adapter, never()).probeRecap(any(), any());
+    }
+
+    @Test
+    void redeliverySurvivesAnotherFailureAndCredentialRemoval() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var credential = vault.credentials(OWNER).getFirst();
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn("Saved answer");
+        when(messenger.sendSensitive(OWNER, "Saved answer", null)).thenReturn(false, false, true);
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:summary:"));
+        awaitAnalysisWorkers();
+        String original = lastButton("ai:redeliver:");
+        vault.delete(OWNER, credential.provider(), credential.revision());
+        callback(OWNER, original);
+        awaitAnalysisWorkers();
+        String next = lastButton("ai:redeliver:");
+        assertThat(next).isNotEqualTo(original);
+        callback(OWNER, original);
+        callback(OWNER, next);
+        awaitAnalysisWorkers();
+        verify(messenger, org.mockito.Mockito.times(3)).sendSensitive(OWNER, "Saved answer", null);
+        verify(adapter).generateRecap(any(), any(), anyString(), eq(EXPORT));
+    }
+
+    @Test
     void extendedProbeRequiresNewConsentAndCannotReplayTheShortCheck() {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         var original = vault.activeProfile(OWNER).orElseThrow();

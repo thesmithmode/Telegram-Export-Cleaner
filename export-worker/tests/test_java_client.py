@@ -3198,6 +3198,7 @@ async def test_missing_bot_token_cannot_confirm_a_telegram_delivery(tmp_path, ro
                                   actual_count=0 if route == "empty" else 1, messages=[])
     output = tmp_path / "converted.txt"
     output.write_text("synthetic data")
+    (tmp_path / "staging.json").write_text("{}")
     client._stream_to_temp_json = AsyncMock(return_value=str(tmp_path / "staging.json"))
     client._upload_file_to_java = AsyncMock(return_value=str(output))
     client._stream_messages_to_cleaned_text = AsyncMock(return_value=str(output))

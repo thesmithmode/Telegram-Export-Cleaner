@@ -8,7 +8,11 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.telegram.telegrambots.meta.api.methods.send.SendMessage;
+import org.telegram.telegrambots.meta.api.methods.updatingmessages.EditMessageText;
 import org.telegram.telegrambots.meta.api.objects.CallbackQuery;
+import org.telegram.telegrambots.meta.exceptions.TelegramApiException;
+import org.telegram.telegrambots.meta.generics.TelegramClient;
 import org.telegram.telegrambots.meta.api.objects.User;
 import org.telegram.telegrambots.meta.api.objects.chat.Chat;
 import org.telegram.telegrambots.meta.api.objects.message.Message;
@@ -169,5 +173,34 @@ class ManualExportNavigationTest {
         verify(producer).requestCancelIfCurrent(OWNER, "export_old");
         verify(producer, never()).storeQueueMsgId(anyString(), anyLong(), anyInt());
         verify(producer, never()).completeCancelRequest(anyLong(), anyString(), any(), anyBoolean());
+    }
+
+    @Test
+    void failedRangeCardEditSendsTheCurrentButtonsWithTheirFreshToken() throws TelegramApiException {
+        enter("@channel_a");
+        var session = sessions.get(OWNER);
+        String action = session.bind(ExportBot.CB_DATE_RANGE);
+        var client = mock(TelegramClient.class);
+        when(client.execute(any(EditMessageText.class))).thenThrow(new TelegramApiException("edit unavailable"));
+        var outbound = new BotMessenger(client, "synthetic");
+        var handler = new ExportBotCallbackHandler(producer, outbound, i18n, keyboards, sessions, users,
+                mock(SubscriptionService.class), commands, mock(FeedbackService.class));
+        var callback = new CallbackQuery();
+        callback.setId("fixture");
+        callback.setData(action);
+        callback.setFrom(User.builder().id(OWNER).firstName("Test").isBot(false).build());
+        var message = new Message();
+        message.setMessageId(7);
+        message.setChat(Chat.builder().id(OWNER).type("private").build());
+        callback.setMessage(message);
+        handler.handleCallbackSafe(callback);
+
+        verify(client).execute(any(EditMessageText.class));
+        var sent = org.mockito.ArgumentCaptor.forClass(SendMessage.class);
+        verify(client).execute(sent.capture());
+        assertThat(sent.getValue().getChatId()).isEqualTo(Long.toString(OWNER));
+        var keyboard = (InlineKeyboardMarkup) sent.getValue().getReplyMarkup();
+        assertThat(keyboard.getKeyboard().stream().flatMap(List::stream).map(button -> button.getCallbackData()))
+                .contains(session.bind(ExportBot.CB_FROM_START), session.bind(ExportBot.CB_BACK_TO_DATE_CHOICE));
     }
 }

@@ -3510,3 +3510,32 @@ async def test_watchdog_after_completed_commit_does_not_replace_success_with_tim
         assert await redis.xlen(settings.STATS_STREAM_KEY) == 1
     finally:
         await redis.aclose()
+
+
+@pytest.mark.asyncio
+async def test_failure_after_accepted_cancel_commits_only_cancellation(monkeypatch, tmp_path):
+    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
+    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+    job = ExportRequest(task_id="failed-while-cancelling", user_id=41, user_chat_id=41, chat_id=100)
+    worker = ExportWorker()
+    worker.control_redis = redis
+    queue = QueueConsumer()
+    queue.redis_client = redis
+    worker.queue_consumer = queue
+    worker.java_client = AsyncMock()
+    worker._delivery_journal = DeliveryJournal(tmp_path / "delivery-finalizations.db")
+    payload = job.model_dump_json()
+    try:
+        await redis.rpush(queue.staging_name, payload)
+        await redis.sadd("staging:jobs", job.task_id)
+        await redis.set(f"staging:meta:{job.task_id}", json.dumps({"queue": queue.staging_name, "payload": payload}))
+        await redis.set(f"cancel_export:{job.task_id}", "1")
+        await worker._record_delivery_failure(job, "Export failed")
+        assert await queue.is_job_cancelled(job.task_id)
+        assert not await redis.exists(f"job:failed:{job.task_id}", f"cancel_export:{job.task_id}")
+        assert not await redis.llen(queue.staging_name)
+        assert worker._delivery_journal.pending() == {}
+        events = await redis.xrange(settings.STATS_STREAM_KEY)
+        assert [json.loads(e[1]["payload"])["type"] for e in events] == ["export.cancelled"]
+    finally:
+        await redis.aclose()

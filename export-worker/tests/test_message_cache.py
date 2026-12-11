@@ -2749,6 +2749,8 @@ async def test_corrupted_artifact_is_not_reused_for_delivery_or_extension(tmp_pa
         await cache.store_messages(123, [_make_msg(1)])
         path, _ = await cache.save_full_export_artifact(123, 0, 1, 1, str(source))
         Path(path).write_bytes(b"01234" if damage == "truncated" else b"abcdefghij")
+        if damage == "same_size":
+            os.utime(path, (100, 100))  # deterministic even on low-resolution filesystems
         assert await getattr(cache, lookup)(123, 0, 1, 1) is None
         assert await cache._artifact_total_bytes() == 0
         assert await cache.get_messages(123, 1, 1) == [_make_msg(1)]

@@ -90,8 +90,10 @@ class TestExportWorkerE2E:
                 consumer.redis_client = redis
                 invalid = json.dumps({"task_id": "invalid_schema"})
                 await redis.rpush(consumer.queue_name, invalid)
+                await redis.set("cancel_export:invalid_schema", "1")
 
                 assert await consumer.get_job() is None
+                assert not await redis.exists("cancel_export:invalid_schema")
                 assert await redis.llen(consumer.queue_name) == 0
                 assert await redis.llen(consumer.staging_name) == 0
                 assert not await redis.sismember("staging:jobs", "invalid_schema")
@@ -295,7 +297,9 @@ class TestExportWorkerE2E:
                 # Model a restart after both seven-day markers have expired.
                 await redis.pexpireat(started, 1)
                 await redis.pexpireat(meta, 1)
+                await redis.set(f"cancel_export:{task}", "1")
             assert await consumer.recover_staging_jobs() == 0
+            assert not await redis.exists(f"cancel_export:{task}")
             assert await redis.get(active) == (None if owns_reservation and not markers_expired else reservation)
             assert await redis.llen(consumer.queue_name) == 0
             assert await redis.lrange(review, 0, -1) == [payload]
@@ -304,7 +308,7 @@ class TestExportWorkerE2E:
             assert 0 < await redis.ttl(review) <= queue_consumer.RECOVERY_REVIEW_TTL_SECONDS
             assert 0 < await redis.ttl(f"recovery:review:meta:{review}") <= queue_consumer.RECOVERY_REVIEW_TTL_SECONDS
         finally:
-            await redis.delete(active, started, meta, review, consumer.staging_name,
+            await redis.delete(active, started, meta, review, consumer.staging_name, f"cancel_export:{task}",
                                consumer.queue_name, f"recovery:review:meta:{review}")
             await redis.srem("staging:jobs", task)
             await redis.aclose()
@@ -676,7 +680,7 @@ class TestExportWorkerE2E:
                 )
             await redis.setex("active_export:42", 3600, job.task_id)
 
-            # Same six-key Lua request protocol as ExportJobProducer.requestCancel:
+            # Same seven-key Lua request protocol as ExportJobProducer.requestCancel:
             # Java writes cancel_export:{taskId} and frees only the matching
             # active_export reservation. The worker then owns terminalization.
             accepted = await redis.eval(
@@ -685,18 +689,18 @@ class TestExportWorkerE2E:
                 "if redis.call('EXISTS', KEYS[3]) == 1 or redis.call('EXISTS', KEYS[4]) == 1 "
                 "or redis.call('EXISTS', KEYS[6]) == 1 then "
                 "redis.call('DEL', KEYS[1]); return 0 end; "
-                "if redis.call('EXISTS', KEYS[5]) == 1 then return 2 end; "
-                "redis.call('SET', KEYS[2], '1', 'EX', ARGV[2]); "
+                "if redis.call('EXISTS', KEYS[5], KEYS[7]) > 0 then return 2 end; "
+                "redis.call('SET', KEYS[2], '1'); "
                 "redis.call('DEL', KEYS[1]); return 1",
-                6,
+                7,
                 f"active_export:{job.user_id}",
                 f"cancel_export:{job.task_id}",
                 f"job:completed:{job.task_id}",
                 f"job:failed:{job.task_id}",
                 f"job:sending:{job.task_id}",
                 f"job:cancelled_event:{job.task_id}",
+                f"job:delivery-started:{job.task_id}",
                 job.task_id,
-                "3600",
             )
             assert accepted == 1
             await redis.set("active_export:42", "export_new")
