@@ -886,7 +886,7 @@ class BotAiFlowTest {
         var other = new AiProviders.Model("another-fixture", 28_000, null, null);
         vault.saveProfile(OWNER, "openai", bytes(REPLACEMENT), other);
         callback(OWNER, retry);
-        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith("Different key or model"),
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith("Different key"),
                 any(InlineKeyboardMarkup.class));
         verify(adapter).generateRecap(any(), any(), anyString(), eq(EXPORT));
     }
@@ -904,6 +904,7 @@ class BotAiFlowTest {
         callback(OTHER, "ai:remove:openai:" + old.revision());
         assertThat(vault.openKey(OWNER, old)).isEqualTo(bytes(FAKE));
         callback(OWNER, "ai:remove:openai:" + old.revision());
+        callback(OWNER, lastButton("ai:delete:"));
         assertThatThrownBy(() -> vault.openKey(OWNER, old)).isInstanceOf(AiVault.Unavailable.class);
         assertThat(output.getAll()).doesNotContain(FAKE, REPLACEMENT);
     }
@@ -1144,6 +1145,7 @@ class BotAiFlowTest {
         assertThat(vault.activeProfile(OWNER).orElseThrow().credential()).isEqualTo(openai.credential());
 
         callback(OWNER, "ai:remove:openai:" + openai.credential().revision());
+        callback(OWNER, lastButton("ai:delete:"));
 
         assertThat(vault.activeProfile(OWNER)).isEmpty();
         assertThat(lastButton("ai:default:minimax:")).isEqualTo(
@@ -2182,6 +2184,7 @@ class BotAiFlowTest {
         var old = vault.credentials(OWNER).stream().filter(c -> c.provider().equals("c-previous"))
                 .findFirst().orElseThrow();
         callback(OWNER, "ai:remove:c-previous:" + old.revision());
+        callback(OWNER, lastButton("ai:delete:"));
         assertThat(vault.credentials(OWNER)).extracting(AiVault.Credential::provider).containsExactly("openai");
         callback(OWNER, "ai:export:" + register(EXPORT));
         time.updateAndGet(t -> t.plusSeconds(601));
@@ -2892,6 +2895,7 @@ class BotAiFlowTest {
         callback(OWNER, lastEditedButton(712, "ai:default:minimax:"), 712);
         assertThat(vault.activeProfile(OWNER).orElseThrow().credential().provider()).isEqualTo("minimax");
         callback(OWNER, lastEditedButton(712, "ai:remove:openai:"), 712);
+        callback(OWNER, lastEditedButton(712, "ai:delete:"), 712);
         assertThat(vault.credentials(OWNER)).extracting(AiVault.Credential::provider).containsExactly("minimax");
         verify(messenger, never()).sendSensitive(eq(OWNER), anyString(), any());
     }

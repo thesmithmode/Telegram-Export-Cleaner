@@ -41,6 +41,26 @@ class AiProvidersTest {
         }
     }
 
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "openai", "anthropic", "google", "minimax", "zai", "moonshot", "openrouter"
+    })
+    void connectionResetAfterSubmittingProbeDoesNotResendOrLeakDetails(String provider) {
+        var calls = new AtomicInteger();
+        var adapter = new AiProviders(new ObjectMapper(), request -> {
+            calls.incrementAndGet();
+            assertThat(request.method()).isEqualTo("POST");
+            assertThat(request.timeout().orElseThrow().toSeconds()).isEqualTo(60);
+            throw new java.net.SocketException("Connection reset " + FAKE);
+        }, "", "").get(provider);
+        assertThatThrownBy(() -> adapter.probeRecap(bytes(FAKE), adapter.models().getFirst()))
+                .isInstanceOfSatisfying(AiProviders.Failure.class, failure -> {
+                    assertThat(failure.error()).isEqualTo(AiProviders.Error.NETWORK);
+                    assertThat(failure).hasNoCause().hasMessageNotContaining(FAKE);
+                });
+        assertThat(calls).hasValue(1);
+    }
+
     @Test
     void distinguishesProviderDeadlineFromBadResponseAndPreservesNoRequestDetails() {
         var adapter = new AiProviders(new ObjectMapper(), request -> {
@@ -231,6 +251,23 @@ class AiProvidersTest {
         adapter.probeRecap(bytes(FAKE), adapter.models().stream()
                 .filter(model -> model.id().equals(id)).findFirst().orElseThrow());
         assertThat(calls).hasValue(1);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "minimax,MiniMax-M3,128", "minimax,MiniMax-M4,1024", "minimax,MiniMax-M7,128",
+            "google,gemini-2.5-flash,1024", "google,gemini-2.5-flash-lite,128",
+            "google,gemini-3.1-pro-preview,1024", "google,gemini-unknown,128",
+            "moonshot,kimi-k2.7-code,1024", "moonshot,kimi-new,128",
+            "zai,glm-5.3,1024", "zai,glm-4.7,1024", "zai,glm-4.5-flash,128",
+            "openai,o3,1024", "openai,gpt-4o,128", "openrouter,openrouter/free,128"
+    })
+    void advertisedProbeLimitsAlwaysRespectTheModelCeiling(String provider, String id, int expected) {
+        var model = new AiProviders.Model(id, 8192, null, null);
+        assertThat(AiProviders.probeOutputTokens(provider, model)).isEqualTo(expected);
+        var small = new AiProviders.Model(id, 8192, null, null, 73, false);
+        assertThat(AiProviders.probeOutputTokens(provider, small)).isEqualTo(73);
+        assertThat(AiProviders.extendedProbeOutputTokens(small)).isEqualTo(73);
     }
 
     @Test

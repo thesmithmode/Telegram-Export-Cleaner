@@ -670,7 +670,9 @@ public class AiProviders {
             String code = body.at("/error/code").asText("");
             String message = body.at("/error/message").asText("").toLowerCase(java.util.Locale.ROOT);
             return "context_length_exceeded".equals(code) || message.contains("prompt is too long")
-                    || message.contains("maximum context length") || message.contains("input token count exceeds");
+                    || message.contains("maximum context length")
+                    || (message.contains("input token count")
+                        && (message.contains("exceeds") || message.contains("model only supports up to")));
         } catch (java.io.IOException ex) {
             return false;
         }

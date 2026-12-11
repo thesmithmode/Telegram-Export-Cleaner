@@ -804,6 +804,10 @@ class OpenRouterAdapterTest {
                       {"id":"a/zero-request:free","context_length":8192,"pricing":{"prompt":"0","completion":"0","request":"0"}},
                       {"id":"vendor/paid:free","context_length":8192,"pricing":{"prompt":"0","completion":"0.01","request":"0"}},
                       {"id":"vendor/request-charge:free","context_length":8192,"pricing":{"prompt":"0","completion":"0","request":"0.01"}},
+                      {"id":"vendor/reasoning:free","context_length":8192,
+                       "pricing":{"prompt":"0","completion":"0","internal_reasoning":"0.000002"}},
+                      {"id":"vendor/unknown-reasoning:free","context_length":8192,
+                       "pricing":{"prompt":"0","completion":"0","internal_reasoning":"unknown"}},
                       {"id":"vendor/request-unknown:free","context_length":8192,"pricing":{"prompt":"0","completion":"0","request":"unknown"}},
                       {"id":"vendor/missing-price:free","context_length":8192},
                       {"id":"vendor/modality:free","context_length":8192,"architecture":{"input_modalities":["audio"]}}
