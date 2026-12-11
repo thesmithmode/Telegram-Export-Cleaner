@@ -107,6 +107,7 @@ public class SubscriptionScheduler {
 
     private boolean processCandidate(ChatSubscription sub, Chat chat, Instant now) {
         MDC.put("subscription_id", String.valueOf(sub.getId()));
+        boolean claimed = false;
         try {
             if (!isInDesiredWindow(sub, now)) {
                 return false;
@@ -115,17 +116,21 @@ public class SubscriptionScheduler {
                 return false;
             }
 
-            if (chat == null) {
-                errorsCounter.increment();
-                log.error("Chat not found for sub {}: chatRefId={}", sub.getId(), sub.getChatRefId());
-                subscriptionService.recordFailure(sub.getId());
+            claimed = subscriptionService.claimRun(sub.getId(), sub.getVersion());
+            if (!claimed) {
                 return false;
+            }
+            if (chat == null) {
+                throw new IllegalStateException("Chat not found: " + sub.getChatRefId());
             }
             enqueueOne(sub, chat, now);
             return true;
         } catch (Exception e) {
             errorsCounter.increment();
             log.error("Subscription {} processing failed: {}", sub.getId(), e.getMessage());
+            if (!claimed) {
+                return false;
+            }
             try {
                 subscriptionService.recordFailure(sub.getId());
             } catch (Exception ex) {
@@ -138,19 +143,20 @@ public class SubscriptionScheduler {
     }
 
     boolean isInDesiredWindow(ChatSubscription sub, Instant now) {
+        return inWindow(sub, now, false);
+    }
+
+    private boolean inWindow(ChatSubscription sub, Instant now, boolean firstRun) {
         LocalTime desired = LocalTime.parse(sub.getDesiredTimeMsk(), HHMM);
-        LocalTime currentMsk = LocalTime.from(now.atZone(MSK));
-        LocalTime windowStart = desired.minus(EARLY_START_BUFFER);
-
-        // Midnight crossover: windowStart (e.g. 23:58) is numerically "after" desired (e.g. 00:03)
-        if (windowStart.isAfter(desired)) {
-            LocalTime windowEnd = desired.plusHours(6);
-            return currentMsk.isAfter(windowStart) || currentMsk.isBefore(windowEnd);
+        LocalTime current = now.atZone(MSK).toLocalTime();
+        LocalTime start = desired.minus(EARLY_START_BUFFER);
+        LocalTime end = desired.plusHours(6);
+        // Either endpoint can cross midnight. Both gates must admit the same overnight window.
+        if (start.isAfter(end)) {
+            return !current.isBefore(start) || current.isBefore(end);
         }
-
-        // Normal case: open-ended — fires any time from windowStart onward.
-        // isPeriodElapsed prevents double-fire after successful run.
-        return currentMsk.isAfter(windowStart);
+        // Recurring jobs may catch up later that day if the worker was busy.
+        return !current.isBefore(start) && (!firstRun || current.isBefore(end));
     }
 
     boolean isPeriodElapsed(ChatSubscription sub, Instant now) {
@@ -160,35 +166,10 @@ public class SubscriptionScheduler {
         // до следующего окна периода (consecutive_failures=2 → PAUSED обрабатывается отдельно).
         Instant anchor = latest(sub.getLastSuccessAt(), sub.getLastRunAt(), sub.getLastFailureAt());
         if (anchor == null) {
-            // Первый запуск: требуем not только sinceDate < now, но и попадание в desired
-            // окно — иначе юзер видит первую доставку в момент создания (15:00) вместо
-            // запрошенного desired_time_msk (03:00). Open-ended normal case в
-            // isInDesiredWindow создавал бы ложно-широкое окно для anchor=null.
-            return now.isAfter(sub.getSinceDate()) && isInStrictFirstRunWindow(sub, now);
+            return now.isAfter(sub.getSinceDate()) && inWindow(sub, now, true);
         }
         Instant nextRunMin = anchor.plus(Duration.ofHours(sub.getPeriodHours())).minus(EARLY_START_BUFFER);
-        return now.isAfter(nextRunMin);
-    }
-
-    // Строгое окно для первого запуска: [desired-5мин, desired+6ч]. Для уже работающих
-    // подписок open-ended normal case в isInDesiredWindow остаётся допустимым (tolerance
-    // на занятость worker), но для anchor=null open-ended приводил бы к мгновенному
-    // запуску при создании подписки в течение дня.
-    private boolean isInStrictFirstRunWindow(ChatSubscription sub, Instant now) {
-        LocalTime desired = LocalTime.parse(sub.getDesiredTimeMsk(), HHMM);
-        LocalTime currentMsk = LocalTime.from(now.atZone(MSK));
-        LocalTime windowStart = desired.minus(EARLY_START_BUFFER);
-        LocalTime windowEnd = desired.plusHours(6);
-
-        if (windowStart.isAfter(desired)) {
-            // Midnight crossover: windowStart=23:58, windowEnd=06:03 (через полночь)
-            return currentMsk.isAfter(windowStart) || currentMsk.isBefore(windowEnd);
-        }
-        if (windowEnd.isBefore(desired)) {
-            // desired ≥ 18:00 → plusHours(6) переехало через полночь
-            return currentMsk.isAfter(windowStart) || currentMsk.isBefore(windowEnd);
-        }
-        return currentMsk.isAfter(windowStart) && currentMsk.isBefore(windowEnd);
+        return !now.isBefore(nextRunMin);
     }
 
     private static Instant latest(Instant... instants) {
@@ -212,7 +193,6 @@ public class SubscriptionScheduler {
         String fromIso = ldtUtc.minusHours(sub.getPeriodHours()).format(DateTimeFormatter.ISO_LOCAL_DATE_TIME);
         String toIso = ldtUtc.format(DateTimeFormatter.ISO_LOCAL_DATE_TIME);
 
-        subscriptionService.recordRunStarted(sub.getId());
         String taskId = jobProducer.enqueueSubscription(sub.getBotUserId(), sub.getBotUserId(),
                 chatIdentifier, chat.getTopicId(), fromIso, toIso, sub.getId(), sub.isPreserveLinks());
         log.info("Subscription {} enqueued as {} for chat {}", sub.getId(), taskId, chatIdentifier);
