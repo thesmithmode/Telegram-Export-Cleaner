@@ -78,6 +78,7 @@ class TestExportWorkerE2E:
             queue_settings.REDIS_QUEUE_NAME = "telegram_export"
             queue_settings.REDIS_SUBSCRIPTION_QUEUE_SUFFIX = "_subscription"
 
+            queue_settings.STATS_STREAM_KEY = "stats:events"
             redis = aioredis.from_url("redis://localhost:6379/12", decode_responses=True)
             try:
                 try:
@@ -153,6 +154,7 @@ class TestExportWorkerE2E:
             queue_settings.REDIS_QUEUE_NAME = "telegram_export"
             queue_settings.REDIS_SUBSCRIPTION_QUEUE_SUFFIX = "_subscription"
 
+            queue_settings.STATS_STREAM_KEY = "stats:events"
             redis = aioredis.from_url("redis://localhost:6379/10", decode_responses=True)
             try:
                 try:
@@ -171,7 +173,8 @@ class TestExportWorkerE2E:
                     "queue": consumer.staging_name, "payload": live,
                 }))
 
-                await consumer._discard_claim(consumer.staging_name, rejected)
+                await consumer._move_to_dlq(rejected, "Validation error", consumer.staging_name)
+                assert not await redis.exists("stats:events")
 
                 assert await redis.lrange(consumer.staging_name, 0, -1) == [live]
                 assert await redis.sismember("staging:jobs", "same-id")
@@ -1234,13 +1237,19 @@ async def test_live_worker_recovers_unreturned_claim(staged_queue, lost_reply):
     assert await consumer.get_job() is None
 
 
-async def test_failure_stream_error_is_retryable_and_idempotent(staged_queue):
+@pytest.mark.parametrize("failure", ["wrong-type", "exhausted-id"])
+async def test_failure_stream_error_is_retryable_and_idempotent(staged_queue, failure):
     from queue_consumer import settings
 
     consumer, redis, job = staged_queue
     assert await consumer.get_job() == job
     stream = settings.STATS_STREAM_KEY
-    await redis.set(stream, "wrong-type")
+    if failure == "wrong-type":
+        await redis.set(stream, "wrong-type")
+    else:
+        # Valid stream, but automatic XADD cannot allocate another message
+        # ID. Exercises the rollback after SET, beyond the type preflight.
+        await redis.xadd(stream, {"sentinel": "1"}, id="18446744073709551615-18446744073709551615")
 
     async def fail():
         return await consumer.mark_job_failed(

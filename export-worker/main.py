@@ -824,8 +824,7 @@ class ExportWorker:
                     user_chat_id=job.user_chat_id,
                 )
             )
-            await self.queue_consumer.mark_job_failed(job.task_id, error, job.subscription_id, job.user_id)
-            await self._cleanup_job(job)
+            await self._record_delivery_failure(job, error, count_failure=False)
 
             # SESSION_INVALID means the configured MTProto session is no longer valid.
             # Do not recover from Redis: MTProto session strings are bearer credentials
@@ -883,10 +882,7 @@ class ExportWorker:
                         user_chat_id=job.user_chat_id,
                     )
                 )
-                await self.queue_consumer.mark_job_failed(
-                    job.task_id, error, job.subscription_id, job.user_id
-                )
-                await self._cleanup_job(job)
+                await self._record_delivery_failure(job, error, count_failure=False)
                 return False, job, None, None
 
             # Нормализуем chat_id до канонического числового ID.
@@ -1033,40 +1029,65 @@ class ExportWorker:
     def _remember_confirmed_delivery(
         self, job: ExportRequest, messages_count: int, bytes_count: Optional[int],
     ) -> dict:
-        receipt = {
-            "job": job.model_dump(include={
-                "task_id", "user_id", "chat_id", "topic_id", "source", "subscription_id",
-            }),
-            "messages_count": messages_count,
-            "bytes_count": bytes_count,
-        }
+        return self._remember_terminal_result(
+            job, {"messages_count": messages_count, "bytes_count": bytes_count},
+        )
+
+    def _remember_terminal_result(self, job: ExportRequest, receipt: dict) -> dict:
+        receipt["job"] = job.model_dump(include={
+            "task_id", "user_id", "chat_id", "topic_id", "source", "subscription_id",
+        })
         self._pending_deliveries[job.task_id] = receipt
         if self._delivery_journal:
             try:
-                self._delivery_journal.store(job.task_id, receipt)
+                # Persist only stable failure categories, never exception or
+                # notification text. The live attempt retains its UI detail.
+                durable = receipt
+                if "error" in receipt:
+                    durable = {
+                        "job": receipt["job"],
+                        "failure_code": {
+                            "Export timed out": "TIMEOUT",
+                            "Failed to deliver export": "DELIVERY_FAILED",
+                            "Telegram did not confirm the empty subscription notification": "EMPTY_FAILED",
+                        }.get(receipt["error"], "EXPORT_FAILED"),
+                    }
+                self._delivery_journal.store(job.task_id, durable)
             except Exception:
-                logger.exception("Could not persist confirmed delivery %s locally", job.task_id)
+                logger.exception("Could not persist terminal result %s locally", job.task_id)
         return receipt
 
     async def _commit_confirmed_delivery(self, job: ExportRequest, receipt: dict) -> bool:
         try:
-            finalized = await self.queue_consumer.mark_job_completed(
-                job.task_id, bot_user_id=job.user_id, subscription_id=job.subscription_id,
-                messages_count=receipt["messages_count"], bytes_count=receipt["bytes_count"],
-                retry_existing=True, job=job,
-            )
+            failed = "error" in receipt or "failure_code" in receipt
+            if failed:
+                reason = receipt.get("error") or {
+                    "TIMEOUT": "Export timed out",
+                    "DELIVERY_FAILED": "Failed to deliver export",
+                    "EMPTY_FAILED": "Telegram did not confirm the empty subscription notification",
+                }.get(receipt.get("failure_code"), "Export failed")
+                finalized = await self.queue_consumer.mark_job_failed(
+                    job.task_id, reason, job.subscription_id, job.user_id, job=job,
+                )
+            else:
+                finalized = await self.queue_consumer.mark_job_completed(
+                    job.task_id, bot_user_id=job.user_id, subscription_id=job.subscription_id,
+                    messages_count=receipt["messages_count"], bytes_count=receipt["bytes_count"],
+                    retry_existing=True, job=job,
+                )
             if not finalized:
-                logger.warning("Confirmed delivery %s is awaiting Redis finalization", job.task_id)
+                logger.warning("Terminal result %s is awaiting Redis finalization", job.task_id)
                 return False
             await self._cleanup_job(job)
             if self._delivery_journal:
                 self._delivery_journal.remove(job.task_id)
         except Exception:
-            logger.exception("Could not clean up confirmed delivery %s", job.task_id)
+            logger.exception("Could not finalize terminal result %s", job.task_id)
             return False
         self._pending_deliveries.pop(job.task_id, None)
-        self.jobs_processed += 1
-        self.log_memory_usage("JOB_DONE")
+        if not failed:
+            self.jobs_processed += 1
+            self.log_memory_usage("JOB_DONE")
         return True
 
     async def _resume_confirmed_deliveries(self) -> None:
@@ -1162,7 +1183,8 @@ class ExportWorker:
             )
             with workspace:
                 if empty_subscription:
-                    await payload.begin_delivery()
+                    if job.user_chat_id:
+                        await payload.begin_delivery()
                     success = bool(job.user_chat_id) and await self.java_client.notify_subscription_empty(
                         job.user_chat_id, chat_title or chat_username or str(job.chat_id),
                         job.from_date, job.to_date,
@@ -1202,14 +1224,15 @@ class ExportWorker:
         await self._record_delivery_failure(job, failure)
         return True
 
-    async def _record_delivery_failure(self, job: ExportRequest, error: str) -> None:
+    async def _record_delivery_failure(
+        self, job: ExportRequest, error: str, *, count_failure: bool = True,
+    ) -> None:
         logger.error("Export %s: %s", job.task_id, error)
-        await self.queue_consumer.mark_job_failed(
-            job.task_id, error, job.subscription_id, job.user_id, job=job,
-        )
-        self.jobs_failed += 1
-        self.log_memory_usage("JOB_FAILED")
-        await self._cleanup_job(job)
+        receipt = self._remember_terminal_result(job, {"error": error})
+        if count_failure:
+            self.jobs_failed += 1
+            self.log_memory_usage("JOB_FAILED")
+        await self._commit_confirmed_delivery(job, receipt)
 
     async def _handle_unexpected_error(self, job: ExportRequest, e: Exception) -> None:
         """Полный обработчик Exception: send_response → fallback notify_user_failure → mark_failed."""
@@ -1256,17 +1279,7 @@ class ExportWorker:
                     f"{job.task_id}: {fallback_err}"
                 )
 
-        try:
-            await self.queue_consumer.mark_job_failed(job.task_id, error_text, job.subscription_id, job.user_id)
-        except Exception as mark_err:
-            logger.error(f"Failed to mark job {job.task_id} as failed: {mark_err}")
-
-        self.jobs_failed += 1
-        self.log_memory_usage("JOB_ERROR")
-        try:
-            await self._cleanup_job(job)
-        except Exception as cleanup_err:
-            logger.error(f"Cleanup failed for {job.task_id}: {cleanup_err}")
+        await self._record_delivery_failure(job, error_text)
 
     async def initialize(self) -> bool:
         try:

@@ -202,40 +202,20 @@ class TestQueueConsumerJobManagement:
                 mock_pipe.execute.assert_awaited_once()
 
     async def test_mark_job_failed_stores_error_json(self):
-        with patch('queue_consumer.settings') as mock_settings:
-            mock_settings.REDIS_HOST = "redis"
-            mock_settings.REDIS_PORT = 6379
-            mock_settings.REDIS_DB = 0
-            mock_settings.REDIS_PASSWORD = None
-            mock_settings.REDIS_QUEUE_NAME = "telegram_export"
-
-            with patch('queue_consumer.redis.from_url', new_callable=AsyncMock) as mock_redis:
-                mock_client = AsyncMock()
-                mock_client.get = AsyncMock(return_value=None)
-
-                mock_pipe = MagicMock()
-                mock_pipe.execute = AsyncMock(return_value=[1, 1, 1, True])
-                mock_client.pipeline = MagicMock(return_value=mock_pipe)
-
-                mock_redis.return_value = mock_client
-
-                consumer = QueueConsumer()
-                consumer.redis_client = mock_client
-
-                result = await consumer.mark_job_failed("test_123", "Network timeout")
-
-                assert result is True
-                mock_client.pipeline.assert_called_once_with(transaction=True)
-                mock_pipe.delete.assert_any_call("job:processing:test_123")
-                # Ошибка записана в terminal_key в той же MULTI/EXEC.
-                mock_pipe.set.assert_called_once()
-                set_call = mock_pipe.set.call_args
-                assert set_call.args[0] == "job:failed:test_123"
-                assert set_call.kwargs.get("nx") is True
-                json_value = json.loads(set_call.args[1])
-                assert json_value['error'] == "Network timeout"
-                assert 'timestamp' in json_value
-                mock_pipe.execute.assert_awaited_once()
+        consumer = QueueConsumer()
+        consumer.redis_client = AsyncMock()
+        consumer.redis_client.get.return_value = None
+        consumer.redis_client.eval.return_value = 1
+        assert await consumer.mark_job_failed("test_123", "Network timeout")
+        consumer.redis_client.eval.assert_awaited_once()
+        args = consumer.redis_client.eval.await_args.args
+        assert args[1:4] == (9, "job:failed:test_123", "job:completed:test_123")
+        assert args[8] == "job:processing:test_123"
+        assert "redis.call('DEL', KEYS[6], KEYS[7]" in args[0]
+        assert "redis.call('EXISTS', KEYS[1])" in args[0]
+        value = json.loads(args[12])
+        assert value["error"] == "Network timeout" and "timestamp" in value
+        assert json.loads(args[14])["type"] == "export.failed"
 
     async def test_get_queue_stats_returns_count(self):
         with patch('queue_consumer.settings') as mock_settings:
@@ -489,18 +469,18 @@ class TestDeadLetterQueue:
         dlq_calls = self._dlq_calls(mock_client)
         assert len(dlq_calls) == 1, "Невалидный JSON должен ровно один раз уйти в DLQ"
         dlq_call = dlq_calls[0]
-        assert dlq_call.args[1:3] == (1, "telegram_export_dead")
-        dlq_entry = json.loads(dlq_call.args[3])
+        assert dlq_call.args[1:3] == (5, "telegram_export_dead")
+        dlq_entry = json.loads(dlq_call.args[7])
         assert "JSON parse error" in dlq_entry["reason"]
         assert dlq_entry["raw"] == "not valid json {"
         # Payload and metadata cleanup happen in one Redis transaction.
         discard = next(c for c in mock_client.eval.call_args_list
                        if "claim staging queue" in c.args[0])
-        assert discard.args[1:4] == (3, "staging:jobs", "telegram_export_processing")
+        assert discard.args[4:6] == ("staging:jobs", "telegram_export_processing")
         assert discard.args[-2:] == ("not valid json {", "")
         assert "LTRIM" in dlq_call.args[0]
         assert "EXPIRE" in dlq_call.args[0]
-        assert dlq_call.args[4:] == (1000, 30 * 24 * 60 * 60)
+        assert dlq_call.args[8:10] == (1000, 30 * 24 * 60 * 60)
 
     async def test_validation_error_moves_to_dlq(self):
         invalid_job = json.dumps({"task_id": "t1"})  # Missing user_id, chat_id
@@ -516,8 +496,8 @@ class TestDeadLetterQueue:
         dlq_calls = self._dlq_calls(mock_client)
         assert len(dlq_calls) == 1, "Невалидная задача должна ровно один раз уйти в DLQ"
         dlq_call = dlq_calls[0]
-        assert dlq_call.args[1:3] == (1, "telegram_export_dead")
-        dlq_entry = json.loads(dlq_call.args[3])
+        assert dlq_call.args[1:3] == (5, "telegram_export_dead")
+        dlq_entry = json.loads(dlq_call.args[7])
         assert "Validation error" in dlq_entry["reason"]
         discard = next(c for c in mock_client.eval.call_args_list
                        if "claim staging queue" in c.args[0])
@@ -535,10 +515,10 @@ class TestDeadLetterQueue:
         result = await consumer.get_job()
 
         assert result is None
-        assert mock_client.xadd.call_count == 1, "DLQ должен опубликовать export.failed для task_id"
-        stream_key, payload_dict = mock_client.xadd.call_args.args
-        assert stream_key == "stats:events"
-        payload = json.loads(payload_dict["payload"])
+        [transfer] = self._dlq_calls(mock_client)
+        assert transfer.args[3] == "stats:events"
+        assert "redis.pcall('XADD'" in transfer.args[0]
+        payload = json.loads(transfer.args[-3])
         assert payload["type"] == "export.failed"
         assert payload["task_id"] == "sub_abc123"
         assert "DLQ" in payload["error"]
@@ -553,6 +533,7 @@ class TestDeadLetterQueue:
         consumer = self._make_consumer(mock_client)
         await consumer.get_job()
 
+        assert self._dlq_calls(mock_client)[0].args[-3] == ""
         assert mock_client.xadd.call_count == 0, "Если task_id не извлечь, publish пропускается"
 
     async def test_valid_job_does_not_go_to_dlq(self):
@@ -932,68 +913,30 @@ class TestStagingDurability:
         recovered_pipe.execute.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_mark_job_failed_untracks_and_removes_staging(self):
-        import json as _json
-        staging_meta = _json.dumps({
-            "payload": '{"task_id":"task_123"}',
-            "queue": "telegram_export_processing"
-        })
-        mock_client = AsyncMock()
-        mock_client.get = AsyncMock(return_value=staging_meta)
-
-        mock_pipe = MagicMock()
-        mock_pipe.execute = AsyncMock(return_value=[1, 1, 1, 1, True])
-        mock_client.pipeline = MagicMock(return_value=mock_pipe)
-
-        consumer = self._make_consumer(mock_client)
-        await consumer.mark_job_failed("task_123", "some error")
-
-        mock_client.pipeline.assert_called_once_with(transaction=True)
-        mock_pipe.srem.assert_called_with("staging:jobs", "task_123")
-        mock_pipe.lrem.assert_called_once_with(
-            "telegram_export_processing", 1, '{"task_id":"task_123"}'
-        )
-
-    @pytest.mark.asyncio
-    async def test_mark_job_completed_with_bot_user_id_publishes_completed_event(self):
-        """Sentinel: 0-message экспорт должен публиковать export.completed в stats:events."""
-        import json as _json
-        staging_meta = _json.dumps({
-            "payload": '{"task_id":"task_999"}',
-            "queue": "telegram_export_processing"
-        })
-        mock_client = AsyncMock()
-        mock_client.get = AsyncMock(return_value=staging_meta)
-        mock_pipe = MagicMock()
-        mock_pipe.__aenter__ = AsyncMock(return_value=mock_pipe)
-        mock_pipe.__aexit__ = AsyncMock(return_value=None)
-        mock_pipe.watch = AsyncMock()
-        mock_pipe.get = AsyncMock(side_effect=[None, staging_meta])
-        mock_pipe.execute = AsyncMock(return_value=[1, 1, 1, 1, True, b"1-0"])
-        mock_client.pipeline = MagicMock(return_value=mock_pipe)
-
-        with patch('queue_consumer.settings') as mock_settings:
-            mock_settings.REDIS_HOST = "redis"
-            mock_settings.REDIS_PORT = 6379
-            mock_settings.REDIS_DB = 0
-            mock_settings.REDIS_PASSWORD = None
-            mock_settings.REDIS_QUEUE_NAME = "telegram_export"
-            mock_settings.STATS_STREAM_KEY = "stats:events"
-
-            consumer = QueueConsumer()
-            consumer.redis_client = mock_client
-
-        result = await consumer.mark_job_completed("task_999", bot_user_id=42)
-
-        assert result is True
-        mock_pipe.xadd.assert_called_once()
-        mock_pipe.execute.assert_awaited_once()
-        payload_str = mock_pipe.xadd.call_args.args[1]["payload"]
-        event = _json.loads(payload_str)
-        assert event["type"] == "export.completed"
-        assert event["task_id"] == "task_999"
-        assert event.get("bot_user_id") == 42
+    @pytest.mark.parametrize("failed", [True, False])
+    async def test_terminal_event_untracks_and_removes_staging(self, failed):
+        client = AsyncMock()
+        consumer = self._make_consumer(client)
+        meta = json.dumps({"payload": '{"task_id":"task_123"}', "queue": consumer.staging_name})
+        client.get.return_value = meta
+        client.eval.return_value = 1
+        if failed:
+            assert await consumer.mark_job_failed("task_123", "some error", bot_user_id=42)
+        else:
+            assert await consumer.mark_job_completed("task_123", bot_user_id=42, messages_count=0)
+        client.eval.assert_awaited_once()
+        args = client.eval.await_args.args
+        assert args[4:7] == ("stats:events", "staging:jobs", consumer.staging_name)
+        assert args[-2:] == (meta, '{"task_id":"task_123"}')
+        assert "redis.call('SREM', KEYS[4], ARGV[1])" in args[0]
+        assert "redis.call('LREM', KEYS[5], 1, ARGV[6])" in args[0]
+        event = json.loads(args[14])
+        assert event["type"] == ("export.failed" if failed else "export.completed")
+        assert event["task_id"] == "task_123"
+        assert event["bot_user_id"] == 42
         assert "subscription_id" not in event
+        if not failed:
+            assert event["messages_count"] == 0
 
     @pytest.mark.asyncio
     async def test_publish_cancelled_event_includes_task_and_user(self):
@@ -1082,3 +1025,37 @@ async def test_claim_after_error_defers_until_recovery_has_scanned_every_lane():
     assert await consumer.get_job() is None
     assert (await consumer.get_job()).task_id == "ok"
     assert [c.args[1] for c in consumer.redis_client.eval.await_args_list] == [8, 3, 3, 3, 3, 8]
+
+
+@pytest.mark.parametrize("case", ["opposite", "metadata", "stream", "retry"])
+async def test_failure_commit_checks_destinations_before_mutation(case):
+    consumer = QueueConsumer()
+    consumer.redis_client = AsyncMock()
+    consumer.redis_client.get.return_value = "[]" if case == "metadata" else None
+    consumer.redis_client.eval.return_value = 2 if case == "retry" else 0
+    if case == "stream":
+        consumer.redis_client.eval.side_effect = RuntimeError("wrong type")
+    job = ExportRequest(task_id="failed", chat_id=900, user_id=42)
+    assert await consumer.mark_job_failed(job.task_id, "err", job=job) is (case == "retry")
+    if case == "metadata":
+        consumer.redis_client.eval.assert_not_awaited()
+    else:
+        consumer.redis_client.eval.assert_awaited_once()
+
+
+@pytest.mark.parametrize("chat", [900, "valid_channel", "secret:fixture"])
+async def test_invalid_claim_event_keeps_safe_context_without_validation_input(chat):
+    consumer = QueueConsumer()
+    consumer.redis_client = AsyncMock()
+    raw = json.dumps({
+        "task_id": "bad_limit", "limit": "secret:fixture", "chat_id": chat,
+        "user_id": 42, "subscription_id": 88, "source": "subscription", "topic_id": 5,
+    })
+    consumer.redis_client.eval.side_effect = [(consumer.staging_subscription_name, raw), 1]
+    assert await consumer.get_job() is None
+    args = consumer.redis_client.eval.await_args.args
+    assert "secret:fixture" not in args[-3]
+    event = json.loads(args[-3])
+    assert event["subscription_id"] == 88 and event["source"] == "subscription"
+    assert event["topic_id"] == 5 and event["bot_user_id"] == 42
+    assert event.get("chat_id_raw") == (None if chat == "secret:fixture" else str(chat))

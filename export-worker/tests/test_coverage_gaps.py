@@ -538,9 +538,9 @@ class TestQueueConsumerDLQ:
         # DLQ: rpush на <queue>_dead
         dlq_call = consumer.redis_client.eval.await_args
         assert dlq_call.args[2].endswith("_dead")
-        discard = consumer.redis_client.eval.await_args_list[-2]
+        discard = dlq_call
         assert "LREM" in discard.args[0]
-        assert discard.args[5] == "{not-json"
+        assert discard.args[-2] == "{not-json"
 
     @pytest.mark.asyncio
     async def test_invalid_schema_moved_to_dlq(self, consumer):
@@ -561,7 +561,8 @@ class TestQueueConsumerDLQ:
     async def test_move_to_dlq_swallows_errors(self, consumer):
         # Если сам DLQ упал — не должно пробросить
         consumer.redis_client.eval = AsyncMock(side_effect=RuntimeError("boom"))
-        await consumer._move_to_dlq('{"x": 1}', "test reason")
+        await consumer._move_to_dlq('{"x": 1}', "test reason", consumer.staging_name)
+        assert consumer._pending_rejection
 
 
 # ─────────────────────────────────────────────────────────────────────────────

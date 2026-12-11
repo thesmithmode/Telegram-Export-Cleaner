@@ -1151,11 +1151,11 @@ class TestQueueConsumerEdges:
 
     async def test_publish_failed_event_with_all_fields(self):
         qc = self._make()
-        qc.redis_client.xadd = AsyncMock()
-        with patch("queue_consumer.settings") as s:
-            s.STATS_STREAM_KEY = "stats:events"
-            await qc._publish_failed_event("t1", "err", subscription_id=5, bot_user_id=9)
-        qc.redis_client.xadd.assert_awaited_once()
+        qc.redis_client.get.return_value = None
+        qc.redis_client.eval.return_value = 1
+        assert await qc.mark_job_failed("t1", "err", subscription_id=5, bot_user_id=9)
+        event = json.loads(qc.redis_client.eval.await_args.args[14])
+        assert event["subscription_id"] == 5 and event["bot_user_id"] == 9
 
     async def test_recover_staging_jobs_exception_swallowed(self):
         qc = self._make()
@@ -1263,22 +1263,22 @@ class TestQueueConsumerEdges:
         qc.redis_client.xadd = AsyncMock()
         with patch("queue_consumer.settings") as s:
             s.STATS_STREAM_KEY = "stats:events"
-            await qc._move_to_dlq(json.dumps({"task_id": "t1"}), "bad")
+            await qc._move_to_dlq(json.dumps({"task_id": "t1"}), "bad", qc.staging_name)
         qc.redis_client.eval.assert_awaited()
-        qc.redis_client.xadd.assert_awaited()
+        assert json.loads(qc.redis_client.eval.await_args.args[-3])["type"] == "export.failed"
 
     async def test_move_to_dlq_unparseable_swallows_xadd(self):
         qc = self._make()
         qc.redis_client.eval = AsyncMock()
-        await qc._move_to_dlq("not-json", "bad")
+        await qc._move_to_dlq("not-json", "bad", qc.staging_name)
         qc.redis_client.eval.assert_awaited()
 
     async def test_move_to_dlq_script_exception_swallowed(self):
         qc = self._make()
         qc.redis_client.eval = AsyncMock(side_effect=RuntimeError("r"))
-        await qc._move_to_dlq(json.dumps({"task_id": "t1"}), "bad")
+        await qc._move_to_dlq(json.dumps({"task_id": "t1"}), "bad", qc.staging_name)
 
     async def test_move_to_dlq_no_redis(self):
         qc = self._make()
         qc.redis_client = None
-        await qc._move_to_dlq("{}", "bad")
+        await qc._move_to_dlq("{}", "bad", qc.staging_name)

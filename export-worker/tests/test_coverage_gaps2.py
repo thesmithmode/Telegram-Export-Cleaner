@@ -412,13 +412,11 @@ class TestQueueConsumerMarkExceptions:
         assert await c.mark_job_failed("t1", "err") is False
 
     @pytest.mark.asyncio
-    async def test_mark_failed_pipeline_error(self, consumer):
-        consumer.redis_client.get = AsyncMock(return_value=None)
-        pipe = MagicMock()
-        pipe.execute = AsyncMock(side_effect=RuntimeError("pipeline fail"))
-        consumer.redis_client.pipeline = MagicMock(return_value=pipe)
+    async def test_mark_failed_script_error(self, consumer):
+        consumer.redis_client.get.return_value = None
+        consumer.redis_client.eval.side_effect = RuntimeError("script failed")
         assert await consumer.mark_job_failed("t1", "err") is False
-        pipe.execute.assert_awaited_once()
+        consumer.redis_client.eval.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_mark_completed_with_staging_metadata_success(self, consumer):
@@ -459,12 +457,11 @@ class TestQueueConsumerMarkExceptions:
 
     @pytest.mark.asyncio
     async def test_mark_failed_idempotent_when_already_final(self, consumer):
-        consumer.redis_client.get = AsyncMock(return_value=None)
-        pipe = MagicMock()
-        pipe.execute = AsyncMock(return_value=[1, 1, None])
-        consumer.redis_client.pipeline = MagicMock(return_value=pipe)
+        consumer.redis_client.get.return_value = None
+        consumer.redis_client.eval.return_value = 2
         assert await consumer.mark_job_failed("t1", "err") is False
-        pipe.execute.assert_awaited_once()
+        consumer.redis_client.eval.assert_awaited_once()
+        consumer.redis_client.xadd.assert_not_awaited()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -643,11 +640,16 @@ class TestQueueConsumerMisc:
         assert await c.recover_staging_jobs() == 0
 
     @pytest.mark.asyncio
-    async def test_publish_failed_event_exception_silent(self):
+    async def test_dead_letter_transfer_retries_after_stream_failure(self):
         c = QueueConsumer()
         c.redis_client = AsyncMock()
-        c.redis_client.xadd = AsyncMock(side_effect=RuntimeError("stream down"))
-        await c._publish_failed_event("t1", "error")  # не должно пробросить
+        c.redis_client.eval.side_effect = [RuntimeError("stream down"), 1]
+        await c._move_to_dlq('{"task_id":"t1"}', "error", c.staging_name)
+        assert c._pending_rejection
+        assert await c.get_job() is None
+        assert c._pending_rejection is None
+        first, retry = c.redis_client.eval.await_args_list
+        assert first.args[-2:] == retry.args[-2:] == ('{"task_id":"t1"}', "t1")
 
     @pytest.mark.asyncio
     async def test_context_manager(self):
