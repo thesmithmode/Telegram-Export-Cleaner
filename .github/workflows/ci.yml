@@ -315,10 +315,13 @@ jobs:
           fi
 
           IDEM_KEY="smoke-idem-test-key-1234567890"
-          curl -s -o /dev/null -X POST \
-            -H "X-API-Key: $API_KEY" \
-            -H "Idempotency-Key: $IDEM_KEY" \
-            "$BASE/api/convert" || true
+          printf '%s' '{"messages":[]}' > "$RUNNER_TEMP/empty-export.json"
+          check "missing file releases key" "400" \
+            "$(curl -s -o /dev/null -w "%{http_code}" -F other=bad \
+              -H "X-API-Key: $API_KEY" -H "Idempotency-Key: $IDEM_KEY" "$BASE/api/convert")"
+          check "corrected conversion" "200" \
+            "$(curl -s -o /dev/null -w "%{http_code}" -F "file=@$RUNNER_TEMP/empty-export.json" \
+              -H "X-API-Key: $API_KEY" -H "Idempotency-Key: $IDEM_KEY" "$BASE/api/convert")"
           check "idempotency duplicate → 409" "409" \
             "$(curl -s -o /dev/null -w "%{http_code}" -X POST \
               -H "X-API-Key: $API_KEY" \
