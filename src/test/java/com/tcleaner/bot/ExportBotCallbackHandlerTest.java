@@ -663,6 +663,21 @@ class ExportBotCallbackHandlerTest {
     class SubConfirmCallback {
 
         @Test
+        void onlyTheCurrentPromptCanConfirmEvenWhenAnOlderButtonStillExists() {
+            ChatSubscription sub = new ChatSubscription();
+            sub.setBotUserId(23L);
+            sub.setConfirmSentAt(java.time.Instant.now());
+            sub.setConfirmToken("current");
+            when(subscriptionServiceMock.findById(5L)).thenReturn(Optional.of(sub));
+            handler.handleCallbackSafe(makeCallback(23L, "sub_confirm:5:old"));
+            handler.handleCallbackSafe(makeCallback(23L, "sub_confirm:5"));
+            verify(subscriptionServiceMock, never()).confirmReceived(anyLong());
+            verify(subscriptionServiceMock, never()).confirmReceived(anyLong(), anyString());
+            handler.handleCallbackSafe(makeCallback(23L, "sub_confirm:5:current"));
+            verify(subscriptionServiceMock).confirmReceived(5L, "current");
+        }
+
+        @Test
         void oldPromptWithoutPendingConfirmationCannotChangeTheSubscription() {
             ChatSubscription sub = new ChatSubscription();
             sub.setBotUserId(23L);
@@ -711,6 +726,7 @@ class ExportBotCallbackHandlerTest {
         void validSubscription() {
             ChatSubscription sub = new ChatSubscription();
             sub.setBotUserId(23L);
+            sub.setConfirmSentAt(java.time.Instant.now());
             when(subscriptionServiceMock.findById(5L)).thenReturn(Optional.of(sub));
 
             handler.handleCallbackSafe(makeCallback(23L, ExportBot.CB_SUB_CONFIRM_PREFIX + "5"));

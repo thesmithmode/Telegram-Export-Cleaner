@@ -91,21 +91,21 @@ class ConfirmationSchedulerTest {
         ChatSubscription sub2 = sub(SUB_ID_2, BOT_USER_ID_2);
         when(repository.findDueForConfirmation(any())).thenReturn(List.of(sub1, sub2));
         successfulConfirmationSend();
-        when(subscriptionService.markConfirmSentIfUnchanged(anyLong(), any())).thenReturn(true);
+        when(subscriptionService.markConfirmSentIfUnchanged(anyLong(), any(), anyString())).thenReturn(true);
 
         InlineKeyboardMarkup kb = mock(InlineKeyboardMarkup.class);
         when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.RU);
         when(userUpserter.resolveLanguage(BOT_USER_ID_2)).thenReturn(BotLanguage.RU);
-        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_1))).thenReturn(kb);
-        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_2))).thenReturn(kb);
+        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_1), anyString())).thenReturn(kb);
+        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_2), anyString())).thenReturn(kb);
         when(i18n.msg(eq(BotLanguage.RU), eq("bot.sub.confirm.request"))).thenReturn("Подтвердите подписку");
 
         scheduler.sendConfirmationPrompts(Instant.now());
 
         verify(messenger).trySendWithKeyboardOutcome(BOT_USER_ID_1, "Подтвердите подписку", kb);
         verify(messenger).trySendWithKeyboardOutcome(BOT_USER_ID_2, "Подтвердите подписку", kb);
-        verify(subscriptionService).markConfirmSentIfUnchanged(SUB_ID_1, sub1.getLastConfirmAt());
-        verify(subscriptionService).markConfirmSentIfUnchanged(SUB_ID_2, sub2.getLastConfirmAt());
+        verify(subscriptionService).markConfirmSentIfUnchanged(eq(SUB_ID_1), eq(sub1.getLastConfirmAt()), anyString());
+        verify(subscriptionService).markConfirmSentIfUnchanged(eq(SUB_ID_2), eq(sub2.getLastConfirmAt()), anyString());
     }
 
     @Test
@@ -118,20 +118,20 @@ class ConfirmationSchedulerTest {
         InlineKeyboardMarkup kb = mock(InlineKeyboardMarkup.class);
         when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.RU);
         when(userUpserter.resolveLanguage(BOT_USER_ID_2)).thenReturn(BotLanguage.RU);
-        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_1))).thenReturn(kb);
-        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_2))).thenReturn(kb);
+        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_1), anyString())).thenReturn(kb);
+        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_2), anyString())).thenReturn(kb);
         when(i18n.msg(eq(BotLanguage.RU), eq("bot.sub.confirm.request"))).thenReturn("Подтвердите подписку");
 
         doThrow(new RuntimeException("boom"))
                 .when(messenger).trySendWithKeyboardOutcome(eq(BOT_USER_ID_1), anyString(), any());
         when(messenger.trySendWithKeyboardOutcome(eq(BOT_USER_ID_2), anyString(), any()))
                 .thenReturn(BotMessenger.SendOutcome.DELIVERED);
-        when(subscriptionService.markConfirmSentIfUnchanged(anyLong(), any())).thenReturn(true);
+        when(subscriptionService.markConfirmSentIfUnchanged(anyLong(), any(), anyString())).thenReturn(true);
 
         scheduler.sendConfirmationPrompts(Instant.now());
 
-        verify(subscriptionService, never()).markConfirmSentIfUnchanged(eq(SUB_ID_1), any());
-        verify(subscriptionService).markConfirmSentIfUnchanged(eq(SUB_ID_2), any());
+        verify(subscriptionService, never()).markConfirmSentIfUnchanged(eq(SUB_ID_1), any(), anyString());
+        verify(subscriptionService).markConfirmSentIfUnchanged(eq(SUB_ID_2), any(), anyString());
         verify(messenger).trySendWithKeyboardOutcome(BOT_USER_ID_2, "Подтвердите подписку", kb);
     }
 
@@ -144,13 +144,13 @@ class ConfirmationSchedulerTest {
         ConfirmationScheduler schedulerWithTelegram = schedulerWithTelegram(telegram);
         when(repository.findDueForConfirmation(any())).thenReturn(List.of(sub(SUB_ID_1, BOT_USER_ID_1)));
         when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.RU);
-        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_1)))
+        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_1), anyString()))
                 .thenReturn(mock(InlineKeyboardMarkup.class));
         when(i18n.msg(eq(BotLanguage.RU), eq("bot.sub.confirm.request"))).thenReturn("confirm");
 
         schedulerWithTelegram.sendConfirmationPrompts(Instant.now());
 
-        verify(subscriptionService, never()).markConfirmSentIfUnchanged(eq(SUB_ID_1), any());
+        verify(subscriptionService, never()).markConfirmSentIfUnchanged(eq(SUB_ID_1), any(), anyString());
     }
 
     @Test
@@ -161,13 +161,13 @@ class ConfirmationSchedulerTest {
         ConfirmationScheduler schedulerWithTelegram = schedulerWithTelegram(telegram);
         when(repository.findDueForConfirmation(any())).thenReturn(List.of(sub(SUB_ID_1, BOT_USER_ID_1)));
         when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.RU);
-        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_1)))
+        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_1), anyString()))
                 .thenReturn(mock(InlineKeyboardMarkup.class));
         when(i18n.msg(eq(BotLanguage.RU), eq("bot.sub.confirm.request"))).thenReturn("confirm");
 
         schedulerWithTelegram.sendConfirmationPrompts(Instant.now());
 
-        verify(subscriptionService).markConfirmSentIfUnchanged(eq(SUB_ID_1), any());
+        verify(subscriptionService).markConfirmSentIfUnchanged(eq(SUB_ID_1), any(), anyString());
     }
 
     @Test
@@ -179,15 +179,15 @@ class ConfirmationSchedulerTest {
         ChatSubscription subscription = sub(SUB_ID_1, BOT_USER_ID_1);
         when(repository.findDueForConfirmation(any())).thenReturn(List.of(subscription));
         when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.RU);
-        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_1)))
+        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_1), anyString()))
                 .thenReturn(mock(InlineKeyboardMarkup.class));
         when(i18n.msg(eq(BotLanguage.RU), eq("bot.sub.confirm.request"))).thenReturn("confirm");
-        when(subscriptionService.markConfirmSentIfUnchanged(SUB_ID_1, subscription.getLastConfirmAt()))
+        when(subscriptionService.markConfirmSentIfUnchanged(eq(SUB_ID_1), eq(subscription.getLastConfirmAt()), anyString()))
                 .thenReturn(false);
 
         schedulerWithTelegram.sendConfirmationPrompts(Instant.now());
 
-        verify(subscriptionService).markConfirmSentIfUnchanged(SUB_ID_1, subscription.getLastConfirmAt());
+        verify(subscriptionService).markConfirmSentIfUnchanged(eq(SUB_ID_1), eq(subscription.getLastConfirmAt()), anyString());
         verify(subscriptionService, never()).archiveUnreachableIfUnchanged(eq(SUB_ID_1), any());
     }
 
@@ -200,13 +200,13 @@ class ConfirmationSchedulerTest {
         ConfirmationScheduler schedulerWithTelegram = schedulerWithTelegram(telegram);
         when(repository.findDueForConfirmation(any())).thenReturn(List.of(sub(SUB_ID_1, BOT_USER_ID_1)));
         when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.RU);
-        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_1)))
+        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_1), anyString()))
                 .thenReturn(mock(InlineKeyboardMarkup.class));
         when(i18n.msg(eq(BotLanguage.RU), eq("bot.sub.confirm.request"))).thenReturn("confirm");
 
         schedulerWithTelegram.sendConfirmationPrompts(Instant.now());
 
-        verify(subscriptionService, never()).markConfirmSentIfUnchanged(eq(SUB_ID_1), any());
+        verify(subscriptionService, never()).markConfirmSentIfUnchanged(eq(SUB_ID_1), any(), anyString());
         verify(subscriptionService).archiveUnreachableIfUnchanged(eq(SUB_ID_1), any());
     }
 
@@ -219,13 +219,13 @@ class ConfirmationSchedulerTest {
         ConfirmationScheduler schedulerWithTelegram = schedulerWithTelegram(telegram);
         when(repository.findDueForConfirmation(any())).thenReturn(List.of(sub(SUB_ID_1, BOT_USER_ID_1)));
         when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.RU);
-        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_1)))
+        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_1), anyString()))
                 .thenReturn(mock(InlineKeyboardMarkup.class));
         when(i18n.msg(eq(BotLanguage.RU), eq("bot.sub.confirm.request"))).thenReturn("confirm");
 
         schedulerWithTelegram.sendConfirmationPrompts(Instant.now());
 
-        verify(subscriptionService, never()).markConfirmSentIfUnchanged(eq(SUB_ID_1), any());
+        verify(subscriptionService, never()).markConfirmSentIfUnchanged(eq(SUB_ID_1), any(), anyString());
         verify(subscriptionService, never()).archiveUnreachableIfUnchanged(eq(SUB_ID_1), any());
     }
 
@@ -296,23 +296,23 @@ class ConfirmationSchedulerTest {
         ChatSubscription subWithNoLang = sub(SUB_ID_2, BOT_USER_ID_2);
         when(repository.findDueForConfirmation(any())).thenReturn(List.of(subWithRu, subWithNoLang));
         successfulConfirmationSend();
-        when(subscriptionService.markConfirmSentIfUnchanged(anyLong(), any())).thenReturn(true);
+        when(subscriptionService.markConfirmSentIfUnchanged(anyLong(), any(), anyString())).thenReturn(true);
 
         InlineKeyboardMarkup kb = mock(InlineKeyboardMarkup.class);
         when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.RU);
         when(userUpserter.resolveLanguage(BOT_USER_ID_2)).thenReturn(BotLanguage.EN);
-        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_1))).thenReturn(kb);
-        when(keyboards.subConfirmKeyboard(eq(BotLanguage.EN), eq(SUB_ID_2))).thenReturn(kb);
+        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_1), anyString())).thenReturn(kb);
+        when(keyboards.subConfirmKeyboard(eq(BotLanguage.EN), eq(SUB_ID_2), anyString())).thenReturn(kb);
         when(i18n.msg(eq(BotLanguage.RU), eq("bot.sub.confirm.request"))).thenReturn("ru-text");
         when(i18n.msg(eq(BotLanguage.EN), eq("bot.sub.confirm.request"))).thenReturn("en-text");
 
         scheduler.sendConfirmationPrompts(Instant.now());
 
         // Для sub1 использован RU
-        verify(keyboards).subConfirmKeyboard(BotLanguage.RU, SUB_ID_1);
+        verify(keyboards).subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_1), anyString());
         verify(messenger).trySendWithKeyboardOutcome(BOT_USER_ID_1, "ru-text", kb);
         // Для sub2 использован EN (fallback)
-        verify(keyboards).subConfirmKeyboard(BotLanguage.EN, SUB_ID_2);
+        verify(keyboards).subConfirmKeyboard(eq(BotLanguage.EN), eq(SUB_ID_2), anyString());
         verify(messenger).trySendWithKeyboardOutcome(BOT_USER_ID_2, "en-text", kb);
     }
 

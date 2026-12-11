@@ -119,12 +119,13 @@ public class ConfirmationScheduler {
         for (ChatSubscription sub : due) {
             try {
                 BotLanguage lang = resolveLang(sub.getBotUserId());
-                InlineKeyboardMarkup kb = keyboards.subConfirmKeyboard(lang, sub.getId());
+                String token = UUID.randomUUID().toString().replace("-", "").substring(0, 24);
+                InlineKeyboardMarkup kb = keyboards.subConfirmKeyboard(lang, sub.getId(), token);
                 BotMessenger.SendOutcome outcome = messenger.trySendWithKeyboardOutcome(sub.getBotUserId(),
                         i18n.msg(lang, "bot.sub.confirm.request"), kb);
                 switch (outcome) {
                     case DELIVERED -> {
-                        if (subscriptionService.markConfirmSentIfUnchanged(sub.getId(), sub.getLastConfirmAt())) {
+                        if (subscriptionService.markConfirmSentIfUnchanged(sub.getId(), sub.getLastConfirmAt(), token)) {
                             log.info("Confirmation prompt sent for subscription {}", sub.getId());
                         } else {
                             log.info("Confirmation state changed while sending prompt for subscription {}", sub.getId());

@@ -121,6 +121,9 @@ public class ExportJobProducer {
             Long.class);
     private static final DefaultRedisScript<Long> ENQUEUE_SUBSCRIPTION = new DefaultRedisScript<>(
             ENQUEUE_HEADROOM + """
+                    -- Keep this receipt beyond the scheduler's seven-day retry horizon.
+                    -- The worker can remove job_json immediately after consumption.
+                    if redis.call('GET', KEYS[4]) == '1' then return 2 end
                     local queue_type = redis.call('TYPE', KEYS[3])
                     if type(queue_type) == 'table' then queue_type = queue_type.ok end
                     if queue_type ~= 'none' and queue_type ~= 'list' then
@@ -144,9 +147,14 @@ public class ExportJobProducer {
                         redis.call('DEL', KEYS[1])
                         return redis.error_reply('Could not store subscription queue metadata')
                     end
+                    local receipt = redis.pcall('SET', KEYS[4], '1', 'EX', 14 * 86400)
+                    if type(receipt) == 'table' and receipt.err then
+                        redis.call('DEL', KEYS[1], KEYS[2])
+                        return redis.error_reply('Could not store subscription receipt')
+                    end
                     local pushed = redis.pcall('RPUSH', KEYS[3], ARGV[1])
                     if type(pushed) == 'table' and pushed.err then
-                        redis.call('DEL', KEYS[1], KEYS[2])
+                        redis.call('DEL', KEYS[1], KEYS[2], KEYS[4])
                         return redis.error_reply('Could not append subscription job')
                     end
                     return 1
@@ -766,7 +774,12 @@ public class ExportJobProducer {
 
     public String enqueueSubscription(long userId, long userChatId, String chatIdentifier, Integer topicId,
                                       String fromDate, String toDate, long subscriptionId, boolean preserveLinks) {
-        String taskId = "sub_" + UUID.randomUUID().toString().replace("-", "").substring(0, TASK_ID_LENGTH);
+        // Stable across restarts and loss of the Redis response. Jobs without an
+        // explicit interval have no replay identity and remain independent.
+        UUID run = fromDate == null || toDate == null ? UUID.randomUUID()
+                : UUID.nameUUIDFromBytes((queueName + ":" + userId + ":" + subscriptionId + ":" + toDate)
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        String taskId = "sub_" + run.toString().replace("-", "");
 
         ExportJobPayload payload = ExportJobPayload.builder()
                 .taskId(taskId)
@@ -791,8 +804,12 @@ public class ExportJobProducer {
 
         String targetQueue = queueName + SUBSCRIPTION_QUEUE_SUFFIX;
         Long enqueued = redis.execute(ENQUEUE_SUBSCRIPTION,
-                List.of(JOB_JSON_PREFIX + taskId, "job_queue:" + taskId, targetQueue),
+                List.of(JOB_JSON_PREFIX + taskId, "job_queue:" + taskId, targetQueue,
+                        "subscription:accepted:" + taskId),
                 json, Long.toString(TimeUnit.MINUTES.toSeconds(ACTIVE_EXPORT_TTL_MINUTES)));
+        if (Long.valueOf(2L).equals(enqueued)) {
+            return taskId;
+        }
         if (Long.valueOf(-1L).equals(enqueued)) {
             throw new java.util.concurrent.RejectedExecutionException(
                     "Redis requires memory reserve for active export completion");

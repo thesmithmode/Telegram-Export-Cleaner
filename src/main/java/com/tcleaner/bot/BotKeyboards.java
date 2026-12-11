@@ -146,11 +146,16 @@ public class BotKeyboards {
      * Callback data: "sub_confirm:{subscriptionId}".
      */
     public InlineKeyboardMarkup subConfirmKeyboard(BotLanguage lang, long subscriptionId) {
+        return subConfirmKeyboard(lang, subscriptionId, null);
+    }
+
+    public InlineKeyboardMarkup subConfirmKeyboard(BotLanguage lang, long subscriptionId, String token) {
+        String callback = ExportBot.CB_SUB_CONFIRM_PREFIX + subscriptionId + (token == null ? "" : ":" + token);
         return InlineKeyboardMarkup.builder()
                 .keyboardRow(new InlineKeyboardRow(
                         InlineKeyboardButton.builder()
                                 .text(i18n.msg(lang, "bot.button.sub_confirm"))
-                                .callbackData(ExportBot.CB_SUB_CONFIRM_PREFIX + subscriptionId)
+                                .callbackData(callback)
                                 .build()))
                 .build();
     }

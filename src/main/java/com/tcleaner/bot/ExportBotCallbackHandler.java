@@ -354,11 +354,13 @@ public class ExportBotCallbackHandler {
 
     private void handleSubConfirmCallback(long chatId, long userId, int messageId, String idStr) {
         BotLanguage lang = resolveLanguage(userId);
+        String[] parts = idStr.split(":", 2);
+        String token = parts.length == 2 ? parts[1] : null;
         long subscriptionId;
         try {
-            subscriptionId = Long.parseLong(idStr);
+            subscriptionId = Long.parseLong(parts[0]);
         } catch (NumberFormatException ex) {
-            log.warn("Некорректный sub_confirm id: {}", idStr);
+            log.warn("Некорректный sub_confirm id");
             messenger.editMessage(chatId, messageId,
                     i18n.msg(lang, "bot.sub.confirm.invalid"), null);
             return;
@@ -372,7 +374,18 @@ public class ExportBotCallbackHandler {
                         i18n.msg(lang, "bot.sub.confirm.not_found"), null);
                 return;
             }
-            subscriptionService.confirmReceived(subscriptionId);
+            var subscription = subOpt.get();
+            if (subscription.getConfirmSentAt() == null
+                    || !java.util.Objects.equals(subscription.getConfirmToken(), token)) {
+                messenger.editMessage(chatId, messageId, i18n.msg(lang, "bot.sub.confirm.invalid"), null);
+                return;
+            }
+            // The service rechecks the pending request inside the write transaction.
+            if (token == null) {
+                subscriptionService.confirmReceived(subscriptionId);
+            } else {
+                subscriptionService.confirmReceived(subscriptionId, token);
+            }
             messenger.editMessage(chatId, messageId,
                     i18n.msg(lang, "bot.sub.confirm.ok"), null);
             log.info("Пользователь {} подтвердил подписку {}", userId, subscriptionId);

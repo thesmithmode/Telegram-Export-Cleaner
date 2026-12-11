@@ -62,6 +62,15 @@ public class ChatSubscription {
     @Column(name = "last_run_at")
     private Instant lastRunAt;
 
+    @Column(name = "dispatch_pending", nullable = false)
+    private boolean dispatchPending;
+
+    @Column(name = "dispatch_period_hours")
+    private Integer dispatchPeriodHours;
+
+    @Column(name = "dispatch_preserve_links", nullable = false)
+    private boolean dispatchPreserveLinks;
+
     @Column(name = "last_success_at")
     private Instant lastSuccessAt;
 
@@ -76,6 +85,10 @@ public class ChatSubscription {
 
     @Column(name = "confirm_sent_at")
     private Instant confirmSentAt;
+
+    @ToString.Exclude
+    @Column(name = "confirm_token")
+    private String confirmToken;
 
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
