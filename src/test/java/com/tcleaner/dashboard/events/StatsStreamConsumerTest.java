@@ -78,9 +78,11 @@ class StatsStreamConsumerTest {
         verify(redis, never()).opsForStream();
     }
 
-    @Test
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = StatsEventType.class,
+            names = {"EXPORT_CANCELLED", "EXPORT_FAILED", "EXPORT_COMPLETED"})
     @SuppressWarnings({"unchecked", "rawtypes"})
-    void failedCancellationNotificationRemainsPendingForRetry() throws Exception {
+    void failedTerminalNotificationRemainsPendingForRetry(StatsEventType type) throws Exception {
         BotExportStatusNotifier notifier = mock(BotExportStatusNotifier.class);
         AtomicBoolean firstDeliveryFails = new AtomicBoolean(true);
         org.mockito.Mockito.doAnswer(invocation -> {
@@ -91,23 +93,24 @@ class StatsStreamConsumerTest {
         }).when(notifier).handle(any(StatsEventPayload.class));
         ObjectProvider<BotExportStatusNotifier> notifierProvider = mock(ObjectProvider.class);
         when(notifierProvider.getIfAvailable()).thenReturn(notifier);
-        ObjectProvider<com.tcleaner.dashboard.service.ingestion.ExportEventIngestionService> noIngestion =
-                mock(ObjectProvider.class);
-        when(noIngestion.getIfAvailable()).thenReturn(null);
-        consumer = new StatsStreamConsumer(mapper, redis, props, noIngestion,
+        var ingestion = mock(ExportEventIngestionService.class);
+        ObjectProvider<ExportEventIngestionService> ingestionProvider = mock(ObjectProvider.class);
+        when(ingestionProvider.getIfAvailable()).thenReturn(ingestion);
+        consumer = new StatsStreamConsumer(mapper, redis, props, ingestionProvider,
                 notifierProvider, retryScheduler);
 
-        StatsEventPayload cancelled = StatsEventPayload.builder()
-                .type(StatsEventType.EXPORT_CANCELLED)
+        StatsEventPayload terminal = StatsEventPayload.builder()
+                .type(type)
                 .taskId("export_retry_notification")
                 .build();
         MapRecord<String, String, String> record = StreamRecords.newRecord()
                 .in(props.key())
                 .withId(RecordId.of("0-99"))
-                .ofMap(Map.of("payload", mapper.writeValueAsString(cancelled)));
+                .ofMap(Map.of("payload", mapper.writeValueAsString(terminal)));
 
         consumer.onMessage(record);
 
+        verify(ingestion, never()).ingest(any());
         verify(streamOps, never()).acknowledge(props.key(), props.group(), "0-99");
         var retryAction = org.mockito.ArgumentCaptor.forClass(Runnable.class);
         verify(retryScheduler).schedule(retryAction.capture(), any(Instant.class));
@@ -119,6 +122,7 @@ class StatsStreamConsumerTest {
         retryAction.getValue().run();
 
         verify(notifier, times(2)).handle(any(StatsEventPayload.class));
+        verify(ingestion, times(1)).ingest(any());
         verify(streamOps).acknowledge(props.key(), props.group(), "0-99");
     }
 

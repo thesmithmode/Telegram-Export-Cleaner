@@ -516,9 +516,20 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
                 }
                 return;
             }
-            if (aiFlow == null || !aiFlow.callback(callback, (Message) callback.getMessage(), admission)) {
-                callbackHandler.handleCallbackSafe(callback, admission);
+            String action = callback.getData();
+            long owner = callback.getFrom().getId();
+            if (aiFlow != null && aiFlow.callback(callback, (Message) callback.getMessage(), admission)) {
+                if ("ai:keys".equals(action) || "ai:add".equals(action)
+                        || action.startsWith("ai:offer:") || action.startsWith("ai:export:")) {
+                    commandHandler.resetSession(owner);
+                }
+                return;
             }
+            if (aiFlow != null && (BotKeyboards.NEW_EXPORT.equals(action) || CB_SETTINGS_OPEN.equals(action))) {
+                // Explicit navigation closes an input prompt, never an already submitted analysis.
+                aiFlow.clearCancelledFlow(owner);
+            }
+            callbackHandler.handleCallbackSafe(callback, admission);
             return;
         }
 

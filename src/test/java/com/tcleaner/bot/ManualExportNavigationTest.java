@@ -1,0 +1,173 @@
+package com.tcleaner.bot;
+
+import com.tcleaner.core.BotLanguage;
+import com.tcleaner.dashboard.service.FeedbackService;
+import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
+import com.tcleaner.dashboard.service.subscription.SubscriptionService;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.telegram.telegrambots.meta.api.objects.CallbackQuery;
+import org.telegram.telegrambots.meta.api.objects.User;
+import org.telegram.telegrambots.meta.api.objects.chat.Chat;
+import org.telegram.telegrambots.meta.api.objects.message.Message;
+import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
+
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Optional;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.contains;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+class ManualExportNavigationTest {
+    private static final long OWNER = 42L;
+    private final BotI18n i18n = new BotI18n(new BotI18nConfig().botMessageSource());
+    private final BotKeyboards keyboards = new BotKeyboards(i18n);
+    private final ExportJobProducer producer = mock(ExportJobProducer.class);
+    private final BotUserUpserter users = mock(BotUserUpserter.class);
+    private final BotMessenger messenger = mock(BotMessenger.class);
+    private final BotSessionRegistry sessions = new BotSessionRegistry();
+    private final ExportBotCommandHandler commands = new ExportBotCommandHandler(producer, messenger, i18n,
+            keyboards, sessions, users, new QueueDisplayBuilder(i18n));
+    private final ExportBotCallbackHandler callbacks = new ExportBotCallbackHandler(producer, messenger, i18n,
+            keyboards, sessions, users, mock(SubscriptionService.class), commands, mock(FeedbackService.class));
+    private InlineKeyboardMarkup screen;
+    private String text;
+    private BotLanguage language;
+
+    @BeforeEach
+    void captureScreens() {
+        language = BotLanguage.EN;
+        when(users.resolveLanguage(OWNER)).thenAnswer(call -> language);
+        when(users.getLanguage(OWNER)).thenAnswer(call -> Optional.of(language.getCode()));
+        doAnswer(call -> {
+            text = call.getArgument(1);
+            screen = call.getArgument(2);
+            return null;
+        }).when(messenger).sendWithKeyboard(eq(OWNER), anyString(), any());
+        doAnswer(call -> {
+            text = call.getArgument(2);
+            screen = call.getArgument(3);
+            return null;
+        }).when(messenger).editMessage(eq(OWNER), eq(7), anyString(), any());
+        doAnswer(call -> {
+            call.getArgument(1, Runnable.class).run();
+            return null;
+        }).when(messenger).withTaskMessageLock(anyString(), any());
+    }
+
+    private void enter(String input) {
+        commands.handleMessageText(OWNER, OWNER, input, BotWorkAdmission.IMMEDIATE);
+    }
+
+    private void click(String key) {
+        String label = i18n.msg(language, key);
+        assertThat(label).isNotEqualTo(key);
+        press(screen.getKeyboard().stream().flatMap(List::stream)
+                .filter(button -> button.getText().equals(label)).findFirst().orElseThrow().getCallbackData());
+    }
+
+    private void press(String data) {
+        assertThat(data.getBytes(StandardCharsets.UTF_8).length).isLessThanOrEqualTo(64);
+        var callback = new CallbackQuery();
+        callback.setId("fixture");
+        callback.setData(data);
+        callback.setFrom(User.builder().id(OWNER).firstName("Test").isBot(false).build());
+        var message = new Message();
+        message.setMessageId(7);
+        message.setChat(Chat.builder().id(OWNER).type("private").build());
+        callback.setMessage(message);
+        callbacks.handleCallbackSafe(callback);
+    }
+
+    @ParameterizedTest
+    @EnumSource(BotLanguage.class)
+    void everyLocaleOffersAnExportEntryAndAnExitFromEveryDateStep(BotLanguage lang) {
+        language = lang;
+        enter("/start");
+        click("bot.button.new_export");
+        assertThat(text).contains("https://t.me/");
+        click("bot.button.back");
+        assertThat(text).isEqualTo(i18n.msg(lang, "bot.start.help"));
+        enter("https://t.me/channel_a/371");
+        click("bot.button.date_range");
+        click("bot.button.from_start");
+        click("bot.button.main_menu");
+        assertThat(sessions.get(OWNER).getState()).isEqualTo(UserSession.State.IDLE);
+        assertThat(text).isEqualTo(i18n.msg(lang, "bot.start.help"));
+        click("bot.settings.title");
+        click("bot.settings.change_language");
+        click("bot.button.back");
+        assertThat(text).isEqualTo(i18n.msg(lang, "bot.settings.title"));
+    }
+
+    @Test
+    void goingBackOffersThePreviousStartWithoutTypingItAgain() {
+        enter("@channel_a");
+        click("bot.button.date_range");
+        enter("01.03.2025");
+        assertThat(text).contains("@channel_a", "01.03.2025");
+        click("bot.button.back");
+        press(screen.getKeyboard().stream().flatMap(List::stream)
+                .filter(button -> button.getText().contains("01.03.2025")).findFirst().orElseThrow().getCallbackData());
+        assertThat(sessions.get(OWNER).getState()).isEqualTo(UserSession.State.AWAITING_TO_DATE);
+        click("bot.button.to_today");
+        verify(producer).enqueue(eq(OWNER), eq(OWNER), eq("channel_a"), isNull(),
+                eq("2025-03-01T00:00:00"), isNull(), anyString());
+    }
+
+    @Test
+    void cancellingFromTheReminderUpdatesTheRealTaskMessage() {
+        when(producer.getActiveExport(OWNER)).thenReturn("export_active");
+        when(producer.getQueueMessageRef("export_active"))
+                .thenReturn(new ExportJobProducer.QueueMessageRef(OWNER, 88));
+        var accepted = new ExportJobProducer.CancelRequestResult(ExportJobProducer.CancelStatus.REQUESTED, false);
+        when(producer.requestCancelIfCurrent(OWNER, "export_active")).thenReturn(accepted);
+        enter("@channel_a");
+        click("bot.button.cancel_export");
+        verify(producer).completeCancelRequest(OWNER, "export_active", accepted, false);
+        verify(messenger).editMessageWithoutKeyboard(eq(OWNER), eq(88), contains("export_active"));
+        verify(producer, never()).storeQueueMsgId(anyString(), anyLong(), anyInt());
+    }
+
+    @Test
+    void todayCannotCompleteAnInvertedRange() {
+        enter("@channel_a");
+        click("bot.button.date_range");
+        enter("01.03.9999");
+        click("bot.button.to_today");
+        assertThat(text).contains(i18n.msg(language, "bot.error.reversed_dates"));
+        verify(producer, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString());
+        click("bot.button.back");
+        enter("01.03.2025");
+        click("bot.button.to_today");
+        verify(producer).enqueue(eq(OWNER), eq(OWNER), eq("channel_a"), isNull(),
+                eq("2025-03-01T00:00:00"), isNull(), anyString());
+    }
+
+    @Test
+    void activeExportShortcutCannotCancelAnotherTaskOrReplaceTheQueueReference() {
+        when(producer.getActiveExport(OWNER)).thenReturn("export_old");
+        when(producer.requestCancelIfCurrent(OWNER, "export_old")).thenReturn(
+                new ExportJobProducer.CancelRequestResult(ExportJobProducer.CancelStatus.NOT_ACTIVE, false));
+        enter("@channel_a");
+        click("bot.button.cancel_export");
+        verify(producer).requestCancelIfCurrent(OWNER, "export_old");
+        verify(producer, never()).storeQueueMsgId(anyString(), anyLong(), anyInt());
+        verify(producer, never()).completeCancelRequest(anyLong(), anyString(), any(), anyBoolean());
+    }
+}

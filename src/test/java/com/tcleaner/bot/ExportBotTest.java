@@ -813,7 +813,7 @@ class ExportBotTest {
         bot.consume(createTextMessageUpdate(123L, "@test_chat"));
         when(jobProducerMock.getActiveExport(123L)).thenReturn("existing-task");
         bot.consume(createCallbackUpdate(123L, ExportBot.CB_EXPORT_ALL));
-        verify(messengerMock).send(eq(123L), contains("existing-task"));
+        verify(messengerMock).sendWithKeyboard(eq(123L), contains("existing-task"), any());
         verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString());
     }
 
@@ -841,6 +841,20 @@ class ExportBotTest {
         verify(ai, org.mockito.Mockito.times(2)).callback(any(), any(), any());
         verify(securityGateMock, org.mockito.Mockito.times(3)).isAiFlooded(123L);
         verify(securityGateMock).isFlooded(123L);
+    }
+
+    @Test
+    void explicitSwitchesCloseTheInputDialogWithoutCancellingAnActiveJob() {
+        beginDateRange();
+        var ai = mock(BotAiFlow.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
+        when(ai.callback(any(), any(), any())).thenReturn(true, false);
+        bot.consume(createCallbackUpdate(123L, "ai:keys"));
+        assertThat(sessionRegistry.get(123L).getState()).isEqualTo(UserSession.State.IDLE);
+        bot.consume(createCallbackUpdate(123L, BotKeyboards.NEW_EXPORT));
+        verify(ai).clearCancelledFlow(123L);
+        verify(ai, never()).stopAnalysis(anyLong());
+        verify(jobProducerMock, never()).requestCancelIfCurrent(anyLong(), anyString());
     }
 
     @Test
@@ -1312,7 +1326,7 @@ class ExportBotTest {
 
             bot.consume(createTextMessageUpdate(123L, "@my_channel"));
 
-            verify(messengerMock).send(eq(123L), contains("уже есть активный экспорт"));
+            verify(messengerMock).sendWithKeyboard(eq(123L), contains("уже есть активный экспорт"), any());
             verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString());
         }
 

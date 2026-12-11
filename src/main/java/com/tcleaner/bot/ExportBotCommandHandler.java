@@ -206,8 +206,8 @@ public class ExportBotCommandHandler {
     public boolean checkActiveExportAndNotify(long chatId, long userId, BotLanguage lang) {
         String activeTaskId = jobProducer.getActiveExport(userId);
         if (activeTaskId != null) {
-            messenger.send(chatId,
-                    i18n.msg(lang, "bot.error.active_export_exists_id", activeTaskId));
+            messenger.sendWithKeyboard(chatId, i18n.msg(lang, "bot.error.active_export_exists_id", activeTaskId),
+                    keyboards.activeExportKeyboard(lang, activeTaskId));
             return true;
         }
         return false;
@@ -239,6 +239,10 @@ public class ExportBotCommandHandler {
         if (taskId == null) {
             return null;
         }
+        return cancelExport(owner, taskId);
+    }
+
+    ExportCancellation cancelExport(long owner, String taskId) {
         var result = jobProducer.requestCancelIfCurrent(owner, taskId);
         if (result.accepted()) {
             jobProducer.completeCancelRequest(owner, taskId, result, false);
@@ -386,10 +390,32 @@ public class ExportBotCommandHandler {
         UserSession session = getSession(userId);
         session.setFromDate(date.atStartOfDay().format(DateTimeFormatter.ISO_LOCAL_DATE_TIME));
         session.setState(UserSession.State.AWAITING_TO_DATE);
-        messenger.sendWithKeyboard(chatId,
-                i18n.msg(lang, "bot.prompt.from_date_set", date.format(BotInputParser.dateFormat()))
-                        + i18n.msg(lang, "bot.prompt.to_date_inline"),
-                keyboards.rangeKeyboard(lang, session));
+        messenger.sendWithKeyboard(chatId, toDatePrompt(lang, session), keyboards.rangeKeyboard(lang, session));
+    }
+
+    String toDatePrompt(BotLanguage lang, UserSession session) {
+        var date = LocalDateTime.parse(session.getFromDate()).toLocalDate();
+        return i18n.msg(lang, "bot.prompt.from_range_header", session.getChatDisplay()) + "\n"
+                + i18n.msg(lang, "bot.prompt.from_date_set", date.format(BotInputParser.dateFormat()))
+                + i18n.msg(lang, "bot.prompt.to_date_inline");
+    }
+
+    void finishDateRange(long chatId, long userId, int messageId, LocalDate date, BotWorkAdmission admission) {
+        UserSession session = getSession(userId);
+        LocalDate end = date == null ? LocalDate.now(ZoneOffset.UTC) : date;
+        if (session.getFromDate() != null && end.isBefore(LocalDateTime.parse(session.getFromDate()).toLocalDate())) {
+            BotLanguage lang = resolveLanguage(userId);
+            String error = i18n.msg(lang, "bot.error.reversed_dates");
+            var keyboard = keyboards.rangeKeyboard(lang, session);
+            if (messageId > 0) {
+                messenger.editMessage(chatId, messageId, error, keyboard);
+            } else {
+                messenger.sendWithKeyboard(chatId, error, keyboard);
+            }
+            return;
+        }
+        session.setToDate(date == null ? null : date.atTime(END_OF_DAY).toString());
+        startExport(chatId, userId, messageId, admission);
     }
 
     private void handleToDateInput(long chatId, long userId, String text, BotWorkAdmission admission) {
@@ -399,14 +425,7 @@ public class ExportBotCommandHandler {
             messenger.send(chatId, i18n.msg(lang, "bot.error.invalid_date_format"));
             return;
         }
-        UserSession session = getSession(userId);
-        if (session.getFromDate() != null && date.isBefore(LocalDateTime.parse(session.getFromDate()).toLocalDate())) {
-            messenger.sendWithKeyboard(chatId, i18n.msg(lang, "bot.error.reversed_dates"),
-                    keyboards.rangeKeyboard(lang, session));
-            return;
-        }
-        session.setToDate(date.atTime(END_OF_DAY).toString());
-        startExport(chatId, userId, 0, admission);
+        finishDateRange(chatId, userId, 0, date, admission);
     }
 
     private BotLanguage resolveLanguage(long userId) {
