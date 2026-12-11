@@ -60,7 +60,7 @@ class SubscriptionSchedulerTest {
                                                int periodHours, String desiredTimeMsk,
                                                Instant sinceDate, Instant lastSuccessAt) {
         return ChatSubscription.builder()
-                .id(id)
+                .id(id).version(1L)
                 .botUserId(botUserId)
                 .chatRefId(chatRefId)
                 .periodHours(periodHours)
@@ -106,7 +106,7 @@ class SubscriptionSchedulerTest {
     }
 
     @Test
-    @DisplayName("runDueSubscriptions: idle + кандидат в окне → enqueue вызван + recordRunStarted вызван")
+    @DisplayName("runDueSubscriptions: idle + кандидат в окне → enqueue вызван + claimRun вызван")
     void enqueuedAndRunStartedWhenIdleAndInWindow() {
         // Воркер свободен
 
@@ -120,13 +120,14 @@ class SubscriptionSchedulerTest {
 
         Chat testChat = chat(200L, "@testchat");
         when(chatRepository.findAllById(any())).thenReturn(List.of(testChat));
+        when(subscriptionService.claimRun(anyLong(), eq(1L))).thenReturn(true);
         when(jobProducer.enqueueSubscription(anyLong(), anyLong(), anyString(), isNull(), anyString(), anyString(), anyLong(), eq(false)))
                 .thenReturn("sub_abc123");
 
         scheduler.runDueSubscriptions();
 
         verify(jobProducer).enqueueSubscription(eq(100L), eq(100L), eq("@testchat"), isNull(), any(), any(), eq(1L), eq(false));
-        verify(subscriptionService).recordRunStarted(1L);
+        verify(subscriptionService).claimRun(1L, 1L);
     }
 
     @Test
@@ -136,6 +137,7 @@ class SubscriptionSchedulerTest {
         var target = chat(200L, "@testchat");
         target.setTopicId(317);
         sub.setPreserveLinks(true);
+        when(subscriptionService.claimRun(1L, 1L)).thenReturn(true);
         when(repository.findDueForRun(any())).thenReturn(List.of(sub));
         when(chatRepository.findAllById(any())).thenReturn(List.of(target));
 
@@ -154,6 +156,7 @@ class SubscriptionSchedulerTest {
         ChatSubscription sub = activeSub(1L, 100L, 200L, 24, desiredTime, sinceDate, null);
         when(repository.findDueForRun(any())).thenReturn(List.of(sub));
         when(chatRepository.findAllById(any())).thenReturn(List.of(chat(200L, "@testchat")));
+        when(subscriptionService.claimRun(anyLong(), eq(1L))).thenReturn(true);
         when(jobProducer.enqueueSubscription(anyLong(), anyLong(), anyString(), isNull(), anyString(), anyString(), anyLong(), eq(false)))
                 .thenReturn("sub_abc");
 
@@ -207,11 +210,11 @@ class SubscriptionSchedulerTest {
         scheduler.runDueSubscriptions();
 
         verify(jobProducer, never()).enqueueSubscription(anyLong(), anyLong(), anyString(), isNull(), anyString(), anyString(), anyLong(), eq(false));
-        verify(subscriptionService, never()).recordRunStarted(anyLong());
+        verify(subscriptionService, never()).claimRun(anyLong(), anyLong());
     }
 
     @Test
-    @DisplayName("runDueSubscriptions: исключение при enqueueSubscription → recordRunStarted уже вызван (anti-duplicate), затем recordFailure")
+    @DisplayName("runDueSubscriptions: исключение при enqueueSubscription → claimRun уже вызван (anti-duplicate), затем recordFailure")
     void recordsFailureOnException() {
 
         // Подписка в допустимом окне и период истёк
@@ -221,14 +224,15 @@ class SubscriptionSchedulerTest {
 
         when(repository.findDueForRun(any())).thenReturn(List.of(sub));
         when(chatRepository.findAllById(any())).thenReturn(List.of(chat(200L, "@boom")));
+        when(subscriptionService.claimRun(anyLong(), eq(1L))).thenReturn(true);
         when(jobProducer.enqueueSubscription(anyLong(), anyLong(), anyString(), isNull(), anyString(), anyString(), anyLong(), eq(false)))
                 .thenThrow(new RuntimeException("Redis недоступен"));
 
         scheduler.runDueSubscriptions();
 
-        // recordRunStarted вызывается ДО enqueue: если процесс упадёт между шагами,
+        // claimRun вызывается ДО enqueue: если процесс упадёт между шагами,
         // подписка не выстрелит повторно в следующем тике (lastRunAt уже выставлен).
-        verify(subscriptionService).recordRunStarted(4L);
+        verify(subscriptionService).claimRun(4L, 1L);
         verify(subscriptionService).recordFailure(4L);
     }
 
@@ -260,6 +264,7 @@ class SubscriptionSchedulerTest {
         ChatSubscription sub = activeSub(20L, 100L, 200L, 24, desiredTime, sinceDate, null);
         when(repository.findDueForRun(any())).thenReturn(List.of(sub));
         when(chatRepository.findAllById(any())).thenReturn(List.of(chat(200L, "@testchat")));
+        when(subscriptionService.claimRun(anyLong(), eq(1L))).thenReturn(true);
         when(jobProducer.enqueueSubscription(anyLong(), anyLong(), anyString(), isNull(), anyString(), anyString(), anyLong(), eq(false)))
                 .thenReturn("sub_utc");
 
@@ -560,13 +565,14 @@ class SubscriptionSchedulerTest {
         when(repository.findDueForRun(any())).thenReturn(List.of(sub1, sub2));
         // Chat для chatRefId=300 найден, для 999 — нет (batch findAllById возвращает только 300)
         when(chatRepository.findAllById(any())).thenReturn(List.of(chat(300L, "@ok")));
+        when(subscriptionService.claimRun(anyLong(), eq(1L))).thenReturn(true);
         when(jobProducer.enqueueSubscription(anyLong(), anyLong(), anyString(), isNull(), anyString(), anyString(), anyLong(), eq(false)))
                 .thenReturn("sub_ok");
 
         scheduler.runDueSubscriptions();
 
         verify(subscriptionService).recordFailure(5L);
-        verify(subscriptionService).recordRunStarted(6L);
+        verify(subscriptionService).claimRun(6L, 1L);
     }
 
     // ─── Round 2 coverage: error-paths runDueSubscriptions ────────────────────
@@ -595,7 +601,7 @@ class SubscriptionSchedulerTest {
 
         verify(jobProducer, never()).enqueueSubscription(anyLong(), anyLong(), anyString(), isNull(),
                 anyString(), anyString(), anyLong(), eq(false));
-        verify(subscriptionService, never()).recordRunStarted(anyLong());
+        verify(subscriptionService, never()).claimRun(anyLong(), anyLong());
     }
 
     @Test
@@ -608,6 +614,7 @@ class SubscriptionSchedulerTest {
         Chat chatStub = chat(800L, "@chat800");
         when(repository.findDueForRun(any())).thenReturn(List.of(sub));
         when(chatRepository.findAllById(any())).thenReturn(List.of(chatStub));
+        when(subscriptionService.claimRun(anyLong(), eq(1L))).thenReturn(true);
         when(jobProducer.enqueueSubscription(anyLong(), anyLong(), anyString(), isNull(),
                 anyString(), anyString(), anyLong(), eq(false)))
                 .thenThrow(new RuntimeException("Queue full"));
@@ -660,6 +667,20 @@ class SubscriptionSchedulerTest {
 
         verify(jobProducer, never()).enqueueSubscription(anyLong(), anyLong(), anyString(), isNull(),
                 anyString(), anyString(), anyLong(), eq(false));
+        verify(repository).claimRun(eq(234L), eq(5L), any());
         verify(repository, never()).save(any(ChatSubscription.class));
+    }
+
+    @Test
+    void failedClaimCannotCountAsAnExportFailureOrSendAJob() {
+        var sub = activeSub(235L, 80L, 800L, 24, mskHhMm(4),
+                Instant.now().minus(Duration.ofHours(25)), null);
+        when(repository.findDueForRun(any())).thenReturn(List.of(sub));
+        when(chatRepository.findAllById(any())).thenReturn(List.of(chat(800L, "@chat800")));
+        when(subscriptionService.claimRun(235L, 1L)).thenThrow(new IllegalStateException("DB unavailable"));
+        scheduler.runDueSubscriptions();
+        verify(subscriptionService, never()).recordFailure(anyLong());
+        verify(jobProducer, never()).enqueueSubscription(anyLong(), anyLong(), anyString(), isNull(),
+                anyString(), anyString(), anyLong(), eq(false));
     }
 }

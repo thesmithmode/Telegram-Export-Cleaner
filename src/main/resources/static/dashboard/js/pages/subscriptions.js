@@ -76,6 +76,7 @@
     const MAX_JOB_MS = 4 * 60 * 60 * 1000; // 4 часа — максимальная длительность экспорта
 
     function computeNextRun(sub) {
+        if (sub.status !== "ACTIVE") return "—";
         const success = sub.lastSuccessAt ? new Date(sub.lastSuccessAt).getTime() : null;
         const run     = sub.lastRunAt     ? new Date(sub.lastRunAt).getTime()     : null;
         const failure = sub.lastFailureAt ? new Date(sub.lastFailureAt).getTime() : null;
@@ -181,11 +182,11 @@
         }
     }
 
-    function renderTable(rows) {
+    function renderTable(rows, total) {
         const tbody = document.getElementById("subscriptions-body");
         if (!tbody) { return; }
         renderRows(tbody, rows);
-        setCountBadge("subscriptions", (rows || []).length);
+        setCountBadge("subscriptions", total);
         if (initSortableTable) {
             initSortableTable(document.getElementById("subscriptions-table"), {
                 rows: rows || [],
@@ -202,7 +203,26 @@
     // Sequence-id: последний выпущенный fetch выигрывает render. Если polling
     // и forceReload летят параллельно, stale ответ не затрёт свежий.
     let _seqNext = 0;
-    let _seqLast = 0;
+    let _page = 0;
+
+    function renderPager(totalPages) {
+        const block = document.getElementById("subscriptions-table-block");
+        if (!block) return;
+        document.getElementById("subscriptions-pager")?.remove();
+        if (totalPages <= 1) return;
+        const pager = document.createElement("nav");
+        pager.id = "subscriptions-pager";
+        pager.className = "section-header";
+        const previous = makeActionBtn("←", "btn btn--sm", () => loadSubscriptions(_page - 1));
+        const next = makeActionBtn("→", "btn btn--sm", () => loadSubscriptions(_page + 1));
+        previous.disabled = _page === 0;
+        next.disabled = _page + 1 >= totalPages;
+        const position = document.createElement("span");
+        position.textContent = `${_page + 1} / ${totalPages}`;
+        position.setAttribute("aria-live", "polite");
+        pager.append(previous, position, next);
+        block.appendChild(pager);
+    }
 
     function schedulePollingIfNeeded(rows) {
         clearTimeout(_pollTimer);
@@ -231,21 +251,27 @@
         await loadSubscriptions();
     }
 
-    async function loadSubscriptions() {
+    async function loadSubscriptions(page = _page) {
         if (_inFlight) return;
         _inFlight = true;
         const mySeq = ++_seqNext;
         try {
-            const data = await fetchJson("/dashboard/api/subscriptions");
-            // Stale ответ (более ранний seq, чем последний отрендеренный) — выбрасываем.
-            if (mySeq < _seqLast) return;
-            _seqLast = mySeq;
-            const rows = Array.isArray(data) ? data : (data.content || []);
-            renderTable(rows);
+            const params = ROLE === "ADMIN" ? { page, size: 100 } : undefined;
+            const data = await fetchJson("/dashboard/api/subscriptions", params);
+            if (mySeq !== _seqNext) return;
+            const rows = Array.isArray(data) ? data : data.content;
+            const pages = data.totalPages ?? 1;
+            // Deleting the final row can remove the current page.
+            if (page > 0 && page >= pages) {
+                _inFlight = false;
+                return loadSubscriptions(Math.max(0, pages - 1));
+            }
+            _page = page;
+            renderTable(rows, data.totalElements ?? rows.length);
+            renderPager(pages);
             schedulePollingIfNeeded(rows);
         } catch (e) {
-            if (mySeq < _seqLast) return;
-            _seqLast = mySeq;
+            if (mySeq !== _seqNext) return;
             const tbody = document.getElementById("subscriptions-body");
             if (tbody) {
                 while (tbody.firstChild) { tbody.removeChild(tbody.firstChild); }
@@ -258,7 +284,7 @@
                 tbody.appendChild(errRow);
             }
         } finally {
-            _inFlight = false;
+            if (mySeq === _seqNext) _inFlight = false;
         }
     }
 

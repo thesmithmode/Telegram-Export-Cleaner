@@ -1,9 +1,10 @@
 package com.tcleaner.dashboard.service.stats;
 
 import java.time.LocalDate;
-import java.time.format.DateTimeFormatter;
+import java.time.YearMonth;
 import java.time.temporal.ChronoUnit;
-import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.Locale;
 import java.util.List;
 
 /**
@@ -39,27 +40,19 @@ public record StatsPeriod(LocalDate from, LocalDate to, Granularity granularity)
      * Используется для заполнения пустых периодов нулями.
      */
     public List<String> allPeriodKeys() {
-        List<String> keys = new ArrayList<>();
-        switch (granularity) {
-            case DAY -> {
-                DateTimeFormatter fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd");
-                for (LocalDate d = from; !d.isAfter(to); d = d.plusDays(1)) {
-                    keys.add(d.format(fmt));
-                }
-            }
-            case MONTH -> {
-                DateTimeFormatter fmt = DateTimeFormatter.ofPattern("yyyy-MM");
-                for (LocalDate d = from.withDayOfMonth(1); !d.isAfter(to); d = d.plusMonths(1)) {
-                    keys.add(d.format(fmt));
-                }
-            }
-            case WEEK -> {
-                for (LocalDate d = from; !d.isAfter(to); d = d.plusWeeks(1)) {
-                    keys.add(sqliteWeekKey(d));
-                }
-            }
+        // A SQLite week changes on Mondays and on January 1, even midweek.
+        // PeriodResolver bounds custom ranges to three years. Epoch days also
+        // avoid stepping beyond LocalDate.MAX after the last requested bucket.
+        var keys = new LinkedHashSet<String>();
+        for (long day = from.toEpochDay(); day <= to.toEpochDay(); day++) {
+            LocalDate date = LocalDate.ofEpochDay(day);
+            keys.add(switch (granularity) {
+                case DAY -> date.toString();
+                case MONTH -> YearMonth.from(date).toString();
+                case WEEK -> sqliteWeekKey(date);
+            });
         }
-        return keys;
+        return List.copyOf(keys);
     }
 
     // SQLite strftime('%Y-W%W', date): неделя 00-53, понедельник — первый день.
@@ -69,7 +62,7 @@ public record StatsPeriod(LocalDate from, LocalDate to, Granularity granularity)
         int daysToFirstMonday = jan1Dow == 1 ? 0 : (8 - jan1Dow);
         int dayOfYear0 = d.getDayOfYear() - 1;
         int week = dayOfYear0 < daysToFirstMonday ? 0 : (dayOfYear0 - daysToFirstMonday) / 7 + 1;
-        return String.format("%04d-W%02d", d.getYear(), week);
+        return String.format(Locale.ROOT, "%04d-W%02d", d.getYear(), week);
     }
 
     /**

@@ -97,7 +97,9 @@ public class SubscriptionService {
 
     @Transactional
     public ChatSubscription updateSchedule(long botUserId, long id, int periodHours, String desiredTimeMsk) {
-        ChatSubscription subscription = findOwned(botUserId, id).orElseThrow();
+        ChatSubscription subscription = findOwned(botUserId, id)
+                .filter(row -> row.getStatus() != SubscriptionStatus.ARCHIVED)
+                .orElseThrow();
         validateSchedule(periodHours, desiredTimeMsk);
         subscription.setPeriodHours(periodHours);
         subscription.setDesiredTimeMsk(desiredTimeMsk);
@@ -125,7 +127,12 @@ public class SubscriptionService {
 
     @Transactional
     public ChatSubscription pause(long id) {
-        return mutate(id, s -> s.setStatus(SubscriptionStatus.PAUSED));
+        return mutate(id, s -> {
+            if (s.getStatus() == SubscriptionStatus.ARCHIVED) {
+                throw new IllegalStateException("archived subscription cannot be paused");
+            }
+            s.setStatus(SubscriptionStatus.PAUSED);
+        });
     }
 
     // Idempotent: если уже ACTIVE — no-op. ARCHIVED не резюмировать.
@@ -161,9 +168,18 @@ public class SubscriptionService {
         return saved;
     }
 
+    /** Only the first scheduler holding this exact active snapshot can enqueue it. */
+    @Transactional
+    public boolean claimRun(long id, long expectedVersion) {
+        return repository.claimRun(id, expectedVersion, Instant.now()) == 1;
+    }
+
     @Transactional
     public ChatSubscription recordRunStarted(long id) {
-        return mutate(id, s -> s.setLastRunAt(Instant.now()));
+        return mutate(id, s -> {
+            requireActive(s);
+            s.setLastRunAt(Instant.now());
+        });
     }
 
     // Не бросает NoSuchElementException если подписка удалена между enqueue и завершением —
@@ -211,6 +227,7 @@ public class SubscriptionService {
     @Transactional
     public ChatSubscription confirmReceived(long id) {
         return mutate(id, s -> {
+            requireActive(s);
             s.setLastConfirmAt(Instant.now());
             s.setConfirmSentAt(null);
         });
@@ -222,6 +239,11 @@ public class SubscriptionService {
     }
 
     @Transactional(readOnly = true)
+    public Page<ChatSubscription> listForUser(long botUserId, Pageable pageable) {
+        return repository.findAllByBotUserId(botUserId, pageable);
+    }
+
+    @Transactional(readOnly = true)
     public Page<ChatSubscription> listAll(Pageable pageable) {
         return repository.findAll(pageable);
     }
@@ -229,6 +251,12 @@ public class SubscriptionService {
     @Transactional(readOnly = true)
     public Optional<ChatSubscription> findById(long id) {
         return repository.findById(id);
+    }
+
+    private static void requireActive(ChatSubscription subscription) {
+        if (subscription.getStatus() != SubscriptionStatus.ACTIVE) {
+            throw new NoSuchElementException("Active subscription not found");
+        }
     }
 
     private ChatSubscription findExistingById(long id) {
@@ -254,6 +282,9 @@ public class SubscriptionService {
         if (subscription == null) {
             log.warn("{}: subscription not found: id={}", op, id);
             return null;
+        }
+        if (subscription.getStatus() == SubscriptionStatus.ARCHIVED) {
+            return subscription;
         }
         mutator.accept(subscription);
         subscription.setUpdatedAt(Instant.now());

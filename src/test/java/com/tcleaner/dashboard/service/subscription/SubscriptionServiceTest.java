@@ -621,4 +621,21 @@ class SubscriptionServiceTest {
         assertThat(subscriptionService.recordSuccess(sub.getId()).getLastSuccessAt()).isNull();
         assertThat(subscriptionService.recordFailure(sub.getId()).getConsecutiveFailures()).isZero();
     }
+
+    @Test
+    void onlyOneSchedulerCanClaimTheSameActiveVersion() {
+        var sub = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "10:00", null);
+        subscriptionRepo.flush();
+        long version = sub.getVersion();
+        assertThat(subscriptionService.claimRun(sub.getId(), version)).isTrue();
+        assertThat(subscriptionService.claimRun(sub.getId(), version)).isFalse();
+        var claimed = subscriptionRepo.findById(sub.getId()).orElseThrow();
+        assertThat(claimed.getVersion()).isEqualTo(version + 1);
+        assertThat(claimed.getLastRunAt()).isNotNull();
+        subscriptionService.pause(sub.getId());
+        subscriptionRepo.flush();
+        assertThat(subscriptionService.claimRun(sub.getId(), claimed.getVersion())).isFalse();
+        assertThat(subscriptionService.listForUser(BOT_USER_ID, PageRequest.of(0, 10)).getTotalElements())
+                .isEqualTo(1);
+    }
 }
