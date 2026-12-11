@@ -49,7 +49,7 @@ public class BotAiFlow {
 
     private enum Step {
         KEY, VERIFY, CATALOG_RETRY, PROBE, LOADING, PROVIDER, MODEL, RECAP_CHOICE, INSTRUCTION,
-        RECAP_PROFILE, RECAP_MODEL
+        RECAP_PROFILE, RECAP_MODEL, SEARCH
     }
 
     private static final class Flow {
@@ -62,6 +62,10 @@ public class BotAiFlow {
         AiVault.Credential credential;
         byte[] pendingKey;
         List<AiProviders.Model> availableModels;
+        String modelQuery = "";
+        boolean freeOnly;
+        int modelPage;
+        String currentModel;
         String instruction;
         String recoveryId;
         String unsent;
@@ -377,7 +381,7 @@ public class BotAiFlow {
             flow = null;
         }
         if (flow == null || !isReply
-                || flow.step != Step.KEY && flow.step != Step.INSTRUCTION) {
+                || flow.step != Step.KEY && flow.step != Step.INSTRUCTION && flow.step != Step.SEARCH) {
             if (AiProviders.recognizableKey(text)) {
                 messenger.deleteSensitiveMessage(owner, message.getMessageId());
                 say(owner, "key_outside");
@@ -403,6 +407,8 @@ public class BotAiFlow {
             } else if (AiProviders.recognizableKey(text)) {
                 messenger.deleteSensitiveMessage(owner, message.getMessageId());
                 say(owner, "key_outside");
+            } else if (flow.step == Step.SEARCH) {
+                finishSearch(owner, flow, text);
             } else if (text != null && !text.isBlank() && text.length() <= 2_000) {
                 startRecap(owner, flow, text, admission);
             } else {
@@ -510,6 +516,8 @@ public class BotAiFlow {
         flow.provider = provider;
         flow.expectedRevision = revision;
         flow.credential = key;
+        flow.currentModel = vault.profiles(owner).stream().filter(p -> p.credential().equals(key))
+                .map(AiVault.Profile::modelId).findFirst().orElse(null);
         replace(owner, flow);
         verify(owner, flow, provider, vault.openKey(owner, key));
     }
@@ -608,7 +616,11 @@ public class BotAiFlow {
         } catch (AiProviders.Failure ex) {
             LOG.info("Key setup failed stage=catalog provider={} error={} status={} diagnostic={}",
                     provider, ex.error(), ex.providerStatus(), ex.diagnosticCode());
-            keyFailure(owner, flow, "error_" + ex.error().name().toLowerCase(java.util.Locale.ROOT));
+            if (ex.error() == AiProviders.Error.CATALOG_FORBIDDEN) {
+                catalogForbidden(owner, flow);
+            } else {
+                keyFailure(owner, flow, "error_" + ex.error().name().toLowerCase(java.util.Locale.ROOT));
+            }
         } catch (RuntimeException ex) {
             keyFailure(owner, flow, "unavailable");
         } finally {
@@ -892,16 +904,7 @@ public class BotAiFlow {
             return;
         }
         useProfile(flow, active.get());
-        String disclosure = recapDisclosure(owner, flow);
-        if (flow.instruction != null) {
-            send(owner, disclosure, List.of(row(label(owner, "recap_followup"), action(flow, "resume", "")),
-                    row(label(owner, "other_connection"), action(flow, "pickrecap", ""))));
-            return;
-        }
-        send(owner, disclosure, List.of(new InlineKeyboardRow(
-                button(label(owner, "summary"), action(flow, "summary", "")),
-                button(label(owner, "custom_request"), action(flow, "custom", ""))),
-                row(label(owner, "other_connection"), action(flow, "pickrecap", ""))));
+        showRecapChoice(owner, flow);
     }
 
     private void askRecapInstruction(long owner, Flow flow) {
@@ -927,6 +930,48 @@ public class BotAiFlow {
             "pickrecap", "pickprofile", "oncemodels", "oncepage", "oncemodel", "recapback", "profileback");
 
     private void handleAction(long owner, Flow flow, String action, String argument, BotWorkAdmission admission) {
+        if (flow.step == Step.SEARCH && "backsearch".equals(action)) {
+            finishSearch(owner, flow, null);
+            return;
+        }
+        if (flow.step == Step.MODEL || flow.step == Step.RECAP_MODEL) {
+            switch (action) {
+                case "position" -> { return; }
+                case "current" -> {
+                    int index = java.util.stream.IntStream.range(0, flow.availableModels.size())
+                            .filter(i -> flow.availableModels.get(i).id().equals(flow.currentModel))
+                            .findFirst().orElse(-1);
+                    if (index < 0) {
+                        say(owner, "error_model");
+                    } else {
+                        flow.freeOnly = false;
+                        flow.modelQuery = "";
+                        showCatalogPage(owner, flow, index / MODEL_PAGE_SIZE);
+                    }
+                    return;
+                }
+                case "search" -> {
+                    flow.replyPromptId = messenger.askSensitiveReply(owner, label(owner, "search_prompt"));
+                    if (flow.replyPromptId <= 0) {
+                        say(owner, "unavailable");
+                        return;
+                    }
+                    flow.step = Step.SEARCH;
+                    screen(owner, flow.screenId, label(owner, "search_prompt"),
+                            List.of(row(backLabel(owner), action(flow, "backsearch", ""))));
+                    return;
+                }
+                case "free", "all", "resetsearch" -> {
+                    if ("resetsearch".equals(action)) {
+                        flow.modelQuery = "";
+                    } else {
+                        flow.freeOnly = "free".equals(action);
+                    }
+                    showCatalogPage(owner, flow, 0);
+                    return;
+                }
+            }
+        }
         if (flow.step != ACTION_STAGES.get(action)) {
             say(owner, "expired");
             return;
@@ -935,7 +980,7 @@ public class BotAiFlow {
             case "issuer" -> beginKey(owner, flow, argument);
             case "page" -> showModels(owner, flow, Integer.parseInt(argument));
             case "model" -> offerProbe(owner, flow, flow.availableModels.get(Integer.parseInt(argument)));
-            case "backmodels" -> showModels(owner, flow, 0);
+            case "backmodels" -> showModels(owner, flow, flow.modelPage);
             case "summary" -> startRecap(owner, flow, "Retell it briefly in "
                     + language(owner).getLocale().getDisplayLanguage(java.util.Locale.ENGLISH)
                     + " language", admission);
@@ -988,9 +1033,12 @@ public class BotAiFlow {
             rows.add(row(label(owner, "summary"), action(flow, "summary", "")));
             rows.add(row(label(owner, "custom_request"), action(flow, "custom", "")));
         } else {
-            rows.add(row(label(owner, "retry"), action(flow, "resume", "")));
+            rows.add(row(label(owner, "regenerate"), action(flow, "resume", "")));
+            rows.add(row(label(owner, "another_question"), action(flow, "custom", "")));
         }
         rows.add(row(label(owner, "models"), action(flow, "oncemodels", "")));
+        rows.add(row(label(owner, "other_connection"), action(flow, "pickrecap", "")));
+        rows.add(row(i18n.msg(language(owner), "bot.button.main_menu"), BotKeyboards.SETTINGS_BACK));
         String text = recapDisclosure(owner, flow);
         if (notice != null) {
             if (flow.screenId > 0) {
@@ -1018,19 +1066,19 @@ public class BotAiFlow {
                 } finally {
                     unlockOwner(owner, startLock);
                 }
-                List<AiProviders.Model> models = List.of();
+                AiProviders.CatalogResult catalog = null;
                 String error = "no_models";
                 try {
                     byte[] key = vault.openKey(owner, flow.credential);
                     try {
                         var adapter = providers.get(flow.provider);
                         if (validationAdmission == null) {
-                            models = adapter.listTextModels(key);
+                            catalog = adapter.listTextCatalog(key);
                         } else {
                             var decision = validationAdmission.acquire(owner, flow.provider);
                             if (decision.admitted()) {
                                 try (var lease = decision.lease()) {
-                                    models = adapter.listTextCatalog(key).models();
+                                    catalog = adapter.listTextCatalog(key);
                                 }
                             } else {
                                 error = "busy";
@@ -1042,18 +1090,22 @@ public class BotAiFlow {
                 } catch (AiProviders.Failure ex) {
                     LOG.info("One-off catalog failed provider={} error={} status={} diagnostic={}",
                             flow.provider, ex.error(), ex.providerStatus(), ex.diagnosticCode());
-                    error = "error_" + ex.error().name().toLowerCase(java.util.Locale.ROOT);
+                    error = ex.error() == AiProviders.Error.CATALOG_FORBIDDEN ? "catalog_forbidden"
+                            : "error_" + ex.error().name().toLowerCase(java.util.Locale.ROOT);
                 } catch (RuntimeException ex) {
                     error = "unavailable";
                 }
                 OwnerLock lock = lockOwner(owner);
                 try {
                     if (isCurrent(owner, flow)) {
-                        if (models.isEmpty()) {
+                        if (catalog != null && catalog.state() == AiProviders.CatalogState.FORBIDDEN) {
+                            showRecapChoice(owner, flow, "catalog_forbidden");
+                        } else if (catalog == null || catalog.models().isEmpty()) {
                             showRecapChoice(owner, flow, error);
                         } else {
-                            flow.availableModels = models;
-                            showOneOffModels(owner, flow, 0);
+                            flow.availableModels = catalog.models();
+                            flow.currentModel = flow.model.id();
+                            showOneOffModels(owner, flow, flow.modelPage);
                         }
                     }
                 } finally {
@@ -1080,28 +1132,84 @@ public class BotAiFlow {
         showModelPage(owner, flow, page, "model", "page");
     }
 
+    private void finishSearch(long owner, Flow flow, String text) {
+        if (flow.replyPromptId > 0) {
+            messenger.deleteSensitiveMessage(owner, flow.replyPromptId);
+            flow.replyPromptId = 0;
+        }
+        if (text != null) {
+            flow.modelQuery = text.toLowerCase(java.util.Locale.ROOT);
+        }
+        showCatalogPage(owner, flow, text == null ? flow.modelPage : 0);
+    }
+
+    private void showCatalogPage(long owner, Flow flow, int page) {
+        if (flow.exportId == null) {
+            showModels(owner, flow, page);
+        } else {
+            showOneOffModels(owner, flow, page);
+        }
+    }
+
+    private static boolean hasPrice(AiProviders.Model model) {
+        return model.inputPrice() != null && model.outputPrice() != null;
+    }
+
+    private static boolean freeModel(AiProviders.Model model) {
+        return hasPrice(model) && model.inputPrice().signum() == 0 && model.outputPrice().signum() == 0;
+    }
+
     private void showModelPage(long owner, Flow flow, int page, String selectAction, String pageAction) {
         var models = flow.availableModels;
-        int pages = (models.size() + MODEL_PAGE_SIZE - 1) / MODEL_PAGE_SIZE;
+        // Buttons always reference the original catalog. Filtering must never change their meaning.
+        List<Integer> indices = java.util.stream.IntStream.range(0, models.size())
+                .filter(i -> !flow.freeOnly || freeModel(models.get(i)))
+                .filter(i -> models.get(i).id().toLowerCase(java.util.Locale.ROOT).contains(flow.modelQuery))
+                .boxed().toList();
+        int pages = Math.max(1, (indices.size() + MODEL_PAGE_SIZE - 1) / MODEL_PAGE_SIZE);
         if (page < 0 || page >= pages) {
-            throw new AiVault.Unavailable();
+            if (page != flow.modelPage) {
+                say(owner, "expired");
+                return;
+            }
+            // The upstream catalog can shrink while the user is reviewing the selection.
+            page = pages - 1;
         }
+        flow.modelPage = page;
         List<InlineKeyboardRow> rows = new ArrayList<>();
-        for (int i = page * MODEL_PAGE_SIZE; i < Math.min(models.size(), (page + 1) * MODEL_PAGE_SIZE); i++) {
-            rows.add(row(telegramButtonLabel(models.get(i).id()), action(flow, selectAction, Integer.toString(i))));
+        for (int i = page * MODEL_PAGE_SIZE; i < Math.min(indices.size(), (page + 1) * MODEL_PAGE_SIZE); i++) {
+            int index = indices.get(i);
+            var model = models.get(index);
+            String prefix = model.id().equals(flow.currentModel) ? "✓ " : "";
+            rows.add(row(telegramButtonLabel(prefix + model.id()), action(flow, selectAction, Integer.toString(index))));
         }
+        InlineKeyboardRow nav = new InlineKeyboardRow();
         if (page > 0) {
-            rows.add(row(label(owner, "previous"), action(flow, pageAction, Integer.toString(page - 1))));
+            nav.add(button("‹ " + label(owner, "previous"), action(flow, pageAction, Integer.toString(page - 1))));
         }
+        nav.add(button((page + 1) + " / " + pages, action(flow, "position", "")));
         if (page + 1 < pages) {
-            rows.add(row(label(owner, "next"), action(flow, pageAction, Integer.toString(page + 1))));
+            nav.add(button(label(owner, "next") + " ›", action(flow, pageAction, Integer.toString(page + 1))));
+        }
+        rows.add(nav);
+        if (flow.currentModel != null) {
+            rows.add(row(telegramButtonLabel("✓ " + flow.currentModel), action(flow, "current", "")));
+        }
+        var filters = new InlineKeyboardRow(button(label(owner, "search"), action(flow, "search", "")));
+        if (flow.freeOnly || models.stream().anyMatch(BotAiFlow::hasPrice)) {
+            String mode = flow.freeOnly ? "all" : "free";
+            filters.add(button(label(owner, mode), action(flow, mode, "")));
+        }
+        rows.add(filters);
+        if (!flow.modelQuery.isEmpty()) {
+            rows.add(row(label(owner, "reset_search"), action(flow, "resetsearch", "")));
         }
         if (flow.exportId == null) {
             rows.add(row(label(owner, "cancel_action"), "ai:cancelkey:" + flow.nonce));
-        } else if (flow.screenId > 0) {
+        } else {
             rows.add(row(backLabel(owner), action(flow, "recapback", "")));
         }
-        screen(owner, flow.screenId, label(owner, "models"), rows);
+        screen(owner, flow.screenId, label(owner, indices.isEmpty() ? "no_matches" : "models"), rows);
     }
 
     private String recapDisclosure(long owner, Flow flow) {
@@ -1114,6 +1222,11 @@ public class BotAiFlow {
     }
 
     private void useProfile(Flow flow, AiVault.Profile profile) {
+        if (!profile.credential().equals(flow.credential)) {
+            flow.freeOnly = false;
+            flow.modelQuery = "";
+            flow.modelPage = 0;
+        }
         flow.credential = profile.credential();
         flow.provider = profile.credential().provider();
         flow.model = providers.recapModel(profile);
@@ -1140,7 +1253,7 @@ public class BotAiFlow {
             String title = providers.get(profile.credential().provider()).label() + " · " + profile.modelId();
             rows.add(row(telegramButtonLabel(title), action(flow, "pickprofile", Integer.toString(i))));
         }
-        if (flow.screenId > 0 && flow.credential != null) {
+        if (flow.credential != null) {
             rows.add(row(backLabel(owner), action(flow, "profileback", "")));
         }
         screen(owner, flow.screenId, label(owner, "other_connection"), rows);
@@ -1782,7 +1895,15 @@ public class BotAiFlow {
 
     private void screen(long owner, int messageId, String message, List<InlineKeyboardRow> rows) {
         if (messageId > 0) {
-            messenger.editMessage(owner, messageId, message, InlineKeyboardMarkup.builder().keyboard(rows).build());
+            var keyboard = InlineKeyboardMarkup.builder().keyboard(rows).build();
+            if (messenger.tryEditMessageWithOutcome(owner, messageId, message, keyboard)
+                    != BotMessenger.EditOutcome.UPDATED) {
+                int replacement = messenger.sendAiStatusGetId(owner, message, keyboard);
+                Flow active = flows.get(owner);
+                if (active != null && active.screenId == messageId && replacement > 0) {
+                    active.screenId = replacement;
+                }
+            }
         } else {
             send(owner, message, rows);
         }

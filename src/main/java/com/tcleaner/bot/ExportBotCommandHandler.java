@@ -90,19 +90,46 @@ public class ExportBotCommandHandler {
         }
     }
 
-    private void handleFeedback(long chatId, long userId, String message) {
+    void promptFeedback(long chatId, long userId, int messageId) {
         BotLanguage lang = resolveLanguage(userId);
-        if (message.isEmpty() || message.length() > FeedbackRequest.MAX_LENGTH) {
+        UserSession session = getSession(userId);
+        session.reset();
+        messenger.editMessage(chatId, messageId, i18n.msg(lang, "bot.button.feedback"),
+                keyboards.targetKeyboard(lang, session));
+        int replyId = messenger.askSensitiveReply(chatId, i18n.msg(lang, "bot.feedback.reply"));
+        if (replyId > 0) {
+            session.expectFeedback(replyId);
+        } else {
             messenger.send(chatId, i18n.msg(lang, "bot.feedback.usage"));
-            return;
         }
-        String result = switch (feedback.submit(userId, message)) {
+    }
+
+    boolean handleFeedbackReply(long owner, Integer replyId, String text) {
+        UserSession session = getSession(owner);
+        if (!session.isFeedbackReply(replyId) || text.startsWith("/")) {
+            return false;
+        }
+        BotLanguage lang = resolveLanguage(owner);
+        String result = submitFeedback(owner, text);
+        session.reset();
+        messenger.sendWithKeyboard(owner, i18n.msg(lang, "bot.feedback." + result), keyboards.mainMenuKeyboard(lang));
+        return true;
+    }
+
+    private void handleFeedback(long chatId, long userId, String message) {
+        messenger.send(chatId, i18n.msg(resolveLanguage(userId), "bot.feedback." + submitFeedback(userId, message)));
+    }
+
+    private String submitFeedback(long userId, String message) {
+        if (message.isBlank() || message.length() > FeedbackRequest.MAX_LENGTH) {
+            return "usage";
+        }
+        return switch (feedback.submit(userId, message)) {
             case SENT -> "sent";
             case RATE_LIMITED -> "rate_limited";
             case SEND_FAILED -> "failed";
             case BLOCKED, FORBIDDEN -> "blocked";
         };
-        messenger.send(chatId, i18n.msg(lang, "bot.feedback." + result));
     }
 
     void startExport(long chatId, long userId, int editMessageId, BotWorkAdmission admission) {

@@ -139,6 +139,10 @@ public class ExportBotCallbackHandler {
         BotLanguage lang = resolveLanguage(userId);
         UserSession session = getSession(userId);
 
+        if (BotKeyboards.FEEDBACK.equals(data)) {
+            commandHandler.promptFeedback(chatId, userId, messageId);
+            return;
+        }
         if (BotKeyboards.NEW_EXPORT.equals(data)) {
             session.reset();
             messenger.editMessage(chatId, messageId, i18n.msg(lang, "bot.prompt.target"),

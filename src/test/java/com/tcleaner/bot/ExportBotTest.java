@@ -1563,6 +1563,51 @@ class ExportBotTest {
     }
 
     @Test
+    void feedbackButtonAcceptsOnlyOneReplyToTheCurrentPromptAndUsesTheExistingService() {
+        var feedback = mock(FeedbackService.class);
+        var handler = org.springframework.test.util.ReflectionTestUtils.getField(bot, "commandHandler");
+        org.springframework.test.util.ReflectionTestUtils.setField(handler, "feedback", feedback);
+        when(feedback.submit(51L, "fixture")).thenReturn(FeedbackService.Result.SENT);
+        when(messengerMock.askSensitiveReply(eq(51L), anyString())).thenReturn(71, 72, 0);
+        bot.consume(createCallbackUpdate(51L, BotKeyboards.FEEDBACK));
+        bot.consume(createTextMessageUpdate(51L, "fixture"));
+        var reply = createTextMessageUpdate(51L, "fixture");
+        var prompt = new Message();
+        prompt.setMessageId(70);
+        reply.getMessage().setReplyToMessage(prompt);
+        bot.consume(reply);
+        verify(feedback, never()).submit(anyLong(), anyString());
+
+        prompt.setMessageId(71);
+        bot.consume(reply);
+        bot.consume(reply);
+        verify(messengerMock).sendWithKeyboard(eq(51L), eq(i18n.msg(BotLanguage.RU, "bot.feedback.sent")), any());
+
+        bot.consume(createCallbackUpdate(51L, BotKeyboards.FEEDBACK));
+        bot.consume(createCallbackUpdate(51L, ExportBot.CB_BACK_TO_MAIN));
+        prompt.setMessageId(72);
+        bot.consume(reply);
+        bot.consume(createCallbackUpdate(51L, BotKeyboards.FEEDBACK));
+        verify(messengerMock).send(51L, i18n.msg(BotLanguage.RU, "bot.feedback.usage"));
+        verify(feedback).submit(51L, "fixture");
+    }
+
+    @Test
+    void explicitMainMenuAndSubscriptionsEndAnAiPromptButDoNotStopAnalysis() {
+        var ai = mock(BotAiFlow.class);
+        var subscriptions = mock(BotSubscriptionCommands.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "subscriptionCommands", subscriptions);
+        bot.consume(createCallbackUpdate(123L, BotKeyboards.SETTINGS_BACK));
+        when(subscriptions.handleCallback(any())).thenReturn(true);
+        bot.consume(createCallbackUpdate(123L, BotSubscriptionCommands.OPEN));
+        when(subscriptions.handle(any())).thenReturn(true);
+        bot.consume(createTextMessageUpdate(123L, "/subscriptions"));
+        verify(ai, org.mockito.Mockito.times(3)).clearCancelledFlow(123L);
+        verify(ai, never()).stopAnalysis(anyLong());
+    }
+
+    @Test
     void ordinaryBotUserCanSendFeedbackOnceAndModerationStillApplies() {
         var repository = mock(BotUserRepository.class);
         when(repository.findById(52L)).thenReturn(Optional.of(BotUser.builder().feedbackBlocked(true).build()));
