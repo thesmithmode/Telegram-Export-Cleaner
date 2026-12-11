@@ -1379,3 +1379,55 @@ async def test_dead_letter_has_a_terminal_marker_before_a_late_cancel(monkeypatc
                            f"staging:meta:{task}", settings.STATS_STREAM_KEY)
         await redis.srem("staging:jobs", task)
         await redis.aclose()
+
+
+async def test_accepted_cancel_wins_while_invalid_claim_awaits_dead_letter(staged_queue):
+    from queue_consumer import settings
+
+    consumer, redis, job = staged_queue
+    task = job.task_id
+    raw = json.dumps({"task_id": task, "user_id": job.user_id, "user_chat_id": job.user_id,
+                      "source": "bot", "chat_id": "test_channel", "topic_id": 0})
+    active = f"active_export:{job.user_id}"
+    cancelled = f"cancel_export:{task}"
+    stream = settings.STATS_STREAM_KEY
+    dead = consumer.queue_name + "_dead"
+    await redis.delete(consumer.subscription_queue_name)
+    await redis.set(active, task, ex=3600)
+    await redis.rpush(consumer.queue_name, raw)
+
+    # Hold the real Lua rejection between claim and commit. XADD cannot
+    # succeed yet, so the owner can still cancel a task already in staging.
+    await redis.set(stream, "wrong-type")
+    assert await consumer.get_job() is None
+    assert await redis.lrange(consumer.staging_name, 0, -1) == [raw]
+    assert not await redis.exists(dead)
+    assert await redis.get(active) == task
+    assert not await redis.exists(*(f"job:{state}:{task}" for state in
+                                    ("completed", "failed", "sending", "cancelled_event", "delivery-started")),
+                                  f"recovery:review:blocked:{task}")
+    # CANCEL_IF_CURRENT accepts and releases the active slot. Java cannot
+    # complete a queued cancellation because the ready list is empty.
+    async with redis.pipeline(transaction=True) as pipe:
+        await pipe.set(cancelled, "1").delete(active).execute()
+    assert await redis.llen(consumer.queue_name) == 0
+    await redis.delete(stream)
+    evaluate = redis.eval
+
+    async def lose_reply(*args):
+        await evaluate(*args)
+        raise TimeoutError("DLQ committed but response was lost")
+
+    with patch.object(redis, "eval", side_effect=lose_reply):
+        assert await consumer.get_job() is None
+    assert await consumer.get_job() is None
+    [record] = await redis.lrange(dead, 0, -1)
+    assert json.loads(record)["raw"] == raw
+    [(_, fields)] = await redis.xrange(stream)
+    event = json.loads(fields["payload"])
+    assert event["type"] == "export.cancelled" and event["status"] == "cancelled"
+    assert event["task_id"] == task and event["bot_user_id"] == job.user_id
+    assert await consumer.is_job_cancelled(task)
+    assert not await redis.exists(cancelled, f"job:failed:{task}", f"staging:meta:{task}")
+    assert not await redis.sismember("staging:jobs", task)
+    assert await redis.llen(consumer.staging_name) == 0

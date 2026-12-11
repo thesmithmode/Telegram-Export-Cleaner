@@ -3211,3 +3211,70 @@ async def test_missing_bot_token_cannot_confirm_a_telegram_delivery(tmp_path, ro
         client._http_client.post.assert_not_awaited()
     finally:
         settings_patch.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("removal", ["cap", "reconfigured_cap", "date_refresh", "ttl"])
+async def test_full_export_never_extends_a_prefix_missing_from_refreshed_history(tmp_path, removal):
+    from pathlib import Path
+    from message_cache import MessageCache
+
+    cache = MessageCache(
+        db_path=str(tmp_path / "history.db"), max_messages_per_chat=2 if removal == "cap" else 10,
+        max_disk_bytes=32 * 1024 * 1024, artifact_enabled=True,
+        artifact_dir=str(tmp_path / "artifacts"), artifact_min_bytes=1,
+    )
+    await cache.initialize()
+    client, config_patch = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
+    delivered = []
+
+    async def capture(chat_id, task_id, file_path, filename):
+        delivered.append(Path(file_path).read_text(encoding="utf-8"))
+        return True
+
+    def rows(*ids):
+        return [ExportedMessage(id=i, type="message", date=f"2025-01-0{i}T12:00:00", text=f"row-{i}")
+                for i in ids]
+
+    async def send(high):
+        count = await cache.count_messages(100, 0, high, topic_id=7)
+        payload = SendResponsePayload(task_id=f"export_{high}", status="completed", messages=_raising_messages(),
+                                      actual_count=count, user_chat_id=42, chat_title="History")
+        context = dict(chat_id=100, topic_id=7, range_type="id", low_id=0, high_id=high,
+                       coverage_max_id=high, message_count=count, full_export=True)
+        sent, _ = await client.send_cached_response_direct(payload, cache=cache, cache_context=context)
+        assert sent
+
+    try:
+        with patch.object(client, "_send_file_path_to_user", side_effect=capture):
+            async with cache.protect_export(100, 7):
+                await cache.store_messages(100, rows(1, 2, 3), topic_id=7)
+                await send(3)
+                assert await cache.get_full_export_artifact(100, 7, 3, 3)
+                assert "row-1" in delivered[0]
+            if removal == "reconfigured_cap":
+                cache.max_messages_per_chat = 2
+                await cache.evict_if_needed()
+            elif removal == "date_refresh":
+                from datetime import datetime, timezone
+                day = datetime(2025, 1, 1, 12, tzinfo=timezone.utc)
+                await cache.begin_date_refresh(100, 7, day, day)
+                await cache.finish_date_refresh(100, 7)
+            elif removal == "ttl":
+                cache.ttl = 3600
+                await cache._db.execute("UPDATE chat_meta SET last_accessed=0")
+                await cache._db.commit()
+                await cache.evict_if_needed()
+                assert await cache.get_full_export_artifact(100, 7, 3, 3) is None
+                await cache.store_messages(100, rows(2, 3), topic_id=7)
+
+            async with cache.protect_export(100, 7):
+                assert await cache.count_messages(100, 1, 1, topic_id=7) == 0
+                # One new post, and the newly read historical gap is now empty.
+                await cache.store_messages(100, rows(4), topic_id=7)
+                await cache.mark_id_range_checked(100, 1, 1, topic_id=7)
+                await send(4)
+                assert delivered[1] == "20250102 row-2\n20250103 row-3\n20250104 row-4\n"
+    finally:
+        config_patch.stop()
+        await cache.close()

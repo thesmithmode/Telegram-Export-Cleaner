@@ -52,7 +52,7 @@ class ProductionComposeTests(unittest.TestCase):
                     exit 1
                   fi
                   if [[ "$*" == *"--format json"* ]]; then
-                    echo '{"services":{"java-bot":{"image":"example:old"},"redis":{"image":"redis:7"}}}'
+                    echo '{"services":{"java-bot":{"image":"example:old"},"python-worker":{"image":"example:old"},"redis":{"image":"redis:7"}}}'
                   fi
                 fi
                 if [[ "$1" == "inspect" && "$*" == *"{{.Id}}"* ]]; then
@@ -331,6 +331,31 @@ echo ok
         self.assertIn(".candidate/docker-compose.prod.yml", invocation)
         self.assertIn("FILE_ENV=IMAGE_TAG=candidate", invocation)
         self.assertIn("IMAGE_TAG=rollback", invocation)
+
+    def test_unavailable_image_ids_cannot_be_mistaken_for_first_install(self):
+        workflow = (LIBRARY.parent.parent / ".github/workflows/build.yml").read_text()
+        block = workflow.split('FAIL: IMAGE_TAG', 1)[1].split('            fi\n', 1)[1]
+        block = textwrap.dedent(block.split('            rollback() {', 1)[0])
+        for mode in ("first", "existing", "both-inspects-fail", "no-inventory"):
+            with self.subTest(mode=mode):
+                result, _, _ = self.run_function("MODE=" + mode + """
+                    JAVA_IMG=java
+                    WORKER_IMG=worker
+                    docker() {
+                        case "$1" in
+                          ps)
+                            [[ $MODE != no-inventory ]] || return 1
+                            [[ $MODE == first ]] || printf '%s\n' telegram-export-java-bot telegram-export-worker
+                            ;;
+                          inspect)
+                            [[ $MODE == existing ]] || return 1
+                            echo sha256:expected ;;
+                          tag) return 0 ;;
+                          *) command docker "$@" ;;
+                        esac
+                    }
+                """ + block + '\necho ready-to-switch')
+                self.assertEqual('ready-to-switch' in result.stdout, mode in ('first', 'existing'), result.stdout)
 
     def test_previous_image_checkpoint_checks_service_image_id(self):
         result, calls, _ = self.run_function(

@@ -280,6 +280,61 @@ class BotAiFlowTest {
     }
 
     @Test
+    void deadlineBetweenMessagesRecoversOnlyTheUnsentSuffix() throws Exception {
+        var clock = new java.util.concurrent.atomic.AtomicReference<>(java.time.Instant.now());
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "now",
+                (java.util.function.Supplier<java.time.Instant>) clock::get);
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String first = "x".repeat(3500);
+        String tail = "y".repeat(500);
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn(first + tail);
+        when(messenger.sendSensitive(OWNER, first, null)).thenAnswer(call -> {
+            clock.updateAndGet(time -> time.plusSeconds(121));
+            return true;
+        });
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:summary:"));
+        awaitAnalysisWorkers();
+        verify(messenger, never()).sendSensitive(OWNER, tail, null);
+        String resend = lastButton("ai:redeliver:");
+        assertThat(vault.unsentAnswer(OWNER, resend.substring("ai:redeliver:".length()))).contains(tail);
+        callback(OWNER, resend);
+        awaitAnalysisWorkers();
+        verify(messenger).sendSensitive(OWNER, first, null);
+        verify(messenger).sendSensitive(OWNER, tail, null);
+        verify(adapter).generateRecap(any(), any(), anyString(), eq(EXPORT));
+    }
+
+    @Test
+    void deadlineDuringSuccessfulLastSendDoesNotOfferDuplicateDelivery() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var sending = new CountDownLatch(1);
+        var accepted = new java.util.concurrent.CompletableFuture<Boolean>();
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn("Last message");
+        when(messenger.sendSensitive(OWNER, "Last message", null)).thenAnswer(call -> {
+            sending.countDown();
+            // Telegram can acknowledge a request even after a local interrupt.
+            return accepted.join();
+        });
+        try {
+            callback(OWNER, "ai:export:" + register(EXPORT));
+            callback(OWNER, lastButton("ai:summary:"));
+            assertThat(sending.await(3, TimeUnit.SECONDS)).isTrue();
+            var deadlines = (java.util.concurrent.ScheduledThreadPoolExecutor)
+                    org.springframework.test.util.ReflectionTestUtils.getField(flow, "deadlines");
+            java.util.Objects.requireNonNull(deadlines.getQueue().peek()).run();
+        } finally {
+            accepted.complete(true);
+        }
+        awaitAnalysisWorkers();
+        verify(messenger).sendSensitive(eq(OWNER), eq("Continue with this export"), any());
+        verify(messenger, never()).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.contains("two-minute analysis limit"), any());
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ai_recap_recovery WHERE unsent IS NOT NULL",
+                Integer.class)).isZero();
+    }
+
+    @Test
     void retryAfterTelegramFailureDeliversOnlyTheUnsentPartWithoutRegeneration() throws Exception {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         String first = "x".repeat(3500);
@@ -1042,6 +1097,69 @@ class BotAiFlowTest {
         callback(OWNER, lastButton("ai:model:"));
         assertThat(lastButton("ai:probe:")).isNotBlank();
         verify(adapter, never()).probeRecap(any(), any());
+    }
+
+    @Test
+    void cancellingQueuedRedeliveryKeepsTheAnswerUntilSuccessfulDelivery() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String id = vault.rememberRecap(OWNER, register(EXPORT), vault.credentials(OWNER).getFirst(),
+                "Original question", true, MODEL, "Saved answer");
+        var requests = (java.util.concurrent.ThreadPoolExecutor)
+                org.springframework.test.util.ReflectionTestUtils.getField(flow, "requests");
+        var occupied = new CountDownLatch(2);
+        var resume = new java.util.concurrent.CompletableFuture<Void>();
+        try {
+            for (int i = 0; i < 2; i++) {
+                requests.execute(() -> {
+                    occupied.countDown();
+                    resume.join();
+                });
+            }
+            assertThat(occupied.await(3, TimeUnit.SECONDS)).isTrue();
+            callback(OWNER, "ai:redeliver:" + id);
+            assertThat(flow.stopAnalysis(OWNER)).isEqualTo(BotAiFlow.CancelNotice.QUEUED);
+            assertThat(vault.unsentAnswer(OWNER, id)).contains("Saved answer");
+        } finally {
+            resume.complete(null);
+        }
+        callback(OWNER, "ai:redeliver:" + id);
+        awaitAnalysisWorkers();
+        assertThat(vault.recovery(OWNER, id)).isEmpty();
+        callback(OWNER, "ai:redeliver:" + id);
+        callback(OWNER, "ai:retry:" + id);
+        awaitAnalysisWorkers();
+        verify(messenger).sendSensitive(OWNER, "Saved answer", null);
+        verify(adapter, never()).generateRecap(any(), any(), anyString(), anyString());
+    }
+
+    @Test
+    void cancelledRedeliveryResumesAfterLastAcknowledgedPart() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String first = "x".repeat(3500);
+        String id = vault.rememberRecap(OWNER, register(EXPORT), vault.credentials(OWNER).getFirst(),
+                "Original question", true, MODEL, first + "tail");
+        var sending = new CountDownLatch(1);
+        var accepted = new java.util.concurrent.CompletableFuture<Boolean>();
+        when(messenger.sendSensitive(OWNER, first, null)).thenAnswer(call -> {
+            sending.countDown();
+            return accepted.join();
+        });
+        try {
+            callback(OWNER, "ai:redeliver:" + id);
+            assertThat(sending.await(3, TimeUnit.SECONDS)).isTrue();
+            assertThat(flow.stopAnalysis(OWNER)).isNotNull();
+        } finally {
+            accepted.complete(true);
+        }
+        awaitAnalysisWorkers();
+        verify(messenger, never()).sendSensitive(OWNER, "tail", null);
+        assertThat(vault.unsentAnswer(OWNER, id)).contains("tail");
+        callback(OWNER, "ai:redeliver:" + id);
+        awaitAnalysisWorkers();
+        assertThat(vault.recovery(OWNER, id)).isEmpty();
+        verify(messenger).sendSensitive(OWNER, first, null);
+        verify(messenger).sendSensitive(OWNER, "tail", null);
+        verify(adapter, never()).generateRecap(any(), any(), anyString(), anyString());
     }
 
     @Test

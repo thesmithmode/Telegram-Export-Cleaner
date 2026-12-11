@@ -37,6 +37,9 @@ class QueueDisplayBuilderTest {
             assertThat(result).isNotBlank();
             // Контракт: cached-сообщение не содержит числовых позиций
             assertThat(result).doesNotContain("позиц");
+            // A cache hint is chat-wide, and may refer to a different topic or date.
+            assertThat(result).doesNotContain("результат будет быстро");
+            assertThat(builder.build(BotLanguage.EN, true, 5, true)).doesNotContain("result will be fast");
         }
 
         @Test

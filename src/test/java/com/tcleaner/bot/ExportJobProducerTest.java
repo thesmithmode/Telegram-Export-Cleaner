@@ -1165,6 +1165,19 @@ class ExportJobProducerTest {
         }
 
         @Test
+        @DisplayName("При первом сбое EVAL ссылка на отправленное сообщение сохраняется повторно")
+        void storeQueueMsgIdRecoversFromFirstEvalTimeout() {
+            var keys = List.of("queue_msg:export_abc", "queue_msg_ref_state:export_abc");
+            when(redis.execute(any(RedisScript.class), eq(keys), eq("99:42"), eq("7200"), eq("604800")))
+                    .thenThrow(new org.springframework.dao.QueryTimeoutException("first EVAL timed out"))
+                    .thenReturn(1L);
+
+            assertTrue(jobProducer.storeQueueMsgId("export_abc", 99L, 42));
+            verify(redis, org.mockito.Mockito.times(2)).execute(any(RedisScript.class),
+                    eq(keys), eq("99:42"), eq("7200"), eq("604800"));
+        }
+
+        @Test
         @DisplayName("storeQueueMsgId: сообщает о неудачной записи ссылки")
         void storeQueueMsgIdReturnsFalseWhenRedisWriteFails() {
             when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString(), anyString()))
