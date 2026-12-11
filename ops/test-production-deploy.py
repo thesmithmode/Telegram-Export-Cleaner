@@ -146,6 +146,39 @@ echo ok
         delay = int(re.search(r'sleep (\d+)', readiness)[1])
         self.assertGreaterEqual((tries - 1) * delay, 150)
 
+    def test_existing_data_mounts_must_match_before_backup(self):
+        workflow = (LIBRARY.parent.parent / ".github/workflows/build.yml").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("dashboard", "cache"):
+                (root / name).mkdir()
+            for mode in ("first", "match", "dashboard", "cache", "unavailable", "unknown"):
+                with self.subTest(mode=mode):
+                    script = r"""
+                        source "$LIBRARY"
+                        docker() {
+                            if [[ $1 == ps ]]; then
+                                [[ $MODE != unavailable ]] || return 1
+                                [[ $MODE == first ]] || printf '%s\n' telegram-export-java-bot telegram-export-worker
+                                return 0
+                            fi
+                            [[ $1 == inspect && $MODE != unknown ]] || return 1
+                            case "$*" in
+                                *telegram-export-java-bot*) name=dashboard ;;
+                                *telegram-export-worker*) name=cache ;;
+                                *) return 1 ;;
+                            esac
+                            if [[ $MODE == "$name" ]]; then echo "/other/$name"; else echo "$BASE/$name"; fi
+                        }
+                        deployment_check_data_mounts "$BASE"
+                    """
+                    result = subprocess.run(["bash", "-ec", script], capture_output=True, text=True,
+                                            env={**os.environ, "LIBRARY": str(LIBRARY),
+                                                 "MODE": mode, "BASE": tmp})
+                    self.assertEqual(result.returncode == 0, mode in ("first", "match"), result.stderr)
+        self.assertLess(workflow.index('deployment_check_data_mounts "$HOST_DATA_PATH"'),
+                        workflow.index('TELEGRAM_CLEANER_BASE="$HOST_DATA_PATH" "$BACKUP_SCRIPT"'))
+
     def test_only_current_main_can_publish_latest_and_deploy(self):
         workflow = (LIBRARY.parent.parent / ".github/workflows/build.yml").read_text()
         build, deploy = workflow.split("\n  deploy:", 1)

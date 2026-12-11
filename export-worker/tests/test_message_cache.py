@@ -2731,3 +2731,39 @@ async def test_edit_invalidates_full_and_incremental_artifact(cache, tmp_path):
     await cache.store_messages(123, [_make_msg(1, "edited")])
     assert await cache.get_full_export_artifact(123, 0, 2, 2) is None
     assert await cache.get_latest_full_export_artifact(123, 0, 3, 3) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lookup", ["get_full_export_artifact", "get_latest_full_export_artifact"])
+@pytest.mark.parametrize("damage", ["truncated", "same_size"])
+async def test_corrupted_artifact_is_not_reused_for_delivery_or_extension(tmp_path, lookup, damage):
+    from pathlib import Path
+
+    source = tmp_path / "source.txt"
+    source.write_bytes(b"0123456789")
+    cache = MessageCache(db_path=str(tmp_path / "messages.db"), artifact_enabled=True,
+                         artifact_dir=str(tmp_path / "artifacts"), artifact_min_bytes=1,
+                         artifact_max_bytes=1024)
+    await cache.initialize()
+    try:
+        await cache.store_messages(123, [_make_msg(1)])
+        path, _ = await cache.save_full_export_artifact(123, 0, 1, 1, str(source))
+        Path(path).write_bytes(b"01234" if damage == "truncated" else b"abcdefghij")
+        assert await getattr(cache, lookup)(123, 0, 1, 1) is None
+        assert await cache._artifact_total_bytes() == 0
+        assert await cache.get_messages(123, 1, 1) == [_make_msg(1)]
+    finally:
+        await cache.close()
+
+
+@pytest.mark.asyncio
+async def test_cache_hit_persists_last_access_and_releases_writer_without_another_job(cache):
+    await cache.store_messages(123, [_make_msg(1)])
+    await cache._db.execute("UPDATE chat_meta SET last_accessed=0")
+    await cache._db.commit()
+    assert await cache.get_messages(123, 1, 1) == [_make_msg(1)]
+    async with aiosqlite.connect(cache.db_path, timeout=0) as other:
+        async with other.execute("SELECT last_accessed FROM chat_meta WHERE chat_id=123") as cursor:
+            assert (await cursor.fetchone())[0] > 0
+        await other.execute("BEGIN IMMEDIATE")
+        await other.rollback()
