@@ -1313,6 +1313,8 @@ async def test_invalid_claim_kept_until_dead_letter_and_failure_event_commit(sta
 
 @pytest.mark.parametrize("state", ["staged", "completed", "failed", "delivery-started", "sending", "review"])
 async def test_ready_replay_cannot_start_a_second_delivery(staged_queue, state):
+    from queue_consumer import RECOVERY_REVIEW_TTL_SECONDS, settings
+
     consumer, redis, job = staged_queue
     if state in ("staged", "review"):
         assert await consumer.get_job() == job
@@ -1322,15 +1324,20 @@ async def test_ready_replay_cannot_start_a_second_delivery(staged_queue, state):
         await redis.rpush(consumer.subscription_queue_name, job.model_dump_json())
     else:
         await redis.set(f"job:{state}:{job.task_id}", "1")
+    next_job = job.model_copy(update={"task_id": job.task_id + "_later"})
+    await redis.rpush(consumer.subscription_queue_name, next_job.model_dump_json())
     assert await consumer.get_job() is None
-    assert await redis.llen(consumer.subscription_queue_name) == 0
+    assert await redis.lrange(consumer.subscription_queue_name, 0, -1) == [next_job.model_dump_json()]
     assert await redis.llen(consumer.staging_subscription_name) == int(state == "staged")
     [evidence] = await redis.lrange(consumer.queue_name + "_dead", 0, -1)
     assert json.loads(evidence)["raw"] == job.model_dump_json()
+    assert await redis.xlen(settings.STATS_STREAM_KEY) == 0
     if state == "staged":
         assert await redis.sismember("staging:jobs", job.task_id)
         assert await redis.exists("staging:meta:" + job.task_id)
     elif state == "review":
         assert await redis.llen(consumer.queue_name + "_recovery_review") == 1
+        assert 0 < await redis.ttl(f"recovery:review:blocked:{job.task_id}") <= RECOVERY_REVIEW_TTL_SECONDS
     else:
         assert await redis.get(f"job:{state}:{job.task_id}") == "1"
+    assert await consumer.get_job() == next_job
