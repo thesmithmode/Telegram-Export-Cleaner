@@ -25,6 +25,43 @@ import static org.mockito.Mockito.when;
 class BotExportStatusNotifierTest {
 
     @Test
+    void terminalEditResolvesTheLatestReferenceInsideTheTaskLock() {
+        var producer = mock(ExportJobProducer.class);
+        var messenger = mock(BotMessenger.class);
+        var users = mock(BotUserUpserter.class);
+        when(users.resolveLanguage(42L)).thenReturn(BotLanguage.EN);
+        var reference = new java.util.concurrent.atomic.AtomicInteger(7);
+        when(producer.getQueueMessageRef("export_lock")).thenAnswer(call ->
+                new ExportJobProducer.QueueMessageRef(42L, reference.get()));
+        doAnswer(call -> {
+            reference.set(8);
+            call.getArgument(1, Runnable.class).run();
+            return null;
+        }).when(messenger).withTaskMessageLock(anyString(), any(Runnable.class));
+        var notifier = new BotExportStatusNotifier(producer, messenger, new BotI18n(messageSource()), users);
+        notifier.handle(cancelledTask("export_lock"));
+        verify(messenger).tryEditMessageWithoutKeyboardWithOutcome(42L, 8, "✅ Export export_lock cancelled.");
+    }
+
+    @Test
+    void failedExportReplacesTheBusyTextWithoutDisclosingWorkerErrors() {
+        var producer = mock(ExportJobProducer.class);
+        var messenger = mock(BotMessenger.class);
+        runTaskMessageActions(messenger);
+        var users = mock(BotUserUpserter.class);
+        when(users.resolveLanguage(42L)).thenReturn(BotLanguage.EN);
+        var i18n = new BotI18n(messageSource());
+        var notifier = new BotExportStatusNotifier(producer, messenger, i18n, users);
+        var event = StatsEventPayload.builder().type(StatsEventType.EXPORT_FAILED)
+                .taskId("export_fast").botUserId(42L).error("sensitive worker details").build();
+        assertThrows(IllegalStateException.class, () -> notifier.handle(event));
+        when(producer.getQueueMessageRef("export_fast")).thenReturn(new ExportJobProducer.QueueMessageRef(42L, 7));
+        notifier.handle(event);
+        verify(messenger).tryEditMessageWithoutKeyboardWithOutcome(42L, 7, i18n.msg(BotLanguage.EN,
+                "bot.task.failed", "export_fast"));
+    }
+
+    @Test
     void referenceStoredBetweenMissingReadAndFinalMarkerIsStillEdited() {
         var producer = mock(ExportJobProducer.class);
         var messenger = mock(BotMessenger.class);

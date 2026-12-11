@@ -1201,7 +1201,7 @@ async def staged_queue(monkeypatch):
         assert await redis.ping()
         consumer = QueueConsumer()
         consumer.redis_client = redis
-        job = ExportRequest(task_id=prefix, chat_id=900, user_id=42,
+        job = ExportRequest(task_id=prefix, chat_id=900, user_id=uuid4().int % 2**48 + 1,
                             topic_id=15, source="subscription", subscription_id=88)
         await redis.rpush(consumer.subscription_queue_name, job.model_dump_json())
         yield consumer, redis, job
@@ -1272,5 +1272,31 @@ async def test_subscription_never_blocks_interactive_export(staged_queue):
     worker.control_redis = redis
     worker.queue_consumer = consumer
     assert await consumer.get_job() == job
+    assert not await redis.exists(f"active_export:{job.user_id}")
     assert not await worker._setup_processing(job)
-    assert not await redis.exists("active_export:42")
+    assert not await redis.exists(f"active_export:{job.user_id}")
+
+
+async def test_invalid_claim_kept_until_dead_letter_and_failure_event_commit(staged_queue):
+    from queue_consumer import settings
+
+    consumer, redis, job = staged_queue
+    raw = json.dumps({**job.model_dump(), "limit": -1})
+    await redis.lset(consumer.subscription_queue_name, 0, raw)
+    stream = settings.STATS_STREAM_KEY
+    dead = consumer.queue_name + "_dead"
+    await redis.set(stream, "wrong-type")
+    assert await consumer.get_job() is None
+    assert await redis.lrange(consumer.staging_subscription_name, 0, -1) == [raw]
+    assert not await redis.exists(dead)
+    await redis.delete(stream)
+    assert await consumer.get_job() is None
+    assert await redis.llen(consumer.staging_subscription_name) == 0
+    assert not await redis.exists("staging:meta:" + job.task_id)
+    [record] = await redis.lrange(dead, 0, -1)
+    assert json.loads(record)["raw"] == raw
+    [(_, fields)] = await redis.xrange(stream)
+    event = json.loads(fields["payload"])
+    assert event["task_id"] == job.task_id and event["type"] == "export.failed"
+    assert event["subscription_id"] == 88 and event["source"] == "subscription"
+    assert event["topic_id"] == 15 and event["chat_id_raw"] == "900"

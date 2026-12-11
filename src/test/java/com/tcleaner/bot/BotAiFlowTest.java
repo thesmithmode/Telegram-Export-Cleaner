@@ -110,6 +110,34 @@ class BotAiFlowTest {
 
 
     @Test
+    void failedKeyScreenEditBindsNavigationToReplacementCard() {
+        when(messenger.tryEditMessageWithOutcome(eq(OWNER), eq(712), anyString(), any()))
+                .thenReturn(BotMessenger.EditOutcome.PERMANENT_FAILURE);
+        var markup = org.mockito.ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
+        org.mockito.Mockito.doReturn(714).when(messenger).sendAiStatusGetId(eq(OWNER), anyString(), any());
+        callback(OWNER, "ai:add", 712);
+        verify(messenger).sendAiStatusGetId(eq(OWNER), org.mockito.ArgumentMatchers.startsWith("Which service issued"),
+                markup.capture());
+        var issuer = markup.getValue().getKeyboard().getFirst().getFirst().getCallbackData();
+        callback(OWNER, issuer, 712);
+        verify(messenger, never()).askSensitiveReply(eq(OWNER), anyString());
+        callback(OWNER, issuer, 714);
+        verify(messenger).askSensitiveReply(eq(OWNER), anyString());
+    }
+
+    @Test
+    void deniedCatalogExceptionDoesNotDiscardTheSavedKey() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        when(adapter.listTextCatalog(any())).thenThrow(new AiProviders.Failure(AiProviders.Error.CATALOG_FORBIDDEN));
+        callback(OWNER, "ai:keys");
+        callback(OWNER, lastButton("ai:configure:"));
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.contains("does not allow this account"), any());
+        assertThat(vault.activeProfile(OWNER)).isPresent();
+        verify(adapter, never()).probeRecap(any(), any());
+    }
+
+    @Test
     void terminalRecapEditRetriesEvenAfterAnalysisWasRemoved() throws Exception {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         var ready = new CountDownLatch(1);

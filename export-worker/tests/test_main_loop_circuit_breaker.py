@@ -174,7 +174,7 @@ async def test_job_deadline_preserves_ambiguous_delivery_and_unblocks_queue(
 async def test_running_job_heartbeat_only_renews_its_own_reservation():
     from types import SimpleNamespace
 
-    job = SimpleNamespace(task_id="running", user_id=42)
+    job = SimpleNamespace(task_id="running", user_id=42, source="bot")
     worker = ExportWorker()
     worker.control_redis = AsyncMock()
 
