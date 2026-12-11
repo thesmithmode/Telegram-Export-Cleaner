@@ -35,7 +35,7 @@ async def client(monkeypatch, tmp_path):
         await bot._http_client.aclose()
 
 
-@pytest.mark.parametrize("interrupt", ["unlink", "optional_offer", "upload"])
+@pytest.mark.parametrize("interrupt", ["unlink", "optional_offer", "upload", "partial", "last_receipt"])
 async def test_delivery_outcome_survives_next_queue_poll(client, tmp_path, monkeypatch, interrupt):
     if os.environ.get("GITHUB_ACTIONS") != "true":
         pytest.skip("requires a disposable Redis service in CI")
@@ -81,6 +81,22 @@ async def test_delivery_outcome_survives_next_queue_poll(client, tmp_path, monke
             client._offer_analysis = stall
         elif interrupt == "upload":
             client._post.side_effect = stall
+        elif interrupt in ("partial", "last_receipt"):
+            monkeypatch.setattr("java_client.TELEGRAM_MAX_FILE_SIZE_BYTES", 5)
+            output.write_text("abcdёж", encoding="utf-8")
+
+            async def submit(*args, **kwargs):
+                if interrupt == "partial" and client._post.await_count == 2:
+                    await stall()
+                return client._post.return_value
+
+            async def record(task_id, filename, message_id):
+                if interrupt == "last_receipt" and filename.startswith("part2_"):
+                    await stall()
+                await worker._record_delivery_receipt(task_id, filename, message_id)
+
+            client._post.side_effect = submit
+            client.delivery_receipt = record
         else:
             unlink = os.unlink
 
@@ -92,16 +108,31 @@ async def test_delivery_outcome_survives_next_queue_poll(client, tmp_path, monke
             monkeypatch.setattr(os, "unlink", fail_output_cleanup)
 
         await asyncio.wait_for(worker._process_job_with_deadline(job), 10)
-        await worker._resume_confirmed_deliveries()
+        if interrupt == "last_receipt":
+            # Restart before Redis has seen the final per-part receipt.
+            resumed = ExportWorker()
+            resumed.control_redis = redis
+            resumed.queue_consumer = queue
+            resumed._delivery_journal = DeliveryJournal(tmp_path / "finalizations.db")
+            resumed._pending_deliveries.update(resumed._delivery_journal.pending())
+            assert resumed._pending_deliveries["boundary"]["bytes_count"] == 8
+            await resumed._resume_confirmed_deliveries()
+        else:
+            await worker._resume_confirmed_deliveries()
         assert await queue.get_job() is None
-        client._post.assert_awaited_once()
+        if interrupt in ("partial", "last_receipt"):
+            assert client._post.await_count == 2
+            assert await redis.hgetall("job:delivery-receipts:boundary") == {"part1_export_history.txt": "71"}
+        else:
+            client._post.assert_awaited_once()
         assert not await redis.exists("job:failed:boundary")
         client.notify_user_failure.assert_not_awaited()
-        if interrupt == "upload":
+        if interrupt in ("upload", "partial"):
             assert not await redis.exists("job:completed:boundary")
             assert await redis.lrange(queue.queue_name + "_recovery_review", 0, -1) == [payload]
         else:
-            assert await redis.hget("job:delivery-receipts:boundary", "export_history.txt") == "71"
+            if interrupt != "last_receipt":
+                assert await redis.hget("job:delivery-receipts:boundary", "export_history.txt") == "71"
             assert await redis.exists("job:completed:boundary")
             events = await redis.xrange(settings.STATS_STREAM_KEY)
             assert [json.loads(data["payload"])["status"] for _, data in events] == ["completed"]
@@ -158,3 +189,38 @@ async def test_jsonl_flush_failure_discards_partial_spool(tmp_path, monkeypatch)
     with pytest.raises(OSError, match="final buffered write"):
         await worker._fetch_all_messages(ExportRequest(task_id="flush", user_id=41, chat_id=100, limit=1))
     assert not list(Path(tmp_path).rglob("*.jsonl"))
+
+
+@pytest.mark.parametrize("stage", ["save", "extend"])
+async def test_artifact_copies_leave_disk_reserve_for_delivery_journal(client, tmp_path, monkeypatch, stage):
+    from message_cache import MessageCache
+
+    cache = MessageCache(db_path=str(tmp_path / "cache.db"), artifact_enabled=True, artifact_min_bytes=1)
+    await cache.initialize()
+    try:
+        path = tmp_path / "ready.txt"
+        path.write_bytes(b"x" * 2048)
+        if stage == "extend":
+            await cache.store_messages(100, [
+                ExportedMessage(id=i, date="2026-03-01T12:00:00", text="x" * 2048) for i in [1, 2]
+            ])
+            assert await cache.save_full_export_artifact(100, 0, 1, 1, str(path))
+
+        # More space than the configured floor, but the copy would cross it.
+        monkeypatch.setattr("java_client.shutil.disk_usage", lambda _: SimpleNamespace(free=1024**2 + 1024))
+        if stage == "save":
+            assert await cache.save_full_export_artifact(100, 0, 1, 1, str(path)) is None
+            assert not list(tmp_path.rglob("*.tmp"))
+        else:
+            context = {"chat_id": 100, "topic_id": 0, "coverage_max_id": 2, "message_count": 2}
+            try:
+                result = await client._try_extend_full_export_artifact(
+                    SimpleNamespace(task_id="extend"), cache, context
+                )
+            except OSError:
+                result = None
+            assert result is None
+            assert not list(tmp_path.glob("tg_direct_inc_*"))
+        assert path.stat().st_size == 2048
+    finally:
+        await cache.close()
