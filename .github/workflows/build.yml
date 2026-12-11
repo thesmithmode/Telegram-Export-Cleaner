@@ -16,6 +16,19 @@ jobs:
     name: Build & Test
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+    env:
+      TEC_TEST_REDIS_HOST: localhost
+      TEC_TEST_REDIS_PORT: 6379
     steps:
       - uses: actions/checkout@v4
 
@@ -28,6 +41,9 @@ jobs:
 
       - name: Build and test
         run: mvn clean package
+
+      - name: Require Redis integration tests to pass
+        run: python3 ops/check-java-redis-tests.py
 
   # ─── 1b. Python тесты (reusable workflow — единый источник истины) ───────────
   python-tests:

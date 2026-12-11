@@ -47,6 +47,9 @@ jobs:
       - name: Build and test
         run: mvn clean package
 
+      - name: Require Redis integration tests to pass
+        run: python3 ops/check-java-redis-tests.py
+
       - name: Upload JaCoCo report
         if: always()
         uses: actions/upload-artifact@v4
