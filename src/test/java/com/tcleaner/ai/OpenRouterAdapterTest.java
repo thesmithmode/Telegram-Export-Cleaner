@@ -23,6 +23,29 @@ class OpenRouterAdapterTest {
     private static final String KEY = "sk-or-v1-synthetic_openrouter_key_0123456789";
 
     @Test
+    void neverAdvertisesPerRequestOrReasoningChargesAsFree() {
+        for (String field : List.of("request", "internal_reasoning")) {
+            for (boolean freeTier : List.of(true, false)) {
+                var provider = new OpenRouterAdapter(new ObjectMapper(), request ->
+                        request.uri().getPath().endsWith("/key")
+                                ? reply(200, "{\"data\":{\"is_free_tier\":" + freeTier + "}}")
+                                : reply(200, """
+                                {"data":[{"id":"vendor/test:free","context_length":8192,
+                                    "pricing":{"prompt":"0","completion":"0","%s":"0.001"}}]}
+                                """.formatted(field)));
+                var models = provider.listTextModels(KEY.getBytes(StandardCharsets.US_ASCII));
+                if (freeTier) {
+                    assertThat(models).extracting(AiProviders.Model::id).containsExactly("openrouter/free");
+                } else {
+                    assertThat(models).hasSize(2);
+                    assertThat(models.getLast().inputPrice()).isNull();
+                    assertThat(models.getLast().outputPrice()).isNull();
+                }
+            }
+        }
+    }
+
+    @Test
     void verifiesKeyAndListsAccountFilteredTextModelsWithNormalizedPricing() {
         var requests = new ArrayList<HttpRequest>();
         var providers = new AiProviders(new ObjectMapper(), request -> {
@@ -148,8 +171,8 @@ class OpenRouterAdapterTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(ints = {401, 403})
-    void treatsRejectedApiKeyAsAuthenticationFailureWithoutListingModels(int status) {
+    @org.junit.jupiter.params.provider.CsvSource({"401,AUTH", "403,POLICY"})
+    void distinguishesRejectedApiKeyFromDeniedAccessWithoutListingModels(int status, AiProviders.Error expected) {
         var providers = new AiProviders(new ObjectMapper(), request -> {
             assertThat(request.uri().getPath()).isEqualTo("/api/v1/key");
             return reply(status, "{\"error\":{\"message\":\"invalid key\"}}");
@@ -158,7 +181,23 @@ class OpenRouterAdapterTest {
         assertThatThrownBy(() -> providers.get("openrouter")
                 .listTextModels(KEY.getBytes(StandardCharsets.US_ASCII)))
                 .isInstanceOfSatisfying(AiProviders.Failure.class,
-                        ex -> assertThat(ex.error()).isEqualTo(AiProviders.Error.AUTH));
+                        ex -> assertThat(ex.error()).isEqualTo(expected));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "openrouter_guardrail_budget", "openrouter_workspace_budget", "openrouter_key_limit"
+    })
+    void budgetDenialIsQuotaAndNotAnInvalidKeyOrModelPolicy(String source) {
+        var adapter = new OpenRouterAdapter(new ObjectMapper(), request -> reply(403, """
+                {"error":{"code":403,"metadata":{"limit_source":"%s"}}}
+                """.formatted(source)));
+        assertThatThrownBy(() -> adapter.probeRecap(KEY.getBytes(StandardCharsets.US_ASCII),
+                new AiProviders.Model("vendor/model", 8000, null, null)))
+                .isInstanceOfSatisfying(AiProviders.Failure.class, failure -> {
+                    assertThat(failure.error()).isEqualTo(AiProviders.Error.QUOTA);
+                    assertThat(failure.providerCode()).isEqualTo(source);
+                });
     }
 
     @Test
@@ -539,6 +578,8 @@ class OpenRouterAdapterTest {
     @Test
     void recapRejectsLengthFinishAndEmptyProviderContent() {
         for (String choice : List.of(
+                "{\"finish_reason\":\"error\",\"message\":{\"content\":\"partial\"}}",
+                "{\"finish_reason\":\"stop\",\"message\":{\"content\":123}}",
                 "{\"finish_reason\":\"length\",\"message\":{\"content\":\"partial\"}}",
                 "{\"finish_reason\":\"stop\",\"message\":{\"content\":\"  \"}}")) {
             var providers = new AiProviders(new ObjectMapper(), request -> {

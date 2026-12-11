@@ -75,6 +75,30 @@ class BotSubscriptionNavigationTest {
     }
 
     @Test
+    void topicIsVisibleInSubscriptionReview() {
+        when(chats.upsert(anyString(), anyString(), any(), any(), any()))
+                .thenReturn(Chat.builder().id(90L).topicId(371).build());
+        assertThat(commands.handle(message("/subscribe https://t.me/channel_new/371 48 09:47", OWNER))).isTrue();
+        click("🔗 Сохранять ссылки");
+        assertThat(text).contains("@channel_new/371");
+    }
+
+    @Test
+    void storedTopicIsVisibleInTheListCardAndDeletionConfirmation() {
+        var active = saved(SubscriptionStatus.ACTIVE);
+        when(subscriptions.listForUser(OWNER)).thenReturn(List.of(active));
+        when(subscriptions.findOwned(OWNER, active.getId())).thenReturn(Optional.of(active));
+        when(chatRepository.findById(active.getChatRefId())).thenReturn(Optional.of(
+                Chat.builder().chatIdRaw("https://t.me/channel_new/371").topicId(371).build()));
+        push(BotSubscriptionCommands.OPEN);
+        assertThat(labels()).contains("🟢 @channel_new/371");
+        click("🟢 @channel_new/371");
+        assertThat(text).contains("@channel_new/371").doesNotContain("/371/371");
+        click("🗑 Удалить");
+        assertThat(text).contains("@channel_new/371");
+    }
+
+    @Test
     void replacingPausedSubscriptionExplainsWhatWillHappenAndCanBeCancelled() {
         var paused = saved(SubscriptionStatus.PAUSED);
         when(subscriptions.listForUser(OWNER)).thenReturn(List.of(paused));

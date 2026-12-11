@@ -499,6 +499,7 @@ class SubscriptionSchedulerTest {
                 .status(SubscriptionStatus.ACTIVE).consecutiveFailures(0)
                 .lastConfirmAt(now).createdAt(now).updatedAt(now)
                 .build();
+        assertThat(scheduler.isInDesiredWindow(sub, now)).isTrue();
         assertThat(scheduler.isPeriodElapsed(sub, now)).isTrue();
     }
 
