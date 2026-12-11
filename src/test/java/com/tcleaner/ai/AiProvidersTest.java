@@ -21,6 +21,62 @@ class AiProvidersTest {
     private static final String FAKE = "fake_credential_123456789012345678";
 
     @Test
+    void geminiPagesAreEncodedAndGenerationRequiresACompleteCandidate() {
+        var calls = new AtomicInteger();
+        var provider = new AiProviders(new ObjectMapper(), request -> {
+            switch (calls.incrementAndGet()) {
+                case 1 -> {
+                    return reply(200, """
+                            {"models":[],"nextPageToken":"a+/=b"}
+                            """);
+                }
+                case 2 -> {
+                    assertThat(request.uri().getRawQuery()).isEqualTo("pageToken=a%2B%2F%3Db");
+                    return reply(200, """
+                            {"models":[{"name":"models/gemini-text","supportedGenerationMethods":["generateContent"]}]}
+                            """);
+                }
+                default -> {
+                    return reply(200, """
+                            {"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"Answer"}]}}]}
+                            """);
+                }
+            }
+        }, "", "").get("google");
+        var model = provider.listTextModels(bytes(FAKE)).getFirst();
+        assertThat(provider.generateRecap(bytes(FAKE), model, "question", "data")).isEqualTo("Answer");
+        assertThat(calls.get()).isEqualTo(3);
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"zai", "moonshot", "openrouter"})
+    void chatCompletionWithAnEmbeddedChoiceErrorNeverLeaksPartialText(String id) {
+        var provider = new AiProviders(new ObjectMapper(), request -> reply(200, """
+                {"choices":[{"finish_reason":"stop","error":{"code":500},"message":{"content":"partial"}}]}
+                """), "", "").get(id);
+        assertThatThrownBy(() -> provider.probeRecap(bytes(FAKE), provider.models().getFirst()))
+                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                        failure -> assertThat(failure.error()).isEqualTo(AiProviders.Error.RESPONSE));
+    }
+
+    @Test
+    void shortensLastPageToRemainingBudgetAndRejectsLateSuccess() {
+        var clock = new java.util.concurrent.atomic.AtomicLong(Long.MAX_VALUE - TimeUnit.SECONDS.toNanos(1));
+        var calls = new AtomicInteger();
+        var provider = new AiProviders(new ObjectMapper(), request -> {
+            int page = calls.incrementAndGet();
+            assertThat(request.timeout().orElseThrow().toSeconds()).isEqualTo(page == 4 ? 6 : 8);
+            clock.addAndGet(TimeUnit.SECONDS.toNanos(8));
+            return reply(200, page == 4 ? "{\"data\":[]}" :
+                    "{\"data\":[],\"has_more\":true,\"last_id\":\"page" + page + "\"}");
+        }, "", "", clock::get).get("anthropic");
+        assertThatThrownBy(() -> provider.listTextModels(bytes(FAKE)))
+                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                        failure -> assertThat(failure.error()).isEqualTo(AiProviders.Error.TIMEOUT));
+        assertThat(calls.get()).isEqualTo(4);
+    }
+
+    @Test
     void offersDocumentedKimiVariantsWhenPresentInLiveCatalog() {
         var provider = new AiProviders(new ObjectMapper(), request -> reply(200, """
                 {"data":[{"id":"kimi-k3.1-pro-highspeed"},{"id":"kimi-k2.7-code"}]}
