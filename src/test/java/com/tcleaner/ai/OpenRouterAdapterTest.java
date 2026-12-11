@@ -369,22 +369,21 @@ class OpenRouterAdapterTest {
     }
 
     @Test
-    void catalogFailsClosedWhenEveryPageIsFull() {
+    void catalogRejectsARepeatedFullPageBeforeRequestingAnother() {
         AtomicInteger pages = new AtomicInteger();
-        String repeatedModel = "{\"id\":\"vendor/paged\",\"context_length\":8192}";
-        String fullPage = "{\"data\":[" + (repeatedModel + ",").repeat(199) + repeatedModel + "]}";
-        var providers = new AiProviders(new ObjectMapper(), request -> {
+        var adapter = new OpenRouterAdapter(new ObjectMapper(), request -> {
             if (request.uri().getPath().endsWith("/key")) {
                 return reply(200, "{\"data\":{}}");
             }
             pages.incrementAndGet();
-            return reply(200, fullPage);
-        }, "", "");
+            return fullPage(0);
+        });
 
-        assertThatThrownBy(() -> providers.get("openrouter")
-                .listTextModels(KEY.getBytes(StandardCharsets.US_ASCII)))
-                .isInstanceOfSatisfying(AiProviders.Failure.class,
-                        ex -> assertThat(ex.error()).isEqualTo(AiProviders.Error.RESPONSE));
+        assertThatThrownBy(() -> adapter.listTextModels(KEY.getBytes(StandardCharsets.US_ASCII)))
+                .isInstanceOfSatisfying(AiProviders.Failure.class, failure -> {
+                    assertThat(failure.error()).isEqualTo(AiProviders.Error.RESPONSE);
+                    assertThat(failure.diagnosticCode()).isEqualTo("catalog_repeated_page");
+                });
         assertThat(pages.get()).isEqualTo(2);
     }
 
@@ -420,7 +419,7 @@ class OpenRouterAdapterTest {
                     return reply(200, "{\"data\":{}}");
                 }
                 int page = pages.getAndIncrement();
-                clock.addAndGet(java.time.Duration.ofSeconds(11).toNanos());
+                clock.addAndGet(Duration.ofSeconds(11).toNanos());
                 var envelope = mapper.createObjectNode();
                 var data = envelope.putArray("data");
                 if (exhaust || page < 3) {
