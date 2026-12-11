@@ -9,7 +9,8 @@ public class UserSession {
         IDLE,
         AWAITING_DATE_CHOICE,
         AWAITING_FROM_DATE,
-        AWAITING_TO_DATE
+        AWAITING_TO_DATE,
+        AWAITING_RETRY
     }
 
     // A new token for each prompt also invalidates old cards after Back or a restart.
@@ -20,6 +21,17 @@ public class UserSession {
     }
 
     private State state = State.IDLE;
+    private String retryPreset;
+
+    synchronized void offerRetry(String preset) {
+        setState(State.AWAITING_RETRY);
+        retryPreset = preset;
+    }
+
+    synchronized String retryPreset() {
+        return retryPreset;
+    }
+
     private int feedbackReplyId;
     private String chatId;
     private String chatDisplay;
@@ -43,6 +55,7 @@ public class UserSession {
 
     public synchronized void setState(State state) {
         promptToken = UUID.randomUUID().toString();
+        retryPreset = null;
         this.state = state;
         touch();
     }

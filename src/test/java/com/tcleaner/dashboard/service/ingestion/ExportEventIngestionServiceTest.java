@@ -15,12 +15,17 @@ import com.tcleaner.dashboard.repository.ChatSubscriptionRepository;
 import com.tcleaner.dashboard.repository.ExportEventRepository;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -513,7 +518,7 @@ class ExportEventIngestionServiceTest {
     @Test
     void delayedPreviousDeliveryDoesNotMarkTheNewerFailedWindowAsDelivered() {
         var sub = newActiveSubscription(USER_ID, 0);
-        Instant latestRun = Instant.now().minusSeconds(600).truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        Instant latestRun = Instant.now().minusSeconds(600).truncatedTo(ChronoUnit.SECONDS);
         Instant previousRun = latestRun.minusSeconds(86400);
         sub.setLastRunAt(latestRun);
         subscriptions.saveAndFlush(sub);
@@ -521,12 +526,12 @@ class ExportEventIngestionServiceTest {
         service.ingest(StatsEventPayload.builder().type(StatsEventType.EXPORT_FAILED)
                 .taskId("sub_latest").botUserId(USER_ID).canonicalChatId("-100888").chatIdRaw("-100888")
                 .source("subscription").subscriptionId(sub.getId()).ts(latestRun.plusSeconds(60))
-                .toDate(java.time.LocalDateTime.ofInstant(latestRun, java.time.ZoneOffset.UTC).toString()).build());
+                .toDate(LocalDateTime.ofInstant(latestRun, ZoneOffset.UTC).toString()).build());
         // A pending stream entry from yesterday is reclaimed after today's failure.
         service.ingest(StatsEventPayload.builder().type(StatsEventType.EXPORT_COMPLETED)
                 .taskId("sub_previous").botUserId(USER_ID).canonicalChatId("-100888").chatIdRaw("-100888")
                 .source("subscription").subscriptionId(sub.getId()).ts(previousRun.plusSeconds(60))
-                .toDate(java.time.LocalDateTime.ofInstant(previousRun, java.time.ZoneOffset.UTC).toString()).build());
+                .toDate(LocalDateTime.ofInstant(previousRun, ZoneOffset.UTC).toString()).build());
 
         assertThat(events.findByTaskId("sub_previous").orElseThrow().getStatus()).isEqualTo(ExportStatus.COMPLETED);
         assertThat(events.findByTaskId("sub_latest").orElseThrow().getStatus()).isEqualTo(ExportStatus.FAILED);
@@ -534,6 +539,46 @@ class ExportEventIngestionServiceTest {
         assertThat(after.getConsecutiveFailures()).isEqualTo(1);
         assertThat(after.getLastFailureAt()).isNotNull();
         assertThat(after.getLastSuccessAt() == null || after.getLastSuccessAt().isBefore(latestRun)).isTrue();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void previousFailureDoesNotPauseCurrentSubscriptionEvenWhenReplayedLater(boolean explicitWindow) {
+        var sub = newActiveSubscription(USER_ID, 1);
+        Instant latestRun = Instant.now().minusSeconds(600).truncatedTo(ChronoUnit.SECONDS);
+        sub.setLastRunAt(latestRun);
+        subscriptions.saveAndFlush(sub);
+
+        // A recovery journal can publish a fresh timestamp for an older job. A
+        // legacy stream entry instead carries its original terminal time alone.
+        service.ingest(StatsEventPayload.builder().type(StatsEventType.EXPORT_FAILED)
+                .taskId("sub_retry").botUserId(USER_ID).canonicalChatId("-100888").chatIdRaw("-100888")
+                .source("subscription").subscriptionId(sub.getId())
+                .ts(explicitWindow ? latestRun.plusSeconds(60) : latestRun.minusSeconds(86340))
+                .toDate(explicitWindow ? LocalDateTime.ofInstant(latestRun.minusSeconds(86400), ZoneOffset.UTC)
+                        .toString() : null).build());
+
+        var after = subscriptions.findById(sub.getId()).orElseThrow();
+        assertThat(after.getStatus()).isEqualTo(SubscriptionStatus.ACTIVE);
+        assertThat(after.getConsecutiveFailures()).isEqualTo(1);
+        assertThat(after.getLastFailureAt()).isNull();
+        assertThat(events.findByTaskId("sub_retry").orElseThrow().getStatus()).isEqualTo(ExportStatus.FAILED);
+    }
+
+    @Test
+    void exactWindowEndWinsOverEarlierWorkerClockForCurrentDelivery() {
+        var sub = newActiveSubscription(USER_ID, 1);
+        Instant latestRun = Instant.now().minusSeconds(600).truncatedTo(ChronoUnit.SECONDS);
+        sub.setLastRunAt(latestRun.plusMillis(123));
+        subscriptions.saveAndFlush(sub);
+        service.ingest(started(sub.getId()));
+        service.ingest(StatsEventPayload.builder().type(StatsEventType.EXPORT_COMPLETED)
+                .taskId(TASK).subscriptionId(sub.getId()).ts(latestRun.minusSeconds(1))
+                .toDate(LocalDateTime.ofInstant(latestRun, ZoneOffset.UTC).toString()).build());
+
+        var after = subscriptions.findById(sub.getId()).orElseThrow();
+        assertThat(after.getConsecutiveFailures()).isZero();
+        assertThat(after.getLastSuccessAt()).isNotNull();
     }
 
     @Test

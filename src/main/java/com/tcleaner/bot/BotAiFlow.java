@@ -308,7 +308,12 @@ public class BotAiFlow {
                 case "export" -> openExport(owner, validatedId(args[2]));
                 case "offer" -> requestSnapshot(owner, validatedId(args[2]), message);
                 case "replace" -> {
-                    beginKey(owner, args[2], validatedId(args[3]), screenId);
+                    String revision = validatedId(args[3]);
+                    if (revision.equals(currentRevision(owner, args[2]))) {
+                        beginKey(owner, args[2], revision, screenId);
+                    } else {
+                        say(owner, "expired");
+                    }
                 }
                 case "configure" -> {
                     configureSaved(owner, args[2], validatedId(args[3]), screenId);
@@ -462,7 +467,8 @@ public class BotAiFlow {
         Flow source = flows.get(owner);
         Flow flow = new Flow(Step.PROVIDER, now.get());
         flow.screenId = screenId;
-        if (source != null && source.exportId != null && source.credential == null && isCurrent(owner, source)) {
+        if (source != null && source.exportId != null && isCurrent(owner, source)
+                && (source.credential == null || source.step == Step.RECAP_PROFILE)) {
             flow.setupReturn = returnToExport(source);
         }
         replace(owner, flow);
@@ -473,11 +479,14 @@ public class BotAiFlow {
         screen(owner, screenId, label(owner, "issuer"), rows);
     }
 
-    private void beginKey(long owner, Flow flow, String provider) {
-        String expectedRevision = vault.credentials(owner).stream()
+    private String currentRevision(long owner, String provider) {
+        return vault.credentials(owner).stream()
                 .filter(key -> key.provider().equals(provider)).map(AiVault.Credential::revision)
                 .findFirst().orElse(null);
-        beginKey(owner, provider, expectedRevision, flow.screenId);
+    }
+
+    private void beginKey(long owner, Flow flow, String provider) {
+        beginKey(owner, provider, currentRevision(owner, provider), flow.screenId);
     }
 
     private void beginKey(long owner, String provider, String expectedRevision, int screenId) {
@@ -713,12 +722,26 @@ public class BotAiFlow {
         }
     }
 
+    // Called with the owner lock held. Check again after waiting for shared admission,
+    // before spending the user's probe budget on a revision that cannot be saved.
+    private boolean canProbe(long owner, Flow flow) {
+        if (!isCurrent(owner, flow)) {
+            return false;
+        }
+        if (!java.util.Objects.equals(flow.expectedRevision, currentRevision(owner, flow.provider))) {
+            clear(owner);
+            finishKeyScreen(owner, flow, "expired");
+            return false;
+        }
+        return true;
+    }
+
     private void probeAndSave(long owner, Flow flow) {
         try {
             byte[] key;
             OwnerLock ownerLock0 = lockOwner(owner);
             try {
-                if (!isCurrent(owner, flow)) {
+                if (!canProbe(owner, flow)) {
                     return;
                 }
                 key = vault.open(flow.pendingKey, binding(owner, flow));
@@ -737,7 +760,7 @@ public class BotAiFlow {
                     try (var lease = decision.lease()) {
                         OwnerLock ownerLock1 = lockOwner(owner);
                         try {
-                            if (!isCurrent(owner, flow)) {
+                            if (!canProbe(owner, flow)) {
                                 return;
                             }
                         } finally {
@@ -1323,6 +1346,7 @@ public class BotAiFlow {
             String title = providers.get(profile.credential().provider()).label() + " · " + profile.modelId();
             rows.add(row(telegramButtonLabel(title), action(flow, "pickprofile", Integer.toString(i))));
         }
+        rows.add(row(label(owner, "add"), "ai:add"));
         if (flow.credential != null) {
             rows.add(row(backLabel(owner), action(flow, "profileback", "")));
         }

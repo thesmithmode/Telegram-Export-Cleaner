@@ -35,8 +35,11 @@ async def client(monkeypatch, tmp_path):
         await bot._http_client.aclose()
 
 
-@pytest.mark.parametrize("interrupt", ["unlink", "optional_offer", "upload", "partial", "last_receipt"])
-async def test_delivery_outcome_survives_next_queue_poll(client, tmp_path, monkeypatch, interrupt):
+@pytest.mark.parametrize(("interrupt", "direct"), [
+    ("unlink", False), ("optional_offer", False), ("upload", False),
+    ("partial", False), ("last_receipt", False), ("last_receipt", True),
+])
+async def test_delivery_outcome_survives_next_queue_poll(client, tmp_path, monkeypatch, interrupt, direct):
     if os.environ.get("GITHUB_ACTIONS") != "true":
         pytest.skip("requires a disposable Redis service in CI")
     redis = aioredis.from_url("redis://localhost:6379/13", decode_responses=True)
@@ -45,9 +48,18 @@ async def test_delivery_outcome_survives_next_queue_poll(client, tmp_path, monke
         queue = QueueConsumer()
         queue.redis_client = redis
         job = ExportRequest(task_id="boundary", user_id=41, user_chat_id=41, chat_id=100, limit=1)
+        if interrupt == "last_receipt":
+            job = ExportRequest(
+                task_id="boundary", user_id=41, user_chat_id=41, chat_id=100,
+                source="subscription", subscription_id=81, from_date="2026-03-01T04:30:00",
+                to_date="2026-03-02T04:29:59",
+            )
         payload = job.model_dump_json()
-        await redis.rpush(queue.queue_name, payload)
-        await redis.set("active_export:41", job.task_id)
+        if job.subscription_id:
+            await redis.rpush(queue.subscription_queue_name, payload)
+        else:
+            await redis.rpush(queue.queue_name, payload)
+            await redis.set("active_export:41", job.task_id)
         assert await queue.get_job() == job
 
         worker = ExportWorker()
@@ -63,6 +75,11 @@ async def test_delivery_outcome_survives_next_queue_poll(client, tmp_path, monke
         output = tmp_path / "converted.txt"
         output.write_text("sample")
         client._upload_file_to_java = AsyncMock(return_value=str(output))
+        if direct:
+            monkeypatch.setattr(settings, "WORKER_DIRECT_CACHE_EXPORT", True)
+            worker.message_cache = MagicMock(enabled=True)
+            worker._last_export_direct_cache_eligible = True
+            client._stream_messages_to_cleaned_text = AsyncMock(return_value=str(output))
         client.notify_user_failure = AsyncMock()
         monkeypatch.setenv("AI_ANALYSIS_ENABLED", "true" if interrupt == "optional_offer" else "false")
         stalled = asyncio.Event()
@@ -108,6 +125,11 @@ async def test_delivery_outcome_survives_next_queue_poll(client, tmp_path, monke
             monkeypatch.setattr(os, "unlink", fail_output_cleanup)
 
         await asyncio.wait_for(worker._process_job_with_deadline(job), 10)
+        if direct:
+            client._stream_messages_to_cleaned_text.assert_awaited_once()
+            client._upload_file_to_java.assert_not_awaited()
+        else:
+            client._upload_file_to_java.assert_awaited_once()
         if interrupt == "last_receipt":
             # Restart before Redis has seen the final per-part receipt.
             resumed = ExportWorker()
@@ -122,7 +144,8 @@ async def test_delivery_outcome_survives_next_queue_poll(client, tmp_path, monke
         assert await queue.get_job() is None
         if interrupt in ("partial", "last_receipt"):
             assert client._post.await_count == 2
-            assert await redis.hgetall("job:delivery-receipts:boundary") == {"part1_export_history.txt": "71"}
+            name = "export_2026-03-01_2026-03-02.txt" if job.subscription_id else "export_history.txt"
+            assert await redis.hgetall("job:delivery-receipts:boundary") == {f"part1_{name}": "71"}
         else:
             client._post.assert_awaited_once()
         assert not await redis.exists("job:failed:boundary")
@@ -136,6 +159,13 @@ async def test_delivery_outcome_survives_next_queue_poll(client, tmp_path, monke
             assert await redis.exists("job:completed:boundary")
             events = await redis.xrange(settings.STATS_STREAM_KEY)
             assert [json.loads(data["payload"])["status"] for _, data in events] == ["completed"]
+            if job.subscription_id:
+                event = json.loads(events[0][1]["payload"])
+                assert event["subscription_id"] == 81
+                assert event["to_date"] == "2026-03-02T04:29:59"
+            else:
+                assert "to_date" not in json.loads(events[0][1]["payload"])
+        assert not await redis.llen(queue.staging_subscription_name)
         assert not await redis.llen(queue.staging_name)
         assert not await redis.exists("active_export:41")
 

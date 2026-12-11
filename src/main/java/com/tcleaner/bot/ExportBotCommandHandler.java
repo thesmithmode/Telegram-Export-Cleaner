@@ -136,14 +136,10 @@ public class ExportBotCommandHandler {
         startExport(chatId, userId, editMessageId, admission, null);
     }
 
-    private void startExport(long chatId, long userId, int editMessageId, BotWorkAdmission admission,
-                             String periodPreset) {
+    void startExport(long chatId, long userId, int editMessageId, BotWorkAdmission admission,
+                     String periodPreset) {
         BotLanguage lang = resolveLanguage(userId);
         UserSession session = getSession(userId);
-
-        if (checkActiveExportAndNotify(chatId, userId, lang)) {
-            return;
-        }
 
         String targetIdentifier = session.getChatId();
 
@@ -156,6 +152,9 @@ public class ExportBotCommandHandler {
         String taskId;
         String cancelButtonText = i18n.msg(lang, "bot.button.cancel_export");
         try {
+            if (checkActiveExportAndNotify(chatId, userId, lang)) {
+                return;
+            }
             taskId = admission.start(() -> periodPreset == null
                     ? jobProducer.enqueue(userId, chatId, targetIdentifier,
                             session.getTopicId(), session.getFromDate(), session.getToDate(), cancelButtonText)
@@ -165,8 +164,7 @@ public class ExportBotCommandHandler {
                 return;
             }
         } catch (ExportJobProducer.WorkerUnavailableException ex) {
-            messenger.send(chatId, i18n.msg(lang, "bot.error.export_unavailable"));
-            session.reset();
+            offerRetry(chatId, editMessageId, session, periodPreset, lang, "bot.error.export_unavailable");
             return;
         } catch (IllegalStateException ex) {
             log.warn("Попытка дублирующего экспорта от пользователя {}: {}", userId, ex.getMessage());
@@ -175,8 +173,7 @@ public class ExportBotCommandHandler {
             return;
         } catch (Exception ex) {
             log.error("Ошибка при постановке задачи в очередь: {}", ex.getMessage(), ex);
-            messenger.send(chatId, i18n.msg(lang, "bot.error.queue_fail"));
-            session.reset();
+            offerRetry(chatId, editMessageId, session, periodPreset, lang, "bot.error.queue_fail");
             return;
         }
 
@@ -217,6 +214,20 @@ public class ExportBotCommandHandler {
                 userId, chatDisplay, taskId, session.getFromDate(), session.getToDate());
 
         session.reset();
+    }
+
+    private void offerRetry(long chatId, int messageId, UserSession session, String preset,
+                            BotLanguage lang, String errorKey) {
+        session.offerRetry(preset);
+        String summary = i18n.msg(lang, errorKey) + "\n\n"
+                + i18n.msg(lang, "bot.prompt.from_range_header", session.getChatDisplay())
+                + queueDisplayBuilder.dateInfo(lang, session);
+        var keyboard = keyboards.rangeKeyboard(lang, session);
+        if (messageId > 0) {
+            messenger.editMessage(chatId, messageId, summary, keyboard);
+        } else {
+            messenger.sendWithKeyboard(chatId, summary, keyboard);
+        }
     }
 
     void startQuickRangeExport(long chatId, long userId, int messageId, int days, BotWorkAdmission admission) {
@@ -403,11 +414,21 @@ public class ExportBotCommandHandler {
         return fallback;
     }
 
+    private void promptDateCorrection(long chatId, UserSession session, BotLanguage lang) {
+        boolean from = session.getState() == UserSession.State.AWAITING_FROM_DATE;
+        String header = i18n.msg(lang, "bot.prompt.from_range_header", session.getChatDisplay());
+        String prompt = from ? header + i18n.msg(lang, "bot.prompt.from_date")
+                : session.getFromDate() != null ? toDatePrompt(lang, session)
+                : header + i18n.msg(lang, "bot.prompt.from_start_line") + i18n.msg(lang, "bot.prompt.to_date");
+        messenger.sendWithKeyboard(chatId, i18n.msg(lang, "bot.error.invalid_date_format")
+                + "\n\n" + prompt, keyboards.rangeKeyboard(lang, session));
+    }
+
     private void handleFromDateInput(long chatId, long userId, String text) {
         BotLanguage lang = resolveLanguage(userId);
         LocalDate date = BotInputParser.parseDate(text);
         if (date == null) {
-            messenger.send(chatId, i18n.msg(lang, "bot.error.invalid_date_format"));
+            promptDateCorrection(chatId, getSession(userId), lang);
             return;
         }
         UserSession session = getSession(userId);
@@ -445,7 +466,7 @@ public class ExportBotCommandHandler {
         BotLanguage lang = resolveLanguage(userId);
         LocalDate date = BotInputParser.parseDate(text);
         if (date == null) {
-            messenger.send(chatId, i18n.msg(lang, "bot.error.invalid_date_format"));
+            promptDateCorrection(chatId, getSession(userId), lang);
             return;
         }
         finishDateRange(chatId, userId, 0, date, admission);
