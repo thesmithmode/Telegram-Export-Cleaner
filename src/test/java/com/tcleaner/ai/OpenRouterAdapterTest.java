@@ -172,6 +172,37 @@ class OpenRouterAdapterTest {
         assertThat(calls.get()).isEqualTo(1);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"4096,1024", "256,256"})
+    void onlyAnExplicitSecondProbeRaisesTheLimitWithinModelBounds(int limit, int extended) {
+        var calls = new AtomicInteger();
+        var json = new ObjectMapper();
+        var provider = new OpenRouterAdapter(json, request -> {
+            int call = calls.incrementAndGet();
+            JsonNode sent = json.readTree(body(request));
+            assertThat(sent.path("max_tokens").asInt()).isEqualTo(call == 1 ? 128 : extended);
+            assertThat(sent.path("model").asText()).isEqualTo("vendor/dynamic");
+            var user = json.readTree(sent.at("/messages/1/content").textValue());
+            assertThat(user.path("export").textValue()).isEmpty();
+            return reply(200, call == 1
+                    ? """
+                      {"choices":[{"finish_reason":"length","message":{"content":"partial"}}]}
+                      """
+                    : """
+                      {"choices":[{"finish_reason":"stop","message":{"content":"OK"}}]}
+                      """);
+        });
+        var model = new AiProviders.Model("vendor/dynamic", 8000, null, null, limit, false);
+        var key = KEY.getBytes(StandardCharsets.US_ASCII);
+        assertThatThrownBy(() -> provider.probeRecap(key, model))
+                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                        ex -> assertThat(ex.error()).isEqualTo(AiProviders.Error.OUTPUT_LIMIT));
+        assertThat(calls).hasValue(1);
+        provider.probeExtendedRecap(key, model);
+        assertThat(calls).hasValue(2);
+        assertThat(model.outputTokens()).isEqualTo(limit);
+    }
+
     @Test
     void preservesSub128CompletionLimitForProbeAndRecap() throws Exception {
         AtomicInteger chatCalls = new AtomicInteger();

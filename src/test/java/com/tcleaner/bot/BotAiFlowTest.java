@@ -999,6 +999,34 @@ class BotAiFlowTest {
     }
 
     @Test
+    void extendedProbeRequiresNewConsentAndCannotReplayTheShortCheck() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var original = vault.activeProfile(OWNER).orElseThrow();
+        org.mockito.Mockito.doThrow(new AiProviders.Failure(AiProviders.Error.OUTPUT_LIMIT))
+                .when(adapter).probeRecap(any(), eq(MODEL));
+        callback(OWNER, replaceAction(OWNER, "openai"));
+        flow.message(message(OWNER, REPLACEMENT));
+        awaitModels();
+        callback(OWNER, lastButton("ai:model:"));
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("128 output tokens"), any());
+        String shortCheck = lastButton("ai:probe:");
+        callback(OWNER, shortCheck);
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.contains("output limit"), any(InlineKeyboardMarkup.class));
+        String longer = lastButton("ai:extended:");
+        assertThat(lastMarkup().getKeyboard().getFirst().getFirst().getText()).contains("1024", "cost");
+        callback(OWNER, shortCheck);
+        verify(adapter, never()).probeExtendedRecap(any(), any());
+        assertThat(vault.activeProfile(OWNER)).contains(original);
+        callback(OWNER, longer);
+        callback(OWNER, longer);
+        verifySaved(OWNER);
+        verify(adapter).probeRecap(any(), eq(MODEL));
+        verify(adapter).probeExtendedRecap(any(), eq(MODEL));
+        assertThat(vault.openKey(OWNER, vault.credentials(OWNER).getFirst())).isEqualTo(bytes(REPLACEMENT));
+    }
+
+    @Test
     void delayedTapOnFailedProbeCannotTriggerASecondBillableCall() {
         org.mockito.Mockito.doThrow(new AiProviders.Failure(AiProviders.Error.NETWORK))
                 .when(adapter).probeRecap(any(), eq(MODEL));
