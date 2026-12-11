@@ -29,7 +29,7 @@ public interface ChatSubscriptionRepository extends JpaRepository<ChatSubscripti
 
     @Query("SELECT s FROM ChatSubscription s "
             + "WHERE s.status = com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE "
-            + "AND (s.lastSuccessAt IS NULL OR s.lastSuccessAt < :cutoffTs)")
+            + "AND (s.dispatchPending = true OR s.lastSuccessAt IS NULL OR s.lastSuccessAt < :cutoffTs)")
     List<ChatSubscription> findDueForRun(@Param("cutoffTs") Instant cutoffTs);
 
     @Query("SELECT s FROM ChatSubscription s "
@@ -43,24 +43,32 @@ public interface ChatSubscriptionRepository extends JpaRepository<ChatSubscripti
     List<ChatSubscription> findDueForArchive(@Param("archiveCutoff") Instant archiveCutoff);
 
     @Modifying(clearAutomatically = true, flushAutomatically = true)
-    @Query("UPDATE ChatSubscription s SET s.lastRunAt = :startedAt, s.updatedAt = :startedAt, "
-            + "s.version = s.version + 1 WHERE s.id = :id AND s.version = :expectedVersion "
+    @Query("UPDATE ChatSubscription s SET s.lastRunAt = :startedAt, s.dispatchPending = true, s.updatedAt = :startedAt, "
+            + "s.dispatchPeriodHours = s.periodHours, s.dispatchPreserveLinks = s.preserveLinks, "
+            + "s.version = s.version + 1 WHERE s.id = :id AND s.version = :expectedVersion AND s.dispatchPending = false "
             + "AND s.status = com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE")
     int claimRun(@Param("id") long id, @Param("expectedVersion") long expectedVersion,
                  @Param("startedAt") Instant startedAt);
 
+    boolean existsByIdAndVersionAndStatusAndDispatchPendingTrue(long id, long version, SubscriptionStatus status);
+
     @Modifying(clearAutomatically = true, flushAutomatically = true)
-    @Query("UPDATE ChatSubscription s SET s.confirmSentAt = :sentAt, s.updatedAt = :sentAt, "
+    @Query("UPDATE ChatSubscription s SET s.dispatchPending = false, s.version = s.version + 1 "
+            + "WHERE s.id = :id AND s.lastRunAt = :startedAt AND s.dispatchPending = true")
+    int finishDispatch(@Param("id") long id, @Param("startedAt") Instant startedAt);
+
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query("UPDATE ChatSubscription s SET s.confirmSentAt = :sentAt, s.confirmToken = :token, s.updatedAt = :sentAt, "
             + "s.version = s.version + 1 "
             + "WHERE s.id = :id AND s.status = com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE "
             + "AND s.lastConfirmAt = :expectedLastConfirmAt AND s.confirmSentAt IS NULL")
     int markConfirmSentIfUnchanged(@Param("id") long id,
                                   @Param("expectedLastConfirmAt") Instant expectedLastConfirmAt,
-                                  @Param("sentAt") Instant sentAt);
+                                  @Param("sentAt") Instant sentAt, @Param("token") String token);
 
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query("UPDATE ChatSubscription s SET s.status = com.tcleaner.dashboard.domain.SubscriptionStatus.ARCHIVED, "
-            + "s.updatedAt = :archivedAt, s.version = s.version + 1 WHERE s.id = :id "
+            + "s.dispatchPending = false, s.updatedAt = :archivedAt, s.version = s.version + 1 WHERE s.id = :id "
             + "AND s.status = com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE "
             + "AND s.lastConfirmAt = :expectedLastConfirmAt AND s.confirmSentAt IS NULL")
     int archiveUnreachableIfUnchanged(@Param("id") long id,
@@ -69,7 +77,7 @@ public interface ChatSubscriptionRepository extends JpaRepository<ChatSubscripti
 
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query("UPDATE ChatSubscription s SET s.status = com.tcleaner.dashboard.domain.SubscriptionStatus.ARCHIVED, "
-            + "s.updatedAt = :archivedAt, s.version = s.version + 1 WHERE s.id = :id "
+            + "s.dispatchPending = false, s.updatedAt = :archivedAt, s.version = s.version + 1 WHERE s.id = :id "
             + "AND s.status = com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE "
             + "AND s.confirmSentAt = :expectedConfirmSentAt AND s.confirmSentAt < :archiveCutoff")
     int archiveIfStillDue(@Param("id") long id,

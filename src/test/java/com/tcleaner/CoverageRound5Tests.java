@@ -643,7 +643,7 @@ class CoverageRound5Tests {
             when(repo.findDueForConfirmation(any())).thenReturn(List.of(s));
             when(messenger.trySendWithKeyboardOutcome(anyLong(), anyString(), any()))
                     .thenReturn(BotMessenger.SendOutcome.DELIVERED);
-            doThrow(new RuntimeException("err")).when(svc).markConfirmSentIfUnchanged(eq(1L), isNull());
+            doThrow(new RuntimeException("err")).when(svc).markConfirmSentIfUnchanged(eq(1L), isNull(), anyString());
             sched.tick();
             verify(messenger).trySendWithKeyboardOutcome(anyLong(), anyString(), any());
         }
@@ -665,9 +665,9 @@ class CoverageRound5Tests {
             when(repo.findDueForConfirmation(any())).thenReturn(List.of(s));
             when(messenger.trySendWithKeyboardOutcome(anyLong(), anyString(), any()))
                     .thenReturn(BotMessenger.SendOutcome.DELIVERED);
-            when(svc.markConfirmSentIfUnchanged(eq(3L), isNull())).thenReturn(true);
+            when(svc.markConfirmSentIfUnchanged(eq(3L), isNull(), anyString())).thenReturn(true);
             sched.tick();
-            verify(svc).markConfirmSentIfUnchanged(eq(3L), isNull());
+            verify(svc).markConfirmSentIfUnchanged(eq(3L), isNull(), anyString());
             verify(messenger).trySendWithKeyboardOutcome(eq(12L), anyString(), any());
         }
 
