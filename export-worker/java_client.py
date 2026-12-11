@@ -201,6 +201,7 @@ class JavaBotClient:
                 except Exception as e:
                     logger.debug(f"aclose() on empty messages iterator raised: {e}")
             if payload.user_chat_id and self.bot_token:
+                await payload.begin_delivery()
                 return await self.notify_empty_export(
                     payload.user_chat_id,
                     payload.task_id,
@@ -263,6 +264,7 @@ class JavaBotClient:
                     f"instead of uploading empty document"
                 )
                 if payload.user_chat_id and self.bot_token:
+                    await payload.begin_delivery()
                     return await self.notify_empty_export(
                         payload.user_chat_id,
                         payload.task_id,
@@ -282,6 +284,7 @@ class JavaBotClient:
                     period_preset=payload.period_preset,
                     complete_history=payload.complete_history,
                 )
+                await payload.begin_delivery()
                 sent = await self._deliver_export(payload, cleaned_path, filename)
                 if not sent:
                     await self.notify_user_failure(
@@ -337,6 +340,7 @@ class JavaBotClient:
                         period_preset=payload.period_preset,
                         complete_history=payload.complete_history,
                     )
+                    await payload.begin_delivery()
                     sent = await self._deliver_export(payload, artifact_path, filename)
                     if not sent:
                         await self.notify_user_failure(
@@ -382,6 +386,7 @@ class JavaBotClient:
                 payload.actual_count,
             )
             if payload.user_chat_id and self.bot_token:
+                await payload.begin_delivery()
                 delivered = await self.notify_empty_export(
                     payload.user_chat_id,
                     payload.task_id,
@@ -409,6 +414,7 @@ class JavaBotClient:
                     payload.actual_count,
                 )
                 if payload.user_chat_id and self.bot_token:
+                    await payload.begin_delivery()
                     delivered = await self.notify_empty_export(
                         payload.user_chat_id,
                         payload.task_id,
@@ -429,6 +435,7 @@ class JavaBotClient:
                     complete_history=payload.complete_history,
                 )
                 upload_started = time.monotonic()
+                await payload.begin_delivery()
                 sent = await self._deliver_export(payload, cleaned_path, filename)
                 logger.info(
                     "Task %s: Telegram document upload took %.3fs",
@@ -555,7 +562,7 @@ class JavaBotClient:
                 time.monotonic() - started,
             )
             return output_path
-        except Exception:
+        except BaseException:
             try:
                 os.unlink(output_path)
             except FileNotFoundError:

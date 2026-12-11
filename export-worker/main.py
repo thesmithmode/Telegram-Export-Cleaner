@@ -1095,14 +1095,6 @@ class ExportWorker:
         # Heartbeat перед Java-стадией: fetch закончен, cancel-poll больше
         # не тикает, а /api/convert на 300k сообщений может жить минутами.
         await self.heartbeat(job.task_id, stage="convert")
-        if not await self._claim_result_send(job):
-            if await self.is_cancelled(job.task_id):
-                logger.info("🛑 Job %s отменена до передачи результата", job.task_id)
-                await self._finalize_cancelled_job(job)
-                return False
-            raise RuntimeError(f"Could not claim result-send stage for {job.task_id}")
-        await self.heartbeat(job.task_id, stage="send")
-
         payload = SendResponsePayload(
                 language=job.language,
                 task_id=job.task_id,
@@ -1138,7 +1130,15 @@ class ExportWorker:
         direct_bytes_count = None
         receipt = None
         send_keepalive = None
-        if self.control_redis:
+
+        async def before_delivery() -> None:
+            nonlocal send_keepalive
+            if not await self._claim_result_send(job):
+                if await self.is_cancelled(job.task_id):
+                    raise ExportCancelled("cancelled before Telegram delivery")
+                raise RuntimeError(f"Could not claim result-send stage for {job.task_id}")
+            if not self.control_redis:
+                return
             # Once delivery can start, recovery must never automatically resend.
             # Give staging metadata the same lifetime first: missing or expiring
             # metadata routes to review even after the delivery marker expires.
@@ -1152,6 +1152,9 @@ class ExportWorker:
             send_keepalive = asyncio.create_task(
                 self._keep_result_send_claim_alive(job.task_id)
             )
+            await self.heartbeat(job.task_id, stage="send")
+
+        payload._before_delivery = before_delivery
         try:
             workspace = (
                 linked_export_workspace(settings.EXPORT_TEMP_DIR)
@@ -1159,6 +1162,7 @@ class ExportWorker:
             )
             with workspace:
                 if empty_subscription:
+                    await payload.begin_delivery()
                     success = bool(job.user_chat_id) and await self.java_client.notify_subscription_empty(
                         job.user_chat_id, chat_title or chat_username or str(job.chat_id),
                         job.from_date, job.to_date,
@@ -1178,7 +1182,11 @@ class ExportWorker:
                         job, msg_count,
                         direct_bytes_count if direct_cache_export else payload.converted_bytes,
                     )
+        except ExportCancelled:
+            await self._finalize_cancelled_job(job)
+            return False
         finally:
+            payload._before_delivery = None
             if send_keepalive:
                 send_keepalive.cancel()
                 await asyncio.gather(send_keepalive, return_exceptions=True)
