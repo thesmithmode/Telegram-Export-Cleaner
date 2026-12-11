@@ -57,10 +57,13 @@ public class AiProviders {
         private final Integer providerStatus;
         private final String providerCode;
         public Failure(Error error) {
+            this(error, (String) null);
+        }
+        Failure(Error error, String diagnosticCode) {
             super(error.name());
             this.error = error;
             this.providerStatus = null;
-            this.providerCode = null;
+            this.providerCode = diagnosticCode;
         }
         private Failure(Error error, int status, String code) {
             this(error, status, "Z.ai", code);
@@ -618,14 +621,28 @@ public class AiProviders {
         output.append(part.path("text").asText(""));
     }
 
+    private static int responseLimit(HttpRequest request) {
+        URI uri = request.uri();
+        // User catalogs contain model metadata; all other responses retain the ordinary cap.
+        return "GET".equals(request.method()) && "https".equals(uri.getScheme())
+                && "openrouter.ai".equalsIgnoreCase(uri.getRawAuthority())
+                && "/api/v1/models/user".equals(uri.getRawPath()) ? 2_097_152 : 262_144;
+    }
+
     static Transport network() {
         HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(8))
                 .followRedirects(HttpClient.Redirect.NEVER).build();
         return request -> {
-            var response = client.sendAsync(request, ignored -> new BoundedResponse());
+            var response = client.sendAsync(request, ignored -> new BoundedResponse(responseLimit(request)));
             try {
                 var result = response.get(65, java.util.concurrent.TimeUnit.SECONDS);
                 return new Reply(result.statusCode(), result.body());
+            } catch (java.util.concurrent.ExecutionException ex) {
+                // Preserve the typed error from the body subscriber or HttpClient.
+                if (ex.getCause() instanceof Exception cause) {
+                    throw cause;
+                }
+                throw ex;
             } finally {
                 if (!response.isDone()) {
                     response.cancel(true);
@@ -637,7 +654,12 @@ public class AiProviders {
     private static final class BoundedResponse implements HttpResponse.BodySubscriber<byte[]> {
         private final CompletableFuture<byte[]> result = new CompletableFuture<>();
         private final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        private final int limit;
         private Flow.Subscription subscription;
+
+        BoundedResponse(int limit) {
+            this.limit = limit;
+        }
 
         public CompletionStage<byte[]> getBody() {
             return result;
@@ -650,9 +672,9 @@ public class AiProviders {
 
         public void onNext(List<ByteBuffer> buffers) {
             for (ByteBuffer data : buffers) {
-                if (data.remaining() > 262_144 - buffer.size()) {
+                if (data.remaining() > limit - buffer.size()) {
+                    result.completeExceptionally(new Failure(Error.RESPONSE, "response_too_large"));
                     subscription.cancel();
-                    result.completeExceptionally(new Failure(Error.RESPONSE));
                     return;
                 }
                 byte[] chunk = new byte[data.remaining()];
