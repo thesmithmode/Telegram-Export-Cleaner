@@ -222,4 +222,27 @@ class DashboardAccessIsolationIntegrationTest {
                 .andExpect(header().string("Cache-Control",
                         org.hamcrest.Matchers.containsString("no-store")));
     }
+
+    @Test
+    void roleAndReadableCookieCannotReplaceVerifiedTelegramOwnership() throws Exception {
+        var legacy = new DashboardUserDetails("admin", "", ADMIN.getAuthorities(),
+                com.tcleaner.dashboard.domain.DashboardRole.ADMIN, null);
+        for (String path : new String[]{"/dashboard/overview", "/dashboard/api/stats/users",
+                "/dashboard/api/stats/recent", "/dashboard/api/subscriptions"}) {
+            mockMvc.perform(get(path).with(user(legacy)).cookie(new jakarta.servlet.http.Cookie("tg_uid", "999")))
+                    .andExpect(status().isForbidden());
+            mockMvc.perform(get(path).with(user("admin").roles("ADMIN")))
+                    .andExpect(status().isForbidden());
+        }
+    }
+
+    @Test
+    void dashboardEventsDoNotExposeArbitraryLegacyWorkerDiagnostics() throws Exception {
+        em.createNativeQuery("UPDATE export_events SET status='FAILED', error_message=? WHERE task_id='a1'")
+                .setParameter(1, "private-diagnostic-test-only").executeUpdate();
+        var result = mockMvc.perform(get("/dashboard/api/stats/recent").with(user(ADMIN)))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        org.assertj.core.api.Assertions.assertThat(result).contains("a1", "FAILED")
+                .doesNotContain("private-diagnostic-test-only");
+    }
 }

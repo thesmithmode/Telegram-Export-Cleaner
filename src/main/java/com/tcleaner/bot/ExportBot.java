@@ -112,7 +112,7 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
     private final ThreadPoolExecutor discardedCallbackAcks = new ThreadPoolExecutor(
             1, 1, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(8),
             new ThreadPoolExecutor.DiscardPolicy());
-    private boolean stopping;
+    private volatile boolean stopping;
     private final PollingAcknowledgements pollingAcknowledgements = new PollingAcknowledgements();
     private final Counter overloadDrops;
     private final String botToken;
@@ -196,31 +196,35 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
         return this;
     }
 
+    // TelegramBots filters previously received update IDs even when our offset has
+    // not advanced. Retain failed receipt writes in this polling thread until the
+    // next poll. The unacknowledged Telegram window bounds this map to 100 updates.
+    private final java.util.Map<Integer, Update> retryWrites = new java.util.LinkedHashMap<>();
+
     @Override
-    public void consume(List<Update> batch) {
-        synchronized (pendingByOwner) {
-            if (stopping) {
-                return;
-            }
-            pollingAcknowledgements.register(batch);
-            for (Update update : batch) {
-                // Telegram's 100-update window must advance as soon as the
-                // update has been admitted to the in-memory owner queue.
-                // The queue preserves per-owner order; completion is not the
-                // acknowledgement boundary.
-                try {
-                    if (stars == null || !stars.handle(update)) enqueueUpdate(update);
-                } catch (org.springframework.dao.DataAccessException unavailable) {
-                    // Stop at this offset: retry this receipt and all following updates in order.
-                    recordConsumeError();
-                    return;
-                }
-                pollingAcknowledgements.finished(update.getUpdateId());
-            }
+    public synchronized void consume(List<Update> batch) {
+        if (stopping) return;
+        pollingAcknowledgements.register(batch);
+        for (Update update : batch) {
+            admitUpdate(update);
         }
     }
 
-    GetUpdates nextUpdatesRequest(Integer receivedWatermark) {
+    private void admitUpdate(Update update) {
+        try {
+            if (stars == null || !stars.handle(update)) enqueueUpdate(update);
+            retryWrites.remove(update.getUpdateId());
+            pollingAcknowledgements.finished(update.getUpdateId());
+        } catch (RuntimeException unavailable) {
+            recordConsumeError();
+            retryWrites.put(update.getUpdateId(), update);
+        }
+    }
+
+    synchronized GetUpdates nextUpdatesRequest(Integer receivedWatermark) {
+        if (!stopping) {
+            for (var pending : List.copyOf(retryWrites.values())) admitUpdate(pending);
+        }
         return pollingAcknowledgements.nextRequest(receivedWatermark);
     }
 

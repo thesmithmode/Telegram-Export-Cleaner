@@ -422,7 +422,6 @@ public class ExportBotCommandHandler {
     private void promptTargetCorrection(long chatId, UserSession session, BotLanguage lang, String key) {
         String text = i18n.msg(lang, key);
         if (session.panelId() <= 0) {
-            session.reset();
             messenger.send(chatId, text);
             return;
         }

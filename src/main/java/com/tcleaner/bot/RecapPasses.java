@@ -38,7 +38,8 @@ class RecapPasses {
             kb = node.path("kb").asInt();
             terms = node.path("terms").asText();
             support = node.path("support").asText();
-            if (price < 1 || price > 10000 || quota < 1 || quota > 10000 || kb < 1 || kb > 2048
+            if (price < 1 || price > 10000 || quota < 1 || quota > 10000 || kb < 1 || kb > 128
+                    || !RecapRouter.withinBudget(price, quota)
                     || !terms.matches("https://[^\\s]{4,200}") || !support.matches("@[A-Za-z0-9_]{5,32}")) {
                 throw new IllegalArgumentException();
             }
@@ -66,10 +67,11 @@ class RecapPasses {
         if (!enabled() || active(user).isPresent()) throw new AiVault.Unavailable();
         String id = UUID.randomUUID().toString();
         db.update("DELETE FROM recap_orders WHERE owner=? AND checkout IS NULL AND created<unixepoch()-1800", user);
-        db.update("""
-                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining)
-                VALUES(?,?,?,?,?,unixepoch(),?)
-                """, id, user, price, quota, kb * 1024, quota);
+        if (db.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,admin_ref)
+                SELECT ?,?,?,?,?,unixepoch(),?,lower(hex(randomblob(16)))
+                WHERE (SELECT paused FROM recap_sales WHERE id=1)=0
+                """, id, user, price, quota, kb * 1024, quota) != 1) throw new AiVault.Unavailable();
         return id;
     }
 
@@ -77,6 +79,7 @@ class RecapPasses {
         return enabled() && "XTR".equals(currency) && amount == price && db.update("""
                 UPDATE recap_orders SET checkout=?, reserved_until=unixepoch()+900
                 WHERE owner=? AND id=? AND price=? AND quota=? AND max_bytes=? AND charge IS NULL
+                AND (SELECT paused FROM recap_sales WHERE id=1)=0
                 AND NOT EXISTS (SELECT 1 FROM recap_orders WHERE checkout=? AND id<>?)
                 AND created>unixepoch()-1800 AND (checkout IS NULL OR checkout=?)
                 AND NOT EXISTS (SELECT 1 FROM recap_orders WHERE owner=? AND id<>? AND refunded=0
@@ -99,9 +102,12 @@ class RecapPasses {
 
     String generate(long user, String id, String instruction, String export, Runnable check) {
         check.run();
+        RecapRouter.checkSize(instruction, export);
         int bytes = export.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
         if (!enabled() || db.update("""
-                UPDATE recap_orders SET remaining=remaining-1
+                UPDATE recap_orders SET remaining=remaining-1,
+                  paid_today=CASE WHEN paid_day=unixepoch()/86400 THEN paid_today+1 ELSE 1 END,
+                  paid_day=unixepoch()/86400
                 WHERE owner=? AND id=? AND remaining>0 AND refunded=0 AND charge IS NOT NULL
                   AND expires>unixepoch() AND max_bytes>=?
                 """, user, id, bytes) != 1) throw new Exhausted();
@@ -117,13 +123,13 @@ class RecapPasses {
         int used = db.queryForObject("""
                 SELECT COALESCE((SELECT used FROM recap_free_day WHERE owner=? AND day=unixepoch()/86400),0)
                 """, Integer.class, user);
-        return Optional.of(new Pass(FREE, 0, 3 - used, Math.min(32, kb) * 1024));
+        return Optional.of(new Pass(FREE, 0, 3 - used, Math.min(64, kb) * 1024));
     }
 
     String generateFree(long user, String instruction, String export, Runnable check) {
         check.run();
         if (!enabled() || !router.hasFree()
-                || export.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > Math.min(32, kb) * 1024
+                || export.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > Math.min(64, kb) * 1024
                 || db.update("""
                 INSERT INTO recap_free_day(owner,day,used)
                 SELECT ?,unixepoch()/86400,1 WHERE NOT EXISTS (

@@ -1410,6 +1410,7 @@ public class BotAiFlow {
             List<InlineKeyboardRow> options = new ArrayList<>();
             if (passes != null && passes.enabled()) options.add(row(label(owner, "pass_title"), "ai:pass"));
             options.add(row(label(owner, "add"), "ai:add"));
+            if (flow.newQuestion) options.add(row(label(owner, "another_question"), returnToExport(flow)));
             options.add(row(i18n.msg(language(owner), "bot.button.main_menu"), BotKeyboards.SETTINGS_BACK));
             screen(owner, flow.screenId, label(owner, "reconfigure"), options);
             return;
@@ -1469,8 +1470,9 @@ public class BotAiFlow {
             if (current.isEmpty()) {
                 pickRecapProfile(owner, flow);
             } else {
-                useAccess(owner, flow, current.get(), recovery.model().inputBudget() == current.get().maxBytes()
-                        ? 0 : vault.export(owner, flow.exportId).length);
+                byte[] content = vault.export(owner, flow.exportId);
+                Arrays.fill(content, (byte) 0);
+                useAccess(owner, flow, current.get(), content.length);
             }
             return;
         }
