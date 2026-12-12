@@ -163,6 +163,7 @@ public class BotMessenger {
 
     private SendMessage.SendMessageBuilder<?, ?> buildMessage(long chatId, String text) {
         return SendMessage.builder()
+                .disableWebPagePreview(true)
                 .chatId(String.valueOf(chatId))
                 .text(text);
     }
@@ -366,7 +367,7 @@ public class BotMessenger {
     /** Returns the existing status card ID so recap progress can edit it in place. */
     public int sendAiStatusGetId(long chatId, String text, InlineKeyboardMarkup keyboard) {
         try {
-            Message sent = executeWithRateLimitRetry(buildMessage(chatId, text).disableWebPagePreview(true)
+            Message sent = executeWithRateLimitRetry(buildMessage(chatId, text)
                     .replyMarkup(keyboard).build());
             return sent == null ? 0 : sent.getMessageId();
         } catch (TelegramApiException | RuntimeException ex) {
@@ -405,6 +406,7 @@ public class BotMessenger {
     private EditOutcome tryEditMessageWithOutcome(long chatId, int messageId, String text,
                                                   InlineKeyboardMarkup keyboard, boolean background) {
         EditMessageText.EditMessageTextBuilder<?, ?> builder = EditMessageText.builder()
+                .disableWebPagePreview(true)
                 .chatId(String.valueOf(chatId))
                 .messageId(messageId)
                 .text(text);
@@ -560,7 +562,7 @@ public class BotMessenger {
     int askSensitiveReply(long chatId, String text) {
         try {
             var reply = ForceReplyKeyboard.builder().forceReply(true).build();
-            Message sent = executeWithRateLimitRetry(buildMessage(chatId, text).disableWebPagePreview(true)
+            Message sent = executeWithRateLimitRetry(buildMessage(chatId, text)
                     .replyMarkup(reply).build());
             return sent.getMessageId();
         } catch (TelegramApiException | RuntimeException ex) {
@@ -571,7 +573,7 @@ public class BotMessenger {
 
     public boolean sendSensitive(long chatId, String text, InlineKeyboardMarkup keyboard) {
         try {
-            return executeWithRateLimitRetry(buildMessage(chatId, text).disableWebPagePreview(true)
+            return executeWithRateLimitRetry(buildMessage(chatId, text)
                     .replyMarkup(keyboard).build()) != null;
         } catch (TelegramApiException | RuntimeException ex) {
             log.warn("Could not send an AI bot message");

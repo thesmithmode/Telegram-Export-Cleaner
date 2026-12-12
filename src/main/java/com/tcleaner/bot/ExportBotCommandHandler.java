@@ -77,6 +77,10 @@ public class ExportBotCommandHandler {
     }
 
     void handleMessageText(long chatId, long userId, String text, BotWorkAdmission admission) {
+        handleMessageText(chatId, userId, text, admission, null);
+    }
+
+    void handleMessageText(long chatId, long userId, String text, BotWorkAdmission admission, Integer inputId) {
         if (text.matches("(?s)^/start(?:\\s.*)?$")) {
             resetSession(userId);
             handleStart(chatId, userId);
@@ -86,7 +90,15 @@ public class ExportBotCommandHandler {
         } else if (text.matches("(?s)^/feedback(?:\\s.*)?$")) {
             handleFeedback(chatId, userId, text.substring("/feedback".length()).strip());
         } else {
+            UserSession session = getSession(userId);
+            boolean retire = inputId != null && inputId > 0 && session.panelId() > 0
+                    && inputId != session.panelId() && switch (session.getState()) {
+                case AWAITING_TARGET -> BotInputParser.standaloneTarget(text);
+                case AWAITING_FROM_DATE, AWAITING_TO_DATE -> text.matches("[0-9]{2}[.][0-9]{2}[.][0-9]{4}");
+                default -> false;
+            };
             handleTextInput(chatId, userId, text, admission);
+            if (retire) messenger.deleteSensitiveMessage(chatId, inputId);
         }
     }
 
@@ -492,7 +504,7 @@ public class ExportBotCommandHandler {
         var date = LocalDateTime.parse(session.getFromDate()).toLocalDate();
         return i18n.msg(lang, "bot.prompt.from_range_header", session.getChatDisplay()) + "\n"
                 + i18n.msg(lang, "bot.prompt.from_date_set", date.format(BotInputParser.dateFormat()))
-                + i18n.msg(lang, "bot.prompt.to_date_inline");
+                + " " + i18n.msg(lang, "bot.prompt.to_date_inline").stripLeading();
     }
 
     void finishDateRange(long chatId, long userId, int messageId, LocalDate date, BotWorkAdmission admission) {

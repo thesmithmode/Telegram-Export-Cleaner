@@ -1590,7 +1590,11 @@ class JavaBotClient:
             display_count = min(message_count, total) if total > 0 else message_count
             pct = min(message_count * 100 // total, 100) if total > 0 else 0
             bar = self._build_progress_bar(pct)
-            text = msg(language, "progress", bar, pct, display_count, total)
+            # A cached count can already match an estimate while collection is ongoing.
+            if pct == 100 and cancel_button_text:
+                text = msg(language, "read", message_count)
+            else:
+                text = msg(language, "progress", bar, pct, display_count, total)
             if eta_text:
                 text += f"   ~{eta_text}"
         elif started:
@@ -1877,7 +1881,7 @@ class ProgressTracker:
             final_total,
             progress_message_id=self._message_id,
             topic_name=self._topic_name,
-            cancel_button_text=self._cancel_button_text,
+            cancel_button_text=None,
             wait_for_slot=True,
         )
 
