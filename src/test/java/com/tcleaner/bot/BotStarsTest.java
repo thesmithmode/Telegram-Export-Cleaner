@@ -178,6 +178,8 @@ class BotStarsTest {
                 .contains("date1", "99", passes.support).doesNotContain("{");
         assertThat(i18n.msg(language, "bot.ai.pass_route", "99", "route1"))
                 .contains("99", "route1").doesNotContain("{");
+        assertThat(i18n.msg(language, "bot.ai.pass_invoice", "100", "128"))
+                .contains("30", "100", "128").hasSizeBetween(1, 255).doesNotContain("{", "bot.ai.");
         assertThat(i18n.msg(language, "bot.ai.pass_title")).hasSizeBetween(1, 32).doesNotContain("bot.ai.");
     }
 }

@@ -112,6 +112,17 @@ class StarsAdminControllerTest {
     }
 
     @Test
+    void queuedPassCountsAsPaidButCannotReceiveCreditsBeforeActivation() throws Exception {
+        db.update("UPDATE recap_orders SET owner=42,expires=unixepoch()+2592500 WHERE admin_ref=?", EXPIRED);
+        mvc.perform(get(API).with(user(DashboardTestUsers.admin())))
+                .andExpect(jsonPath("$.summary.activeSubscriptions").value(1))
+                .andExpect(jsonPath("$.summary.netStars").value(80))
+                .andExpect(jsonPath("$.orders.content[0].status").value("QUEUED"))
+                .andExpect(jsonPath("$.orders.content[1].status").value("ACTIVE"));
+        compensate(EXPIRED, 3, 0, 409);
+    }
+
+    @Test
     void pauseAndResumeOnlyChangeNewSales() throws Exception {
         for (boolean pause : new boolean[]{true, true, false}) {
             mvc.perform(post(API + "/sales").with(csrf()).with(user(DashboardTestUsers.admin()))
