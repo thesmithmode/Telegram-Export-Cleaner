@@ -168,6 +168,9 @@ jobs:
       - name: Assert rendered Redis command and healthcheck omit the password
         run: ops/check-prod-compose-redis-secret.sh
 
+      - name: Verify dashboard IPs and start bot endpoint before proxy
+        run: python3 ops/test-dashboard-edge.py
+
       - name: Test production deploy helpers offline
         run: python3 ops/test-production-deploy.py
 
