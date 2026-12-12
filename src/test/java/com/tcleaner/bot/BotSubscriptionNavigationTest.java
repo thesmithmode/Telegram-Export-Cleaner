@@ -131,7 +131,10 @@ class BotSubscriptionNavigationTest {
         push(BotSubscriptionCommands.OPEN);
         assertThat(labels()).containsExactly("⏸ @older_chat", "➕ Создать подписку", "Главное меню");
         click("➕ Создать подписку");
-        assertThat(commands.handle(reply("@channel_new", OWNER, REPLY_MESSAGE))).isTrue();
+        Message answer = reply("@channel_new", OWNER, REPLY_MESSAGE);
+        answer.setMessageId(94321);
+        assertThat(commands.handle(answer)).isTrue();
+        verify(messenger).deleteSensitiveMessage(OWNER, 94321);
         click("Каждый день");
         click("09:00");
         click("◀️ Назад");
