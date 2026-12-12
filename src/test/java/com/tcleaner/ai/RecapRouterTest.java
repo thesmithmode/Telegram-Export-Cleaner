@@ -49,6 +49,28 @@ class RecapRouterTest {
     }
 
     @Test
+    void invalidRoutesAndUnusableRepliesNeverReachPaidFallback() {
+        var config = json.createArrayNode().add(free).add(paid);
+        assertThatThrownBy(() -> new RecapRouter(null, config)).isInstanceOf(IllegalArgumentException.class);
+        var providers = org.mockito.Mockito.mock(AiProviders.class);
+        var adapter = org.mockito.Mockito.mock(AiProviders.Adapter.class);
+        org.mockito.Mockito.when(providers.get("openrouter")).thenReturn(adapter);
+        org.mockito.Mockito.when(providers.get("openai")).thenReturn(adapter);
+        org.mockito.Mockito.when(adapter.id()).thenReturn("openrouter");
+        var router = new RecapRouter(providers, config);
+        org.mockito.Mockito.when(adapter.generateRecap(org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.anyString())).thenReturn(null, "   ");
+        for (int i=0; i<2; i++) {
+            assertThatThrownBy(() -> router.generate("Question", "Export", () -> {}))
+                    .isInstanceOf(AiProviders.Failure.class).hasMessage("RESPONSE");
+        }
+        org.mockito.Mockito.verify(adapter, org.mockito.Mockito.times(2)).generateRecap(
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString());
+    }
+
+    @Test
     void truncationAndFreeTierOverloadReachTheConfiguredPaidModelOnce() {
         var providers = providers(reply(429, "{}"), reply(200, """
                 {"choices":[{"finish_reason":"length","message":{"content":"partial"}}]}
@@ -155,6 +177,12 @@ class RecapRouterTest {
         var providers = providers();
         var invalid = List.of(json.createObjectNode(), json.createArrayNode(),
                 json.createArrayNode().add(zai), json.createArrayNode().add(paid).add(paid),
+                json.createArrayNode().add(paid.deepCopy().putNull("provider")),
+                json.createArrayNode().add(paid.deepCopy().putNull("model")),
+                json.createArrayNode().add(paid.deepCopy().put("model", "a".repeat(201))),
+                json.createArrayNode().add(route("openrouter", "openrouter/free", "unknown_1234567890123456789")).add(paid),
+                json.createArrayNode().add(route("zai", "glm-4.5-flash", "sk-generic_1234567890123456789")).add(paid),
+                json.createArrayNode().add(route("openrouter", "company/" + ROUTER + ":free", ROUTER)).add(paid),
                 json.createArrayNode().add(free).add(zai).add(free).add(zai).add(free).add(paid),
                 json.createArrayNode().add(route("zai", "glm-5", ZAI)).add(paid),
                 json.createArrayNode().add(route("openrouter", "company/paid", ROUTER)).add(paid),

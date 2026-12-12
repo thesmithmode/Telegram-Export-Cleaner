@@ -91,4 +91,20 @@ class TelegramMiniAppLoginDataTest {
         assertThat(data.id()).isZero();
         assertThat(data.toDataCheckString()).doesNotContain("ignored");
     }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "a%0Ab=x", "a%0Db=x", "a%3Db=x", "a=x%0Ay", "a=x%0Dy", "user=x&%75ser=y"
+    })
+    void rejectsAmbiguousDecodedSigningFields(String data) {
+        org.assertj.core.api.Assertions.assertThatIllegalArgumentException()
+                .isThrownBy(() -> TelegramMiniAppLoginData.parse(data))
+                .withMessage("Ambiguous initData");
+    }
+
+    @Test
+    void quotedOutOfRangeIdentityIsInvalid() {
+        assertThat(TelegramMiniAppLoginData.parse("user=%7B%22id%22%3A%229223372036854775808%22%7D")
+                .id()).isZero();
+    }
 }
