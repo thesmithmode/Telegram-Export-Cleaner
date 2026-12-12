@@ -158,9 +158,16 @@ public class ExportBotCallbackHandler {
             return;
         }
 
+        if (data.startsWith(BotKeyboards.RANGE_AGAIN)) {
+            session.restoreLast(data.substring(BotKeyboards.RANGE_AGAIN.length()));
+            commandHandler.recoverPanel(chatId, session, lang);
+            return;
+        }
+
         String action = data.split(":", 2)[0];
         if (BotKeyboards.isRangeAction(action)) {
             if (!session.bind(action).equals(data)) {
+                session.restoreLast(null);
                 commandHandler.recoverPanel(chatId, session, lang);
                 return;
             }

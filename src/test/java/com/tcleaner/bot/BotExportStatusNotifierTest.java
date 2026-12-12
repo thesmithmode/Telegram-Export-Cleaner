@@ -12,6 +12,7 @@ import java.util.Locale;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -105,8 +106,8 @@ class BotExportStatusNotifierTest {
         assertThrows(IllegalStateException.class, () -> notifier.handle(event));
         when(producer.getQueueMessageRef("export_fast")).thenReturn(new ExportJobProducer.QueueMessageRef(42L, 7));
         notifier.handle(event);
-        verify(messenger).tryEditMessageWithoutKeyboardWithOutcome(42L, 7, i18n.msg(BotLanguage.EN,
-                "bot.task.failed", "export_fast"));
+        verify(messenger).tryEditMessageWithOutcome(eq(42L), eq(7), eq(i18n.msg(BotLanguage.EN,
+                "bot.task.failed", "export_fast")), any());
     }
 
     @Test
@@ -326,8 +327,8 @@ class BotExportStatusNotifierTest {
                 .taskId("export_failed").build());
 
         verify(producer, org.mockito.Mockito.times(2)).getQueueMessageRef("export_failed");
-        verify(messenger).tryEditMessageWithoutKeyboardWithOutcome(123L, 79,
-                new BotI18n(messageSource()).msg(BotLanguage.EN, "bot.task.failed", "export_failed"));
+        verify(messenger).tryEditMessageWithOutcome(eq(123L), eq(79),
+                eq(new BotI18n(messageSource()).msg(BotLanguage.EN, "bot.task.failed", "export_failed")), any());
         verify(userUpserter).resolveLanguage(123L);
         verify(producer, never()).getQueueMessageRef("export_started");
         verify(producer, never()).getQueueMessageRef(" ");
