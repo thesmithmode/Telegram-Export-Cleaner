@@ -167,6 +167,20 @@ class RecapPassesTest {
     }
 
     @Test
+    void checkoutRequiresTheSameTermsSupportAndRouteEvenIfThePriceDidNotChange() {
+        String id = passes.order(42);
+        assertThat(configure(CONFIG.replace("/terms", "/changed")).approve(42, id, "q", "XTR", 25)).isFalse();
+        assertThat(configure(CONFIG.replace("@test_support", "@other_support"))
+                .approve(42, id, "q", "XTR", 25)).isFalse();
+        when(providers.get("openrouter")).thenReturn(adapter);
+        String mixed = CONFIG.replace("[{", """
+                [{"provider":"openrouter","model":"openrouter/free","key":"sk-or-v1-fixture_1234567890123456789"},{""");
+        assertThat(configure(mixed).approve(42, id, "q", "XTR", 25)).isFalse();
+        assertThat(configure(CONFIG.replace("synthetic_fixture", "rotated_fixture"))
+                .approve(42, id, "q", "XTR", 25)).isTrue();
+    }
+
+    @Test
     void checkoutReservesOnlyTheQuotedOwnerAmountAndQuota() {
         String first = passes.order(42);
         String other = passes.order(42);
