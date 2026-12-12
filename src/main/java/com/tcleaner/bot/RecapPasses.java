@@ -1,5 +1,7 @@
 package com.tcleaner.bot;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tcleaner.ai.AiProviders;
 import com.tcleaner.ai.AiVault;
@@ -32,10 +34,13 @@ class RecapPasses {
             return;
         }
         try {
-            var node = json.readTree(config);
-            price = node.path("price").asInt();
-            quota = node.path("quota").asInt();
-            kb = node.path("kb").asInt();
+            JsonNode node = json.reader()
+                    .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
+                    .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .readTree(config);
+            price = exactInteger(node.path("price"));
+            quota = exactInteger(node.path("quota"));
+            kb = exactInteger(node.path("kb"));
             terms = node.path("terms").asText();
             support = node.path("support").asText();
             if (price < 1 || price > 10000 || quota < 1 || quota > 10000 || kb < 1 || kb > 128
@@ -50,6 +55,11 @@ class RecapPasses {
         }
     }
 
+    private static int exactInteger(JsonNode value) {
+        if (!value.isIntegralNumber() || !value.canConvertToInt()) throw new IllegalArgumentException();
+        return value.intValue();
+    }
+
     boolean enabled() { return router != null && vault.enabled(); }
     String routes() { return router.disclosure(); }
 
@@ -58,9 +68,18 @@ class RecapPasses {
         return db.query("""
                 SELECT id, expires, remaining, max_bytes FROM recap_orders
                 WHERE owner=? AND charge IS NOT NULL AND refunded=0 AND expires>unixepoch()
-                ORDER BY expires DESC LIMIT 1
+                  AND expires<=unixepoch()+2592000
+                ORDER BY expires, id LIMIT 1
                 """, (rs, i) -> new Pass(rs.getString(1), rs.getLong(2), rs.getInt(3), rs.getInt(4)), user)
                 .stream().findFirst();
+    }
+
+    Optional<String> queuedUntil(long user) {
+        return db.query("""
+                SELECT strftime('%Y-%m-%d %H:%M',expires,'unixepoch') FROM recap_orders
+                WHERE owner=? AND charge IS NOT NULL AND refunded=0 AND expires>unixepoch()+2592000
+                ORDER BY expires DESC LIMIT 1
+                """, (rs, i) -> rs.getString(1), user).stream().findFirst();
     }
 
     boolean salesOpen() {
@@ -115,13 +134,46 @@ class RecapPasses {
 
     boolean record(long user, String id, String currency, int amount, String charge, boolean refund) {
         if (!"XTR".equals(currency) || charge == null || charge.isBlank()) return false;
-        // A refund may be replayed or arrive before its successful payment.
+        if (refund) return refund(user, id, amount, charge);
+        // An approved checkout can settle after its reservation has elapsed and
+        // another checkout has settled. Append atomically in receipt order. Each
+        // order owns its own quota for [expires - 30 days, expires).
         return db.update("""
-                UPDATE recap_orders SET charge=?, refunded=?, expires=unixepoch()+2592000
+                UPDATE recap_orders SET charge=?, expires=2592000+COALESCE((
+                    SELECT MAX(expires) FROM recap_orders
+                    WHERE owner=? AND refunded=0 AND charge IS NOT NULL AND expires>unixepoch()
+                ),unixepoch())
                 WHERE owner=? AND id=? AND price=? AND checkout IS NOT NULL AND refunded=0
-                AND NOT EXISTS (SELECT 1 FROM recap_orders WHERE charge=? AND id<>?)
-                AND (charge IS NULL OR (?=1 AND charge=?))
-                """, charge, refund ? 1 : 0, user, id, amount, charge, id, refund ? 1 : 0, charge) == 1;
+                AND charge IS NULL AND NOT EXISTS (SELECT 1 FROM recap_orders WHERE charge=?)
+                """, charge, user, user, id, amount, charge) == 1;
+    }
+
+    private boolean refund(long user, String id, int amount, String charge) {
+        var transaction = new org.springframework.transaction.support.TransactionTemplate(
+                new org.springframework.jdbc.datasource.DataSourceTransactionManager(db.getDataSource()));
+        return transaction.execute(status -> {
+            // Claim the refund before reading the schedule, under the SQLite
+            // writer lock. Refund-before-payment creates no time to remove.
+            if (db.update("""
+                    UPDATE recap_orders SET charge=?, refunded=1, expires=COALESCE(expires,unixepoch())
+                    WHERE owner=? AND id=? AND price=? AND checkout IS NOT NULL AND refunded=0
+                      AND (charge IS NULL OR charge=?)
+                      AND NOT EXISTS (SELECT 1 FROM recap_orders WHERE charge=? AND id<>?)
+                    """, charge, user, id, amount, charge, charge, id) != 1) return false;
+
+            // Remove only the unused part of this period. A future period
+            // contributes exactly 30 days, an expired one contributes nothing.
+            // Invalidate any reminder lease tied to the previous end date.
+            db.update("""
+                    UPDATE recap_orders AS later
+                    SET expires=later.expires-MIN(2592000, removed.expires-unixepoch()), reminder=0
+                    FROM recap_orders AS removed
+                    WHERE removed.id=? AND removed.expires>unixepoch()
+                      AND later.owner=removed.owner AND later.charge IS NOT NULL AND later.refunded=0
+                      AND later.expires>removed.expires
+                    """, id);
+            return true;
+        });
     }
 
     static final class Exhausted extends RuntimeException { }
@@ -135,7 +187,7 @@ class RecapPasses {
                   paid_today=CASE WHEN paid_day=unixepoch()/86400 THEN paid_today+1 ELSE 1 END,
                   paid_day=unixepoch()/86400
                 WHERE owner=? AND id=? AND remaining>0 AND refunded=0 AND charge IS NOT NULL
-                  AND expires>unixepoch() AND max_bytes>=?
+                  AND expires>unixepoch() AND expires<=unixepoch()+2592000 AND max_bytes>=?
                 """, user, id, bytes) != 1) throw new Exhausted();
         return router.generate(instruction, export, check);
     }
