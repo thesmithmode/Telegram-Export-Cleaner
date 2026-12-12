@@ -168,6 +168,25 @@ class ManualExportNavigationTest {
     }
 
     @Test
+    void reopeningAcceptedExportRestoresTopicAndDatesButRequiresAnExplicitNewSelection() {
+        when(producer.enqueue(eq(OWNER), eq(OWNER), eq("channel_a"), eq(371),
+                eq("2025-03-01T00:00:00"), eq("2025-03-05T23:59:59"), anyString())).thenReturn("export_one");
+        enter("https://t.me/channel_a/371");
+        String old = sessions.get(OWNER).bind(ExportBot.CB_EXPORT_ALL);
+        click("bot.button.date_range");
+        enter("01.03.2025");
+        enter("05.03.2025");
+        text = null;
+        press(old);
+        assertThat(text).contains("@channel_a/371", "01.03.2025", "05.03.2025");
+        String firstAction = sessions.get(OWNER).bind(ExportBot.CB_EXPORT_ALL);
+        press("range_again:export_one");
+        assertThat(sessions.get(OWNER).getState()).isEqualTo(UserSession.State.AWAITING_DATE_CHOICE);
+        assertThat(firstAction).isNotEqualTo(old);
+        verify(producer).enqueue(eq(OWNER), eq(OWNER), eq("channel_a"), eq(371), any(), any(), anyString());
+    }
+
+    @Test
     void goingBackOffersThePreviousStartWithoutTypingItAgain() {
         enter("@channel_a");
         click("bot.button.date_range");
@@ -343,7 +362,8 @@ class ManualExportNavigationTest {
         press(languages.stream().filter(button -> button.getText().equals(lang.getDisplayName()))
                 .findFirst().orElseThrow().getCallbackData());
         verify(users).setLanguage(OWNER, lang.getCode());
-        assertThat(text).contains("TXT", "@rlod_tg", "t.me/rlod_tg/123");
+        assertThat(text).contains("TXT", "@telegram", "https://t.me/telegram")
+                .doesNotContain("/123", "rlod_tg");
         click("bot.button.new_export");
         assertThat(text).isEqualTo(i18n.msg(lang, "bot.prompt.target"));
     }

@@ -74,6 +74,24 @@ class BotExportStatusNotifierTest {
     }
 
     @Test
+    void failedExportOffersASelectionButtonBoundToItsTask() {
+        var producer = mock(ExportJobProducer.class);
+        var messenger = mock(BotMessenger.class);
+        runTaskMessageActions(messenger);
+        var users = mock(BotUserUpserter.class);
+        when(users.resolveLanguage(42L)).thenReturn(BotLanguage.EN);
+        when(producer.getQueueMessageRef("export_one")).thenReturn(new ExportJobProducer.QueueMessageRef(42L, 7));
+        var notifier = new BotExportStatusNotifier(producer, messenger, new BotI18n(messageSource()), users);
+        notifier.handle(StatsEventPayload.builder().type(StatsEventType.EXPORT_FAILED)
+                .taskId("export_one").botUserId(42L).build());
+
+        verify(messenger).tryEditMessageWithOutcome(org.mockito.ArgumentMatchers.eq(42L),
+                org.mockito.ArgumentMatchers.eq(7), anyString(), org.mockito.ArgumentMatchers.argThat(keyboard ->
+                        keyboard != null && keyboard.getKeyboard().stream().flatMap(java.util.Collection::stream)
+                                .anyMatch(button -> "range_again:export_one".equals(button.getCallbackData()))));
+    }
+
+    @Test
     void failedExportReplacesTheBusyTextWithoutDisclosingWorkerErrors() {
         var producer = mock(ExportJobProducer.class);
         var messenger = mock(BotMessenger.class);
