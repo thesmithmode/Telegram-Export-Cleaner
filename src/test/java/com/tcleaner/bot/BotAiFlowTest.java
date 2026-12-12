@@ -528,6 +528,25 @@ class BotAiFlowTest {
     }
 
     @Test
+    void purgingExpiredSnapshotDuringSendDoesNotTruncateTheAnswerOrExtendRetention() throws Exception {
+        String first = "x".repeat(3500);
+        String id = managedRecovery(first + "Final part");
+        String export = vault.recovery(OWNER, id).orElseThrow().exportId();
+        when(messenger.sendSensitive(OWNER, first, null)).thenAnswer(call -> {
+            jdbc.update("UPDATE ai_exports SET expires_at=0 WHERE id=?", export);
+            jdbc.update("UPDATE ai_recap_recovery SET expires_at=0 WHERE id=?", id);
+            vault.purgeExpired();
+            return true;
+        });
+        callback(OWNER, "ai:redeliver:" + id);
+        awaitAnalysisWorkers();
+        verify(messenger).sendSensitive(OWNER, "Final part", null);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM ai_recap_recovery WHERE export_id=?",
+                Integer.class, export)).isZero();
+        verify(adapter, never()).generateRecap(any(), any(), anyString(), anyString());
+    }
+
+    @Test
     void supersededRecoveryStopsAtFirstAcknowledgementAndPreservesNewAnswer() throws Exception {
         String first = "x".repeat(3500);
         String id = managedRecovery(first + "Old tail");
