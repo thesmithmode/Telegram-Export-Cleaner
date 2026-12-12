@@ -44,6 +44,7 @@ class BotSubscriptionCommandsTest {
         assertTrue(commands.handle(reply(42L, "@sample_channel", 200)));
         verify(chats).upsert(eq("sample_channel"), eq("@sample_channel"), isNull(), eq("Sample"), any());
         assertFalse(commands.handle(reply(42L, "@sample_channel", 200)));
+        verify(messenger, never()).deleteSensitiveMessage(42L, 200);
     }
 
     @Test
@@ -58,7 +59,7 @@ class BotSubscriptionCommandsTest {
 
         assertTrue(commands.handleCallback(callback(42L, 42L, 200, "subs:123:delete:yes")));
         verify(subscriptions, never()).delete(anyLong());
-        verify(messenger).sendWithKeyboard(eq(42L), anyString(), argThat(keyboard ->
+        verify(messenger).editMessage(eq(42L), eq(200), anyString(), argThat(keyboard ->
                 keyboard != null && keyboard.getKeyboard().stream().flatMap(java.util.Collection::stream)
                         .anyMatch(button -> BotSubscriptionCommands.OPEN.equals(button.getCallbackData()))));
     }
@@ -216,6 +217,8 @@ class BotSubscriptionCommandsTest {
         click(commands, 42L, 200, "new");
         assertTrue(commands.handleCallback(callback(42L, 42L, 200, "subs:" + oldGeneration + ":new")));
         click(commands, 42L, 200, "cancel");
+        verify(messenger, times(2)).deleteSensitiveMessage(42L, 301);
+        verify(messenger, never()).sendWithKeyboard(anyLong(), anyString(), any());
         verify(subscriptions, never()).createReviewed(anyLong(), anyLong(), anyInt(), anyString(), anyBoolean(), any());
     }
 
@@ -239,6 +242,8 @@ class BotSubscriptionCommandsTest {
         assertTrue(commands.handle(command(42L, "/subscribe")));
         assertTrue(commands.handle(reply(42L, "https://t.me/+private", 301)));
         assertTrue(commands.handle(reply(42L, "@sample_channel", 302)));
+        verify(messenger).deleteSensitiveMessage(42L, 301);
+        verify(messenger).deleteSensitiveMessage(42L, 302);
         verify(messenger).getChatInfo("@sample_channel");
         verify(chats).upsert(eq("sample_channel"), eq("@sample_channel"), isNull(), eq("Sample"), any());
         verify(subscriptions, never()).createReviewed(anyLong(), anyLong(), anyInt(), anyString(), anyBoolean(), any());
