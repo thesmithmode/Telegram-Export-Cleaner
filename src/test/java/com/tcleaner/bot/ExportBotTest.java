@@ -909,7 +909,7 @@ class ExportBotTest {
         verify(messengerMock).sendWithKeyboard(eq(123L), contains("Fixture title"), any());
         verify(messengerMock).sendWithKeyboard(eq(123L), contains("@bare_chat"), any());
         verify(messengerMock).sendWithKeyboard(eq(123L), contains("@null_title"), any());
-        verify(messengerMock).send(123L, i18n.msg(BotLanguage.RU, "bot.error.private_chat_forbidden"));
+        verify(messengerMock).sendWithKeyboard(eq(123L), eq(i18n.msg(BotLanguage.RU, "bot.error.private_chat_forbidden")), any());
     }
 
     @Test
@@ -1002,7 +1002,7 @@ class ExportBotTest {
 
             bot.consume(createTextMessageUpdate(123L, "@test_chat"));
 
-            verify(messengerMock).send(eq(123L), contains("Приватные чаты"));
+            verify(messengerMock).sendWithKeyboard(eq(123L), contains("Приватные чаты"), any());
             verify(messengerMock, never()).sendWithKeyboard(
                     eq(123L),
                     contains("Чат:"),
@@ -1040,7 +1040,7 @@ class ExportBotTest {
         void testNumericRejectedAsPrivateTarget() {
             bot.consume(createTextMessageUpdate(123L, "-1001234567890"));
 
-            verify(messengerMock).send(eq(123L), contains("Приватные чаты"));
+            verify(messengerMock).sendWithKeyboard(eq(123L), contains("Приватные чаты"), any());
             verify(messengerMock, never()).sendWithKeyboard(
                     eq(123L),
                     contains("Чат:"),
@@ -1052,7 +1052,7 @@ class ExportBotTest {
         void testPrivateInviteLinkRejectedBeforeDateChoice() {
             bot.consume(createTextMessageUpdate(123L, "https://t.me/+privateInviteHash"));
 
-            verify(messengerMock).send(eq(123L), contains("Приватные чаты"));
+            verify(messengerMock).sendWithKeyboard(eq(123L), contains("Приватные чаты"), any());
             verify(messengerMock, never()).sendWithKeyboard(
                     eq(123L),
                     contains("Чат:"),
@@ -1064,7 +1064,7 @@ class ExportBotTest {
         void testUsernameWithoutAtRejected() {
             bot.consume(createTextMessageUpdate(123L, "public_channel"));
 
-            verify(messengerMock).send(eq(123L), contains("Неверный формат"));
+            verify(messengerMock).sendWithKeyboard(eq(123L), contains("Неверный формат"), any());
         }
     }
 
@@ -1578,9 +1578,9 @@ class ExportBotTest {
         void privateTargetsExplainHowToContinueWithoutResolvingThem(String target) {
             bot.consume(createTextMessageUpdate(123L, target));
 
-            verify(messengerMock).send(123L, i18n.msg(BotLanguage.RU, "bot.error.private_chat_forbidden"));
+            verify(messengerMock).sendWithKeyboard(eq(123L), eq(i18n.msg(BotLanguage.RU, "bot.error.private_chat_forbidden")), any());
             verify(messengerMock, never()).getChatInfo(anyString());
-            verify(messengerMock, never()).sendWithKeyboard(anyLong(), anyString(), any());
+            verify(messengerMock, never()).sendWithKeyboard(anyLong(), contains("Чат:"), any());
         }
 
 
@@ -1773,15 +1773,52 @@ class ExportBotTest {
         prompt.setMessageId(71);
         bot.consume(reply);
         bot.consume(reply);
-        verify(messengerMock).sendWithKeyboard(eq(51L), eq(i18n.msg(BotLanguage.RU, "bot.feedback.sent")), any());
+        verify(messengerMock).editMessage(eq(51L), eq(777), eq(i18n.msg(BotLanguage.RU, "bot.feedback.sent")), any());
+        verify(messengerMock).deleteSensitiveMessage(51L, 71);
 
         bot.consume(createCallbackUpdate(51L, BotKeyboards.FEEDBACK));
         bot.consume(createCallbackUpdate(51L, ExportBot.CB_BACK_TO_MAIN));
+        verify(messengerMock).deleteSensitiveMessage(51L, 72);
         prompt.setMessageId(72);
         bot.consume(reply);
         bot.consume(createCallbackUpdate(51L, BotKeyboards.FEEDBACK));
         verify(messengerMock).send(51L, i18n.msg(BotLanguage.RU, "bot.feedback.usage"));
         verify(feedback).submit(51L, "fixture");
+    }
+
+    @Test
+    void privateChatCallbacksAndMessagesMustBelongToTheirSender() {
+        var mismatch = createTextMessageUpdate(123L, "@sample_channel");
+        mismatch.getMessage().setChat(Chat.builder().id(321L).type("private").build());
+        bot.consume(mismatch);
+        bot.consume(createCallbackUpdate(123L, 321L, "private", ExportBot.CB_SETTINGS_OPEN));
+        verify(messengerMock).answerCallback(anyString());
+        verify(messengerMock, never()).getChatInfo(anyString());
+        verify(messengerMock, never()).editMessage(eq(321L), anyInt(), anyString(), any());
+        verify(messengerMock, never()).sendWithKeyboard(eq(321L), anyString(), any());
+    }
+
+    @Test
+    void settingsReturnAndInvalidPastedLinkStayOnTheMenuCard() {
+        when(messengerMock.editMessage(eq(123L), eq(777), anyString(), any())).thenReturn(777);
+        bot.consume(createCallbackUpdate(123L, BotKeyboards.SETTINGS_BACK));
+        bot.consume(createTextMessageUpdate(123L, "https://t.me/c/123/45"));
+        bot.consume(createTextMessageUpdate(123L, "@sample_channel"));
+        verify(messengerMock).editMessage(eq(123L), eq(777), contains("Приватные чаты"), any());
+        verify(messengerMock).editMessage(eq(123L), eq(777), contains("@sample_channel"), any());
+        verify(messengerMock, never()).sendWithKeyboard(anyLong(), anyString(), any());
+        verify(messengerMock, never()).send(anyLong(), anyString());
+    }
+
+    @Test
+    void directPrivateLinkWithoutADraftProvidesNavigationAndReusesItsPanel() {
+        when(messengerMock.sendWithKeyboard(eq(123L), anyString(), any())).thenReturn(800);
+        bot.consume(createTextMessageUpdate(123L, "https://t.me/+Private"));
+        verify(messengerMock).sendWithKeyboard(eq(123L), contains("Приватные чаты"),
+                org.mockito.ArgumentMatchers.argThat(k -> k.getKeyboard().stream().flatMap(List::stream)
+                        .anyMatch(b -> b.getCallbackData().startsWith(ExportBot.CB_BACK_TO_MAIN + ":"))));
+        bot.consume(createTextMessageUpdate(123L, "@sample_channel"));
+        verify(messengerMock).editMessage(eq(123L), eq(800), contains("@sample_channel"), any());
     }
 
     @Test
@@ -2228,9 +2265,9 @@ class ExportBotTest {
     @org.junit.jupiter.params.provider.ValueSource(strings = {"0", "2147483648", "12345678901", "abc", "37extra"})
     void malformedTopicNeverOffersAnExportOfAnotherTarget(String suffix) {
         bot.consume(createTextMessageUpdate(123L, "https://t.me/public_channel/" + suffix));
-        verify(messengerMock).send(123L, i18n.msg(BotLanguage.RU, "bot.error.invalid_format"));
+        verify(messengerMock).sendWithKeyboard(eq(123L), eq(i18n.msg(BotLanguage.RU, "bot.error.invalid_format")), any());
         verify(messengerMock, never()).getChatInfo(anyString());
-        verify(messengerMock, never()).sendWithKeyboard(anyLong(), anyString(), any());
+        verify(messengerMock, never()).sendWithKeyboard(anyLong(), contains("Чат:"), any());
     }
 
     @Test
