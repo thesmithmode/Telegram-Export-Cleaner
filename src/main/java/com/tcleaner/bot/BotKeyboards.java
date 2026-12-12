@@ -24,6 +24,7 @@ public class BotKeyboards {
     static final String SETTINGS_LINKS_DISABLE = "settings:links:off";
     static final String FEEDBACK = "feedback:write";
     static final String NEW_EXPORT = "export:new";
+    static final String RANGE_AGAIN = "range_again:";
     static final String RETRY_EXPORT = "retry_export";
     static final String CHANGE_TARGET = "change_target";
     static final String KEEP_FROM = "keep_from";

@@ -60,8 +60,17 @@ public class BotExportStatusNotifier {
                 default -> "bot.task.completed";
             };
             String text = i18n.msg(lang, messageKey, payload.getTaskId());
-            BotMessenger.EditOutcome outcome = messenger.tryEditMessageWithoutKeyboardWithOutcome(
-                    message.chatId(), message.messageId(), text);
+            BotMessenger.EditOutcome outcome;
+            String callback = BotKeyboards.RANGE_AGAIN + payload.getTaskId();
+            if (type == StatsEventType.EXPORT_FAILED && payload.getSubscriptionId() == null
+                    && callback.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= 64) {
+                var choose = InlineKeyboardButton.builder().text(i18n.msg(lang, "bot.button.choose_period"))
+                        .callbackData(callback).build();
+                var keyboard = InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(choose)).build();
+                outcome = messenger.tryEditMessageWithOutcome(message.chatId(), message.messageId(), text, keyboard);
+            } else {
+                outcome = messenger.tryEditMessageWithoutKeyboardWithOutcome(message.chatId(), message.messageId(), text);
+            }
             if (outcome == BotMessenger.EditOutcome.RETRYABLE_FAILURE) {
                 throw new IllegalStateException("Temporary Telegram failure while editing terminal status");
             }
