@@ -813,8 +813,8 @@ class ExportBotTest {
             bot.consume(createCallbackUpdate(123L, action));
         }
         verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString());
-        verify(messengerMock, org.mockito.Mockito.times(4)).send(eq(123L),
-                eq(i18n.msg(BotLanguage.RU, "bot.error.session_expired")));
+        verify(messengerMock, org.mockito.Mockito.times(4)).sendWithKeyboard(eq(123L),
+                eq(i18n.msg(BotLanguage.RU, "bot.start.help")), any(InlineKeyboardMarkup.class));
     }
 
     @Test
@@ -875,7 +875,7 @@ class ExportBotTest {
         var commands = (ExportBotCommandHandler)
                 org.springframework.test.util.ReflectionTestUtils.getField(bot, "commandHandler");
         commands.startExport(123L, 123L, 0, BotWorkAdmission.IMMEDIATE);
-        verify(messengerMock).send(123L, i18n.msg(BotLanguage.RU, "bot.error.session_expired"));
+        verify(messengerMock).sendWithKeyboard(eq(123L), eq(i18n.msg(BotLanguage.RU, "bot.start.help")), any(InlineKeyboardMarkup.class));
         bot.consume(createTextMessageUpdate(123L, "@test_chat"));
         when(jobProducerMock.getActiveExport(123L)).thenReturn("existing-task");
         bot.consume(createCallbackUpdate(123L, ExportBot.CB_EXPORT_ALL));
@@ -1147,7 +1147,7 @@ class ExportBotTest {
             bot.consume(createCallbackUpdate(123L, ExportBot.CB_DATE_RANGE));
 
             verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString());
-            verify(messengerMock).send(eq(123L), contains("истекла"));
+            verify(messengerMock).sendWithKeyboard(eq(123L), eq(i18n.msg(BotLanguage.RU, "bot.start.help")), any(InlineKeyboardMarkup.class));
         }
 
         @Test
@@ -1200,7 +1200,7 @@ class ExportBotTest {
             bot.consume(createCallbackUpdate(123L, ExportBot.CB_DATE_RANGE));
             bot.consume(createTextMessageUpdate(123L, "2024-01-01"));
 
-            verify(messengerMock, atLeastOnce()).sendWithKeyboard(eq(123L),
+            verify(messengerMock, atLeastOnce()).editMessage(eq(123L), anyInt(),
                     contains(i18n.msg(BotLanguage.RU, "bot.error.invalid_date_format")), any());
         }
 
@@ -1212,7 +1212,7 @@ class ExportBotTest {
             bot.consume(createTextMessageUpdate(123L, "01.01.2024"));
             bot.consume(createTextMessageUpdate(123L, "31-12-2024"));
 
-            verify(messengerMock, atLeastOnce()).sendWithKeyboard(eq(123L),
+            verify(messengerMock, atLeastOnce()).editMessage(eq(123L), anyInt(),
                     contains(i18n.msg(BotLanguage.RU, "bot.error.invalid_date_format")), any());
         }
     }
@@ -1459,6 +1459,24 @@ class ExportBotTest {
     @Nested
     @DisplayName("Выбор языка (/start, /settings, lang:*)")
     class LanguageSelection {
+
+        @Test
+        void firstCancelCanStillStopWorkAndOtherwisePromptsForLanguage() {
+            when(userUpserterMock.getLanguage(123L)).thenReturn(Optional.empty());
+            bot.consume(createTextMessageUpdate(123L, "/cancel"));
+            verify(jobProducerMock).currentExportReservation(123L);
+            verify(messengerMock, timeout(2000)).sendWithKeyboard(eq(123L),
+                    contains("Please choose your language"), any());
+        }
+
+        @Test
+        void firstContactDoesNotLeaveAPastedCredentialInTheChat() {
+            when(userUpserterMock.getLanguage(123L)).thenReturn(Optional.empty());
+            bot.consume(createTextMessageUpdate(123L, "sk-" + "test123".repeat(5)));
+            verify(messengerMock).deleteSensitiveMessage(123L, 1);
+            verify(messengerMock).sendWithKeyboard(eq(123L), contains("Please choose your language"), any());
+            verify(messengerMock, never()).getChatInfo(anyString());
+        }
 
         @org.junit.jupiter.params.ParameterizedTest
         @org.junit.jupiter.params.provider.ValueSource(strings = {
@@ -1908,13 +1926,12 @@ class ExportBotTest {
     class StartExportErrorPaths {
 
         @Test
-        @DisplayName("Нет chatId в сессии (сессия истекла): send 'session_expired', нет enqueue")
-        void nullChatIdSendsSessionExpired() {
+        @DisplayName("Без выбранного чата бот открывает меню и не запускает экспорт")
+        void nullChatIdOffersMenu() {
             // CB_EXPORT_ALL без предварительного ввода username → session.getChatId() == null
-            // → messenger.send (НЕ editMessage), session.reset()
             bot.consume(createCallbackUpdate(50L, ExportBot.CB_EXPORT_ALL));
 
-            verify(messengerMock).send(eq(50L), anyString());
+            verify(messengerMock).sendWithKeyboard(eq(50L), eq(i18n.msg(BotLanguage.RU, "bot.start.help")), any(InlineKeyboardMarkup.class));
             verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString());
         }
 
@@ -1929,7 +1946,8 @@ class ExportBotTest {
             bot.consume(createCallbackUpdate(51L, ExportBot.CB_EXPORT_ALL));
 
             // Оба пути блокированы → enqueue ни разу не вызван
-            verify(messengerMock, org.mockito.Mockito.atLeastOnce()).send(eq(51L), anyString());
+            verify(messengerMock).sendWithKeyboard(eq(51L), eq(i18n.msg(BotLanguage.RU, "bot.start.help")),
+                    any(InlineKeyboardMarkup.class));
             verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString());
         }
 

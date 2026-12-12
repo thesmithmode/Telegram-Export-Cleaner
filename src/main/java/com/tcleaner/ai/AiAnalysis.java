@@ -26,6 +26,50 @@ public final class AiAnalysis {
 
     private AiAnalysis() { }
 
+    private static final String BRIEF = "Summarize the main points briefly in natural ";
+    private static final Pattern HEADING = Pattern.compile("^#{1,6}\\h+(?=\\S)");
+    private static final Pattern EMPHASIS = Pattern.compile(
+            "(?<![\\p{L}\\p{N}*])\\*\\*(?=\\S)([^*]+?)(?<!\\s)\\*\\*(?![\\p{L}\\p{N}*])");
+
+    public static String briefInstruction(String language) {
+        return BRIEF + language + ". Use plain text without Markdown, introductions or closing remarks. "
+                + "Use only facts in the export. Keep uncertainty, names, figures and dates accurate. "
+                + "Write month names and ordinary words in the requested language. "
+                + "Keep original proper names, identifiers and URLs. Do not infer missing details.";
+    }
+
+    /** Clean presentation only for the built-in summary. User requests may require literal Markdown. */
+    public static String presentAnswer(String instruction, String answer) {
+        if (!instruction.startsWith(BRIEF)) {
+            return answer;
+        }
+        var result = new StringBuilder();
+        boolean blank = false;
+        String fence = null;
+        for (String line : answer.lines().toList()) {
+            String trimmed = line.stripLeading();
+            if (fence != null) {
+                if (trimmed.startsWith(fence)) {
+                    fence = null;
+                }
+            } else if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+                fence = trimmed.substring(0, 3);
+            } else if (line.isBlank()) {
+                blank = true;
+                continue;
+            } else if (!line.startsWith("    ") && !line.startsWith("\t") && !line.contains("`")) {
+                line = HEADING.matcher(line).replaceFirst("");
+                line = EMPHASIS.matcher(line).replaceAll("$1");
+            }
+            if (!result.isEmpty()) {
+                result.append(blank ? "\n\n" : "\n");
+            }
+            result.append(line);
+            blank = false;
+        }
+        return result.isEmpty() ? answer : result.toString();
+    }
+
     public record Prepared(List<String> lines, List<String> chunks, int bytes, long inputUnits, int maxCalls) {
         public String price(AiProviders.Model model) {
             if (model.inputPrice() == null || model.outputPrice() == null) {

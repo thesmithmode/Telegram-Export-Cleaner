@@ -144,8 +144,8 @@ public class ExportBotCommandHandler {
         String targetIdentifier = session.getChatId();
 
         if (targetIdentifier == null) {
-            messenger.send(chatId, i18n.msg(lang, "bot.error.session_expired"));
             session.reset();
+            recoverPanel(chatId, session, lang);
             return;
         }
 
@@ -222,12 +222,8 @@ public class ExportBotCommandHandler {
         String summary = i18n.msg(lang, errorKey) + "\n\n"
                 + i18n.msg(lang, "bot.prompt.from_range_header", session.getChatDisplay())
                 + queueDisplayBuilder.dateInfo(lang, session);
-        var keyboard = keyboards.rangeKeyboard(lang, session);
-        if (messageId > 0) {
-            messenger.editMessage(chatId, messageId, summary, keyboard);
-        } else {
-            messenger.sendWithKeyboard(chatId, summary, keyboard);
-        }
+        session.rememberPanel(messageId);
+        showRangePanel(chatId, session, lang, summary);
     }
 
     void startQuickRangeExport(long chatId, long userId, int messageId, int days, BotWorkAdmission admission) {
@@ -250,22 +246,30 @@ public class ExportBotCommandHandler {
         return false;
     }
 
+    boolean needsLanguage(long userId) {
+        return userUpserter.getLanguage(userId).flatMap(BotLanguage::fromCode).isEmpty();
+    }
+
+    void askLanguage(long chatId) {
+        messenger.sendWithKeyboard(chatId,
+                i18n.msg(BotLanguage.EN, "bot.start.choose_language"),
+                keyboards.languageChoiceKeyboard());
+    }
+
     private void handleStart(long chatId, long userId) {
         BotLanguage stored = userUpserter.getLanguage(userId)
                 .flatMap(BotLanguage::fromCode)
                 .orElse(null);
         if (stored == null) {
-            messenger.sendWithKeyboard(chatId,
-                    i18n.msg(BotLanguage.EN, "bot.start.choose_language"),
-                    keyboards.languageChoiceKeyboard());
+            askLanguage(chatId);
             return;
         }
         if (chatId == userId) {
             messenger.setChatCommands(chatId, i18n.commands(stored));
         }
-        messenger.sendWithKeyboard(chatId,
+        getSession(userId).rememberPanel(messenger.sendWithKeyboard(chatId,
                 i18n.msg(stored, "bot.start.help"),
-                keyboards.mainMenuKeyboard(stored));
+                keyboards.mainMenuKeyboard(stored)));
     }
 
     record ExportCancellation(String taskId, ExportJobProducer.CancelRequestResult result) {
@@ -301,6 +305,10 @@ public class ExportBotCommandHandler {
 
     void notifyExportCancellation(long owner, ExportCancellation cancellation, boolean silentWhenNoExport) {
         if (cancellation == null && silentWhenNoExport) {
+            return;
+        }
+        if (cancellation == null && needsLanguage(owner)) {
+            askLanguage(owner);
             return;
         }
         BotLanguage lang = resolveLanguage(owner);
@@ -380,16 +388,16 @@ public class ExportBotCommandHandler {
         }
 
         UserSession session = getSession(userId);
+        int panel = session.panelId();
         session.reset();
+        session.rememberPanel(panel);
         session.setChatId(eligibility.canonicalIdentifier());
         session.setTopicId(eligibility.topicId());
         session.setChatDisplay(ChatEligibilityService.withTopic(
                 chatDisplay(chatInfo, eligibility.displayName()), eligibility.topicId()));
         session.setState(UserSession.State.AWAITING_DATE_CHOICE);
 
-        messenger.sendWithKeyboard(chatId,
-                i18n.msg(lang, "bot.prompt.choose_range", session.getChatDisplay()),
-                keyboards.rangeKeyboard(lang, session));
+        showRangePanel(chatId, session, lang, i18n.msg(lang, "bot.prompt.choose_range", session.getChatDisplay()));
     }
 
     static boolean isExportableChat(ChatFullInfo chatInfo) {
@@ -414,14 +422,42 @@ public class ExportBotCommandHandler {
         return fallback;
     }
 
-    private void promptDateCorrection(long chatId, UserSession session, BotLanguage lang) {
-        boolean from = session.getState() == UserSession.State.AWAITING_FROM_DATE;
+    private void showRangePanel(long chatId, UserSession session, BotLanguage lang, String text) {
+        var keyboard = keyboards.rangeKeyboard(lang, session);
+        int panel = session.panelId();
+        session.rememberPanel(panel > 0 ? messenger.editMessage(chatId, panel, text, keyboard)
+                : messenger.sendWithKeyboard(chatId, text, keyboard));
+    }
+
+    private String datePrompt(UserSession session, BotLanguage lang) {
         String header = i18n.msg(lang, "bot.prompt.from_range_header", session.getChatDisplay());
-        String prompt = from ? header + i18n.msg(lang, "bot.prompt.from_date")
-                : session.getFromDate() != null ? toDatePrompt(lang, session)
+        if (session.getState() == UserSession.State.AWAITING_FROM_DATE) {
+            return header + i18n.msg(lang, "bot.prompt.from_date");
+        }
+        return session.getFromDate() != null ? toDatePrompt(lang, session)
                 : header + i18n.msg(lang, "bot.prompt.from_start_line") + i18n.msg(lang, "bot.prompt.to_date");
-        messenger.sendWithKeyboard(chatId, i18n.msg(lang, "bot.error.invalid_date_format")
-                + "\n\n" + prompt, keyboards.rangeKeyboard(lang, session));
+    }
+
+    private void promptDateCorrection(long chatId, UserSession session, BotLanguage lang) {
+        showRangePanel(chatId, session, lang, i18n.msg(lang, "bot.error.invalid_date_format")
+                + "\n\n" + datePrompt(session, lang));
+    }
+
+    void recoverPanel(long chatId, UserSession session, BotLanguage lang) {
+        if (session.getState() == UserSession.State.IDLE || session.getChatId() == null) {
+            var menu = keyboards.mainMenuKeyboard(lang);
+            String help = i18n.msg(lang, "bot.start.help");
+            int panel = session.panelId();
+            session.rememberPanel(panel > 0 ? messenger.editMessage(chatId, panel, help, menu)
+                    : messenger.sendWithKeyboard(chatId, help, menu));
+            return;
+        }
+        String text = switch (session.getState()) {
+            case AWAITING_FROM_DATE, AWAITING_TO_DATE -> datePrompt(session, lang);
+            default -> i18n.msg(lang, "bot.prompt.choose_range", session.getChatDisplay())
+                    + queueDisplayBuilder.dateInfo(lang, session);
+        };
+        showRangePanel(chatId, session, lang, text);
     }
 
     private void handleFromDateInput(long chatId, long userId, String text) {
@@ -434,7 +470,7 @@ public class ExportBotCommandHandler {
         UserSession session = getSession(userId);
         session.setFromDate(date.atStartOfDay().format(DateTimeFormatter.ISO_LOCAL_DATE_TIME));
         session.setState(UserSession.State.AWAITING_TO_DATE);
-        messenger.sendWithKeyboard(chatId, toDatePrompt(lang, session), keyboards.rangeKeyboard(lang, session));
+        showRangePanel(chatId, session, lang, toDatePrompt(lang, session));
     }
 
     String toDatePrompt(BotLanguage lang, UserSession session) {
@@ -450,12 +486,8 @@ public class ExportBotCommandHandler {
         if (session.getFromDate() != null && end.isBefore(LocalDateTime.parse(session.getFromDate()).toLocalDate())) {
             BotLanguage lang = resolveLanguage(userId);
             String error = i18n.msg(lang, "bot.error.reversed_dates");
-            var keyboard = keyboards.rangeKeyboard(lang, session);
-            if (messageId > 0) {
-                messenger.editMessage(chatId, messageId, error, keyboard);
-            } else {
-                messenger.sendWithKeyboard(chatId, error, keyboard);
-            }
+            session.rememberPanel(messageId);
+            showRangePanel(chatId, session, lang, error + "\n\n" + datePrompt(session, lang));
             return;
         }
         session.setToDate(date == null ? null : date.atTime(END_OF_DAY).toString());
@@ -469,7 +501,7 @@ public class ExportBotCommandHandler {
             promptDateCorrection(chatId, getSession(userId), lang);
             return;
         }
-        finishDateRange(chatId, userId, 0, date, admission);
+        finishDateRange(chatId, userId, getSession(userId).panelId(), date, admission);
     }
 
     private BotLanguage resolveLanguage(long userId) {

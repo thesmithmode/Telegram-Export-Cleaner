@@ -1,5 +1,6 @@
 package com.tcleaner.bot;
 
+import com.tcleaner.ai.AiAnalysis;
 import com.tcleaner.ai.AiProviders;
 import com.tcleaner.ai.AiValidationAdmission;
 import com.tcleaner.ai.AiVault;
@@ -125,6 +126,8 @@ public class BotAiFlow {
         RecapStage(boolean terminal) { this.terminal = terminal; }
     }
 
+    private record ResultCard(String text, List<InlineKeyboardRow> rows) { }
+
     private static final class Job {
         final AtomicBoolean cancelled = new AtomicBoolean();
         final String id = UUID.randomUUID().toString();
@@ -138,6 +141,7 @@ public class BotAiFlow {
         final AtomicBoolean updatePending = new AtomicBoolean();
         volatile int statusMessageId;
         volatile String lastStatus;
+        volatile ResultCard result;
         int terminalRetries;
 
         Job(Instant deadline, String redeliveryId) {
@@ -293,9 +297,8 @@ public class BotAiFlow {
                         say(owner, "expired");
                     }
                 }
-                case "retry", "redeliver" -> recover(owner, args[2], action, admission);
-                case "another" -> recover(owner, args[2], action, admission);
-                case "recovermodel", "otherkey" -> recover(owner, args[2], action, admission);
+                case "retry", "redeliver", "another", "recovermodel", "otherkey" ->
+                        recover(owner, args[2], action, admission, screenId);
                 case "cancelrecap" -> {
                     Job job = jobs.get(owner);
                     if (job != null && job.id.equals(args[2])) {
@@ -305,7 +308,7 @@ public class BotAiFlow {
                     }
                 }
                 case "smaller" -> smaller(owner, validatedId(args[2]), args.length == 4 ? args[3] : null, admission);
-                case "export" -> openExport(owner, validatedId(args[2]));
+                case "export" -> openExport(owner, validatedId(args[2]), screenId);
                 case "offer" -> requestSnapshot(owner, validatedId(args[2]), message);
                 case "replace" -> {
                     String revision = validatedId(args[3]);
@@ -1023,7 +1026,7 @@ public class BotAiFlow {
             Map.entry("retrymodels", Step.CATALOG_RETRY), Map.entry("retryprobe", Step.PROBE));
     private static final int MODEL_PAGE_SIZE = 8;
     private static final java.util.Set<String> RECAP_SCREEN_ACTIONS = java.util.Set.of(
-            "pickrecap", "pickprofile", "oncemodels", "oncepage", "oncemodel", "recapback", "profileback");
+            "summary", "custom", "resume", "pickrecap", "pickprofile", "oncemodels", "oncepage", "oncemodel", "recapback", "profileback");
 
     private void handleAction(long owner, Flow flow, String action, String argument, BotWorkAdmission admission) {
         if (flow.step == Step.SEARCH && "backsearch".equals(action)) {
@@ -1077,9 +1080,8 @@ public class BotAiFlow {
             case "page" -> showModels(owner, flow, Integer.parseInt(argument));
             case "model" -> offerProbe(owner, flow, flow.availableModels.get(Integer.parseInt(argument)));
             case "backmodels" -> showModels(owner, flow, flow.modelPage);
-            case "summary" -> startRecap(owner, flow, "Retell it briefly in "
-                    + language(owner).getLocale().getDisplayLanguage(java.util.Locale.ENGLISH)
-                    + " language", admission);
+            case "summary" -> startRecap(owner, flow, AiAnalysis.briefInstruction(
+                    language(owner).getLocale().getDisplayLanguage(java.util.Locale.ENGLISH)), admission);
             case "custom" -> askRecapInstruction(owner, flow);
             case "pickrecap" -> pickRecapProfile(owner, flow);
             case "pickprofile" -> {
@@ -1129,16 +1131,14 @@ public class BotAiFlow {
             rows.add(row(label(owner, "regenerate"), action(flow, "resume", "")));
             rows.add(row(label(owner, "another_question"), action(flow, "custom", "")));
         }
-        rows.add(row(label(owner, "models"), action(flow, "oncemodels", "")));
-        rows.add(row(label(owner, "other_connection"), action(flow, "pickrecap", "")));
+        if (flow.recoveryId != null && !flow.newQuestion) {
+            rows.add(row(label(owner, "models"), action(flow, "oncemodels", "")));
+            rows.add(row(label(owner, "other_connection"), action(flow, "pickrecap", "")));
+        }
         rows.add(row(i18n.msg(language(owner), "bot.button.main_menu"), BotKeyboards.SETTINGS_BACK));
         String text = recapDisclosure(owner, flow);
         if (notice != null) {
-            if (flow.screenId > 0) {
-                text = label(owner, notice) + "\n\n" + text;
-            } else {
-                say(owner, notice);
-            }
+            text = label(owner, notice) + "\n\n" + text;
         }
         screen(owner, flow.screenId, text, rows);
     }
@@ -1306,6 +1306,9 @@ public class BotAiFlow {
     }
 
     private String recapDisclosure(long owner, Flow flow) {
+        if (flow.recoveryId == null) {
+            return label(owner, "recap_mode", providers.get(flow.provider).label());
+        }
         String pricing = flow.model.inputPrice() == null || flow.model.outputPrice() == null
                 ? label(owner, "unknown_price")
                 : label(owner, "probe_rates", flow.model.inputPrice().toPlainString(),
@@ -1353,7 +1356,7 @@ public class BotAiFlow {
         screen(owner, flow.screenId, label(owner, "other_connection"), rows);
     }
 
-    private void recover(long owner, String rawId, String action, BotWorkAdmission admission) {
+    private void recover(long owner, String rawId, String action, BotWorkAdmission admission, int screenId) {
         Job active = jobs.get(owner);
         if (active != null && rawId.equals(active.redeliveryId)) {
             say(owner, "busy");
@@ -1371,6 +1374,7 @@ public class BotAiFlow {
         Flow flow = new Flow(Step.RECAP_CHOICE, now.get());
         flow.exportId = recovery.exportId();
         flow.recoveryId = recovery.id();
+        flow.screenId = screenId;
         flow.instruction = recovery.instruction();
         flow.newQuestion = "another".equals(action);
         if ("redeliver".equals(action)) {
@@ -1443,7 +1447,10 @@ public class BotAiFlow {
                 }
                 String status = recapStatus(owner, job);
                 job.lastStatus = status;
-                job.statusMessageId = messenger.sendAiStatusGetId(owner, status, recapStatusKeyboard(owner, job));
+                var keyboard = recapStatusKeyboard(owner, job);
+                job.statusMessageId = flow.screenId > 0 && messenger.tryEditMessageWithOutcome(
+                        owner, flow.screenId, status, keyboard) == BotMessenger.EditOutcome.UPDATED
+                        ? flow.screenId : messenger.sendAiStatusGetId(owner, status, keyboard);
                 requestRecapStatus(owner, job);
             }
         } catch (RejectedExecutionException ex) {
@@ -1454,7 +1461,11 @@ public class BotAiFlow {
     }
 
     private String recapStatus(long owner, Job job) {
-        return switch (job.stage.get()) {
+        var stage = job.stage.get();
+        if (stage.terminal && job.result != null) {
+            return job.result.text();
+        }
+        return switch (stage) {
             case QUEUED -> {
                 int position = 1;
                 boolean waiting = false;
@@ -1477,8 +1488,12 @@ public class BotAiFlow {
     }
 
     private InlineKeyboardMarkup recapStatusKeyboard(long owner, Job job) {
-        var rows = job.stage.get().terminal ? List.<InlineKeyboardRow>of()
-                : List.of(row(label(owner, "cancel_action"), "ai:cancelrecap:" + job.id));
+        List<InlineKeyboardRow> rows;
+        if (job.stage.get().terminal) {
+            rows = job.result == null ? List.of() : job.result.rows();
+        } else {
+            rows = List.of(row(label(owner, "cancel_action"), "ai:cancelrecap:" + job.id));
+        }
         return InlineKeyboardMarkup.builder().keyboard(rows).build();
     }
 
@@ -1520,7 +1535,14 @@ public class BotAiFlow {
     private void retryTerminalStatus(long owner, Job job) {
         synchronized (job) {
             if (!job.stage.get().terminal || recapStatus(owner, job).equals(job.lastStatus)
-                    || job.terminalRetries >= 3 || deadlines.isShutdown()) {
+                    || deadlines.isShutdown()) {
+                return;
+            }
+            if (job.terminalRetries >= 3) {
+                var result = job.result;
+                if (result != null && job.terminalRetries++ == 3) {
+                    notices.execute(() -> send(owner, result.text(), result.rows()));
+                }
                 return;
             }
             try {
@@ -1557,7 +1579,7 @@ public class BotAiFlow {
         job.task.cancel(true);
         requestRecapStatus(owner, job);
         if (job.redeliveryId == null) {
-            notices.execute(() -> sendRecovery(owner, flow, "analysis_timeout", true));
+            notices.execute(() -> sendRecovery(owner, job, flow, "analysis_timeout", true));
         } else {
             notices.execute(() -> send(owner, label(owner, "delivery_failed"),
                     List.of(row(label(owner, "redeliver"), "ai:redeliver:" + job.redeliveryId))));
@@ -1608,7 +1630,7 @@ public class BotAiFlow {
                     return;
                 }
                 checkActive(job);
-                deliver(owner, job, flow, answer);
+                deliver(owner, job, flow, AiAnalysis.presentAnswer(flow.instruction, answer));
             } finally {
                 Arrays.fill(content, (byte) 0);
                 if (key != null) {
@@ -1657,7 +1679,7 @@ public class BotAiFlow {
                     return;
                 }
             }
-            sendRecovery(owner, failed, message, "error_network".equals(message)
+            sendRecovery(owner, job, failed, message, "error_network".equals(message)
                     || "error_response".equals(message) || "analysis_timeout".equals(message)
                     || "error_timeout".equals(message) || "error_overload".equals(message)
                     || "delivery_failed".equals(message) || "unavailable".equals(message));
@@ -1666,7 +1688,7 @@ public class BotAiFlow {
         }
     }
 
-    private void sendRecovery(long owner, Flow flow, String message, boolean retryable) {
+    private void sendRecovery(long owner, Job job, Flow flow, String message, boolean retryable) {
         try {
             String id = vault.rememberRecap(owner, flow.exportId, flow.credential, flow.instruction, retryable,
                     flow.model, flow.unsent);
@@ -1679,15 +1701,23 @@ public class BotAiFlow {
             }
             if (message == null) {
                 rows.add(row(label(owner, "another_question"), "ai:another:" + id));
+            } else {
+                rows.add(row(label(owner, "other_connection"), "ai:otherkey:" + id));
+                rows.add(row(label(owner, "models"), "ai:recovermodel:" + id));
             }
-            rows.add(row(label(owner, "other_connection"), "ai:otherkey:" + id));
-            rows.add(row(label(owner, "models"), "ai:recovermodel:" + id));
             rows.add(row(label(owner, "return_export"), "ai:export:" + flow.exportId));
             if ("too_large".equals(message) && exportSources != null && exportSources.lookup(owner, flow.exportId)
                     .filter(source -> !periods(source).isEmpty()).isPresent()) {
                 rows.add(row(label(owner, "shorter_period"), "ai:smaller:" + id));
             }
-            send(owner, label(owner, message == null ? "recap_followup" : message), rows);
+            if (job.statusMessageId > 0) {
+                job.result = new ResultCard(label(owner, message == null ? "recap_done" : message), rows);
+                if (job.stage.get().terminal) {
+                    requestRecapStatus(owner, job);
+                }
+            } else {
+                send(owner, label(owner, message == null ? "recap_followup" : message), rows);
+            }
         } catch (AiVault.Unavailable ex) {
             if (message != null) {
                 say(owner, message);
@@ -1806,10 +1836,15 @@ public class BotAiFlow {
                 return;
             }
             stopTimeout(job);
-            job.stage.set(RecapStage.DONE);
         }
-        requestRecapStatus(owner, job);
-        sendRecovery(owner, flow, null, false);
+        // Dispatch may still be binding the original mode card. Wait outside the job monitor.
+        OwnerLock lock = lockOwner(owner);
+        try {
+            sendRecovery(owner, job, flow, null, false);
+        } finally {
+            unlockOwner(owner, lock);
+            advanceRecap(owner, job, RecapStage.DONE);
+        }
     }
 
     enum CancelNotice {

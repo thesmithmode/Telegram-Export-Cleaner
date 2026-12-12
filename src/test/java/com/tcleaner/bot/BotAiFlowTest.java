@@ -1,5 +1,6 @@
 package com.tcleaner.bot;
 
+import com.tcleaner.ai.AiAnalysis;
 import com.tcleaner.ai.AiExportController;
 import com.tcleaner.ai.AiProviders;
 import com.tcleaner.ai.AiValidationAdmission;
@@ -259,7 +260,7 @@ class BotAiFlowTest {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         when(adapter.listTextCatalog(any())).thenReturn(
                 new AiProviders.CatalogResult(List.of(), AiProviders.CatalogState.FORBIDDEN));
-        callback(OWNER, "ai:export:" + register(EXPORT));
+        openFailedRecapChoice();
         callback(OWNER, lastButton("ai:pickrecap:"));
         callback(OWNER, lastButton("ai:pickprofile:"));
         callback(OWNER, lastButton("ai:oncemodels:"));
@@ -330,9 +331,9 @@ class BotAiFlowTest {
     }
 
     @Test
-    void recapHasDirectModelAndRepeatableProfileChoice() {
+    void failedRecapHasDirectModelAndRepeatableProfileChoice() {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
-        callback(OWNER, "ai:export:" + register(EXPORT));
+        openFailedRecapChoice();
         assertThat(lastButton("ai:oncemodels:")).isNotBlank();
         callback(OWNER, lastButton("ai:pickrecap:"));
         callback(OWNER, lastButton("ai:pickprofile:"));
@@ -430,7 +431,7 @@ class BotAiFlowTest {
         assertThatThrownBy(() -> vault.openKey(OTHER, key)).isInstanceOf(AiVault.Unavailable.class);
         assertThat(jdbc.queryForObject("SELECT secret FROM ai_credentials", byte[].class)).isNotEqualTo(bytes(FAKE));
 
-        when(adapter.generateRecap(any(), eq(MODEL), eq("Retell it briefly in English language"), eq(EXPORT)))
+        when(adapter.generateRecap(any(), eq(MODEL), eq(AiAnalysis.briefInstruction("English")), eq(EXPORT)))
                 .thenReturn("Recap answer");
         String export = register(EXPORT);
         callback(OTHER, "ai:export:" + export);
@@ -465,7 +466,7 @@ class BotAiFlowTest {
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void failingRecapRetriesSameRequestOnlyAfterOwnerClicksOnce(boolean custom) {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
-        String instruction = custom ? "Exact custom instruction" : "Retell it briefly in English language";
+        String instruction = custom ? "Exact custom instruction" : AiAnalysis.briefInstruction("English");
         when(adapter.generateRecap(any(), eq(MODEL), eq(instruction), eq(EXPORT)))
                 .thenThrow(new AiProviders.Failure(AiProviders.Error.NETWORK)).thenReturn("Recovered");
         callback(OWNER, "ai:export:" + register(EXPORT));
@@ -517,7 +518,7 @@ class BotAiFlowTest {
                 .toList();
         when(adapter.listTextModels(any())).thenReturn(models);
         when(adapter.generateRecap(any(), eq(models.getLast()), anyString(), eq(EXPORT))).thenReturn("Recap");
-        callback(OWNER, "ai:export:" + register(EXPORT));
+        openFailedRecapChoice();
         callback(OWNER, lastButton("ai:pickrecap:"));
         callback(OWNER, lastButton("ai:pickprofile:"));
         callback(OWNER, lastButton("ai:oncemodels:"));
@@ -526,7 +527,7 @@ class BotAiFlowTest {
         assertThat(lastMarkup().getKeyboard().stream().flatMap(List::stream)
                 .map(button -> button.getText())).contains("fixture-8");
         callback(OWNER, lastButton("ai:oncemodel:"));
-        callback(OWNER, lastButton("ai:summary:"));
+        callback(OWNER, lastButton("ai:resume:"));
         verify(messenger, timeout(2000)).sendSensitive(OWNER, "Recap", null);
         assertThat(vault.activeProfile(OWNER).orElseThrow().modelId()).isEqualTo(MODEL.id());
     }
@@ -534,7 +535,7 @@ class BotAiFlowTest {
     @Test
     void revokedCredentialCannotBeUsedToBrowseOneOffModels() {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
-        callback(OWNER, "ai:export:" + register(EXPORT));
+        openFailedRecapChoice();
         callback(OWNER, lastButton("ai:pickrecap:"));
         callback(OWNER, lastButton("ai:pickprofile:"));
         vault.revokeVerification(OWNER, vault.activeProfile(OWNER).orElseThrow().credential());
@@ -1054,19 +1055,19 @@ class BotAiFlowTest {
     }
 
     @Test
-    void oldSummaryButtonCannotUseNewlySelectedModel() {
+    void oldResumeButtonCannotUseNewlySelectedModel() {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         var alternate = new AiProviders.Model("another-fixture", 28000, null, null);
         when(adapter.listTextModels(any())).thenReturn(List.of(alternate));
-        callback(OWNER, "ai:export:" + register(EXPORT));
-        String oldSummary = lastButton("ai:summary:");
+        openFailedRecapChoice();
+        String oldResume = lastButton("ai:resume:");
         callback(OWNER, lastButton("ai:oncemodels:"));
         verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq("Choose a model"), any());
         callback(OWNER, lastButton("ai:oncemodel:"));
-        callback(OWNER, oldSummary);
+        callback(OWNER, oldResume);
         verify(adapter, org.mockito.Mockito.after(300).never()).generateRecap(any(), any(), anyString(), anyString());
         when(adapter.generateRecap(any(), eq(alternate), anyString(), eq(EXPORT))).thenReturn("OK");
-        callback(OWNER, lastButton("ai:summary:"));
+        callback(OWNER, lastButton("ai:resume:"));
         verify(messenger, timeout(2000)).sendSensitive(OWNER, "OK", null);
     }
 
@@ -1666,7 +1667,7 @@ class BotAiFlowTest {
         String oldConfirm = lastButton("ai:summary:");
         var oldStarted = new CountDownLatch(1);
         var releaseOld = new CountDownLatch(1);
-        when(adapter.generateRecap(any(), any(), eq("Retell it briefly in English language"), anyString())).thenAnswer(call -> {
+        when(adapter.generateRecap(any(), any(), eq(AiAnalysis.briefInstruction("English")), anyString())).thenAnswer(call -> {
             oldStarted.countDown();
             assertThat(releaseOld.await(8, TimeUnit.SECONDS)).isTrue();
             return "Old answer [L1]";
@@ -2880,7 +2881,7 @@ class BotAiFlowTest {
         callback(OWNER, "ai:export:" + register(EXPORT));
         callback(OWNER, lastButton("ai:summary:"));
         verify(adapter, timeout(2000)).generateRecap(any(), eq(MODEL),
-                eq("Retell it briefly in Russian language"), eq(EXPORT));
+                eq(AiAnalysis.briefInstruction("Russian")), eq(EXPORT));
         verify(messenger, timeout(2000)).sendSensitive(OWNER, "Ответ", null);
     }
 
@@ -2907,6 +2908,13 @@ class BotAiFlowTest {
     private void verifySaved(long owner) {
         verify(messenger, timeout(2000)).sendSensitive(eq(owner),
                 org.mockito.ArgumentMatchers.startsWith("API key saved"), isNull());
+    }
+
+    private void openFailedRecapChoice() {
+        String recovery = vault.rememberRecap(OWNER, register(EXPORT), vault.credentials(OWNER).getFirst(),
+                AiAnalysis.briefInstruction("English"), true, MODEL);
+        callback(OWNER, "ai:otherkey:" + recovery);
+        callback(OWNER, lastButton("ai:profileback:"));
     }
 
     private String register(String content) {
@@ -3227,7 +3235,7 @@ class BotAiFlowTest {
     @Test
     void recapNavigationAndBackButtonsReuseTheTextScreen() {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
-        callback(OWNER, "ai:export:" + register(EXPORT));
+        openFailedRecapChoice();
         callback(OWNER, lastButton("ai:pickrecap:"), 722);
         callback(OWNER, lastEditedButton(722, "ai:profileback:"), 722);
         callback(OWNER, lastEditedButton(722, "ai:oncemodels:"), 722);
@@ -3235,7 +3243,7 @@ class BotAiFlowTest {
         verify(messenger, timeout(2000)).tryEditMessageWithOutcome(eq(OWNER), eq(722), eq("Choose a model"), markup.capture());
         callback(OWNER, lastEditedButton(722, "ai:recapback:"), 722);
         assertThat(lastEditedButton(722, "ai:oncemodels:")).startsWith("ai:oncemodels:");
-        verify(messenger, org.mockito.Mockito.times(1)).sendSensitive(eq(OWNER), anyString(), any());
+        verify(messenger, org.mockito.Mockito.times(2)).sendSensitive(eq(OWNER), anyString(), any());
     }
 
     @Test
@@ -3243,13 +3251,13 @@ class BotAiFlowTest {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         when(adapter.listTextCatalog(any())).thenReturn(new AiProviders.CatalogResult(List.of(),
                 AiProviders.CatalogState.AVAILABLE));
-        callback(OWNER, "ai:export:" + register(EXPORT));
+        openFailedRecapChoice();
         callback(OWNER, lastButton("ai:pickrecap:"), 722);
         callback(OWNER, lastEditedButton(722, "ai:pickprofile:"), 722);
         callback(OWNER, lastEditedButton(722, "ai:oncemodels:"), 722);
         verify(messenger, timeout(2000)).tryEditMessageWithOutcome(eq(OWNER), eq(722),
                 org.mockito.ArgumentMatchers.startsWith("No compatible text models"), any());
-        verify(messenger, org.mockito.Mockito.times(1)).sendSensitive(eq(OWNER), anyString(), any());
+        verify(messenger, org.mockito.Mockito.times(2)).sendSensitive(eq(OWNER), anyString(), any());
     }
 
     @Test
@@ -3356,7 +3364,9 @@ class BotAiFlowTest {
             verify(messenger, timeout(2000)).sendSensitive(OWNER, "Delivered without a time estimate", null);
             verify(messenger, timeout(2000)).tryEditMessage(eq(OWNER), eq(123),
                     org.mockito.ArgumentMatchers.contains("Recap sent"),
-                    org.mockito.ArgumentMatchers.argThat(keyboard -> keyboard.getKeyboard().isEmpty()));
+                    org.mockito.ArgumentMatchers.argThat(keyboard -> keyboard.getKeyboard().stream()
+                            .flatMap(List::stream).map(button -> button.getCallbackData().split(":")[1])
+                            .toList().equals(List.of("another", "export"))));
             verify(messenger).sendAiStatusGetId(eq(OWNER), anyString(), any());
         } finally {
             release.countDown();
@@ -3457,8 +3467,10 @@ class BotAiFlowTest {
 
             finishSending.countDown();
             verify(messenger, timeout(2000)).tryEditMessage(eq(OWNER), eq(135),
-                    org.mockito.ArgumentMatchers.contains("Recap stopped"),
-                    org.mockito.ArgumentMatchers.argThat(keyboard -> keyboard.getKeyboard().isEmpty()));
+                    org.mockito.ArgumentMatchers.contains("Telegram did not confirm delivery"),
+                    org.mockito.ArgumentMatchers.argThat(keyboard -> keyboard.getKeyboard().stream()
+                            .flatMap(List::stream).map(button -> button.getCallbackData().split(":")[1])
+                            .toList().equals(List.of("redeliver", "retry", "otherkey", "recovermodel", "export"))));
             verify(messenger, never()).tryEditMessage(eq(OWNER), eq(135),
                     org.mockito.ArgumentMatchers.contains("Recap sent"), any());
             verify(messenger).sendAiStatusGetId(eq(OWNER), anyString(), any());
