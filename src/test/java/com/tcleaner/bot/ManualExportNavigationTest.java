@@ -87,6 +87,10 @@ class ManualExportNavigationTest {
 
     private void press(String data) {
         assertThat(data.getBytes(StandardCharsets.UTF_8).length).isLessThanOrEqualTo(64);
+        callbacks.handleCallbackSafe(callback(data));
+    }
+
+    private CallbackQuery callback(String data) {
         var callback = new CallbackQuery();
         callback.setId("fixture");
         callback.setData(data);
@@ -95,7 +99,87 @@ class ManualExportNavigationTest {
         message.setMessageId(7);
         message.setChat(Chat.builder().id(OWNER).type("private").build());
         callback.setMessage(message);
-        callbacks.handleCallbackSafe(callback);
+        return callback;
+    }
+
+    @Test
+    void callbackWithoutPayloadIsAcknowledgedWithoutChangingTheDraft() {
+        enter("@channel_a");
+        var original = screen;
+        callbacks.handleCallbackSafe(callback(null));
+        verify(messenger).answerCallback("fixture");
+        assertThat(screen).isSameAs(original);
+        assertThat(sessions.get(OWNER).getState()).isEqualTo(UserSession.State.AWAITING_DATE_CHOICE);
+    }
+
+    @Test
+    void replyingWithACommandDoesNotConsumeTheFeedbackPrompt() {
+        var session = sessions.get(OWNER);
+        session.expectFeedback(312);
+        assertThat(commands.handleFeedbackReply(OWNER, 312, "/settings")).isFalse();
+        assertThat(session.isFeedbackReply(312)).isTrue();
+    }
+
+    @Test
+    void cancellationFallbackCannotReplaceAQueueCardRegisteredDuringSend() {
+        String task = "export_race";
+        var registered = new ExportJobProducer.QueueMessageRef(OWNER, 7);
+        when(producer.getQueueMessageRef(task)).thenReturn(null, registered);
+        when(producer.isQueueMessageRefFinal(task)).thenReturn(true);
+        when(messenger.sendGetId(eq(OWNER), anyString())).thenReturn(15);
+        var result = new ExportJobProducer.CancelRequestResult(ExportJobProducer.CancelStatus.REQUESTED, false);
+        commands.notifyExportCancellation(OWNER, new ExportBotCommandHandler.ExportCancellation(task, result), false);
+        verify(messenger).sendGetId(OWNER, i18n.msg(language, "bot.cancel.requested", task));
+        verify(producer).isQueueMessageRefFinal(task);
+        verify(producer, never()).storeQueueMsgId(eq(task), anyLong(), anyInt());
+    }
+
+    @Test
+    void targetStepRejectsActionsFromOtherStepsEvenWithACurrentToken() {
+        press(BotKeyboards.NEW_EXPORT);
+        var session = sessions.get(OWNER);
+        press(session.bind(BotKeyboards.KEEP_TARGET));
+        assertThat(session.getState()).isEqualTo(UserSession.State.AWAITING_TARGET);
+        for (String action : List.of(BotKeyboards.CHANGE_TARGET, BotKeyboards.RETRY_EXPORT, BotKeyboards.KEEP_FROM)) {
+            text = null;
+            press(session.bind(action));
+            assertThat(text).isEqualTo(i18n.msg(language, "bot.prompt.target"));
+            assertThat(session.getState()).isEqualTo(UserSession.State.AWAITING_TARGET);
+        }
+        verify(messenger, never()).sendWithKeyboard(eq(OWNER), anyString(), any());
+        verify(producer, never()).enqueue(anyLong(), anyLong(), any(), any(), any(), any(), anyString());
+    }
+
+    @Test
+    void incompleteDateDraftFallsBackToAUsableMenuWithoutATarget() {
+        var session = sessions.get(OWNER);
+        session.setState(UserSession.State.AWAITING_TO_DATE);
+        press(ExportBot.CB_TO_TODAY + ":expired");
+        assertThat(text).isEqualTo(i18n.msg(language, "bot.start.help"));
+        click("bot.button.new_export");
+        assertThat(session.getState()).isEqualTo(UserSession.State.AWAITING_TARGET);
+        assertThat(text).isEqualTo(i18n.msg(language, "bot.prompt.target"));
+        verify(producer, never()).enqueue(anyLong(), anyLong(), any(), any(), any(), any(), anyString());
+    }
+
+    @Test
+    void missingStartCannotBeReusedAndStaleChoicePreservesAnExplicitOpenStart() {
+        enter("@channel_a");
+        var session = sessions.get(OWNER);
+        String old = session.bind(ExportBot.CB_EXPORT_ALL);
+        text = null;
+        press(session.bind(BotKeyboards.KEEP_TARGET));
+        assertThat(text).contains("@channel_a");
+        click("bot.button.date_range");
+        press(session.bind(BotKeyboards.KEEP_FROM));
+        assertThat(session.getState()).isEqualTo(UserSession.State.AWAITING_FROM_DATE);
+        click("bot.button.from_start");
+        String expected = text;
+        text = null;
+        press(old);
+        assertThat(text).isEqualTo(expected).contains(i18n.msg(language, "bot.prompt.from_start_line"));
+        assertThat(session.getState()).isEqualTo(UserSession.State.AWAITING_TO_DATE);
+        verify(producer, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString());
     }
 
     @ParameterizedTest
