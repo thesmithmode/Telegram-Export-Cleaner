@@ -2105,11 +2105,20 @@ public class BotAiFlow {
 
     @PreDestroy
     void shutdown() {
-        requests.shutdownNow();
-        keyChecks.shutdownNow();
-        deadlines.shutdownNow();
-        notices.shutdownNow();
-        recapNotices.shutdownNow();
+        var pools = List.of(requests, keyChecks, deadlines, notices, recapNotices);
+        pools.forEach(ThreadPoolExecutor::shutdownNow);
+        // A worker can still be checkpointing the last Telegram acknowledgement.
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        try {
+            for (var pool : pools) {
+                if (!pool.awaitTermination(Math.max(0L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS)) {
+                    LOG.warn("AI worker shutdown timed out");
+                    break;
+                }
+            }
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private void replace(long owner, Flow flow) {
