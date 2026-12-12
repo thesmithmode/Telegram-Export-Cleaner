@@ -1153,6 +1153,67 @@ class BotAiFlowTest {
     }
 
     @Test
+    void firstDeliveryIsCheckpointedBeforeSendingAndCanResumeFromOriginalFile() throws Exception {
+        var passes = paidAccess();
+        String export = register(EXPORT);
+        String first = "a".repeat(3500);
+        when(passes.generate(eq(OWNER), eq("paid"), anyString(), eq(EXPORT), any())).thenReturn(first + "tail");
+        var observed = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        when(messenger.sendSensitive(OWNER, first, null)).thenAnswer(call -> {
+            observed.add(savedTail(export));
+            return true;
+        });
+        when(messenger.sendSensitive(OWNER, "tail", null)).thenAnswer(call -> {
+            observed.add(savedTail(export));
+            throw new IllegalStateException("transport interrupted before failure handling");
+        }).thenReturn(true);
+        callback(OWNER, "ai:export:" + export);
+        callback(OWNER, lastButton("ai:summary:"));
+        awaitAnalysisWorkers();
+        assertThat(observed).containsExactly(first + "tail", "tail");
+        assertThat(savedTail(export)).isEqualTo("tail");
+        flow.clearCancelledFlow(OWNER);
+        when(passes.access(OWNER)).thenReturn(Optional.empty());
+        callback(OWNER, "ai:export:" + export);
+        assertThat(currentActions()).noneMatch(a -> a.startsWith("ai:summary:") || a.startsWith("ai:retry:"));
+        callback(OWNER, lastButton("ai:redeliver:"));
+        awaitAnalysisWorkers();
+        verify(messenger).sendSensitive(OWNER, first, null);
+        verify(messenger, org.mockito.Mockito.times(2)).sendSensitive(OWNER, "tail", null);
+        verify(passes).generate(eq(OWNER), eq("paid"), anyString(), eq(EXPORT), any());
+        assertThat(savedTail(export)).isEmpty();
+    }
+
+    private String savedTail(String export) {
+        return jdbc.queryForList("SELECT id FROM ai_recap_recovery WHERE export_id=? AND unsent IS NOT NULL",
+                String.class, export).stream().findFirst().flatMap(id -> vault.unsentAnswer(OWNER, id)).orElse("");
+    }
+
+    @Test
+    void legacyRegenerateActionCannotOverwriteAnUndeliveredAnswer() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String id = vault.rememberRecap(OWNER, register(EXPORT), vault.credentials(OWNER).getFirst(),
+                "Saved question", true, MODEL, "Paid answer");
+        callback(OWNER, "ai:retry:" + id);
+        awaitAnalysisWorkers();
+        verify(adapter, never()).generateRecap(any(), any(), anyString(), anyString());
+        assertThat(lastButton("ai:redeliver:")).isEqualTo("ai:redeliver:" + id);
+        assertThat(vault.unsentAnswer(OWNER, id)).contains("Paid answer");
+    }
+
+    @Test
+    void exhaustedFreeUserCanReturnFromKeySetupWithoutLosingTheirFile() {
+        var passes = paidAccess();
+        when(passes.access(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("daily", 0, 0, 1024)));
+        String export = "ai:export:" + register(EXPORT);
+        callback(OWNER, export);
+        callback(OWNER, lastButton("ai:pickrecap:"));
+        callback(OWNER, "ai:add");
+        callback(OWNER, lastButton("ai:cancelkey:"));
+        assertThat(currentActions()).contains(export);
+    }
+
+    @Test
     void failedTelegramDeliveryOffersRetryInsteadOfFollowup() {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT))).thenReturn("Fixture answer");
@@ -1162,7 +1223,8 @@ class BotAiFlowTest {
         verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
                 org.mockito.ArgumentMatchers.contains("Telegram did not confirm delivery"), any(InlineKeyboardMarkup.class));
         assertThat(lastButton("ai:redeliver:")).startsWith("ai:redeliver:");
-        assertThat(lastButton("ai:retry:")).startsWith("ai:retry:");
+        assertThat(currentActions()).noneMatch(a -> a.startsWith("ai:retry:") || a.startsWith("ai:otherkey:")
+                || a.startsWith("ai:recovermodel:"));
         verify(messenger, never()).sendSensitive(eq(OWNER), eq("Continue with this export"), any());
     }
 

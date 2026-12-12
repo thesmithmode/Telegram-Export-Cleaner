@@ -112,6 +112,26 @@ class ExportBotTest {
     }
 
     @Test
+    void discardedKeysAreCleanedUpWithoutProcessingTheCommandOrTouchingOtherChats() {
+        String key = "sk-proj-synthetic_not_a_real_key1234";
+        when(securityGateMock.isFlooded(51L)).thenReturn(true);
+        when(securityGateMock.isBlocked(52L)).thenReturn(true);
+        bot.consume(createTextMessageUpdate(51L, key));
+        bot.consume(createTextMessageUpdate(52L, key));
+        bot.consume(createTextMessageUpdate(53L, "/feedback " + key));
+        var group = createTextMessageUpdate(51L, key);
+        group.getMessage().setChat(Chat.builder().id(-100L).type("supergroup").build());
+        bot.consume(group);
+        var caption = createTextMessageUpdate(54L, null);
+        caption.getMessage().setCaption(key);
+        bot.consume(caption);
+        for (long user = 51; user <= 54; user++) verify(messengerMock).deleteSensitiveMessage(user, 1);
+        verify(messengerMock, never()).deleteSensitiveMessage(-100L, 1);
+        verify(messengerMock, never()).getChatInfo(anyString());
+        verify(messengerMock, never()).sendWithKeyboard(eq(51L), anyString(), any());
+    }
+
+    @Test
     void blacklistOutageNotifiesPrivateChatWithoutAdmittingExport() {
         when(securityGateMock.isBlocked(57L)).thenReturn(true);
         when(securityGateMock.claimBlacklistUnavailableNotice()).thenReturn(true);
