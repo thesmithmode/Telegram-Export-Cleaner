@@ -71,7 +71,7 @@ public class StarsAdminController {
                        COALESCE(SUM(price),0) AS gross,
                        COALESCE(SUM(CASE WHEN refunded=1 THEN price ELSE 0 END),0) AS returned,
                        COUNT(*) AS subscriptions,
-                       COUNT(CASE WHEN refunded=0 AND expires>unixepoch() THEN 1 END) AS active,
+                       COUNT(CASE WHEN refunded=0 AND expires>unixepoch() AND expires<=unixepoch()+2592000 THEN 1 END) AS active,
                        COUNT(CASE WHEN refunded=1 THEN 1 END) AS refunds,
                        COALESCE(SUM(CASE WHEN paid_day=unixepoch()/86400 THEN paid_today ELSE 0 END),0) AS paid,
                        (SELECT COALESCE(SUM(used),0) FROM recap_free_day WHERE day=unixepoch()/86400) AS free
@@ -82,7 +82,8 @@ public class StarsAdminController {
                 rs.getLong("paid"), rs.getLong("free")));
         var entries = db.query("""
                 SELECT admin_ref, owner, remaining, quota, expires, compensations,
-                       CASE WHEN refunded=1 THEN 'REFUNDED' WHEN expires>unixepoch() THEN 'ACTIVE'
+                       CASE WHEN refunded=1 THEN 'REFUNDED' WHEN expires>unixepoch()+2592000 THEN 'QUEUED'
+                            WHEN expires>unixepoch() THEN 'ACTIVE'
                             ELSE 'EXPIRED' END AS status
                 FROM recap_orders WHERE charge IS NOT NULL
                 ORDER BY expires DESC, admin_ref LIMIT ? OFFSET ?
@@ -118,7 +119,7 @@ public class StarsAdminController {
                 UPDATE recap_orders SET remaining=remaining+1, compensations=compensations+1
                 WHERE admin_ref=? AND remaining=? AND remaining<quota
                     AND compensations=? AND compensations<5
-                    AND charge IS NOT NULL AND refunded=0 AND expires>unixepoch()
+                    AND charge IS NOT NULL AND refunded=0 AND expires>unixepoch() AND expires<=unixepoch()+2592000
                 """, id, remaining, version));
     }
 

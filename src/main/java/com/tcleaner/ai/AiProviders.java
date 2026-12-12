@@ -499,6 +499,7 @@ public class AiProviders {
                             "model", model.id(), "instructions", instruction, "input", input,
                             "store", false, "max_output_tokens", model.outputTokens()));
                     if ("gpt-6-luna".equals(model.id())) {
+                        request.put("service_tier", "default");
                         request.put("reasoning", Map.of("effort", "low"));
                     }
                     yield call(secret, "/responses", request);

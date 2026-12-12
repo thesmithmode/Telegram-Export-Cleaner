@@ -39,7 +39,7 @@ class BotStars {
         if (order.isEmpty()) return;
         String title = text(owner, "pass_title");
         var invoice = SendInvoice.builder().chatId(Long.toString(owner)).title(title)
-                .description(title + " · 30 d · " + passes.quota + " × " + passes.kb + " KB")
+                .description(text(owner, "pass_invoice", passes.quota, passes.kb))
                 .payload(order.get()).currency("XTR").providerToken("").startParameter("recap")
                 .price(LabeledPrice.builder().label(title).amount(passes.price).build()).build();
         try {
@@ -85,7 +85,10 @@ class BotStars {
                 : passes.record(user, refund.getInvoicePayload(), refund.getCurrency(), refund.getTotalAmount(),
                         refund.getTelegramPaymentChargeId(), true);
         if (changed) {
-            messenger.sendSensitive(user, text(user, payment != null ? "pass_paid" : "pass_refund"), null);
+            String notice = payment == null ? text(user, "pass_refund")
+                    : passes.queuedUntil(user).map(end -> text(user, "pass_queued", end))
+                            .orElseGet(() -> text(user, "pass_paid"));
+            messenger.sendSensitive(user, notice, null);
         }
         return true;
     }
