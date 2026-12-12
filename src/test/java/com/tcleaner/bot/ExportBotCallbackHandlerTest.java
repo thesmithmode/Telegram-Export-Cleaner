@@ -201,6 +201,15 @@ class ExportBotCallbackHandlerTest {
         assertNull(session.getChatId());
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(BotLanguage.class)
+    void endDateFormatIsSeparatedFromThePrompt(BotLanguage lang) {
+        var session = sessionRegistry.get(42L);
+        session.setChatDisplay("@fixture");
+        session.setFromDate("2025-03-02T00:00:00");
+        assertThat(cmdHandler.toDatePrompt(lang, session)).contains(" (").doesNotContain("  (");
+    }
+
     @Test
     void impossibleCalendarDateIsRejected() {
         assertNull(BotInputParser.parseDate("29.02.2025"));
