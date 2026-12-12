@@ -111,23 +111,23 @@ public class ExportBotCallbackHandler {
             return;
         }
         if (ExportBot.CB_SETTINGS_LANGUAGE.equals(data)) {
-            sessionRegistry.resetExisting(userId);
+            commandHandler.resetSession(userId);
             BotLanguage current = resolveLanguage(userId);
             messenger.editMessage(chatId, messageId, i18n.msg(current, "bot.start.choose_language"),
                     keyboards.languageChoiceKeyboard(current));
             return;
         }
         if (BotKeyboards.SETTINGS_BACK.equals(data)) {
-            sessionRegistry.resetExisting(userId);
+            commandHandler.resetSession(userId);
             BotLanguage lang = resolveLanguage(userId);
-            messenger.editMessage(chatId, messageId, i18n.msg(lang, "bot.start.help"),
+            editPanel(getSession(userId), chatId, messageId, i18n.msg(lang, "bot.start.help"),
                     keyboards.mainMenuKeyboard(lang));
             return;
         }
         boolean enableLinks = BotKeyboards.SETTINGS_LINKS_ENABLE.equals(data);
         boolean disableLinks = BotKeyboards.SETTINGS_LINKS_DISABLE.equals(data);
         if (ExportBot.CB_SETTINGS_OPEN.equals(data) || enableLinks || disableLinks) {
-            sessionRegistry.resetExisting(userId);
+            commandHandler.resetSession(userId);
             BotLanguage lang = resolveLanguage(userId);
             if (enableLinks || disableLinks) {
                 userUpserter.setPreserveLinks(userId, enableLinks);
@@ -145,7 +145,7 @@ public class ExportBotCallbackHandler {
             return;
         }
         if (BotKeyboards.NEW_EXPORT.equals(data)) {
-            session.reset();
+            commandHandler.resetSession(userId);
             session.setState(UserSession.State.AWAITING_TARGET);
             editPanel(session, chatId, messageId, i18n.msg(lang, "bot.prompt.target"),
                     keyboards.targetKeyboard(lang, session));
@@ -267,7 +267,7 @@ public class ExportBotCallbackHandler {
                 commandHandler.finishDateRange(chatId, userId, messageId, null, admission);
             }
             case ExportBot.CB_BACK_TO_MAIN -> {
-                session.reset();
+                commandHandler.resetSession(userId);
                 editPanel(session, chatId, messageId,
                         i18n.msg(lang, "bot.start.help"),
                         keyboards.mainMenuKeyboard(lang));
@@ -378,7 +378,7 @@ public class ExportBotCallbackHandler {
             return;
         }
         log.info("Пользователь {} выбрал язык: {}", userId, picked.getCode());
-        sessionRegistry.resetExisting(userId);
+        commandHandler.resetSession(userId);
         if (chatId == userId) {
             messenger.setChatCommands(chatId, i18n.commands(picked));
         }

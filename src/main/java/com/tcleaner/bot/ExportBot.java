@@ -578,15 +578,10 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
         }
 
         Message message = update.getMessage();
-        if (message.getChat() == null || !"private".equals(message.getChat().getType())) {
+        if (message.getFrom() == null || !isOwnersPrivateChat(message, message.getFrom().getId())) {
             return;
         }
-
         publishBotUserSeen(message.getFrom());
-
-        if (message.getFrom() == null) {
-            return;
-        }
         // Never forward pasted secrets in command arguments (including feedback)
         // or media captions. Plain text in the key setup dialog is handled below.
         long sender = message.getFrom().getId();
@@ -651,7 +646,7 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
         if (!(maybe instanceof Message message) || message.getChat() == null) {
             return false;
         }
-        return "private".equals(message.getChat().getType());
+        return callback.getFrom() != null && isOwnersPrivateChat(message, callback.getFrom().getId());
     }
 
     private void publishBotUserSeen(User from) {

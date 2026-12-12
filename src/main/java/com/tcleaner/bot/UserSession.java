@@ -89,6 +89,12 @@ public class UserSession {
         touch();
     }
 
+    synchronized int resetAndTakePrompt() {
+        int prompt = feedbackReplyId;
+        reset();
+        return prompt;
+    }
+
     synchronized boolean isFeedbackReply(Integer messageId) {
         return feedbackReplyId > 0 && Integer.valueOf(feedbackReplyId).equals(messageId);
     }

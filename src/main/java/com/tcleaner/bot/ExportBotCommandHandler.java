@@ -78,10 +78,10 @@ public class ExportBotCommandHandler {
 
     void handleMessageText(long chatId, long userId, String text, BotWorkAdmission admission) {
         if (text.matches("(?s)^/start(?:\\s.*)?$")) {
-            getSession(userId).reset();
+            resetSession(userId);
             handleStart(chatId, userId);
         } else if (text.matches("(?s)^/settings(?:\\s.*)?$")) {
-            sessionRegistry.resetExisting(userId);
+            resetSession(userId);
             handleSettings(chatId, userId);
         } else if (text.matches("(?s)^/feedback(?:\\s.*)?$")) {
             handleFeedback(chatId, userId, text.substring("/feedback".length()).strip());
@@ -93,9 +93,10 @@ public class ExportBotCommandHandler {
     void promptFeedback(long chatId, long userId, int messageId) {
         BotLanguage lang = resolveLanguage(userId);
         UserSession session = getSession(userId);
-        session.reset();
-        messenger.editMessage(chatId, messageId, i18n.msg(lang, "bot.button.feedback"),
-                keyboards.targetKeyboard(lang, session));
+        resetSession(userId);
+        session.rememberPanel(messageId);
+        session.rememberPanel(messenger.editMessage(chatId, messageId, i18n.msg(lang, "bot.button.feedback"),
+                keyboards.targetKeyboard(lang, session)));
         int replyId = messenger.askSensitiveReply(chatId, i18n.msg(lang, "bot.feedback.reply"));
         if (replyId > 0) {
             session.expectFeedback(replyId);
@@ -111,8 +112,9 @@ public class ExportBotCommandHandler {
         }
         BotLanguage lang = resolveLanguage(owner);
         String result = submitFeedback(owner, text);
-        session.reset();
-        messenger.sendWithKeyboard(owner, i18n.msg(lang, "bot.feedback." + result), keyboards.mainMenuKeyboard(lang));
+        int panel = session.panelId();
+        resetSession(owner);
+        showPanel(owner, session, panel, i18n.msg(lang, "bot.feedback." + result), keyboards.mainMenuKeyboard(lang));
         return true;
     }
 
@@ -302,7 +304,8 @@ public class ExportBotCommandHandler {
     }
 
     void resetSession(long owner) {
-        sessionRegistry.resetExisting(owner);
+        int prompt = sessionRegistry.resetExisting(owner);
+        if (prompt > 0) messenger.deleteSensitiveMessage(owner, prompt);
     }
 
     void notifyCancellationUnavailable(long owner) {
@@ -394,7 +397,7 @@ public class ExportBotCommandHandler {
 
         UserSession session = getSession(userId);
         int panel = session.panelId();
-        session.reset();
+        resetSession(userId);
         session.rememberPanel(panel);
         session.setChatId(eligibility.canonicalIdentifier());
         session.setTopicId(eligibility.topicId());
@@ -429,18 +432,15 @@ public class ExportBotCommandHandler {
 
     private void promptTargetCorrection(long chatId, UserSession session, BotLanguage lang, String key) {
         String text = i18n.msg(lang, key);
-        if (session.panelId() <= 0) {
-            messenger.send(chatId, text);
-            return;
-        }
         session.setState(UserSession.State.AWAITING_TARGET);
-        session.rememberPanel(messenger.editMessage(chatId, session.panelId(), text,
-                keyboards.targetKeyboard(lang, session)));
+        showPanel(chatId, session, session.panelId(), text, keyboards.targetKeyboard(lang, session));
     }
 
     private void showRangePanel(long chatId, UserSession session, BotLanguage lang, String text) {
-        var keyboard = keyboards.rangeKeyboard(lang, session);
-        int panel = session.panelId();
+        showPanel(chatId, session, session.panelId(), text, keyboards.rangeKeyboard(lang, session));
+    }
+
+    private void showPanel(long chatId, UserSession session, int panel, String text, InlineKeyboardMarkup keyboard) {
         session.rememberPanel(panel > 0 ? messenger.editMessage(chatId, panel, text, keyboard)
                 : messenger.sendWithKeyboard(chatId, text, keyboard));
     }
@@ -464,9 +464,7 @@ public class ExportBotCommandHandler {
         if (target || session.getState() == UserSession.State.IDLE || session.getChatId() == null) {
             var menu = target ? keyboards.targetKeyboard(lang, session) : keyboards.mainMenuKeyboard(lang);
             String help = i18n.msg(lang, target ? "bot.prompt.target" : "bot.start.help");
-            int panel = session.panelId();
-            session.rememberPanel(panel > 0 ? messenger.editMessage(chatId, panel, help, menu)
-                    : messenger.sendWithKeyboard(chatId, help, menu));
+            showPanel(chatId, session, session.panelId(), help, menu);
             return;
         }
         String text = switch (session.getState()) {

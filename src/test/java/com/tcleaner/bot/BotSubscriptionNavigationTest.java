@@ -50,12 +50,14 @@ class BotSubscriptionNavigationTest {
     private final BotI18n i18n = new BotI18n(new BotI18nConfig().botMessageSource());
     private final BotSubscriptionCommands commands = new BotSubscriptionCommands(subscriptions, chats,
             chatRepository, users, new ChatEligibilityService(), messenger, i18n, new BotKeyboards(i18n));
+    private final BotSessionRegistry sessions = new BotSessionRegistry();
     private final User owner = User.builder().id(OWNER).firstName("Test").isBot(false).build();
     private InlineKeyboardMarkup markup;
     private String text;
 
     @BeforeEach
     void configureTelegram() {
+        ReflectionTestUtils.setField(commands, "sessions", sessions);
         when(users.resolveLanguage(OWNER)).thenReturn(BotLanguage.RU);
         when(messenger.tryEditMessage(anyLong(), anyInt(), anyString(), any())).thenAnswer(invocation -> {
             text = invocation.getArgument(2);
@@ -71,7 +73,7 @@ class BotSubscriptionNavigationTest {
         doAnswer(invocation -> {
             text = invocation.getArgument(2);
             markup = invocation.getArgument(3);
-            return null;
+            return MENU_MESSAGE;
         }).when(messenger).editMessage(anyLong(), anyInt(), anyString(), any());
     }
 
@@ -84,7 +86,10 @@ class BotSubscriptionNavigationTest {
         assertThat(labels()).contains(i18n.msg(BotLanguage.RU, "bot.button.new_export"),
                 i18n.msg(BotLanguage.RU, "bot.subui.open"));
         assertThat(commands.handle(reply("@channel_new", OWNER, REPLY_MESSAGE))).isFalse();
+        assertThat(sessions.get(OWNER).panelId()).isEqualTo(MENU_MESSAGE);
         push(old);
+        assertThat(labels()).contains(i18n.msg(BotLanguage.RU, "bot.button.new_export"));
+        verify(messenger).deleteSensitiveMessage(OWNER, REPLY_MESSAGE);
         verify(chats, never()).upsert(anyString(), anyString(), any(), any(), any());
         verify(subscriptions, never()).createReviewed(anyLong(), anyLong(), anyInt(), anyString(), anyBoolean(), any());
     }
@@ -210,7 +215,7 @@ class BotSubscriptionNavigationTest {
         assertThat(commands.handleCallback(noSenderCallback)).isTrue();
 
         push("subs:1:delete:yes");
-        verify(messenger).sendWithKeyboard(eq(OWNER),
+        verify(messenger).editMessage(eq(OWNER), eq(MENU_MESSAGE),
                 eq("Этот экран подписки устарел. Откройте список подписок заново."), any(InlineKeyboardMarkup.class));
         verify(subscriptions, never()).delete(anyLong());
     }
@@ -293,7 +298,7 @@ class BotSubscriptionNavigationTest {
 
         assertThat(commands.handle(reply("@channel_new", OWNER, REPLY_MESSAGE))).isFalse();
         push(cancelData);
-        verify(messenger).sendWithKeyboard(eq(OWNER),
+        verify(messenger).editMessage(eq(OWNER), eq(MENU_MESSAGE),
                 eq("Этот экран подписки устарел. Откройте список подписок заново."), any(InlineKeyboardMarkup.class));
     }
 
