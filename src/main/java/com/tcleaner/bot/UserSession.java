@@ -45,6 +45,36 @@ public class UserSession {
         }
     }
 
+    private record LastExport(String taskId, String chatId, String display, Integer topicId,
+                              String fromDate, String toDate, Instant expiresAt) { }
+
+    private LastExport lastExport;
+    private boolean justAccepted;
+
+    synchronized void accepted(String taskId) {
+        lastExport = new LastExport(taskId, chatId, chatDisplay, topicId, fromDate, toDate,
+                Instant.now().plus(java.time.Duration.ofHours(2)));
+        reset();
+        justAccepted = true;
+    }
+
+    synchronized void restoreLast(String taskId) {
+        if (lastExport != null && !Instant.now().isBefore(lastExport.expiresAt())) {
+            lastExport = null;
+        }
+        // Never replace a newer draft, or attach a failed task button to another task.
+        if (state != State.IDLE || lastExport == null || feedbackReplyId > 0
+                || (taskId == null ? !justAccepted : !lastExport.taskId().equals(taskId))) {
+            return;
+        }
+        chatId = lastExport.chatId();
+        chatDisplay = lastExport.display();
+        topicId = lastExport.topicId();
+        fromDate = lastExport.fromDate();
+        toDate = lastExport.toDate();
+        setState(State.AWAITING_DATE_CHOICE);
+    }
+
     private int feedbackReplyId;
     private String chatId;
     private String chatDisplay;
@@ -128,6 +158,7 @@ public class UserSession {
 
     public synchronized void reset() {
         setState(State.IDLE);
+        this.justAccepted = false;
         this.panelId = 0;
         this.feedbackReplyId = 0;
         this.chatId = null;

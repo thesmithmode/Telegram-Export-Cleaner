@@ -120,6 +120,22 @@ class ManualExportNavigationTest {
     }
 
     @Test
+    void targetCorrectionsReuseTheSamePanelAndBackKeepsThePreviousTargetAvailable() {
+        press(BotKeyboards.NEW_EXPORT);
+        enter("https://t.me/+private");
+        assertThat(text).contains(i18n.msg(language, "bot.error.private_chat_forbidden"));
+        enter("https://t.me/channel_a/371");
+        click("bot.button.back");
+        assertThat(screen.getKeyboard().stream().flatMap(List::stream).map(button -> button.getText()))
+                .contains("@channel_a/371");
+        press(screen.getKeyboard().stream().flatMap(List::stream)
+                .filter(button -> button.getText().equals("@channel_a/371")).findFirst().orElseThrow().getCallbackData());
+        assertThat(text).contains("@channel_a/371");
+        verify(messenger, never()).sendWithKeyboard(eq(OWNER), anyString(), any());
+        verify(producer, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString());
+    }
+
+    @Test
     void typedChatAndDatesStayOnTheOpenedExportCardThroughAcceptance() {
         when(producer.enqueue(eq(OWNER), eq(OWNER), eq("channel_a"), isNull(),
                 eq("2025-03-01T00:00:00"), eq("2025-03-05T23:59:59"), anyString())).thenReturn("accepted");
@@ -301,10 +317,12 @@ class ManualExportNavigationTest {
                 .filter(b -> b.getText().equals(i18n.msg(lang, "bot.ai.retry")))
                 .findFirst().orElseThrow().getCallbackData();
         press(retry);
+        assertThat(sessions.get(OWNER).getState()).isEqualTo(UserSession.State.IDLE);
         press(retry);
         verify(producer, org.mockito.Mockito.times(2)).enqueue(eq(OWNER), eq(OWNER), eq("channel_a"),
                 eq(371), eq("2025-03-01T00:00:00"), eq("2025-03-05T23:59:59"), anyString());
-        assertThat(sessions.get(OWNER).getState()).isEqualTo(UserSession.State.IDLE);
+        assertThat(sessions.get(OWNER).getState()).isEqualTo(UserSession.State.AWAITING_DATE_CHOICE);
+        assertThat(text).contains("@channel_a/371", "01.03.2025", "05.03.2025");
     }
 
     @Test

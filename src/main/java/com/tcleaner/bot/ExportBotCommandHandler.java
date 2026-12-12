@@ -179,6 +179,10 @@ public class ExportBotCommandHandler {
 
         String chatDisplay = session.getChatDisplay();
         String dateInfo = queueDisplayBuilder.dateInfo(lang, session);
+        String from = session.getFromDate();
+        String to = session.getToDate();
+        // Invalidate all submitting buttons before attempting Telegram or Redis status updates.
+        session.accepted(taskId);
 
         String queueInfo = "";
         try {
@@ -211,9 +215,7 @@ public class ExportBotCommandHandler {
         }
 
         log.info("Пользователь {} запросил экспорт чата {}, taskId={}, from={}, to={}",
-                userId, chatDisplay, taskId, session.getFromDate(), session.getToDate());
-
-        session.reset();
+                userId, chatDisplay, taskId, from, to);
     }
 
     private void offerRetry(long chatId, int messageId, UserSession session, String preset,
