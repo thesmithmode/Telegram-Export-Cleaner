@@ -2678,7 +2678,7 @@ class BotAiFlowTest {
     void setupEnablesCustomQuestionFromExport() {
         String export = register(EXPORT);
         callback(OWNER, "ai:export:" + export);
-        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith("The key or model"), any(InlineKeyboardMarkup.class));
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith("Add an API key"), any(InlineKeyboardMarkup.class));
         beginSetup(OWNER);
         flow.message(message(OWNER, FAKE));
         awaitModels();
@@ -4046,7 +4046,7 @@ class BotAiFlowTest {
                     org.mockito.ArgumentMatchers.contains("Telegram did not confirm delivery"),
                     org.mockito.ArgumentMatchers.argThat(keyboard -> keyboard.getKeyboard().stream()
                             .flatMap(List::stream).map(button -> button.getCallbackData().split(":")[1])
-                            .toList().equals(List.of("redeliver", "retry", "otherkey", "recovermodel", "export"))));
+                            .toList().equals(List.of("redeliver", "export"))));
             verify(messenger, never()).tryEditMessage(eq(OWNER), eq(135),
                     org.mockito.ArgumentMatchers.contains("Recap sent"), any());
             verify(messenger).sendAiStatusGetId(eq(OWNER), anyString(), any());
