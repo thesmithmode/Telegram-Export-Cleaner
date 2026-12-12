@@ -349,12 +349,9 @@ public class BotMessenger {
         }
     }
 
-    public void sendWithKeyboard(long chatId, String text, InlineKeyboardMarkup keyboard) {
-        SendMessage message = buildMessage(chatId, text)
-                .replyMarkup(keyboard)
-                .build();
-        executeQuietly(message,
-                "Не удалось отправить сообщение с клавиатурой в чат " + chatId, true);
+    /** Returns the panel ID, or zero when Telegram did not confirm delivery. */
+    public Integer sendWithKeyboard(long chatId, String text, InlineKeyboardMarkup keyboard) {
+        return sendWithKeyboardGetId(chatId, text, keyboard);
     }
 
     public int sendWithKeyboardGetId(long chatId, String text, InlineKeyboardMarkup keyboard) {
@@ -378,13 +375,13 @@ public class BotMessenger {
         }
     }
 
-    public void editMessage(long chatId, int messageId, String text, InlineKeyboardMarkup keyboard) {
-        // Navigation may have rotated the prompt token before this edit. If the
-        // old card cannot be changed, the new buttons must still be reachable.
-        if (!tryEditMessage(chatId, messageId, text, keyboard)
-                && keyboard != null && !keyboard.getKeyboard().isEmpty()) {
-            sendWithKeyboard(chatId, text, keyboard);
+    /** Navigation must follow the replacement card if Telegram can no longer edit the original. */
+    public Integer editMessage(long chatId, int messageId, String text, InlineKeyboardMarkup keyboard) {
+        if (tryEditMessage(chatId, messageId, text, keyboard)) {
+            return messageId;
         }
+        return keyboard != null && !keyboard.getKeyboard().isEmpty()
+                ? sendWithKeyboardGetId(chatId, text, keyboard) : 0;
     }
 
     public boolean tryEditMessage(long chatId, int messageId, String text,

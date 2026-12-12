@@ -32,6 +32,19 @@ public class UserSession {
         return retryPreset;
     }
 
+    // A task status is never a draft panel: the notifier still owns that message.
+    private int panelId;
+
+    synchronized int panelId() {
+        return panelId;
+    }
+
+    synchronized void rememberPanel(Integer messageId) {
+        if (messageId != null && messageId > 0) {
+            panelId = messageId;
+        }
+    }
+
     private int feedbackReplyId;
     private String chatId;
     private String chatDisplay;
@@ -115,6 +128,7 @@ public class UserSession {
 
     public synchronized void reset() {
         setState(State.IDLE);
+        this.panelId = 0;
         this.feedbackReplyId = 0;
         this.chatId = null;
         this.chatDisplay = null;

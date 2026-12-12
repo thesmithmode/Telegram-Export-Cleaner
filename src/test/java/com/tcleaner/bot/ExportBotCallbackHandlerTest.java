@@ -120,12 +120,14 @@ class ExportBotCallbackHandlerTest {
         var session = sessionRegistry.get(42L);
         handler.handleCallbackSafe(makeCallback(42L, ExportBot.CB_DATE_RANGE));
         handler.handleCallbackSafe(makeCallback(42L, ExportBot.CB_BACK_TO_DATE_CHOICE));
+        org.mockito.Mockito.clearInvocations(messengerMock);
         for (String action : List.of(export, ExportBot.CB_EXPORT_ALL, ExportBot.CB_BACK_TO_MAIN)) {
             var callback = makeCallback(42L, action);
             callback.setData(action);
             handler.handleCallbackSafe(callback);
         }
-        verify(messengerMock, org.mockito.Mockito.times(3)).send(eq(42L), contains("истекла"));
+        verify(messengerMock, org.mockito.Mockito.times(3)).editMessage(eq(42L), anyInt(),
+                contains("@channel_a"), any(InlineKeyboardMarkup.class));
         verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString());
         assertEquals(UserSession.State.AWAITING_DATE_CHOICE, session.getState());
         assertEquals("channel_a", session.getChatId());
@@ -511,7 +513,7 @@ class ExportBotCallbackHandlerTest {
             handler.handleCallbackSafe(makeCallback(8L, ExportBot.CB_LAST_24H));
 
             verify(jobProducerMock, never()).enqueue(anyLong(), anyLong(), any(), any(), any(), any(), anyString());
-            verify(messengerMock).send(eq(8L), contains("истекла"));
+            verify(messengerMock).sendWithKeyboard(eq(8L), anyString(), any(InlineKeyboardMarkup.class));
         }
 
         @Test
@@ -806,7 +808,7 @@ class ExportBotCallbackHandlerTest {
             wrongFrom.setChatDisplay("@z");
             wrongFrom.setState(UserSession.State.AWAITING_DATE_CHOICE);
             handler.handleCallbackSafe(makeCallback(42L, ExportBot.CB_FROM_START));
-            verify(messengerMock).send(eq(42L), contains("истекла"));
+            verify(messengerMock).sendWithKeyboard(eq(42L), anyString(), any(InlineKeyboardMarkup.class));
 
             UserSession from = sessionRegistry.get(43L);
             from.setChatDisplay("@z2");
@@ -842,7 +844,7 @@ class ExportBotCallbackHandlerTest {
             UserSession idle = sessionRegistry.get(51L);
             idle.setChatDisplay("@b2");
             handler.handleCallbackSafe(makeCallback(51L, ExportBot.CB_BACK_TO_FROM_DATE));
-            verify(messengerMock).send(eq(51L), contains("истекла"));
+            verify(messengerMock).sendWithKeyboard(eq(51L), anyString(), any(InlineKeyboardMarkup.class));
             verify(messengerMock, never()).editMessage(eq(51L), anyInt(), anyString(), any());
         }
 

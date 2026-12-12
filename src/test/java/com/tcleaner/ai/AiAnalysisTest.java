@@ -15,6 +15,19 @@ class AiAnalysisTest {
             BigDecimal.ONE, BigDecimal.valueOf(2));
 
     @Test
+    void briefPresentationPreservesCodeQuotesUrlsAndUnpairedDelimiters() {
+        String prompt = AiAnalysis.briefInstruction("Russian");
+        String literal = "C# #123 https://example.test/a_b?x=5&y=6\n"
+                + "    # shell comment\n\t**verbatim**\n`**inline**`\n"
+                + "```python\n# comment\n\n\nx = 2 ** 3\n```\n"
+                + "~~~\n## literal\n~~~\n**unpaired";
+        assertThat(AiAnalysis.presentAnswer(prompt, literal)).isEqualTo(literal);
+        assertThat(AiAnalysis.presentAnswer(prompt, "## Итог\n\n\n**Решение** принято.\n\n"))
+                .isEqualTo("Итог\n\nРешение принято.");
+        assertThat(AiAnalysis.presentAnswer("Return Markdown", "## Title\n**A**")).isEqualTo("## Title\n**A**");
+    }
+
+    @Test
     void chunksAndReducesWithoutSplittingCodePointsAndUsesRealDates() {
         String export = "20261208 hello\n20261209 " + "🌿".repeat(12_000) + "\n"
                 + ("20261210 " + "small line ".repeat(20) + "\n").repeat(500);
