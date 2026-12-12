@@ -53,6 +53,13 @@ public class BotExportStatusNotifier {
                 return;
             }
             long userId = payload.getBotUserId() == null ? message.chatId() : payload.getBotUserId();
+            // The delivered file already has a localized caption and the recap button.
+            // Only retire the bot's own progress card. Keep the edit fallback on failure.
+            if (type == StatsEventType.EXPORT_COMPLETED && "bot".equals(payload.getSource())
+                    && payload.getMessagesCount() != null && payload.getMessagesCount() > 0
+                    && userId == message.chatId() && messenger.deleteSensitiveMessage(userId, message.messageId())) {
+                return;
+            }
             BotLanguage lang = userUpserter.resolveLanguage(userId);
             String messageKey = switch (type) {
                 case EXPORT_CANCELLED -> "bot.cancel.ok";

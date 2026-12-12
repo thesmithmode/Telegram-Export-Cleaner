@@ -304,4 +304,30 @@ class TelegramAuthControllerTest {
         assertThat(session.isInvalid()).isTrue();
         assertThat(second.getRequest().getSession(false)).isNotSameAs(session);
     }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "{\"id\":999.5}", "{\"id\":18446744073709552615}", "{\"id\":222,\"id\":999}",
+            "{\"id\":999} {\"id\":222}", "null"
+    })
+    void ambiguousOrNonIntegerIdentityDoesNotBecomeAnOwner(String userJson) throws Exception {
+        String signed = TelegramAuthTestUtils.buildInitData(TOKEN,
+                java.util.Map.of("auth_date", "1000000", "user", userJson));
+        mvc.perform(post("/dashboard/login/telegram").param("initData", signed))
+                .andExpect(redirectedUrl("/dashboard/login?error=invalid"));
+        assertThat(dashboardUsers.findByTelegramId(999L)).isEmpty();
+    }
+
+    @Test
+    void ownerLoginGrantsAccessButRepeatedFieldsAreNotAccepted() throws Exception {
+        String signed = buildInitData(999L, "Owner", null, 1_000_000L);
+        var login = mvc.perform(post("/dashboard/login/telegram").param("initData", signed))
+                .andExpect(redirectedUrl("/dashboard/overview")).andReturn();
+        var session = (org.springframework.mock.web.MockHttpSession) login.getRequest().getSession(false);
+        mvc.perform(get("/dashboard/api/me").session(session)).andExpect(status().isOk());
+        mvc.perform(post("/dashboard/login/telegram").session(session)
+                        .param("initData", signed + "&auth_date=1000000"))
+                .andExpect(redirectedUrl("/dashboard/login?error=invalid"));
+        assertThat(session.isInvalid()).isTrue();
+    }
 }

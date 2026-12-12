@@ -23,7 +23,7 @@ class RecapRouterTest {
     private final List<String> calls = new ArrayList<>();
     private final ObjectNode zai = route("zai", "glm-4.5-flash", ZAI);
     private final ObjectNode free = route("openrouter", "openrouter/free", ROUTER);
-    private final ObjectNode paid = route("openai", "configured-luna", PAID);
+    private final ObjectNode paid = route("openai", "gpt-6-luna", PAID);
 
     private ObjectNode route(String provider, String model, String key) {
         return json.createObjectNode().put("provider", provider).put("model", model).put("key", key);
@@ -57,7 +57,7 @@ class RecapRouterTest {
                 """));
         var router = new RecapRouter(providers, json.createArrayNode().add(zai).add(free).add(paid));
         assertThat(router.disclosure()).isEqualTo(
-                "zai/glm-4.5-flash → openrouter/openrouter/free → openai/configured-luna");
+                "zai/glm-4.5-flash → openrouter/openrouter/free → openai/gpt-6-luna");
         var checks = new AtomicInteger();
         assertThat(router.generate("Question", "Export", checks::incrementAndGet)).isEqualTo("Answer");
         assertThat(calls).containsExactly("api.z.ai", "openrouter.ai", "api.openai.com");

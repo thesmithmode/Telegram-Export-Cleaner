@@ -151,4 +151,14 @@ class DashboardExceptionHandlerTest {
         assertThat(resp.getStatusCode()).isEqualTo(HttpStatus.INTERNAL_SERVER_ERROR);
         assertThat(resp.getBody()).containsEntry("error", "internal_error");
     }
+
+    @Test
+    void exceptionDetailsNeverReachDashboardJson() {
+        String detail = "test-only-private-server-detail";
+        for (var response : java.util.List.of(handler.handleIllegalArg(new IllegalArgumentException(detail)),
+                handler.handleAccessDenied(new AccessDeniedException(detail)),
+                handler.handleResponseStatus(new ResponseStatusException(HttpStatus.BAD_REQUEST, detail)))) {
+            assertThat(response.getBody()).doesNotContainValue(detail);
+        }
+    }
 }

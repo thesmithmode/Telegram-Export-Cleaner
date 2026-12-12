@@ -42,7 +42,8 @@ class RecapPassesTest {
 
     static JdbcTemplate database(Path folder) {
         var source = new DriverManagerDataSource("jdbc:sqlite:" + folder.resolve("orders.db"));
-        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/recap-passes.sql")).execute(source);
+        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/recap-passes.sql"),
+                new ClassPathResource("db/changelog/recap-admin.sql")).execute(source);
         return new JdbcTemplate(source);
     }
 
@@ -82,6 +83,20 @@ class RecapPassesTest {
         assertInvalid(plan.replace(":75,", ":100,"));
         assertInvalid(plan.replace("gpt-6-luna", "other-model"));
         assertInvalid(plan.replace(":128,", ":129,"));
+    }
+
+    @Test
+    void pausedSalesBlockOpenInvoicesButHonorEarlierApprovedPaymentsAndByteLimits() {
+        String approved = passes.order(42);
+        String unapproved = passes.order(43);
+        assertThat(passes.approve(42, approved, "order", "XTR", 25)).isTrue();
+        db.update("UPDATE recap_sales SET paused=1");
+        assertThat(passes.approve(43, unapproved, "later", "XTR", 25)).isFalse();
+        assertThatThrownBy(() -> passes.order(44)).isInstanceOf(AiVault.Unavailable.class);
+        assertThat(passes.record(42, approved, "XTR", 25, "charge", false)).isTrue();
+        assertThatThrownBy(() -> passes.generate(42, approved, "Q", "\u0001".repeat(30000), () -> {}))
+                .isInstanceOf(AiProviders.Failure.class);
+        assertThat(passes.active(42).orElseThrow().remaining()).isOne();
     }
 
     @Test
