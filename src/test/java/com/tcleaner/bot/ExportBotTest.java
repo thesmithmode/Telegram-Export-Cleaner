@@ -1460,6 +1460,70 @@ class ExportBotTest {
     @DisplayName("Выбор языка (/start, /settings, lang:*)")
     class LanguageSelection {
 
+        @org.junit.jupiter.params.ParameterizedTest
+        @org.junit.jupiter.params.provider.ValueSource(strings = {
+                "@telegram", "/settings", "/start@fixture_bot welcome", "/feedback", "/subscriptions"
+        })
+        void firstInputRequiresAnExplicitLanguageEvenWithTelegramLocale(String text) {
+            when(userUpserterMock.getLanguage(123L)).thenReturn(Optional.empty());
+            var update = createTextMessageUpdate(123L, text);
+            update.getMessage().getFrom().setLanguageCode("ru");
+            bot.consume(update);
+
+            var keyboard = ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
+            verify(messengerMock).sendWithKeyboard(eq(123L), contains("Please choose your language"), keyboard.capture());
+            assertThat(keyboard.getValue().getKeyboard().stream().flatMap(List::stream)
+                    .map(button -> button.getCallbackData()).toList())
+                    .containsExactlyInAnyOrderElementsOf(BotLanguage.allActive().stream()
+                            .map(lang -> ExportBot.CB_LANG_PREFIX + lang.getCode()).toList());
+            verify(userUpserterMock, never()).setLanguage(anyLong(), anyString());
+            verify(messengerMock, never()).getChatInfo(anyString());
+        }
+
+        @org.junit.jupiter.params.ParameterizedTest
+        @org.junit.jupiter.params.provider.ValueSource(strings = {"settings:open", "ai:keys", "subs:open"})
+        void oldButtonsCannotBypassMandatoryLanguage(String action) {
+            when(userUpserterMock.getLanguage(123L)).thenReturn(Optional.of("unknown"));
+            var ai = mock(BotAiFlow.class);
+            var subscriptions = mock(BotSubscriptionCommands.class);
+            org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
+            org.springframework.test.util.ReflectionTestUtils.setField(bot, "subscriptionCommands", subscriptions);
+
+            bot.consume(createCallbackUpdate(123L, action));
+
+            verify(messengerMock).answerCallback("cb_" + action);
+            verify(messengerMock).sendWithKeyboard(eq(123L), contains("Please choose your language"), any());
+            verify(ai, never()).callback(any(), any(), any());
+            verify(subscriptions, never()).handleCallback(any());
+        }
+
+        @org.junit.jupiter.params.ParameterizedTest
+        @org.junit.jupiter.params.provider.EnumSource(BotLanguage.class)
+        void helpUsesARealPublicChannelWithoutAnInventedTopic(BotLanguage language) {
+            String help = i18n.msg(language, "bot.start.help");
+            assertThat(help).contains("TXT", "@telegram", "https://t.me/telegram", "/cancel", "/settings");
+            assertThat(i18n.msg(language, "bot.prompt.target")).contains("@telegram", "https://t.me/telegram");
+            assertThat(i18n.msg(language, "bot.error.private_chat_forbidden")).contains("t.me/c/", "@telegram");
+            assertThat(i18n.msg(language, "bot.error.invalid_format")).contains("@telegram");
+            assertThat(help + i18n.msg(language, "bot.prompt.target"))
+                    .doesNotContain("rlod_tg", "/123", "форума", "forum", "论坛");
+        }
+
+        @org.junit.jupiter.params.ParameterizedTest
+        @org.junit.jupiter.params.provider.ValueSource(strings = {
+                "t.me/c/12345/1/99", "t.me/+Private", "t.me/joinchat/Private",
+                "Из чата https://t.me/c/12345/543/777?single", "tg://join?invite=Private",
+                "tg://user?id=12345", "https://t.me/+1234567890", "t.me/c/123/9?single"
+        })
+        void privateTargetsExplainHowToContinueWithoutResolvingThem(String target) {
+            bot.consume(createTextMessageUpdate(123L, target));
+
+            verify(messengerMock).send(123L, i18n.msg(BotLanguage.RU, "bot.error.private_chat_forbidden"));
+            verify(messengerMock, never()).getChatInfo(anyString());
+            verify(messengerMock, never()).sendWithKeyboard(anyLong(), anyString(), any());
+        }
+
+
         @Test
         @DisplayName("/start без выбранного языка → клавиатура выбора, не HELP")
         void startWithoutLanguageShowsChooser() {
