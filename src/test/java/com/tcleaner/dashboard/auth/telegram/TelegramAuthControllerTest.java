@@ -330,4 +330,35 @@ class TelegramAuthControllerTest {
                 .andExpect(redirectedUrl("/dashboard/login?error=invalid"));
         assertThat(session.isInvalid()).isTrue();
     }
+
+    @Test
+    void logoutRequiresCsrfAndClearsDashboardCookiesAndOwnerSession() throws Exception {
+        var login = mvc.perform(post("/dashboard/login/telegram").secure(true)
+                        .param("initData", buildInitData(999L, "Owner", null, 1_000_000L)))
+                .andExpect(cookie().secure("tg_uid", true))
+                .andExpect(redirectedUrl("/dashboard/overview")).andReturn();
+        var session = (org.springframework.mock.web.MockHttpSession) login.getRequest().getSession(false);
+        mvc.perform(post("/dashboard/logout").session(session)).andExpect(status().isForbidden());
+        mvc.perform(get("/dashboard/api/me").session(session)).andExpect(status().isOk());
+        var logout = mvc.perform(post("/dashboard/logout").secure(true).session(session)
+                        .with(org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf()))
+                .andExpect(redirectedUrl("/dashboard/login?logout")).andReturn();
+        assertThat(session.isInvalid()).isTrue();
+        assertThat(logout.getResponse().getCookies())
+                .filteredOn(c -> "/dashboard".equals(c.getPath()) && c.getMaxAge() == 0 && c.getSecure())
+                .extracting(Cookie::getName).contains("JSESSIONID", "tg_uid");
+    }
+
+    @Test
+    void missingOrRepeatedFormFieldEndsOldSession() throws Exception {
+        String signed = buildInitData(999L, "Owner", null, 1_000_000L);
+        for (var form : java.util.List.of(post("/dashboard/login/telegram"),
+                post("/dashboard/login/telegram").param("initData", signed, signed))) {
+            var login = mvc.perform(post("/dashboard/login/telegram").param("initData", signed))
+                    .andExpect(redirectedUrl("/dashboard/overview")).andReturn();
+            var session = (org.springframework.mock.web.MockHttpSession) login.getRequest().getSession(false);
+            mvc.perform(form.session(session)).andExpect(redirectedUrl("/dashboard/login?error=invalid"));
+            assertThat(session.isInvalid()).isTrue();
+        }
+    }
 }

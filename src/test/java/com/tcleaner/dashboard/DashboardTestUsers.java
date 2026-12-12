@@ -18,10 +18,14 @@ public final class DashboardTestUsers {
 
     /** Админ без привязки к bot_user_id (видит всех). */
     public static DashboardUserDetails admin() {
+        return admin(999L);
+    }
+
+    public static DashboardUserDetails admin(long verifiedTelegramId) {
         return new DashboardUserDetails(
                 "admin", "x",
                 List.of(new SimpleGrantedAuthority(DashboardRole.ADMIN.authority())),
-                DashboardRole.ADMIN, null);
+                DashboardRole.ADMIN, null, verifiedTelegramId);
     }
 
     /** Рядовой USER с привязкой к конкретному bot_user_id. */
@@ -38,8 +42,12 @@ public final class DashboardTestUsers {
      */
     public static org.springframework.test.web.servlet.request.RequestPostProcessor controllerPrincipal(
             DashboardUserDetails principal) {
+        // Authenticate the test owner at the transport boundary while
+        // exercising the controller’s retained per-user reporting scope.
+        var scoped = new DashboardUserDetails(principal.getUsername(), "", admin().getAuthorities(),
+                principal.getDashboardRole(), principal.getBotUserId(), 999L);
         var authentication = org.springframework.security.authentication.UsernamePasswordAuthenticationToken
-                .authenticated(principal, null, List.of(new SimpleGrantedAuthority(DashboardRole.ADMIN.authority())));
+                .authenticated(scoped, null, scoped.getAuthorities());
         return org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors
                 .authentication(authentication);
     }
