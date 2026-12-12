@@ -81,6 +81,12 @@ public final class BotInputParser {
 
     record Target(String username, Integer topicId, boolean valid) {}
 
+    // A standalone wizard answer, never a note containing an embedded link.
+    static boolean standaloneTarget(String input) {
+        return input.length() <= 256 && (USERNAME_PATTERN.matcher(input).matches()
+                || input.matches("(?i)(?:https?://)?t\\.me/[^\\s<>]+"));
+    }
+
     /** A malformed topic is not a request for the entire channel. */
     static Target parseTarget(String input) {
         Matcher link = TME_LINK_PATTERN.matcher(input);

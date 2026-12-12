@@ -131,6 +131,11 @@ class BotSubscriptionCommands {
         try {
             if (channelReply) {
                 selectChannel(flow, user, lang, input);
+                Integer answer = message.getMessageId();
+                if (answer != null && answer > 0 && answer != flow.messageId
+                        && BotInputParser.standaloneTarget(input)) {
+                    messenger.deleteSensitiveMessage(flow.chatId, answer);
+                }
             } else {
                 Flow next = new Flow(user.getId(), message.getChatId(), 0);
                 replaceFlow(next);
