@@ -1,0 +1,162 @@
+package com.tcleaner.bot;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.tcleaner.ai.AiProviders;
+import com.tcleaner.core.BotLanguage;
+import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.mockito.ArgumentCaptor;
+import org.telegram.telegrambots.meta.api.methods.AnswerPreCheckoutQuery;
+import org.telegram.telegrambots.meta.api.methods.invoices.SendInvoice;
+import org.telegram.telegrambots.meta.api.objects.Update;
+import org.telegram.telegrambots.meta.exceptions.TelegramApiException;
+import org.telegram.telegrambots.meta.generics.TelegramClient;
+
+import java.nio.file.Path;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+class BotStarsTest {
+    private final TelegramClient client = mock(TelegramClient.class);
+    private final BotMessenger messenger = mock(BotMessenger.class);
+    private final BotUserUpserter users = mock(BotUserUpserter.class);
+    private final BotSecurityGate gate = mock(BotSecurityGate.class);
+    private final BotI18n i18n = new BotI18n(new BotI18nConfig().botMessageSource());
+    private final ObjectMapper json = new ObjectMapper();
+    private RecapPasses passes;
+    private BotStars stars;
+
+    @BeforeEach
+    void init(@TempDir Path temp) {
+        var db = RecapPassesTest.database(temp);
+        var providers = mock(AiProviders.class);
+        var adapter = mock(AiProviders.Adapter.class);
+        when(adapter.id()).thenReturn("openai");
+        when(providers.get("openai")).thenReturn(adapter);
+        passes = new RecapPasses(db, RecapPassesTest.vault(db), providers, json, RecapPassesTest.CONFIG);
+        when(users.resolveLanguage(anyLong())).thenReturn(BotLanguage.EN);
+        stars = new BotStars(client, passes, i18n, users, messenger, gate);
+    }
+
+    private Update checkout(long user, String id) throws Exception {
+        return json.readValue("""
+                {"update_id":11,"pre_checkout_query":{"id":"query","from":{"id":%d,"is_bot":false,"first_name":"Buyer"},
+                 "currency":"XTR","total_amount":25,"invoice_payload":"%s"}}
+                """.formatted(user, id), Update.class);
+    }
+
+    private Update receipt(long user, String type, String id, boolean refund) throws Exception {
+        return json.readValue("""
+                {"update_id":12,"message":{"message_id":111,"date":1767211200,
+                 "chat":{"id":%d,"type":"%s"},"%s":{"currency":"XTR","total_amount":25,
+                 "invoice_payload":"%s","telegram_payment_charge_id":"charge","provider_payment_charge_id":""}}}
+                """.formatted(user, type, refund ? "refunded_payment" : "successful_payment", id), Update.class);
+    }
+
+    @Test
+    void invoiceAndPreCheckoutNeverGrantAccessWithoutASettledReceipt() throws Exception {
+        stars.invoice(42);
+        var captured = ArgumentCaptor.forClass(SendInvoice.class);
+        verify(client).execute(captured.capture());
+        var invoice = captured.getValue();
+        assertThat(invoice.getCurrency()).isEqualTo("XTR");
+        assertThat(invoice.getProviderToken()).isEmpty();
+        assertThat(invoice.getChatId()).isEqualTo("42");
+        assertThat(invoice.getPrices()).singleElement().satisfies(price ->
+                assertThat(price.getAmount()).isEqualTo(25));
+        assertThat(invoice.getDescription()).contains("30", "1 KB");
+        String id = invoice.getPayload();
+        assertThat(id).doesNotContain("sk-").hasSizeBetween(1, 128);
+        assertThat(stars.handle(checkout(42, id))).isTrue();
+        var answer = ArgumentCaptor.forClass(AnswerPreCheckoutQuery.class);
+        verify(client).execute(answer.capture());
+        assertThat(json.valueToTree(answer.getValue()).path("ok").asBoolean()).isTrue();
+        assertThat(passes.active(42)).isEmpty();
+
+        when(gate.isBlocked(42)).thenReturn(true);
+        assertThat(stars.handle(receipt(43, "private", id, false))).isTrue();
+        assertThat(stars.handle(receipt(42, "group", id, false))).isTrue();
+        var noChat = receipt(42, "private", id, false);
+        noChat.getMessage().setChat(null);
+        assertThat(stars.handle(noChat)).isTrue();
+        verify(messenger, never()).sendSensitive(anyLong(), anyString(), any());
+        var payment = receipt(42, "private", id, false);
+        assertThat(stars.handle(payment)).isTrue();
+        assertThat(stars.handle(payment)).isTrue();
+        assertThat(passes.active(42).orElseThrow().id()).isEqualTo(id);
+        verify(messenger).sendSensitive(42, i18n.msg(BotLanguage.EN, "bot.ai.pass_paid"), null);
+        var refund = receipt(42, "private", id, true);
+        assertThat(stars.handle(refund)).isTrue();
+        assertThat(stars.handle(refund)).isTrue();
+        assertThat(stars.handle(payment)).isTrue();
+        assertThat(passes.active(42)).isEmpty();
+        verify(messenger).sendSensitive(42, i18n.msg(BotLanguage.EN, "bot.ai.pass_refund"), null);
+        verify(messenger, times(2)).sendSensitive(eq(42L), anyString(), isNull());
+    }
+
+    @Test
+    void invalidOwnerAndBlockedBuyerBothReceiveExplicitRejection() throws Exception {
+        String id = passes.order(42);
+        when(gate.isBlocked(42)).thenReturn(true);
+        assertThat(stars.handle(checkout(42, id))).isTrue();
+        assertThat(stars.handle(checkout(43, id))).isTrue();
+        var captured = ArgumentCaptor.forClass(AnswerPreCheckoutQuery.class);
+        verify(client, times(2)).execute(captured.capture());
+        for (var answer : captured.getAllValues()) {
+            assertThat(json.valueToTree(answer).path("ok").asBoolean(true)).isFalse();
+            assertThat(answer.getErrorMessage()).isEqualTo(i18n.msg(BotLanguage.EN, "bot.ai.pass_rejected"));
+        }
+        assertThat(passes.record(42, id, "XTR", 25, "receipt", false)).isFalse();
+    }
+
+    @Test
+    void transportFailuresDoNotActivatePurchasesAndOrdinaryUpdatesPassThrough() throws Exception {
+        when(client.execute(any(SendInvoice.class))).thenThrow(new TelegramApiException("offline"));
+        stars.invoice(42);
+        verify(messenger).sendSensitive(42, i18n.msg(BotLanguage.EN, "bot.ai.unavailable"), null);
+        when(client.execute(any(AnswerPreCheckoutQuery.class))).thenThrow(new TelegramApiException("timeout"));
+        assertThat(stars.handle(checkout(42, passes.order(42)))).isTrue();
+        assertThat(passes.active(42)).isEmpty();
+        assertThat(stars.handle(json.readValue("{}", Update.class))).isFalse();
+        assertThat(stars.handle(json.readValue("{\"message\":{\"text\":\"hello\"}}", Update.class))).isFalse();
+        assertThat(stars.support(42, "/start")).isFalse();
+        var disabled = new RecapPasses(null, null, null, json, "");
+        assertThat(new BotStars(client, disabled, i18n, users, messenger, gate).support(42, "/terms")).isFalse();
+    }
+
+    @ParameterizedTest
+    @EnumSource(BotLanguage.class)
+    void localizedTermsAndAcceptanceInterpolateEveryValue(BotLanguage language) {
+        when(users.resolveLanguage(42)).thenReturn(language);
+        assertThat(stars.support(42, "/paysupport")).isTrue();
+        assertThat(stars.support(42, "/terms")).isTrue();
+        var text = ArgumentCaptor.forClass(String.class);
+        verify(messenger, times(2)).sendSensitive(eq(42L), text.capture(), isNull());
+        assertThat(text.getAllValues()).allSatisfy(line ->
+                assertThat(line).contains(passes.support, passes.terms).doesNotContain("{", "bot.ai."));
+        String offer = i18n.msg(language, "bot.ai.pass_offer", "25", "40", "512", "route1",
+                passes.terms, passes.support);
+        assertThat(offer).contains("25", "40", "512", "route1", passes.terms, passes.support)
+                .doesNotContain("{", "bot.ai.");
+        assertThat(i18n.msg(language, "bot.ai.pass_accept", "25")).contains("25").doesNotContain("{");
+        assertThat(i18n.msg(language, "bot.ai.pass_active", "date1", "99", passes.support))
+                .contains("date1", "99", passes.support).doesNotContain("{");
+        assertThat(i18n.msg(language, "bot.ai.pass_route", "99", "route1"))
+                .contains("99", "route1").doesNotContain("{");
+        assertThat(i18n.msg(language, "bot.ai.pass_title")).hasSizeBetween(1, 32).doesNotContain("bot.ai.");
+    }
+}

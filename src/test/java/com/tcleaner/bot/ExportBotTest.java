@@ -206,6 +206,24 @@ class ExportBotTest {
     }
 
     @Test
+    void receiptDatabaseFailurePreventsAcknowledgingThisAndLaterUpdates() {
+        var stars = mock(BotStars.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "stars", stars);
+        var receipt = new Update();
+        receipt.setUpdateId(41);
+        var next = new Update();
+        next.setUpdateId(42);
+        when(stars.handle(receipt)).thenThrow(new org.springframework.dao.DataAccessResourceFailureException("offline"))
+                .thenReturn(true);
+        when(stars.handle(next)).thenReturn(true);
+        bot.consume(List.of(receipt, next));
+        assertThat(bot.nextUpdatesRequest(42).getOffset()).isLessThanOrEqualTo(41);
+        verify(stars, never()).handle(next);
+        bot.consume(List.of(receipt, next));
+        assertThat(bot.nextUpdatesRequest(42).getOffset()).isEqualTo(43);
+    }
+
+    @Test
     void pollingAdmitsTheNextTelegramPageWhileTheOldestHandlerIsStalled() throws Exception {
         var ai = mock(BotAiFlow.class);
         org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
