@@ -1190,6 +1190,24 @@ class BotAiFlowTest {
     }
 
     @Test
+    void originalDocumentCanRecoverPaidAnswerAfterOfferExpiresButCannotRedownload() throws Exception {
+        String id = vault.offer(OWNER, 10, bytes(EXPORT).length);
+        vault.materialize(OWNER, id, 10, bytes(EXPORT));
+        String delivery = vault.rememberRecap(OWNER, id, new AiVault.Credential("managed", "daily", true),
+                "Saved question", false, MODEL, "Saved answer");
+        jdbc.update("UPDATE ai_export_offers SET expires_at=0");
+        vault.purgeExpired();
+        callbackForDocument(OWNER, "ai:offer:" + id, "old-file");
+        assertThat(lastButton("ai:redeliver:")).isEqualTo("ai:redeliver:" + delivery);
+        callback(OWNER, "ai:redeliver:" + delivery);
+        awaitAnalysisWorkers();
+        verify(messenger).sendSensitive(OWNER, "Saved answer", null);
+        callbackForDocument(OWNER, "ai:offer:" + id, "old-file");
+        verify(messenger, never()).readExportDocument(anyString(), anyInt());
+        verify(adapter, never()).generateRecap(any(), any(), anyString(), anyString());
+    }
+
+    @Test
     void legacyRegenerateActionCannotOverwriteAnUndeliveredAnswer() throws Exception {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         String id = vault.rememberRecap(OWNER, register(EXPORT), vault.credentials(OWNER).getFirst(),

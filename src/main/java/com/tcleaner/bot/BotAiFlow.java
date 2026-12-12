@@ -276,7 +276,7 @@ public class BotAiFlow {
             switch (action) {
                 case "pass" -> showPass(owner, screenId, message.getReplyMarkup());
                 case "buy" -> {
-                    if (passes.salesOpen() && args[2].equals(offerToken(owner)) && passes.active(owner).isEmpty()) {
+                    if (passes.salesOpen() && args[2].equals(RecapPasses.offerToken(owner, passes)) && passes.active(owner).isEmpty()) {
                         stars.invoice(owner);
                     } else {
                         showPass(owner, screenId, message.getReplyMarkup());
@@ -923,6 +923,9 @@ public class BotAiFlow {
 
     private void requestSnapshot(long owner, String id, Message message) {
         int messageId = message.getMessageId();
+        // The file offer may expire before its later encrypted snapshot.
+        // Match the exact original Telegram message before resuming delivery.
+        if (AiVault.offerId(owner, messageId).equals(id) && offerPendingDelivery(owner, id, 0)) return;
         int bytes = vault.offerSize(owner, id, messageId);
         SnapshotDownload pending = snapshotDownloads.get(id);
         if (pending != null) {
@@ -1014,12 +1017,6 @@ public class BotAiFlow {
         return vault.activeProfile(owner).filter(p -> AiProviders.supportsRecap(p.credential().provider()));
     }
 
-    private String offerToken(long owner) {
-        String terms = owner + ":" + passes.price + ":" + passes.quota + ":" + passes.kb + ":"
-                + passes.routes() + ":" + passes.terms + ":" + passes.support;
-        return UUID.nameUUIDFromBytes(terms.getBytes(StandardCharsets.UTF_8)).toString();
-    }
-
     private void showPass(long owner, int screenId, InlineKeyboardMarkup previous) {
         if (passes == null || !passes.enabled()) {
             say(owner, "off");
@@ -1039,7 +1036,7 @@ public class BotAiFlow {
         } else {
             text = label(owner, "pass_offer", passes.price, passes.quota, passes.kb, passes.routes(),
                     passes.terms, passes.support);
-            rows.add(row(label(owner, "pass_accept", passes.price), "ai:buy:" + offerToken(owner)));
+            rows.add(row(label(owner, "pass_accept", passes.price), "ai:buy:" + RecapPasses.offerToken(owner, passes)));
         }
         // The invoice may outlive the session. Rebuild only navigation whose handlers check ownership.
         if (previous != null && previous.getKeyboard() != null) {
@@ -1089,7 +1086,22 @@ public class BotAiFlow {
         openExport(owner, exportId, 0);
     }
 
+    private boolean offerPendingDelivery(long owner, String exportId, int screenId) {
+        var pending = vault.pendingDelivery(owner, exportId);
+        if (pending.isEmpty()) return false;
+        if (jobs.containsKey(owner)) {
+            say(owner, "busy");
+            return true;
+        }
+        clear(owner);
+        screen(owner, screenId, label(owner, "delivery_failed"), List.of(
+                row(label(owner, "redeliver"), "ai:redeliver:" + pending.get()),
+                row(i18n.msg(language(owner), "bot.button.main_menu"), BotKeyboards.SETTINGS_BACK)));
+        return true;
+    }
+
     private void openExport(long owner, String exportId, int screenId) {
+        if (offerPendingDelivery(owner, exportId, screenId)) return;
         var active = activeProfile(owner);
         byte[] content = vault.export(owner, exportId);
         Arrays.fill(content, (byte) 0);
@@ -1452,6 +1464,7 @@ public class BotAiFlow {
     private void pickRecapProfile(long owner, Flow flow) {
         flow.nonce = UUID.randomUUID().toString();
         flow.choices = availableProfiles(owner);
+        flow.step = Step.RECAP_PROFILE;
         if (flow.choices.isEmpty()) {
             List<InlineKeyboardRow> options = new ArrayList<>();
             if (passes != null && passes.enabled()) options.add(row(label(owner, "pass_title"), "ai:pass"));
@@ -1459,10 +1472,9 @@ public class BotAiFlow {
             if (flow.newQuestion) options.add(row(label(owner, "another_question"), returnToExport(flow)));
             options.add(row(label(owner, "return_export"), "ai:export:" + flow.exportId));
             options.add(row(i18n.msg(language(owner), "bot.button.main_menu"), BotKeyboards.SETTINGS_BACK));
-            screen(owner, flow.screenId, label(owner, "reconfigure"), options);
+            screen(owner, flow.screenId, label(owner, "need_key"), options);
             return;
         }
-        flow.step = Step.RECAP_PROFILE;
         List<InlineKeyboardRow> rows = new ArrayList<>();
         for (int i = 0; i < flow.choices.size(); i++) {
             var profile = flow.choices.get(i);
@@ -1489,9 +1501,6 @@ public class BotAiFlow {
             return;
         }
         var recovery = saved.get();
-        var previous = availableProfiles(owner).stream().filter(p ->
-                p.credential().provider().equals(recovery.provider())
-                    && p.credential().revision().equals(recovery.revision())).findFirst();
         Flow flow = new Flow(Step.RECAP_CHOICE, now.get());
         flow.exportId = recovery.exportId();
         flow.recoveryId = recovery.id();
@@ -1510,6 +1519,7 @@ public class BotAiFlow {
             dispatch(owner, flow, admission);
             return;
         }
+        if (offerPendingDelivery(owner, recovery.exportId(), screenId)) return;
         if ("managed".equals(recovery.provider()) && !"otherkey".equals(action)) {
             // Re-disclose current routing and limits. Never silently switch to a private key.
             if (flow.newQuestion) flow.instruction = null;
@@ -1524,6 +1534,9 @@ public class BotAiFlow {
             }
             return;
         }
+        var previous = availableProfiles(owner).stream().filter(p ->
+                p.credential().provider().equals(recovery.provider())
+                    && p.credential().revision().equals(recovery.revision())).findFirst();
         if (previous.isPresent()) {
             useProfile(flow, previous.get());
             if (!flow.model.id().equals(recovery.model().id())) {
@@ -1551,6 +1564,7 @@ public class BotAiFlow {
     }
 
     private void startRecap(long owner, Flow flow, String instruction, BotWorkAdmission admission) {
+        if (offerPendingDelivery(owner, flow.exportId, flow.screenId)) return;
         if (!matchesActiveProfile(owner, flow)) {
             clear(owner);
             say(owner, "expired");
@@ -1843,15 +1857,15 @@ public class BotAiFlow {
             if (flow.unsent != null) {
                 rows.add(row(label(owner, "redeliver"), "ai:redeliver:" + id));
             }
-            if (retryable) {
+            if (retryable && flow.unsent == null) {
                 rows.add(row(label(owner, "regenerate"), "ai:retry:" + id));
             }
             if (message == null) {
                 rows.add(row(label(owner, "another_question"), "ai:another:" + id));
             } else if ("managed".equals(flow.credential.provider())) {
-                rows.add(row(label(owner, "pass_personal"), "ai:otherkey:" + id));
+                if (flow.unsent == null) rows.add(row(label(owner, "pass_personal"), "ai:otherkey:" + id));
                 rows.add(row(label(owner, "pass_title"), "ai:pass"));
-            } else {
+            } else if (flow.unsent == null) {
                 rows.add(row(label(owner, "other_connection"), "ai:otherkey:" + id));
                 rows.add(row(label(owner, "models"), "ai:recovermodel:" + id));
             }
@@ -1962,6 +1976,19 @@ public class BotAiFlow {
             flow.unsent = answer;
             job.stage.set(RecapStage.DELIVERING);
         }
+        // Persist the paid answer before the first Telegram send. A restart can
+        // then resume via the original file, even if the status card was lost.
+        String deliveryId = job.redeliveryId;
+        if (deliveryId == null) {
+            try {
+                deliveryId = vault.rememberRecap(owner, flow.exportId, flow.credential,
+                        flow.instruction, false, flow.model, answer);
+            } catch (AiVault.Unavailable | org.springframework.dao.DataAccessException unavailable) {
+                // A just-expired snapshot or storage outage must not discard an
+                // answer that can still be delivered to its owner immediately.
+                LOG.warn("Recap delivery checkpoint unavailable");
+            }
+        }
         requestRecapStatus(owner, job);
         for (int from = 0; from < answer.length();) {
             synchronized (job) {
@@ -1977,7 +2004,7 @@ public class BotAiFlow {
             }
             from = end;
             flow.unsent = from == answer.length() ? null : answer.substring(from);
-            if (job.redeliveryId != null && !vault.advanceDelivery(owner, job.redeliveryId, flow.unsent)) {
+            if (deliveryId != null && !vault.advanceDelivery(owner, deliveryId, flow.unsent)) {
                 return;
             }
         }
@@ -2012,7 +2039,7 @@ public class BotAiFlow {
                 return null;
             }
             // Keep the slot until the sender checkpoints the acknowledged suffix.
-            if (job.redeliveryId == null || job.stage.get() != RecapStage.DELIVERING) {
+            if (job.stage.get() != RecapStage.DELIVERING) {
                 jobs.remove(owner, job);
             }
             job.cancelled.set(true);

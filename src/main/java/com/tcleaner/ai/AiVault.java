@@ -370,14 +370,18 @@ public class AiVault {
         return "credential:" + owner + ":" + provider + ":" + revision;
     }
 
+    public static String offerId(long owner, int messageId) {
+        return UUID.nameUUIDFromBytes(("tec-ai-offer:" + owner + ":" + messageId)
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+    }
+
     public String offer(long owner, int messageId, int bytes) {
         if (owner <= 0 || messageId <= 0 || bytes <= 0 || bytes > MAX_BYTES) {
             throw new Unavailable();
         }
         // A private-chat Telegram message is immutable delivery identity. A
         // repeated internal POST must return the same offer after a lost reply.
-        String id = UUID.nameUUIDFromBytes(("tec-ai-offer:" + owner + ":" + messageId)
-                .getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+        String id = offerId(owner, messageId);
         long now = Instant.now().getEpochSecond();
         db.update("INSERT INTO ai_export_offers(id, owner, message_id, byte_count, expires_at) VALUES (?, ?, ?, ?, ?) "
                         + "ON CONFLICT(id) DO UPDATE SET byte_count=excluded.byte_count, expires_at=excluded.expires_at "
@@ -511,6 +515,15 @@ public class AiVault {
                 """, (rs, row) -> decryptText(rs.getBytes(1), "recap:" + owner + ":" + id),
                 owner, id, Instant.now().getEpochSecond()).stream().findFirst()
                 .or(() -> recovery(owner, id).map(Recovery::instruction));
+    }
+
+    /** Locate an interrupted delivery without exposing or decrypting its contents. */
+    public java.util.Optional<String> pendingDelivery(long owner, String exportId) {
+        return db.query("""
+                SELECT id FROM ai_recap_recovery
+                WHERE owner=? AND export_id=? AND expires_at>? AND unsent IS NOT NULL
+                """, (rs, i) -> rs.getString(1), owner, exportId, Instant.now().getEpochSecond())
+                .stream().findFirst();
     }
 
     public java.util.Optional<String> unsentAnswer(long owner, String id) {

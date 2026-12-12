@@ -252,6 +252,14 @@ public class ExportBotCommandHandler {
         return userUpserter.getLanguage(userId).flatMap(BotLanguage::fromCode).isEmpty();
     }
 
+    void notifyMisplacedKey(long userId) {
+        if (needsLanguage(userId)) {
+            askLanguage(userId);
+            return;
+        }
+        messenger.sendSensitive(userId, i18n.msg(resolveLanguage(userId), "bot.ai.key_outside"), null);
+    }
+
     void askLanguage(long chatId) {
         messenger.sendWithKeyboard(chatId,
                 i18n.msg(BotLanguage.EN, "bot.start.choose_language"),

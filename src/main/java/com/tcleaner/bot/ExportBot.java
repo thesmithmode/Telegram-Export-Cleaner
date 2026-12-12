@@ -233,7 +233,7 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
         if (owner <= 0) {
             return CompletableFuture.completedFuture(null);
         }
-        boolean cancel = isCancel(update);
+        boolean cancel = isCancel(update) && !containsPrivateCredential(update, owner);
         if (cancel && !isOwnersPrivateChat(update.getMessage(), owner)) {
             return CompletableFuture.completedFuture(null);
         }
@@ -250,6 +250,10 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
                     : pendingUpdates >= MAX_PENDING_UPDATES
                             || pending != null && pending.ordinary >= MAX_PENDING_PER_OWNER) {
                 overloadDrops.increment();
+                if (containsPrivateCredential(update, owner)) {
+                    int messageId = update.getMessage().getMessageId();
+                    discardedCallbackAcks.execute(() -> messenger.deleteSensitiveMessage(owner, messageId));
+                }
                 if (update.hasCallbackQuery()) {
                     String callbackId = update.getCallbackQuery().getId();
                     discardedCallbackAcks.execute(() -> messenger.answerCallback(callbackId));
@@ -372,6 +376,19 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
         }
     }
 
+    private static boolean containsPrivateCredential(Update update, long owner) {
+        var message = update.getMessage();
+        return message != null && isOwnersPrivateChat(message, owner)
+                && (com.tcleaner.ai.AiProviders.recognizableKey(message.getText())
+                    || com.tcleaner.ai.AiProviders.recognizableKey(message.getCaption()));
+    }
+
+    private void deleteRejectedCredential(Update update, long owner) {
+        if (containsPrivateCredential(update, owner)) {
+            messenger.deleteSensitiveMessage(owner, update.getMessage().getMessageId());
+        }
+    }
+
     private boolean isCancel(Update update) {
         if (!update.hasMessage() || !update.getMessage().hasText()) {
             return false;
@@ -460,6 +477,7 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
             // enqueueUpdate admits work only for a valid owner.
             boolean blocked = securityGate.isBlocked(userId);
             if (blocked || isRateLimited(update, userId)) {
+                deleteRejectedCredential(update, userId);
                 if (blocked && ((update.hasMessage() && isOwnersPrivateChat(update.getMessage(), userId))
                         || (update.hasCallbackQuery() && isPrivateChatCallback(update.getCallbackQuery())))) {
                     maybeNotifyBlacklistOutage(userId);
@@ -567,6 +585,15 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
         publishBotUserSeen(message.getFrom());
 
         if (message.getFrom() == null) {
+            return;
+        }
+        // Never forward pasted secrets in command arguments (including feedback)
+        // or media captions. Plain text in the key setup dialog is handled below.
+        long sender = message.getFrom().getId();
+        if (containsPrivateCredential(update, sender)
+                && (aiFlow == null || message.getCaption() != null || message.getText().stripLeading().startsWith("/"))) {
+            messenger.deleteSensitiveMessage(sender, message.getMessageId());
+            commandHandler.notifyMisplacedKey(sender);
             return;
         }
         // Route only the addressed command. Strip the recipient once for every dialog,

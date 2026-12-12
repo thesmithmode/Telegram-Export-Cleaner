@@ -99,7 +99,7 @@ class RecapPasses {
 
     private String order(long user, int cooldown) {
         if (!enabled() || active(user).isPresent()) throw new AiVault.Unavailable();
-        String id = UUID.randomUUID().toString();
+        String id = UUID.randomUUID() + "." + offerToken(user, this);
         db.update("DELETE FROM recap_orders WHERE owner=? AND checkout IS NULL AND created<unixepoch()-1800", user);
         if (db.update("""
                 INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,admin_ref)
@@ -120,8 +120,17 @@ class RecapPasses {
         db.update("DELETE FROM recap_free_day WHERE day<unixepoch()/86400-1");
     }
 
+    // Bind both the button and the invoice to the disclosed offer, without
+    // including secrets. Rotating a key for the same route preserves consent.
+    static String offerToken(long user, RecapPasses offerDetails) {
+        String offer = user + ":" + offerDetails.price + ":" + offerDetails.quota + ":" + offerDetails.kb + ":"
+                + offerDetails.routes() + ":" + offerDetails.terms + ":" + offerDetails.support;
+        return UUID.nameUUIDFromBytes(offer.getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+    }
+
     boolean approve(long user, String id, String query, String currency, int amount) {
-        return enabled() && "XTR".equals(currency) && amount == price && db.update("""
+        return enabled() && "XTR".equals(currency) && amount == price
+                && id != null && id.endsWith("." + offerToken(user, this)) && db.update("""
                 UPDATE recap_orders SET checkout=?, reserved_until=unixepoch()+900
                 WHERE owner=? AND id=? AND price=? AND quota=? AND max_bytes=? AND charge IS NULL
                 AND (SELECT paused FROM recap_sales WHERE id=1)=0
