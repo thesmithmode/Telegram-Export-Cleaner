@@ -7,6 +7,7 @@ public class UserSession {
 
     public enum State {
         IDLE,
+        AWAITING_TARGET,
         AWAITING_DATE_CHOICE,
         AWAITING_FROM_DATE,
         AWAITING_TO_DATE,
@@ -58,8 +59,8 @@ public class UserSession {
         justAccepted = true;
     }
 
-    synchronized void restoreLast(String taskId) {
-        if (lastExport != null && !Instant.now().isBefore(lastExport.expiresAt())) {
+    synchronized void restoreLast(String taskId, Instant now) {
+        if (lastExport != null && !now.isBefore(lastExport.expiresAt())) {
             lastExport = null;
         }
         // Never replace a newer draft, or attach a failed task button to another task.

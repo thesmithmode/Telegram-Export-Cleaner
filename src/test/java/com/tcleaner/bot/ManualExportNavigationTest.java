@@ -105,7 +105,7 @@ class ManualExportNavigationTest {
         enter("/start");
         click("bot.button.new_export");
         assertThat(text).contains("https://t.me/");
-        click("bot.button.back");
+        click("bot.button.main_menu");
         assertThat(text).isEqualTo(i18n.msg(lang, "bot.start.help"));
         enter("https://t.me/channel_a/371");
         click("bot.button.date_range");
@@ -265,6 +265,9 @@ class ManualExportNavigationTest {
         String action = session.bind(ExportBot.CB_DATE_RANGE);
         var client = mock(TelegramClient.class);
         when(client.execute(any(EditMessageText.class))).thenThrow(new TelegramApiException("edit unavailable"));
+        var replacement = new Message();
+        replacement.setMessageId(82);
+        when(client.execute(any(SendMessage.class))).thenReturn(replacement);
         var outbound = new BotMessenger(client, "synthetic");
         var handler = new ExportBotCallbackHandler(producer, outbound, i18n, keyboards, sessions, users,
                 mock(SubscriptionService.class), commands, mock(FeedbackService.class));
@@ -285,6 +288,8 @@ class ManualExportNavigationTest {
         var keyboard = (InlineKeyboardMarkup) sent.getValue().getReplyMarkup();
         assertThat(keyboard.getKeyboard().stream().flatMap(List::stream).map(button -> button.getCallbackData()))
                 .contains(session.bind(ExportBot.CB_FROM_START), session.bind(ExportBot.CB_BACK_TO_DATE_CHOICE));
+        enter("01.03.2025");
+        verify(messenger).editMessage(eq(OWNER), eq(82), contains("01.03.2025"), any());
     }
 
     @Test
