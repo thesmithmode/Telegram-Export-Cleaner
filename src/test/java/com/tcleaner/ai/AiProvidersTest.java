@@ -194,6 +194,7 @@ class AiProvidersTest {
             var payload = json.readTree(body(request.bodyPublisher().orElseThrow()));
             assertThat(payload.path("store").booleanValue()).isFalse();
             if (payload.path("model").asText().equals("gpt-6-luna")) {
+                assertThat(payload.path("service_tier").asText()).isEqualTo("default");
                 assertThat(payload.at("/reasoning/effort").asText()).isEqualTo("low");
                 assertThat(payload.path("max_output_tokens").asInt()).isEqualTo(1024);
             } else {

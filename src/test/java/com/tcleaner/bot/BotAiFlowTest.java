@@ -22,6 +22,8 @@ import org.telegram.telegrambots.meta.api.objects.Document;
 import org.telegram.telegrambots.meta.api.objects.User;
 import org.telegram.telegrambots.meta.api.objects.message.Message;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
+import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKeyboardButton;
+import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKeyboardRow;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -170,6 +172,80 @@ class BotAiFlowTest {
         when(passes.access(OWNER)).thenReturn(Optional.empty());
         callback(OWNER, stale);
         verify(passes).generate(eq(OWNER), eq("paid"), anyString(), eq(EXPORT), any());
+    }
+
+    private InlineKeyboardMarkup editPassCard(String action, InlineKeyboardMarkup markup) {
+        var card = message(OWNER, "Recap");
+        when(card.getReplyMarkup()).thenReturn(markup);
+        callback(card, action);
+        return org.mockito.Mockito.mockingDetails(messenger).getInvocations().stream()
+                .filter(call -> call.getMethod().getName().equals("tryEditMessageWithOutcome"))
+                .filter(call -> call.getArgument(1, Integer.class) == 10)
+                .map(call -> (InlineKeyboardMarkup) call.getArgument(3))
+                .reduce((a, b) -> b).orElseThrow();
+    }
+
+    private List<String> cardActions(InlineKeyboardMarkup card) {
+        return card.getKeyboard().stream().flatMap(List::stream)
+                .map(InlineKeyboardButton::getCallbackData).toList();
+    }
+
+    @Test
+    void deliveryRecoverySurvivesPassOfferAndStaleInvoiceAfterPaymentWithoutNewCharge() throws Exception {
+        var passes = paidAccess();
+        String export = "ai:export:" + register(EXPORT);
+        when(passes.generate(eq(OWNER), eq("paid"), anyString(), eq(EXPORT), any())).thenReturn("Saved answer");
+        when(messenger.sendSensitive(OWNER, "Saved answer", null)).thenReturn(false, true);
+        callback(OWNER, export);
+        callback(OWNER, lastButton("ai:summary:"));
+        awaitAnalysisWorkers();
+        String delivery = lastButton("ai:redeliver:");
+        assertThat(flow.isInteractive(OWNER)).isFalse();
+        var offer = editPassCard("ai:pass", lastMarkup());
+        assertThat(cardActions(offer)).contains(delivery, export)
+                .noneMatch(a -> a.startsWith("ai:retry:") || a.startsWith("ai:otherkey:"));
+        String buy = cardActions(offer).stream().filter(a -> a.startsWith("ai:buy:")).findFirst().orElseThrow();
+        when(passes.active(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("new", 2000000000, 5, 1024)));
+        var active = editPassCard(buy, offer);
+        assertThat(cardActions(active)).containsExactlyInAnyOrder(delivery, export, ExportBot.CB_SETTINGS_OPEN);
+        callback(OWNER, delivery, 10);
+        awaitAnalysisWorkers();
+        verify(messenger, org.mockito.Mockito.times(2)).sendSensitive(OWNER, "Saved answer", null);
+        verify(passes).generate(eq(OWNER), eq("paid"), anyString(), eq(EXPORT), any());
+    }
+
+    @Test
+    void pausedOfferRebuildsOnlyValidUniqueNavigationAndRetainsNoUntrustedLabels() {
+        var passes = paidAccess();
+        when(passes.salesOpen()).thenReturn(false);
+        String export = "ai:export:" + register(EXPORT);
+        var rows = List.of("ai:redeliver:bogus", export + ":extra", "ai:buy:stale", "ai:add",
+                        "ai:summary:" + java.util.UUID.randomUUID(), export, export).stream()
+                .map(action -> new InlineKeyboardRow(InlineKeyboardButton.builder()
+                        .text("untrusted").callbackData(action).build())).toList();
+        var paused = editPassCard("ai:buy:stale", InlineKeyboardMarkup.builder().keyboard(rows).build());
+        assertThat(cardActions(paused)).containsExactlyInAnyOrder(export, ExportBot.CB_SETTINGS_OPEN);
+        assertThat(paused.getKeyboard().stream().flatMap(List::stream).map(InlineKeyboardButton::getText))
+                .doesNotContain("untrusted");
+    }
+
+    @Test
+    void dailyLimitAndPersonalSetupKeepExportReachableAfterSessionLoss() throws Exception {
+        var passes = paidAccess();
+        when(passes.access(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("daily", 0, 0, 1024)));
+        String export = "ai:export:" + register(EXPORT);
+        callback(OWNER, export);
+        assertThat(currentActions()).contains(export, "ai:pass");
+        callback(OWNER, lastButton("ai:pickrecap:"));
+        assertThat(currentActions()).contains(export, "ai:pass", "ai:add");
+        flow.clearCancelledFlow(OWNER);
+        var offer = editPassCard("ai:pass", lastMarkup());
+        assertThat(cardActions(offer)).contains(export);
+        when(passes.access(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("new", 2000000000, 5, 1024)));
+        callback(OWNER, export, 10);
+        assertThat(lastEditedButton(10, "ai:summary:")).isNotBlank();
+        awaitAnalysisWorkers();
+        verify(passes, never()).generate(anyLong(), anyString(), anyString(), anyString(), any());
     }
 
     private RecapPasses paidAccess() {
