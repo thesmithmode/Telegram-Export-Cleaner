@@ -146,6 +146,7 @@ public class ExportBotCallbackHandler {
         }
         if (BotKeyboards.NEW_EXPORT.equals(data)) {
             session.reset();
+            session.setState(UserSession.State.AWAITING_TARGET);
             editPanel(session, chatId, messageId, i18n.msg(lang, "bot.prompt.target"),
                     keyboards.targetKeyboard(lang, session));
             return;
@@ -159,7 +160,7 @@ public class ExportBotCallbackHandler {
         }
 
         if (data.startsWith(BotKeyboards.RANGE_AGAIN)) {
-            session.restoreLast(data.substring(BotKeyboards.RANGE_AGAIN.length()));
+            session.restoreLast(data.substring(BotKeyboards.RANGE_AGAIN.length()), java.time.Instant.now());
             commandHandler.recoverPanel(chatId, session, lang);
             return;
         }
@@ -167,7 +168,7 @@ public class ExportBotCallbackHandler {
         String action = data.split(":", 2)[0];
         if (BotKeyboards.isRangeAction(action)) {
             if (!session.bind(action).equals(data)) {
-                session.restoreLast(null);
+                session.restoreLast(null, java.time.Instant.now());
                 commandHandler.recoverPanel(chatId, session, lang);
                 return;
             }
@@ -175,9 +176,17 @@ public class ExportBotCallbackHandler {
         }
 
         switch (data) {
+            case BotKeyboards.KEEP_TARGET -> {
+                if (requireState(chatId, session, lang, UserSession.State.AWAITING_TARGET)
+                        && session.getChatId() != null) {
+                    session.setState(UserSession.State.AWAITING_DATE_CHOICE);
+                    session.rememberPanel(messageId);
+                    commandHandler.recoverPanel(chatId, session, lang);
+                }
+            }
             case BotKeyboards.CHANGE_TARGET -> {
                 if (requireState(chatId, session, lang, UserSession.State.AWAITING_DATE_CHOICE)) {
-                    session.reset();
+                    session.setState(UserSession.State.AWAITING_TARGET);
                     editPanel(session, chatId, messageId, i18n.msg(lang, "bot.prompt.target"),
                             keyboards.targetKeyboard(lang, session));
                 }

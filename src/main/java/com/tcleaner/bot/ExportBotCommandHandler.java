@@ -373,19 +373,14 @@ public class ExportBotCommandHandler {
 
         var eligibility = chatEligibilityService.check(input);
         if (!eligibility.eligible()) {
-            if ("private_chat_forbidden".equals(eligibility.errorCode())) {
-                getSession(userId).reset();
-                messenger.send(chatId, i18n.msg(lang, "bot.error.private_chat_forbidden"));
-            } else {
-                messenger.send(chatId, i18n.msg(lang, "bot.error.invalid_format"));
-            }
+            promptTargetCorrection(chatId, getSession(userId), lang, "private_chat_forbidden".equals(eligibility.errorCode())
+                    ? "bot.error.private_chat_forbidden" : "bot.error.invalid_format");
             return;
         }
 
         ChatFullInfo chatInfo = messenger.getChatInfo(eligibility.displayName());
         if (chatInfo != null && !isExportableChat(chatInfo)) {
-            getSession(userId).reset();
-            messenger.send(chatId, i18n.msg(lang, "bot.error.private_chat_forbidden"));
+            promptTargetCorrection(chatId, getSession(userId), lang, "bot.error.private_chat_forbidden");
             return;
         }
 
@@ -424,6 +419,18 @@ public class ExportBotCommandHandler {
         return fallback;
     }
 
+    private void promptTargetCorrection(long chatId, UserSession session, BotLanguage lang, String key) {
+        String text = i18n.msg(lang, key);
+        if (session.panelId() <= 0) {
+            session.reset();
+            messenger.send(chatId, text);
+            return;
+        }
+        session.setState(UserSession.State.AWAITING_TARGET);
+        session.rememberPanel(messenger.editMessage(chatId, session.panelId(), text,
+                keyboards.targetKeyboard(lang, session)));
+    }
+
     private void showRangePanel(long chatId, UserSession session, BotLanguage lang, String text) {
         var keyboard = keyboards.rangeKeyboard(lang, session);
         int panel = session.panelId();
@@ -446,9 +453,10 @@ public class ExportBotCommandHandler {
     }
 
     void recoverPanel(long chatId, UserSession session, BotLanguage lang) {
-        if (session.getState() == UserSession.State.IDLE || session.getChatId() == null) {
-            var menu = keyboards.mainMenuKeyboard(lang);
-            String help = i18n.msg(lang, "bot.start.help");
+        boolean target = session.getState() == UserSession.State.AWAITING_TARGET;
+        if (target || session.getState() == UserSession.State.IDLE || session.getChatId() == null) {
+            var menu = target ? keyboards.targetKeyboard(lang, session) : keyboards.mainMenuKeyboard(lang);
+            String help = i18n.msg(lang, target ? "bot.prompt.target" : "bot.start.help");
             int panel = session.panelId();
             session.rememberPanel(panel > 0 ? messenger.editMessage(chatId, panel, help, menu)
                     : messenger.sendWithKeyboard(chatId, help, menu));
