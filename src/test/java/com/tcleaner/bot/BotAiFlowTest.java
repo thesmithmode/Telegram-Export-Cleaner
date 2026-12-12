@@ -215,6 +215,24 @@ class BotAiFlowTest {
     }
 
     @Test
+    void failedGenerationKeepsOriginalQuestionThroughThePassScreen() throws Exception {
+        var passes = paidAccess();
+        String export = "ai:export:" + register(EXPORT);
+        when(passes.generate(eq(OWNER), eq("paid"), anyString(), eq(EXPORT), any()))
+                .thenThrow(new AiProviders.Failure(AiProviders.Error.TIMEOUT));
+        callback(OWNER, export);
+        callback(OWNER, lastButton("ai:summary:"));
+        awaitAnalysisWorkers();
+        String retry = lastButton("ai:retry:");
+        String otherKey = lastButton("ai:otherkey:");
+        var offer = editPassCard("ai:pass", lastMarkup());
+        assertThat(cardActions(offer)).contains(retry, otherKey, export);
+        callback(OWNER, retry, 10);
+        assertThat(lastEditedButton(10, "ai:resume:")).isNotBlank();
+        verify(passes).generate(eq(OWNER), eq("paid"), anyString(), eq(EXPORT), any());
+    }
+
+    @Test
     void pausedOfferRebuildsOnlyValidUniqueNavigationAndRetainsNoUntrustedLabels() {
         var passes = paidAccess();
         when(passes.salesOpen()).thenReturn(false);

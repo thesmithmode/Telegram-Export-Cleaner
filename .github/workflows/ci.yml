@@ -45,7 +45,11 @@ jobs:
           cache: 'maven'
 
       - name: Build and test
-        run: mvn clean package
+        run: |
+          # Fresh checkout, Maven cache only. Refuse stale output without
+          # fetching maven-clean-plugin separately on every cold runner.
+          test ! -e target && test ! -L target || exit 1
+          mvn package
 
       - name: Require Redis integration tests to pass
         run: python3 ops/check-java-redis-tests.py
