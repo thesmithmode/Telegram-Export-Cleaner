@@ -147,4 +147,42 @@ class RecapOverlappingPaymentsTest {
             reminders.stop();
         }
     }
+
+    @Test
+    void failedQueueShiftRollsBackRefundAndCanRetryWithoutChangingAnotherOwner() {
+        var current = approve();
+        var next = approve();
+        assertThat(receipt(current, false)).isTrue();
+        db.update("UPDATE recap_orders SET expires=unixepoch()+600 WHERE id=?", current);
+        assertThat(receipt(next, false)).isTrue();
+        long nextEnd = expiry(next);
+        var other = passes.order(43);
+        assertThat(passes.approve(43, other, "other", "XTR", passes.price)).isTrue();
+        assertThat(passes.record(43, other, "XTR", passes.price, "other", false)).isTrue();
+        long otherEnd = expiry(other);
+        db.execute("""
+                CREATE TRIGGER reject_shift BEFORE UPDATE OF expires ON recap_orders
+                WHEN NEW.expires<OLD.expires BEGIN SELECT RAISE(ABORT,'simulated write failure'); END
+                """);
+        assertThatThrownBy(() -> receipt(current, true)).isInstanceOf(org.springframework.dao.DataAccessException.class);
+        assertThat(restarted().active(42).orElseThrow().id()).isEqualTo(current);
+        assertThat(expiry(next)).isEqualTo(nextEnd);
+        db.execute("DROP TRIGGER reject_shift");
+        assertThat(receipt(current, true)).isTrue();
+        assertThat(expiry(next)).isLessThan(nextEnd);
+        assertThat(expiry(other)).isEqualTo(otherEnd);
+    }
+
+    @Test
+    void expiredOrderRefundDoesNotShortenItsSuccessor() {
+        var old = approve();
+        assertThat(receipt(old, false)).isTrue();
+        db.update("UPDATE recap_orders SET expires=unixepoch()-1 WHERE id=?", old);
+        var renewal = approve();
+        assertThat(receipt(renewal, false)).isTrue();
+        long end = expiry(renewal);
+        assertThat(receipt(old, true)).isTrue();
+        assertThat(expiry(renewal)).isEqualTo(end);
+        assertThat(passes.active(42).orElseThrow().id()).isEqualTo(renewal);
+    }
 }
