@@ -2175,6 +2175,11 @@ class TestProgressTracker:
             assert data["message_id"] == 456
             assert tracker.message_id == 456
             assert markup["inline_keyboard"][0][0]["callback_data"] == "cancel_export:export_abc"
+            await tracker.finalize(100)
+            final = client._http_client.post.call_args.kwargs["data"]
+            assert final["message_id"] == 456
+            assert "100%" in final["text"]
+            assert "reply_markup" not in final
         finally:
             p.stop()
 

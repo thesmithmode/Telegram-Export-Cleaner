@@ -1799,6 +1799,22 @@ class ExportBotTest {
     }
 
     @Test
+    void compactWizardOnlyRetiresDedicatedInputs() {
+        when(messengerMock.editMessage(eq(123L), eq(777), anyString(), any())).thenReturn(777);
+        bot.consume(createCallbackUpdate(123L, BotKeyboards.NEW_EXPORT));
+        bot.consume(createTextMessageUpdate(123L, "https://t.me/c/123/45"));
+        bot.consume(createTextMessageUpdate(123L, "@sample_channel"));
+        bot.consume(createCallbackUpdate(123L, ExportBot.CB_DATE_RANGE));
+        bot.consume(createTextMessageUpdate(123L, "01.06.2025"));
+        bot.consume(createTextMessageUpdate(123L, "31.05.2025"));
+        verify(messengerMock, org.mockito.Mockito.times(4)).deleteSensitiveMessage(123L, 1);
+        var note = createTextMessageUpdate(123L, "keep my note");
+        note.getMessage().setMessageId(2);
+        bot.consume(note);
+        verify(messengerMock, never()).deleteSensitiveMessage(123L, 2);
+    }
+
+    @Test
     void settingsReturnAndInvalidPastedLinkStayOnTheMenuCard() {
         when(messengerMock.editMessage(eq(123L), eq(777), anyString(), any())).thenReturn(777);
         bot.consume(createCallbackUpdate(123L, BotKeyboards.SETTINGS_BACK));

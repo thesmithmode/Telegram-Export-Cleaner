@@ -70,6 +70,12 @@ class BotMessengerTest {
 
         assertEquals(31, outbound.sendGetId(42L, "fixture"));
         assertTrue(outbound.tryEditMessage(42L, 31, "edited", null));
+        var sent = org.mockito.ArgumentCaptor.forClass(SendMessage.class);
+        var edited = org.mockito.ArgumentCaptor.forClass(EditMessageText.class);
+        verify(mockTelegramClient).execute(sent.capture());
+        verify(mockTelegramClient).execute(edited.capture());
+        assertEquals(Boolean.TRUE, sent.getValue().getDisableWebPagePreview());
+        assertEquals(Boolean.TRUE, edited.getValue().getDisableWebPagePreview());
         outbound.awaitBotApiSlot("42");
         verify(redis, times(4)).execute(any(org.springframework.data.redis.core.script.RedisScript.class),
                 org.mockito.ArgumentMatchers.eq(keys));
