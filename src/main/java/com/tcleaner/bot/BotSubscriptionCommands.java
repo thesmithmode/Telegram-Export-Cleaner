@@ -508,12 +508,13 @@ class BotSubscriptionCommands {
             case CHANNEL, BAD_CHANNEL -> { }
         }
         switch (flow.screen) {
-            case EMPTY, LIST -> rows.add(List.of(button(lang, "back", "menu")));
+            case EMPTY, LIST -> { }
             case ACTIVE, PAUSED -> rows.add(List.of(button(lang, "back", "back:list")));
             case EDIT_LINKS -> rows.add(List.of(button(lang, "back", "back:card")));
             case DELETE -> rows.add(List.of(button(lang, "cancel", "cancel")));
             default -> rows.add(List.of(button(lang, "back", "back:" + previous(flow)), button(lang, "cancel", "cancel")));
         }
+        rows.add(List.of(new Choice(i18n.msg(lang, "bot.button.main_menu"), "menu")));
         return rows;
     }
 

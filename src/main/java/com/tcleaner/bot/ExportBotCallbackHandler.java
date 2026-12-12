@@ -10,6 +10,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.stereotype.Component;
 import org.telegram.telegrambots.meta.api.objects.CallbackQuery;
 import org.telegram.telegrambots.meta.api.objects.message.Message;
+import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
 
 @Component
 @ConditionalOnExpression("'${telegram.bot.token:}' != ''")
@@ -145,7 +146,7 @@ public class ExportBotCallbackHandler {
         }
         if (BotKeyboards.NEW_EXPORT.equals(data)) {
             session.reset();
-            messenger.editMessage(chatId, messageId, i18n.msg(lang, "bot.prompt.target"),
+            editPanel(session, chatId, messageId, i18n.msg(lang, "bot.prompt.target"),
                     keyboards.targetKeyboard(lang, session));
             return;
         }
@@ -160,13 +161,20 @@ public class ExportBotCallbackHandler {
         String action = data.split(":", 2)[0];
         if (BotKeyboards.isRangeAction(action)) {
             if (!session.bind(action).equals(data)) {
-                messenger.send(chatId, i18n.msg(lang, "bot.error.session_expired"));
+                commandHandler.recoverPanel(chatId, session, lang);
                 return;
             }
             data = action;
         }
 
         switch (data) {
+            case BotKeyboards.CHANGE_TARGET -> {
+                if (requireState(chatId, session, lang, UserSession.State.AWAITING_DATE_CHOICE)) {
+                    session.reset();
+                    editPanel(session, chatId, messageId, i18n.msg(lang, "bot.prompt.target"),
+                            keyboards.targetKeyboard(lang, session));
+                }
+            }
             case BotKeyboards.RETRY_EXPORT -> {
                 if (requireState(chatId, session, lang, UserSession.State.AWAITING_RETRY)) {
                     commandHandler.startExport(chatId, userId, messageId, admission, session.retryPreset());
@@ -209,7 +217,7 @@ public class ExportBotCallbackHandler {
                     return;
                 }
                 session.setState(UserSession.State.AWAITING_FROM_DATE);
-                messenger.editMessage(chatId, messageId,
+                editPanel(session, chatId, messageId,
                         i18n.msg(lang, "bot.prompt.from_range_header", session.getChatDisplay())
                                 + i18n.msg(lang, "bot.prompt.from_date"),
                         keyboards.rangeKeyboard(lang, session));
@@ -220,7 +228,7 @@ public class ExportBotCallbackHandler {
                     return;
                 }
                 session.setState(UserSession.State.AWAITING_TO_DATE);
-                messenger.editMessage(chatId, messageId, commandHandler.toDatePrompt(lang, session),
+                editPanel(session, chatId, messageId, commandHandler.toDatePrompt(lang, session),
                         keyboards.rangeKeyboard(lang, session));
             }
             case ExportBot.CB_FROM_START -> {
@@ -230,7 +238,7 @@ public class ExportBotCallbackHandler {
                 }
                 session.setFromDate(null);
                 session.setState(UserSession.State.AWAITING_TO_DATE);
-                messenger.editMessage(chatId, messageId,
+                editPanel(session, chatId, messageId,
                         i18n.msg(lang, "bot.prompt.from_range_header", session.getChatDisplay())
                                 + i18n.msg(lang, "bot.prompt.from_start_line")
                                 + i18n.msg(lang, "bot.prompt.to_date"),
@@ -244,7 +252,7 @@ public class ExportBotCallbackHandler {
             }
             case ExportBot.CB_BACK_TO_MAIN -> {
                 session.reset();
-                messenger.editMessage(chatId, messageId,
+                editPanel(session, chatId, messageId,
                         i18n.msg(lang, "bot.start.help"),
                         keyboards.mainMenuKeyboard(lang));
             }
@@ -256,7 +264,7 @@ public class ExportBotCallbackHandler {
                 session.setFromDate(null);
                 session.setToDate(null);
                 session.setState(UserSession.State.AWAITING_DATE_CHOICE);
-                messenger.editMessage(chatId, messageId,
+                editPanel(session, chatId, messageId,
                         i18n.msg(lang, "bot.prompt.choose_range_short", session.getChatDisplay()),
                         keyboards.rangeKeyboard(lang, session));
             }
@@ -266,7 +274,7 @@ public class ExportBotCallbackHandler {
                 }
                 session.setToDate(null);
                 session.setState(UserSession.State.AWAITING_FROM_DATE);
-                messenger.editMessage(chatId, messageId,
+                editPanel(session, chatId, messageId,
                         i18n.msg(lang, "bot.prompt.from_range_header", session.getChatDisplay())
                                 + i18n.msg(lang, "bot.prompt.from_date"),
                         keyboards.rangeKeyboard(lang, session));
@@ -297,6 +305,12 @@ public class ExportBotCallbackHandler {
         }
     }
 
+    private void editPanel(UserSession session, long chatId, int messageId, String text,
+                           InlineKeyboardMarkup keyboard) {
+        session.rememberPanel(messageId);
+        session.rememberPanel(messenger.editMessage(chatId, messageId, text, keyboard));
+    }
+
     private boolean requireState(long chatId, UserSession session, BotLanguage lang,
                                  UserSession.State... expected) {
         for (UserSession.State state : expected) {
@@ -304,7 +318,7 @@ public class ExportBotCallbackHandler {
                 return true;
             }
         }
-        messenger.send(chatId, i18n.msg(lang, "bot.error.session_expired"));
+        commandHandler.recoverPanel(chatId, session, lang);
         return false;
     }
 
@@ -352,9 +366,9 @@ public class ExportBotCallbackHandler {
         if (chatId == userId) {
             messenger.setChatCommands(chatId, i18n.commands(picked));
         }
-        messenger.editMessage(chatId, messageId,
+        getSession(userId).rememberPanel(messenger.editMessage(chatId, messageId,
                 i18n.msg(picked, "bot.start.help"),
-                keyboards.mainMenuKeyboard(picked));
+                keyboards.mainMenuKeyboard(picked)));
     }
 
     private void handleSubConfirmCallback(long chatId, long userId, int messageId, String idStr) {

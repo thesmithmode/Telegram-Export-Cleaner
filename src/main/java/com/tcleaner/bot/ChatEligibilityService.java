@@ -2,7 +2,6 @@ package com.tcleaner.bot;
 
 import org.springframework.stereotype.Service;
 
-import java.util.Locale;
 import java.util.regex.Pattern;
 
 /**
@@ -15,12 +14,11 @@ import java.util.regex.Pattern;
 public class ChatEligibilityService {
 
     private static final Pattern NUMERIC_CHAT_ID = Pattern.compile("^-?\\d+$");
-    private static final Pattern PRIVATE_INVITE_LINK = Pattern.compile(
-            "^https?://t\\.me/(?:\\+|joinchat/).+", Pattern.CASE_INSENSITIVE);
-    private static final Pattern INTERNAL_PRIVATE_LINK = Pattern.compile(
-            "^https?://t\\.me/c/\\d+(?:/\\d+)?(?:\\?.*)?$", Pattern.CASE_INSENSITIVE);
-    private static final Pattern PERSONAL_DEEP_LINK = Pattern.compile(
-            "^tg://(?:user|resolve)\\?.*", Pattern.CASE_INSENSITIVE);
+    // A copied private link can include a topic, a post, a query string or a
+    // surrounding caption. Never resolve any of these paths as public handles.
+    private static final Pattern PRIVATE_LINK = Pattern.compile(
+            "(?<![a-z0-9_./-])(?:(?:https?://)?(?:t[.]me|telegram[.]me)/(?:c/|joinchat/|[+]|%2b)"
+                    + "|tg://(?:user|resolve|join|privatepost)(?:[?/#]|$))", Pattern.CASE_INSENSITIVE);
 
     public ChatEligibility check(String rawInput) {
         String input = rawInput == null ? "" : rawInput.strip();
@@ -44,12 +42,7 @@ public class ChatEligibilityService {
     }
 
     private boolean isKnownPrivateOrPersonalTarget(String input) {
-        String normalized = input.toLowerCase(Locale.ROOT);
-        return NUMERIC_CHAT_ID.matcher(input).matches()
-                || PRIVATE_INVITE_LINK.matcher(input).matches()
-                || INTERNAL_PRIVATE_LINK.matcher(input).matches()
-                || PERSONAL_DEEP_LINK.matcher(input).matches()
-                || normalized.startsWith("tg://privatepost");
+        return NUMERIC_CHAT_ID.matcher(input).matches() || PRIVATE_LINK.matcher(input).find();
     }
 
     /** Never echo raw pasted notes or query strings from a shared legacy chat row. */

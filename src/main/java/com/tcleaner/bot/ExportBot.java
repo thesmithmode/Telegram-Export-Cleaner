@@ -510,14 +510,23 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
                 return;
             }
             publishBotUserSeen(callback.getFrom());
+            String action = callback.getData();
+            long owner = callback.getFrom().getId();
+            if (action != null && action.startsWith(CB_LANG_PREFIX)) {
+                callbackHandler.handleCallbackSafe(callback, admission);
+                return;
+            }
+            if (commandHandler.needsLanguage(owner)) {
+                messenger.answerCallback(callback.getId());
+                commandHandler.askLanguage(owner);
+                return;
+            }
             if (subscriptionCommands != null && subscriptionCommands.handleCallback(callback)) {
                 if (BotSubscriptionCommands.OPEN.equals(callback.getData())) {
                     leaveInputDialogs(callback.getFrom().getId());
                 }
                 return;
             }
-            String action = callback.getData();
-            long owner = callback.getFrom().getId();
             if (aiFlow != null && aiFlow.callback(callback, (Message) callback.getMessage(), admission)) {
                 if ("ai:keys".equals(action) || "ai:add".equals(action)
                         || action.startsWith("ai:offer:") || action.startsWith("ai:export:")) {
@@ -559,6 +568,14 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
                 }
                 message.setText(command.group(1) + input.substring(command.end()));
             }
+        }
+        if (commandHandler.needsLanguage(message.getFrom().getId())) {
+            // A pasted credential still needs protection on the very first update.
+            if (com.tcleaner.ai.AiProviders.recognizableKey(message.getText())) {
+                messenger.deleteSensitiveMessage(message.getChatId(), message.getMessageId());
+            }
+            commandHandler.askLanguage(message.getChatId());
+            return;
         }
         if (aiFlow != null && aiFlow.message(message, admission)) {
             return;
