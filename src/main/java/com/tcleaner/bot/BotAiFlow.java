@@ -2005,7 +2005,12 @@ public class BotAiFlow {
             from = end;
             flow.unsent = from == answer.length() ? null : answer.substring(from);
             if (deliveryId != null && !vault.advanceDelivery(owner, deliveryId, flow.unsent)) {
-                return;
+                // Stop for a superseding answer. Expiry alone must not truncate
+                // an in-flight send or cause an expired snapshot to be renewed.
+                if (vault.pendingDelivery(owner, flow.exportId).isPresent()) {
+                    return;
+                }
+                deliveryId = null;
             }
         }
         synchronized (job) {
