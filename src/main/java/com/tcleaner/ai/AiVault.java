@@ -477,6 +477,7 @@ public class AiVault {
                         retryable = excluded.retryable, expires_at = excluded.expires_at, model_id = excluded.model_id,
                         input_budget = excluded.input_budget, output_tokens = excluded.output_tokens,
                         disable_thinking = excluded.disable_thinking, unsent = excluded.unsent
+                    WHERE ai_recap_recovery.unsent IS NULL OR excluded.unsent IS NOT NULL
                     """, id, credential.provider(), credential.revision(), encrypted,
                     retryable ? 1 : 0, model.id(), model.inputBudget(), model.outputTokens(),
                     model.disableThinking() ? 1 : 0, answer == null ? null : seal(answer, "delivery:" + owner + ":" + id),
