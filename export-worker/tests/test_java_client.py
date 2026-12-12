@@ -1873,6 +1873,28 @@ class TestSendFileToUser:
 
 @pytest.mark.asyncio
 class TestNotifyUserFailure:
+    async def test_only_confirmed_manual_failure_replaces_progress_card(self):
+        import json
+        client, patcher = _make_client()
+        try:
+            task = "export_1234567890abcdef"
+            client.bot_rate_redis = AsyncMock()
+            client._post = AsyncMock(side_effect=[
+                MagicMock(status_code=200, json=lambda: {"ok": False}),
+                MagicMock(status_code=200, json=lambda: {"ok": True, "result": {"message_id": 78}}),
+                MagicMock(status_code=200, json=lambda: {"ok": True, "result": {"message_id": 79}}),
+            ])
+            assert not await client.notify_user_failure(42, task, "failed")
+            assert await client.notify_user_failure(42, "sub_1234567890abcdef", "failed")
+            client.bot_rate_redis.set.assert_not_awaited()
+            assert await client.notify_user_failure(42, task, "failed", language="en")
+            data = client._post.call_args.kwargs["data"]
+            button = json.loads(data["reply_markup"])["inline_keyboard"][0][0]
+            assert button == {"text": "Choose period", "callback_data": "range_again:" + task}
+            client.bot_rate_redis.set.assert_awaited_once_with("failure_notice:" + task, "42", ex=86400)
+        finally:
+            patcher.stop()
+
     async def test_sends_localized_failure_and_task_id_without_raw_error(self):
         client, p = _make_client()
         try:

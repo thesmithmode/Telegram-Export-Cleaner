@@ -14,13 +14,27 @@ public class DashboardUserDetails extends User {
 
     private final DashboardRole dashboardRole;
     private final Long botUserId;
+    // The verified Telegram identity is separate from the optional reporting
+    // scope (botUserId). An administrator has no per-user reporting scope.
+    private final Long verifiedTelegramId;
 
     public DashboardUserDetails(String username, String password,
                                 Collection<? extends GrantedAuthority> authorities,
                                 DashboardRole dashboardRole, Long botUserId) {
+        this(username, password, authorities, dashboardRole, botUserId, null);
+    }
+
+    public DashboardUserDetails(String username, String password,
+                                Collection<? extends GrantedAuthority> authorities,
+                                DashboardRole dashboardRole, Long botUserId, Long verifiedTelegramId) {
         super(username, password, authorities);
         this.dashboardRole = dashboardRole;
         this.botUserId = botUserId;
+        this.verifiedTelegramId = verifiedTelegramId;
+    }
+
+    public boolean verifiedFor(long owner) {
+        return owner > 0 && Long.valueOf(owner).equals(verifiedTelegramId);
     }
 
     public DashboardRole getDashboardRole() {

@@ -38,58 +38,58 @@ public class DashboardExceptionHandler {
 
     @ExceptionHandler(AccessDeniedException.class)
     public ResponseEntity<Map<String, String>> handleAccessDenied(AccessDeniedException ex) {
-        log.warn("Dashboard access denied: {}", ex.getMessage());
-        return ResponseEntity.status(HttpStatus.FORBIDDEN).body(error(ex.getMessage(), "forbidden"));
+        log.warn("Dashboard access denied: {}", ex.getClass().getSimpleName());
+        return ResponseEntity.status(HttpStatus.FORBIDDEN).body(error("Доступ запрещён", "forbidden"));
     }
 
     @ExceptionHandler(EmptyResultDataAccessException.class)
     public ResponseEntity<Map<String, String>> handleNotFound(EmptyResultDataAccessException ex) {
-        log.info("Dashboard entity not found: {}", ex.getMessage());
+        log.info("Dashboard entity not found: {}", ex.getClass().getSimpleName());
         return ResponseEntity.status(HttpStatus.NOT_FOUND).body(error("Запись не найдена", "not_found"));
     }
 
     @ExceptionHandler({DateTimeParseException.class, MethodArgumentTypeMismatchException.class})
     public ResponseEntity<Map<String, String>> handleBadParam(Exception ex) {
-        log.warn("Dashboard bad param: {}", ex.getMessage());
+        log.warn("Dashboard bad param: {}", ex.getClass().getSimpleName());
         return ResponseEntity.badRequest().body(error(
                 "Невалидный параметр запроса (ожидался YYYY-MM-DD или число)", "bad_request"));
     }
 
     @ExceptionHandler(ObjectOptimisticLockingFailureException.class)
     public ResponseEntity<Map<String, String>> handleOptimisticLock(ObjectOptimisticLockingFailureException ex) {
-        log.warn("Optimistic lock conflict: {}", ex.getMessage());
+        log.warn("Optimistic lock conflict: {}", ex.getClass().getSimpleName());
         return ResponseEntity.status(HttpStatus.CONFLICT)
                 .body(error("Запись была изменена другим процессом. Попробуйте снова.", "conflict"));
     }
 
     @ExceptionHandler(DataIntegrityViolationException.class)
     public ResponseEntity<Map<String, String>> handleDataIntegrity(DataIntegrityViolationException ex) {
-        log.warn("Data integrity violation: {}", ex.getMessage());
+        log.warn("Data integrity violation: {}", ex.getClass().getSimpleName());
         return ResponseEntity.status(HttpStatus.CONFLICT)
                 .body(error("Конфликт данных: запись уже существует.", "conflict"));
     }
 
     @ExceptionHandler(IllegalArgumentException.class)
     public ResponseEntity<Map<String, String>> handleIllegalArg(IllegalArgumentException ex) {
-        log.warn("Dashboard validation error: {}", ex.getMessage());
-        return ResponseEntity.badRequest().body(error(ex.getMessage(), "bad_request"));
+        log.warn("Dashboard validation error: {}", ex.getClass().getSimpleName());
+        return ResponseEntity.badRequest().body(error("Невалидный запрос", "bad_request"));
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)
     public ResponseEntity<Map<String, String>> handleBodyValidation(MethodArgumentNotValidException ex) {
-        log.warn("Dashboard body validation failed: {}", ex.getMessage());
+        log.warn("Dashboard body validation failed: {}", ex.getClass().getSimpleName());
         return ResponseEntity.badRequest().body(error("Невалидные поля запроса", "validation_failed"));
     }
 
     @ExceptionHandler(ResponseStatusException.class)
     public ResponseEntity<Map<String, String>> handleResponseStatus(ResponseStatusException ex) {
-        log.warn("Dashboard response-status: {} {}", ex.getStatusCode(), ex.getReason());
-        return ResponseEntity.status(ex.getStatusCode()).body(error(ex.getReason(), "error"));
+        log.warn("Dashboard response-status: {}", ex.getStatusCode());
+        return ResponseEntity.status(ex.getStatusCode()).body(error("Запрос отклонён", "error"));
     }
 
     @ExceptionHandler(Exception.class)
     public ResponseEntity<Map<String, String>> handleGeneric(Exception ex) {
-        log.error("Dashboard internal error: {}", ex.getMessage(), ex);
+        log.error("Dashboard internal error: {}", ex.getClass().getSimpleName());
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                 .body(error("Внутренняя ошибка сервера", "internal_error"));
     }
@@ -97,7 +97,7 @@ public class DashboardExceptionHandler {
     private Map<String, String> error(String message, String code) {
         Map<String, String> body = new LinkedHashMap<>();
         body.put("error", code);
-        body.put("message", message != null ? message : "Unknown");
+        body.put("message", message);
         return body;
     }
 }

@@ -1,0 +1,185 @@
+package com.tcleaner.dashboard.web;
+
+import com.tcleaner.ai.AiVault;
+import com.tcleaner.core.TelegramExporter;
+import com.tcleaner.dashboard.DashboardTestUsers;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.nio.file.Path;
+import java.util.Base64;
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+
+@SpringBootTest
+@AutoConfigureMockMvc
+@Transactional
+class StarsAdminControllerTest {
+    private static final String API = "/dashboard/api/stars";
+    private static final String ACTIVE = "a".repeat(32);
+    private static final String EXPIRED = "b".repeat(32);
+    private static final String REFUND = "c".repeat(32);
+    @Autowired MockMvc mvc;
+    @Autowired JdbcTemplate db;
+    @Autowired StarsAdminController controller;
+    @MockitoBean TelegramExporter exporter;
+
+    @BeforeEach
+    void seed() {
+        db.update("DELETE FROM recap_orders");
+        db.update("DELETE FROM recap_free_day");
+        db.update("UPDATE recap_sales SET paused=0");
+        db.update("""
+                INSERT INTO recap_orders(id,admin_ref,owner,price,quota,max_bytes,created,remaining,
+                    checkout,charge,refunded,expires,paid_day,paid_today) VALUES
+                ('invoice-alpha',?,42,50,6,1024,1,1,'check-alpha','charge-alpha',0,unixepoch()+500,unixepoch()/86400,5),
+                ('invoice-beta',?,51,30,4,1024,1,3,'check-beta','charge-beta',0,unixepoch()-1,unixepoch()/86400-1,1),
+                ('invoice-gamma',?,61,20,6,1024,1,4,'check-gamma','charge-gamma',1,unixepoch()+200,unixepoch()/86400,2),
+                ('invoice-pending',?,71,70,6,1024,1,6,NULL,NULL,0,NULL,0,0)
+                """, ACTIVE, EXPIRED, REFUND, "d".repeat(32));
+        db.update("INSERT INTO recap_free_day VALUES(42,unixepoch()/86400,2),(51,unixepoch()/86400-1,3)");
+    }
+
+    @Test
+    void onlyVerifiedOwnerMayReadOrMutateAndPostsNeedCsrf() throws Exception {
+        for (String endpoint : new String[]{"/dashboard/stars", API}) {
+            mvc.perform(get(endpoint)).andExpect(status().is3xxRedirection());
+            mvc.perform(get(endpoint).with(user(DashboardTestUsers.user("reader", 42))))
+                    .andExpect(status().isForbidden());
+            mvc.perform(get(endpoint).with(user(DashboardTestUsers.admin(1001L))))
+                    .andExpect(status().isForbidden());
+        }
+        mvc.perform(get("/dashboard/stars").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(view().name("dashboard/stars"));
+        for (String endpoint : new String[]{API + "/sales", API + "/" + ACTIVE + "/compensate"}) {
+            mvc.perform(post(endpoint).with(user(DashboardTestUsers.admin()))
+                    .contentType(MediaType.APPLICATION_JSON).content("{}")).andExpect(status().isForbidden());
+            mvc.perform(post(endpoint).with(csrf()).with(user(DashboardTestUsers.admin(1001L)))
+                    .contentType(MediaType.APPLICATION_JSON).content("{}")).andExpect(status().isForbidden());
+        }
+        assertThatThrownBy(() -> controller.page(null)).isInstanceOf(AccessDeniedException.class);
+        assertThatThrownBy(() -> controller.page(DashboardTestUsers.user("reader", 42)))
+                .isInstanceOf(AccessDeniedException.class);
+    }
+
+    @Test
+    void returnsSettledOrdersOnlyWithTodayInUtcAndNoReceiptIdentifiers() throws Exception {
+        var result = mvc.perform(get(API).param("size", "2").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.summary.grossStars").value(100))
+                .andExpect(jsonPath("$.summary.refundedStars").value(20))
+                .andExpect(jsonPath("$.summary.netStars").value(80))
+                .andExpect(jsonPath("$.summary.subscriptions").value(3))
+                .andExpect(jsonPath("$.summary.activeSubscriptions").value(1))
+                .andExpect(jsonPath("$.summary.refunds").value(1))
+                .andExpect(jsonPath("$.summary.paidToday").value(7))
+                .andExpect(jsonPath("$.summary.freeToday").value(2))
+                .andExpect(jsonPath("$.orders.totalPages").value(2))
+                .andExpect(jsonPath("$.orders.totalElements").value(3))
+                .andExpect(jsonPath("$.orders.content.length()").value(2))
+                .andExpect(jsonPath("$.orders.content[0].owner").value(42))
+                .andExpect(jsonPath("$.orders.content[0].status").value("ACTIVE"))
+                .andExpect(jsonPath("$.orders.content[0].id").value(ACTIVE))
+                .andExpect(jsonPath("$.orders.content[1].status").value("REFUNDED"))
+                .andReturn();
+        assertThat(result.getResponse().getContentAsString())
+                .doesNotContain("invoice", "charge", "check-", "routes", "payload", "RECAP_STARS_CONFIG");
+        mvc.perform(get(API).param("page", "1").param("size", "2").with(user(DashboardTestUsers.admin())))
+                .andExpect(jsonPath("$.orders.content.length()").value(1))
+                .andExpect(jsonPath("$.orders.content[0].status").value("EXPIRED"));
+        for (String query : new String[]{"?page=-1", "?size=0", "?size=101"}) {
+            mvc.perform(get(API + query).with(user(DashboardTestUsers.admin()))).andExpect(status().isBadRequest());
+        }
+    }
+
+    @Test
+    void pauseAndResumeOnlyChangeNewSales() throws Exception {
+        for (boolean pause : new boolean[]{true, true, false}) {
+            mvc.perform(post(API + "/sales").with(csrf()).with(user(DashboardTestUsers.admin()))
+                    .contentType(MediaType.APPLICATION_JSON).content("{\"paused\":" + pause + "}"))
+                    .andExpect(status().isNoContent());
+            mvc.perform(get(API).with(user(DashboardTestUsers.admin())))
+                    .andExpect(jsonPath("$.summary.salesPaused").value(pause))
+                    .andExpect(jsonPath("$.orders.content[0].remaining").value(1));
+        }
+        for (String invalid : new String[]{"{", "{}", "{\"paused\":\"true\"}", "{\"paused\":true,\"price\":0}"}) {
+            mvc.perform(post(API + "/sales").with(csrf()).with(user(DashboardTestUsers.admin()))
+                    .contentType(MediaType.APPLICATION_JSON).content(invalid)).andExpect(status().isBadRequest());
+        }
+    }
+
+    @Test
+    void compensationCannotReplayAfterSpendingAndIsCappedForEachPurchasedTerm() throws Exception {
+        for (String id : new String[]{EXPIRED, REFUND, "d".repeat(32), "e".repeat(32)}) {
+            compensate(id, id.equals(EXPIRED) ? 3 : id.equals(REFUND) ? 4 : 6, 0, 409);
+        }
+        compensate("invoice-alpha", 1, 0, 400);
+        compensate(ACTIVE, -1, 0, 400);
+        compensate(ACTIVE, 1, -1, 400);
+        compensate(ACTIVE, 2, 0, 409);
+        db.update("UPDATE recap_orders SET remaining=quota WHERE admin_ref=?", ACTIVE);
+        compensate(ACTIVE, 6, 0, 409);
+        db.update("UPDATE recap_orders SET remaining=1 WHERE admin_ref=?", ACTIVE);
+        for (int version = 0; version < 5; version++) {
+            compensate(ACTIVE, 1, version, 204);
+            compensate(ACTIVE, 1, version, 409);
+            assertThat(db.queryForObject("SELECT remaining FROM recap_orders WHERE admin_ref=?", Integer.class, ACTIVE))
+                    .isEqualTo(2);
+            db.update("UPDATE recap_orders SET remaining=remaining-1 WHERE admin_ref=?", ACTIVE);
+            compensate(ACTIVE, 1, version, 409);
+        }
+        compensate(ACTIVE, 1, 5, 409);
+        mvc.perform(get(API).with(user(DashboardTestUsers.admin())))
+                .andExpect(jsonPath("$.orders.content[0].version").value(5))
+                .andExpect(jsonPath("$.orders.content[0].compensations").value(5))
+                .andExpect(jsonPath("$.summary.paidToday").value(7));
+    }
+
+    private void compensate(String id, int remaining, int version, int expected) throws Exception {
+        mvc.perform(post(API + "/" + id + "/compensate").with(user(DashboardTestUsers.admin())).with(csrf())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"remaining\":" + remaining + ",\"version\":" + version + "}"))
+                .andExpect(status().is(expected));
+    }
+
+    @Test
+    void upgradesPriorPurchaseWithoutLosingAccessOrExposingItsPayload(@TempDir Path temp) {
+        var source = new DriverManagerDataSource("jdbc:sqlite:" + temp.resolve("prior.db"));
+        var prior = new JdbcTemplate(source);
+        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/recap-passes.sql")).execute(source);
+        prior.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires)
+                VALUES ('invoice-existing',42,50,5,1024,1,2,'payment',unixepoch()+3600)
+                """);
+        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/recap-admin.sql")).execute(source);
+        var vault = new AiVault(prior, Base64.getEncoder().encodeToString(new byte[32]), "");
+        var admin = new StarsAdminController(prior, vault, "configured");
+        var page = admin.overview(DashboardTestUsers.admin(), 0, 20);
+        assertThat(page.summary().enabled()).isTrue();
+        assertThat(page.summary().salesPaused()).isFalse();
+        var entry = page.orders().content().getFirst();
+        assertThat(entry.id()).matches("[0-9a-f]{32}");
+        assertThat(entry.remaining()).isEqualTo(2);
+        assertThat(admin.compensate(DashboardTestUsers.admin(), entry.id(), Map.of("remaining", 2))
+                .getStatusCode().value()).isEqualTo(400);
+    }
+}

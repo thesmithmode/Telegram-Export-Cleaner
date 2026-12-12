@@ -63,12 +63,22 @@ class DashboardSecurityIntegrationTest {
     }
 
     @Test
-    @DisplayName("ADMIN может открыть /dashboard/api/stats/users → не 403")
-    @WithMockUser(username = "admin", roles = {"ADMIN"})
+    @DisplayName("Проверенный владелец видит /dashboard/api/stats/users")
     void adminCanAccessUsersEndpoint() throws Exception {
-        int status = mockMvc.perform(get("/dashboard/api/stats/users"))
-                .andReturn().getResponse().getStatus();
-        org.assertj.core.api.Assertions.assertThat(status).isNotEqualTo(403);
+        mockMvc.perform(get("/dashboard/api/stats/users").with(
+                org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors
+                        .user(DashboardTestUsers.admin()))).andExpect(status().isOk());
+    }
+
+    @Test
+    void previousOwnerLosesAccessEvenIfHisSessionStillHasAdminRole() throws Exception {
+        var old = DashboardTestUsers.admin(1001L);
+        mockMvc.perform(get("/dashboard/api/stats/users").with(
+                org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user(old)))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(get("/dashboard/login").with(
+                org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user(old)))
+                .andExpect(status().isOk());
     }
 
     // ─── API chain: прежнее поведение не сломано ─────────────────────────────

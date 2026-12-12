@@ -32,7 +32,7 @@ class DashboardExceptionHandlerTest {
 
         assertThat(resp.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
         assertThat(resp.getBody()).containsEntry("error", "forbidden");
-        assertThat(resp.getBody()).containsEntry("message", "denied");
+        assertThat(resp.getBody()).containsEntry("message", "Доступ запрещён");
     }
 
     @Test
@@ -96,7 +96,7 @@ class DashboardExceptionHandlerTest {
 
         assertThat(resp.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
         assertThat(resp.getBody()).containsEntry("error", "bad_request");
-        assertThat(resp.getBody()).containsEntry("message", "invalid period");
+        assertThat(resp.getBody()).containsEntry("message", "Невалидный запрос");
     }
 
     @Test
@@ -112,25 +112,25 @@ class DashboardExceptionHandlerTest {
     }
 
     @Test
-    @DisplayName("ResponseStatusException → пробрасывает status и reason")
+    @DisplayName("ResponseStatusException → сохраняет status и скрывает reason")
     void handleResponseStatus() {
         ResponseStatusException ex = new ResponseStatusException(HttpStatus.PAYMENT_REQUIRED, "pay up");
 
         ResponseEntity<Map<String, String>> resp = handler.handleResponseStatus(ex);
 
         assertThat(resp.getStatusCode()).isEqualTo(HttpStatus.PAYMENT_REQUIRED);
-        assertThat(resp.getBody()).containsEntry("message", "pay up");
+        assertThat(resp.getBody()).containsEntry("message", "Запрос отклонён");
     }
 
     @Test
-    @DisplayName("ResponseStatusException с null reason → message = 'Unknown'")
+    @DisplayName("ResponseStatusException с null reason → безопасное сообщение")
     void handleResponseStatusWithNullReason() {
         ResponseStatusException ex = new ResponseStatusException(HttpStatus.BAD_GATEWAY);
 
         ResponseEntity<Map<String, String>> resp = handler.handleResponseStatus(ex);
 
         assertThat(resp.getStatusCode()).isEqualTo(HttpStatus.BAD_GATEWAY);
-        assertThat(resp.getBody()).containsEntry("message", "Unknown");
+        assertThat(resp.getBody()).containsEntry("message", "Запрос отклонён");
     }
 
     @Test

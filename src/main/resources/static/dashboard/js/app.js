@@ -106,7 +106,9 @@
         const buttons = document.querySelectorAll("[data-period]");
         const current = readPeriodFromUrl();
         buttons.forEach(btn => {
-            if (btn.dataset.period === current.period) btn.classList.add("is-active");
+            const selected = btn.dataset.period === current.period;
+            if (selected) btn.classList.add("is-active");
+            btn.setAttribute("aria-pressed", String(selected));
             btn.addEventListener("click", () => {
                 const qs = new URLSearchParams(window.location.search);
                 qs.set("period", btn.dataset.period);
@@ -499,4 +501,13 @@
     });
 
     onReady(initPeriodFilter);
+    onReady(() => {
+        const path = window.location.pathname;
+        const current = path.startsWith("/dashboard/user/") ? "/dashboard/users" : path;
+        for (const link of document.querySelectorAll(".dashboard-nav a")) {
+            if (link.pathname !== current) continue;
+            link.setAttribute("aria-current", "page");
+            link.scrollIntoView({block: "nearest", inline: "nearest"});
+        }
+    });
 })();

@@ -69,7 +69,7 @@ public class TelegramAuthService {
         try {
             return TelegramMiniAppLoginData.parse(initData);
         } catch (IllegalArgumentException e) {
-            log.warn("Telegram Mini App login: ошибка парсинга initData ip={}: {}", ip, e.getMessage());
+            log.warn("Telegram Mini App login: ошибка парсинга initData ip={}", ip);
             return null;
         }
     }
@@ -79,8 +79,7 @@ public class TelegramAuthService {
             verifier.verify(data);
             return true;
         } catch (TelegramAuthenticationException e) {
-            log.warn("Telegram Mini App login rejected: id={} ip={} reason={}",
-                    data.id(), ip, e.getMessage());
+            log.warn("Telegram Mini App login rejected: id={} ip={}", data.id(), ip);
             return false;
         }
     }
@@ -97,7 +96,7 @@ public class TelegramAuthService {
             }
             return null;
         } catch (Exception e) {
-            log.error("Redis nonce check failed ip={}: {}", ip, e.getMessage(), e);
+            log.error("Redis nonce check failed ip={}", ip);
             return "infra";
         }
     }

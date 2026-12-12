@@ -24,6 +24,9 @@ public class DashboardPageController {
     @Value("${telegram.bot.username:}")
     private String botUsername;
 
+    @Value("${dashboard.auth.admin.telegram-id}")
+    private long owner;
+
     private final BotUserAccessPolicy accessPolicy;
 
     public DashboardPageController(BotUserAccessPolicy accessPolicy) {
@@ -40,7 +43,7 @@ public class DashboardPageController {
 
     @GetMapping("/login")
     public String login(@AuthenticationPrincipal DashboardUserDetails principal, Model model) {
-        if (principal != null && principal.getDashboardRole() == DashboardRole.ADMIN) {
+        if (principal != null && principal.verifiedFor(owner) && principal.getDashboardRole() == DashboardRole.ADMIN) {
             return "redirect:/dashboard/overview";
         }
         model.addAttribute("botUsername", botUsername);
