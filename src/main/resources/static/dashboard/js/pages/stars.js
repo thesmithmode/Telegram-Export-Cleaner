@@ -80,6 +80,7 @@
             });
             action.append(button);
         } else {
+            action.className = "stars-no-action";
             action.textContent = "—";
         }
         return row;
@@ -110,7 +111,8 @@
         if (value) {
             get("toggle").disabled = true;
             get("ledger").inert = true;
-            notice(labels.loading);
+            if (get("summary").hidden) notice("");
+            else notice(labels.loading);
         }
     }
 

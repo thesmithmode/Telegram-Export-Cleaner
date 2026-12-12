@@ -120,6 +120,7 @@ class BotAiFlowTest {
         org.springframework.test.util.ReflectionTestUtils.setField(flow, "stars", stars);
         callback(OWNER, "ai:pass");
         when(passes.enabled()).thenReturn(true);
+        when(passes.salesOpen()).thenReturn(true);
         when(passes.routes()).thenReturn("free → openai");
         callback(OWNER, "ai:pass", 517);
         String buy = lastEditedButton(517, "ai:buy:");
@@ -168,6 +169,315 @@ class BotAiFlowTest {
         var stale = lastButton("ai:summary:");
         when(passes.access(OWNER)).thenReturn(Optional.empty());
         callback(OWNER, stale);
+        verify(passes).generate(eq(OWNER), eq("paid"), anyString(), eq(EXPORT), any());
+    }
+
+    private RecapPasses paidAccess() {
+        var passes = mock(RecapPasses.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "passes", passes);
+        when(passes.enabled()).thenReturn(true);
+        when(passes.salesOpen()).thenReturn(true);
+        when(passes.routes()).thenReturn("free → openai");
+        when(passes.disclosure("daily")).thenReturn("free");
+        when(passes.access(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("paid", 2000000000, 2, 1024)));
+        return passes;
+    }
+
+    private String managedRecovery(String tail) {
+        return vault.rememberRecap(OWNER, register(EXPORT), new AiVault.Credential("managed", "paid", true),
+                "Original question", true, new AiProviders.Model("managed", 1024, null, null), tail);
+    }
+
+    private List<String> currentActions() {
+        return lastMarkup().getKeyboard().stream().flatMap(List::stream)
+                .map(button -> button.getCallbackData()).toList();
+    }
+
+    @Test
+    void disablingSalesOrChangingTheRouteInvalidatesAnOutstandingOffer() {
+        var stars = mock(BotStars.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "stars", stars);
+        callback(OWNER, "ai:pass");
+        var passes = paidAccess();
+        callback(OWNER, "ai:pass");
+        String buy = lastButton("ai:buy:");
+        when(passes.routes()).thenReturn("updated");
+        callback(OWNER, buy);
+        String refreshed = lastButton("ai:buy:");
+        assertThat(refreshed).isNotEqualTo(buy);
+        when(passes.salesOpen()).thenReturn(false);
+        callback(OWNER, refreshed);
+        assertThat(currentActions()).noneMatch(a -> a.startsWith("ai:buy:"));
+        verify(stars, never()).invoice(anyLong());
+    }
+
+    @Test
+    void exhaustedSubscriptionRequiresExplicitChoiceBeforeUsingPersonalKey() throws Exception {
+        var passes = paidAccess();
+        when(passes.access(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("paid", 2000000000, 0, 1024)));
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn("Personal answer");
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        assertThat(currentActions()).doesNotContain("ai:pass").noneMatch(a -> a.startsWith("ai:summary:"));
+        callback(OWNER, lastButton("ai:pickrecap:"));
+        callback(OWNER, lastButton("ai:pickprofile:"));
+        callback(OWNER, lastButton("ai:summary:"));
+        awaitAnalysisWorkers();
+        verify(messenger).sendSensitive(OWNER, "Personal answer", null);
+        verify(passes, never()).generate(anyLong(), anyString(), anyString(), anyString(), any());
+    }
+
+    @Test
+    void freeAllowanceDoesNotOverrideAnExistingPersonalProfile() throws Exception {
+        var passes = paidAccess();
+        when(passes.access(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("daily", 0, 3, 1024)));
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn("Personal answer");
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:summary:"));
+        awaitAnalysisWorkers();
+        verify(messenger).sendSensitive(OWNER, "Personal answer", null);
+        verify(passes, never()).generateFree(anyLong(), anyString(), anyString(), any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"paid", "daily", "renewed"})
+    void changedOrExhaustedSubscriptionCannotSpendOnOldConsent(String id) throws Exception {
+        var passes = paidAccess();
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        String summary = lastButton("ai:summary:");
+        when(passes.access(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass(id,
+                id.equals("daily") ? 0 : 2000000000, id.equals("paid") ? 0 : 3, 1024)));
+        callback(OWNER, summary);
+        awaitAnalysisWorkers();
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("action expired"), isNull());
+        verify(passes, never()).generate(anyLong(), anyString(), anyString(), anyString(), any());
+        verify(passes, never()).generateFree(anyLong(), anyString(), anyString(), any());
+    }
+
+    @Test
+    void quotaRaceAtReservationShowsPassOptionsWithoutRegeneration() throws Exception {
+        var passes = paidAccess();
+        when(passes.generate(eq(OWNER), eq("paid"), anyString(), eq(EXPORT), any()))
+                .thenThrow(new RecapPasses.Exhausted());
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:summary:"));
+        awaitAnalysisWorkers();
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("subscription has expired"), any());
+        assertThat(currentActions()).contains("ai:pass").anyMatch(a -> a.startsWith("ai:otherkey:"))
+                .noneMatch(a -> a.startsWith("ai:retry:") || a.startsWith("ai:recovermodel:"));
+        callback(OWNER, lastButton("ai:otherkey:"));
+        assertThat(currentActions()).contains("ai:pass", "ai:add");
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = AiProviders.Error.class,
+            names = {"AUTH", "OVERLOAD", "TIMEOUT", "NETWORK", "RESPONSE"})
+    void managedFailuresRequireNewConsentAndKeepPersonalKeyVerified(AiProviders.Error error) throws Exception {
+        var passes = paidAccess();
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var original = vault.activeProfile(OWNER);
+        when(passes.generate(eq(OWNER), eq("paid"), eq("Original question"), eq(EXPORT), any()))
+                .thenThrow(new AiProviders.Failure(error));
+        callback(OWNER, "ai:retry:" + managedRecovery(null));
+        callback(OWNER, lastButton("ai:resume:"));
+        awaitAnalysisWorkers();
+        assertThat(vault.activeProfile(OWNER)).isEqualTo(original);
+        assertThat(currentActions()).contains("ai:pass").noneMatch(a -> a.startsWith("ai:recovermodel:"));
+        when(passes.access(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("daily", 0, 1, 1024)));
+        when(passes.generateFree(eq(OWNER), eq("Original question"), eq(EXPORT), any())).thenAnswer(call -> {
+            call.<Runnable>getArgument(3).run();
+            return "Recovered on free";
+        });
+        callback(OWNER, lastButton("ai:retry:"));
+        verify(passes, never()).generateFree(anyLong(), anyString(), anyString(), any());
+        String resume = lastButton("ai:resume:");
+        callback(OWNER, resume);
+        awaitAnalysisWorkers();
+        callback(OWNER, resume);
+        awaitAnalysisWorkers();
+        verify(passes).generateFree(eq(OWNER), eq("Original question"), eq(EXPORT), any());
+        verify(messenger).sendSensitive(OWNER, "Recovered on free", null);
+    }
+
+    @Test
+    void anotherQuestionAfterExpiryOffersSetupAndReturnsToCurrentAllowance() {
+        var passes = paidAccess();
+        String another = "ai:another:" + managedRecovery(null);
+        when(passes.access(OWNER)).thenReturn(Optional.empty());
+        callback(OWNER, another);
+        assertThat(currentActions()).contains(another, "ai:pass", "ai:add");
+        when(passes.enabled()).thenReturn(false);
+        callback(OWNER, another);
+        assertThat(currentActions()).contains(another, "ai:add").doesNotContain("ai:pass");
+        when(passes.access(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("daily", 0, 1, 1024)));
+        callback(OWNER, another);
+        assertThat(currentActions()).anyMatch(a -> a.startsWith("ai:custom:"))
+                .noneMatch(a -> a.startsWith("ai:resume:"));
+        verify(passes, never()).generateFree(anyLong(), anyString(), anyString(), any());
+    }
+
+    @Test
+    void redeliveryAfterRefundKeepsEmojiIntactWithoutAnotherCharge() throws Exception {
+        var passes = paidAccess();
+        when(passes.access(OWNER)).thenReturn(Optional.empty());
+        String prefix = "x".repeat(3499);
+        String id = managedRecovery(prefix + "🚀tail");
+        callback(OWNER, "ai:redeliver:" + id);
+        awaitAnalysisWorkers();
+        verify(messenger).sendSensitive(OWNER, prefix, null);
+        verify(messenger).sendSensitive(OWNER, "🚀tail", null);
+        assertThat(vault.recovery(OWNER, id)).isEmpty();
+        verify(passes, never()).access(OWNER);
+        verify(passes, never()).generate(anyLong(), anyString(), anyString(), anyString(), any());
+    }
+
+    @Test
+    void redeliveryWithoutSavedAnswerCannotTriggerGeneration() throws Exception {
+        var passes = paidAccess();
+        String id = managedRecovery(null);
+        callback(OWNER, "ai:redeliver:" + id);
+        awaitAnalysisWorkers();
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("action expired"), isNull());
+        assertThat(vault.recovery(OWNER, id)).isPresent();
+        verify(passes, never()).generate(anyLong(), anyString(), anyString(), anyString(), any());
+    }
+
+    @Test
+    void duplicateRecoveryClicksStayBlockedUntilCancelledDeliveryIsAcknowledged() throws Exception {
+        var passes = paidAccess();
+        String id = managedRecovery("Saved answer");
+        var sending = new CountDownLatch(1);
+        var release = new java.util.concurrent.CompletableFuture<Boolean>();
+        when(messenger.sendSensitive(OWNER, "Saved answer", null)).thenAnswer(call -> {
+            sending.countDown();
+            return release.join();
+        });
+        try {
+            callback(OWNER, "ai:redeliver:" + id);
+            assertThat(sending.await(3, TimeUnit.SECONDS)).isTrue();
+            callback(OWNER, "ai:retry:" + id);
+            assertThat(flow.stopAnalysis(OWNER)).isNotNull();
+            assertThat(flow.stopAnalysis(OWNER)).isNull();
+            callback(OWNER, "ai:redeliver:" + id);
+            verify(messenger, org.mockito.Mockito.times(2)).sendSensitive(eq(OWNER),
+                    org.mockito.ArgumentMatchers.contains("queue is busy"), isNull());
+        } finally {
+            release.complete(true);
+        }
+        awaitAnalysisWorkers();
+        assertThat(vault.recovery(OWNER, id)).isEmpty();
+        verify(messenger).sendSensitive(OWNER, "Saved answer", null);
+        verify(passes, never()).access(OWNER);
+    }
+
+    @Test
+    void supersededRecoveryStopsAtFirstAcknowledgementAndPreservesNewAnswer() throws Exception {
+        String first = "x".repeat(3500);
+        String id = managedRecovery(first + "Old tail");
+        String export = vault.recovery(OWNER, id).orElseThrow().exportId();
+        var replacement = new java.util.concurrent.atomic.AtomicReference<String>();
+        when(messenger.sendSensitive(OWNER, first, null)).thenAnswer(call -> {
+            replacement.set(vault.rememberRecap(OWNER, export, new AiVault.Credential("managed", "paid", true),
+                    "Next question", true, MODEL, "New tail"));
+            return true;
+        });
+        callback(OWNER, "ai:redeliver:" + id);
+        awaitAnalysisWorkers();
+        verify(messenger, never()).sendSensitive(OWNER, "Old tail", null);
+        assertThat(vault.unsentAnswer(OWNER, replacement.get())).contains("New tail");
+    }
+
+    @Test
+    void deadlineInDeliveryQueueOffersSameSavedAnswerWithoutRegeneration() throws Exception {
+        String id = managedRecovery("Waiting for delivery");
+        var requests = (java.util.concurrent.ThreadPoolExecutor)
+                org.springframework.test.util.ReflectionTestUtils.getField(flow, "requests");
+        var deadlines = (java.util.concurrent.ScheduledThreadPoolExecutor)
+                org.springframework.test.util.ReflectionTestUtils.getField(flow, "deadlines");
+        var occupied = new CountDownLatch(2);
+        var resume = new java.util.concurrent.CompletableFuture<Void>();
+        try {
+            for (int i = 0; i < 2; i++) {
+                requests.execute(() -> {
+                    occupied.countDown();
+                    resume.join();
+                });
+            }
+            assertThat(occupied.await(3, TimeUnit.SECONDS)).isTrue();
+            callback(OWNER, "ai:redeliver:" + id);
+            java.util.Objects.requireNonNull(deadlines.getQueue().peek()).run();
+            verify(messenger, timeout(3000)).sendSensitive(eq(OWNER),
+                    org.mockito.ArgumentMatchers.contains("Telegram did not confirm delivery"), any());
+            assertThat(currentActions()).containsExactly("ai:redeliver:" + id);
+            assertThat(vault.unsentAnswer(OWNER, id)).contains("Waiting for delivery");
+        } finally {
+            resume.complete(null);
+        }
+        awaitAnalysisWorkers();
+        verify(messenger, never()).sendSensitive(OWNER, "Waiting for delivery", null);
+    }
+
+    @Test
+    void cancelledPaidAttemptCannotAdvanceToAnotherRoute() throws Exception {
+        var passes = paidAccess();
+        var started = new CountDownLatch(1);
+        var resume = new java.util.concurrent.CompletableFuture<Void>();
+        var nextRoute = new AtomicInteger();
+        when(passes.generate(eq(OWNER), eq("paid"), anyString(), eq(EXPORT), any())).thenAnswer(call -> {
+            Runnable check = call.getArgument(4);
+            check.run();
+            started.countDown();
+            resume.join();
+            check.run();
+            nextRoute.incrementAndGet();
+            return "Unexpected answer";
+        });
+        try {
+            callback(OWNER, "ai:export:" + register(EXPORT));
+            callback(OWNER, lastButton("ai:summary:"));
+            assertThat(started.await(3, TimeUnit.SECONDS)).isTrue();
+            assertThat(flow.stopAnalysis(OWNER)).isEqualTo(BotAiFlow.CancelNotice.STARTED);
+            var deadlines = (java.util.concurrent.ScheduledThreadPoolExecutor)
+                    org.springframework.test.util.ReflectionTestUtils.getField(flow, "deadlines");
+            java.util.Objects.requireNonNull(deadlines.getQueue().peek()).run();
+        } finally {
+            resume.complete(null);
+        }
+        awaitAnalysisWorkers();
+        assertThat(nextRoute.get()).isZero();
+        verify(messenger, never()).sendSensitive(OWNER, "Unexpected answer", null);
+    }
+
+    @Test
+    void failedStartCardEditUsesReplacementForPaidCompletion() throws Exception {
+        var passes = paidAccess();
+        when(passes.generate(eq(OWNER), eq("paid"), anyString(), eq(EXPORT), any())).thenReturn("Paid result");
+        callback(OWNER, "ai:export:" + register(EXPORT), 731);
+        String summary = lastEditedButton(731, "ai:summary:");
+        when(messenger.tryEditMessageWithOutcome(eq(OWNER), eq(731), anyString(), any()))
+                .thenReturn(BotMessenger.EditOutcome.PERMANENT_FAILURE);
+        org.mockito.Mockito.doReturn(777).when(messenger).sendAiStatusGetId(eq(OWNER), anyString(), any());
+        when(messenger.tryEditMessage(eq(OWNER), eq(777), anyString(), any())).thenReturn(true);
+        callback(OWNER, summary, 731);
+        awaitAnalysisWorkers();
+        verify(messenger, timeout(3000)).tryEditMessage(eq(OWNER), eq(777),
+                org.mockito.ArgumentMatchers.contains("Recap sent"), any());
+        verify(messenger).sendSensitive(OWNER, "Paid result", null);
+        verify(messenger, never()).tryEditMessage(eq(OWNER), eq(731), anyString(), any());
+    }
+
+    @Test
+    void persistentStatusEditFailureFallsBackToOneRecoveryCardWithoutNewCharge() throws Exception {
+        var passes = paidAccess();
+        when(passes.generate(eq(OWNER), eq("paid"), anyString(), eq(EXPORT), any())).thenReturn("Paid result");
+        callback(OWNER, "ai:export:" + register(EXPORT), 731);
+        callback(OWNER, lastEditedButton(731, "ai:summary:"), 731);
+        awaitAnalysisWorkers();
+        verify(messenger, timeout(12000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.contains("Recap sent"), any());
+        assertThat(currentActions()).anyMatch(a -> a.startsWith("ai:another:"));
+        verify(messenger).sendSensitive(OWNER, "Paid result", null);
         verify(passes).generate(eq(OWNER), eq("paid"), anyString(), eq(EXPORT), any());
     }
 

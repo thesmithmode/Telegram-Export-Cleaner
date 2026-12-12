@@ -927,7 +927,7 @@ th[data-sort-key].is-sort-asc::after  { content: "▲"; opacity: 1; }
 }
 
 /* Stars sales and pass management. */
-.stars [hidden] { display: none; }
+.stars [hidden] { display: none !important; }
 .stars { font-variant-numeric: tabular-nums; }
 .stars h2 { margin: 0; font-size: 17px; line-height: 1.35; }
 .stars .btn { min-height: 40px; white-space: normal; }
@@ -949,7 +949,21 @@ th[data-sort-key].is-sort-asc::after  { content: "▲"; opacity: 1; }
 #stars-status::before { content: ""; flex: none; width: 8px; height: 8px; background: currentColor; border-radius: 50%; }
 #stars-status[data-state="open"] { color: #17703c; }
 #stars-status[data-state="paused"] { color: #955600; }
-#stars-notice { margin: 16px 0; font-weight: 500; color: #176f40; }
+#stars-notice {
+    position: sticky;
+    top: 72px;
+    z-index: 4;
+    margin: 14px 0;
+    padding: 10px 14px;
+    background: var(--tec-surface);
+    border-inline-start: 3px solid currentColor;
+    border-radius: var(--tec-radius);
+    box-shadow: var(--tec-shadow-sm);
+    font-weight: 500;
+    color: #176f40;
+}
+@media (max-width: 1140px) { #stars-notice { top: 128px; } }
+@media (max-width: 380px) { #stars-notice { top: 164px; } }
 #stars-notice:empty { display: none; }
 #stars-notice[data-error="true"] { color: #a33636; }
 .stars[aria-busy="true"] #stars-notice { color: var(--tec-muted); }
@@ -994,7 +1008,8 @@ th[data-sort-key].is-sort-asc::after  { content: "▲"; opacity: 1; }
     #stars-table td:nth-child(n+3) { grid-column: 1 / -1; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
     #stars-table td:nth-child(n+3)::before { content: attr(data-label); margin-inline-end: auto; color: var(--tec-muted); font-size: 13px; }
     #stars-table td:last-child::before { content: none; }
-    #stars-table td:last-child:has(button) button { width: 100%; }
+    #stars-table td:last-child button { width: 100%; }
+    #stars-table td.stars-no-action { display: none; }
     #stars-table progress { margin: 0; }
     .stars-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
     .stars-card { padding: 16px; }
@@ -1006,7 +1021,7 @@ th[data-sort-key].is-sort-asc::after  { content: "▲"; opacity: 1; }
     .stars-grid { gap: 10px; grid-template-columns: minmax(0,1fr); }
     .stars-card { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 6px 14px; align-items: center; }
     .stars-card dl { grid-column: 1 / -1; }
-    .stars-value { margin: 0; justify-content: flex-end; font-size: 24px; }
+    .stars-value { margin: 0; justify-content: flex-end; font-size: 24px; min-width: 0; }
     .stars-heading { padding: 16px 16px 0; }
     .stars-help { margin-inline: 16px; }
 }

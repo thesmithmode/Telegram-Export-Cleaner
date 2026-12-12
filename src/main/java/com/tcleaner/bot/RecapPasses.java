@@ -63,7 +63,22 @@ class RecapPasses {
                 .stream().findFirst();
     }
 
+    boolean salesOpen() {
+        return enabled() && Boolean.TRUE.equals(db.queryForObject(
+                "SELECT EXISTS(SELECT 1 FROM recap_sales WHERE id=1 AND paused=0)", Boolean.class));
+    }
+
+    // Only the billing screen issues invoices. Limit Telegram sends across
+    // restarts as well as duplicate callbacks within a single polling batch.
+    Optional<String> invoiceOrder(long user) {
+        return Optional.ofNullable(order(user, 60));
+    }
+
     String order(long user) {
+        return order(user, 0);
+    }
+
+    private String order(long user, int cooldown) {
         if (!enabled() || active(user).isPresent()) throw new AiVault.Unavailable();
         String id = UUID.randomUUID().toString();
         db.update("DELETE FROM recap_orders WHERE owner=? AND checkout IS NULL AND created<unixepoch()-1800", user);
@@ -71,8 +86,19 @@ class RecapPasses {
                 INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,admin_ref)
                 SELECT ?,?,?,?,?,unixepoch(),?,lower(hex(randomblob(16)))
                 WHERE (SELECT paused FROM recap_sales WHERE id=1)=0
-                """, id, user, price, quota, kb * 1024, quota) != 1) throw new AiVault.Unavailable();
+                  AND NOT EXISTS (SELECT 1 FROM recap_orders WHERE owner=? AND created>unixepoch()-?)
+                  AND NOT EXISTS (SELECT 1 FROM recap_orders WHERE owner=? AND expires>unixepoch() AND refunded=0)
+                """, id, user, price, quota, kb * 1024, quota, user, cooldown, user) != 1) {
+            if (cooldown > 0) return null;
+            throw new AiVault.Unavailable();
+        }
         return id;
+    }
+
+    @org.springframework.scheduling.annotation.Scheduled(fixedDelay = 3_600_000, initialDelay = 3_600_000)
+    void purgeExpiredDrafts() {
+        db.update("DELETE FROM recap_orders WHERE checkout IS NULL AND created<unixepoch()-1800");
+        db.update("DELETE FROM recap_free_day WHERE day<unixepoch()/86400-1");
     }
 
     boolean approve(long user, String id, String query, String currency, int amount) {

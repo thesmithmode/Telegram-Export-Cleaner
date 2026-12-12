@@ -75,6 +75,33 @@ class RecapPassesTest {
     }
 
     @Test
+    void draftCleanupPreservesCheckoutAndTodaysAllowanceWhileSalesCanPause() {
+        assertThat(passes.salesOpen()).isTrue();
+        String id = passes.invoiceOrder(42).orElseThrow();
+        assertThat(configure(CONFIG).invoiceOrder(42)).isEmpty();
+        assertThat(passes.approve(42, id, "pay", "XTR", 25)).isTrue();
+        passes.invoiceOrder(51).orElseThrow();
+        db.update("UPDATE recap_orders SET created=created-2000");
+        db.update("INSERT INTO recap_free_day VALUES(42, unixepoch()/86400, 3),(51, unixepoch()/86400-2, 1)");
+        passes.purgeExpiredDrafts();
+        assertThat(db.queryForList("SELECT owner FROM recap_orders", Long.class)).containsExactly(42L);
+        assertThat(db.queryForList("SELECT owner FROM recap_free_day", Long.class)).containsExactly(42L);
+        db.update("UPDATE recap_sales SET paused=1");
+        assertThat(passes.salesOpen()).isFalse();
+        assertThat(passes.invoiceOrder(51)).isEmpty();
+        assertThat(configure("").salesOpen()).isFalse();
+    }
+
+    @Test
+    void publishedPlanAndTrueCostBoundary() {
+        String plan = CONFIG.replace("\"quota\":1", "\"quota\":100").replace("\"kb\":1", "\"kb\":128")
+                .replace("25,", "249,");
+        assertThat(configure(plan).enabled()).isTrue();
+        assertInvalid(plan.replace("249,", "225,"));
+        assertThat(configure(plan.replace("249,", "226,")).enabled()).isTrue();
+    }
+
+    @Test
     void salesCannotExceedSixtyPercentOfStarsRewardEvenOnEveryFallbackPlusFiveCredits() {
         String plan = CONFIG.replace("\"quota\":1", "\"quota\":75").replace("\"kb\":1", "\"kb\":128")
                 .replace("25,", "200,");

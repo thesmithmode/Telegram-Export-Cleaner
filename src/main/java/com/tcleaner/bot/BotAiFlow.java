@@ -276,7 +276,7 @@ public class BotAiFlow {
             switch (action) {
                 case "pass" -> showPass(owner, screenId);
                 case "buy" -> {
-                    if (passes.enabled() && args[2].equals(offerToken(owner)) && passes.active(owner).isEmpty()) {
+                    if (passes.salesOpen() && args[2].equals(offerToken(owner)) && passes.active(owner).isEmpty()) {
                         stars.invoice(owner);
                     } else {
                         showPass(owner, screenId);
@@ -1012,6 +1012,8 @@ public class BotAiFlow {
             var until = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
                     .withZone(java.time.ZoneOffset.UTC).format(Instant.ofEpochSecond(pass.expires()));
             text = label(owner, "pass_active", until, pass.remaining(), passes.support);
+        } else if (!passes.salesOpen()) {
+            text = label(owner, "unavailable") + "\n" + label(owner, "pass_support", passes.support, passes.terms);
         } else {
             text = label(owner, "pass_offer", passes.price, passes.quota, passes.kb, passes.routes(),
                     passes.terms, passes.support);

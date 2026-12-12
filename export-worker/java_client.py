@@ -1377,12 +1377,22 @@ class JavaBotClient:
             "CHAT_NOT_ACCESSIBLE": "forbidden",
         }.get(error_code, "failure")
         text = msg(language, key, task_id)
+        manual = bool(re.fullmatch(r"export_[0-9a-f]{16}", str(task_id)))
+        data = {"chat_id": chat_id, "text": text}
+        if manual:
+            data["reply_markup"] = json.dumps({"inline_keyboard": [[{
+                "text": msg(language, "choose_period"), "callback_data": f"range_again:{task_id}",
+            }]]})
         try:
             response = await self._post(
-                url, data={"chat_id": chat_id, "text": text}, timeout=self._tg_timeout,
-                _terminal_message=True,
+                url, data=data, timeout=self._tg_timeout, _terminal_message=True,
             )
             if self._confirmed_message_id(response) is not None:
+                if manual and self.bot_rate_redis is not None:
+                    try:
+                        await self.bot_rate_redis.set(f"failure_notice:{task_id}", str(chat_id), ex=86400)
+                    except (RedisError, OSError, TimeoutError):
+                        logger.debug("Could not reconcile export failure notice")
                 return True
             logger.warning("Failure notice not delivered (Bot API status %s)", response.status_code)
         except Exception as e:
