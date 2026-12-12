@@ -487,10 +487,9 @@ jobs:
               || echo "socket-proxy: UNREACHABLE from traefik"
 
             echo "--- traefik → java-bot network membership ---"
-            # Проверяем: оба контейнера в сети traefik-proxy?
-            docker network inspect traefik-proxy \
+            docker network inspect telegram-cleaner_dashboard-edge \
               --format '{{range .Containers}}{{.Name}} {{end}}' 2>/dev/null \
-              || echo "traefik-proxy network inspect failed"
+              || echo "dashboard-edge network inspect failed"
 
             echo "--- real Traefik HTTPS smoke test (through routing, NOT bypass) ---"
             # Значение разбирает сам Docker Compose: dotenv-кавычки снимаются,

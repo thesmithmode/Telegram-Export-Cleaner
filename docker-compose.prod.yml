@@ -254,8 +254,10 @@ services:
       # директорию готовит админ: chown 100:101 и chmod 700; файлы создаются с umask 077.
       - ${HOST_DATA_PATH:-/var/lib/telegram-cleaner}/dashboard:/data/stats
     networks:
-      - dashboard-edge
-      - internal
+      # Docker may restore java-bot first after a reboot. Keep the proxy IP free.
+      dashboard-edge:
+        ipv4_address: ${TEC_DASHBOARD_EDGE_BOT_IP:-192.168.252.3}
+      internal: {}
     restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "wget -q -T 3 -O- http://localhost:8080/api/health || exit 1"]
@@ -427,7 +429,7 @@ networks:
   # Сервисы которые должны быть доступны снаружи подключаются к этой сети.
   traefik-proxy:
     external: true
-  # Only this edge and java-bot share this subnet. Override both settings
+  # Only this edge and java-bot share this subnet. Override all three settings
   # together if the small default subnet overlaps a network on the host.
   dashboard-edge:
     name: telegram-cleaner_dashboard-edge

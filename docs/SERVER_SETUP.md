@@ -92,6 +92,20 @@ sudo install -d -m 700 -o root -g root ${HOST_DATA_PATH}/backups
 
 ## 4. Запуск
 
+В сети `telegram-cleaner_dashboard-edge` Docker может запустить Java-бота раньше
+Traefik. Оба адреса закреплены, чтобы бот не занял IP доверенного прокси.
+При смене подсети задайте в окружении Compose все три значения вместе.
+
+| Переменная | По умолчанию |
+| --- | --- |
+| `TEC_DASHBOARD_EDGE_SUBNET` | `192.168.252.0/29` |
+| `TEC_DASHBOARD_EDGE_PROXY_IP` | `192.168.252.2` |
+| `TEC_DASHBOARD_EDGE_BOT_IP` | `192.168.252.3` |
+
+Выберите два разных адреса внутри подсети, исключив шлюз, адрес сети и broadcast.
+После запуска проверьте `docker network inspect telegram-cleaner_dashboard-edge`
+и ответ HTTP 200 по HTTPS на `/dashboard/login`.
+
 ```bash
 docker compose -f docker-compose.prod.yml --env-file .env pull
 docker compose -f docker-compose.prod.yml --env-file .env up -d
