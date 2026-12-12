@@ -44,6 +44,7 @@ global.window = {Dashboard: {
     },
     async fetchPost(url, body) {
         posts.push([url, body]);
+        if (status === 0) throw new Error("lost reply");
         return {status, ok: status === 204};
     }
 }};
@@ -69,6 +70,12 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
     summary.salesPaused = true;
     await byId("stars-refresh").click();
     assert.equal(byId("stars-toggle").textContent, "resume");
+    status = 0;
+    byId("stars-toggle").click();
+    await byId("stars-confirm").click();
+    assert.deepEqual(posts[2], ["/dashboard/api/stars/sales", {paused: false}]);
+    assert.equal(byId("stars-notice").textContent, "unknown");
+    assert.equal(byId("stars-toggle").textContent, "resume");
     await byId("stars-next").click();
     assert.equal(byId("stars-empty").hidden, false);
     assert.equal(byId("stars-next").disabled, true);
@@ -80,5 +87,5 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
     summary.enabled = false;
     await byId("stars-refresh").click();
     assert.equal(byId("stars-toggle").disabled, true);
-    assert.equal(posts.length, 2);
+    assert.equal(posts.length, 3);
 })().catch(error => { console.error(error); process.exitCode = 1; });

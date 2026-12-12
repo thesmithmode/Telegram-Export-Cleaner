@@ -35,10 +35,12 @@ class BotStars {
     }
 
     void invoice(long owner) {
+        var order = passes.invoiceOrder(owner);
+        if (order.isEmpty()) return;
         String title = text(owner, "pass_title");
         var invoice = SendInvoice.builder().chatId(Long.toString(owner)).title(title)
                 .description(title + " · 30 d · " + passes.quota + " × " + passes.kb + " KB")
-                .payload(passes.order(owner)).currency("XTR").providerToken("").startParameter("recap")
+                .payload(order.get()).currency("XTR").providerToken("").startParameter("recap")
                 .price(LabeledPrice.builder().label(title).amount(passes.price).build()).build();
         try {
             client.execute(invoice);

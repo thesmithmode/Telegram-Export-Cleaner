@@ -1,5 +1,6 @@
 {
   "en": {
+    "choose_period": "Choose period",
     "complete": "✅ Export complete",
     "period": "Export for the last {0}",
     "hours24": "24 hours",
@@ -36,6 +37,7 @@
     "queued": "🕐 You are in the queue: position {0}/{1}. Please wait…"
   },
   "ru": {
+    "choose_period": "Выбрать период",
     "complete": "✅ Экспорт завершен",
     "period": "Экспорт за {0}",
     "hours24": "24 часа",
@@ -72,6 +74,7 @@
     "queued": "🕐 Вы в очереди: позиция {0}/{1}. Ожидайте..."
   },
   "de": {
+    "choose_period": "Zeitraum wählen",
     "complete": "✅ Export abgeschlossen",
     "period": "Export für die letzten {0}",
     "hours24": "24 Stunden",
@@ -108,6 +111,7 @@
     "queued": "🕐 Du bist in der Warteschlange: Platz {0}/{1}. Bitte warten…"
   },
   "es": {
+    "choose_period": "Elegir período",
     "complete": "✅ Exportación completada",
     "period": "Exportación de los últimos {0}",
     "hours24": "24 horas",
@@ -144,6 +148,7 @@
     "queued": "🕐 Estás en cola: posición {0}/{1}. Espera un momento…"
   },
   "pt-BR": {
+    "choose_period": "Escolher período",
     "complete": "✅ Exportação concluída",
     "period": "Exportação dos últimos {0}",
     "hours24": "24 horas",
@@ -180,6 +185,7 @@
     "queued": "🕐 Você está na fila: posição {0}/{1}. Aguarde…"
   },
   "tr": {
+    "choose_period": "Tarih aralığı seç",
     "complete": "✅ Dışa aktarma tamamlandı",
     "period": "Son {0} için dışa aktarma",
     "hours24": "24 saat",
@@ -216,6 +222,7 @@
     "queued": "🕐 Sıradasın: {0}/{1}. Lütfen bekle…"
   },
   "id": {
+    "choose_period": "Pilih periode",
     "complete": "✅ Ekspor selesai",
     "period": "Ekspor untuk {0} terakhir",
     "hours24": "24 jam",
@@ -252,6 +259,7 @@
     "queued": "🕐 Anda dalam antrean: posisi {0}/{1}. Harap tunggu…"
   },
   "fa": {
+    "choose_period": "انتخاب بازهٔ زمانی",
     "complete": "✅ خروجی آماده شد",
     "period": "خروجی برای {0} گذشته",
     "hours24": "۲۴ ساعت",
@@ -288,6 +296,7 @@
     "queued": "🕐 در صف هستید: جایگاه {0}/{1}. لطفاً صبر کنید…"
   },
   "ar": {
+    "choose_period": "اختيار الفترة",
     "complete": "✅ اكتمل التصدير",
     "period": "تصدير آخر {0}",
     "hours24": "24 ساعة",
@@ -324,6 +333,7 @@
     "queued": "🕐 أنت في قائمة الانتظار: الموضع {0}/{1}. يُرجى الانتظار…"
   },
   "zh": {
+    "choose_period": "选择时间范围",
     "complete": "✅ 导出完成",
     "period": "最近 {0}的导出",
     "hours24": "24 小时",
