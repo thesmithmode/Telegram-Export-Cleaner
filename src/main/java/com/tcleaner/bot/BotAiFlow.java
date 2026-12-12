@@ -274,12 +274,12 @@ public class BotAiFlow {
             // Never edit the export document that owns a recap button, or a ForceReply prompt.
             int screenId = message.hasText() && message.getMessageId() != null ? message.getMessageId() : 0;
             switch (action) {
-                case "pass" -> showPass(owner, screenId);
+                case "pass" -> showPass(owner, screenId, message.getReplyMarkup());
                 case "buy" -> {
                     if (passes.salesOpen() && args[2].equals(offerToken(owner)) && passes.active(owner).isEmpty()) {
                         stars.invoice(owner);
                     } else {
-                        showPass(owner, screenId);
+                        showPass(owner, screenId, message.getReplyMarkup());
                     }
                 }
                 case "keys" -> {
@@ -339,7 +339,7 @@ public class BotAiFlow {
                     Flow flow = flows.get(owner);
                     if (flow == null || flow.cancelled || flow.expired(now.get()) || !flow.nonce.equals(args[2])
                             || (flow.screenId > 0 && flow.screenId != screenId)) {
-                        say(owner, "expired");
+                        staleAction(owner, screenId, action, flow, message.getReplyMarkup());
                     } else {
                         String arg = args.length == 4 ? args[3] : "";
                         if (flow.step == ACTION_STAGES.get(action) && flow.exportId != null
@@ -354,6 +354,27 @@ public class BotAiFlow {
             say(owner, "unavailable");
         }
         return true;
+    }
+
+    private void staleAction(long owner, int screenId, String action, Flow flow, InlineKeyboardMarkup markup) {
+        // A delayed tap must never overwrite a newer choice or an in-flight job.
+        if (screenId <= 0 || !RECAP_SCREEN_ACTIONS.contains(action) || jobs.containsKey(owner)
+                || (flow == null ? markup == null : flow.screenId != screenId || !flow.expired(now.get()))) {
+            say(owner, "expired");
+            return;
+        }
+        var rows = new ArrayList<InlineKeyboardRow>();
+        String notice = label(owner, "expired");
+        if (flow != null && flow.exportId != null) {
+            rows.add(row(label(owner, "return_export"), "ai:export:" + flow.exportId));
+            notice = label(owner, "recap_followup");
+            clear(owner);
+        }
+        var lang = language(owner);
+        rows.add(row(i18n.msg(lang, "bot.button.new_export"), BotKeyboards.NEW_EXPORT));
+        rows.add(row(i18n.msg(lang, "bot.settings.title"), ExportBot.CB_SETTINGS_OPEN));
+        rows.add(row(i18n.msg(lang, "bot.button.main_menu"), BotKeyboards.SETTINGS_BACK));
+        screen(owner, screenId, notice, rows);
     }
 
     private static String validatedId(String id) {
@@ -999,7 +1020,7 @@ public class BotAiFlow {
         return UUID.nameUUIDFromBytes(terms.getBytes(StandardCharsets.UTF_8)).toString();
     }
 
-    private void showPass(long owner, int screenId) {
+    private void showPass(long owner, int screenId, InlineKeyboardMarkup previous) {
         if (passes == null || !passes.enabled()) {
             say(owner, "off");
             return;
@@ -1011,7 +1032,8 @@ public class BotAiFlow {
             var pass = active.get();
             var until = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
                     .withZone(java.time.ZoneOffset.UTC).format(Instant.ofEpochSecond(pass.expires()));
-            text = label(owner, "pass_active", until, pass.remaining(), passes.support);
+            text = label(owner, "pass_active", until, pass.remaining(), passes.support)
+                    + passes.queuedUntil(owner).map(end -> "\n" + label(owner, "pass_queued", end)).orElse("");
         } else if (!passes.salesOpen()) {
             text = label(owner, "unavailable") + "\n" + label(owner, "pass_support", passes.support, passes.terms);
         } else {
@@ -1019,8 +1041,29 @@ public class BotAiFlow {
                     passes.terms, passes.support);
             rows.add(row(label(owner, "pass_accept", passes.price), "ai:buy:" + offerToken(owner)));
         }
+        // The invoice may outlive the session. Rebuild only navigation whose handlers check ownership.
+        if (previous != null && previous.getKeyboard() != null) {
+            var actions = previous.getKeyboard().stream().flatMap(List::stream)
+                    .map(InlineKeyboardButton::getCallbackData).filter(java.util.Objects::nonNull).toList();
+            // If an answer already exists, keep redelivery prominent and
+            // never turn a delivery problem into a second generation.
+            if (!restoreAction(owner, rows, actions, "redeliver", "redeliver")) {
+                restoreAction(owner, rows, actions, "retry", "regenerate");
+                restoreAction(owner, rows, actions, "otherkey", "pass_personal");
+                restoreAction(owner, rows, actions, "smaller", "shorter_period");
+                restoreAction(owner, rows, actions, "another", "another_question");
+            }
+            restoreAction(owner, rows, actions, "export", "return_export");
+        }
         rows.add(row(backLabel(owner), ExportBot.CB_SETTINGS_OPEN));
         screen(owner, screenId, text, rows);
+    }
+
+    private boolean restoreAction(long owner, List<InlineKeyboardRow> rows, List<String> actions,
+                                  String action, String caption) {
+        var match = actions.stream().filter(data -> data.matches("ai:" + action + ":" + ID_PATTERN)).findFirst();
+        match.ifPresent(data -> rows.add(row(label(owner, caption), data)));
+        return match.isPresent();
     }
 
     private void useAccess(long owner, Flow flow, RecapPasses.Pass pass, int size) {
@@ -1032,6 +1075,7 @@ public class BotAiFlow {
             var rows = new ArrayList<InlineKeyboardRow>();
             if (pass.expires() == 0) rows.add(row(label(owner, "pass_title"), "ai:pass"));
             rows.add(row(label(owner, "pass_personal"), action(flow, "pickrecap", "")));
+            rows.add(row(label(owner, "return_export"), "ai:export:" + flow.exportId));
             rows.add(row(i18n.msg(language(owner), "bot.button.new_export"), BotKeyboards.NEW_EXPORT));
             rows.add(row(i18n.msg(language(owner), "bot.button.main_menu"), BotKeyboards.SETTINGS_BACK));
             screen(owner, flow.screenId, size > pass.maxBytes() ? label(owner, "pass_large", pass.maxBytes()/1024)
@@ -1413,6 +1457,7 @@ public class BotAiFlow {
             if (passes != null && passes.enabled()) options.add(row(label(owner, "pass_title"), "ai:pass"));
             options.add(row(label(owner, "add"), "ai:add"));
             if (flow.newQuestion) options.add(row(label(owner, "another_question"), returnToExport(flow)));
+            options.add(row(label(owner, "return_export"), "ai:export:" + flow.exportId));
             options.add(row(i18n.msg(language(owner), "bot.button.main_menu"), BotKeyboards.SETTINGS_BACK));
             screen(owner, flow.screenId, label(owner, "reconfigure"), options);
             return;
@@ -1428,6 +1473,7 @@ public class BotAiFlow {
         if (flow.credential != null) {
             rows.add(row(backLabel(owner), action(flow, "profileback", "")));
         }
+        rows.add(row(label(owner, "return_export"), "ai:export:" + flow.exportId));
         screen(owner, flow.screenId, label(owner, "other_connection"), rows);
     }
 

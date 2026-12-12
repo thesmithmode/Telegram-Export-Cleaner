@@ -215,6 +215,37 @@ class BotAiFlowTest {
     }
 
     @Test
+    void expiredRecapScreenOffersRecoveryWithoutAuthorizingARequest() {
+        var clock = new java.util.concurrent.atomic.AtomicReference<>(java.time.Instant.now());
+        var registry = mock(AiProviders.class);
+        when(registry.get("openai")).thenReturn(adapter);
+        flow.shutdown();
+        flow = new BotAiFlow(vault, registry, messenger,
+                new BotI18n(new BotI18nConfig().botMessageSource()), mock(BotUserUpserter.class), clock::get);
+        var passes = paidAccess();
+        String export = "ai:export:" + register(EXPORT);
+        callback(OWNER, export, 10);
+        String action = lastEditedButton(10, "ai:summary:");
+        clock.updateAndGet(t -> t.plusSeconds(601));
+        callback(OWNER, action, 10);
+        assertThat(lastEditedButton(10, "ai:export:")).isEqualTo(export);
+        callback(OWNER, export, 10);
+        assertThat(lastEditedButton(10, "ai:summary:")).isNotEqualTo(action);
+        verify(passes, never()).generate(anyLong(), anyString(), anyString(), anyString(), any());
+        verify(messenger, never()).sendSensitive(anyLong(), anyString(), any());
+    }
+
+    @Test
+    void staleRecapAfterRestartLinksToMainMenuAndSettings() {
+        var original = "ai:summary:" + java.util.UUID.randomUUID();
+        var row = new InlineKeyboardRow(InlineKeyboardButton.builder().text("Recap").callbackData(original).build());
+        var card = editPassCard(original, InlineKeyboardMarkup.builder().keyboard(List.of(row)).build());
+        assertThat(cardActions(card)).contains(BotKeyboards.NEW_EXPORT, ExportBot.CB_SETTINGS_OPEN,
+                BotKeyboards.SETTINGS_BACK).doesNotContain(original);
+        verify(adapter, never()).generateRecap(any(), any(), anyString(), anyString());
+    }
+
+    @Test
     void failedGenerationKeepsOriginalQuestionThroughThePassScreen() throws Exception {
         var passes = paidAccess();
         String export = "ai:export:" + register(EXPORT);

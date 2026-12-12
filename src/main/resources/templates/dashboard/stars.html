@@ -3,7 +3,7 @@
       th:replace="~{dashboard/layout :: layout(title=#{stars.title}, content=~{::stars-content})}">
 <body>
 <div th:fragment="stars-content" class="stars" id="stars" aria-busy="true"
-     th:attr="data-active=#{stars.active},data-expired=#{stars.expired},
+     th:attr="data-active=#{stars.active},data-queued=#{stars.queued},data-expired=#{stars.expired},
               data-refunded=#{stars.refunded},data-open=#{stars.open},data-paused=#{stars.paused},
               data-off=#{stars.off},data-resume=#{stars.resume},data-pause=#{stars.pause},
               data-stop=#{stars.stop},data-start=#{stars.start},data-credit=#{stars.credit},

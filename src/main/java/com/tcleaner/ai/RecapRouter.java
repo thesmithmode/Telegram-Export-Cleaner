@@ -10,15 +10,21 @@ import java.util.stream.Collectors;
 
 /** Explicit service-owned routes. Only the last route can be billable. */
 public final class RecapRouter {
-    // Standard Responses API, gpt-6-luna only. Count in tenths of a microdollar.
-    // 1 USD = 10,000,000 units. 60% of the current $0.013 developer reward per Star.
-    private static final long STAR_BUDGET = 78_000;
+    // 1 USD = 1,000,000,000 nanodollars. Budget 60% of the developer reward
+    // after reserving the optional Telegram private-topic fee (rounded up).
+    private static final long STAR_REWARD = 13_000_000;
+    private static final long CACHE_WRITE_PER_TOKEN = 125;
+    private static final long OUTPUT_PER_TOKEN = 500;
     private static final int INPUT_LIMIT = 160_000;
     private static final int MAX_CREDITS = 5;
 
     public static boolean withinBudget(int price, int attempts) {
-        long worstCase = INPUT_LIMIT + 5L * AiAnalysis.OUTPUT_TOKENS;
-        return (attempts + (long) MAX_CREDITS) * worstCase <= price * STAR_BUDGET;
+        // Standard tier only. Reserve the higher cache-write rate on every
+        // input token, plus 10% regional processing on both input and output.
+        long base = INPUT_LIMIT * CACHE_WRITE_PER_TOKEN + AiAnalysis.OUTPUT_TOKENS * OUTPUT_PER_TOKEN;
+        long perAttempt = (base * 110 + 99) / 100;
+        long netStars = price * 85L / 100;
+        return (attempts + (long) MAX_CREDITS) * perAttempt <= netStars * (STAR_REWARD * 60 / 100);
     }
 
     // Count the JSON envelope including escaping, not Java characters. Leave 8K
