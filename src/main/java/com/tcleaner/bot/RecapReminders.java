@@ -1,0 +1,118 @@
+package com.tcleaner.bot;
+
+import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
+import jakarta.annotation.PreDestroy;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Component;
+import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
+import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKeyboardButton;
+import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKeyboardRow;
+
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.util.Locale;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+
+/** Remind the paying Telegram user privately during the final 24 hours of access. */
+@Component
+@ConditionalOnExpression("'${telegram.bot.token:}' != ''")
+class RecapReminders {
+    private static final Logger log = LoggerFactory.getLogger(RecapReminders.class);
+    private static final DateTimeFormatter UTC = DateTimeFormatter
+            .ofPattern("uuuu-MM-dd HH:mm:ss", Locale.ROOT).withZone(ZoneOffset.UTC);
+    private static final long DAY = 86_400;
+    private static final long RETRY_DELAY = 900;
+
+    // 0 = pending, 1 = terminal, otherwise the earliest UTC epoch second at
+    // which another worker can retry after a transient error or a restart.
+    private static final String DUE = """
+            owner>0 AND charge IS NOT NULL AND refunded=0 AND reminder<>1
+            AND expires>? AND expires<=? AND reminder<=?
+            AND NOT EXISTS (
+                SELECT 1 FROM recap_orders other
+                WHERE other.owner=recap_orders.owner AND other.refunded=0 AND other.charge IS NOT NULL
+                  AND (other.expires>recap_orders.expires
+                       OR (other.expires=recap_orders.expires AND other.id>recap_orders.id))
+            )
+            """;
+    private record Order(String id, long owner, long expires) {}
+
+    private final JdbcTemplate db;
+    private final RecapPasses passes;
+    private final BotUserUpserter users;
+    private final BotMessenger messenger;
+    private final BotI18n i18n;
+    private final Clock clock;
+    private final ThreadPoolExecutor sender = new ThreadPoolExecutor(
+            0, 1, 10, TimeUnit.SECONDS, new SynchronousQueue<>(),
+            Thread.ofVirtual().name("recap-reminder-", 0).factory(), new ThreadPoolExecutor.DiscardPolicy());
+
+    @Autowired
+    RecapReminders(JdbcTemplate db, RecapPasses passes, BotUserUpserter users, BotMessenger messenger, BotI18n i18n) {
+        this(db, passes, users, messenger, i18n, Clock.systemUTC());
+    }
+
+    RecapReminders(JdbcTemplate db, RecapPasses passes, BotUserUpserter users, BotMessenger messenger,
+                   BotI18n i18n, Clock clock) {
+        this.db = db;
+        this.passes = passes;
+        this.users = users;
+        this.messenger = messenger;
+        this.i18n = i18n;
+        this.clock = clock;
+    }
+
+    // One order per tick. A slow Telegram request skips ticks instead of
+    // blocking other scheduled jobs or building up a notification backlog.
+    @Scheduled(fixedDelay = 2_000)
+    void tick() {
+        if (passes.enabled()) {
+            sender.execute(this::sendNext);
+        }
+    }
+
+    @PreDestroy
+    void stop() {
+        sender.shutdownNow();
+    }
+
+    void sendNext() {
+        if (!passes.enabled()) return;
+        try {
+            long now = clock.instant().getEpochSecond();
+            var due = db.query("SELECT id,owner,expires FROM recap_orders WHERE " + DUE
+                            + " ORDER BY expires,id LIMIT 1",
+                    (rs, row) -> new Order(rs.getString(1), rs.getLong(2), rs.getLong(3)),
+                    now, now + DAY, now);
+            if (due.isEmpty()) return;
+            Order order = due.getFirst();
+            var language = users.resolveLanguage(order.owner());
+            String text = i18n.msg(language, "bot.ai.pass_reminder", UTC.format(Instant.ofEpochSecond(order.expires())));
+            var button = InlineKeyboardButton.builder().text(i18n.msg(language, "bot.ai.pass_title"))
+                    .callbackData("ai:pass").build();
+            var keyboard = InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(button)).build();
+
+            // Recheck the expiry and refund state when acquiring the lease.
+            // No SQLite lock is held during the rate-limited Telegram call.
+            now = clock.instant().getEpochSecond();
+            long lease = now + RETRY_DELAY;
+            if (db.update("UPDATE recap_orders SET reminder=? WHERE id=? AND owner=? AND expires=? AND " + DUE,
+                    lease, order.id(), order.owner(), order.expires(), now, now + DAY, now) != 1) return;
+            var outcome = messenger.trySendWithKeyboardOutcome(order.owner(), text, keyboard);
+            if (outcome != BotMessenger.SendOutcome.RETRYABLE_FAILURE) {
+                db.update("UPDATE recap_orders SET reminder=1 WHERE id=? AND reminder=?", order.id(), lease);
+            }
+        } catch (RuntimeException unavailable) {
+            log.warn("Unable to deliver recap reminder. Pending reminders will be reconsidered.");
+        }
+    }
+}
