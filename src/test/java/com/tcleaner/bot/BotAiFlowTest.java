@@ -112,7 +112,38 @@ class BotAiFlowTest {
         flow.shutdown();
     }
 
-
+    @Test
+    void shutdownWaitsForInterruptedWorkerCleanup() throws Exception {
+        var requests = (java.util.concurrent.ThreadPoolExecutor)
+                org.springframework.test.util.ReflectionTestUtils.getField(flow, "requests");
+        var started = new CountDownLatch(1);
+        var interrupted = new CountDownLatch(1);
+        var cleanup = new java.util.concurrent.CompletableFuture<Void>();
+        requests.execute(() -> {
+            started.countDown();
+            try {
+                cleanup.get();
+            } catch (InterruptedException ex) {
+                interrupted.countDown();
+                cleanup.join();
+                Thread.currentThread().interrupt();
+            } catch (java.util.concurrent.ExecutionException ex) {
+                throw new AssertionError(ex);
+            }
+        });
+        try {
+            assertThat(started.await(2, TimeUnit.SECONDS)).isTrue();
+            var closing = java.util.concurrent.CompletableFuture.runAsync(flow::shutdown);
+            assertThat(interrupted.await(2, TimeUnit.SECONDS)).isTrue();
+            assertThatThrownBy(() -> closing.get(100, TimeUnit.MILLISECONDS))
+                    .isInstanceOf(java.util.concurrent.TimeoutException.class);
+            cleanup.complete(null);
+            closing.get(2, TimeUnit.SECONDS);
+            assertThat(requests.isTerminated()).isTrue();
+        } finally {
+            cleanup.complete(null);
+        }
+    }
 
     @Test
     void passCheckoutRequiresCurrentOfferForSameAccountAndNeverBillsOnView() {
@@ -1247,7 +1278,7 @@ class BotAiFlowTest {
     }
 
     @Test
-    void shorterExportPreservesSourceAndResumesOriginalQuestion() {
+    void shorterExportPreservesSourceAndResumesOriginalQuestion() throws Exception {
         var sources = mock(com.tcleaner.ai.AiShorterExportService.class);
         var producer = mock(ExportJobProducer.class);
         org.springframework.test.util.ReflectionTestUtils.setField(flow, "exportSources", sources);
@@ -1291,6 +1322,8 @@ class BotAiFlowTest {
         callback(OWNER, "ai:export:" + shortExport);
         callback(OWNER, lastButton("ai:resume:"));
         verify(messenger, timeout(2000)).sendSensitive(OWNER, "Expected fixture answer", null);
+        awaitAnalysisWorkers();
+        assertThat(savedTail(shortExport)).isEmpty();
     }
 
     @Test

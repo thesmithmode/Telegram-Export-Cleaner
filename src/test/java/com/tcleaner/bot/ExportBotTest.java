@@ -1804,7 +1804,8 @@ class ExportBotTest {
         bot.consume(createCallbackUpdate(123L, BotKeyboards.SETTINGS_BACK));
         bot.consume(createTextMessageUpdate(123L, "https://t.me/c/123/45"));
         bot.consume(createTextMessageUpdate(123L, "@sample_channel"));
-        verify(messengerMock).editMessage(eq(123L), eq(777), contains("Приватные чаты"), any());
+        verify(messengerMock).editMessage(eq(123L), eq(777),
+                eq(i18n.msg(BotLanguage.RU, "bot.error.private_chat_forbidden")), any());
         verify(messengerMock).editMessage(eq(123L), eq(777), contains("@sample_channel"), any());
         verify(messengerMock, never()).sendWithKeyboard(anyLong(), anyString(), any());
         verify(messengerMock, never()).send(anyLong(), anyString());
