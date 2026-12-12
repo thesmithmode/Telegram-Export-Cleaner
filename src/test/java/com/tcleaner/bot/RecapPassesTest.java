@@ -93,20 +93,30 @@ class RecapPassesTest {
     }
 
     @Test
+    void doNotTruncateDecimalOrWrappedConfigurationValues() {
+        for (String invalid : List.of("25.75", "4294967321", "\"25\"", "25,\"price\":26")) {
+            assertInvalid(CONFIG.replace("25,", invalid + ","));
+        }
+        assertInvalid(CONFIG.replace("\"quota\":1", "\"quota\":1.25"));
+        assertInvalid(CONFIG.replace("\"kb\":1", "\"kb\":1.25"));
+        assertInvalid(CONFIG + "{}");
+    }
+
+    @Test
     void publishedPlanAndTrueCostBoundary() {
         String plan = CONFIG.replace("\"quota\":1", "\"quota\":100").replace("\"kb\":1", "\"kb\":128")
-                .replace("25,", "249,");
+                .replace("25,", "399,");
         assertThat(configure(plan).enabled()).isTrue();
-        assertInvalid(plan.replace("249,", "225,"));
-        assertThat(configure(plan.replace("249,", "226,")).enabled()).isTrue();
+        assertInvalid(plan.replace("399,", "362,"));
+        assertThat(configure(plan.replace("399,", "363,")).enabled()).isTrue();
     }
 
     @Test
     void salesCannotExceedSixtyPercentOfStarsRewardEvenOnEveryFallbackPlusFiveCredits() {
         String plan = CONFIG.replace("\"quota\":1", "\"quota\":75").replace("\"kb\":1", "\"kb\":128")
-                .replace("25,", "200,");
+                .replace("25,", "299,");
         assertThat(configure(plan).enabled()).isTrue();
-        assertInvalid(plan.replace("200,", "100,"));
+        assertInvalid(plan.replace("299,", "100,"));
         assertInvalid(plan.replace(":75,", ":100,"));
         assertInvalid(plan.replace("gpt-6-luna", "other-model"));
         assertInvalid(plan.replace(":128,", ":129,"));
