@@ -39,10 +39,11 @@ class BotStarsTest {
     private final ObjectMapper json = new ObjectMapper();
     private RecapPasses passes;
     private BotStars stars;
+    private org.springframework.jdbc.core.JdbcTemplate db;
 
     @BeforeEach
     void init(@TempDir Path temp) {
-        var db = RecapPassesTest.database(temp);
+        db = RecapPassesTest.database(temp);
         var providers = mock(AiProviders.class);
         var adapter = mock(AiProviders.Adapter.class);
         when(adapter.id()).thenReturn("openai");
@@ -65,6 +66,21 @@ class BotStarsTest {
                  "chat":{"id":%d,"type":"%s"},"%s":{"currency":"XTR","total_amount":25,
                  "invoice_payload":"%s","telegram_payment_charge_id":"charge","provider_payment_charge_id":""}}}
                 """.formatted(user, type, refund ? "refunded_payment" : "successful_payment", id), Update.class);
+    }
+
+    @Test
+    void delayedSecondPaymentShowsTheEndOfPrepaidAccess() throws Exception {
+        String delayed = passes.order(42);
+        assertThat(passes.approve(42, delayed, "first", "XTR", 25)).isTrue();
+        db.update("UPDATE recap_orders SET reserved_until=0");
+        String current = passes.order(42);
+        assertThat(passes.approve(42, current, "second", "XTR", 25)).isTrue();
+        assertThat(passes.record(42, current, "XTR", 25, "current-charge", false)).isTrue();
+        assertThat(stars.handle(receipt(42, "private", delayed, false))).isTrue();
+        long end = passes.active(42).orElseThrow().expires() + 2592000;
+        String until = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+                .withZone(java.time.ZoneOffset.UTC).format(java.time.Instant.ofEpochSecond(end));
+        verify(messenger).sendSensitive(42, i18n.msg(BotLanguage.EN, "bot.ai.pass_queued", until), null);
     }
 
     @Test
@@ -180,6 +196,7 @@ class BotStarsTest {
                 .contains("99", "route1").doesNotContain("{");
         assertThat(i18n.msg(language, "bot.ai.pass_invoice", "100", "128"))
                 .contains("30", "100", "128").hasSizeBetween(1, 255).doesNotContain("{", "bot.ai.");
+        assertThat(i18n.msg(language, "bot.ai.pass_queued", "date1")).contains("date1").doesNotContain("{", "bot.ai.");
         assertThat(i18n.msg(language, "bot.ai.pass_title")).hasSizeBetween(1, 32).doesNotContain("bot.ai.");
     }
 }
