@@ -83,6 +83,10 @@ public class TelegramAuthController {
             identity.setSecure(request.isSecure());
             identity.setMaxAge(0);
             response.addCookie(identity);
+            if (initData == null) {
+                response.setStatus(HttpServletResponse.SC_BAD_REQUEST);
+                return null;
+            }
             return "redirect:/dashboard/login?error=" + outcome.errorCode();
         }
         return finalizeLogin(outcome.loginResult(), outcome.tgUserId(), request, response, ip);

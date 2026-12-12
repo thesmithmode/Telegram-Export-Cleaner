@@ -17,6 +17,15 @@ class ChatEligibilityServiceTest {
         var result = eligibility.check(target, "fixture", null);
         assertThat(result.eligible()).isFalse();
         assertThat(result.errorCode()).isEqualTo("invalid_format");
+        assertThat(eligibility.check(target).errorCode()).isEqualTo("invalid_format");
+    }
+
+    @ParameterizedTest
+    @NullAndEmptySource
+    @ValueSource(strings = {"   ", "!!!", "https://t.me/+12345?secret=123"})
+    void unusableLegacyNamesNeverExposeRawNotesOrAnOrphanTopic(String raw) {
+        assertThat(ChatEligibilityService.storedDisplayName("   ", raw, 371)).isEqualTo("—");
+        assertThat(ChatEligibilityService.storedDisplayName(null, raw, null)).isEqualTo("—");
     }
 
     @ParameterizedTest

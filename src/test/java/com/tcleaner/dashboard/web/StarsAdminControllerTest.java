@@ -132,6 +132,11 @@ class StarsAdminControllerTest {
         for (String id : new String[]{EXPIRED, REFUND, "d".repeat(32), "e".repeat(32)}) {
             compensate(id, id.equals(EXPIRED) ? 3 : id.equals(REFUND) ? 4 : 6, 0, 409);
         }
+        for (String invalid : new String[]{"{}", "{\"remaining\":false,\"version\":0}",
+                "{\"remaining\":1,\"version\":null}"}) {
+            mvc.perform(post(API + "/" + ACTIVE + "/compensate").with(csrf()).with(user(DashboardTestUsers.admin()))
+                    .contentType(MediaType.APPLICATION_JSON).content(invalid)).andExpect(status().isBadRequest());
+        }
         compensate("invoice-alpha", 1, 0, 400);
         compensate(ACTIVE, -1, 0, 400);
         compensate(ACTIVE, 1, -1, 400);

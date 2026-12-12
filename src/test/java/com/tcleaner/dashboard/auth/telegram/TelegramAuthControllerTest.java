@@ -352,12 +352,17 @@ class TelegramAuthControllerTest {
     @Test
     void missingOrRepeatedFormFieldEndsOldSession() throws Exception {
         String signed = buildInitData(999L, "Owner", null, 1_000_000L);
-        for (var form : java.util.List.of(post("/dashboard/login/telegram"),
-                post("/dashboard/login/telegram").param("initData", signed, signed))) {
+        for (boolean missing : new boolean[]{true, false}) {
+            var form = post("/dashboard/login/telegram");
+            if (!missing) {
+                form.param("initData", signed, signed);
+            }
             var login = mvc.perform(post("/dashboard/login/telegram").param("initData", signed))
                     .andExpect(redirectedUrl("/dashboard/overview")).andReturn();
             var session = (org.springframework.mock.web.MockHttpSession) login.getRequest().getSession(false);
-            mvc.perform(form.session(session)).andExpect(redirectedUrl("/dashboard/login?error=invalid"));
+            mvc.perform(form.session(session))
+                    .andExpect(missing ? status().isBadRequest() : redirectedUrl("/dashboard/login?error=invalid"))
+                    .andExpect(cookie().maxAge("tg_uid", 0));
             assertThat(session.isInvalid()).isTrue();
         }
     }
