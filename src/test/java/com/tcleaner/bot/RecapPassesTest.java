@@ -32,7 +32,7 @@ import static org.mockito.Mockito.when;
 class RecapPassesTest {
     static final String CONFIG = """
             {"price":25,"quota":1,"kb":1,"support":"@test_support","terms":"https://example.test/terms",
-             "routes":[{"provider":"openai","model":"test-model","key":"sk-proj-synthetic_fixture_123456"}]}
+             "routes":[{"provider":"openai","model":"gpt-6-luna","key":"sk-proj-synthetic_fixture_123456"}]}
             """;
     private JdbcTemplate db;
     private AiVault vault;
@@ -74,6 +74,17 @@ class RecapPassesTest {
     }
 
     @Test
+    void salesCannotExceedSixtyPercentOfStarsRewardEvenOnEveryFallbackPlusFiveCredits() {
+        String plan = CONFIG.replace("\"quota\":1", "\"quota\":75").replace("\"kb\":1", "\"kb\":128")
+                .replace("25,", "200,");
+        assertThat(configure(plan).enabled()).isTrue();
+        assertInvalid(plan.replace("200,", "100,"));
+        assertInvalid(plan.replace(":75,", ":100,"));
+        assertInvalid(plan.replace("gpt-6-luna", "other-model"));
+        assertInvalid(plan.replace(":128,", ":129,"));
+    }
+
+    @Test
     void unavailableConfigurationCannotSellOrSpend() {
         var disabled = configure(" ");
         assertThat(disabled.enabled()).isFalse();
@@ -95,7 +106,7 @@ class RecapPassesTest {
                 CONFIG.replace("@test_support", "@x"), CONFIG.replace("sk-proj-", "bad-"))) {
             assertInvalid(invalid);
         }
-        assertThat(passes.routes()).contains("openai/test-model").doesNotContain("sk-proj-");
+        assertThat(passes.routes()).contains("openai/gpt-6-luna").doesNotContain("sk-proj-");
     }
 
     private void assertInvalid(String config) {

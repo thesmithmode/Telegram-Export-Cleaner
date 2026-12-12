@@ -214,13 +214,17 @@ class ExportBotTest {
         var next = new Update();
         next.setUpdateId(42);
         when(stars.handle(receipt)).thenThrow(new org.springframework.dao.DataAccessResourceFailureException("offline"))
+                .thenThrow(new org.springframework.dao.DataAccessResourceFailureException("still offline"))
                 .thenReturn(true);
         when(stars.handle(next)).thenReturn(true);
         bot.consume(List.of(receipt, next));
         assertThat(bot.nextUpdatesRequest(42).getOffset()).isLessThanOrEqualTo(41);
-        verify(stars, never()).handle(next);
-        bot.consume(List.of(receipt, next));
+        // The SDK filters IDs <= its last received watermark even when we deliberately
+        // ask for the same offset. It calls consume with an empty list in this case.
+        bot.consume(List.of());
         assertThat(bot.nextUpdatesRequest(42).getOffset()).isEqualTo(43);
+        verify(stars).handle(next);
+        verify(stars, org.mockito.Mockito.times(3)).handle(receipt);
     }
 
     @Test

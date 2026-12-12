@@ -26,6 +26,21 @@ import static org.mockito.Mockito.when;
 class BotExportStatusNotifierTest {
 
     @Test
+    void deliveredDocumentReplacesProgressWithoutAnotherCompletionBubble() {
+        var producer = mock(ExportJobProducer.class);
+        var messenger = mock(BotMessenger.class);
+        runTaskMessageActions(messenger);
+        when(producer.getQueueMessageRef("export_ok")).thenReturn(new ExportJobProducer.QueueMessageRef(42L, 7));
+        when(messenger.deleteSensitiveMessage(42L, 7)).thenReturn(true);
+        var notifier = new BotExportStatusNotifier(producer, messenger, new BotI18n(messageSource()),
+                mock(BotUserUpserter.class));
+        notifier.handle(StatsEventPayload.builder().type(StatsEventType.EXPORT_COMPLETED)
+                .taskId("export_ok").botUserId(42L).messagesCount(5L).source("bot").build());
+        verify(messenger).deleteSensitiveMessage(42L, 7);
+        verify(messenger, never()).tryEditMessageWithoutKeyboardWithOutcome(anyLong(), anyInt(), anyString());
+    }
+
+    @Test
     void terminalMessageThatExpiredWhileWaitingForTheLockIsNotEdited() {
         var producer = mock(ExportJobProducer.class);
         var messenger = mock(BotMessenger.class);
