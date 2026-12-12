@@ -76,6 +76,20 @@ class BotSubscriptionNavigationTest {
     }
 
     @Test
+    void mainMenuClosesSubscriptionDraftAndInvalidatesItsReplyAndButtons() {
+        push(BotSubscriptionCommands.OPEN);
+        click("➕ Создать подписку");
+        String old = markup.getKeyboard().getFirst().getFirst().getCallbackData();
+        click(i18n.msg(BotLanguage.RU, "bot.button.main_menu"));
+        assertThat(labels()).contains(i18n.msg(BotLanguage.RU, "bot.button.new_export"),
+                i18n.msg(BotLanguage.RU, "bot.subui.open"));
+        assertThat(commands.handle(reply("@channel_new", OWNER, REPLY_MESSAGE))).isFalse();
+        push(old);
+        verify(chats, never()).upsert(anyString(), anyString(), any(), any(), any());
+        verify(subscriptions, never()).createReviewed(anyLong(), anyLong(), anyInt(), anyString(), anyBoolean(), any());
+    }
+
+    @Test
     void topicIsVisibleInSubscriptionReview() {
         when(chats.upsert(anyString(), anyString(), any(), any(), any()))
                 .thenReturn(Chat.builder().id(90L).topicId(371).build());

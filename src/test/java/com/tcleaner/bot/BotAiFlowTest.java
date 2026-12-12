@@ -269,6 +269,67 @@ class BotAiFlowTest {
     }
 
     @Test
+    void normalRecapOnlyOffersModesAndNavigation() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        assertThat(lastMarkup().getKeyboard().stream().flatMap(List::stream)
+                .map(button -> button.getCallbackData().split(":")[1]))
+                .contains("summary", "custom").doesNotContain("oncemodels", "pickrecap");
+    }
+
+    @Test
+    void recapUsesModeCardForStatusAndLeavesOnlyTheAnswerAsANewMessage() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn("Recap answer");
+        when(messenger.tryEditMessage(eq(OWNER), eq(731), anyString(), any())).thenReturn(true);
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:summary:"), 731);
+        awaitAnalysisWorkers();
+        verify(messenger, never()).sendAiStatusGetId(anyLong(), anyString(), any());
+        verify(messenger, org.mockito.Mockito.times(2)).sendSensitive(eq(OWNER), anyString(), any());
+        verify(messenger).sendSensitive(OWNER, "Recap answer", null);
+        var keyboard = org.mockito.ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
+        verify(messenger, timeout(2000)).tryEditMessage(eq(OWNER), eq(731),
+                org.mockito.ArgumentMatchers.contains("Recap sent"), keyboard.capture());
+        assertThat(keyboard.getValue().getKeyboard().stream().flatMap(List::stream)
+                .map(button -> button.getCallbackData().split(":")[1]))
+                .contains("another", "export").doesNotContain("otherkey", "recovermodel", "cancelrecap");
+    }
+
+    @Test
+    void modelFailureKeepsRecoveryOptionsOnOriginalModeCard() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT)))
+                .thenThrow(new AiProviders.Failure(AiProviders.Error.CONTEXT));
+        when(messenger.tryEditMessage(eq(OWNER), eq(731), anyString(), any())).thenReturn(true);
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:summary:"), 731);
+        awaitAnalysisWorkers();
+        verify(messenger, org.mockito.Mockito.times(1)).sendSensitive(eq(OWNER), anyString(), any());
+        var keyboard = org.mockito.ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
+        verify(messenger, timeout(2000)).tryEditMessage(eq(OWNER), eq(731),
+                org.mockito.ArgumentMatchers.startsWith("This export does not fit"), keyboard.capture());
+        assertThat(keyboard.getValue().getKeyboard().stream().flatMap(List::stream)
+                .map(button -> button.getCallbackData().split(":")[1]))
+                .contains("otherkey", "recovermodel", "export").doesNotContain("cancelrecap");
+    }
+
+    @Test
+    void briefRecapRequestsNaturalLanguageAndPreservesFactsAndLinksWithoutMarkdownNoise() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT)))
+                .thenReturn("## **Decisions**\n\n\n**Team A** chose C# and https://example.org/a_b.\n\n`a ** b`");
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:summary:"));
+        awaitAnalysisWorkers();
+        verify(messenger).sendSensitive(OWNER,
+                "Decisions\n\nTeam A chose C# and https://example.org/a_b.\n\n`a ** b`", null);
+        var instruction = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(adapter).generateRecap(any(), any(), instruction.capture(), eq(EXPORT));
+        assertThat(instruction.getValue()).contains("English", "plain text", "facts", "natural");
+    }
+
+    @Test
     void recapHasDirectModelAndRepeatableProfileChoice() {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         callback(OWNER, "ai:export:" + register(EXPORT));

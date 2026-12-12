@@ -120,6 +120,54 @@ class ManualExportNavigationTest {
     }
 
     @Test
+    void typedChatAndDatesStayOnTheOpenedExportCardThroughAcceptance() {
+        when(producer.enqueue(eq(OWNER), eq(OWNER), eq("channel_a"), isNull(),
+                eq("2025-03-01T00:00:00"), eq("2025-03-05T23:59:59"), anyString())).thenReturn("accepted");
+        when(messenger.tryEditMessageWithOutcome(eq(OWNER), eq(7), contains("accepted"), any()))
+                .thenReturn(BotMessenger.EditOutcome.UPDATED);
+        press(BotKeyboards.NEW_EXPORT);
+        enter("@channel_a");
+        click("bot.button.date_range");
+        enter("31.02.2025");
+        enter("01.03.2025");
+        enter("28.02.2025");
+        enter("05.03.2025");
+
+        verify(messenger, never()).sendWithKeyboard(eq(OWNER), anyString(), any());
+        verify(messenger, never()).sendWithKeyboardGetId(eq(OWNER), anyString(), any());
+        verify(producer).storeQueueMsgId("accepted", OWNER, 7);
+    }
+
+    @Test
+    void staleActionReturnsToCurrentDraftWithoutApplyingTheOldChoice() {
+        enter("@channel_a");
+        String old = sessions.get(OWNER).bind(ExportBot.CB_EXPORT_ALL);
+        enter("https://t.me/channel_b/371");
+        click("bot.button.date_range");
+        enter("01.03.2025");
+        text = null;
+        screen = null;
+        press(old);
+        assertThat(text).contains("@channel_b/371", "01.03.2025");
+        verify(producer, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString());
+        click("bot.button.to_today");
+        verify(producer).enqueue(eq(OWNER), eq(OWNER), eq("channel_b"), eq(371),
+                eq("2025-03-01T00:00:00"), isNull(), anyString());
+    }
+
+    @Test
+    void expiredActionWithoutDraftOffersMenuAndNeverOverwritesAStatusCard() {
+        press(ExportBot.CB_EXPORT_ALL + ":expired");
+        assertThat(screen).isNotNull();
+        verify(messenger, never()).editMessage(eq(OWNER), eq(7), anyString(), any());
+        click("bot.button.new_export");
+        enter("@channel_a");
+        click("bot.button.main_menu");
+        assertThat(text).isEqualTo(i18n.msg(language, "bot.start.help"));
+        verify(producer, never()).enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString());
+    }
+
+    @Test
     void goingBackOffersThePreviousStartWithoutTypingItAgain() {
         enter("@channel_a");
         click("bot.button.date_range");
