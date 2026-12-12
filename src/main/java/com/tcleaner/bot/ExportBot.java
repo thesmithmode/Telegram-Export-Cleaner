@@ -626,7 +626,7 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
         }
         if (message.hasText()) {
             commandHandler.handleMessageText(
-                    message.getChatId(), message.getFrom().getId(), message.getText().trim(), admission);
+                    message.getChatId(), message.getFrom().getId(), message.getText().trim(), admission, message.getMessageId());
         }
     }
 
