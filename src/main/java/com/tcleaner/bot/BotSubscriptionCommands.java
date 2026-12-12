@@ -61,6 +61,8 @@ class BotSubscriptionCommands {
     private final BotI18n i18n;
     private final BotKeyboards keyboards;
     private final Map<Long, Flow> flows = new ConcurrentHashMap<>();
+    @org.springframework.beans.factory.annotation.Autowired
+    private BotSessionRegistry sessions;
 
     private enum Screen {
         EMPTY, LIST, CHANNEL, BAD_CHANNEL, PERIOD, HOUR, TENS, MINUTE, LINKS, REVIEW,
@@ -131,7 +133,7 @@ class BotSubscriptionCommands {
                 selectChannel(flow, user, lang, input);
             } else {
                 Flow next = new Flow(user.getId(), message.getChatId(), 0);
-                flows.put(user.getId(), next);
+                replaceFlow(next);
                 if ("/subscribe".equals(command)) {
                     begin(next, lang, user, parts);
                 } else if (parts.length == 1) {
@@ -170,7 +172,7 @@ class BotSubscriptionCommands {
         try {
             if (OPEN.equals(data)) {
                 Flow next = new Flow(owner, chatId, message.getMessageId());
-                flows.put(owner, next);
+                replaceFlow(next);
                 showList(next, lang);
                 return true;
             }
@@ -178,9 +180,14 @@ class BotSubscriptionCommands {
             String prefix = flow == null ? "" : PREFIX + flow.generation + ":";
             if (flow == null || expired(flow) || flow.messageId != message.getMessageId()
                     || !data.startsWith(prefix) || !flow.actions.contains(data.substring(prefix.length()))) {
+                // A second tap can reach us after this same card has already
+                // advanced. The new keyboard is still valid. Leave it intact.
+                if (flow != null && flow.messageId == message.getMessageId() && !expired(flow)) return true;
+                if (sessions != null && sessions.get(owner).panelId() == message.getMessageId()) return true;
+                if (flow != null && expired(flow) && flows.remove(owner, flow)) clearPrompt(flow);
                 var reopen = InlineKeyboardButton.builder().text(i18n.msg(lang, TEXT + "open"))
                         .callbackData(OPEN).build();
-                messenger.sendWithKeyboard(chatId, i18n.msg(lang, TEXT + "stale"),
+                messenger.editMessage(chatId, message.getMessageId(), i18n.msg(lang, TEXT + "stale"),
                         InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(reopen)).build());
                 return true;
             }
@@ -189,6 +196,18 @@ class BotSubscriptionCommands {
             reportError(chatId, owner, lang, ex);
         }
         return true;
+    }
+
+    private void replaceFlow(Flow next) {
+        Flow old = flows.put(next.owner, next);
+        if (old != null) clearPrompt(old);
+    }
+
+    private void clearPrompt(Flow flow) {
+        int prompt = flow.replyId;
+        flow.replyId = 0;
+        // A failed ForceReply can fall back to the navigation card itself.
+        if (prompt > 0 && prompt != flow.messageId) messenger.deleteSensitiveMessage(flow.chatId, prompt);
     }
 
     @Scheduled(fixedDelay = 600_000L)
@@ -248,12 +267,18 @@ class BotSubscriptionCommands {
         switch (parts[0]) {
             case "menu" -> {
                 flows.remove(flow.owner, flow);
-                messenger.editMessage(flow.chatId, flow.messageId, i18n.msg(lang, "bot.start.help"),
+                clearPrompt(flow);
+                Integer panel = messenger.editMessage(flow.chatId, flow.messageId, i18n.msg(lang, "bot.start.help"),
                         keyboards.mainMenuKeyboard(lang));
+                if (sessions != null) {
+                    var session = sessions.get(flow.owner);
+                    session.reset();
+                    session.rememberPanel(panel);
+                }
             }
             case "new" -> {
                 Flow next = new Flow(flow.owner, flow.chatId, flow.messageId);
-                flows.put(flow.owner, next);
+                replaceFlow(next);
                 begin(next, lang, user, new String[]{"/subscribe"});
             }
             case "cancel" -> {
@@ -421,7 +446,7 @@ class BotSubscriptionCommands {
         flow.screen = screen;
         flow.updatedAt = Instant.now();
         flow.generation = SCREEN_TOKENS.incrementAndGet();
-        flow.replyId = 0;
+        clearPrompt(flow);
         var rows = choices(flow, lang, listedSubscriptions);
         var markup = InlineKeyboardMarkup.builder();
         var actions = new HashSet<String>();
