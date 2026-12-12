@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org"
+      th:replace="~{dashboard/layout :: layout(title=#{stars.title}, content=~{::stars-content})}">
+<body>
+<div th:fragment="stars-content" class="stars" id="stars" aria-busy="true"
+     th:attr="data-active=#{stars.active},data-expired=#{stars.expired},
+              data-refunded=#{stars.refunded},data-open=#{stars.open},data-paused=#{stars.paused},
+              data-off=#{stars.off},data-resume=#{stars.resume},data-pause=#{stars.pause},
+              data-stop=#{stars.stop},data-start=#{stars.start},data-credit=#{stars.credit},
+              data-grant=#{stars.grant},data-conflict=#{stars.conflict},data-done=#{stars.done},
+              data-error=#{stars.error},data-unknown=#{stars.unknown},data-loading=#{overview.loading}">
+    <div class="page-heading">
+        <h1 th:text="#{stars.title}">Telegram Stars</h1>
+        <button id="stars-refresh" class="btn" type="button" disabled th:text="#{stars.refresh}">Refresh</button>
+    </div>
+
+    <section class="stars-sales" aria-labelledby="stars-sales-title">
+        <div>
+            <h2 id="stars-sales-title" th:text="#{stars.sales}">Pass sales</h2>
+            <p id="stars-status" th:text="#{overview.loading}">Loading…</p>
+        </div>
+        <button id="stars-toggle" class="btn" type="button" disabled hidden></button>
+    </section>
+    <p id="stars-notice" role="status" aria-live="polite"></p>
+
+    <section class="stars-grid" id="stars-summary" hidden>
+        <article class="stars-card stars-net">
+            <h2 th:text="#{stars.net}">Stars after refunds</h2>
+            <div class="stars-value">
+                <svg width="26" height="26" viewBox="0 0 24 24" aria-hidden="true">
+                    <path fill="currentColor" d="M12 1 15.4 8.1 23.2 9.2 17.6 14.7 18.9 22.5 12 18.8 5.1 22.5 6.4 14.7.8 9.2 8.6 8.1Z"/>
+                </svg>
+                <bdi id="stars-net">—</bdi>
+            </div>
+            <dl>
+                <div><dt th:text="#{stars.gross}">Received</dt><dd id="stars-gross"></dd></div>
+                <div><dt th:text="#{stars.returned}">Returned</dt><dd id="stars-returned"></dd></div>
+            </dl>
+        </article>
+        <article class="stars-card">
+            <h2 th:text="#{stars.current}">Active passes</h2>
+            <div class="stars-value" id="stars-current">—</div>
+            <dl>
+                <div><dt th:text="#{stars.purchases}">Purchases</dt><dd id="stars-purchases"></dd></div>
+                <div><dt th:text="#{stars.refunds}">Refunds</dt><dd id="stars-refunds"></dd></div>
+            </dl>
+        </article>
+        <article class="stars-card">
+            <h2 th:text="#{stars.today}">Attempts today (UTC)</h2>
+            <div class="stars-value" id="stars-today">—</div>
+            <dl>
+                <div><dt th:text="#{stars.paid}">Paid</dt><dd id="stars-paid"></dd></div>
+                <div><dt th:text="#{stars.free}">Free</dt><dd id="stars-free"></dd></div>
+            </dl>
+        </article>
+    </section>
+
+    <section class="stars-ledger" id="stars-ledger" aria-labelledby="stars-heading" hidden>
+        <div class="stars-heading">
+            <h2 id="stars-heading" th:text="#{stars.purchases}">Purchases</h2>
+            <span id="stars-count"></span>
+        </div>
+        <p class="stars-help" th:text="#{stars.limit}"></p>
+        <table id="stars-table" aria-labelledby="stars-heading">
+            <thead>
+            <tr>
+                <th scope="col" id="stars-user">Telegram ID</th>
+                <th scope="col" id="stars-state" th:text="#{events.col.status}">Status</th>
+                <th scope="col" id="stars-until" th:text="#{stars.until}">Expiry (MSK)</th>
+                <th scope="col" id="stars-remaining" th:text="#{stars.remaining}">Remaining</th>
+                <th scope="col" id="stars-grants" th:text="#{stars.grants}">Compensations</th>
+                <th scope="col" id="stars-actions" th:text="#{stars.actions}">Actions</th>
+            </tr>
+            </thead>
+            <tbody id="stars-body"></tbody>
+        </table>
+        <p id="stars-empty" hidden th:text="#{stars.empty}">No purchases</p>
+        <div id="stars-pager" class="stars-pager">
+            <button type="button" id="stars-prev" class="btn" th:text="#{stars.prev}">Previous</button>
+            <bdi id="stars-page"></bdi>
+            <button type="button" id="stars-next" class="btn" th:text="#{stars.next}">Next</button>
+        </div>
+    </section>
+
+    <dialog id="stars-dialog" aria-labelledby="stars-question" aria-describedby="stars-detail">
+        <h2 id="stars-question"></h2>
+        <p id="stars-detail"></p>
+        <div class="stars-buttons">
+            <button type="button" id="stars-cancel" class="btn" autofocus th:text="#{stars.cancel}">Cancel</button>
+            <button type="button" id="stars-confirm" class="btn btn--primary"></button>
+        </div>
+    </dialog>
+    <script th:src="@{/dashboard/js/pages/stars.js}" defer></script>
+</div>
+</body>
+</html>

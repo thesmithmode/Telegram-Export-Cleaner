@@ -183,6 +183,31 @@ class DashboardFrontendAssetsTest {
                 .isZero();
     }
 
+    @Test
+    void starsActionsRequireConfirmationAndRecoverAfterConflict() throws Exception {
+        ProcessResult result = run("node", "src/test/resources/dashboard/stars.cjs");
+        assertThat(result.exitCode()).as("Stars frontend: %s", result.stderr()).isZero();
+    }
+
+    @Test
+    void starsTranslationsAndSafeRenderingArePresent() throws Exception {
+        var resources = Path.of("src/main/resources");
+        String template = Files.readString(resources.resolve("templates/dashboard/stars.html"));
+        String js = Files.readString(STATIC_DASHBOARD.resolve("js/pages/stars.js"));
+        assertThat(js).doesNotContain("innerHTML", "insertAdjacentHTML", "fetch(");
+        assertThat(template).contains("<dialog", "aria-labelledby", "aria-live").doesNotContain("onclick=", "style=");
+        for (String suffix : List.of("", "_ru", "_de", "_es", "_pt_BR", "_ar", "_fa", "_id", "_tr", "_zh")) {
+            var labels = new java.util.Properties();
+            try (var reader = Files.newBufferedReader(resources.resolve("messages" + suffix + ".properties"))) {
+                labels.load(reader);
+            }
+            var keys = Pattern.compile("#\\{(stars[.][a-zA-Z]+)\\}").matcher(template);
+            while (keys.find()) {
+                assertThat(labels.getProperty(keys.group(1))).as("%s %s", suffix, keys.group(1)).isNotBlank();
+            }
+        }
+    }
+
     private static String toJsString(String value) {
         return "`" + value.replace("\\", "\\\\").replace("`", "\\`").replace("${", "\\${") + "`";
     }

@@ -26,6 +26,27 @@ import static org.mockito.Mockito.when;
 class BotExportStatusNotifierTest {
 
     @Test
+    void confirmedWorkerFailureKeepsItsOwnRecoveryButtonInsteadOfRepeatingTheError() {
+        var redis = mock(org.springframework.data.redis.core.StringRedisTemplate.class);
+        org.springframework.data.redis.core.ValueOperations<String,String> values =
+                mock(org.springframework.data.redis.core.ValueOperations.class);
+        when(redis.opsForValue()).thenReturn(values);
+        String task = "export_1234567890abcdef";
+        when(values.get("queue_msg:" + task)).thenReturn("42:7");
+        when(values.get("failure_notice:" + task)).thenReturn("42");
+        var producer = new ExportJobProducer(redis, null, "queue", null, null);
+        var messenger = mock(BotMessenger.class);
+        runTaskMessageActions(messenger);
+        when(messenger.deleteSensitiveMessage(42L, 7)).thenReturn(true);
+        var notifier = new BotExportStatusNotifier(producer, messenger, new BotI18n(messageSource()),
+                mock(BotUserUpserter.class));
+        notifier.handle(StatsEventPayload.builder().type(StatsEventType.EXPORT_FAILED)
+                .taskId(task).botUserId(42L).source("bot").build());
+        verify(messenger).deleteSensitiveMessage(42L, 7);
+        verify(messenger, never()).tryEditMessageWithOutcome(anyLong(), anyInt(), anyString(), any());
+    }
+
+    @Test
     void deliveredDocumentReplacesProgressWithoutAnotherCompletionBubble() {
         var producer = mock(ExportJobProducer.class);
         var messenger = mock(BotMessenger.class);

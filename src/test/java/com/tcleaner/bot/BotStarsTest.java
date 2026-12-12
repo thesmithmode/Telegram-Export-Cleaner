@@ -68,6 +68,27 @@ class BotStarsTest {
     }
 
     @Test
+    void repeatedPaymentButtonDoesNotFloodTheChatWithInvoices() throws Exception {
+        for (int i=0; i<10; i++) stars.invoice(42);
+        stars.invoice(43);
+        var issued = ArgumentCaptor.forClass(SendInvoice.class);
+        verify(client, times(2)).execute(issued.capture());
+        assertThat(issued.getAllValues()).extracting(SendInvoice::getChatId).containsExactly("42", "43");
+    }
+
+    @Test
+    void settingsOfferOnlyWhenTheDeploymentEnablesSales() {
+        var keyboard = new BotKeyboards(i18n);
+        org.springframework.test.util.ReflectionTestUtils.setField(keyboard, "passes", passes);
+        assertThat(keyboard.settingsKeyboard(BotLanguage.RU, true).getKeyboard().stream()
+                .flatMap(java.util.Collection::stream).map(b -> b.getCallbackData())).contains("ai:pass");
+        org.springframework.test.util.ReflectionTestUtils.setField(keyboard, "passes",
+                new RecapPasses(null, null, null, json, ""));
+        assertThat(keyboard.settingsKeyboard(BotLanguage.RU, true).getKeyboard().stream()
+                .flatMap(java.util.Collection::stream).map(b -> b.getCallbackData())).doesNotContain("ai:pass");
+    }
+
+    @Test
     void invoiceAndPreCheckoutNeverGrantAccessWithoutASettledReceipt() throws Exception {
         stars.invoice(42);
         var captured = ArgumentCaptor.forClass(SendInvoice.class);

@@ -1,5 +1,10 @@
 package com.tcleaner.dashboard.config;
 
+import com.tcleaner.dashboard.auth.DashboardUserDetails;
+import com.tcleaner.dashboard.domain.DashboardRole;
+import jakarta.servlet.http.Cookie;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.security.authorization.AuthorizationDecision;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.annotation.Order;
@@ -65,7 +70,9 @@ public class DashboardSecurityConfig {
     @Bean
     @Order(3)
     public SecurityFilterChain dashboardFilterChain(HttpSecurity http,
-                                                     DashboardAccessDeniedHandler accessDeniedHandler) throws Exception {
+                                                     DashboardAccessDeniedHandler accessDeniedHandler,
+                                                     @Value("${dashboard.auth.admin.telegram-id}") long owner)
+            throws Exception {
         http
             .securityMatcher("/dashboard/**")
             .headers(headers -> headers
@@ -82,7 +89,14 @@ public class DashboardSecurityConfig {
                     "/dashboard/assets/**", "/dashboard/css/**",
                     "/dashboard/js/**", "/dashboard/vendor/**",
                     "/dashboard/img/**").permitAll()
-                .anyRequest().hasRole("ADMIN"))
+                .anyRequest().access((authentication, request) -> {
+                    var authn = authentication.get();
+                    return new AuthorizationDecision(authn.isAuthenticated()
+                            && authn.getPrincipal() instanceof DashboardUserDetails principal
+                            && principal.verifiedFor(owner)
+                            && authn.getAuthorities().stream()
+                                    .anyMatch(a -> DashboardRole.ADMIN.authority().equals(a.getAuthority())));
+                }))
             .exceptionHandling(ex -> ex
                 .authenticationEntryPoint(new LoginUrlAuthenticationEntryPoint("/dashboard/login"))
                 .accessDeniedHandler(accessDeniedHandler))
@@ -90,7 +104,17 @@ public class DashboardSecurityConfig {
                 .logoutUrl("/dashboard/logout")
                 .logoutSuccessUrl("/dashboard/login?logout")
                 .invalidateHttpSession(true)
-                .deleteCookies("JSESSIONID", "tg_uid")
+                .deleteCookies("JSESSIONID") // Also expire the previous root-scoped session cookie.
+                .addLogoutHandler((request, response, authentication) -> {
+                    for (String name : new String[]{"tg_uid", "JSESSIONID"}) {
+                        Cookie removed = new Cookie(name, "");
+                        removed.setPath("/dashboard");
+                        removed.setSecure(request.isSecure());
+                        removed.setHttpOnly("JSESSIONID".equals(name));
+                        removed.setMaxAge(0);
+                        response.addCookie(removed);
+                    }
+                })
                 .permitAll()
             );
 
