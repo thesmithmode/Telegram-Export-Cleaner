@@ -165,6 +165,19 @@ class AiVaultTest {
     }
 
     @Test
+    void delayedTimeoutCannotReplaceAnUndeliveredAnswer() {
+        String export = vault.register(42, FIXTURE);
+        var credential = new AiVault.Credential("openai", "revision", true);
+        var model = new AiProviders.Model("fixture", 1024, null, null);
+        String id = vault.rememberRecap(42, export, credential, "new question", false, model, "paid answer");
+        assertThatThrownBy(() -> vault.rememberRecap(42, export, credential, "old timeout", true, model))
+                .isInstanceOf(AiVault.Unavailable.class);
+        assertThat(vault.pendingDelivery(42, export)).contains(id);
+        assertThat(vault.unsentAnswer(42, id)).contains("paid answer");
+        assertThat(vault.recovery(42, id).orElseThrow().instruction()).isEqualTo("new question");
+    }
+
+    @Test
     void deliveryCheckpointsAreEncryptedAndCannotOverwriteNewerAnswers() {
         var export = vault.register(42, FIXTURE);
         var credential = new AiVault.Credential("openai", "revision", true);
