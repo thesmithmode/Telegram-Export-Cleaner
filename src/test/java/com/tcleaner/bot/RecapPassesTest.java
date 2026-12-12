@@ -1,0 +1,274 @@
+package com.tcleaner.bot;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.tcleaner.ai.AiProviders;
+import com.tcleaner.ai.AiVault;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
+
+import java.nio.file.Path;
+import java.time.Instant;
+import java.util.Base64;
+import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+class RecapPassesTest {
+    static final String CONFIG = """
+            {"price":25,"quota":1,"kb":1,"support":"@test_support","terms":"https://example.test/terms",
+             "routes":[{"provider":"openai","model":"test-model","key":"sk-proj-synthetic_fixture_123456"}]}
+            """;
+    private JdbcTemplate db;
+    private AiVault vault;
+    private AiProviders providers;
+    private AiProviders.Adapter adapter;
+    private RecapPasses passes;
+
+    static JdbcTemplate database(Path folder) {
+        var source = new DriverManagerDataSource("jdbc:sqlite:" + folder.resolve("orders.db"));
+        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/recap-passes.sql")).execute(source);
+        return new JdbcTemplate(source);
+    }
+
+    static AiVault vault(JdbcTemplate db) {
+        return new AiVault(db, Base64.getEncoder().encodeToString(new byte[32]), "");
+    }
+
+    @BeforeEach
+    void init(@TempDir Path folder) {
+        db = database(folder);
+        vault = vault(db);
+        providers = mock(AiProviders.class);
+        adapter = mock(AiProviders.Adapter.class);
+        when(providers.get("openai")).thenReturn(adapter);
+        when(adapter.id()).thenReturn("openai");
+        when(adapter.models()).thenReturn(List.of());
+        passes = configure(CONFIG);
+    }
+
+    private RecapPasses configure(String config) {
+        return new RecapPasses(db, vault, providers, new ObjectMapper(), config);
+    }
+
+    private String settled() {
+        String id = passes.order(42);
+        assertThat(passes.approve(42, id, "checkout", "XTR", 25)).isTrue();
+        assertThat(passes.record(42, id, "XTR", 25, "charge", false)).isTrue();
+        return id;
+    }
+
+    @Test
+    void unavailableConfigurationCannotSellOrSpend() {
+        var disabled = configure(" ");
+        assertThat(disabled.enabled()).isFalse();
+        assertThat(disabled.active(42)).isEmpty();
+        assertThatThrownBy(() -> disabled.order(42)).isInstanceOf(AiVault.Unavailable.class);
+        assertThat(disabled.approve(42, "order", "checkout", "XTR", 25)).isFalse();
+        assertThatThrownBy(() -> disabled.generate(42, "order", "Q", "T", () -> {}))
+                .isInstanceOf(RecapPasses.Exhausted.class);
+        vault = new AiVault(db, "", "");
+        assertThat(configure(CONFIG).enabled()).isFalse();
+    }
+
+    @Test
+    void malformedPricesQuotasAndSecretsFailWithoutEchoingConfiguration() {
+        for (String invalid : List.of(CONFIG.replace("25,", "10001,"), CONFIG.substring(0, CONFIG.length() - 3),
+                CONFIG.replace("25,", "0,"), CONFIG.replace("\"quota\":1", "\"quota\":0"),
+                CONFIG.replace("\"quota\":1", "\"quota\":10001"), CONFIG.replace("\"kb\":1", "\"kb\":0"),
+                CONFIG.replace("\"kb\":1", "\"kb\":2049"), CONFIG.replace("https:", "http:"),
+                CONFIG.replace("@test_support", "@x"), CONFIG.replace("sk-proj-", "bad-"))) {
+            assertInvalid(invalid);
+        }
+        assertThat(passes.routes()).contains("openai/test-model").doesNotContain("sk-proj-");
+    }
+
+    private void assertInvalid(String config) {
+        assertThatThrownBy(() -> configure(config)).isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Invalid RECAP_STARS_CONFIG").hasNoCause();
+    }
+
+    @Test
+    void checkoutReservesOnlyTheQuotedOwnerAmountAndQuota() {
+        String first = passes.order(42);
+        String other = passes.order(42);
+        assertThat(passes.record(42, first, "XTR", 25, "before", false)).isFalse();
+        assertThat(passes.approve(43, first, "wrong", "XTR", 25)).isFalse();
+        assertThat(passes.approve(42, first, "wrong", "EUR", 25)).isFalse();
+        assertThat(passes.approve(42, first, "wrong", "XTR", 24)).isFalse();
+        assertThat(configure(CONFIG.replace("\"quota\":1", "\"quota\":2"))
+                .approve(42, first, "wrong", "XTR", 25)).isFalse();
+        assertThat(passes.approve(42, first, "first", "XTR", 25)).isTrue();
+        assertThat(passes.approve(42, first, "first", "XTR", 25)).isTrue();
+        assertThat(passes.approve(42, first, "changed", "XTR", 25)).isFalse();
+        assertThat(passes.approve(42, other, "second", "XTR", 25)).isFalse();
+        assertThat(passes.active(42)).isEmpty();
+        db.update("UPDATE recap_orders SET reserved_until=0 WHERE id=?", first);
+        assertThat(passes.approve(42, other, "second", "XTR", 25)).isTrue();
+    }
+
+    @Test
+    void unapprovedExpiredOrdersArePurgedWithoutLosingDelayedReceipts() {
+        String old = passes.order(42);
+        String approved = passes.order(42);
+        assertThat(passes.approve(42, approved, "first", "XTR", 25)).isTrue();
+        db.update("UPDATE recap_orders SET created=unixepoch()-1900, reserved_until=0");
+        assertThat(passes.approve(42, old, "second", "XTR", 25)).isFalse();
+        passes.order(42);
+        assertThat(db.queryForObject("SELECT count(*) FROM recap_orders WHERE id=?", Integer.class, old)).isZero();
+        var restarted = configure(CONFIG.replace("25,", "50,"));
+        assertThat(restarted.record(42, approved, "XTR", 25, "charge", false)).isTrue();
+        var pass = restarted.active(42).orElseThrow();
+        assertThat(pass.id()).isEqualTo(approved);
+        assertThat(pass.maxBytes()).isEqualTo(1024);
+        assertThat(pass.remaining()).isOne();
+        assertThat(pass.expires()).isBetween(Instant.now().getEpochSecond() + 2591900,
+                Instant.now().getEpochSecond() + 2592001);
+        assertThatThrownBy(() -> restarted.order(42)).isInstanceOf(AiVault.Unavailable.class);
+        db.update("UPDATE recap_orders SET expires=unixepoch()-1");
+        assertThat(restarted.active(42)).isEmpty();
+        assertThatThrownBy(() -> restarted.generate(42, approved, "Q", "T", () -> {}))
+                .isInstanceOf(RecapPasses.Exhausted.class);
+    }
+
+    @Test
+    void replayAndForeignReceiptsCannotGrantAccessOrRefundSomeoneElse() {
+        String first = settled();
+        String other = passes.order(43);
+        assertThat(passes.approve(43, other, "checkout", "XTR", 25)).isFalse();
+        assertThat(passes.approve(43, other, "checkout2", "XTR", 25)).isTrue();
+        assertThat(passes.record(43, other, "XTR", 25, "charge", false)).isFalse();
+        assertThat(passes.record(43, first, "XTR", 25, "charge", true)).isFalse();
+        assertThat(passes.record(42, first, "XTR", 25, "charge", false)).isFalse();
+        assertThat(passes.record(42, first, "XTR", 25, "unrelated", true)).isFalse();
+        assertThat(passes.record(42, first, "USD", 25, "charge", true)).isFalse();
+        assertThat(passes.record(42, first, "XTR", 26, "charge", true)).isFalse();
+        assertThat(passes.record(42, first, "XTR", 25, null, true)).isFalse();
+        assertThat(passes.record(42, first, "XTR", 25, " ", true)).isFalse();
+        assertThat(passes.active(43)).isEmpty();
+        assertThat(passes.active(42)).isPresent();
+        assertThat(passes.record(42, first, "XTR", 25, "charge", true)).isTrue();
+        assertThat(passes.record(42, first, "XTR", 25, "charge", true)).isFalse();
+        assertThat(passes.active(42)).isEmpty();
+        assertThatThrownBy(() -> passes.generate(42, first, "Q", "T", () -> {}))
+                .isInstanceOf(RecapPasses.Exhausted.class);
+    }
+
+    @Test
+    void refundBeforePaymentSurvivesRestartAndDisabledSales() {
+        String id = passes.order(42);
+        assertThat(passes.approve(42, id, "checkout", "XTR", 25)).isTrue();
+        assertThat(configure("").record(42, id, "XTR", 25, "receipt", true)).isTrue();
+        assertThat(configure(CONFIG).record(42, id, "XTR", 25, "receipt", false)).isFalse();
+        assertThat(passes.active(42)).isEmpty();
+    }
+
+    @Test
+    void concurrentCheckoutsAndLastCreditHaveOneWinner() throws Exception {
+        String a = passes.order(42);
+        String b = passes.order(42);
+        assertThat(race(() -> passes.approve(42, a, "a", "XTR", 25),
+                () -> passes.approve(42, b, "b", "XTR", 25))).containsExactlyInAnyOrder(true, false);
+        String id = db.queryForObject("SELECT id FROM recap_orders WHERE checkout IS NOT NULL", String.class);
+        assertThat(passes.record(42, id, "XTR", 25, "charge", false)).isTrue();
+        when(adapter.generateRecap(any(), any(), anyString(), anyString())).thenReturn("Answer");
+        Callable<Boolean> spend = () -> {
+            try {
+                return passes.generate(42, id, "Q", "T", () -> {}).equals("Answer");
+            } catch (RecapPasses.Exhausted expected) {
+                return false;
+            }
+        };
+        assertThat(race(spend, spend)).containsExactlyInAnyOrder(true, false);
+        verify(adapter).generateRecap(any(), any(), anyString(), anyString());
+        assertThat(passes.active(42).orElseThrow().remaining()).isZero();
+    }
+
+    private List<Boolean> race(Callable<Boolean> first, Callable<Boolean> second) throws Exception {
+        var start = new CyclicBarrier(2);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var a = pool.submit(() -> { start.await(5, TimeUnit.SECONDS); return first.call(); });
+            var b = pool.submit(() -> { start.await(5, TimeUnit.SECONDS); return second.call(); });
+            return List.of(a.get(10, TimeUnit.SECONDS), b.get(10, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void rejectedRequestsDoNotSpendButAProviderTimeoutCountsAsAnAttempt() {
+        String id = settled();
+        assertThatThrownBy(() -> passes.generate(43, id, "Q", "T", () -> {}))
+                .isInstanceOf(RecapPasses.Exhausted.class);
+        assertThatThrownBy(() -> passes.generate(42, id, "Q", "я".repeat(513), () -> {}))
+                .isInstanceOf(RecapPasses.Exhausted.class);
+        assertThatThrownBy(() -> passes.generate(42, id, "Q", "T", () -> {
+            throw new CancellationException();
+        })).isInstanceOf(CancellationException.class);
+        assertThat(passes.active(42).orElseThrow().remaining()).isOne();
+        when(adapter.generateRecap(any(), any(), anyString(), anyString()))
+                .thenThrow(new AiProviders.Failure(AiProviders.Error.TIMEOUT));
+        assertThatThrownBy(() -> passes.generate(42, id, "Q", "я".repeat(512), () -> {}))
+                .isInstanceOf(AiProviders.Failure.class);
+        assertThat(passes.active(42).orElseThrow().remaining()).isZero();
+        assertThatThrownBy(() -> passes.generate(42, id, "Q", "T", () -> {}))
+                .isInstanceOf(RecapPasses.Exhausted.class);
+        verify(adapter).generateRecap(any(), any(), anyString(), anyString());
+    }
+
+    @Test
+    void freeDailyQuotaIsOwnerScopedAndNeverCallsPaidAdapter() {
+        var freeModel = mock(AiProviders.Adapter.class);
+        when(freeModel.id()).thenReturn("openrouter");
+        when(providers.get("openrouter")).thenReturn(freeModel);
+        when(freeModel.generateRecap(any(), any(), anyString(), anyString())).thenReturn("Free");
+        String config = CONFIG.replace("[{", """
+                [{"provider":"openrouter","model":"openrouter/free","key":"sk-or-v1-synthetic_value_12345"},
+                {
+                """);
+        var disabled = configure("");
+        assertThat(disabled.access(42)).isEmpty();
+        assertThatThrownBy(() -> disabled.generateFree(42, "Q", "T", () -> {}))
+                .isInstanceOf(RecapPasses.Exhausted.class);
+        assertThat(passes.access(42)).isEmpty();
+        assertThatThrownBy(() -> passes.generateFree(42, "Q", "T", () -> {}))
+                .isInstanceOf(RecapPasses.Exhausted.class);
+        var mixed = configure(config);
+        var daily = mixed.access(42).orElseThrow();
+        assertThat(daily.id()).isEqualTo(RecapPasses.FREE);
+        assertThat(daily.remaining()).isEqualTo(3);
+        assertThat(daily.maxBytes()).isEqualTo(1024);
+        assertThat(mixed.disclosure(daily.id())).contains("openrouter/free").doesNotContain("openai");
+        assertThatThrownBy(() -> mixed.generateFree(42, "Q", "я".repeat(513), () -> {}))
+                .isInstanceOf(RecapPasses.Exhausted.class);
+        for (int i = 0; i < 3; i++) {
+            assertThat(mixed.generateFree(42, "Q", "я".repeat(512), () -> {})).isEqualTo("Free");
+        }
+        assertThatThrownBy(() -> mixed.generateFree(42, "Q", "T", () -> {}))
+                .isInstanceOf(RecapPasses.Exhausted.class);
+        assertThat(configure(config).access(42).orElseThrow().remaining()).isZero();
+        assertThat(mixed.access(43).orElseThrow().remaining()).isEqualTo(3);
+        db.update("UPDATE recap_free_day SET day=day-1");
+        assertThat(mixed.generateFree(42, "Q", "T", () -> {})).isEqualTo("Free");
+        assertThat(mixed.access(42).orElseThrow().remaining()).isEqualTo(2);
+        String paid = settled();
+        assertThat(mixed.access(42).orElseThrow().id()).isEqualTo(paid);
+        assertThat(mixed.disclosure(paid)).contains("openai");
+        assertThatThrownBy(() -> mixed.generateFree(42, "Q", "T", () -> {}))
+                .isInstanceOf(RecapPasses.Exhausted.class);
+        verify(adapter, org.mockito.Mockito.never()).generateRecap(any(), any(), anyString(), anyString());
+    }
+}

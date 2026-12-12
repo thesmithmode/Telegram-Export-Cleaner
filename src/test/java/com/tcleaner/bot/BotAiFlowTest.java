@@ -113,6 +113,65 @@ class BotAiFlowTest {
 
 
     @Test
+    void passCheckoutRequiresCurrentOfferForSameAccountAndNeverBillsOnView() {
+        var passes = mock(RecapPasses.class);
+        var stars = mock(BotStars.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "passes", passes);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "stars", stars);
+        callback(OWNER, "ai:pass");
+        when(passes.enabled()).thenReturn(true);
+        when(passes.routes()).thenReturn("free → openai");
+        callback(OWNER, "ai:pass", 517);
+        String buy = lastEditedButton(517, "ai:buy:");
+        callback(OTHER, buy);
+        verify(stars, never()).invoice(anyLong());
+        callback(OWNER, buy);
+        verify(stars).invoice(OWNER);
+        when(passes.active(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("paid", 2000000000, 9, 1024)));
+        callback(OWNER, buy);
+        verify(stars).invoice(OWNER);
+        callback(OWNER, "ai:pass");
+        assertThat(lastMarkup().getKeyboard()).hasSize(1);
+    }
+
+    @Test
+    void managedAccessDisclosesRouteAndRechecksRemainingBeforeEveryRequest() throws Exception {
+        var passes = mock(RecapPasses.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "passes", passes);
+        when(passes.enabled()).thenReturn(true);
+        when(passes.routes()).thenReturn("free → openai");
+        when(passes.disclosure("daily")).thenReturn("free");
+        String open = "ai:export:" + register(EXPORT);
+        when(passes.access(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("daily",0,3,1024)));
+        when(passes.generateFree(eq(OWNER), anyString(), eq(EXPORT), any())).thenReturn("Daily answer");
+        callback(OWNER, open);
+        var summary = lastButton("ai:summary:");
+        callback(OWNER, summary);
+        awaitAnalysisWorkers();
+        verify(messenger).sendSensitive(OWNER, "Daily answer", null);
+        callback(OWNER, summary);
+        verify(passes).generateFree(eq(OWNER), anyString(), eq(EXPORT), any());
+        when(passes.access(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("daily",0,0,1024)));
+        callback(OWNER, open);
+        assertThat(lastButton("ai:pass")).isEqualTo("ai:pass");
+        when(passes.access(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("paid",2000000000,1,1)));
+        callback(OWNER, open);
+        assertThat(lastButton("ai:pickrecap:")).isNotBlank();
+        when(passes.access(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("paid",2000000000,1,1024)));
+        when(passes.generate(eq(OWNER), eq("paid"), anyString(), eq(EXPORT), any())).thenReturn("Paid answer");
+        callback(OWNER, open);
+        callback(OWNER, lastButton("ai:summary:"));
+        awaitAnalysisWorkers();
+        verify(messenger).sendSensitive(OWNER, "Paid answer", null);
+        verify(adapter, never()).generateRecap(any(), any(), any(), any());
+        callback(OWNER, lastButton("ai:another:"));
+        var stale = lastButton("ai:summary:");
+        when(passes.access(OWNER)).thenReturn(Optional.empty());
+        callback(OWNER, stale);
+        verify(passes).generate(eq(OWNER), eq("paid"), anyString(), eq(EXPORT), any());
+    }
+
+    @Test
     void failedKeyScreenEditBindsNavigationToReplacementCard() {
         when(messenger.tryEditMessageWithOutcome(eq(OWNER), eq(712), anyString(), any()))
                 .thenReturn(BotMessenger.EditOutcome.PERMANENT_FAILURE);
@@ -1739,8 +1798,10 @@ class BotAiFlowTest {
         var requested = new ExportJobProducer.CancelRequestResult(ExportJobProducer.CancelStatus.REQUESTED, false);
         when(producer.requestCancelIfCurrent(eq(OWNER), anyString())).thenReturn(requested);
         var sessions = new BotSessionRegistry();
+        var returningUsers = mock(BotUserUpserter.class);
+        when(returningUsers.getLanguage(anyLong())).thenReturn(Optional.of("en"));
         var handler = new ExportBotCommandHandler(producer, messenger, mock(BotI18n.class), mock(BotKeyboards.class),
-                sessions, mock(BotUserUpserter.class), mock(QueueDisplayBuilder.class));
+                sessions, returningUsers, mock(QueueDisplayBuilder.class));
         var bot = pollingBot(mock(BotSecurityGate.class), handler);
         try {
             if (saturated) {

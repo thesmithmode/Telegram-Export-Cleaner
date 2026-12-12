@@ -26,6 +26,8 @@ secrets:
     environment: REDIS_PASSWORD
   telegram_session_string:
     environment: TELEGRAM_SESSION_STRING
+  recap_stars_config:
+    environment: RECAP_STARS_CONFIG
   ai_master_key:
     environment: AI_MASTER_KEY
   ai_previous_master_key:
@@ -214,6 +216,11 @@ services:
       # TON-адрес для секции "Поддержать" на /dashboard/about. Пусто → секция скрыта.
       - DONATE_TON=${DONATE_TON:-}
     secrets:
+      - source: recap_stars_config
+        target: RECAP_STARS_CONFIG
+        uid: "100"
+        gid: "101"
+        mode: 0400
       - source: ai_master_key
         target: AI_MASTER_KEY
         uid: "100"

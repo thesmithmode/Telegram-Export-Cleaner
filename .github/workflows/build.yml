@@ -171,6 +171,7 @@ jobs:
           JAVA_API_KEY: ${{ secrets.JAVA_API_KEY }}
           REDIS_PASSWORD: ${{ secrets.REDIS_PASSWORD }}
           AI_ANALYSIS_ENABLED: ${{ vars.AI_ANALYSIS_ENABLED }}
+          RECAP_STARS_CONFIG: ${{ secrets.RECAP_STARS_CONFIG }}
           AI_MASTER_KEY: ${{ secrets.AI_MASTER_KEY }}
           AI_PREVIOUS_MASTER_KEY: ${{ secrets.AI_PREVIOUS_MASTER_KEY }}
           DONATE_TON: ${{ secrets.DONATE_TON }}
@@ -208,6 +209,7 @@ jobs:
             write_env JAVA_API_KEY
             write_env REDIS_PASSWORD
             write_env AI_ANALYSIS_ENABLED
+            write_env RECAP_STARS_CONFIG
             write_env AI_MASTER_KEY
             write_env AI_PREVIOUS_MASTER_KEY
             write_env DONATE_TON

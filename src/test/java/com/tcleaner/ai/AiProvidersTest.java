@@ -182,6 +182,33 @@ class AiProvidersTest {
     }
 
     @Test
+    void lunaUsesLowReasoningOnlyInItsOwnResponsesRequests() {
+        var json = new ObjectMapper();
+        var adapter = new AiProviders(json, request -> {
+            if (request.method().equals("GET")) {
+                return reply(200, """
+                        {"data":[{"id":"gpt-6-luna"},{"id":"gpt-4.1-mini"}]}
+                        """);
+            }
+            assertThat(request.uri().getPath()).isEqualTo("/v1/responses");
+            var payload = json.readTree(body(request.bodyPublisher().orElseThrow()));
+            assertThat(payload.path("store").booleanValue()).isFalse();
+            if (payload.path("model").asText().equals("gpt-6-luna")) {
+                assertThat(payload.at("/reasoning/effort").asText()).isEqualTo("low");
+                assertThat(payload.path("max_output_tokens").asInt()).isEqualTo(1024);
+            } else {
+                assertThat(payload.has("reasoning")).isFalse();
+            }
+            return reply(200, """
+                    {"status":"completed","output":[{"content":[{"type":"output_text","text":"OK"}]}]}
+                    """);
+        }, "", "").get("openai");
+        var models = adapter.listTextModels(bytes(FAKE));
+        assertThat(models).extracting(AiProviders.Model::id).containsExactlyInAnyOrder("gpt-6-luna", "gpt-4.1-mini");
+        models.forEach(model -> adapter.probeRecap(bytes(FAKE), model));
+    }
+
+    @Test
     void geminiAuthKeysAreRecognizedEvenOutsideTheCredentialFlow() {
         String key = "AQ.synthetic_fixture_1234567890123456789";
         assertThat(AiProviders.recognizableKey(key)).isTrue();

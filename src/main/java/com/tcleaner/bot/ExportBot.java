@@ -127,6 +127,8 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private BotAiFlow aiFlow;
     @org.springframework.beans.factory.annotation.Autowired
+    private BotStars stars;
+    @org.springframework.beans.factory.annotation.Autowired
     private BotSubscriptionCommands subscriptionCommands;
     @Value("${dashboard.auth.admin.telegram-id:0}")
     private long dashboardAdmin;
@@ -206,7 +208,13 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
                 // update has been admitted to the in-memory owner queue.
                 // The queue preserves per-owner order; completion is not the
                 // acknowledgement boundary.
-                enqueueUpdate(update);
+                try {
+                    if (stars == null || !stars.handle(update)) enqueueUpdate(update);
+                } catch (org.springframework.dao.DataAccessException unavailable) {
+                    // Stop at this offset: retry this receipt and all following updates in order.
+                    recordConsumeError();
+                    return;
+                }
                 pollingAcknowledgements.finished(update.getUpdateId());
             }
         }
@@ -569,6 +577,7 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
                 message.setText(command.group(1) + input.substring(command.end()));
             }
         }
+        if (stars != null && stars.support(message.getFrom().getId(), message.getText())) return;
         if (commandHandler.needsLanguage(message.getFrom().getId())) {
             // A pasted credential still needs protection on the very first update.
             if (com.tcleaner.ai.AiProviders.recognizableKey(message.getText())) {

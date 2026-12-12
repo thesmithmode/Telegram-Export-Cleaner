@@ -99,7 +99,7 @@ public class AiProviders {
     public static int probeOutputTokens(String provider, Model model) {
         String id = model.id();
         boolean reasoning = !model.disableThinking() && switch (provider) {
-            case "openai" -> id.matches("(gpt-5|o[134])([.-].*)?");
+            case "openai" -> id.equals("gpt-6-luna") || id.matches("(gpt-5|o[134])([.-].*)?");
             case "google" -> id.startsWith("gemini-2.5-pro") || id.equals("gemini-2.5-flash")
                     || id.matches("gemini-3(\\.[0-9]+)?-(pro|flash)(-preview.*)?");
             case "minimax" -> id.equals("MiniMax-M4") || id.equals("MiniMax-M3.1-Flash");
@@ -441,7 +441,8 @@ public class AiProviders {
             }
             Model known = models.stream().filter(m -> m.id().equals(name)).findFirst().orElse(null);
             boolean supported = switch (id) {
-                case "openai" -> known != null || name.matches("(gpt-(4o?|5)([.-].*)?|o[134]([.-].*)?|ft:gpt-[45].*)")
+                case "openai" -> known != null || name.equals("gpt-6-luna")
+                        || name.matches("(gpt-(4o?|5)([.-].*)?|o[134]([.-].*)?|ft:gpt-[45].*)")
                         && !name.matches(".*(audio|realtime|transcribe|tts|image|embedding|moderation|chat-latest|search).*");
                 case "anthropic" -> name.startsWith("claude-");
                 case "google" -> name.startsWith("gemini-")
@@ -493,9 +494,15 @@ public class AiProviders {
         private String generateText(byte[] secret, Model model, String instruction, String prompt) {
             var input = List.of(Map.of("role", "user", "content", prompt));
             JsonNode result = switch (protocol) {
-                case RESPONSES -> call(secret, "/responses", Map.of(
-                        "model", model.id(), "instructions", instruction, "input", input,
-                        "store", false, "max_output_tokens", model.outputTokens()));
+                case RESPONSES -> {
+                    Map<String, Object> request = new java.util.LinkedHashMap<>(Map.of(
+                            "model", model.id(), "instructions", instruction, "input", input,
+                            "store", false, "max_output_tokens", model.outputTokens()));
+                    if ("gpt-6-luna".equals(model.id())) {
+                        request.put("reasoning", Map.of("effort", "low"));
+                    }
+                    yield call(secret, "/responses", request);
+                }
                 case MESSAGES -> call(secret, "/messages", Map.of(
                         "model", model.id(), "system", instruction, "messages", input,
                         "max_tokens", model.outputTokens()));

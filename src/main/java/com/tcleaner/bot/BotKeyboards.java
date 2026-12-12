@@ -26,6 +26,7 @@ public class BotKeyboards {
     static final String NEW_EXPORT = "export:new";
     static final String RANGE_AGAIN = "range_again:";
     static final String RETRY_EXPORT = "retry_export";
+    static final String KEEP_TARGET = "keep_target";
     static final String CHANGE_TARGET = "change_target";
     static final String KEEP_FROM = "keep_from";
     static final String CANCEL_REMINDER = "cancel_reminder:";
@@ -33,7 +34,7 @@ public class BotKeyboards {
 
     static boolean isRangeAction(String action) {
         return switch (action) {
-            case RETRY_EXPORT, KEEP_FROM, CHANGE_TARGET, ExportBot.CB_EXPORT_ALL, ExportBot.CB_DATE_RANGE, ExportBot.CB_FROM_START, ExportBot.CB_TO_TODAY,
+            case RETRY_EXPORT, KEEP_FROM, CHANGE_TARGET, KEEP_TARGET, ExportBot.CB_EXPORT_ALL, ExportBot.CB_DATE_RANGE, ExportBot.CB_FROM_START, ExportBot.CB_TO_TODAY,
                     ExportBot.CB_LAST_24H, ExportBot.CB_LAST_3D, ExportBot.CB_LAST_7D, ExportBot.CB_LAST_30D,
                     ExportBot.CB_BACK_TO_MAIN, ExportBot.CB_BACK_TO_DATE_CHOICE, ExportBot.CB_BACK_TO_FROM_DATE -> true;
             default -> false;
@@ -51,7 +52,7 @@ public class BotKeyboards {
                             button(lang, "bot.button.back", ExportBot.CB_BACK_TO_DATE_CHOICE),
                             button(lang, "bot.button.main_menu", ExportBot.CB_BACK_TO_MAIN)))
                     .build();
-            case IDLE -> throw new IllegalStateException("No active export prompt");
+            case IDLE, AWAITING_TARGET -> throw new IllegalStateException("No active export prompt");
         };
         keyboard.getKeyboard().forEach(row -> row.forEach(button ->
                 button.setCallbackData(session.bind(button.getCallbackData()))));
@@ -60,6 +61,7 @@ public class BotKeyboards {
 
     private final BotI18n i18n;
     private final BooleanSupplier aiEnabled;
+    @Autowired private RecapPasses passes;
 
     public BotKeyboards(BotI18n i18n) {
         this(i18n, () -> false);
@@ -123,6 +125,9 @@ public class BotKeyboards {
                         preserveLinks ? SETTINGS_LINKS_DISABLE : SETTINGS_LINKS_ENABLE)))
                 .keyboardRow(new InlineKeyboardRow(
                         button(lang, "bot.settings.change_language", ExportBot.CB_SETTINGS_LANGUAGE)));
+        if (passes != null && passes.enabled()) {
+            markup.keyboardRow(new InlineKeyboardRow(button(lang, "bot.ai.pass_title", "ai:pass")));
+        }
         if (aiEnabled.getAsBoolean()) {
             markup.keyboardRow(new InlineKeyboardRow(button(lang, "bot.ai.add", "ai:add")))
                     .keyboardRow(new InlineKeyboardRow(button(lang, "bot.ai.keys_title", "ai:keys")));
@@ -132,8 +137,13 @@ public class BotKeyboards {
     }
 
     InlineKeyboardMarkup targetKeyboard(BotLanguage lang, UserSession session) {
-        return InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
-                button(lang, "bot.button.back", session.bind(ExportBot.CB_BACK_TO_MAIN)))).build();
+        var keyboard = InlineKeyboardMarkup.builder();
+        if (session.getState() == UserSession.State.AWAITING_TARGET && session.getChatDisplay() != null) {
+            keyboard.keyboardRow(new InlineKeyboardRow(InlineKeyboardButton.builder()
+                    .text(session.getChatDisplay()).callbackData(session.bind(KEEP_TARGET)).build()));
+        }
+        return keyboard.keyboardRow(new InlineKeyboardRow(
+                button(lang, "bot.button.main_menu", session.bind(ExportBot.CB_BACK_TO_MAIN)))).build();
     }
 
     InlineKeyboardMarkup activeExportKeyboard(BotLanguage lang, String taskId) {
