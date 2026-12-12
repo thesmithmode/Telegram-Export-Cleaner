@@ -10,6 +10,29 @@ import java.util.stream.Collectors;
 
 /** Explicit service-owned routes. Only the last route can be billable. */
 public final class RecapRouter {
+    // Standard Responses API, gpt-6-luna only. Count in tenths of a microdollar.
+    // 1 USD = 10,000,000 units. 60% of the current $0.013 developer reward per Star.
+    private static final long STAR_BUDGET = 78_000;
+    private static final int INPUT_LIMIT = 160_000;
+    private static final int MAX_CREDITS = 5;
+
+    public static boolean withinBudget(int price, int attempts) {
+        long worstCase = INPUT_LIMIT + 5L * AiAnalysis.OUTPUT_TOKENS;
+        return (attempts + (long) MAX_CREDITS) * worstCase <= price * STAR_BUDGET;
+    }
+
+    // Count the JSON envelope including escaping, not Java characters. Leave 8K
+    // extra for instructions and message framing. No tools, previous responses or files.
+    public static void checkSize(String instruction, String export) {
+        try {
+            int length = JSON.writeValueAsBytes(java.util.Map.of("instruction", instruction, "export", export)).length;
+            if (length > INPUT_LIMIT - 8192) throw new AiProviders.Failure(AiProviders.Error.CONTEXT);
+        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+            throw new AiProviders.Failure(AiProviders.Error.RESPONSE);
+        }
+    }
+
+    private static final com.fasterxml.jackson.databind.ObjectMapper JSON = new com.fasterxml.jackson.databind.ObjectMapper();
     private static final class Route {
         final AiProviders.Adapter adapter;
         final AiProviders.Model model;
@@ -50,7 +73,9 @@ public final class RecapRouter {
                 throw invalid();
             }
             AiProviders.Adapter adapter = providers.get(provider);
-            AiProviders.Model selected = adapter.models().stream().filter(m -> m.id().equals(model))
+            AiProviders.Model selected = last
+                    ? new AiProviders.Model(model, INPUT_LIMIT, null, null)
+                    : adapter.models().stream().filter(m -> m.id().equals(model))
                     .findFirst().orElseGet(() -> new AiProviders.Model(model, 28_000, null, null));
             entries.add(new Route(adapter, selected, key));
         }
@@ -62,7 +87,7 @@ public final class RecapRouter {
 
     private static boolean validModel(String provider, String model, boolean last) {
         if (last) {
-            return "openai".equals(provider) && model.matches("[a-zA-Z0-9][a-zA-Z0-9._:-]{0,119}");
+            return "openai".equals(provider) && model.equals("gpt-6-luna");
         }
         return switch (provider) {
             case "zai" -> model.equals("glm-4.5-flash");
@@ -98,6 +123,7 @@ public final class RecapRouter {
     }
 
     public String generate(String instruction, String export, Runnable checkActive) {
+        checkSize(instruction, export);
         return generate(instruction, export, checkActive, routes.size());
     }
 
