@@ -170,6 +170,7 @@ code, kbd {
     height: 28px;
     width: auto;
     display: block;
+    flex-shrink: 0;
 }
 
 .dashboard-header__title {
