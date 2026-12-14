@@ -79,6 +79,119 @@ class StarsAdminControllerTest {
     }
 
     @Test
+    void rejectsInvalidOwnerFiltersAndPageBounds() throws Exception {
+        for (String endpoint : new String[]{API, API + "/rights", API + "/usage"}) {
+            for (String[] invalid : new String[][]{{"page", "-1"}, {"size", "0"}, {"size", "101"}}) {
+                mvc.perform(get(endpoint).param(invalid[0], invalid[1]).with(user(DashboardTestUsers.admin())))
+                        .andExpect(status().isBadRequest());
+            }
+        }
+        for (String request : new String[]{API + "/rights?owner=0", API + "/rights?owner=-1",
+                API + "/usage?owner=0", API + "/overrides?owner=-1"}) {
+            mvc.perform(get(request).with(user(DashboardTestUsers.admin()))).andExpect(status().isBadRequest());
+        }
+    }
+
+    @Test
+    void rejectsInvalidBalanceOperationsAndAmounts() throws Exception {
+        String[] invalid = {
+                "{\"owner\":0,\"source\":\"free\",\"planId\":\"free\",\"operation\":\"add\",\"amount\":1,\"expectedRemaining\":0,\"reason\":\"x\"}",
+                "{\"owner\":42,\"source\":\"free\",\"planId\":\"free\",\"operation\":\"add\",\"amount\":-1,\"expectedRemaining\":0,\"reason\":\"x\"}",
+                "{\"owner\":42,\"source\":\"free\",\"planId\":\"free\",\"operation\":\"add\",\"amount\":1,\"expectedRemaining\":-1,\"reason\":\"x\"}",
+                "{\"owner\":42,\"source\":\"free\",\"planId\":\"free\",\"operation\":\"multiply\",\"amount\":1,\"expectedRemaining\":0,\"reason\":\"x\"}",
+                "{\"owner\":42,\"source\":\"other\",\"planId\":\"free\",\"operation\":\"add\",\"amount\":1,\"expectedRemaining\":0,\"reason\":\"x\"}",
+                "{\"owner\":42,\"source\":\"free\",\"planId\":\"free\",\"operation\":\"set\",\"amount\":10001,\"expectedRemaining\":0,\"reason\":\"x\"}",
+                "{\"owner\":42,\"source\":\"free\",\"planId\":\"free\",\"operation\":\"add\",\"amount\":1,\"expectedRemaining\":10000,\"reason\":\"x\"}",
+                "{\"owner\":42,\"source\":\"free\",\"planId\":\"free\",\"operation\":\"add\",\"amount\":1,\"expectedRemaining\":0,\"reason\":\"  \"}"
+        };
+        for (String body : invalid) postJson(API + "/balance", body).andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void rejectsStaleExpiredAndRevokedGiftBalances() throws Exception {
+        db.update("""
+                INSERT INTO recap_grants(id,owner,expires,quota,remaining,plan_id,revoked) VALUES
+                ('expired-gift',42,unixepoch()-1,10,5,'plus',0),
+                ('revoked-gift',42,unixepoch()+3600,10,5,'plus',1)
+                """);
+        for (String id : new String[]{"expired-gift", "revoked-gift", "missing-gift"}) {
+            postJson(API + "/balance", "{\"owner\":42,\"source\":\"gift\",\"planId\":\"plus\",\"grantId\":\""
+                    + id + "\",\"operation\":\"subtract\",\"amount\":1,\"expectedRemaining\":5,\"reason\":\"stale grant\"}")
+                    .andExpect(status().isConflict());
+        }
+    }
+
+    @Test
+    void rejectsInvalidOverridesGiftsAndTariffs() throws Exception {
+        for (String body : new String[]{
+                "{\"owner\":0,\"planId\":\"plus\",\"quota\":10,\"reset\":false,\"reason\":\"x\"}",
+                "{\"owner\":42,\"planId\":\"unknown\",\"quota\":10,\"reset\":false,\"reason\":\"x\"}",
+                "{\"owner\":42,\"planId\":\"plus\",\"quota\":-1,\"reset\":false,\"reason\":\"x\"}",
+                "{\"owner\":42,\"planId\":\"plus\",\"quota\":10001,\"reset\":false,\"reason\":\"x\"}",
+                "{\"owner\":42,\"planId\":\"plus\",\"quota\":10,\"reset\":false,\"reason\":\" \"}"}) {
+            postJson(API + "/override", body).andExpect(status().isBadRequest());
+        }
+        for (String body : new String[]{
+                "{\"owner\":0,\"planId\":\"plus\",\"quota\":10,\"days\":7,\"reason\":\"x\"}",
+                "{\"owner\":42,\"planId\":\"unknown\",\"quota\":10,\"days\":7,\"reason\":\"x\"}",
+                "{\"owner\":42,\"planId\":\"plus\",\"quota\":0,\"days\":7,\"reason\":\"x\"}",
+                "{\"owner\":42,\"planId\":\"plus\",\"quota\":10,\"days\":3651,\"reason\":\"x\"}",
+                "{\"owner\":42,\"planId\":\"plus\",\"quota\":10,\"days\":7,\"reason\":\" \"}"}) {
+            postJson(API + "/gift", body).andExpect(status().isBadRequest());
+        }
+        for (String[] invalid : new String[][]{
+                {"plus", "0", "320", "1"}, {"plus", "-1", "320", "1"},
+                {"plus", "1", "320", "1"}, {"plus", "300", "0", "1"},
+                {"free", "1", "10", "1"}, {"unknown", "100", "100", "1"}}) {
+            String id = invalid[0];
+            postJson(API + "/plans/" + id, "{\"price\":" + invalid[1] + ",\"quota\":" + invalid[2]
+                    + ",\"enabled\":true,\"revision\":" + invalid[3] + ",\"reason\":\"invalid plan\"}")
+                    .andExpect(status().isBadRequest());
+        }
+    }
+
+    @Test
+    void clampsPrepaidReserveAndReturnsFilteredUsageAndPlans() throws Exception {
+        db.update("UPDATE recap_orders SET remaining=-3 WHERE admin_ref=?", ACTIVE);
+        db.update("UPDATE recap_jobs SET cost=-7 WHERE owner=42");
+        mvc.perform(get(API).with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.summary.prepaidCredits").value(0))
+                .andExpect(jsonPath("$.summary.prepaidReserveUsd").value("0.00"));
+        mvc.perform(get(API + "/usage").param("owner", "42").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.totalElements").value(2))
+                .andExpect(jsonPath("$.content[0].owner").value(42))
+                .andExpect(jsonPath("$.content[0].kind").isNotEmpty());
+        mvc.perform(get(API + "/plans").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$[?(@.id == 'free')].price").value(0))
+                .andExpect(jsonPath("$[?(@.id == 'plus')].quota").value(320));
+    }
+
+    @Test
+    void validatesLongReasonsPlanIdsAndTariffBoundaries() throws Exception {
+        String longReason = "r".repeat(501);
+        postJson(API + "/balance", "{\"owner\":42,\"source\":\"free\",\"planId\":\"free\",\"operation\":\"add\",\"amount\":1,\"expectedRemaining\":0,\"reason\":\""
+                + longReason + "\"}").andExpect(status().isBadRequest());
+        postJson(API + "/balance", "{\"owner\":42,\"source\":\"paid\",\"planId\":\"\",\"operation\":\"add\",\"amount\":1,\"expectedRemaining\":0,\"reason\":\"x\"}")
+                .andExpect(status().isBadRequest());
+        postJson(API + "/balance", "{\"owner\":42,\"source\":\"paid\",\"planId\":\"" + "p".repeat(41)
+                + "\",\"operation\":\"add\",\"amount\":1,\"expectedRemaining\":0,\"reason\":\"x\"}")
+                .andExpect(status().isBadRequest());
+
+        for (String body : new String[]{
+                "{\"price\":0,\"quota\":320,\"enabled\":true,\"revision\":1,\"reason\":\"x\"}",
+                "{\"price\":10001,\"quota\":320,\"enabled\":true,\"revision\":1,\"reason\":\"x\"}",
+                "{\"price\":300,\"quota\":10001,\"enabled\":true,\"revision\":1,\"reason\":\"x\"}",
+                "{\"price\":300,\"quota\":320,\"enabled\":true,\"revision\":0,\"reason\":\"x\"}",
+                "{\"price\":80,\"quota\":100,\"enabled\":true,\"revision\":1,\"reason\":\"x\"}"}) {
+            postJson(API + "/plans/plus", body).andExpect(status().isBadRequest());
+        }
+        postJson(API + "/plans/free", "{\"price\":0,\"quota\":10,\"enabled\":true,\"revision\":1,\"reason\":\"valid free update\"}")
+                .andExpect(status().isNoContent());
+        postJson(API + "/plans/" + "x".repeat(41), "{\"price\":1,\"quota\":1,\"enabled\":true,\"revision\":1,\"reason\":\"unknown\"}")
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
     void onlyVerifiedOwnerMayReadOrMutateAndPostsNeedCsrf() throws Exception {
         for (String endpoint : new String[]{"/dashboard/stars", API, API + "/rights", API + "/usage",
                 API + "/plans", API + "/overrides?owner=42"}) {
