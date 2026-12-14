@@ -3,6 +3,8 @@ package com.tcleaner.ai;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.net.http.HttpRequest;
 import java.nio.charset.StandardCharsets;
@@ -149,6 +151,124 @@ class OpenAiRecapServiceTest {
                 .satisfies(error -> assertThat(((AiProviders.Failure) error).error())
                         .isEqualTo(AiProviders.Error.QUOTA));
         assertThat(quotaCalls).hasValue(1);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "401, AUTH", "403, POLICY", "408, TIMEOUT",
+            "500, OVERLOAD", "503, OVERLOAD", "400, RESPONSE", "404, RESPONSE"
+    })
+    void mapsOtherHttpStatusesToProviderFailures(int status, AiProviders.Error expected) {
+        var calls = new AtomicInteger();
+        var service = service(new ObjectMapper(), request -> {
+            calls.incrementAndGet();
+            return reply(status, "{\"error\":{\"message\":\"failure\"}}");
+        }, new SimpleMeterRegistry(), KEY, millis -> { throw new AssertionError("only 429 may retry"); }, () -> 0.0);
+
+        assertThatThrownBy(() -> service.count(INSTRUCTION, EXPORT))
+                .isInstanceOf(AiProviders.Failure.class)
+                .satisfies(error -> assertThat(((AiProviders.Failure) error).error()).isEqualTo(expected));
+        assertThat(calls).hasValue(1);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "code, insufficient_quota, 429", "type, insufficient_quota, 429",
+            "code, credit_balance_exhausted, 429", "type, credit_balance_exhausted, 429",
+            "code, billing_hard_limit_reached, 400", "type, billing_hard_limit_reached, 400",
+            "code, usage_limit_reached, 400", "type, usage_limit_reached, 400"
+    })
+    void quotaIndicatorsNeverRetryEvenWithoutTheOtherErrorField(String field, String value, int status) {
+        var calls = new AtomicInteger();
+        var service = service(new ObjectMapper(), request -> {
+            calls.incrementAndGet();
+            return reply(status, "{\"error\":{\"" + field + "\":\"" + value + "\"}}");
+        }, new SimpleMeterRegistry(), KEY,
+                millis -> { throw new AssertionError("quota errors must not retry"); }, () -> 0.0);
+
+        assertThatThrownBy(() -> service.count(INSTRUCTION, EXPORT))
+                .isInstanceOf(AiProviders.Failure.class)
+                .satisfies(error -> assertThat(((AiProviders.Failure) error).error())
+                        .isEqualTo(AiProviders.Error.QUOTA));
+        assertThat(calls).hasValue(1);
+    }
+
+    @Test
+    void capsRateLimitRetriesAtTwoRetriesAndStopsWhenRetryAfterExceedsBound() {
+        var calls = new AtomicInteger();
+        List<Long> pauses = new ArrayList<>();
+        var service = service(new ObjectMapper(), request -> {
+            calls.incrementAndGet();
+            return reply(429, "{\"error\":{\"code\":\"rate_limit_exceeded\"}}");
+        }, new SimpleMeterRegistry(), KEY, pauses::add, () -> 0.2);
+
+        assertThatThrownBy(() -> service.count(INSTRUCTION, EXPORT))
+                .isInstanceOf(AiProviders.Failure.class)
+                .satisfies(error -> assertThat(((AiProviders.Failure) error).error())
+                        .isEqualTo(AiProviders.Error.OVERLOAD));
+        assertThat(calls).hasValue(3);
+        assertThat(pauses).hasSize(2);
+
+        var boundedCalls = new AtomicInteger();
+        var bounded = service(new ObjectMapper(), request -> {
+            boundedCalls.incrementAndGet();
+            return new OpenAiRecapService.Reply(429, "5.01", bytes("{\"error\":{}}"));
+        }, new SimpleMeterRegistry(), KEY, millis -> { throw new AssertionError("out-of-bound delay must stop"); },
+                () -> 0.0);
+        assertThatThrownBy(() -> bounded.count(INSTRUCTION, EXPORT))
+                .isInstanceOf(AiProviders.Failure.class);
+        assertThat(boundedCalls).hasValue(1);
+    }
+
+    @Test
+    void doesNotGenerateWhenReservationCallbackRejectsAndRejectsBadResponses() {
+        var calls = new AtomicInteger();
+        var service = service(new ObjectMapper(), request -> {
+            calls.incrementAndGet();
+            return request.uri().getPath().endsWith("input_tokens")
+                    ? reply(200, "{\"input_tokens\":17}") : reply(200, SUCCESS);
+        }, new SimpleMeterRegistry(), KEY, millis -> { }, () -> 0.0);
+
+        assertThatThrownBy(() -> service.generateService(INSTRUCTION, EXPORT,
+                count -> { throw new IllegalStateException("reserve denied"); }))
+                .isInstanceOf(IllegalStateException.class).hasMessage("reserve denied");
+        assertThat(calls).hasValue(1);
+
+        assertResponseFailure("null");
+        assertResponseFailure("");
+        assertResponseFailure("not-json");
+        assertResponseFailure("{\"input_tokens\":0}");
+        assertGenerationFailure("null", AiProviders.Error.RESPONSE);
+        assertGenerationFailure("{\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}");
+        assertGenerationFailure("{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"output\":[{\"content\":[{\"type\":\"output_text\",\"text\":\"partial\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}", AiProviders.Error.OUTPUT_LIMIT);
+        assertGenerationFailure("{\"status\":\"completed\",\"output\":[{\"status\":\"incomplete\",\"content\":[{\"type\":\"output_text\",\"text\":\"partial\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}");
+        assertGenerationFailure("{\"status\":\"completed\",\"output\":[{\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}],\"usage\":{\"input_tokens\":0,\"output_tokens\":1}}");
+        assertGenerationFailure("{\"status\":\"completed\",\"output\":[{\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}");
+        assertGenerationFailure("{\"status\":\"completed\",\"output\":[{\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}],\"usage\":{\"input_tokens\":1,\"input_tokens_details\":{\"cached_tokens\":2},\"output_tokens\":1}}");
+    }
+
+    private void assertResponseFailure(String body) {
+        var service = service(new ObjectMapper(), request -> reply(200, body), new SimpleMeterRegistry(), KEY,
+                millis -> { }, () -> 0.0);
+        assertThatThrownBy(() -> service.count(INSTRUCTION, EXPORT))
+                .isInstanceOf(AiProviders.Failure.class)
+                .satisfies(error -> assertThat(((AiProviders.Failure) error).error())
+                        .isEqualTo(AiProviders.Error.RESPONSE));
+    }
+
+    private void assertGenerationFailure(String generationBody) {
+        assertGenerationFailure(generationBody, null);
+    }
+
+    private void assertGenerationFailure(String generationBody, AiProviders.Error expected) {
+        var service = service(new ObjectMapper(), request -> request.uri().getPath().endsWith("input_tokens")
+                ? reply(200, "{\"input_tokens\":17}") : reply(200, generationBody), new SimpleMeterRegistry(),
+                KEY, millis -> { }, () -> 0.0);
+        var assertion = assertThatThrownBy(() -> service.generateService(INSTRUCTION, EXPORT))
+                .isInstanceOf(AiProviders.Failure.class);
+        if (expected != null) {
+            assertion.satisfies(error -> assertThat(((AiProviders.Failure) error).error()).isEqualTo(expected));
+        }
     }
 
     @Test
