@@ -58,6 +58,23 @@ class StarsAdminControllerTest {
                 ('invoice-pending',?,71,70,6,1024,1,6,NULL,NULL,0,NULL,0,0)
                 """, ACTIVE, EXPIRED, REFUND, "d".repeat(32));
         db.update("INSERT INTO recap_free_day VALUES(42,unixepoch()/86400,2),(51,unixepoch()/86400-1,3)");
+        db.update("""
+                INSERT INTO recap_usage(owner,kind,plan_id,delta,actor,reason) VALUES
+                (42,'summary','start',-1,'bot',''),(42,'question','plus',-1,'bot',''),
+                (51,'summary','free',-1,'bot',''),(51,'summary','free',-1,'bot',''),
+                (61,'summary','pro',-1,'bot',''),(61,'summary','max',-1,'bot',''),
+                (71,'question','start',-1,'bot','')
+                """);
+        db.update("""
+                INSERT INTO recap_adjustments(charge,payload,owner,order_id,price,quota_delta,remaining_delta,old_plan_id,plan_id,expires,refunded)
+                VALUES('topup-a','payload-a',42,'invoice-alpha',15,2,2,'start','plus',unixepoch()+500,0),
+                      ('topup-b','payload-b',42,'invoice-alpha',10,1,1,'start','plus',unixepoch()+500,1)
+                """);
+        db.update("INSERT INTO recap_refunds(charge,owner,payload,price) VALUES('refund-checkout',42,'payload-c',5)");
+        db.update("""
+                INSERT INTO recap_jobs(owner,order_id,cost,id,export_id,stage,question,bonus,ceiling,plan_id,bytes,period,screen)
+                VALUES(42,'invoice-alpha',12,'job-a','export-a','delivery',0,0,10,'plus',100,1,1)
+                """);
     }
 
     @Test
@@ -85,14 +102,16 @@ class StarsAdminControllerTest {
     @Test
     void returnsSettledOrdersOnlyWithTodayInUtcAndNoReceiptIdentifiers() throws Exception {
         var result = mvc.perform(get(API).param("size", "2").with(user(DashboardTestUsers.admin())))
-                .andExpect(status().isOk()).andExpect(jsonPath("$.summary.grossStars").value(100))
-                .andExpect(jsonPath("$.summary.refundedStars").value(20))
-                .andExpect(jsonPath("$.summary.netStars").value(80))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.summary.grossStars").value(130))
+                .andExpect(jsonPath("$.summary.refundedStars").value(35))
+                .andExpect(jsonPath("$.summary.netStars").value(95))
                 .andExpect(jsonPath("$.summary.subscriptions").value(3))
                 .andExpect(jsonPath("$.summary.activeSubscriptions").value(1))
-                .andExpect(jsonPath("$.summary.refunds").value(1))
-                .andExpect(jsonPath("$.summary.paidToday").value(7))
+                .andExpect(jsonPath("$.summary.refunds").value(3))
+                .andExpect(jsonPath("$.summary.paidToday").value(5))
                 .andExpect(jsonPath("$.summary.freeToday").value(2))
+                .andExpect(jsonPath("$.summary.prepaidCredits").value(13))
+                .andExpect(jsonPath("$.summary.prepaidReserveUsd").value("0.06"))
                 .andExpect(jsonPath("$.orders.totalPages").value(2))
                 .andExpect(jsonPath("$.orders.totalElements").value(3))
                 .andExpect(jsonPath("$.orders.content.length()").value(2))
@@ -116,7 +135,7 @@ class StarsAdminControllerTest {
         db.update("UPDATE recap_orders SET owner=42,expires=unixepoch()+2592500 WHERE admin_ref=?", EXPIRED);
         mvc.perform(get(API).with(user(DashboardTestUsers.admin())))
                 .andExpect(jsonPath("$.summary.activeSubscriptions").value(1))
-                .andExpect(jsonPath("$.summary.netStars").value(80))
+                .andExpect(jsonPath("$.summary.netStars").value(95))
                 .andExpect(jsonPath("$.orders.content[0].status").value("QUEUED"))
                 .andExpect(jsonPath("$.orders.content[1].status").value("ACTIVE"));
         compensate(EXPIRED, 3, 0, 409);
@@ -167,7 +186,7 @@ class StarsAdminControllerTest {
         mvc.perform(get(API).with(user(DashboardTestUsers.admin())))
                 .andExpect(jsonPath("$.orders.content[0].version").value(5))
                 .andExpect(jsonPath("$.orders.content[0].compensations").value(5))
-                .andExpect(jsonPath("$.summary.paidToday").value(7));
+                .andExpect(jsonPath("$.summary.paidToday").value(5));
     }
 
     private void compensate(String id, int remaining, int version, int expected) throws Exception {
@@ -187,8 +206,10 @@ class StarsAdminControllerTest {
                 VALUES ('invoice-existing',42,50,5,1024,1,2,'payment',unixepoch()+3600)
                 """);
         new ResourceDatabasePopulator(new ClassPathResource("db/changelog/recap-admin.sql")).execute(source);
+        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/recap-quota.sql"),
+                new ClassPathResource("db/changelog/recap-recurring.sql")).execute(source);
         var vault = new AiVault(prior, Base64.getEncoder().encodeToString(new byte[32]), "");
-        var admin = new StarsAdminController(prior, vault, "configured");
+        var admin = new StarsAdminController(prior, vault, "configured", "https://terms.example", "@support");
         var page = admin.overview(DashboardTestUsers.admin(), 0, 20);
         assertThat(page.summary().enabled()).isTrue();
         assertThat(page.summary().salesPaused()).isFalse();

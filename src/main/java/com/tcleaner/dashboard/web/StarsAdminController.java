@@ -21,26 +21,53 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseBody;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
-/** DashboardSecurityConfig enforces ADMIN and session CSRF on these routes. */
+/** DashboardSecurityConfig enforces verified ADMIN identity and CSRF on these routes. */
 @Controller
 @RequestMapping("/dashboard")
 public class StarsAdminController {
+    private static final BigDecimal USD_PER_CREDIT = new BigDecimal("0.004224");
+    private static final BigDecimal USD_PER_STAR = new BigDecimal("0.009945");
     private final JdbcTemplate db;
     private final boolean enabled;
 
     public StarsAdminController(JdbcTemplate db, AiVault vault,
-            @Value("${RECAP_STARS_CONFIG:}") String config) {
+            @Value("${RECAP_OPENAI_API_KEY:}") String openAiKey,
+            @Value("${RECAP_TERMS_URL:}") String terms,
+            @Value("${RECAP_SUPPORT:}") String support) {
         this.db = db;
-        this.enabled = !config.isBlank() && vault.enabled();
+        this.enabled = !openAiKey.isBlank() && !terms.isBlank() && !support.isBlank() && vault.enabled();
     }
 
     private void requireOwner(DashboardUserDetails principal) {
         if (principal == null || principal.getDashboardRole() != DashboardRole.ADMIN) {
             throw new AccessDeniedException("Доступ запрещён");
         }
+    }
+
+    private static String actor(DashboardUserDetails principal) {
+        return principal.getUsername();
+    }
+
+    private static String reason(String value) {
+        if (value == null || value.isBlank() || value.strip().length() > 500) {
+            throw new IllegalArgumentException("A reason of up to 500 characters is required");
+        }
+        return value.strip();
+    }
+
+    private static long owner(long value) {
+        if (value <= 0) throw new IllegalArgumentException("Invalid Telegram ID");
+        return value;
+    }
+
+    private static void pageArgs(int page, int size) {
+        if (page < 0 || size < 1 || size > 100) throw new IllegalArgumentException("Invalid pagination");
     }
 
     @GetMapping("/stars")
@@ -50,11 +77,19 @@ public class StarsAdminController {
     }
 
     public record Summary(boolean enabled, boolean salesPaused, long grossStars, long refundedStars, long netStars,
-                          long subscriptions, long activeSubscriptions, long refunds, long paidToday, long freeToday) { }
+                          long subscriptions, long activeSubscriptions, long refunds, long paidToday, long freeToday,
+                          String prepaidReserveUsd, long prepaidCredits, String usdPerCredit) { }
     public record Order(String id, long owner, int remaining, int quota, long expires, String status,
                         int version, int compensations) { }
-    public record Page(List<Order> content, int number, int size, long totalPages, long totalElements) { }
-    public record Overview(Summary summary, Page orders) { }
+    public record Page<T>(List<T> content, int number, int size, long totalPages, long totalElements) { }
+    public record Overview(Summary summary, Page<Order> orders) { }
+    public record Balance(long owner, String source, String planId, long expires, int remaining, int quota,
+                          String status, String grantId) { }
+    public record Usage(long id, long owner, long created, String kind, String planId, int delta,
+                        int bytes, int tokens, int cached, int output, String actor, String reason) { }
+    public record Plan(String id, int price, int quota, boolean enabled, int revision,
+                       String reserveUsd, String revenueUsd) { }
+    public record Override(long owner, String planId, int quota) { }
 
     @GetMapping("/api/stars")
     @ResponseBody
@@ -63,48 +98,343 @@ public class StarsAdminController {
                              @RequestParam(defaultValue = "0") int page,
                              @RequestParam(defaultValue = "20") int size) {
         requireOwner(principal);
-        if (page < 0 || size < 1 || size > 100) {
-            throw new IllegalArgumentException("Invalid pagination");
-        }
+        pageArgs(page, size);
+        long credits = prepaidCredits();
+        String reserve = reserveUsd(credits);
         var summary = db.queryForObject("""
                 SELECT (SELECT paused FROM recap_sales WHERE id=1) AS paused,
-                       COALESCE(SUM(price),0) AS gross,
-                       COALESCE(SUM(CASE WHEN refunded=1 THEN price ELSE 0 END),0) AS returned,
-                       COUNT(*) AS subscriptions,
-                       COUNT(CASE WHEN refunded=0 AND expires>unixepoch() AND expires<=unixepoch()+2592000 THEN 1 END) AS active,
-                       COUNT(CASE WHEN refunded=1 THEN 1 END) AS refunds,
-                       COALESCE(SUM(CASE WHEN paid_day=unixepoch()/86400 THEN paid_today ELSE 0 END),0) AS paid,
-                       (SELECT COALESCE(SUM(used),0) FROM recap_free_day WHERE day=unixepoch()/86400) AS free
-                FROM recap_orders WHERE charge IS NOT NULL
+                       (SELECT COALESCE(SUM(price),0) FROM recap_orders WHERE charge IS NOT NULL)
+                         + (SELECT COALESCE(SUM(price),0) FROM recap_adjustments)
+                         + (SELECT COALESCE(SUM(price),0) FROM recap_refunds) AS gross,
+                       (SELECT COALESCE(SUM(price),0) FROM recap_orders WHERE charge IS NOT NULL AND refunded=1)
+                         + (SELECT COALESCE(SUM(price),0) FROM recap_adjustments WHERE refunded=1)
+                         + (SELECT COALESCE(SUM(price),0) FROM recap_refunds) AS returned,
+                       (SELECT COUNT(*) FROM recap_orders WHERE charge IS NOT NULL) AS subscriptions,
+                       (SELECT COUNT(*) FROM recap_orders WHERE charge IS NOT NULL AND refunded=0
+                         AND expires>unixepoch() AND expires<=unixepoch()+2592000) AS active,
+                       (SELECT COUNT(*) FROM recap_orders WHERE charge IS NOT NULL AND refunded=1)
+                         + (SELECT COUNT(*) FROM recap_adjustments WHERE refunded=1)
+                         + (SELECT COUNT(*) FROM recap_refunds) AS refunds,
+                       (SELECT COUNT(*) FROM recap_usage WHERE created>=unixepoch()/86400*86400
+                         AND kind IN ('summary','question') AND delta<0 AND plan_id<>'free') AS paid,
+                       (SELECT COUNT(*) FROM recap_usage WHERE created>=unixepoch()/86400*86400
+                         AND kind IN ('summary','question') AND delta<0 AND plan_id='free') AS free
+                FROM recap_orders LIMIT 1
                 """, (rs, row) -> new Summary(enabled, rs.getBoolean("paused"),
                 rs.getLong("gross"), rs.getLong("returned"), rs.getLong("gross") - rs.getLong("returned"),
                 rs.getLong("subscriptions"), rs.getLong("active"), rs.getLong("refunds"),
-                rs.getLong("paid"), rs.getLong("free")));
+                rs.getLong("paid"), rs.getLong("free"), reserve, credits,
+                USD_PER_CREDIT.toPlainString()));
         var entries = db.query("""
                 SELECT admin_ref, owner, remaining, quota, expires, compensations,
                        CASE WHEN refunded=1 THEN 'REFUNDED' WHEN expires>unixepoch()+2592000 THEN 'QUEUED'
-                            WHEN expires>unixepoch() THEN 'ACTIVE'
-                            ELSE 'EXPIRED' END AS status
+                            WHEN expires>unixepoch() THEN 'ACTIVE' ELSE 'EXPIRED' END AS status
                 FROM recap_orders WHERE charge IS NOT NULL
                 ORDER BY expires DESC, admin_ref LIMIT ? OFFSET ?
-                """, (rs, row) -> new Order(rs.getString("admin_ref"), rs.getLong("owner"),
-                rs.getInt("remaining"), rs.getInt("quota"), rs.getLong("expires"), rs.getString("status"),
-                rs.getInt("compensations"), rs.getInt("compensations")), size, (long) page * size);
+                """, (rs, row) -> new Order(rs.getString(1), rs.getLong(2), rs.getInt(3), rs.getInt(4),
+                rs.getLong(5), rs.getString(7), rs.getInt(6), rs.getInt(6)), size, (long) page * size);
         long total = summary.subscriptions();
-        return new Overview(summary, new Page(entries, page, size, (total + size - 1) / size, total));
+        return new Overview(summary, new Page<>(entries, page, size, (total + size - 1) / size, total));
+    }
+
+    private long prepaidCredits() {
+        Long balances = db.queryForObject("""
+                SELECT COALESCE(SUM(remaining),0) FROM recap_orders
+                WHERE charge IS NOT NULL AND refunded=0 AND expires>unixepoch()
+                """, Long.class);
+        Long holds = db.queryForObject("""
+                SELECT COALESCE(SUM(j.cost),0) FROM recap_jobs j JOIN recap_orders o ON o.id=j.order_id
+                WHERE o.charge IS NOT NULL AND o.refunded=0 AND o.expires>unixepoch()
+                """, Long.class);
+        return Math.max(0, balances == null ? 0 : balances) + Math.max(0, holds == null ? 0 : holds);
+    }
+
+    private String reserveUsd(long credits) {
+        return USD_PER_CREDIT.multiply(BigDecimal.valueOf(credits))
+                .setScale(2, RoundingMode.CEILING).toPlainString();
+    }
+
+    @GetMapping("/api/stars/rights")
+    @ResponseBody
+    @Transactional(readOnly = true)
+    public Page<Balance> rights(@AuthenticationPrincipal DashboardUserDetails principal,
+                               @RequestParam(required = false) Long owner,
+                               @RequestParam(defaultValue = "0") int page,
+                               @RequestParam(defaultValue = "20") int size) {
+        requireOwner(principal);
+        pageArgs(page, size);
+        long filter = owner == null ? 0 : owner(owner);
+        String union = """
+                SELECT owner,'free' source,'free' plan_id,expires,remaining,quota,
+                       CASE WHEN expires=0 THEN 'READY' WHEN expires>unixepoch() THEN 'ACTIVE' ELSE 'EXPIRED' END status,
+                       NULL grant_id
+                FROM recap_free WHERE (?=0 OR owner=?)
+                UNION ALL
+                SELECT owner,'paid',COALESCE(plan_id,'legacy'),expires,remaining,quota,
+                       CASE WHEN expires>unixepoch()+2592000 THEN 'QUEUED' ELSE 'ACTIVE' END,NULL
+                FROM recap_orders WHERE charge IS NOT NULL AND refunded=0 AND expires>unixepoch()
+                  AND (?=0 OR owner=?)
+                UNION ALL
+                SELECT owner,'gift',plan_id,expires,remaining,quota,
+                       CASE WHEN expires>unixepoch() THEN 'ACTIVE' ELSE 'EXPIRED' END,id
+                FROM recap_grants WHERE revoked=0 AND expires>unixepoch() AND (?=0 OR owner=?)
+                """;
+        Long total = db.queryForObject("SELECT COUNT(*) FROM (" + union + ")", Long.class,
+                filter, filter, filter, filter, filter, filter);
+        List<Balance> rows = db.query("SELECT * FROM (" + union + ") ORDER BY owner,source,expires LIMIT ? OFFSET ?",
+                (rs, row) -> new Balance(rs.getLong("owner"), rs.getString("source"), rs.getString("plan_id"),
+                        rs.getLong("expires"), rs.getInt("remaining"), rs.getInt("quota"), rs.getString("status"),
+                        rs.getString("grant_id")), filter, filter, filter, filter, filter, filter, size,
+                (long) page * size);
+        long count = total == null ? 0 : total;
+        return new Page<>(rows, page, size, (count + size - 1) / size, count);
+    }
+
+    @GetMapping("/api/stars/usage")
+    @ResponseBody
+    @Transactional(readOnly = true)
+    public Page<Usage> usage(@AuthenticationPrincipal DashboardUserDetails principal,
+                             @RequestParam(required = false) Long owner,
+                             @RequestParam(defaultValue = "0") int page,
+                             @RequestParam(defaultValue = "20") int size) {
+        requireOwner(principal);
+        pageArgs(page, size);
+        long filter = owner == null ? 0 : owner(owner);
+        Long total = db.queryForObject("SELECT COUNT(*) FROM recap_usage WHERE (?=0 OR owner=?)",
+                Long.class, filter, filter);
+        List<Usage> rows = db.query("""
+                SELECT id,owner,created,kind,plan_id,delta,bytes,tokens,cached,output,actor,reason
+                FROM recap_usage WHERE (?=0 OR owner=?) ORDER BY created DESC,id DESC LIMIT ? OFFSET ?
+                """, (rs, row) -> new Usage(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getString(4),
+                rs.getString(5), rs.getInt(6), rs.getInt(7), rs.getInt(8), rs.getInt(9), rs.getInt(10),
+                rs.getString(11), rs.getString(12)), filter, filter, size, (long) page * size);
+        long count = total == null ? 0 : total;
+        return new Page<>(rows, page, size, (count + size - 1) / size, count);
+    }
+
+    @GetMapping("/api/stars/plans")
+    @ResponseBody
+    @Transactional(readOnly = true)
+    public List<Plan> plans(@AuthenticationPrincipal DashboardUserDetails principal) {
+        requireOwner(principal);
+        return db.query("SELECT id,price,quota,enabled,revision FROM recap_plans ORDER BY price,id",
+                (rs, row) -> plan(rs.getString(1), rs.getInt(2), rs.getInt(3), rs.getBoolean(4), rs.getInt(5)));
+    }
+
+    private Plan plan(String id, int price, int quota, boolean active, int revision) {
+        return new Plan(id, price, quota, active, revision,
+                USD_PER_CREDIT.multiply(BigDecimal.valueOf(quota)).setScale(2, RoundingMode.CEILING).toPlainString(),
+                USD_PER_STAR.multiply(BigDecimal.valueOf(price)).setScale(2, RoundingMode.HALF_UP).toPlainString());
+    }
+
+    @GetMapping("/api/stars/overrides")
+    @ResponseBody
+    @Transactional(readOnly = true)
+    public List<Override> overrides(@AuthenticationPrincipal DashboardUserDetails principal,
+                                    @RequestParam long owner) {
+        requireOwner(principal);
+        owner(owner);
+        return db.query("SELECT owner,plan_id,quota FROM recap_overrides WHERE owner=? ORDER BY plan_id",
+                (rs, row) -> new Override(rs.getLong(1), rs.getString(2), rs.getInt(3)), owner);
+    }
+
+    public record BalanceChange(long owner, String source, String planId, long expires, String grantId,
+                                String operation, int amount, int expectedRemaining, String reason) { }
+
+    @PostMapping("/api/stars/balance")
+    @ResponseBody
+    @Transactional
+    public ResponseEntity<Void> balance(@AuthenticationPrincipal DashboardUserDetails principal,
+                                        @RequestBody BalanceChange request) {
+        requireOwner(principal);
+        long user = owner(request.owner());
+        String why = reason(request.reason());
+        if (request.amount() < 0 || request.expectedRemaining() < 0 || request.operation() == null
+                || !List.of("add", "subtract", "set").contains(request.operation())
+                || request.source() == null || !List.of("free", "paid", "gift").contains(request.source())) {
+            throw new IllegalArgumentException("Invalid balance operation");
+        }
+        String source = request.source();
+        String planId = source.equals("free") ? "free" : request.planId();
+        if (planId == null || planId.isBlank() || planId.length() > 40) throw new IllegalArgumentException("Invalid plan");
+        Integer quota;
+        if (source.equals("free")) {
+            quota = db.query("SELECT quota FROM recap_free WHERE owner=?", (rs, row) -> rs.getInt(1), user)
+                    .stream().findFirst().orElseGet(() -> db.queryForObject(
+                            "SELECT quota FROM recap_plans WHERE id='free'", Integer.class));
+        } else if (source.equals("paid")) {
+            quota = db.query("""
+                SELECT quota FROM recap_orders WHERE owner=? AND COALESCE(plan_id,'legacy')=? AND expires=?
+                  AND charge IS NOT NULL AND refunded=0 AND expires>unixepoch() LIMIT 1
+                """, (rs, row) -> rs.getInt(1), user, planId, request.expires()).stream().findFirst().orElse(null);
+        } else {
+            quota = db.query("SELECT quota FROM recap_grants WHERE id=? AND owner=? AND revoked=0",
+                    (rs, row) -> rs.getInt(1), request.grantId(), user).stream().findFirst().orElse(null);
+        }
+        if (quota == null) return ResponseEntity.status(HttpStatus.CONFLICT).build();
+        int old = request.expectedRemaining();
+        int next = switch (request.operation()) {
+            case "add" -> Math.addExact(old, request.amount());
+            case "subtract" -> old - request.amount();
+            default -> request.amount();
+        };
+        if (next < 0 || next > 10000) throw new IllegalArgumentException("Balance exceeds limit");
+        if (source.equals("free") && request.expectedRemaining() == 0
+                && db.queryForObject("SELECT EXISTS(SELECT 1 FROM recap_free WHERE owner=?)", Boolean.class, user) == false) {
+            int inserted = db.update("""
+                    INSERT INTO recap_free(owner,expires,quota,remaining) VALUES(?,0,?,?)
+                    ON CONFLICT(owner) DO NOTHING
+                    """, user, quota, next);
+            if (inserted == 1) {
+                audit(user, "admin_" + request.operation(), planId, next, actor(principal), why);
+                return ResponseEntity.noContent().build();
+            }
+            return ResponseEntity.status(HttpStatus.CONFLICT).build();
+        }
+        int changed = switch (source) {
+            case "free" -> db.update("UPDATE recap_free SET remaining=?,quota=MAX(quota,?) WHERE owner=? AND remaining=?",
+                    next, next, user, old);
+            case "paid" -> db.update("""
+                    UPDATE recap_orders SET remaining=?,quota=MAX(quota,?) WHERE owner=? AND COALESCE(plan_id,'legacy')=? AND expires=?
+                      AND remaining=? AND charge IS NOT NULL AND refunded=0 AND expires>unixepoch()
+                    """, next, next, user, planId, request.expires(), old);
+            case "gift" -> db.update("""
+                    UPDATE recap_grants SET remaining=?,quota=MAX(quota,?) WHERE id=? AND owner=? AND remaining=?
+                      AND revoked=0 AND expires>unixepoch()
+                    """, next, next, request.grantId(), user, old);
+            default -> 0;
+        };
+        if (changed != 1) return ResponseEntity.status(HttpStatus.CONFLICT).build();
+        audit(user, "admin_" + request.operation(), planId, next - old, actor(principal), why);
+        return ResponseEntity.noContent().build();
+    }
+
+    public record OverrideChange(long owner, String planId, Integer quota, boolean reset, String reason) { }
+
+    @PostMapping("/api/stars/override")
+    @ResponseBody
+    @Transactional
+    public ResponseEntity<Void> override(@AuthenticationPrincipal DashboardUserDetails principal,
+                                         @RequestBody OverrideChange request) {
+        requireOwner(principal);
+        long user = owner(request.owner());
+        String planId = validPlan(request.planId());
+        String why = reason(request.reason());
+        Integer previous = db.query("SELECT quota FROM recap_overrides WHERE owner=? AND plan_id=?",
+                (rs, row) -> rs.getInt(1), user, planId).stream().findFirst().orElse(null);
+        if (request.reset()) {
+            if (previous == null || db.update("DELETE FROM recap_overrides WHERE owner=? AND plan_id=?", user, planId) != 1) {
+                return ResponseEntity.status(HttpStatus.CONFLICT).build();
+            }
+            audit(user, "override_reset", planId, -previous, actor(principal), why);
+            return ResponseEntity.noContent().build();
+        }
+        if (request.quota() == null || request.quota() < 0 || request.quota() > 10000) {
+            throw new IllegalArgumentException("Invalid override quota");
+        }
+        int changed = db.update("""
+                INSERT INTO recap_overrides(owner,plan_id,quota) VALUES(?,?,?)
+                ON CONFLICT(owner,plan_id) DO UPDATE SET quota=excluded.quota
+                """, user, planId, request.quota());
+        audit(user, "override_set", planId, request.quota() - (previous == null ? 0 : previous), actor(principal), why);
+        return changed == 1 ? ResponseEntity.noContent().build() : ResponseEntity.status(HttpStatus.CONFLICT).build();
+    }
+
+    public record Gift(long owner, String planId, int quota, int days, String reason) { }
+
+    @PostMapping("/api/stars/gift")
+    @ResponseBody
+    @Transactional
+    public ResponseEntity<Void> gift(@AuthenticationPrincipal DashboardUserDetails principal,
+                                     @RequestBody Gift request) {
+        requireOwner(principal);
+        long user = owner(request.owner());
+        String planId = validPlan(request.planId());
+        if (request.quota() < 1 || request.quota() > 10000 || request.days() < 1 || request.days() > 3650) {
+            throw new IllegalArgumentException("Invalid gift quota or duration");
+        }
+        String why = reason(request.reason());
+        String id = UUID.randomUUID().toString();
+        int changed = db.update("""
+                INSERT INTO recap_grants(id,owner,expires,quota,remaining,plan_id,revoked)
+                VALUES(?,?,unixepoch()+?*86400,?,?,?,0)
+                """, id, user, request.days(), request.quota(), request.quota(), planId);
+        if (changed != 1) return ResponseEntity.status(HttpStatus.CONFLICT).build();
+        audit(user, "gift", planId, request.quota(), actor(principal), why);
+        return ResponseEntity.noContent().build();
+    }
+
+    public record PlanChange(int price, int quota, boolean enabled, int revision, String reason) { }
+
+    @PostMapping("/api/stars/plans/{id}")
+    @ResponseBody
+    @Transactional
+    public ResponseEntity<Void> updatePlan(@AuthenticationPrincipal DashboardUserDetails principal,
+                                           @PathVariable String id, @RequestBody PlanChange request) {
+        requireOwner(principal);
+        String planId = validPlan(id);
+        String why = reason(request.reason());
+        if (request.price() < 0 || request.price() > 10000 || request.quota() < 1 || request.quota() > 10000
+                || request.revision() < 1 || !economicsValid(planId, request.price(), request.quota())) {
+            throw new IllegalArgumentException("Plan violates limits or reserve policy");
+        }
+        List<Map<String, Object>> old = db.queryForList("SELECT price,quota,enabled FROM recap_plans WHERE id=? AND revision=?",
+                planId, request.revision());
+        if (old.isEmpty()) return ResponseEntity.status(HttpStatus.CONFLICT).build();
+        int oldQuota = ((Number) old.getFirst().get("quota")).intValue();
+        int oldPrice = ((Number) old.getFirst().get("price")).intValue();
+        boolean oldEnabled = ((Number) old.getFirst().get("enabled")).intValue() != 0;
+        int changed = db.update("""
+                UPDATE recap_plans SET price=?,quota=?,enabled=?,revision=revision+1
+                WHERE id=? AND revision=?
+                """, request.price(), request.quota(), request.enabled() ? 1 : 0, planId, request.revision());
+        if (changed != 1) return ResponseEntity.status(HttpStatus.CONFLICT).build();
+        String details = "price " + oldPrice + "->" + request.price() + "; quota " + oldQuota + "->"
+                + request.quota() + "; enabled " + oldEnabled + "->" + request.enabled() + "; " + why;
+        audit(0, "plan_update", planId, request.quota() - oldQuota, actor(principal), details);
+        return ResponseEntity.noContent().build();
+    }
+
+    private boolean economicsValid(String planId, int price, int quota) {
+        if ("free".equals(planId)) return price == 0;
+        if (price == 0) return false;
+        BigDecimal reserve = USD_PER_CREDIT.multiply(BigDecimal.valueOf(quota));
+        BigDecimal revenue = USD_PER_STAR.multiply(BigDecimal.valueOf(price));
+        return revenue.compareTo(reserve.multiply(BigDecimal.valueOf(2))) >= 0;
+    }
+
+    private String validPlan(String id) {
+        if (id == null || id.isBlank() || id.length() > 40
+                || !Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM recap_plans WHERE id=?)",
+                Boolean.class, id))) throw new IllegalArgumentException("Unknown plan");
+        return id;
+    }
+
+    private void audit(long user, String kind, String planId, int delta, String actor, String reason) {
+        db.update("""
+                INSERT INTO recap_usage(owner,kind,plan_id,delta,actor,reason)
+                VALUES(?,?,?,?,?,?)
+                """, user, kind, planId, delta, actor, reason);
     }
 
     @PostMapping("/api/stars/sales")
+    @ResponseBody
+    @Transactional
     public ResponseEntity<Void> sales(@AuthenticationPrincipal DashboardUserDetails principal,
                                       @RequestBody Map<String, Object> input) {
         requireOwner(principal);
         if (input.size() != 1 || !(input.get("paused") instanceof Boolean paused)) {
             return ResponseEntity.badRequest().build();
         }
-        return changed(db.update("UPDATE recap_sales SET paused=? WHERE id=1", paused ? 1 : 0));
+        int count = db.update("UPDATE recap_sales SET paused=? WHERE id=1", paused ? 1 : 0);
+        if (count == 1) audit(0, paused ? "sales_paused" : "sales_resumed", "all", 0,
+                actor(principal), "Sales switch changed in dashboard");
+        return changed(count);
     }
 
     @PostMapping("/api/stars/{id}/compensate")
+    @ResponseBody
+    @Transactional
     public ResponseEntity<Void> compensate(@AuthenticationPrincipal DashboardUserDetails principal,
                                           @PathVariable String id, @RequestBody Map<String, Object> input) {
         requireOwner(principal);
@@ -113,14 +443,19 @@ public class StarsAdminController {
                 || !(input.get("version") instanceof Integer version) || version < 0) {
             return ResponseEntity.badRequest().build();
         }
-        // The lifetime grant count doubles as a monotonic revision: spending the restored
-        // attempt cannot make an earlier request valid again.
-        return changed(db.update("""
+        int changed = db.update("""
                 UPDATE recap_orders SET remaining=remaining+1, compensations=compensations+1
                 WHERE admin_ref=? AND remaining=? AND remaining<quota
                     AND compensations=? AND compensations<5
                     AND charge IS NOT NULL AND refunded=0 AND expires>unixepoch() AND expires<=unixepoch()+2592000
-                """, id, remaining, version));
+                """, id, remaining, version);
+        if (changed == 1) {
+            var details = db.query("SELECT owner,COALESCE(plan_id,'legacy') FROM recap_orders WHERE admin_ref=?",
+                    (rs, row) -> Map.entry(rs.getLong(1), rs.getString(2)), id).getFirst();
+            audit(details.getKey(), "compensation", details.getValue(), 1, actor(principal),
+                    "Existing pass compensation");
+        }
+        return changed(changed);
     }
 
     private ResponseEntity<Void> changed(int count) {
