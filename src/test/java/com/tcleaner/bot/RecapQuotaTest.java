@@ -25,9 +25,8 @@ class RecapQuotaTest {
     void init(@TempDir Path temp) {
         db = RecapPassesTest.database(temp);
         new ResourceDatabasePopulator(new ClassPathResource("db/changelog/ai-analysis.sql"),
-                new ClassPathResource("db/changelog/recap-quota.sql")).execute(db.getDataSource());
-        db.execute("ALTER TABLE recap_orders ADD COLUMN plan_id TEXT");
-        db.execute("CREATE TABLE recap_grants(id TEXT, owner INT, revoked INT, remaining INT, expires INT)");
+                new ClassPathResource("db/changelog/recap-quota.sql"),
+                new ClassPathResource("db/changelog/recap-recurring.sql")).execute(db.getDataSource());
         vault = RecapPassesTest.vault(db);
         quota = new RecapQuota(db, vault);
         export = vault.register(1, "example".getBytes());
@@ -133,5 +132,68 @@ class RecapQuotaTest {
         assertThat(RecapQuota.points(24_577, 0)).isEqualTo(2);
         assertThat(RecapQuota.points(272_000, 0)).isEqualTo(12);
         assertThatThrownBy(() -> RecapQuota.points(272_001, 0)).isInstanceOf(AiVault.Unavailable.class);
+    }
+
+    @Test
+    void giftedAccessBlocksFreeRequestsAndSurvivesRevocationDuringGeneration() {
+        db.update("INSERT INTO recap_grants VALUES('bonus',1,unixepoch()+500,4,4,'plus',0)");
+        var free = enqueue(quota.free(1), false);
+        assertThatThrownBy(() -> quota.reserve(free, 10)).isInstanceOf(RecapPasses.Exhausted.class);
+        assertThat(quota.cancelPending(1)).isTrue();
+        var grant = new RecapPasses.Pass("grant:bonus", 123, 4, 1000);
+        assertThat(quota.legacy(grant)).isFalse();
+        var job = enqueue(grant, false);
+        quota.reserve(job, 50_000);
+        db.update("UPDATE recap_grants SET revoked=1");
+        quota.release(job);
+        assertThat(db.queryForObject("SELECT remaining FROM recap_grants",Integer.class)).isEqualTo(4);
+        var rejected = enqueue(grant, false);
+        assertThatThrownBy(() -> quota.reserve(rejected, 1)).isInstanceOf(RecapPasses.Exhausted.class);
+        quota.release(rejected);
+        assertThat(quota.free(1).remaining()).isEqualTo(10);
+    }
+
+    @Test
+    void failedBonusAndExpiredBonusNeverSpendOrdinaryAllowance() {
+        db.update("INSERT INTO recap_bonus VALUES(1,?,unixepoch()+300,1)",export);
+        var job = enqueue(quota.free(1),true);
+        quota.reserve(job,123);
+        assertThat(quota.bonus(1,export)).isFalse();
+        quota.release(job);
+        assertThat(quota.bonus(1,export)).isTrue();
+        db.update("UPDATE recap_bonus SET expires=unixepoch()-1");
+        quota.purge();
+        assertThat(quota.bonus(1,export)).isFalse();
+        assertThat(quota.free(1).remaining()).isEqualTo(10);
+    }
+
+    @Test
+    void legacyPassKeepsOneUnitWhileNewPlanRejectsChargeOverConfirmedCeiling() {
+        db.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires)
+                VALUES ('x',1,100,3,1000,unixepoch(),3,'receipt',unixepoch()+1000)
+                """);
+        var pass = new RecapPasses.Pass("x",123,3,1000);
+        assertThat(quota.legacy(pass)).isTrue();
+        quota.enqueue(1,pass,export,"question",model,true,false,1,0);
+        var old = quota.pending().getFirst();
+        quota.reserve(old,50_000);
+        deliver(old,50_000,0,20);
+        assertThat(balance()).isEqualTo(2);
+        db.update("UPDATE recap_orders SET plan_id='start'");
+        assertThat(quota.legacy(pass)).isFalse();
+        quota.enqueue(1,pass,export,"question",model,true,false,1,0);
+        var job = quota.pending().getFirst();
+        assertThatThrownBy(() -> quota.reserve(job,50_000)).isInstanceOf(RecapPasses.Exhausted.class);
+        assertThat(quota.cancel(2,job.id())).isFalse();
+        assertThat(quota.cancel(1,job.id())).isTrue();
+        assertThat(balance()).isEqualTo(2);
+    }
+
+    @Test
+    void invalidUsageCannotReduceThePrice() {
+        assertThatThrownBy(() -> RecapQuota.points(0,0)).isInstanceOf(AiVault.Unavailable.class);
+        assertThatThrownBy(() -> RecapQuota.points(1,-1)).isInstanceOf(AiVault.Unavailable.class);
+        assertThatThrownBy(() -> RecapQuota.points(10,11)).isInstanceOf(AiVault.Unavailable.class);
     }
 }
