@@ -29,7 +29,8 @@ CREATE TABLE recap_jobs (
     id TEXT UNIQUE NOT NULL, export_id TEXT NOT NULL, created INTEGER NOT NULL DEFAULT(unixepoch()),
     stage TEXT NOT NULL DEFAULT 'queued', question INTEGER NOT NULL, bonus INTEGER NOT NULL,
     ceiling INTEGER NOT NULL, plan_id TEXT NOT NULL, bytes INTEGER NOT NULL,
-    period INTEGER NOT NULL, screen INTEGER NOT NULL
+    period INTEGER NOT NULL, screen INTEGER NOT NULL,
+    tokens INTEGER, cached INTEGER, output INTEGER
 );
 CREATE TABLE recap_bonus (
     owner INTEGER NOT NULL, export_id TEXT NOT NULL, expires INTEGER NOT NULL, remaining INTEGER NOT NULL,

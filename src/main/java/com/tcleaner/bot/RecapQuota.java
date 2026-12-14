@@ -73,11 +73,15 @@ class RecapQuota {
     }
 
     List<Entry> pending() {
+        return entries("WHERE stage<>'delivery' ORDER BY created,rowid LIMIT 8");
+    }
+
+    private List<Entry> entries(String condition, Object... args) {
         return db.query("""
                 SELECT owner,id,order_id,export_id,question,bonus,ceiling,period,screen,stage,cost
-                FROM recap_jobs ORDER BY created,rowid LIMIT 8
-                """, (r, i) -> new Entry(r.getLong(1), r.getString(2), r.getString(3), r.getString(4),
-                r.getBoolean(5), r.getBoolean(6), r.getInt(7), r.getLong(8), r.getInt(9), r.getString(10), r.getInt(11)));
+                FROM recap_jobs
+                """ + condition, (r, i) -> new Entry(r.getLong(1), r.getString(2), r.getString(3), r.getString(4),
+                r.getBoolean(5), r.getBoolean(6), r.getInt(7), r.getLong(8), r.getInt(9), r.getString(10), r.getInt(11)), args);
     }
 
     boolean legacy(RecapPasses.Pass pass) {
@@ -93,6 +97,17 @@ class RecapQuota {
 
     @org.springframework.scheduling.annotation.Scheduled(fixedDelay = 3_600_000)
     void purge() {
+        for (var job : entries("""
+                WHERE stage='delivery' AND NOT EXISTS(
+                    SELECT 1 FROM ai_recap_recovery r WHERE r.owner=recap_jobs.owner
+                      AND r.export_id=recap_jobs.export_id AND r.unsent IS NOT NULL AND r.expires_at>unixepoch())
+                """)) {
+            tx.executeWithoutResult(status -> {
+                if (db.update("UPDATE recap_jobs SET stage='running' WHERE id=? AND stage='delivery'", job.id) == 1) {
+                    release(job);
+                }
+            });
+        }
         db.update("DELETE FROM recap_bonus WHERE expires<=unixepoch()");
         db.update("DELETE FROM recap_usage WHERE created<unixepoch('now','-12 months')");
     }
@@ -185,12 +200,33 @@ class RecapQuota {
         });
     }
 
-    // The durable answer, usage and hold are committed together before Telegram delivery.
-    String complete(Entry job, int tokens, int cached, int output, java.util.function.Supplier<String> checkpoint) {
+    Optional<String> pendingExport(long owner) {
+        return db.query("SELECT export_id FROM recap_jobs WHERE owner=? AND stage='delivery'",
+                (rs, i) -> rs.getString(1), owner).stream().findFirst();
+    }
+
+    // Until the last Telegram fragment is acknowledged, retain both the encrypted answer and its hold.
+    String checkpoint(Entry job, int tokens, int cached, int output, java.util.function.Supplier<String> save) {
         return tx.execute(status -> {
-            String delivery = checkpoint.get();
-            int held = db.queryForObject("SELECT cost FROM recap_jobs WHERE id=? AND stage='running'", Integer.class, job.id);
-            int cost = FREE.equals(job.order) ? held : Math.min(held, points(tokens, cached));
+            String id = save.get();
+            require(db.update("""
+                    UPDATE recap_jobs SET stage='delivery',tokens=?,cached=?,output=?
+                    WHERE id=? AND stage='running'
+                    """, tokens, cached, output, job.id));
+            return id;
+        });
+    }
+
+    boolean delivered(long owner, String export, String delivery) {
+        return Boolean.TRUE.equals(tx.execute(status -> {
+            if (!vault.advanceDelivery(owner, delivery, null)) return false;
+            var jobs = entries("WHERE owner=? AND export_id=? AND stage='delivery'", owner, export);
+            if (jobs.isEmpty()) return true;
+            Entry job = jobs.getFirst();
+            int held = job.cost;
+            int cost = FREE.equals(job.order) ? held : Math.min(held, db.queryForObject(
+                    "SELECT tokens,cached FROM recap_jobs WHERE id=?",
+                    (rs, i) -> points(rs.getInt(1), rs.getInt(2)), job.id));
             if (FREE.equals(job.order)) {
                 db.update("UPDATE recap_free SET expires=unixepoch()+2592000 WHERE owner=? AND expires=0", job.owner);
                 if (!job.question) db.update("""
@@ -202,10 +238,10 @@ class RecapQuota {
             }
             require(db.update("""
                     INSERT INTO recap_usage(owner,kind,plan_id,delta,bytes,tokens,cached,output)
-                    SELECT owner,?,plan_id,?,bytes,?,?,? FROM recap_jobs WHERE id=?
-                    """, job.bonus ? "bonus" : job.question ? "question" : "summary", -cost, tokens, cached, output, job.id));
+                    SELECT owner,?,plan_id,?,bytes,tokens,cached,output FROM recap_jobs WHERE id=?
+                    """, job.bonus ? "bonus" : job.question ? "question" : "summary", -cost, job.id));
             require(db.update("DELETE FROM recap_jobs WHERE id=?", job.id));
-            return delivery;
-        });
+            return true;
+        }));
     }
 }
