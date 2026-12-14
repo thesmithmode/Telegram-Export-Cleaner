@@ -91,7 +91,7 @@ public class OpenAiRecapService {
         validateExport(export);
         JsonNode response = post("/responses/input_tokens", serviceKey, requestBody(instruction, export, false));
         int tokens = response.path("input_tokens").asInt(-1);
-        if (tokens < 0) {
+        if (tokens <= 0) {
             throw new AiProviders.Failure(AiProviders.Error.RESPONSE);
         }
         if (tokens > INPUT_TOKEN_LIMIT) {
@@ -119,7 +119,7 @@ public class OpenAiRecapService {
         int in = usage.path("input_tokens").asInt(-1);
         int cached = usage.path("input_tokens_details").path("cached_tokens").asInt(0);
         int out = usage.path("output_tokens").asInt(-1);
-        if (in < 0 || out < 0 || cached < 0) {
+        if (in <= 0 || out <= 0 || cached < 0 || cached > in) {
             throw new AiProviders.Failure(AiProviders.Error.RESPONSE);
         }
         String status = response.path("status").asText();
@@ -205,7 +205,11 @@ public class OpenAiRecapService {
             }
             if (reply.status() >= 200 && reply.status() < 300) {
                 try {
-                    return json.readTree(reply.body());
+                    JsonNode parsed = json.readTree(reply.body());
+                    if (parsed == null || parsed.isNull() || !parsed.isObject()) {
+                        throw new AiProviders.Failure(AiProviders.Error.RESPONSE);
+                    }
+                    return parsed;
                 } catch (IOException ex) {
                     throw new AiProviders.Failure(AiProviders.Error.RESPONSE);
                 }
@@ -213,7 +217,7 @@ public class OpenAiRecapService {
             JsonNode error = readError(reply.body());
             String code = error.path("code").asText();
             String type = error.path("type").asText();
-            if (reply.status() == 429 && isQuotaError(code, type)) {
+            if (isQuotaError(code, type)) {
                 throw new AiProviders.Failure(AiProviders.Error.QUOTA);
             }
             if (reply.status() == 429 && attempt < MAX_RETRIES && retry(reply.retryAfter(), attempt)) {
@@ -264,7 +268,9 @@ public class OpenAiRecapService {
 
     private static boolean isQuotaError(String code, String type) {
         return code.equals("insufficient_quota") || code.equals("credit_balance_exhausted")
-                || type.equals("insufficient_quota") || type.equals("credit_balance_exhausted");
+                || code.equals("billing_hard_limit_reached") || code.equals("usage_limit_reached")
+                || type.equals("insufficient_quota") || type.equals("credit_balance_exhausted")
+                || type.equals("billing_hard_limit_reached") || type.equals("usage_limit_reached");
     }
 
     private JsonNode readError(byte[] body) {
