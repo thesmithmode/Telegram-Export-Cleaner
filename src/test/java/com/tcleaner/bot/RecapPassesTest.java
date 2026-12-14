@@ -348,4 +348,37 @@ class RecapPassesTest {
                 .isInstanceOf(RecapPasses.Exhausted.class);
         verify(adapter, org.mockito.Mockito.never()).generateRecap(any(), any(), anyString(), anyString());
     }
+
+    @Test
+    void recurringSetupOverridesLegacyContactsAndBlocksOlderInvoices() {
+        String draft = passes.order(42);
+        var recurring = new RecapPasses(db,vault,providers,new ObjectMapper(),CONFIG,
+                "fixture","https://example.test/recurring","@new_support");
+        assertThat(recurring.terms).isEqualTo("https://example.test/recurring");
+        assertThat(recurring.support).isEqualTo("@new_support");
+        assertThat(recurring.salesOpen()).isFalse();
+        assertThat(recurring.invoiceOrder(42)).isEmpty();
+        assertThat(recurring.approve(42,draft,"legacy","XTR",25)).isFalse();
+        assertThat(recurring.approveSubscription(42,draft,null,"XTR",25)).isFalse();
+    }
+
+    @Test
+    void missingContactsOrDisabledVaultCannotAcceptPayments() {
+        for (var incomplete : List.of(
+                new RecapPasses(db,vault,providers,new ObjectMapper(),"","fixture","","@support"),
+                new RecapPasses(db,vault,providers,new ObjectMapper(),"","fixture","https://example.test",""),
+                new RecapPasses(db,null,providers,new ObjectMapper(),"","fixture","https://example.test","@support"),
+                new RecapPasses(db,new AiVault(db,"",""),providers,new ObjectMapper(),"",
+                        "fixture","https://example.test","@support"))) {
+            assertThat(incomplete.recurringEnabled()).isFalse();
+            assertThat(incomplete.routes()).isEmpty();
+            assertThat(incomplete.active(42)).isEmpty();
+            assertThat(incomplete.approve(42,"draft","query","XTR",25)).isFalse();
+            assertThat(incomplete.approveSubscription(42,"rs.draft","query","XTR",100)).isFalse();
+        }
+        var disabled = new RecapPasses(db,new AiVault(db,"",""),providers,new ObjectMapper(),CONFIG);
+        assertThat(disabled.salesOpen()).isFalse();
+        assertThat(disabled.approve(42,"draft","query","XTR",25)).isFalse();
+        assertThatThrownBy(() -> disabled.order(42)).isInstanceOf(AiVault.Unavailable.class);
+    }
 }
