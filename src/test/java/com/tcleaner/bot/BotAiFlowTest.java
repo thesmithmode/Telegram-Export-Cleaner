@@ -4344,4 +4344,54 @@ class BotAiFlowTest {
         }
     }
 
+
+    @Test
+    void serviceQueueCancellationIsOwnerBoundBeforeDispatch() {
+        var quota = serviceAccess();
+        callback(OWNER,"ai:export:"+register(EXPORT));
+        callback(OWNER,lastButton("ai:summary:"));
+        assertThat(flow.canCancel(OWNER)).isTrue();
+        assertThat(flow.stopAnalysis(OWNER+1)).isNull();
+        assertThat(quota.queued(OWNER)).isTrue();
+        assertThat(flow.stopAnalysis(OWNER)).isEqualTo(BotAiFlow.CancelNotice.QUEUED);
+        assertThat(flow.stopAnalysis(OWNER)).isNull();
+        assertThat(flow.canCancel(OWNER)).isFalse();
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(10);
+    }
+
+    @Test
+    void serviceQueueDropsExpiredRequestsWithoutSpendingAndRespectsPacing() {
+        var quota = serviceAccess();
+        var gate = new RecapPacing(60,600000);
+        gate.failed(Long.MAX_VALUE-600000, AiProviders.Error.QUOTA);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow,"pacing",gate);
+        callback(OWNER,"ai:export:"+register(EXPORT));
+        callback(OWNER,lastButton("ai:summary:"));
+        flow.pumpRecaps();
+        assertThat(quota.pending()).hasSize(1);
+        jdbc.update("DELETE FROM ai_recap_recovery");
+        flow.pumpRecaps();
+        assertThat(quota.queued(OWNER)).isFalse();
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(10);
+    }
+
+    @Test
+    void serviceLastFreeSummaryOffersPlansAndStillAllowsIncludedQuestion() throws Exception {
+        var quota = serviceAccess();
+        jdbc.update("INSERT INTO recap_free VALUES(?,0,1,1)",OWNER);
+        String export = register(EXPORT);
+        callback(OWNER,"ai:export:"+export);
+        callback(OWNER,lastButton("ai:summary:"));
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        assertThat(quota.free(OWNER).remaining()).isZero();
+        assertThat(currentActions()).contains("ai:plans");
+        callback(OWNER,lastButton("ai:another:"));
+        assertThat(flow.message(message(OWNER,"What happened next?"))).isTrue();
+        assertThat(quota.pending().getFirst().bonus()).isTrue();
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        assertThat(quota.free(OWNER).remaining()).isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM recap_usage WHERE kind='bonus'",Integer.class)).isOne();
+    }
 }
