@@ -1063,6 +1063,7 @@ public class BotAiFlow {
     }
 
     private void queue(long owner, Flow flow, BotWorkAdmission admission) {
+        if (quota.pendingExport(owner).filter(id -> offerPendingDelivery(owner, id, flow.screenId)).isPresent()) return;
         if (jobs.containsKey(owner) || quota.queued(owner)) {
             say(owner, "busy");
             return;
@@ -1721,7 +1722,7 @@ public class BotAiFlow {
     }
 
     private void dispatch(long owner, Flow flow, BotWorkAdmission admission) {
-        if (managed() && flow.queued == null && quota.queued(owner)) {
+        if (managed() && flow.queued == null && flow.unsent == null && quota.queued(owner)) {
             say(owner, "busy");
             return;
         }
@@ -1944,7 +1945,7 @@ public class BotAiFlow {
                     String presented = AiAnalysis.presentAnswer(flow.instruction, result.answer());
                     synchronized (job) {
                         checkActive(job);
-                        flow.checkpoint = quota.complete(flow.queued, result.tokens(), result.cached(), result.output(),
+                        flow.checkpoint = quota.checkpoint(flow.queued, result.tokens(), result.cached(), result.output(),
                                 () -> vault.rememberRecap(owner, flow.exportId, flow.credential,
                                         flow.instruction, false, flow.model, presented));
                         job.stage.set(RecapStage.DELIVERING);
@@ -2197,7 +2198,11 @@ public class BotAiFlow {
             }
             from = end;
             flow.unsent = from == answer.length() ? null : answer.substring(from);
-            if (deliveryId != null && !vault.advanceDelivery(owner, deliveryId, flow.unsent)) {
+            boolean settled = deliveryId == null || (flow.unsent == null && quota != null
+                    && "managed".equals(flow.credential.provider())
+                    ? quota.delivered(owner, flow.exportId, deliveryId)
+                    : vault.advanceDelivery(owner, deliveryId, flow.unsent));
+            if (!settled) {
                 // Stop for a superseding answer. Expiry alone must not truncate
                 // an in-flight send or cause an expired snapshot to be renewed.
                 if (vault.pendingDelivery(owner, flow.exportId).isPresent()) {
