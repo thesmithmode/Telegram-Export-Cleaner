@@ -97,7 +97,7 @@ class BotStars {
                 var state = subscriptions.state(owner);
                 if (state == null) { messenger.sendSensitive(owner,text(owner,"sub_none"),null); return true; }
                 boolean cancel=data.endsWith("cancel");
-                if (state.changedPlan() || cancel == state.cancelled()) {
+                if (state.changedPlan() || cancel == state.cancelled() || (!cancel && !subscriptions.prepareResume(owner))) {
                     messenger.sendSensitive(owner,text(owner,"unavailable"),null);
                     return true;
                 }
@@ -141,14 +141,14 @@ class BotStars {
                     return true;
                 }
                 String payload=subscriptions.upgrade(owner,target);
-                boolean ok = stopRenewal(owner,state);
-                if(!ok) { subscriptions.removeUpgrade(owner,payload); messenger.sendSensitive(owner,text(owner,"unavailable"),null); return true; }
-                subscriptions.setCancelled(owner,true);
                 var estimate=subscriptions.estimate(owner,payload);
                 String link=client.execute(CreateInvoiceLink.builder().title(text(owner,"sub_invoice_title"))
                         .description(text(owner,"sub_upgrade_invoice",target.id(),estimate.amount(),estimate.points()))
                         .payload(payload).providerToken("").currency("XTR")
                         .price(new org.telegram.telegrambots.meta.api.objects.payments.LabeledPrice(target.id(),estimate.amount())).build());
+                boolean ok = stopRenewal(owner,state);
+                if(!ok) { subscriptions.removeUpgrade(owner,payload); messenger.sendSensitive(owner,text(owner,"unavailable"),null); return true; }
+                subscriptions.setCancelled(owner,true);
                 var keyboard=InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
                         InlineKeyboardButton.builder().text(text(owner,"sub_upgrade_pay",estimate.amount())).url(link).build())).build();
                 messenger.trySendWithKeyboardOutcome(owner,text(owner,"sub_upgrade_consent",target.id(),estimate.amount(),estimate.points(),passes.terms,passes.support),keyboard);
@@ -186,9 +186,15 @@ class BotStars {
         }
     }
 
-    private boolean stopRenewal(long owner, RecapSubscriptions.State state) throws TelegramApiException {
-        return state.cancelled() || Boolean.TRUE.equals(client.execute(EditUserStarSubscription.builder()
-                .userId(owner).telegramPaymentChargeId(state.charge()).isCanceled(true).build()));
+    private boolean stopRenewal(long owner, RecapSubscriptions.State state) {
+        if (state.cancelled()) return true;
+        try {
+            return Boolean.TRUE.equals(client.execute(EditUserStarSubscription.builder()
+                    .userId(owner).telegramPaymentChargeId(state.charge()).isCanceled(true).build()));
+        } catch (TelegramApiException failure) {
+            // Callers must also discard the local plan change on a transport failure.
+            return false;
+        }
     }
 
     private String text(long owner, String key, Object... args) {
