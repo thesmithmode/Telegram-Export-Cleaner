@@ -12,6 +12,8 @@ import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 import org.telegram.telegrambots.meta.api.methods.invoices.CreateInvoiceLink;
+import org.telegram.telegrambots.meta.api.methods.AnswerPreCheckoutQuery;
+import org.telegram.telegrambots.meta.exceptions.TelegramApiException;
 import org.telegram.telegrambots.meta.api.objects.Update;
 import org.telegram.telegrambots.meta.api.methods.payments.star.EditUserStarSubscription;
 import org.telegram.telegrambots.meta.generics.TelegramClient;
@@ -19,6 +21,7 @@ import org.telegram.telegrambots.meta.generics.TelegramClient;
 import java.nio.file.Path;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
@@ -29,6 +32,8 @@ class RecurringTelegramTest {
     private BotStars bot;
     private JdbcTemplate db;
     private RecapSubscriptions subscriptions;
+    private BotMessenger messenger;
+    private BotSecurityGate gate;
 
     @BeforeEach
     void init(@TempDir Path temp) throws Exception {
@@ -40,8 +45,10 @@ class RecurringTelegramTest {
         var users = mock(BotUserUpserter.class);
         when(users.resolveLanguage(42)).thenReturn(BotLanguage.RU);
         subscriptions = new RecapSubscriptions(db);
+        messenger = mock(BotMessenger.class);
+        gate = mock(BotSecurityGate.class);
         bot = new BotStars(client, passes, new BotI18n(new BotI18nConfig().botMessageSource()), users,
-                mock(BotMessenger.class), mock(BotSecurityGate.class), subscriptions);
+                messenger, gate, subscriptions);
         doReturn("https://t.me/$fixture").when(client).execute(any(CreateInvoiceLink.class));
     }
 
@@ -52,6 +59,21 @@ class RecurringTelegramTest {
                  "invoice_payload":"%s","telegram_payment_charge_id":"%s","provider_payment_charge_id":"",
                  "is_recurring":true,"is_first_recurring":%s,"subscription_expiration_date":%d}}}
                 """.formatted(payload, charge, first, end), Update.class);
+    }
+
+    private Update checkout(String payload, int amount) throws Exception {
+        return json.readValue("""
+                {"update_id":101,"pre_checkout_query":{"id":"checkout","from":{"id":42,"is_bot":false,"first_name":"Buyer"},
+                 "currency":"XTR","total_amount":%d,"invoice_payload":"%s"}}
+                """.formatted(amount,payload),Update.class);
+    }
+
+    private Update refund(String payload,String charge,int amount) throws Exception {
+        return json.readValue("""
+                {"update_id":102,"message":{"message_id":112,"date":1767211200,
+                 "chat":{"id":42,"type":"private"},"refunded_payment":{"currency":"XTR","total_amount":%d,
+                 "invoice_payload":"%s","telegram_payment_charge_id":"%s","provider_payment_charge_id":""}}}
+                """.formatted(amount,payload,charge),Update.class);
     }
 
     @Test
@@ -173,5 +195,120 @@ class RecurringTelegramTest {
         assertThat(passes.refundSubscription(42,pro,"XTR",next,"charge2")).isTrue();
         assertThat(subscriptions.state(42).plan()).isEqualTo("start");
         assertThat(passes.active(42).orElseThrow().remaining()).isEqualTo(100);
+    }
+
+    @Test
+    void telegramRejectsInvalidAndBlockedPreCheckoutWithoutGrantingAccess() throws Exception {
+        String payload=subscriptions.checkout(42,subscriptions.plan("start"));
+        when(gate.isBlocked(42)).thenReturn(true);
+        assertThat(bot.handle(checkout(payload,100))).isTrue();
+        var answer=ArgumentCaptor.forClass(AnswerPreCheckoutQuery.class);
+        verify(client).execute(answer.capture());
+        assertThat(answer.getValue().getOk()).isFalse();
+        when(gate.isBlocked(42)).thenReturn(false);
+        assertThat(bot.handle(checkout("rs.unknown",100))).isTrue();
+        verify(client,times(2)).execute(answer.capture());
+        assertThat(passes.active(42)).isEmpty();
+    }
+
+    @Test
+    void refundBeforePaymentAndDuplicateRefundNeverActivateSubscription() throws Exception {
+        var plan=subscriptions.plan("start");
+        String payload=subscriptions.checkout(42,plan);
+        assertThat(passes.approveSubscription(42,payload,"approved","XTR",100)).isTrue();
+        assertThat(bot.handle(refund(payload,"refund-first",100))).isTrue();
+        assertThat(bot.handle(payment(payload,"refund-first",true,(int)(System.currentTimeMillis()/1000+2592000)))).isTrue();
+        assertThat(bot.handle(refund(payload,"refund-first",100))).isTrue();
+        assertThat(passes.active(42)).isEmpty();
+        verify(messenger).sendSensitive(eq(42L),anyString(),any());
+    }
+
+    @Test
+    void pausedSalesAndTelegramInvoiceErrorsLeaveNoApprovedCheckout() throws Exception {
+        db.update("UPDATE recap_sales SET paused=1");
+        assertThat(bot.subscription(42,"ai:plan:start")).isTrue();
+        verify(client,never()).execute(any(CreateInvoiceLink.class));
+        db.update("UPDATE recap_sales SET paused=0");
+        doThrow(new TelegramApiException("offline")).when(client).execute(any(CreateInvoiceLink.class));
+        assertThat(bot.subscription(42,"ai:plan:start")).isTrue();
+        verify(messenger,times(2)).sendSensitive(eq(42L),anyString(),any());
+        assertThat(db.queryForObject("SELECT count(*) FROM recap_checkouts WHERE pre_checkout IS NOT NULL",Integer.class)).isZero();
+    }
+
+    @Test
+    void failedEditAndInvalidCallbackKeepRecurringStateUnchanged() throws Exception {
+        activate();
+        assertThat(bot.subscription(42,null)).isFalse();
+        assertThat(bot.subscription(42,"invalid")).isFalse();
+        doReturn(false).when(client).execute(any(EditUserStarSubscription.class));
+        assertThat(bot.subscription(42,"ai:sub:cancel")).isTrue();
+        assertThat(subscriptions.state(42).cancelled()).isFalse();
+        assertThat(bot.subscription(42,"ai:plan:downgrade:invalid")).isTrue();
+        assertThat(bot.subscription(42,"ai:plan:downgrade:confirm:plus")).isTrue();
+        assertThat(subscriptions.state(42).pending()).isNull();
+        assertThat(subscriptions.state(42).cancelled()).isFalse();
+        assertThat(bot.subscription(42,"ai:plan:upgrade:unknown")).isTrue();
+    }
+
+    @Test
+    void emptySubscriptionOperationsFailCleanlyAndPausedPlanCannotCheckout() {
+        assertThat(subscriptions.state(42)).isNull();
+        assertThat(subscriptions.plan("absent")).isNull();
+        assertThat(subscriptions.scheduleDowngrade(42,"start")).isFalse();
+        assertThatThrownBy(()->subscriptions.upgrade(42,subscriptions.plan("plus")))
+                .isInstanceOf(com.tcleaner.ai.AiVault.Unavailable.class);
+        db.update("UPDATE recap_sales SET paused=1");
+        assertThatThrownBy(()->subscriptions.checkout(42,subscriptions.plan("start")))
+                .isInstanceOf(com.tcleaner.ai.AiVault.Unavailable.class);
+    }
+
+    @Test
+    void settledRefundIsAppliedOnceAndRemovesRecurringAccess() throws Exception {
+        int end=activate();
+        String payload=db.queryForObject("SELECT payload FROM recap_checkouts WHERE owner=42 AND purpose='subscription' AND first_charge='initial'",String.class);
+        Update receipt=payment(payload,"initial",true,end);
+        bot.handle(receipt); // duplicate delivery of the already persisted payment
+        assertThat(passes.active(42)).isPresent();
+        assertThat(bot.handle(refund(payload,"initial",100))).isTrue();
+        assertThat(passes.active(42)).isEmpty();
+        assertThat(bot.handle(refund(payload,"initial",100))).isTrue();
+        assertThat(db.queryForObject("SELECT refunded FROM recap_orders WHERE charge='initial'",Integer.class)).isEqualTo(1);
+    }
+
+    @Test
+    void networkFailureWhileEditingSubscriptionLeavesStateUntouched() throws Exception {
+        activate();
+        doThrow(new TelegramApiException("offline")).when(client).execute(any(EditUserStarSubscription.class));
+        assertThat(bot.subscription(42,"ai:sub:cancel")).isTrue();
+        assertThat(subscriptions.state(42).cancelled()).isFalse();
+        verify(messenger).sendSensitive(eq(42L),anyString(),any());
+    }
+
+    @Test
+    void nonPrivateReceiptAndUnrelatedUpdateCannotAlterEntitlements() throws Exception {
+        int end=activate();
+        String payload=db.queryForObject("SELECT payload FROM recap_checkouts WHERE owner=42 AND purpose='subscription' AND first_charge='initial'",String.class);
+        Update group=payment(payload,"forged",true,end);
+        group.getMessage().getChat().setType("group");
+        assertThat(bot.handle(group)).isTrue();
+        assertThat(bot.handle(json.readValue("{}",Update.class))).isFalse();
+        assertThat(db.queryForObject("SELECT count(*) FROM recap_orders WHERE charge='forged'",Integer.class)).isZero();
+        assertThat(passes.active(42)).isPresent();
+    }
+
+    @Test
+    void activePlanMenuRoutesEachPlanToTheCorrectAction() throws Exception {
+        var plan=subscriptions.plan("pro");
+        String payload=subscriptions.checkout(42,plan);
+        assertThat(passes.approveSubscription(42,payload,"approved","XTR",1000)).isTrue();
+        int end=db.queryForObject("SELECT unixepoch()+2592000",Integer.class);
+        assertThat(passes.recordSubscription(42,payload,"XTR",1000,"initial-pro",end,true,true)).isTrue();
+        assertThat(bot.subscription(42,"ai:plans")).isTrue();
+        var markup=ArgumentCaptor.forClass(org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup.class);
+        verify(messenger).trySendWithKeyboardOutcome(eq(42L),anyString(),markup.capture());
+        var actions=markup.getValue().getKeyboard().stream().flatMap(java.util.Collection::stream)
+                .map(button->button.getCallbackData()).toList();
+        assertThat(actions).contains("ai:plan:downgrade:start","ai:plan:downgrade:plus",
+                "ai:sub:manage","ai:plan:upgrade:max");
     }
 }
