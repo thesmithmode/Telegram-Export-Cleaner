@@ -108,6 +108,7 @@ class RecapQuota {
                 }
             });
         }
+        db.update("DELETE FROM recap_checkouts WHERE pre_checkout IS NULL AND created<=unixepoch()-1800");
         db.update("DELETE FROM recap_bonus WHERE expires<=unixepoch()");
         db.update("DELETE FROM recap_usage WHERE created<unixepoch('now','-12 months')");
     }
