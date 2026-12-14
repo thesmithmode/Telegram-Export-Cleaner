@@ -51,15 +51,22 @@ class BotStars {
             if (data.equals("ai:plans")) {
                 var rows = new java.util.ArrayList<InlineKeyboardRow>();
                 var state = subscriptions.state(owner);
-                var current = state==null?null:subscriptions.plan(state.plan());
                 for (var plan : subscriptions.plans()) {
                     String action;
-                    if(current==null) action="ai:plan:"+plan.id();
-                    else if(plan.id().equals(current.id())) action="ai:sub:manage";
-                    else action=(plan.price()<current.price()?"ai:plan:downgrade:":"ai:plan:upgrade:")+plan.id();
-                    String suffix=state!=null&&current!=null&&plan.id().equals(current.id())?" · "+text(owner,"sub_current"):
-                            state!=null&&current!=null&&plan.price()<current.price()?" · "+text(owner,"sub_downgrade_action"):
-                            state!=null&&current!=null?" · "+text(owner,"sub_upgrade_action"):"";
+                    String suffix;
+                    if (state == null) {
+                        action = "ai:plan:" + plan.id();
+                        suffix = "";
+                    } else if (plan.id().equals(state.plan())) {
+                        action = "ai:sub:manage";
+                        suffix = " · " + text(owner,"sub_current");
+                    } else if (plan.price() < state.paidPrice()) {
+                        action = "ai:plan:downgrade:" + plan.id();
+                        suffix = " · " + text(owner,"sub_downgrade_action");
+                    } else {
+                        action = "ai:plan:upgrade:" + plan.id();
+                        suffix = " · " + text(owner,"sub_upgrade_action");
+                    }
                     rows.add(new InlineKeyboardRow(InlineKeyboardButton.builder()
                         .text(plan.id()+" · "+plan.price()+" ⭐ / 30d · "+plan.quota()+suffix)
                         .callbackData(action).build()));
@@ -97,7 +104,7 @@ class BotStars {
                 Boolean ok=client.execute(EditUserStarSubscription.builder().userId(owner)
                         .telegramPaymentChargeId(state.charge()).isCanceled(cancel).build());
                 if (Boolean.TRUE.equals(ok)) {
-                    dbUpdateSubscriptionCancelled(owner,cancel);
+                    subscriptions.setCancelled(owner,cancel);
                     if(!cancel) subscriptions.clearPending(owner);
                     messenger.sendSensitive(owner,text(owner,cancel?"sub_cancelled":"sub_resumed"),null);
                 } else messenger.sendSensitive(owner,text(owner,"unavailable"),null);
@@ -107,8 +114,8 @@ class BotStars {
                 var state=subscriptions.state(owner); String target=data.substring("ai:plan:downgrade:confirm:".length());
                 boolean valid=state!=null && subscriptions.scheduleDowngrade(owner,target);
                 if(valid) {
-                    Boolean ok=state.cancelled() || Boolean.TRUE.equals(client.execute(EditUserStarSubscription.builder().userId(owner).telegramPaymentChargeId(state.charge()).isCanceled(true).build()));
-                    if(Boolean.TRUE.equals(ok)) { subscriptions.setCancelled(owner,true); messenger.sendSensitive(owner,text(owner,"sub_downgrade"),null); }
+                    boolean ok = stopRenewal(owner,state);
+                    if(ok) { subscriptions.setCancelled(owner,true); messenger.sendSensitive(owner,text(owner,"sub_downgrade"),null); }
                     else { subscriptions.clearPending(owner); messenger.sendSensitive(owner,text(owner,"unavailable"),null); }
                 } else messenger.sendSensitive(owner,text(owner,"unavailable"),null);
                 return true;
@@ -134,8 +141,8 @@ class BotStars {
                     return true;
                 }
                 String payload=subscriptions.upgrade(owner,target);
-                Boolean ok=state.cancelled() || Boolean.TRUE.equals(client.execute(EditUserStarSubscription.builder().userId(owner).telegramPaymentChargeId(state.charge()).isCanceled(true).build()));
-                if(!Boolean.TRUE.equals(ok)) { subscriptions.removeUpgrade(owner,payload); messenger.sendSensitive(owner,text(owner,"unavailable"),null); return true; }
+                boolean ok = stopRenewal(owner,state);
+                if(!ok) { subscriptions.removeUpgrade(owner,payload); messenger.sendSensitive(owner,text(owner,"unavailable"),null); return true; }
                 subscriptions.setCancelled(owner,true);
                 var estimate=subscriptions.estimate(owner,payload);
                 String link=client.execute(CreateInvoiceLink.builder().title(text(owner,"sub_invoice_title"))
@@ -179,8 +186,9 @@ class BotStars {
         }
     }
 
-    private void dbUpdateSubscriptionCancelled(long owner, boolean cancelled) {
-        subscriptions.setCancelled(owner,cancelled);
+    private boolean stopRenewal(long owner, RecapSubscriptions.State state) throws TelegramApiException {
+        return state.cancelled() || Boolean.TRUE.equals(client.execute(EditUserStarSubscription.builder()
+                .userId(owner).telegramPaymentChargeId(state.charge()).isCanceled(true).build()));
     }
 
     private String text(long owner, String key, Object... args) {
