@@ -156,4 +156,22 @@ class RecurringTelegramTest {
         assertThat(subscriptions.state(42).expires()).isEqualTo(end);
         assertThat(passes.active(42).orElseThrow().remaining()).isEqualTo(100);
     }
+
+    @Test
+    void refundingOlderUpgradePreservesLaterPlanAndRollsBackToOriginalTier() {
+        activate();
+        var plus = subscriptions.upgrade(42,subscriptions.plan("plus"));
+        int amount = subscriptions.estimate(42,plus).amount();
+        assertThat(passes.approveSubscription(42,plus,"up1","XTR",amount)).isTrue();
+        assertThat(passes.recordUpgrade(42,plus,"XTR",amount,"charge1")).isTrue();
+        var pro = subscriptions.upgrade(42,subscriptions.plan("pro"));
+        int next = subscriptions.estimate(42,pro).amount();
+        assertThat(passes.approveSubscription(42,pro,"up2","XTR",next)).isTrue();
+        assertThat(passes.recordUpgrade(42,pro,"XTR",next,"charge2")).isTrue();
+        assertThat(passes.refundSubscription(42,plus,"XTR",amount,"charge1")).isTrue();
+        assertThat(subscriptions.state(42).plan()).isEqualTo("pro");
+        assertThat(passes.refundSubscription(42,pro,"XTR",next,"charge2")).isTrue();
+        assertThat(subscriptions.state(42).plan()).isEqualTo("start");
+        assertThat(passes.active(42).orElseThrow().remaining()).isEqualTo(100);
+    }
 }
