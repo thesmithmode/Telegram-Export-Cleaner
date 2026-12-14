@@ -119,7 +119,7 @@ public class StarsAdminController {
                          AND kind IN ('summary','question') AND delta<0 AND plan_id<>'free') AS paid,
                        (SELECT COUNT(*) FROM recap_usage WHERE created>=unixepoch()/86400*86400
                          AND kind IN ('summary','question') AND delta<0 AND plan_id='free') AS free
-                FROM recap_orders LIMIT 1
+                FROM (SELECT 1)
                 """, (rs, row) -> new Summary(enabled, rs.getBoolean("paused"),
                 rs.getLong("gross"), rs.getLong("returned"), rs.getLong("gross") - rs.getLong("returned"),
                 rs.getLong("subscriptions"), rs.getLong("active"), rs.getLong("refunds"),
