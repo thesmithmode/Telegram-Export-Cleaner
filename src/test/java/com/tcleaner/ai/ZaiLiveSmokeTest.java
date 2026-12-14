@@ -30,11 +30,7 @@ class ZaiLiveSmokeTest {
             }
             System.out.println("Z.ai synthetic recap passed for " + model.id());
         } catch (AiProviders.Failure ex) {
-            if (isTransientInfrastructureFailure(ex.error())) {
-                System.out.println("WARNING: Z.ai live smoke deferred after provider failure " + ex.getMessage());
-            } else {
-                fail("Z.ai synthetic recap failed with " + ex.getMessage());
-            }
+            fail("Z.ai synthetic recap failed with " + ex.getMessage());
         } finally {
             Arrays.fill(key, (byte) 0);
         }
@@ -45,10 +41,6 @@ class ZaiLiveSmokeTest {
             throw new IllegalStateException("ZAI_API_KEY is required for the Z.ai live smoke test");
         }
         return configuredKey.getBytes(StandardCharsets.US_ASCII);
-    }
-
-    static boolean isTransientInfrastructureFailure(AiProviders.Error error) {
-        return error == AiProviders.Error.NETWORK || error == AiProviders.Error.TIMEOUT;
     }
 
     @FunctionalInterface
@@ -71,7 +63,6 @@ class ZaiLiveSmokeTest {
                 sleeper.pause(delay);
             }
         }
-        // The smoke test logs a warning if the final attempt is still overloaded.
         return generate.get();
     }
 }
