@@ -28,6 +28,12 @@ secrets:
     environment: TELEGRAM_SESSION_STRING
   recap_stars_config:
     environment: RECAP_STARS_CONFIG
+  recap_openai_api_key:
+    environment: RECAP_OPENAI_API_KEY
+  recap_terms_url:
+    environment: RECAP_TERMS_URL
+  recap_support:
+    environment: RECAP_SUPPORT
   ai_master_key:
     environment: AI_MASTER_KEY
   ai_previous_master_key:
@@ -218,6 +224,21 @@ services:
     secrets:
       - source: recap_stars_config
         target: RECAP_STARS_CONFIG
+        uid: "100"
+        gid: "101"
+        mode: 0400
+      - source: recap_openai_api_key
+        target: RECAP_OPENAI_API_KEY
+        uid: "100"
+        gid: "101"
+        mode: 0400
+      - source: recap_terms_url
+        target: RECAP_TERMS_URL
+        uid: "100"
+        gid: "101"
+        mode: 0400
+      - source: recap_support
+        target: RECAP_SUPPORT
         uid: "100"
         gid: "101"
         mode: 0400
