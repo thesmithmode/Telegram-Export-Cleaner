@@ -309,4 +309,19 @@ class StarsAdminControllerTest {
         assertThat(admin.compensate(DashboardTestUsers.admin(), entry.id(), Map.of("remaining", 2))
                 .getStatusCode().value()).isEqualTo(400);
     }
+
+    @Test
+    void expiredFreePeriodUsesNextPersonalQuotaWithoutStartingClock() throws Exception {
+        db.update("INSERT INTO recap_free VALUES(72,unixepoch()-1,10,1)");
+        db.update("INSERT INTO recap_overrides VALUES(72,'free',15)");
+        mvc.perform(get(API+"/rights").param("owner","72").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.content[0].remaining").value(15))
+                .andExpect(jsonPath("$.content[0].expires").value(0));
+        postJson(API+"/balance", """
+                {"owner":72,"source":"free","operation":"add","amount":2,"expectedRemaining":15,
+                 "expires":0,"reason":"compensation"}
+                """).andExpect(status().isNoContent());
+        assertThat(db.queryForObject("SELECT remaining FROM recap_free WHERE owner=72 AND expires=0", Integer.class))
+                .isEqualTo(17);
+    }
 }
