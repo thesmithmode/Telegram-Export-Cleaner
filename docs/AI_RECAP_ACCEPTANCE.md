@@ -13,6 +13,6 @@ Record the deployed versions, test operation IDs, observed outcomes and any expl
 
 ## OpenRouter quota and queue checks
 
-- Routine CI uses fixtures for OpenRouter. The `OpenRouter Live Smoke` workflow is manual-only; confirming `run_live` sends one synthetic request to `openrouter/free`, with no automatic retries or paid fallback. Do not count a missing-key or failed run as a pass.
+- On pushes to `dev` and `main`, the shared API workflow requires Z.ai and OpenRouter to return their synthetic identifiers. OpenRouter receives one request to `openrouter/free` without retries or paid fallback. A missing key, skipped suite or failed request blocks acceptance.
 - During setup, the first model check can start immediately after the catalog has finished. Same-step rapid attempts, concurrent requests and provider capacity limits remain guarded. Free-tier accounts see the free router and eligible free model variants.
 - In a busy bot, verify the displayed position among waiting tasks. While the provider works, the same card shows actual stages, not an invented percentage or ETA. Cancellation, timeout and success stop progress updates.

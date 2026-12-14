@@ -47,7 +47,14 @@ jobs:
           mvn package
 
       - name: Require Redis integration tests to pass
-        run: python3 ops/check-java-redis-tests.py
+        run: python3 ops/check-java-tests.py redis
+
+  api-live:
+    name: API
+    uses: ./.github/workflows/api-live.yml
+    secrets:
+      ZAI_API_KEY: ${{ secrets.ZAI_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
 
   # ─── 1b. Python тесты (reusable workflow — единый источник истины) ───────────
   python-tests:
@@ -58,7 +65,7 @@ jobs:
   docker:
     name: Publish Docker Image
     runs-on: ubuntu-latest
-    needs: [test, python-tests]
+    needs: [test, python-tests, api-live]
     timeout-minutes: 30
     permissions:
       contents: read
