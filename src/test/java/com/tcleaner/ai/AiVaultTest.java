@@ -150,6 +150,23 @@ class AiVaultTest {
     }
 
     @Test
+    void selectingServiceRouteDeletesOnlyTheMatchingDefaultProfile() {
+        var model = new AiProviders.Model("fixture", 1024, null, null);
+        assertThat(vault.saveConnection(42, "openai", null, FIXTURE, model)).isTrue();
+        assertThat(vault.saveConnection(42, "openrouter", null, FIXTURE, model)).isTrue();
+        var selected = vault.activeProfile(42).orElseThrow().credential();
+        var connectionsBefore = vault.profiles(42);
+
+        assertThat(vault.useService(44, selected.revision())).isFalse();
+        assertThat(vault.useService(42, " ")).isFalse();
+        assertThat(vault.useService(42, selected.revision())).isTrue();
+
+        assertThat(vault.activeProfile(42)).isEmpty();
+        assertThat(vault.profiles(42)).containsExactlyElementsOf(connectionsBefore);
+        assertThat(vault.useService(42, selected.revision())).isFalse();
+    }
+
+    @Test
     void recapRecoveryIsEncryptedScopedAndSupersedesOldButtons() {
         var export = vault.register(42, FIXTURE);
         var credential = new AiVault.Credential("openai", "revision", true);
@@ -363,7 +380,7 @@ class AiVaultTest {
                 .isInstanceOf(AiVault.Unavailable.class);
         db.update("INSERT INTO ai_exports(id,owner,expires_at,byte_count,content) VALUES (?,?,?,?,?)",
                 "capacity fixture", 1, Instant.now().plusSeconds(120).getEpochSecond(),
-                128L * AiVault.MAX_BYTES, modified);
+                256L * 1024 * 1024, modified);
         assertThatThrownBy(() -> vault.register(2, FIXTURE)).isInstanceOf(AiVault.Unavailable.class);
     }
 
