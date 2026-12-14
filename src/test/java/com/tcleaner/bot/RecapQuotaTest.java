@@ -196,4 +196,17 @@ class RecapQuotaTest {
         assertThatThrownBy(() -> RecapQuota.points(1,-1)).isInstanceOf(AiVault.Unavailable.class);
         assertThatThrownBy(() -> RecapQuota.points(10,11)).isInstanceOf(AiVault.Unavailable.class);
     }
+
+    @Test
+    void purgeOnlyRemovesExpiredDraftsAndPreservesPotentialReceipts() {
+        db.update("""
+                INSERT INTO recap_checkouts(payload,owner,plan_id,price,quota,revision,created,pre_checkout)
+                VALUES ('draft',1,'start',100,100,1,unixepoch()-1801,NULL),
+                       ('fresh',2,'start',100,100,1,unixepoch(),NULL),
+                       ('approved',3,'start',100,100,1,unixepoch()-3600,'ok')
+                """);
+        quota.purge();
+        assertThat(db.queryForList("SELECT payload FROM recap_checkouts",String.class))
+                .containsExactlyInAnyOrder("approved","fresh");
+    }
 }
