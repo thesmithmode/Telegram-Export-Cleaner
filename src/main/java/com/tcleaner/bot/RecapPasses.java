@@ -284,19 +284,42 @@ class RecapPasses {
         var order=db.query("SELECT id,refunded FROM recap_orders WHERE owner=? AND charge=? AND price=? AND plan_id IS NOT NULL",
                 (rs,n)->new Object[]{rs.getString(1),rs.getInt(2)},user,charge,amount).stream().findFirst();
         if(order.isPresent()) return ((Integer)order.get()[1])==0 && refund(user,(String)order.get()[0],amount,charge,true);
-        var adjustment=db.query("SELECT order_id,quota_delta,remaining_delta,old_plan_id,old_plan_price,old_plan_quota,plan_id,refunded FROM recap_adjustments WHERE owner=? AND charge=? AND price=?",
-                (rs,n)->new Object[]{rs.getString(1),rs.getInt(2),rs.getInt(3),rs.getString(4),rs.getInt(5),rs.getInt(6),rs.getString(7),rs.getInt(8)},user,charge,amount).stream().findFirst();
-        if(adjustment.isPresent()) {
-            if((Integer)adjustment.get()[7]!=0) return false;
+        record Adjustment(String order, int points, String prior, int priorPrice, int priorQuota,
+                          String target, long end, boolean refunded) {}
+        var adjustment = db.query("""
+                SELECT order_id,quota_delta,old_plan_id,old_plan_price,old_plan_quota,plan_id,expires,refunded
+                FROM recap_adjustments WHERE owner=? AND charge=? AND price=? AND payload=?
+                """, (rs,n) -> new Adjustment(rs.getString(1),rs.getInt(2),rs.getString(3),rs.getInt(4),
+                        rs.getInt(5),rs.getString(6),rs.getLong(7),rs.getBoolean(8)),user,charge,amount,payload)
+                .stream().findFirst().orElse(null);
+        if (adjustment != null) {
+            if (adjustment.refunded()) return false;
             return new org.springframework.transaction.support.TransactionTemplate(
                     new org.springframework.jdbc.datasource.DataSourceTransactionManager(db.getDataSource())).execute(status -> {
-                if(db.update("UPDATE recap_adjustments SET refunded=1 WHERE charge=? AND refunded=0",charge)!=1)return false;
-                db.update("UPDATE recap_orders SET quota=MAX(0,quota-?),remaining=MAX(0,remaining-MIN(remaining,?)),plan_id=?,plan_price=?,plan_quota=? WHERE id=? AND owner=?",
-                        adjustment.get()[1],adjustment.get()[2],adjustment.get()[3],adjustment.get()[4],adjustment.get()[5],adjustment.get()[0],user);
-                db.update("UPDATE recap_recurring SET plan_id=?,pending_plan=NULL,notice_after=0,updated=unixepoch() WHERE owner=?",
-                        adjustment.get()[3],user);
-                db.update("INSERT INTO recap_usage(owner,kind,plan_id,delta,actor,reason) VALUES(?,'upgrade_refund',?,-?,'bot','Stars refund')",
-                        user,adjustment.get()[6],adjustment.get()[2]);
+                if (db.update("UPDATE recap_adjustments SET refunded=1 WHERE charge=? AND refunded=0",charge)!=1) return false;
+                // Keep later upgrades, but make their rollback skip the refunded tier.
+                db.update("""
+                        UPDATE recap_adjustments SET old_plan_id=?,old_plan_price=?,old_plan_quota=?
+                        WHERE order_id=? AND old_plan_id=? AND refunded=0
+                        """,adjustment.prior(),adjustment.priorPrice(),adjustment.priorQuota(),adjustment.order(),adjustment.target());
+                db.update("""
+                        UPDATE recap_orders SET quota=MAX(0,quota-?),remaining=MAX(0,remaining-?)
+                        WHERE id=? AND owner=?
+                        """,adjustment.points(),adjustment.points(),adjustment.order(),user);
+                if (db.update("""
+                        UPDATE recap_orders SET plan_id=?,plan_price=?,plan_quota=?
+                        WHERE id=? AND owner=? AND plan_id=? AND refunded=0
+                        """,adjustment.prior(),adjustment.priorPrice(),adjustment.priorQuota(),
+                        adjustment.order(),user,adjustment.target()) == 1) {
+                    db.update("""
+                            UPDATE recap_recurring SET plan_id=?,pending_plan=NULL,notice_after=0,updated=unixepoch()
+                            WHERE owner=? AND expires=? AND plan_id=?
+                            """,adjustment.prior(),user,adjustment.end(),adjustment.target());
+                }
+                db.update("""
+                        INSERT INTO recap_usage(owner,kind,plan_id,delta,actor,reason)
+                        VALUES(?,'upgrade_refund',?,-?,'bot','Stars refund')
+                        """,user,adjustment.target(),adjustment.points());
                 return true;
             });
         }
