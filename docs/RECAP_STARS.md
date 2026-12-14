@@ -6,7 +6,7 @@
 
 | Имя | Значение |
 |---|---|
-| `RECAP_OPENAI_API_KEY` | Ключ отдельного проекта OpenAI с доступом к Responses и подсчёту входных токенов |
+| `ChatGPT_Telegram_Export_Cleaner_Luna_6` | Ключ проекта OpenAI с доступом к Responses и подсчёту входных токенов. Если секрет пуст, деплой использует прежний `RECAP_OPENAI_API_KEY`. |
 | `RECAP_TERMS_URL` | Публичный HTTPS-адрес условий, возвратов и обработки данных |
 | `RECAP_SUPPORT` | Контакт поддержки в Telegram в формате @username |
 
