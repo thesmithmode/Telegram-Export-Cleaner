@@ -40,6 +40,30 @@ class RecapQuotaTest {
         return quota.pending().getFirst();
     }
 
+    private void deliver(RecapQuota.Entry job, int tokens, int cached, int output) {
+        var id = quota.checkpoint(job, tokens, cached, output, () -> vault.rememberRecap(1, export,
+                new AiVault.Credential("managed", job.order(), true), "question", false, model, "answer"));
+        assertThat(quota.pendingExport(1)).contains(export);
+        assertThat(quota.pending()).isEmpty();
+        assertThat(quota.delivered(1, export, id)).isTrue();
+        assertThat(quota.delivered(1, export, id)).isFalse();
+    }
+
+    @Test
+    void permanentlyUndeliverableAnswerReturnsHoldWithoutStartingPeriod() {
+        var job = enqueue(quota.free(1), false);
+        quota.reserve(job, 100);
+        quota.checkpoint(job, 100, 0, 10, () -> vault.rememberRecap(1, export,
+                new AiVault.Credential("managed", job.order(), true), "question", false, model, "answer"));
+        quota.purge();
+        assertThat(quota.free(1).remaining()).isEqualTo(9);
+        db.update("UPDATE ai_recap_recovery SET expires_at=1");
+        quota.purge();
+        assertThat(quota.free(1).remaining()).isEqualTo(10);
+        assertThat(quota.free(1).expires()).isZero();
+        assertThat(quota.queued(1)).isFalse();
+    }
+
     @Test
     void freeClockStartsOnSuccessAndIncludesOnlyTwoQuestions() {
         var job = enqueue(quota.free(1), false);
@@ -52,13 +76,13 @@ class RecapQuotaTest {
         assertThat(quota.free(1).remaining()).isEqualTo(10);
         var next = enqueue(quota.free(1), false);
         quota.reserve(next, 100);
-        quota.complete(next, 100, 0, 100, () -> "ok");
+        deliver(next, 100, 0, 100);
         assertThat(quota.free(1).expires()).isPositive();
         for (int i = 0; i < 2; i++) {
             assertThat(quota.bonus(1, export)).isTrue();
             var question = enqueue(quota.free(1), true);
             quota.reserve(question, 100);
-            quota.complete(question, 100, 0, 100, () -> "ok");
+            deliver(question, 100, 0, 100);
         }
         assertThat(quota.bonus(1, export)).isFalse();
         assertThat(quota.free(1).remaining()).isEqualTo(9);
@@ -85,14 +109,14 @@ class RecapQuotaTest {
         assertThat(balance()).isZero();
         quota = new RecapQuota(db, vault);
         assertThat(quota.pending().getFirst().stage()).isEqualTo("running");
-        assertThatThrownBy(() -> quota.complete(job, 70_000, 60_000, 200, () -> {
+        assertThatThrownBy(() -> quota.checkpoint(job, 70_000, 60_000, 200, () -> {
             throw new AiVault.Unavailable();
         })).isInstanceOf(AiVault.Unavailable.class);
         quota.release(job);
         assertThat(balance()).isEqualTo(3);
         var retry = enqueue(pass, false);
         quota.reserve(retry, 70_000);
-        quota.complete(retry, 70_000, 60_000, 200, () -> "answer");
+        deliver(retry, 70_000, 60_000, 200);
         quota.release(retry);
         assertThat(balance()).isEqualTo(2);
         assertThat(db.queryForObject("SELECT delta FROM recap_usage", Integer.class)).isEqualTo(-1);
