@@ -23,7 +23,8 @@ import java.util.UUID;
 
 @Service
 public class AiVault {
-    public static final int MAX_BYTES = 2 * 1024 * 1024;
+    /** Maximum stored export is strictly smaller than 1 MiB. */
+    public static final int MAX_BYTES = 1_048_575;
     static final long OWNER_SNAPSHOT_LIMIT = 16L * 1024 * 1024;
     private static final long GLOBAL_SNAPSHOT_LIMIT = 256L * 1024 * 1024;
     private static final long RETENTION = Duration.ofHours(24).toSeconds();
@@ -276,6 +277,14 @@ public class AiVault {
                     model_id = excluded.model_id, input_budget = excluded.input_budget,
                     output_tokens = excluded.output_tokens
                 """, owner, provider, revision) == 1;
+    }
+
+    /** Select the service recap route while retaining every saved BYOK connection. */
+    public boolean useService(long owner, String revision) {
+        if (owner <= 0 || revision == null || revision.isBlank()) {
+            return false;
+        }
+        return db.update("DELETE FROM ai_recap_profiles WHERE owner = ? AND revision = ?", owner, revision) == 1;
     }
 
     /** Save only the revision selected before the asynchronous probe, without replacing an unrelated default. */
