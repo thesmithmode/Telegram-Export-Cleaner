@@ -250,26 +250,28 @@ class RecapPasses {
 
     boolean refundSubscription(long user,String payload,String currency,int amount,String charge) {
         if (!"XTR".equals(currency)||charge==null||charge.isBlank()) return false;
-        var adjustment=db.query("SELECT order_id,quota_delta,remaining_delta,old_plan_id,old_plan_price,old_plan_quota,plan_id FROM recap_adjustments WHERE owner=? AND charge=? AND price=? AND refunded=0",
-                (rs,n)->new Object[]{rs.getString(1),rs.getInt(2),rs.getInt(3),rs.getString(4),rs.getInt(5),rs.getInt(6),rs.getString(7)},user,charge,amount).stream().findFirst();
-        if(adjustment.isPresent()) return new org.springframework.transaction.support.TransactionTemplate(
-                new org.springframework.jdbc.datasource.DataSourceTransactionManager(db.getDataSource())).execute(status -> {
-            if(db.update("UPDATE recap_adjustments SET refunded=1 WHERE charge=? AND refunded=0",charge)!=1)return false;
-            db.update("UPDATE recap_orders SET quota=MAX(0,quota-?),remaining=MAX(0,remaining-MIN(remaining,?)),plan_id=?,plan_price=?,plan_quota=? WHERE id=? AND owner=?",
-                    adjustment.get()[1],adjustment.get()[2],adjustment.get()[3],adjustment.get()[4],adjustment.get()[5],adjustment.get()[0],user);
-            db.update("UPDATE recap_recurring SET plan_id=?,pending_plan=NULL,notice_after=0,updated=unixepoch() WHERE owner=?",
-                    adjustment.get()[3],user);
-            db.update("INSERT INTO recap_usage(owner,kind,plan_id,delta,actor,reason) VALUES(?,'upgrade_refund',?,-?,'bot','Stars refund')",
-                    user,adjustment.get()[6],adjustment.get()[2]);
-            return true;
-        });
-        var hit=db.query("SELECT id FROM recap_orders WHERE owner=? AND charge=? AND price=? AND plan_id IS NOT NULL",
-                (rs,n)->rs.getString(1),user,charge,amount).stream().findFirst();
-        if(hit.isEmpty()) {
-            return db.update("INSERT OR IGNORE INTO recap_refunds(charge,owner,payload,price) SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM recap_checkouts WHERE payload=? AND owner=? AND price=?)",
-                    charge,user,payload,amount,payload,user,amount)==1;
+        var order=db.query("SELECT id,refunded FROM recap_orders WHERE owner=? AND charge=? AND price=? AND plan_id IS NOT NULL",
+                (rs,n)->new Object[]{rs.getString(1),rs.getInt(2)},user,charge,amount).stream().findFirst();
+        if(order.isPresent()) return ((Integer)order.get()[1])==0 && refund(user,(String)order.get()[0],amount,charge,true);
+        var adjustment=db.query("SELECT order_id,quota_delta,remaining_delta,old_plan_id,old_plan_price,old_plan_quota,plan_id,refunded FROM recap_adjustments WHERE owner=? AND charge=? AND price=?",
+                (rs,n)->new Object[]{rs.getString(1),rs.getInt(2),rs.getInt(3),rs.getString(4),rs.getInt(5),rs.getInt(6),rs.getString(7),rs.getInt(8)},user,charge,amount).stream().findFirst();
+        if(adjustment.isPresent()) {
+            if((Integer)adjustment.get()[7]!=0) return false;
+            return new org.springframework.transaction.support.TransactionTemplate(
+                    new org.springframework.jdbc.datasource.DataSourceTransactionManager(db.getDataSource())).execute(status -> {
+                if(db.update("UPDATE recap_adjustments SET refunded=1 WHERE charge=? AND refunded=0",charge)!=1)return false;
+                db.update("UPDATE recap_orders SET quota=MAX(0,quota-?),remaining=MAX(0,remaining-MIN(remaining,?)),plan_id=?,plan_price=?,plan_quota=? WHERE id=? AND owner=?",
+                        adjustment.get()[1],adjustment.get()[2],adjustment.get()[3],adjustment.get()[4],adjustment.get()[5],adjustment.get()[0],user);
+                db.update("UPDATE recap_recurring SET plan_id=?,pending_plan=NULL,notice_after=0,updated=unixepoch() WHERE owner=?",
+                        adjustment.get()[3],user);
+                db.update("INSERT INTO recap_usage(owner,kind,plan_id,delta,actor,reason) VALUES(?,'upgrade_refund',?,-?,'bot','Stars refund')",
+                        user,adjustment.get()[6],adjustment.get()[2]);
+                return true;
+            });
         }
-        return refund(user,hit.get(),amount,charge,true);
+        if(Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM recap_refunds WHERE charge=?)",Boolean.class,charge))) return false;
+        return db.update("INSERT OR IGNORE INTO recap_refunds(charge,owner,payload,price) SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM recap_checkouts WHERE payload=? AND owner=? AND price=?)",
+                charge,user,payload,amount,payload,user,amount)==1;
     }
 
     private boolean refund(long user, String id, int amount, String charge) { return refund(user,id,amount,charge,false); }
