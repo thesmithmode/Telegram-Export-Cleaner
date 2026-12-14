@@ -74,6 +74,11 @@ public class BotAiFlow {
         String recoveryId;
         String unsent;
         boolean newQuestion;
+        boolean question;
+        boolean bonus;
+        int ceiling;
+        RecapQuota.Entry queued;
+        String checkpoint;
         String setupReturn;
         List<AiVault.Profile> choices;
         int screenId;
@@ -135,6 +140,7 @@ public class BotAiFlow {
         final String id = UUID.randomUUID().toString();
         final Instant deadline;
         final String redeliveryId;
+        RecapQuota.Entry entry;
         volatile boolean deliveryExpired;
         volatile boolean started;
         FutureTask<Void> task;
@@ -171,6 +177,8 @@ public class BotAiFlow {
             new ArrayBlockingQueue<>(16));
     private final ThreadPoolExecutor notices = new ThreadPoolExecutor(2, 2, 0, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(16), new ThreadPoolExecutor.DiscardPolicy());
+    @Autowired private RecapQuota quota;
+    @Autowired private com.tcleaner.ai.OpenAiRecapService luna;
     @Autowired private RecapPasses passes;
     @Autowired private BotStars stars;
     private final AiVault vault;
@@ -238,7 +246,7 @@ public class BotAiFlow {
     }
 
     boolean canCancel(long owner) {
-        return flows.containsKey(owner) || jobs.containsKey(owner);
+        return flows.containsKey(owner) || jobs.containsKey(owner) || managed() && quota.queued(owner);
     }
 
     public boolean callback(CallbackQuery query, Message message) {
@@ -274,6 +282,15 @@ public class BotAiFlow {
             // Never edit the export document that owns a recap button, or a ForceReply prompt.
             int screenId = message.hasText() && message.getMessageId() != null ? message.getMessageId() : 0;
             switch (action) {
+                case "usebot" -> {
+                    if (managed() && vault.useService(owner, validatedId(args[2]))) showKeys(owner, screenId, null);
+                    else say(owner, "expired");
+                }
+                case "plans", "plan", "sub" -> stars.subscription(owner, data);
+                case "dequeue" -> {
+                    if (quota.cancel(owner, validatedId(args[2]))) say(owner, "cancelled");
+                    else say(owner, "expired");
+                }
                 case "pass" -> showPass(owner, screenId, message.getReplyMarkup());
                 case "buy" -> {
                     if (passes.salesOpen() && args[2].equals(RecapPasses.offerToken(owner, passes)) && passes.active(owner).isEmpty()) {
@@ -558,6 +575,10 @@ public class BotAiFlow {
         rows.add(row(label(owner, "add"), "ai:add"));
         var active = vault.activeProfile(owner);
         var profiles = vault.profiles(owner);
+        if (managed()) {
+            rows.add(row(label(owner, "service") + (active.isEmpty() ? " ✓" : ""),
+                    active.map(a -> "ai:usebot:" + a.credential().revision()).orElse("ai:pass")));
+        }
         for (var key : vault.credentials(owner)) {
             var profile = profiles.stream().filter(p -> p.credential().equals(key)).findFirst();
             if (AiProviders.supportsRecap(key.provider())) {
@@ -1017,6 +1038,87 @@ public class BotAiFlow {
         return vault.activeProfile(owner).filter(p -> AiProviders.supportsRecap(p.credential().provider()));
     }
 
+    private boolean managed() {
+        return passes != null && passes.recurringEnabled() && luna != null && luna.enabled();
+    }
+
+    private java.util.Optional<RecapPasses.Pass> access(long owner) {
+        if (passes == null) return java.util.Optional.empty();
+        if (!managed()) return passes.access(owner);
+        return passes.active(owner).or(() -> java.util.Optional.of(quota.free(owner)));
+    }
+
+    private boolean included(long owner, Flow flow) {
+        return managed() && flow.access != null && RecapPasses.FREE.equals(flow.access.id())
+                && (flow.newQuestion || flow.question) && quota.bonus(owner, flow.exportId);
+    }
+
+    private String profile(long owner, RecapPasses.Pass pass) {
+        String end = pass.expires() == 0 ? label(owner, "first_use")
+                : java.time.format.DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm 'MSK'")
+                .withZone(java.time.ZoneId.of("Europe/Moscow")).format(Instant.ofEpochSecond(pass.expires()));
+        return label(owner, RecapPasses.FREE.equals(pass.id()) ? "free_profile" : "paid_profile",
+                pass.remaining(), end) + "\n" + label(owner, "service_terms");
+    }
+
+    private void queue(long owner, Flow flow, BotWorkAdmission admission) {
+        if (jobs.containsKey(owner) || quota.queued(owner)) {
+            say(owner, "busy");
+            return;
+        }
+        String id = admission.start(() -> quota.enqueue(owner, flow.access, flow.exportId, flow.instruction,
+                flow.model, flow.question, flow.bonus, flow.ceiling, flow.screenId));
+        if (id == null) return;
+        clear(owner);
+        screen(owner, flow.screenId, label(owner, "waiting"),
+                List.of(row(label(owner, "cancel_action"), "ai:dequeue:" + id)));
+    }
+
+    // One Java bot per SQLite file. Limit admission to the available worker slots.
+    // An interrupted upstream request has an unknown outcome and must never be replayed automatically.
+    @Scheduled(fixedDelay = 1000)
+    void pumpRecaps() {
+        if (!managed() || requests.isShutdown()) return;
+        for (var entry : quota.pending()) {
+            if (requests.getActiveCount() + requests.getQueue().size() >= 2) return;
+            long owner = entry.owner();
+            if (jobs.containsKey(owner)) continue;
+            OwnerLock lock = lockOwner(owner);
+            try {
+                if (jobs.containsKey(owner) || !quota.exists(entry)) continue;
+                if ("running".equals(entry.stage())) {
+                    quota.release(entry);
+                    send(owner, label(owner, "analysis_timeout"),
+                            List.of(row(label(owner, "return_export"), "ai:export:" + entry.export())));
+                    continue;
+                }
+                var saved = vault.recovery(owner, entry.id());
+                var pass = access(owner).filter(p -> p.id().equals(entry.order()));
+                if (saved.isEmpty() || pass.isEmpty()) {
+                    if (quota.cancel(owner, entry.id())) say(owner, "expired");
+                    continue;
+                }
+                var flow = new Flow(Step.RECAP_CHOICE, now.get());
+                flow.queued = entry;
+                flow.screenId = entry.screen();
+                flow.exportId = entry.export();
+                flow.provider = "managed";
+                flow.credential = new AiVault.Credential(flow.provider, entry.order(), true);
+                flow.model = saved.get().model();
+                flow.instruction = saved.get().instruction();
+                flow.access = pass.get();
+                flow.question = entry.question();
+                flow.newQuestion = entry.question();
+                dispatch(owner, flow, BotWorkAdmission.IMMEDIATE);
+            } catch (AiVault.Unavailable invalid) {
+                quota.release(entry);
+                say(owner, "expired");
+            } finally {
+                unlockOwner(owner, lock);
+            }
+        }
+    }
+
     private void showPass(long owner, int screenId, InlineKeyboardMarkup previous) {
         if (passes == null || !passes.enabled()) {
             say(owner, "off");
@@ -1025,7 +1127,12 @@ public class BotAiFlow {
         var active = passes.active(owner);
         List<InlineKeyboardRow> rows = new ArrayList<>();
         String text;
-        if (active.isPresent()) {
+        if (managed()) {
+            var pass = access(owner).orElseThrow();
+            text = profile(owner, pass) + "\n" + passes.terms + " · " + passes.support;
+            rows.add(row(label(owner, "tariffs"), "ai:plans"));
+            rows.add(row(label(owner, "other_connection"), "ai:keys"));
+        } else if (active.isPresent()) {
             var pass = active.get();
             var until = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
                     .withZone(java.time.ZoneOffset.UTC).format(Instant.ofEpochSecond(pass.expires()));
@@ -1068,18 +1175,19 @@ public class BotAiFlow {
         flow.provider = "managed";
         flow.credential = new AiVault.Credential(flow.provider, pass.id(), true);
         flow.model = new AiProviders.Model("managed", pass.maxBytes(), null, null);
-        if (size > pass.maxBytes() || pass.remaining() <= 0) {
+        if (size > pass.maxBytes() || (pass.remaining() <= 0 && !included(owner, flow))) {
             var rows = new ArrayList<InlineKeyboardRow>();
-            if (pass.expires() == 0) rows.add(row(label(owner, "pass_title"), "ai:pass"));
+            if (managed() || pass.expires() == 0) rows.add(row(label(owner, "pass_title"), "ai:pass"));
             rows.add(row(label(owner, "pass_personal"), action(flow, "pickrecap", "")));
             rows.add(row(label(owner, "return_export"), "ai:export:" + flow.exportId));
             rows.add(row(i18n.msg(language(owner), "bot.button.new_export"), BotKeyboards.NEW_EXPORT));
             rows.add(row(i18n.msg(language(owner), "bot.button.main_menu"), BotKeyboards.SETTINGS_BACK));
             screen(owner, flow.screenId, size > pass.maxBytes() ? label(owner, "pass_large", pass.maxBytes()/1024)
-                    : label(owner, pass.expires() == 0 ? "pass_tomorrow" : "pass_limit"), rows);
+                    : label(owner, !managed() && pass.expires() == 0 ? "pass_tomorrow" : "pass_limit"), rows);
             return;
         }
-        showRecapChoice(owner, flow);
+        if (managed() && flow.newQuestion) askRecapInstruction(owner, flow);
+        else showRecapChoice(owner, flow);
     }
 
     private void openExport(long owner, String exportId) {
@@ -1113,8 +1221,8 @@ public class BotAiFlow {
                     .flatMap(id -> vault.shorterQuestion(owner, id)).ifPresent(question -> flow.instruction = question);
         }
         replace(owner, flow);
-        var access = passes == null ? java.util.Optional.<RecapPasses.Pass>empty() : passes.access(owner);
-        if (access.isPresent() && (active.isEmpty() || access.get().expires() > 0)) {
+        var access = access(owner);
+        if (access.isPresent() && (active.isEmpty() || (!managed() && access.get().expires() > 0))) {
             useAccess(owner, flow, access.get(), content.length);
             return;
         }
@@ -1132,10 +1240,12 @@ public class BotAiFlow {
             say(owner, "unavailable");
             return;
         }
+        flow.question = true;
         flow.step = Step.INSTRUCTION;
     }
 
     private static final Map<String, Step> ACTION_STAGES = Map.ofEntries(
+            Map.entry("charge", Step.RECAP_CHOICE), Map.entry("service", Step.RECAP_CHOICE),
             Map.entry("delete", Step.REMOVE), Map.entry("extended", Step.PROBE),
             Map.entry("issuer", Step.PROVIDER), Map.entry("page", Step.MODEL), Map.entry("model", Step.MODEL),
             Map.entry("backmodels", Step.PROBE), Map.entry("summary", Step.RECAP_CHOICE),
@@ -1204,6 +1314,15 @@ public class BotAiFlow {
             case "summary" -> startRecap(owner, flow, AiAnalysis.briefInstruction(
                     language(owner).getLocale().getDisplayLanguage(java.util.Locale.ENGLISH)), admission);
             case "custom" -> askRecapInstruction(owner, flow);
+            case "charge" -> {
+                if (flow.ceiling > 0) queue(owner, flow, admission);
+                else say(owner, "expired");
+            }
+            case "service" -> {
+                byte[] bytes = vault.export(owner, flow.exportId);
+                Arrays.fill(bytes, (byte) 0);
+                useAccess(owner, flow, access(owner).orElseThrow(), bytes.length);
+            }
             case "pickrecap" -> pickRecapProfile(owner, flow);
             case "pickprofile" -> {
                 var choice = flow.choices.get(Integer.parseInt(argument));
@@ -1246,11 +1365,16 @@ public class BotAiFlow {
         flow.step = Step.RECAP_CHOICE;
         List<InlineKeyboardRow> rows = new ArrayList<>();
         if (flow.instruction == null) {
+            flow.question = false;
             rows.add(row(label(owner, "summary"), action(flow, "summary", "")));
             rows.add(row(label(owner, "custom_request"), action(flow, "custom", "")));
         } else {
             rows.add(row(label(owner, "regenerate"), action(flow, "resume", "")));
             rows.add(row(label(owner, "another_question"), action(flow, "custom", "")));
+        }
+        if (managed()) {
+            if (flow.access == null) rows.add(row(label(owner, "service"), action(flow, "service", "")));
+            else rows.add(row(label(owner, "pass_personal"), action(flow, "pickrecap", "")));
         }
         if (flow.access == null && flow.recoveryId != null && !flow.newQuestion) {
             rows.add(row(label(owner, "models"), action(flow, "oncemodels", "")));
@@ -1429,6 +1553,7 @@ public class BotAiFlow {
     private String recapDisclosure(long owner, Flow flow) {
         if (flow.access != null) {
             var pass = flow.access;
+            if (managed()) return profile(owner, pass);
             return pass.expires() == 0
                     ? label(owner, "pass_free", pass.remaining(), pass.maxBytes()/1024, passes.disclosure(pass.id()))
                     : label(owner, "pass_route", pass.remaining(), passes.routes());
@@ -1524,7 +1649,7 @@ public class BotAiFlow {
             // Re-disclose current routing and limits. Never silently switch to a private key.
             if (flow.newQuestion) flow.instruction = null;
             replace(owner, flow);
-            var current = passes.access(owner);
+            var current = access(owner);
             if (current.isEmpty()) {
                 pickRecapProfile(owner, flow);
             } else {
@@ -1558,8 +1683,8 @@ public class BotAiFlow {
     }
 
     private boolean matchesActiveProfile(long owner, Flow flow) {
-        if (flow.access != null) return passes.access(owner)
-                .filter(p -> p.id().equals(flow.access.id()) && p.remaining() > 0).isPresent();
+        if (flow.access != null) return access(owner)
+                .filter(p -> p.id().equals(flow.access.id()) && (p.remaining() > 0 || included(owner, flow))).isPresent();
         return availableProfiles(owner).stream().anyMatch(p -> p.credential().equals(flow.credential));
     }
 
@@ -1571,11 +1696,35 @@ public class BotAiFlow {
             return;
         }
         flow.instruction = instruction;
+        if (managed() && flow.access != null) {
+            if (flow.replyPromptId > 0) {
+                messenger.deleteSensitiveMessage(owner, flow.replyPromptId);
+                flow.replyPromptId = 0;
+            }
+            flow.bonus = included(owner, flow) && flow.question;
+            boolean free = RecapPasses.FREE.equals(flow.access.id());
+            flow.ceiling = free || quota.legacy(flow.access) ? 1 : Math.min(12, flow.access.remaining());
+            if (!flow.bonus && (!free || flow.question)) {
+                flow.step = Step.RECAP_CHOICE;
+                flow.nonce = UUID.randomUUID().toString();
+                screen(owner, flow.screenId, label(owner, free ? "confirm_free" : "confirm_cost", flow.ceiling),
+                        List.of(row(label(owner, "confirm_charge"), action(flow, "charge", "")),
+                                row(label(owner, "return_export"), "ai:export:" + flow.exportId)));
+                return;
+            }
+            queue(owner, flow, admission);
+            return;
+        }
         dispatch(owner, flow, admission);
     }
 
     private void dispatch(long owner, Flow flow, BotWorkAdmission admission) {
+        if (managed() && flow.queued == null && quota.queued(owner)) {
+            say(owner, "busy");
+            return;
+        }
         Job job = new Job(now.get().plus(ANALYSIS_TIMEOUT), flow.unsent == null ? null : flow.recoveryId);
+        job.entry = flow.queued;
         job.task = new FutureTask<>(() -> analyze(owner, job, flow, admission), null);
         Boolean registered = admission.start(() -> jobs.putIfAbsent(owner, job) == null);
         if (registered == null) {
@@ -1589,7 +1738,7 @@ public class BotAiFlow {
             job.timeout = deadlines.schedule(() -> expireAnalysis(owner, job, flow),
                     ANALYSIS_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
             requests.execute(job.task);
-            clear(owner);
+            if (flow.queued == null) clear(owner);
             if (job.cancelled.get()) {
                 removeQueuedAnalysis(job);
             } else {
@@ -1726,6 +1875,7 @@ public class BotAiFlow {
             job.cancelled.set(true);
             job.stage.set(RecapStage.FAILED);
         }
+        if (job.entry != null) quota.release(job.entry);
         requests.remove(job.task);
         job.task.cancel(true);
         requestRecapStatus(owner, job);
@@ -1762,6 +1912,10 @@ public class BotAiFlow {
             byte[] content = vault.export(owner, flow.exportId);
             byte[] key = null;
             try {
+                if (content.length > RecapQuota.MAX_BYTES) {
+                    reportRetry(owner, job, flow, "too_large");
+                    return;
+                }
                 if (flow.access == null) key = vault.openKey(owner, flow.credential);
                 if (admission.start(() -> {
                     synchronized (job) {
@@ -1777,6 +1931,23 @@ public class BotAiFlow {
                 String answer;
                 if (flow.access == null) {
                     answer = providers.get(flow.provider).generateRecap(key, flow.model, flow.instruction, export);
+                } else if (flow.queued != null) {
+                    var result = luna.generateService(flow.instruction, export, tokens -> {
+                        checkActive(job);
+                        quota.reserve(flow.queued, tokens);
+                        checkActive(job);
+                    });
+                    checkActive(job);
+                    String presented = AiAnalysis.presentAnswer(flow.instruction, result.answer());
+                    synchronized (job) {
+                        checkActive(job);
+                        flow.checkpoint = quota.complete(flow.queued, result.tokens(), result.cached(), result.output(),
+                                () -> vault.rememberRecap(owner, flow.exportId, flow.credential,
+                                        flow.instruction, false, flow.model, presented));
+                        job.stage.set(RecapStage.DELIVERING);
+                    }
+                    deliver(owner, job, flow, presented);
+                    return;
                 } else if (flow.access.expires() == 0) {
                     answer = passes.generateFree(owner, flow.instruction, export, () -> checkActive(job));
                 } else {
@@ -1804,7 +1975,8 @@ public class BotAiFlow {
             LOG.info("Recap failed export={} provider={} model={} error={} status={} diagnostic={} elapsedMs={}",
                     flow.exportId, flow.provider, flow.model.id(), ex.error(), ex.providerStatus(), ex.diagnosticCode(),
                     TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt));
-            if (flow.access != null && ex.error() == AiProviders.Error.AUTH) {
+            if (flow.access != null && (ex.error() == AiProviders.Error.AUTH
+                    || flow.queued != null && ex.error() == AiProviders.Error.QUOTA)) {
                 reportRetry(owner, job, flow, "unavailable");
             } else if (ex.error() == AiProviders.Error.AUTH) {
                 try {
@@ -1819,6 +1991,13 @@ public class BotAiFlow {
         } catch (RuntimeException ex) {
             reportJob(owner, job, "unavailable");
         } finally {
+            if (flow.queued != null && flow.checkpoint == null) {
+                try {
+                    quota.release(flow.queued);
+                } catch (org.springframework.dao.DataAccessException unavailable) {
+                    LOG.warn("Recap hold will be recovered by the queue");
+                }
+            }
             advanceRecap(owner, job, job.cancelled.get() ? RecapStage.CANCELLED : RecapStage.FAILED);
             stopTimeout(job);
             jobs.remove(owner, job);
@@ -1874,13 +2053,23 @@ public class BotAiFlow {
                     .filter(source -> !periods(source).isEmpty()).isPresent()) {
                 rows.add(row(label(owner, "shorter_period"), "ai:smaller:" + id));
             }
+            String receipt = "";
+            if (message == null && flow.queued != null) {
+                var current = access(owner);
+                if (current.isPresent()) {
+                    var pass = current.get();
+                    receipt = "\n" + profile(owner, pass).split("\n", 2)[0];
+                    rows.add(row(label(owner, pass.remaining() == 0 ? "tariffs" : "profile"),
+                            pass.remaining() == 0 ? "ai:plans" : "ai:pass"));
+                }
+            }
             if (job.statusMessageId > 0) {
-                job.result = new ResultCard(label(owner, message == null ? "recap_done" : message), rows);
+                job.result = new ResultCard(label(owner, message == null ? "recap_done" : message) + receipt, rows);
                 if (job.stage.get().terminal) {
                     requestRecapStatus(owner, job);
                 }
             } else {
-                send(owner, label(owner, message == null ? "recap_followup" : message), rows);
+                send(owner, label(owner, message == null ? "recap_followup" : message) + receipt, rows);
             }
         } catch (AiVault.Unavailable ex) {
             if (message != null) {
@@ -1978,7 +2167,7 @@ public class BotAiFlow {
         }
         // Persist the paid answer before the first Telegram send. A restart can
         // then resume via the original file, even if the status card was lost.
-        String deliveryId = job.redeliveryId;
+        String deliveryId = flow.checkpoint != null ? flow.checkpoint : job.redeliveryId;
         if (deliveryId == null) {
             try {
                 deliveryId = vault.rememberRecap(owner, flow.exportId, flow.credential,
@@ -2036,6 +2225,7 @@ public class BotAiFlow {
     CancelNotice stopAnalysis(long owner) {
         Job job = jobs.get(owner);
         if (job == null) {
+            if (managed() && quota.cancelPending(owner)) return CancelNotice.QUEUED;
             return null;
         }
         CancelNotice notice;
@@ -2052,6 +2242,7 @@ public class BotAiFlow {
             job.stage.set(RecapStage.CANCELLED);
         }
         requestRecapStatus(owner, job);
+        if (job.entry != null) quota.release(job.entry);
         // The fixed-size executor still owns any provider call already in progress.
         removeQueuedAnalysis(job);
         return notice;

@@ -126,7 +126,7 @@ public class BotKeyboards {
                 .keyboardRow(new InlineKeyboardRow(
                         button(lang, "bot.settings.change_language", ExportBot.CB_SETTINGS_LANGUAGE)));
         if (passes != null && passes.enabled()) {
-            markup.keyboardRow(new InlineKeyboardRow(button(lang, "bot.ai.pass_title", "ai:pass")));
+            markup.keyboardRow(new InlineKeyboardRow(button(lang, passes.recurringEnabled() ? "bot.ai.profile" : "bot.ai.pass_title", "ai:pass")));
         }
         if (aiEnabled.getAsBoolean()) {
             markup.keyboardRow(new InlineKeyboardRow(button(lang, "bot.ai.add", "ai:add")))

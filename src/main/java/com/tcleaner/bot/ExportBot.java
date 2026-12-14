@@ -212,9 +212,14 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
 
     private void admitUpdate(Update update) {
         try {
-            if (stars == null || !stars.handle(update)) enqueueUpdate(update);
+            var completion = stars != null && stars.handle(update)
+                    ? CompletableFuture.<Void>completedFuture(null) : enqueueUpdate(update);
             retryWrites.remove(update.getUpdateId());
-            pollingAcknowledgements.finished(update.getUpdateId());
+            // A recap confirmation is acknowledged only after the handler has had a chance to persist it.
+            // Other slow UI callbacks must not keep Telegram pinned to the first polling page.
+            Integer id = update.getUpdateId();
+            if (isAnalysisConfirmation(update)) completion.whenComplete((unused, failure) -> pollingAcknowledgements.finished(id));
+            else pollingAcknowledgements.finished(id);
         } catch (RuntimeException unavailable) {
             recordConsumeError();
             retryWrites.put(update.getUpdateId(), update);
@@ -409,7 +414,7 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
     private static boolean isAnalysisConfirmation(Update update) {
         if (update.hasCallbackQuery()) {
             String data = update.getCallbackQuery().getData();
-            return data != null && (data.startsWith("ai:summary:") || data.startsWith("ai:resume:")
+            return data != null && (data.startsWith("ai:summary:") || data.startsWith("ai:charge:") || data.startsWith("ai:resume:")
                     || data.startsWith("ai:retry:") || data.startsWith("ai:redeliver:") || data.startsWith("ai:smaller:"));
         }
         return update.hasMessage() && update.getMessage().hasText()
