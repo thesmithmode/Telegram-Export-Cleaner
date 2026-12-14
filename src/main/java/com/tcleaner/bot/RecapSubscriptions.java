@@ -10,7 +10,7 @@ import java.util.UUID;
 @Service
 class RecapSubscriptions {
     record Plan(String id, int price, int quota, int revision) { }
-    record State(String plan, String charge, long expires, boolean cancelled, String pending, boolean changedPlan) { }
+    record State(String plan, String charge, long expires, boolean cancelled, String pending, boolean changedPlan, int paidPrice) { }
     record Estimate(int amount,int points) { }
     private final JdbcTemplate db;
     private final Clock clock;
@@ -34,11 +34,13 @@ class RecapSubscriptions {
     }
     State state(long owner) {
         return db.query("""
-                SELECT r.plan_id,r.charge,r.expires,r.cancelled,r.pending_plan,c.plan_id<>r.plan_id
+                SELECT r.plan_id,r.charge,r.expires,r.cancelled,r.pending_plan,c.plan_id<>r.plan_id,
+                       COALESCE((SELECT plan_price FROM recap_orders o WHERE o.owner=r.owner AND o.expires=r.expires
+                           AND o.refunded=0 AND o.plan_id=r.plan_id LIMIT 1),p.price)
                 FROM recap_recurring r LEFT JOIN recap_checkouts c ON c.first_charge=r.charge
-                WHERE r.owner=? AND r.expires>unixepoch()
+                JOIN recap_plans p ON p.id=r.plan_id WHERE r.owner=? AND r.expires>unixepoch()
                 """,
-                (rs,n)->new State(rs.getString(1),rs.getString(2),rs.getLong(3),rs.getInt(4)!=0,rs.getString(5),rs.getBoolean(6)),owner)
+                (rs,n)->new State(rs.getString(1),rs.getString(2),rs.getLong(3),rs.getInt(4)!=0,rs.getString(5),rs.getBoolean(6),rs.getInt(7)),owner)
                 .stream().findFirst().orElse(null);
     }
     String checkout(long owner, Plan plan) {
@@ -119,7 +121,7 @@ class RecapSubscriptions {
     }
     boolean scheduleDowngrade(long owner, String target) {
         Plan plan=plan(target); State active=state(owner);
-        if(plan==null||active==null||plan.price()>=java.util.Optional.ofNullable(plan(active.plan())).map(Plan::price).orElse(Integer.MAX_VALUE)) return false;
+        if(plan==null||active==null||plan.price()>=active.paidPrice()) return false;
         return setPending(owner,target);
     }
     boolean setPending(long owner,String target) {
