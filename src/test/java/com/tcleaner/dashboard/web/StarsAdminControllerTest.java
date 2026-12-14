@@ -102,7 +102,10 @@ class StarsAdminControllerTest {
                 "{\"owner\":42,\"source\":\"other\",\"planId\":\"free\",\"operation\":\"add\",\"amount\":1,\"expectedRemaining\":0,\"reason\":\"x\"}",
                 "{\"owner\":42,\"source\":\"free\",\"planId\":\"free\",\"operation\":\"set\",\"amount\":10001,\"expectedRemaining\":0,\"reason\":\"x\"}",
                 "{\"owner\":42,\"source\":\"free\",\"planId\":\"free\",\"operation\":\"add\",\"amount\":1,\"expectedRemaining\":10000,\"reason\":\"x\"}",
-                "{\"owner\":42,\"source\":\"free\",\"planId\":\"free\",\"operation\":\"add\",\"amount\":1,\"expectedRemaining\":0,\"reason\":\"  \"}"
+                "{\"owner\":42,\"source\":\"free\",\"planId\":\"free\",\"operation\":\"add\",\"amount\":1,\"expectedRemaining\":0,\"reason\":\"  \"}",
+                "{\"owner\":42,\"source\":\"free\",\"planId\":\"free\",\"operation\":null,\"amount\":1,\"expectedRemaining\":0,\"reason\":\"x\"}",
+                "{\"owner\":42,\"source\":null,\"planId\":\"free\",\"operation\":\"add\",\"amount\":1,\"expectedRemaining\":0,\"reason\":\"x\"}",
+                "{\"owner\":42,\"source\":\"paid\",\"planId\":\"free\",\"operation\":\"add\",\"amount\":1,\"expectedRemaining\":0,\"reason\":null}"
         };
         for (String body : invalid) postJson(API + "/balance", body).andExpect(status().isBadRequest());
     }
@@ -436,5 +439,46 @@ class StarsAdminControllerTest {
                 """).andExpect(status().isNoContent());
         assertThat(db.queryForObject("SELECT remaining FROM recap_free WHERE owner=72 AND expires=0", Integer.class))
                 .isEqualTo(17);
+    }
+
+    @Test
+    void coversUnfilteredRightsUsageAndDisabledVaultConfiguration() throws Exception {
+        mvc.perform(get(API + "/rights").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.totalElements").value(1));
+        mvc.perform(get(API + "/usage").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.totalElements").value(7));
+
+        String key = Base64.getEncoder().encodeToString(new byte[32]);
+        AiVault disabledVault = new AiVault(db, "", "");
+        var noKey = new StarsAdminController(db, controllerVault(key), "", "https://terms.example", "@support");
+        var noTerms = new StarsAdminController(db, controllerVault(key), "configured", "", "@support");
+        var noSupport = new StarsAdminController(db, controllerVault(key), "configured", "https://terms.example", "");
+        var vaultOff = new StarsAdminController(db, disabledVault, "configured", "https://terms.example", "@support");
+        assertThat(noKey.overview(DashboardTestUsers.admin(), 0, 20).summary().enabled()).isFalse();
+        assertThat(noTerms.overview(DashboardTestUsers.admin(), 0, 20).summary().enabled()).isFalse();
+        assertThat(noSupport.overview(DashboardTestUsers.admin(), 0, 20).summary().enabled()).isFalse();
+        assertThat(vaultOff.overview(DashboardTestUsers.admin(), 0, 20).summary().enabled()).isFalse();
+    }
+
+    private AiVault controllerVault(String key) {
+        return new AiVault(db, key, "");
+    }
+
+    @Test
+    void overrideUpdatesExistingQuotaAndPlanCanBeDisabled() throws Exception {
+        postJson(API + "/override", "{\"owner\":42,\"planId\":\"plus\",\"quota\":777,\"reset\":false,\"reason\":\"initial override\"}")
+                .andExpect(status().isNoContent());
+        postJson(API + "/override", "{\"owner\":42,\"planId\":\"plus\",\"quota\":888,\"reset\":false,\"reason\":\"revised override\"}")
+                .andExpect(status().isNoContent());
+        assertThat(db.queryForObject("SELECT quota FROM recap_overrides WHERE owner=42 AND plan_id='plus'", Integer.class))
+                .isEqualTo(888);
+        assertThat(db.queryForObject("SELECT delta FROM recap_usage WHERE kind='override_set' AND reason='revised override'", Integer.class))
+                .isEqualTo(111);
+
+        postJson(API + "/plans/start", "{\"price\":100,\"quota\":100,\"enabled\":false,\"revision\":1,\"reason\":\"pause plan\"}")
+                .andExpect(status().isNoContent());
+        assertThat(db.queryForObject("SELECT enabled FROM recap_plans WHERE id='start'", Integer.class)).isZero();
+        assertThat(db.queryForObject("SELECT reason FROM recap_usage WHERE kind='plan_update' AND plan_id='start'", String.class))
+                .contains("enabled true->false");
     }
 }
