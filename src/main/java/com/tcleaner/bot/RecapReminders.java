@@ -22,7 +22,7 @@ import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
-/** Remind the paying Telegram user privately during the final 24 hours of access. */
+/** Remind the paying Telegram user privately before the end of the paid period. */
 @Component
 @ConditionalOnExpression("'${telegram.bot.token:}' != ''")
 class RecapReminders {
@@ -89,14 +89,20 @@ class RecapReminders {
         if (!passes.enabled()) return;
         try {
             long now = clock.instant().getEpochSecond();
+            long window = passes.recurringEnabled() ? 3 * DAY : DAY;
             var due = db.query("SELECT id,owner,expires FROM recap_orders WHERE " + DUE
                             + " ORDER BY expires,id LIMIT 1",
                     (rs, row) -> new Order(rs.getString(1), rs.getLong(2), rs.getLong(3)),
-                    now, now + DAY, now);
+                    now, now + window, now);
             if (due.isEmpty()) return;
             Order order = due.getFirst();
             var language = users.resolveLanguage(order.owner());
-            String text = i18n.msg(language, "bot.ai.pass_reminder", UTC.format(Instant.ofEpochSecond(order.expires())));
+            String end = UTC.format(Instant.ofEpochSecond(order.expires()));
+            String text = passes.recurringEnabled()
+                    ? db.query("SELECT plan_id FROM recap_orders WHERE id=? AND plan_id IS NOT NULL",
+                        (rs, row) -> i18n.msg(language, "bot.ai.sub_status", rs.getString(1), end), order.id())
+                        .stream().findFirst().orElseGet(() -> i18n.msg(language, "bot.ai.pass_reminder", end))
+                    : i18n.msg(language, "bot.ai.pass_reminder", end);
             var button = InlineKeyboardButton.builder().text(i18n.msg(language, "bot.ai.pass_title"))
                     .callbackData("ai:pass").build();
             var keyboard = InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(button)).build();
@@ -106,7 +112,7 @@ class RecapReminders {
             now = clock.instant().getEpochSecond();
             long lease = now + RETRY_DELAY;
             if (db.update("UPDATE recap_orders SET reminder=? WHERE id=? AND owner=? AND expires=? AND " + DUE,
-                    lease, order.id(), order.owner(), order.expires(), now, now + DAY, now) != 1) return;
+                    lease, order.id(), order.owner(), order.expires(), now, now + window, now) != 1) return;
             var outcome = messenger.trySendWithKeyboardOutcome(order.owner(), text, keyboard);
             if (outcome != BotMessenger.SendOutcome.RETRYABLE_FAILURE) {
                 db.update("UPDATE recap_orders SET reminder=1 WHERE id=? AND reminder=?", order.id(), lease);

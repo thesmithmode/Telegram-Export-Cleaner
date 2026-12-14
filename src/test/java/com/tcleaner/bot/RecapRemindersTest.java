@@ -56,6 +56,19 @@ class RecapRemindersTest {
         return db.queryForObject("SELECT reminder FROM recap_orders WHERE owner=?", Long.class, owner);
     }
 
+    @Test
+    void renewalReminderIsSentThreeDaysBeforeExpiryWithoutPromisingCancellation() {
+        when(passes.recurringEnabled()).thenReturn(true);
+        db.execute("ALTER TABLE recap_orders ADD COLUMN plan_id TEXT");
+        order(42, 259200);
+        db.update("UPDATE recap_orders SET plan_id='plus'");
+        worker(-1).sendNext();
+        verifyNoInteractions(messenger);
+        worker(0).sendNext();
+        verify(messenger).trySendWithKeyboardOutcome(eq(42L), contains("plus"), any());
+        assertThat(marker(42)).isOne();
+    }
+
     @ParameterizedTest
     @EnumSource(BotLanguage.class)
     void privateLocalizedReminderOnceAtOneDayEvenWithNoQuota(BotLanguage language) {
