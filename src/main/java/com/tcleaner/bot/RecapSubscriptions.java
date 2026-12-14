@@ -116,6 +116,18 @@ class RecapSubscriptions {
                 owner, payload);
     }
 
+    // A Telegram link can be opened from chat history. Invalidate drafts before re-enabling
+    // the old contract, but preserve every authorized payment for delayed settlement.
+    boolean prepareResume(long owner) {
+        db.update("""
+                DELETE FROM recap_checkouts WHERE owner=? AND purpose='upgrade' AND pre_checkout IS NULL
+                """,owner);
+        return Boolean.FALSE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM recap_checkouts WHERE owner=? AND purpose='upgrade'
+                    AND reserved_until>unixepoch())
+                """,Boolean.class,owner));
+    }
+
     void setCancelled(long owner, boolean cancelled) {
         db.update("UPDATE recap_recurring SET cancelled=?,notice_after=0,updated=unixepoch() WHERE owner=?",cancelled?1:0,owner);
     }
