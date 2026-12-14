@@ -293,6 +293,54 @@ class OpenAiRecapServiceTest {
         assertThat(calls).hasValue(2);
     }
 
+    @Test
+    void rejectsUnusableCacheCountersAndNonTextResponses() {
+        for (String status : java.util.List.of("incomplete","failed","completed")) {
+            assertGenerationFailure("""
+                    {"status":"%s","usage":{"input_tokens":10,"output_tokens":1},
+                     "output":[{"content":[{"type":"refusal","text":"not a summary"}]}]}
+                    """.formatted(status), AiProviders.Error.RESPONSE);
+        }
+        assertGenerationFailure("""
+                {"status":"completed","usage":{"input_tokens":10,"output_tokens":1,
+                    "input_tokens_details":{"cached_tokens":-1}}}
+                """, AiProviders.Error.RESPONSE);
+        var service = new OpenAiRecapService(new ObjectMapper(),new SimpleMeterRegistry(),null);
+        assertThat(service.enabled()).isFalse();
+    }
+
+    @Test
+    void invalidRetryHintsAndInterruptedCallsDoNotRepeatGeneration() {
+        for (String hint : java.util.List.of("NaN","-1","5")) {
+            var service = service(new ObjectMapper(), request -> new OpenAiRecapService.Reply(429,hint,bytes("{}")),
+                    new SimpleMeterRegistry(),KEY,millis -> {throw new AssertionError();},() -> 0.2);
+            assertThatThrownBy(() -> service.count(null,EXPORT)).isInstanceOf(AiProviders.Failure.class);
+            assertThatThrownBy(() -> service.count(INSTRUCTION,null)).isInstanceOf(AiProviders.Failure.class);
+        }
+        for (boolean duringBackoff : new boolean[]{true,false}) {
+            var service = service(new ObjectMapper(), request -> {
+                if (duringBackoff) return reply(429,"{}");
+                throw new InterruptedException();
+            },new SimpleMeterRegistry(),KEY,millis -> {throw new InterruptedException();},() -> 0);
+            try {
+                assertThatThrownBy(() -> service.count(INSTRUCTION,EXPORT))
+                        .isInstanceOfSatisfying(AiProviders.Failure.class,e -> assertThat(e.error()).isEqualTo(AiProviders.Error.TIMEOUT));
+            } finally {
+                assertThat(Thread.interrupted()).isTrue();
+            }
+        }
+    }
+
+    @Test
+    void mapsContextAndModelErrorsWithoutLeakingProviderMessages() {
+        for (String code : java.util.List.of("context_length_exceeded","input_too_large","unsupported_model","model_not_found")) {
+            var service = service(new ObjectMapper(), request -> reply(400,"{\"error\":{\"code\":\""+code+"\"}}"),
+                    new SimpleMeterRegistry(),KEY,millis -> {},() -> 0);
+            assertThatThrownBy(() -> service.count(INSTRUCTION,EXPORT)).isInstanceOfSatisfying(AiProviders.Failure.class,
+                    e -> assertThat(e.error()).isEqualTo(code.contains("model") ? AiProviders.Error.MODEL : AiProviders.Error.CONTEXT));
+        }
+    }
+
     private static OpenAiRecapService service(ObjectMapper json, OpenAiRecapService.Transport transport,
                                                SimpleMeterRegistry meters, String key,
                                                OpenAiRecapService.Sleeper sleeper,
