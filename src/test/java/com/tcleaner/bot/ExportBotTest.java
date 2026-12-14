@@ -285,6 +285,38 @@ class ExportBotTest {
     }
 
     @Test
+    void saturatedOwnerQueueDefersRecapConsentUntilAdmission() throws Exception {
+        var ai = mock(BotAiFlow.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
+        var started = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(ai.callback(any(), any(), any())).thenAnswer(call -> {
+            started.countDown();
+            assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+            return true;
+        });
+        var batch = new java.util.ArrayList<Update>();
+        for (int id = 1; id <= 16; id++) {
+            var filler = createCallbackUpdate(42, "ai:add");
+            filler.setUpdateId(id);
+            batch.add(filler);
+        }
+        var consent = createCallbackUpdate(42, "ai:charge:consent");
+        consent.setUpdateId(17);
+        batch.add(consent);
+        try {
+            bot.consume(batch);
+            assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(bot.nextUpdatesRequest(17).getOffset()).isEqualTo(17);
+        } finally {
+            release.countDown();
+        }
+        org.awaitility.Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                .until(() -> bot.nextUpdatesRequest(17).getOffset() == 18);
+        verify(ai).callback(eq(consent.getCallbackQuery()), any(), any());
+    }
+
+    @Test
     void receiptDatabaseFailurePreventsAcknowledgingThisAndLaterUpdates() {
         var stars = mock(BotStars.class);
         org.springframework.test.util.ReflectionTestUtils.setField(bot, "stars", stars);

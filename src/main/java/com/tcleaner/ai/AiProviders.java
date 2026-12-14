@@ -606,6 +606,9 @@ public class AiProviders {
                         } : Error.QUOTA;
                         throw new Failure(error, code, reason);
                     }
+                    if (code == 429 && "openai".equals(id) && !openAiQuotaError(providerError(json, response.body()))) {
+                        throw new Failure(Error.OVERLOAD);
+                    }
                     throw new Failure(Error.QUOTA);
                 }
                 if (code == 404) {
@@ -693,13 +696,28 @@ public class AiProviders {
         }
     }
 
-    private String providerErrorCode(byte[] response) {
+    static JsonNode providerError(ObjectMapper json, byte[] response) {
         try {
             var body = json.readTree(response);
-            return body == null ? "" : body.at("/error/code").asText("");
+            return body == null ? json.missingNode() : body.path("error");
         } catch (java.io.IOException ex) {
-            return "";
+            return json.missingNode();
         }
+    }
+
+    static boolean openAiQuotaError(JsonNode error) {
+        return isOpenAiQuotaCode(error.path("code").asText()) || isOpenAiQuotaCode(error.path("type").asText());
+    }
+
+    private static boolean isOpenAiQuotaCode(String code) {
+        return switch (code) {
+            case "insufficient_quota", "credit_balance_exhausted", "billing_hard_limit_reached", "usage_limit_reached" -> true;
+            default -> false;
+        };
+    }
+
+    private String providerErrorCode(byte[] response) {
+        return providerError(json, response).path("code").asText("");
     }
 
     private String zaiErrorCode(byte[] response) {

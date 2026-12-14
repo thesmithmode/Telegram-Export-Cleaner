@@ -2,10 +2,12 @@ package com.tcleaner.bot;
 
 import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.telegram.telegrambots.meta.api.methods.AnswerPreCheckoutQuery;
 import org.telegram.telegrambots.meta.api.methods.invoices.SendInvoice;
 import org.telegram.telegrambots.meta.api.methods.invoices.CreateInvoiceLink;
+import org.telegram.telegrambots.meta.api.methods.payments.RefundStarPayment;
 import org.telegram.telegrambots.meta.api.methods.payments.star.EditUserStarSubscription;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKeyboardButton;
@@ -68,11 +70,12 @@ class BotStars {
                         suffix = " · " + text(owner,"sub_upgrade_action");
                     }
                     rows.add(new InlineKeyboardRow(InlineKeyboardButton.builder()
-                        .text(plan.id()+" · "+plan.price()+" ⭐ / 30d · "+plan.quota()+suffix)
+                        .text(text(owner, "sub_plan_row", plan.id(), plan.price(), plan.quota(), suffix))
                         .callbackData(action).build()));
                 }
                 if (state != null) rows.add(new InlineKeyboardRow(InlineKeyboardButton.builder()
                         .text(text(owner,"sub_manage")).callbackData("ai:sub:manage").build()));
+                rows.add(back(owner, "ai:pass"));
                 messenger.trySendWithKeyboardOutcome(owner, text(owner,"sub_title"),
                         InlineKeyboardMarkup.builder().keyboard(rows).build());
                 return true;
@@ -80,17 +83,20 @@ class BotStars {
             if (data.equals("ai:sub:manage")) {
                 var state = subscriptions.state(owner);
                 if (state == null) { messenger.sendSensitive(owner,text(owner,"sub_none"),null); return true; }
+                String end=java.time.format.DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm").withZone(java.time.ZoneOffset.UTC)
+                        .format(java.time.Instant.ofEpochSecond(state.expires()));
+                String status = text(owner, "sub_status", state.plan(), end);
                 if (state.changedPlan()) {
-                    messenger.sendSensitive(owner,text(owner,"sub_downgrade"),null);
+                    messenger.trySendWithKeyboardOutcome(owner, state.cancelled() ? text(owner, "sub_downgrade") : status,
+                            InlineKeyboardMarkup.builder().keyboardRow(back(owner, "ai:plans")).build());
                     return true;
                 }
                 String action = state.cancelled() ? "ai:sub:resume" : "ai:sub:cancel";
                 String label = state.cancelled() ? text(owner,"sub_resume") : text(owner,"sub_cancel");
                 var keyboard = InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
-                        InlineKeyboardButton.builder().text(label).callbackData(action).build())).build();
-                String end=java.time.format.DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm").withZone(java.time.ZoneOffset.UTC)
-                        .format(java.time.Instant.ofEpochSecond(state.expires()));
-                messenger.trySendWithKeyboardOutcome(owner,text(owner,"sub_status",state.plan(),end),keyboard);
+                        InlineKeyboardButton.builder().text(label).callbackData(action).build()))
+                        .keyboardRow(back(owner, "ai:plans")).build();
+                messenger.trySendWithKeyboardOutcome(owner, status, keyboard);
                 return true;
             }
             if (data.equals("ai:sub:cancel") || data.equals("ai:sub:resume")) {
@@ -126,7 +132,7 @@ class BotStars {
                 if(target==null||state==null) { messenger.sendSensitive(owner,text(owner,"unavailable"),null); return true; }
                 var keyboard=InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
                         InlineKeyboardButton.builder().text(text(owner,"sub_confirm_downgrade",target.id()))
-                                .callbackData("ai:plan:downgrade:confirm:"+target.id()).build())).build();
+                                .callbackData("ai:plan:downgrade:confirm:"+target.id()).build())).keyboardRow(back(owner, "ai:plans")).build();
                 messenger.trySendWithKeyboardOutcome(owner,text(owner,"sub_downgrade_consent",target.id(),passes.terms,passes.support),keyboard);
                 return true;
             }
@@ -146,11 +152,8 @@ class BotStars {
                         .description(text(owner,"sub_upgrade_invoice",target.id(),estimate.amount(),estimate.points()))
                         .payload(payload).providerToken("").currency("XTR")
                         .price(new org.telegram.telegrambots.meta.api.objects.payments.LabeledPrice(target.id(),estimate.amount())).build());
-                boolean ok = stopRenewal(owner,state);
-                if(!ok) { subscriptions.removeUpgrade(owner,payload); messenger.sendSensitive(owner,text(owner,"unavailable"),null); return true; }
-                subscriptions.setCancelled(owner,true);
                 var keyboard=InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
-                        InlineKeyboardButton.builder().text(text(owner,"sub_upgrade_pay",estimate.amount())).url(link).build())).build();
+                        InlineKeyboardButton.builder().text(text(owner,"sub_upgrade_pay",estimate.amount())).url(link).build())).keyboardRow(back(owner, "ai:plans")).build();
                 messenger.trySendWithKeyboardOutcome(owner,text(owner,"sub_upgrade_consent",target.id(),estimate.amount(),estimate.points(),passes.terms,passes.support),keyboard);
                 return true;
             }
@@ -162,7 +165,8 @@ class BotStars {
                 if(estimate.points()==0) { messenger.sendSensitive(owner,text(owner,"sub_upgrade_too_late"),null); return true; }
                 var keyboard=InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
                         InlineKeyboardButton.builder().text(text(owner,"sub_confirm_upgrade",estimate.amount()))
-                                .callbackData("ai:plan:upgrade:confirm:"+target.id()+":"+target.revision()+":"+subscriptions.state(owner).expires()).build())).build();
+                                .callbackData("ai:plan:upgrade:confirm:"+target.id()+":"+target.revision()+":"+subscriptions.state(owner).expires()).build()))
+                        .keyboardRow(back(owner, "ai:plans")).build();
                 messenger.trySendWithKeyboardOutcome(owner,text(owner,"sub_upgrade_confirm",target.id(),estimate.amount(),estimate.points(),passes.terms),keyboard);
                 return true;
             }
@@ -175,7 +179,7 @@ class BotStars {
                         .providerToken("").currency("XTR").price(new org.telegram.telegrambots.meta.api.objects.payments.LabeledPrice(
                                 plan.id(),plan.price())).subscriptionPeriod(2592000).build());
                 var keyboard=InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
-                        InlineKeyboardButton.builder().text(text(owner,"sub_pay",plan.price())).url(link).build())).build();
+                        InlineKeyboardButton.builder().text(text(owner,"sub_pay",plan.price())).url(link).build())).keyboardRow(back(owner, "ai:plans")).build();
                 messenger.trySendWithKeyboardOutcome(owner,text(owner,"sub_consent",plan.id(),plan.price(),passes.terms,passes.support),keyboard);
                 return true;
             }
@@ -195,6 +199,12 @@ class BotStars {
             // Callers must also discard the local plan change on a transport failure.
             return false;
         }
+    }
+
+    private InlineKeyboardRow back(long owner, String action) {
+        return new InlineKeyboardRow(InlineKeyboardButton.builder()
+                .text(i18n.msg(users.resolveLanguage(owner), "bot.button.back"))
+                .callbackData(action).build());
     }
 
     private String text(long owner, String key, Object... args) {
@@ -264,7 +274,46 @@ class BotStars {
                     : passes.queuedUntil(user).map(end -> text(user, "pass_queued", end))
                             .orElseGet(() -> text(user, "pass_paid"));
             messenger.sendSensitive(user, notice, null);
+        } else if (payment != null && payment.getInvoicePayload() != null
+                && payment.getInvoicePayload().startsWith("rs.")) {
+            passes.recordUnappliedSubscription(user, payment.getInvoicePayload(), payment.getCurrency(),
+                    payment.getTotalAmount(), payment.getTelegramPaymentChargeId(),
+                    Boolean.TRUE.equals(payment.getIsRecurring()), payment.getSubscriptionExpirationDate())
+                    .ifPresent(refundScheduled -> messenger.sendSensitive(user, text(user,
+                            refundScheduled ? "sub_payment_refund_pending" : "sub_payment_review", passes.support), null));
         }
         return true;
     }
+    @Scheduled(fixedDelay = 5_000)
+    void cancelUpgradedRenewals() {
+        if (subscriptions == null) return;
+        for (var cancellation : subscriptions.claimRenewalCancellations()) {
+            try {
+                if (Boolean.TRUE.equals(client.execute(EditUserStarSubscription.builder()
+                        .userId(cancellation.owner()).telegramPaymentChargeId(cancellation.charge())
+                        .isCanceled(true).build()))) {
+                    subscriptions.renewalCancelled(cancellation);
+                }
+            } catch (TelegramApiException failure) {
+                // Retry from the subscription record, including after a restart.
+            }
+        }
+    }
+
+    @Scheduled(fixedDelay = 30_000)
+    void refundUnappliedPayments() {
+        for (var payment : passes.claimPaymentRefunds()) {
+            try {
+                boolean refunded = Boolean.TRUE.equals(client.execute(RefundStarPayment.builder()
+                        .userId(payment.owner()).telegramPaymentChargeId(payment.charge()).build()));
+                if (refunded && passes.refundSubscription(payment.owner(), payment.payload(), "XTR",
+                        payment.price(), payment.charge())) {
+                    messenger.sendSensitive(payment.owner(), text(payment.owner(), "pass_refund"), null);
+                }
+            } catch (TelegramApiException failure) {
+                // Leave the durable receipt for retry or support reconciliation.
+            }
+        }
+    }
+
 }

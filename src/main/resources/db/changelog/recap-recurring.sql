@@ -74,3 +74,22 @@ CREATE INDEX recap_grants_owner ON recap_grants(owner,expires) WHERE revoked=0;
 --rollback ALTER TABLE recap_orders DROP COLUMN plan_quota;
 --rollback ALTER TABLE recap_orders DROP COLUMN plan_price;
 --rollback ALTER TABLE recap_orders DROP COLUMN plan_id;
+
+--changeset app:recap-payment-review
+CREATE TABLE recap_payment_review (
+    charge TEXT PRIMARY KEY,
+    owner INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    price INTEGER NOT NULL,
+    created INTEGER NOT NULL DEFAULT(unixepoch()),
+    retry_after INTEGER,
+    attempts INTEGER NOT NULL DEFAULT 0
+);
+--rollback DROP TABLE recap_payment_review;
+
+
+--changeset app:recap-stop-upgraded-renewal
+ALTER TABLE recap_checkouts ADD COLUMN stop_after INTEGER;
+ALTER TABLE recap_checkouts ADD COLUMN cancel_retry_at INTEGER;
+--rollback ALTER TABLE recap_checkouts DROP COLUMN cancel_retry_at;
+--rollback ALTER TABLE recap_checkouts DROP COLUMN stop_after;

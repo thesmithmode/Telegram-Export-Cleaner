@@ -457,7 +457,7 @@ class AiProvidersTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"101,RESPONSE", "401,AUTH", "403,CATALOG_FORBIDDEN", "429,QUOTA", "402,QUOTA", "404,MODEL", "503,OVERLOAD", "408,TIMEOUT", "504,TIMEOUT", "502,NETWORK", "400,RESPONSE", "200,RESPONSE"})
+    @CsvSource({"101,RESPONSE", "401,AUTH", "403,CATALOG_FORBIDDEN", "429,OVERLOAD", "402,QUOTA", "404,MODEL", "503,OVERLOAD", "408,TIMEOUT", "504,TIMEOUT", "502,NETWORK", "400,RESPONSE", "200,RESPONSE"})
     void errorsNeverCarryResponseBodiesOrKeys(int status, AiProviders.Error expected) {
         var providers = new AiProviders(new ObjectMapper(), request -> reply(status, "{\"error\":\"" + FAKE + "\"}"),
                 "", "");
@@ -469,6 +469,15 @@ class AiProvidersTest {
                     assertThat(error.providerStatus()).isNull();
                     assertThat(error.providerCode()).isNull();
                 });
+    }
+
+    @ParameterizedTest
+    @CsvSource({"rate_limit_exceeded,OVERLOAD", "insufficient_quota,QUOTA", "billing_hard_limit_reached,QUOTA"})
+    void distinguishesOpenAiRateLimitsFromExhaustedBilling(String reason, AiProviders.Error expected) {
+        var providers = new AiProviders(new ObjectMapper(), request ->
+                reply(429, "{\"error\":{\"type\":\"" + reason + "\"}}"), "", "");
+        assertThatThrownBy(() -> providers.get("openai").verify(bytes(FAKE)))
+                .isInstanceOfSatisfying(AiProviders.Failure.class, failure -> assertThat(failure.error()).isEqualTo(expected));
     }
 
     @Test

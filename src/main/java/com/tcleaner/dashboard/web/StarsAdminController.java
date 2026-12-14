@@ -76,13 +76,21 @@ public class StarsAdminController {
         return "dashboard/stars";
     }
 
+    private static final String PENDING_PAYMENTS = """
+            FROM recap_payment_review p
+            WHERE NOT EXISTS (SELECT 1 FROM recap_refunds r WHERE r.charge=p.charge)
+              AND NOT EXISTS (SELECT 1 FROM recap_orders o WHERE o.charge=p.charge)
+              AND NOT EXISTS (SELECT 1 FROM recap_adjustments a WHERE a.charge=p.charge)
+            """;
+
     public record Summary(boolean enabled, boolean salesPaused, long grossStars, long refundedStars, long netStars,
                           long subscriptions, long activeSubscriptions, long refunds, long paidToday, long freeToday,
-                          String prepaidReserveUsd, long prepaidCredits, String usdPerCredit) { }
+                          String prepaidReserveUsd, long prepaidCredits, String usdPerCredit, long paymentsToReview) { }
     public record Order(String id, long owner, int remaining, int quota, long expires, String status,
                         int version, int compensations) { }
     public record Page<T>(List<T> content, int number, int size, long totalPages, long totalElements) { }
     public record Overview(Summary summary, Page<Order> orders) { }
+    public record PaymentReview(String charge, String owner, int price, long created, Long retryAfter) { }
     public record Balance(long owner, String source, String planId, long expires, int remaining, int quota,
                           String status, String grantId) { }
     public record Usage(long id, long owner, long created, String kind, String planId, int delta,
@@ -118,13 +126,14 @@ public class StarsAdminController {
                        (SELECT COUNT(*) FROM recap_usage WHERE created>=unixepoch()/86400*86400
                          AND kind IN ('summary','question') AND delta<0 AND plan_id<>'free') AS paid,
                        (SELECT COUNT(*) FROM recap_usage WHERE created>=unixepoch()/86400*86400
-                         AND kind IN ('summary','question') AND delta<0 AND plan_id='free') AS free
+                         AND kind IN ('summary','question') AND delta<0 AND plan_id='free') AS free,
+                       (SELECT COUNT(*) %s) AS pending
                 FROM (SELECT 1)
-                """, (rs, row) -> new Summary(enabled, rs.getBoolean("paused"),
+                """.formatted(PENDING_PAYMENTS), (rs, row) -> new Summary(enabled, rs.getBoolean("paused"),
                 rs.getLong("gross"), rs.getLong("returned"), rs.getLong("gross") - rs.getLong("returned"),
                 rs.getLong("subscriptions"), rs.getLong("active"), rs.getLong("refunds"),
                 rs.getLong("paid"), rs.getLong("free"), reserve, credits,
-                USD_PER_CREDIT.toPlainString()));
+                USD_PER_CREDIT.toPlainString(), rs.getLong("pending")));
         var entries = db.query("""
                 SELECT admin_ref, owner, remaining, quota, expires, compensations,
                        CASE WHEN refunded=1 THEN 'REFUNDED' WHEN expires>unixepoch()+2592000 THEN 'QUEUED'
@@ -135,6 +144,24 @@ public class StarsAdminController {
                 rs.getLong(5), rs.getString(7), rs.getInt(6), rs.getInt(6)), size, (long) page * size);
         long total = summary.subscriptions();
         return new Overview(summary, new Page<>(entries, page, size, (total + size - 1) / size, total));
+    }
+
+    @GetMapping("/api/stars/payment-review")
+    @ResponseBody
+    @Transactional(readOnly = true)
+    public Page<PaymentReview> paymentReview(@AuthenticationPrincipal DashboardUserDetails principal,
+                                             @RequestParam(defaultValue = "0") int page,
+                                             @RequestParam(defaultValue = "20") int size) {
+        requireOwner(principal);
+        pageArgs(page, size);
+        long total = db.queryForObject("SELECT COUNT(*) " + PENDING_PAYMENTS, Long.class);
+        var entries = db.query("""
+                SELECT p.charge,p.owner,p.price,p.created,p.retry_after
+                %s
+                ORDER BY p.created DESC,p.charge LIMIT ? OFFSET ?
+                """.formatted(PENDING_PAYMENTS), (rs, row) -> new PaymentReview(rs.getString(1), rs.getString(2),
+                rs.getInt(3), rs.getLong(4), rs.getString(5) == null ? null : rs.getLong(5)), size, (long) page * size);
+        return new Page<>(entries, page, size, (total + size - 1) / size, total);
     }
 
     private long prepaidCredits() {
