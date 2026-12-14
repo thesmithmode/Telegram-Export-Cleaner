@@ -63,6 +63,15 @@ class AiExportControllerTest {
     }
 
     @Test
+    void recapOfferAcceptsOnlyUtf8FilesStrictlyBelowOneMebibyte() {
+        var maxAccepted = new AiExportController.OfferRequest(42, 91, AiVault.MAX_BYTES);
+        var firstRejected = new AiExportController.OfferRequest(42, 92, AiVault.MAX_BYTES + 1L);
+
+        assertThat(controller.offer(maxAccepted).getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(controller.offer(firstRejected).getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+    }
+
+    @Test
     void createsShorterOfferAndReturnsRecoveryIdAndCallback() {
         var request = new AiExportController.OfferRequest(42, 9, 100, "@fixture", 5, 800, 91,
                 null, "2026-01-01", "2026-02-01", "keywords", "excluded", true, "recovery-1", "export_0123456789abcdef");
