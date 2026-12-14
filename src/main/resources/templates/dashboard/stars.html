@@ -41,6 +41,7 @@
             <dl>
                 <div><dt th:text="#{stars.gross}">Received</dt><dd id="stars-gross"></dd></div>
                 <div><dt th:text="#{stars.returned}">Returned</dt><dd id="stars-returned"></dd></div>
+                <div><dt th:text="#{stars.paymentsToReview}">Payments to review</dt><dd id="stars-review"></dd></div>
             </dl>
         </article>
         <article class="stars-card">
@@ -64,6 +65,7 @@
         <button type="button" role="tab" id="stars-tab-rights" aria-controls="stars-rights" aria-selected="true" th:text="#{stars.rights}">Rights</button>
         <button type="button" role="tab" id="stars-tab-history" aria-controls="stars-history" aria-selected="false" th:text="#{stars.history}">History</button>
         <button type="button" role="tab" id="stars-tab-plans" aria-controls="stars-plans" aria-selected="false" th:text="#{stars.plans}">Plans</button>
+        <button type="button" role="tab" id="stars-tab-payments" aria-controls="stars-payments" aria-selected="false" th:text="#{stars.paymentsToReview}">Payments to review</button>
     </nav>
 
     <section class="stars-panel" id="stars-rights" role="tabpanel" aria-labelledby="stars-tab-rights">
@@ -96,6 +98,19 @@
             <button type="button" id="stars-override-reset" class="btn" th:text="#{stars.reset}">Reset</button>
             <p th:text="#{stars.overrideHelp}">Applies to future periods for this owner and plan. Existing balances are unchanged.</p>
         </form>
+    </section>
+
+    <section class="stars-panel" id="stars-payments" role="tabpanel" aria-labelledby="stars-tab-payments" hidden>
+        <div class="stars-ledger" id="stars-payments-ledger" hidden>
+            <table><thead><tr>
+                <th th:text="#{stars.owner}">Telegram ID</th><th th:text="#{stars.paymentCharge}">Telegram payment ID</th>
+                <th>Stars</th><th th:text="#{stars.paymentReceived}">Received at</th>
+                <th th:text="#{stars.paymentRetry}">Next refund attempt</th>
+            </tr></thead><tbody id="stars-payments-body"></tbody></table>
+            <p id="stars-payments-empty" hidden th:text="#{stars.noHistory}">No operations found.</p>
+            <div class="stars-pager"><button type="button" id="stars-payments-prev" class="btn" th:text="#{stars.prev}">Previous</button>
+                <bdi id="stars-payments-page"></bdi><button type="button" id="stars-payments-next" class="btn" th:text="#{stars.next}">Next</button></div>
+        </div>
     </section>
 
     <section class="stars-panel" id="stars-history" role="tabpanel" aria-labelledby="stars-tab-history" hidden>

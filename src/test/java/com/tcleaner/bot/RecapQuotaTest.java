@@ -24,9 +24,7 @@ class RecapQuotaTest {
     @BeforeEach
     void init(@TempDir Path temp) {
         db = RecapPassesTest.database(temp);
-        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/ai-analysis.sql"),
-                new ClassPathResource("db/changelog/recap-quota.sql"),
-                new ClassPathResource("db/changelog/recap-recurring.sql")).execute(db.getDataSource());
+        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/ai-analysis.sql")).execute(db.getDataSource());
         vault = RecapPassesTest.vault(db);
         quota = new RecapQuota(db, vault);
         export = vault.register(1, "example".getBytes());

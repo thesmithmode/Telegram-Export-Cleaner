@@ -43,7 +43,9 @@ class RecapPassesTest {
     static JdbcTemplate database(Path folder) {
         var source = new DriverManagerDataSource("jdbc:sqlite:" + folder.resolve("orders.db"));
         new ResourceDatabasePopulator(new ClassPathResource("db/changelog/recap-passes.sql"),
-                new ClassPathResource("db/changelog/recap-admin.sql")).execute(source);
+                new ClassPathResource("db/changelog/recap-admin.sql"),
+                new ClassPathResource("db/changelog/recap-quota.sql"),
+                new ClassPathResource("db/changelog/recap-recurring.sql")).execute(source);
         return new JdbcTemplate(source);
     }
 
@@ -347,6 +349,27 @@ class RecapPassesTest {
         assertThatThrownBy(() -> mixed.generateFree(42, "Q", "T", () -> {}))
                 .isInstanceOf(RecapPasses.Exhausted.class);
         verify(adapter, org.mockito.Mockito.never()).generateRecap(any(), any(), anyString(), anyString());
+    }
+
+    @Test
+    void recurringBalanceCannotBeSpentThroughLegacyRouter() {
+        String id = settled();
+        db.update("UPDATE recap_orders SET plan_id='start' WHERE id=?", id);
+        assertThat(passes.access(42)).isEmpty();
+        assertThatThrownBy(() -> passes.generate(42, id, "Question", "Export", () -> {}))
+                .isInstanceOf(RecapPasses.Exhausted.class);
+        assertThat(db.queryForObject("SELECT remaining FROM recap_orders WHERE id=?", Integer.class, id))
+                .isOne();
+        verify(adapter, org.mockito.Mockito.never()).generateRecap(any(), any(), anyString(), anyString());
+    }
+
+    @Test
+    void managedOnlySetupHasNoLegacyAccess() {
+        var recurring = new RecapPasses(db, vault, providers, new ObjectMapper(), "",
+                "fixture", "https://example.test/recurring", "@new_support");
+        assertThat(recurring.access(42)).isEmpty();
+        assertThatThrownBy(() -> recurring.generateFree(42, "Question", "Export", () -> {}))
+                .isInstanceOf(RecapPasses.Exhausted.class);
     }
 
     @Test

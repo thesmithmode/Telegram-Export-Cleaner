@@ -214,10 +214,9 @@ public class OpenAiRecapService {
                     throw new AiProviders.Failure(AiProviders.Error.RESPONSE);
                 }
             }
-            JsonNode error = readError(reply.body());
+            JsonNode error = AiProviders.providerError(json, reply.body());
             String code = error.path("code").asText();
-            String type = error.path("type").asText();
-            if (isQuotaError(code, type)) {
+            if (AiProviders.openAiQuotaError(error)) {
                 throw new AiProviders.Failure(AiProviders.Error.QUOTA);
             }
             if (reply.status() == 429 && attempt < MAX_RETRIES && retry(reply.retryAfter(), attempt)) {
@@ -264,21 +263,6 @@ public class OpenAiRecapService {
             return new AiProviders.Failure(AiProviders.Error.MODEL);
         }
         return new AiProviders.Failure(AiProviders.Error.RESPONSE);
-    }
-
-    private static boolean isQuotaError(String code, String type) {
-        return code.equals("insufficient_quota") || code.equals("credit_balance_exhausted")
-                || code.equals("billing_hard_limit_reached") || code.equals("usage_limit_reached")
-                || type.equals("insufficient_quota") || type.equals("credit_balance_exhausted")
-                || type.equals("billing_hard_limit_reached") || type.equals("usage_limit_reached");
-    }
-
-    private JsonNode readError(byte[] body) {
-        try {
-            return json.readTree(body).path("error");
-        } catch (IOException ex) {
-            return json.createObjectNode();
-        }
     }
 
     private void requireEnabled() {
