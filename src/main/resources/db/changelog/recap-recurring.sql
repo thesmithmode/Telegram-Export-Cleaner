@@ -26,14 +26,16 @@ CREATE TABLE recap_checkouts (
     purpose TEXT NOT NULL DEFAULT 'subscription',
     pre_checkout TEXT,
     reserved_until INTEGER,
+    first_charge TEXT UNIQUE,
     order_id TEXT,
     quota_delta INTEGER NOT NULL DEFAULT 0,
     period_seconds INTEGER NOT NULL DEFAULT 0,
     plan_price INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX recap_checkouts_owner ON recap_checkouts(owner,reserved_until);
 CREATE TABLE recap_adjustments (
     charge TEXT PRIMARY KEY,
-    payload TEXT NOT NULL,
+    payload TEXT NOT NULL UNIQUE,
     owner INTEGER NOT NULL,
     order_id TEXT NOT NULL,
     price INTEGER NOT NULL,

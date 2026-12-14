@@ -73,6 +73,10 @@ class BotStars {
             if (data.equals("ai:sub:manage")) {
                 var state = subscriptions.state(owner);
                 if (state == null) { messenger.sendSensitive(owner,text(owner,"sub_none"),null); return true; }
+                if (state.changedPlan()) {
+                    messenger.sendSensitive(owner,text(owner,"sub_downgrade"),null);
+                    return true;
+                }
                 String action = state.cancelled() ? "ai:sub:resume" : "ai:sub:cancel";
                 String label = state.cancelled() ? text(owner,"sub_resume") : text(owner,"sub_cancel");
                 var keyboard = InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
@@ -86,6 +90,10 @@ class BotStars {
                 var state = subscriptions.state(owner);
                 if (state == null) { messenger.sendSensitive(owner,text(owner,"sub_none"),null); return true; }
                 boolean cancel=data.endsWith("cancel");
+                if (state.changedPlan() || cancel == state.cancelled()) {
+                    messenger.sendSensitive(owner,text(owner,"unavailable"),null);
+                    return true;
+                }
                 Boolean ok=client.execute(EditUserStarSubscription.builder().userId(owner)
                         .telegramPaymentChargeId(state.charge()).isCanceled(cancel).build());
                 if (Boolean.TRUE.equals(ok)) {
@@ -99,7 +107,7 @@ class BotStars {
                 var state=subscriptions.state(owner); String target=data.substring("ai:plan:downgrade:confirm:".length());
                 boolean valid=state!=null && subscriptions.scheduleDowngrade(owner,target);
                 if(valid) {
-                    Boolean ok=client.execute(EditUserStarSubscription.builder().userId(owner).telegramPaymentChargeId(state.charge()).isCanceled(true).build());
+                    Boolean ok=state.cancelled() || Boolean.TRUE.equals(client.execute(EditUserStarSubscription.builder().userId(owner).telegramPaymentChargeId(state.charge()).isCanceled(true).build()));
                     if(Boolean.TRUE.equals(ok)) { subscriptions.setCancelled(owner,true); messenger.sendSensitive(owner,text(owner,"sub_downgrade"),null); }
                     else { subscriptions.clearPending(owner); messenger.sendSensitive(owner,text(owner,"unavailable"),null); }
                 } else messenger.sendSensitive(owner,text(owner,"unavailable"),null);
@@ -116,11 +124,17 @@ class BotStars {
                 return true;
             }
             if (data.startsWith("ai:plan:upgrade:confirm:")) {
-                String targetId=data.substring("ai:plan:upgrade:confirm:".length());
+                String[] selection=data.substring("ai:plan:upgrade:confirm:".length()).split(":");
+                String targetId=selection[0];
                 var target=subscriptions.plan(targetId); var state=subscriptions.state(owner);
                 if(target==null||state==null) { messenger.sendSensitive(owner,text(owner,"unavailable"),null); return true; }
+                if (selection.length!=3 || !selection[1].equals(Integer.toString(target.revision()))
+                        || !selection[2].equals(Long.toString(state.expires()))) {
+                    messenger.sendSensitive(owner,text(owner,"unavailable"),null);
+                    return true;
+                }
                 String payload=subscriptions.upgrade(owner,target);
-                Boolean ok=client.execute(EditUserStarSubscription.builder().userId(owner).telegramPaymentChargeId(state.charge()).isCanceled(true).build());
+                Boolean ok=state.cancelled() || Boolean.TRUE.equals(client.execute(EditUserStarSubscription.builder().userId(owner).telegramPaymentChargeId(state.charge()).isCanceled(true).build()));
                 if(!Boolean.TRUE.equals(ok)) { subscriptions.removeUpgrade(owner,payload); messenger.sendSensitive(owner,text(owner,"unavailable"),null); return true; }
                 subscriptions.setCancelled(owner,true);
                 var estimate=subscriptions.estimate(owner,payload);
@@ -141,7 +155,7 @@ class BotStars {
                 if(estimate.points()==0) { messenger.sendSensitive(owner,text(owner,"sub_upgrade_too_late"),null); return true; }
                 var keyboard=InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
                         InlineKeyboardButton.builder().text(text(owner,"sub_confirm_upgrade",estimate.amount()))
-                                .callbackData("ai:plan:upgrade:confirm:"+target.id()).build())).build();
+                                .callbackData("ai:plan:upgrade:confirm:"+target.id()+":"+target.revision()+":"+subscriptions.state(owner).expires()).build())).build();
                 messenger.trySendWithKeyboardOutcome(owner,text(owner,"sub_upgrade_confirm",target.id(),estimate.amount(),estimate.points(),passes.terms),keyboard);
                 return true;
             }
