@@ -1,0 +1,211 @@
+package com.tcleaner.bot;
+
+import com.tcleaner.ai.AiProviders;
+import com.tcleaner.ai.AiVault;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.util.List;
+import java.util.Optional;
+
+import static com.tcleaner.bot.RecapPasses.FREE;
+
+/** SQLite is authoritative. A job references the existing encrypted recovery record, never a key or a prompt. */
+@Service
+class RecapQuota {
+    static final int MAX_BYTES = AiVault.MAX_BYTES;
+    private static final int UNIT = 24_576;
+    private final JdbcTemplate db;
+    private final AiVault vault;
+    private final TransactionTemplate tx;
+
+    RecapQuota(JdbcTemplate db, AiVault vault) {
+        this.db = db;
+        this.vault = vault;
+        tx = new TransactionTemplate(new DataSourceTransactionManager(db.getDataSource()));
+    }
+
+    record Entry(long owner, String id, String order, String export, boolean question, boolean bonus,
+                 int ceiling, long period, int screen, String stage, int cost) { }
+
+    static int points(int tokens, int cached) {
+        if (tokens < 1 || tokens > 272_000 || cached < 0 || cached > tokens) throw new AiVault.Unavailable();
+        return Math.ceilDiv(tokens * 10 - cached * 9, UNIT * 10);
+    }
+
+    RecapPasses.Pass free(long owner) {
+        return db.queryForObject("""
+                SELECT CASE WHEN f.expires>unixepoch() THEN f.expires ELSE 0 END,
+                       CASE WHEN f.expires=0 OR f.expires>unixepoch() THEN f.remaining
+                            ELSE coalesce(o.quota,p.quota) END
+                FROM recap_plans p LEFT JOIN recap_free f ON f.owner=?
+                LEFT JOIN recap_overrides o ON o.owner=? AND o.plan_id=p.id
+                WHERE p.id='free'
+                """, (rs, i) -> new RecapPasses.Pass(FREE, rs.getLong(1), rs.getInt(2), MAX_BYTES), owner, owner);
+    }
+
+    boolean bonus(long owner, String export) {
+        return Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM recap_bonus WHERE owner=? AND export_id=?
+                    AND remaining>0 AND expires>unixepoch())
+                """, Boolean.class, owner, export));
+    }
+
+    String enqueue(long owner, RecapPasses.Pass pass, String export, String instruction, AiProviders.Model model,
+                   boolean question, boolean bonus, int ceiling, int screen) {
+        return tx.execute(status -> {
+            String id = vault.rememberRecap(owner, export, new AiVault.Credential("managed", pass.id(), true),
+                    instruction, true, model);
+            String plan = FREE.equals(pass.id()) ? "free" : pass.id().startsWith("grant:") ? "gift" :
+                    db.queryForObject("SELECT coalesce(plan_id,'legacy') FROM recap_orders WHERE owner=? AND id=?",
+                            String.class, owner, pass.id());
+            require(db.update("""
+                    INSERT INTO recap_jobs(owner,id,order_id,export_id,question,bonus,ceiling,plan_id,bytes,period,screen)
+                    SELECT ?,?,?,?,?,?,?,?,byte_count,?,? FROM ai_exports
+                    WHERE id=? AND owner=? AND byte_count<=? AND (SELECT count(*) FROM recap_jobs)<500
+                    ON CONFLICT(owner) DO NOTHING
+                    """, owner, id, pass.id(), export, question, bonus, ceiling, plan, pass.expires(), screen,
+                    export, owner, MAX_BYTES));
+            return id;
+        });
+    }
+
+    List<Entry> pending() {
+        return db.query("""
+                SELECT owner,id,order_id,export_id,question,bonus,ceiling,period,screen,stage,cost
+                FROM recap_jobs ORDER BY created,rowid LIMIT 8
+                """, (r, i) -> new Entry(r.getLong(1), r.getString(2), r.getString(3), r.getString(4),
+                r.getBoolean(5), r.getBoolean(6), r.getInt(7), r.getLong(8), r.getInt(9), r.getString(10), r.getInt(11)));
+    }
+
+    boolean legacy(RecapPasses.Pass pass) {
+        return !FREE.equals(pass.id()) && !pass.id().startsWith("grant:") && Boolean.TRUE.equals(
+                db.queryForObject("SELECT EXISTS(SELECT 1 FROM recap_orders WHERE id=? AND plan_id IS NULL)",
+                        Boolean.class, pass.id()));
+    }
+
+    boolean exists(Entry job) {
+        return Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM recap_jobs WHERE id=? AND stage=?)",
+                Boolean.class, job.id, job.stage));
+    }
+
+    @org.springframework.scheduling.annotation.Scheduled(fixedDelay = 3_600_000)
+    void purge() {
+        db.update("DELETE FROM recap_bonus WHERE expires<=unixepoch()");
+        db.update("DELETE FROM recap_usage WHERE created<unixepoch('now','-12 months')");
+    }
+
+    boolean queued(long owner) {
+        return Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM recap_jobs WHERE owner=?)",
+                Boolean.class, owner));
+    }
+
+    boolean cancelPending(long owner) {
+        return db.update("DELETE FROM recap_jobs WHERE owner=? AND stage='queued'", owner) == 1;
+    }
+
+    boolean cancel(long owner, String id) {
+        return db.update("DELETE FROM recap_jobs WHERE owner=? AND id=? AND stage='queued'", owner, id) == 1;
+    }
+
+    private static void require(int changed) {
+        if (changed != 1) throw new RecapPasses.Exhausted();
+    }
+
+    void reserve(Entry job, int tokens) {
+        int cost = job.bonus ? 0 : FREE.equals(job.order) ? 1 : points(tokens, 0);
+        if (job.ceiling == 1 && cost > 1 && Boolean.TRUE.equals(db.queryForObject(
+                "SELECT EXISTS(SELECT 1 FROM recap_jobs WHERE id=? AND plan_id='legacy')", Boolean.class, job.id))) {
+            cost = 1;
+        }
+        reserveCost(job, cost);
+    }
+
+    private void reserveCost(Entry job, int cost) {
+        if (cost > job.ceiling) throw new RecapPasses.Exhausted();
+        tx.executeWithoutResult(status -> {
+            require(db.update("UPDATE recap_jobs SET cost=?,stage='running' WHERE id=? AND stage='queued'", cost, job.id));
+            if (FREE.equals(job.order)) {
+                if (Boolean.TRUE.equals(db.queryForObject("""
+                    SELECT EXISTS(SELECT 1 FROM recap_orders WHERE owner=? AND charge IS NOT NULL AND refunded=0
+                       AND expires>unixepoch()) OR EXISTS(SELECT 1 FROM recap_grants WHERE owner=? AND revoked=0
+                       AND expires>unixepoch())
+                    """, Boolean.class, job.owner, job.owner))) throw new RecapPasses.Exhausted();
+                if (job.bonus) {
+                    require(db.update("""
+                            UPDATE recap_bonus SET remaining=remaining-1 WHERE owner=? AND export_id=?
+                              AND remaining>0 AND expires>unixepoch()
+                            """, job.owner, job.export));
+                } else {
+                    int available = free(job.owner).remaining();
+                    db.update("""
+                            INSERT INTO recap_free(owner,quota,remaining) VALUES(?,?,?)
+                            ON CONFLICT(owner) DO UPDATE SET quota=excluded.quota,remaining=excluded.remaining,expires=0
+                            WHERE expires>0 AND expires<=unixepoch()
+                            """, job.owner, available, available);
+                    require(db.update("UPDATE recap_free SET remaining=remaining-1 WHERE owner=? AND remaining>0",
+                            job.owner));
+                }
+            } else {
+                changePaid(job, -cost);
+            }
+        });
+    }
+
+    private void changePaid(Entry job, int delta) {
+        if (job.order.startsWith("grant:")) {
+            require(db.update("""
+                    UPDATE recap_grants SET remaining=remaining+? WHERE owner=? AND id=? AND remaining+?>=0
+                    AND (? >= 0 OR (revoked=0 AND expires>unixepoch()))
+                    """, delta, job.owner, job.order.substring(6), delta, delta));
+        } else {
+            require(db.update("""
+                    UPDATE recap_orders SET remaining=remaining+? WHERE owner=? AND id=? AND remaining+?>=0
+                    AND (? >= 0 OR (charge IS NOT NULL AND refunded=0 AND expires>unixepoch()
+                        AND expires<=unixepoch()+2592000))
+                    """, delta, job.owner, job.order, delta, delta));
+        }
+    }
+
+    void release(Entry job) {
+        tx.executeWithoutResult(status -> {
+            Optional<Integer> held = db.query("DELETE FROM recap_jobs WHERE id=? AND stage='running' RETURNING cost",
+                    (rs, i) -> rs.getInt(1), job.id).stream().findFirst();
+            if (held.isEmpty()) {
+                cancel(job.owner, job.id);
+            } else if (job.bonus) {
+                db.update("UPDATE recap_bonus SET remaining=remaining+1 WHERE owner=? AND export_id=?", job.owner, job.export);
+            } else if (FREE.equals(job.order)) {
+                db.update("UPDATE recap_free SET remaining=remaining+1 WHERE owner=?", job.owner);
+            } else {
+                changePaid(job, held.get());
+            }
+        });
+    }
+
+    // The durable answer, usage and hold are committed together before Telegram delivery.
+    String complete(Entry job, int tokens, int cached, int output, java.util.function.Supplier<String> checkpoint) {
+        return tx.execute(status -> {
+            String delivery = checkpoint.get();
+            int held = db.queryForObject("SELECT cost FROM recap_jobs WHERE id=? AND stage='running'", Integer.class, job.id);
+            int cost = FREE.equals(job.order) ? held : Math.min(held, points(tokens, cached));
+            if (FREE.equals(job.order)) {
+                db.update("UPDATE recap_free SET expires=unixepoch()+2592000 WHERE owner=? AND expires=0", job.owner);
+                if (!job.question) db.update("""
+                        INSERT INTO recap_bonus(owner,export_id,expires,remaining) VALUES(?,?,unixepoch()+300,2)
+                        ON CONFLICT(owner,export_id) DO UPDATE SET expires=excluded.expires,remaining=2
+                        """, job.owner, job.export);
+            } else if (held > cost) {
+                changePaid(job, held - cost);
+            }
+            require(db.update("""
+                    INSERT INTO recap_usage(owner,kind,plan_id,delta,bytes,tokens,cached,output)
+                    SELECT owner,?,plan_id,?,bytes,?,?,? FROM recap_jobs WHERE id=?
+                    """, job.bonus ? "bonus" : job.question ? "question" : "summary", -cost, tokens, cached, output, job.id));
+            require(db.update("DELETE FROM recap_jobs WHERE id=?", job.id));
+            return delivery;
+        });
+    }
+}
