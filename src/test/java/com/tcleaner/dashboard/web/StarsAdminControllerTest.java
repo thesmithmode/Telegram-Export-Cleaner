@@ -66,9 +66,10 @@ class StarsAdminControllerTest {
                 (71,'question','start',-1,'bot','')
                 """);
         db.update("""
-                INSERT INTO recap_adjustments(charge,payload,owner,order_id,price,quota_delta,remaining_delta,old_plan_id,plan_id,expires,refunded)
-                VALUES('topup-a','payload-a',42,'invoice-alpha',15,2,2,'start','plus',unixepoch()+500,0),
-                      ('topup-b','payload-b',42,'invoice-alpha',10,1,1,'start','plus',unixepoch()+500,1)
+                INSERT INTO recap_adjustments(charge,payload,owner,order_id,price,quota_delta,remaining_delta,
+                    old_plan_id,old_plan_price,old_plan_quota,plan_id,expires,refunded)
+                VALUES('topup-a','payload-a',42,'invoice-alpha',15,2,2,'start',100,100,'plus',unixepoch()+500,0),
+                      ('topup-b','payload-b',42,'invoice-alpha',10,1,1,'start',100,100,'plus',unixepoch()+500,1)
                 """);
         db.update("INSERT INTO recap_refunds(charge,owner,payload,price) VALUES('refund-checkout',42,'payload-c',5)");
         db.update("""
@@ -79,7 +80,8 @@ class StarsAdminControllerTest {
 
     @Test
     void onlyVerifiedOwnerMayReadOrMutateAndPostsNeedCsrf() throws Exception {
-        for (String endpoint : new String[]{"/dashboard/stars", API}) {
+        for (String endpoint : new String[]{"/dashboard/stars", API, API + "/rights", API + "/usage",
+                API + "/plans", API + "/overrides?owner=42"}) {
             mvc.perform(get(endpoint)).andExpect(status().is3xxRedirection());
             mvc.perform(get(endpoint).with(user(DashboardTestUsers.user("reader", 42))))
                     .andExpect(status().isForbidden());
@@ -94,9 +96,97 @@ class StarsAdminControllerTest {
             mvc.perform(post(endpoint).with(csrf()).with(user(DashboardTestUsers.admin(1001L)))
                     .contentType(MediaType.APPLICATION_JSON).content("{}")).andExpect(status().isForbidden());
         }
+        for (String endpoint : new String[]{API + "/balance", API + "/override", API + "/gift", API + "/plans/plus"}) {
+            mvc.perform(post(endpoint).with(csrf()).with(user(DashboardTestUsers.user("reader", 42)))
+                    .contentType(MediaType.APPLICATION_JSON).content("{}")).andExpect(status().isForbidden());
+            mvc.perform(post(endpoint).with(csrf()).with(user(DashboardTestUsers.admin(1001L)))
+                    .contentType(MediaType.APPLICATION_JSON).content("{}")).andExpect(status().isForbidden());
+        }
         assertThatThrownBy(() -> controller.page(null)).isInstanceOf(AccessDeniedException.class);
         assertThatThrownBy(() -> controller.page(DashboardTestUsers.user("reader", 42)))
                 .isInstanceOf(AccessDeniedException.class);
+    }
+
+    @Test
+    void overviewAndUsageHistoryWorkWhenThereAreNoPaymentsOrUsageRows() throws Exception {
+        db.update("DELETE FROM recap_orders");
+        db.update("DELETE FROM recap_adjustments");
+        db.update("DELETE FROM recap_refunds");
+        db.update("DELETE FROM recap_jobs");
+        db.update("DELETE FROM recap_usage");
+        mvc.perform(get(API).with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.summary.grossStars").value(0))
+                .andExpect(jsonPath("$.summary.netStars").value(0))
+                .andExpect(jsonPath("$.summary.prepaidCredits").value(0))
+                .andExpect(jsonPath("$.orders.totalElements").value(0));
+        mvc.perform(get(API + "/usage").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.totalElements").value(0))
+                .andExpect(jsonPath("$.content.length()").value(0));
+    }
+
+    @Test
+    void freePaidAndGiftBalancesAreVersionedAndAudited() throws Exception {
+        postJson(API + "/balance", "{\"owner\":42,\"source\":\"free\",\"planId\":\"free\",\"expires\":0,\"operation\":\"add\",\"amount\":4,\"expectedRemaining\":0,\"reason\":\"initial grant\"}")
+                .andExpect(status().isNoContent());
+        postJson(API + "/balance", "{\"owner\":42,\"source\":\"free\",\"planId\":\"free\",\"expires\":0,\"operation\":\"add\",\"amount\":2,\"expectedRemaining\":4,\"reason\":\"extra allowance\"}")
+                .andExpect(status().isNoContent());
+        assertThat(db.queryForObject("SELECT remaining FROM recap_free WHERE owner=42", Integer.class)).isEqualTo(6);
+
+        long expiry = db.queryForObject("SELECT expires FROM recap_orders WHERE admin_ref=?", Long.class, ACTIVE);
+        postJson(API + "/balance", String.format("{\"owner\":42,\"source\":\"paid\",\"planId\":\"legacy\",\"expires\":%d,\"operation\":\"set\",\"amount\":8,\"expectedRemaining\":1,\"reason\":\"correct paid balance\"}", expiry))
+                .andExpect(status().isNoContent());
+        assertThat(db.queryForObject("SELECT remaining FROM recap_orders WHERE admin_ref=?", Integer.class, ACTIVE)).isEqualTo(8);
+
+        postJson(API + "/gift", "{\"owner\":42,\"planId\":\"plus\",\"quota\":20,\"days\":7,\"reason\":\"welcome\"}")
+                .andExpect(status().isNoContent());
+        String grant = db.queryForObject("SELECT id FROM recap_grants WHERE owner=42", String.class);
+        mvc.perform(get(API + "/rights").param("owner", "42").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.content[?(@.source == 'gift')]" ).exists());
+        postJson(API + "/balance", String.format("{\"owner\":42,\"source\":\"gift\",\"planId\":\"plus\",\"expires\":0,\"grantId\":\"%s\",\"operation\":\"subtract\",\"amount\":3,\"expectedRemaining\":20,\"reason\":\"gift adjustment\"}", grant))
+                .andExpect(status().isNoContent());
+        assertThat(db.queryForObject("SELECT remaining FROM recap_grants WHERE id=?", Integer.class, grant)).isEqualTo(17);
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM recap_usage WHERE owner=42 AND kind IN ('admin_add','admin_set','admin_subtract','gift') AND actor='admin' AND reason<>''", Integer.class))
+                .isEqualTo(5);
+
+        postJson(API + "/balance", String.format("{\"owner\":42,\"source\":\"paid\",\"planId\":\"legacy\",\"expires\":%d,\"operation\":\"add\",\"amount\":1,\"expectedRemaining\":1,\"reason\":\"stale read\"}", expiry))
+                .andExpect(status().isConflict());
+        postJson(API + "/balance", String.format("{\"owner\":42,\"source\":\"paid\",\"planId\":\"legacy\",\"expires\":%d,\"operation\":\"subtract\",\"amount\":999,\"expectedRemaining\":8,\"reason\":\"invalid balance\"}", expiry))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void overridesAreAuditedAndDoNotChangeCurrentPasses() throws Exception {
+        postJson(API + "/override", "{\"owner\":42,\"planId\":\"plus\",\"quota\":777,\"reset\":false,\"reason\":\"accommodation\"}")
+                .andExpect(status().isNoContent());
+        mvc.perform(get(API + "/overrides").param("owner", "42").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$[0].quota").value(777));
+        assertThat(db.queryForObject("SELECT remaining FROM recap_orders WHERE admin_ref=?", Integer.class, ACTIVE)).isEqualTo(1);
+        postJson(API + "/override", "{\"owner\":42,\"planId\":\"plus\",\"quota\":null,\"reset\":true,\"reason\":\"revert\"}")
+                .andExpect(status().isNoContent());
+        postJson(API + "/override", "{\"owner\":42,\"planId\":\"plus\",\"quota\":null,\"reset\":true,\"reason\":\"duplicate reset\"}")
+                .andExpect(status().isConflict());
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM recap_usage WHERE kind IN ('override_set','override_reset') AND actor='admin' AND reason<>''", Integer.class))
+                .isEqualTo(2);
+    }
+
+    @Test
+    void planChangesRequireValidEconomicsAndCurrentRevision() throws Exception {
+        postJson(API + "/plans/start", "{\"price\":105,\"quota\":100,\"enabled\":true,\"revision\":1,\"reason\":\"price review\"}")
+                .andExpect(status().isNoContent());
+        postJson(API + "/plans/start", "{\"price\":106,\"quota\":100,\"enabled\":true,\"revision\":1,\"reason\":\"stale update\"}")
+                .andExpect(status().isConflict());
+        postJson(API + "/plans/start", "{\"price\":1,\"quota\":100,\"enabled\":true,\"revision\":2,\"reason\":\"bad economics\"}")
+                .andExpect(status().isBadRequest());
+        postJson(API + "/plans/free", "{\"price\":1,\"quota\":10,\"enabled\":true,\"revision\":1,\"reason\":\"bad free price\"}")
+                .andExpect(status().isBadRequest());
+        assertThat(db.queryForObject("SELECT price FROM recap_plans WHERE id='start'", Integer.class)).isEqualTo(105);
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM recap_usage WHERE kind='plan_update' AND plan_id='start' AND actor='admin' AND reason LIKE '%price review%'", Integer.class))
+                .isEqualTo(1);
+    }
+
+    private org.springframework.test.web.servlet.ResultActions postJson(String endpoint, String body) throws Exception {
+        return mvc.perform(post(endpoint).with(csrf()).with(user(DashboardTestUsers.admin()))
+                .contentType(MediaType.APPLICATION_JSON).content(body));
     }
 
     @Test
