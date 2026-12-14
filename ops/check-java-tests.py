@@ -1,11 +1,12 @@
-"""Fail CI when a required Redis integration suite did not actually run."""
+"""Fail CI when a required Java suite did not actually run."""
 
 from pathlib import Path
+import argparse
 import sys
 import xml.etree.ElementTree as ET
 
 
-REQUIRED_SUITES = {
+REDIS_SUITES = {
     "com.tcleaner.bot.ExportJobProducerRedisIntegrationTest": 9,
     "com.tcleaner.ai.AiValidationAdmissionRedisIntegrationTest": 3,
     "com.tcleaner.api.IdempotencyKeyFilterIntegrationTest": 6,
@@ -13,9 +14,13 @@ REQUIRED_SUITES = {
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("group", choices=("redis", "ZaiLiveSmokeTest", "OpenRouterLiveSmokeTest"))
+    group = parser.parse_args().group
+    suites = REDIS_SUITES if group == "redis" else {f"com.tcleaner.ai.{group}": 1}
     reports = Path("target/surefire-reports")
     failed = False
-    for suite, minimum in REQUIRED_SUITES.items():
+    for suite, minimum in suites.items():
         report = reports / f"TEST-{suite}.xml"
         try:
             root = ET.parse(report).getroot()
