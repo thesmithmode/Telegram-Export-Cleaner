@@ -8,13 +8,14 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
-import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 import org.telegram.telegrambots.meta.api.methods.invoices.CreateInvoiceLink;
 import org.telegram.telegrambots.meta.api.methods.AnswerPreCheckoutQuery;
 import org.telegram.telegrambots.meta.exceptions.TelegramApiException;
 import org.telegram.telegrambots.meta.api.objects.Update;
+import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
+import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKeyboardButton;
+import org.telegram.telegrambots.meta.api.methods.payments.RefundStarPayment;
 import org.telegram.telegrambots.meta.api.methods.payments.star.EditUserStarSubscription;
 import org.telegram.telegrambots.meta.generics.TelegramClient;
 
@@ -38,8 +39,6 @@ class RecurringTelegramTest {
     @BeforeEach
     void init(@TempDir Path temp) throws Exception {
         db = RecapPassesTest.database(temp);
-        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/recap-quota.sql"),
-                new ClassPathResource("db/changelog/recap-recurring.sql")).execute(db.getDataSource());
         passes = new RecapPasses(db, RecapPassesTest.vault(db), mock(AiProviders.class), json, "",
                 "fixture", "https://example.org/terms", "@example");
         var users = mock(BotUserUpserter.class);
@@ -76,9 +75,20 @@ class RecurringTelegramTest {
                 """.formatted(amount,payload,charge),Update.class);
     }
 
+    private InlineKeyboardButton renderedButton(String caption) {
+        var markup = ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
+        verify(messenger, atLeastOnce()).trySendWithKeyboardOutcome(eq(42L), anyString(), markup.capture());
+        return markup.getValue().getKeyboard().stream().flatMap(java.util.Collection::stream)
+                .filter(button -> button.getText().contains(caption)).findFirst().orElseThrow();
+    }
+
     @Test
     void recurringReceiptAndRenewalSurviveDuplicateTelegramEvents() throws Exception {
-        assertThat(bot.subscription(42, "ai:plan:start")).isTrue();
+        assertThat(bot.subscription(42, "ai:plans")).isTrue();
+        assertThat(renderedButton("Назад").getCallbackData()).isEqualTo("ai:pass");
+        assertThat(bot.subscription(42, renderedButton("start · 100 ⭐ / 30 дней").getCallbackData())).isTrue();
+        assertThat(renderedButton("Подписаться").getUrl()).isEqualTo("https://t.me/$fixture");
+        assertThat(renderedButton("Назад").getCallbackData()).isEqualTo("ai:plans");
         var invoice = ArgumentCaptor.forClass(CreateInvoiceLink.class);
         verify(client).execute(invoice.capture());
         var link = invoice.getValue();
@@ -139,15 +149,19 @@ class RecurringTelegramTest {
     void upgradeRequiresConsentAndCannotReactivateOldContract() throws Exception {
         int end = activate();
         doReturn(true).when(client).execute(any(EditUserStarSubscription.class));
-        assertThat(bot.subscription(42,"ai:plan:upgrade:plus")).isTrue();
+        assertThat(bot.subscription(42, "ai:plans")).isTrue();
+        assertThat(bot.subscription(42, renderedButton("plus ·").getCallbackData())).isTrue();
+        assertThat(renderedButton("Назад").getCallbackData()).isEqualTo("ai:plans");
+        String confirm = renderedButton("Подтвердить повышение").getCallbackData();
         bot.subscription(42,"ai:plan:upgrade:confirm:plus:0:"+end);
         verify(client,never()).execute(any(EditUserStarSubscription.class));
-        bot.subscription(42,"ai:plan:upgrade:confirm:plus:1:"+end);
+        bot.subscription(42, confirm);
         var invoice = ArgumentCaptor.forClass(CreateInvoiceLink.class);
         verify(client).execute(invoice.capture());
         var link = invoice.getValue();
         assertThat(link.getSubscriptionPeriod()).isNull();
-        assertThat(subscriptions.state(42).cancelled()).isTrue();
+        assertThat(subscriptions.state(42).cancelled()).isFalse();
+        verify(client,never()).execute(any(EditUserStarSubscription.class));
         int amount = link.getPrices().getFirst().getAmount();
         assertThat(amount).isEqualTo(100);
         String payload = link.getPayload();
@@ -156,24 +170,89 @@ class RecurringTelegramTest {
         assertThat(passes.recordUpgrade(42,payload,"XTR",amount,"repeat")).isFalse();
         assertThat(subscriptions.state(42).expires()).isEqualTo(end);
         assertThat(subscriptions.state(42).changedPlan()).isTrue();
+        bot.cancelUpgradedRenewals();
+        assertThat(subscriptions.state(42).cancelled()).isTrue();
         bot.subscription(42,"ai:sub:manage");
         bot.subscription(42,"ai:sub:resume");
         verify(client,times(1)).execute(any(EditUserStarSubscription.class));
-        bot.subscription(42,"ai:plan:downgrade:start");
-        bot.subscription(42,"ai:plan:downgrade:confirm:start");
+        bot.subscription(42, "ai:plans");
+        bot.subscription(42, renderedButton("start ·").getCallbackData());
+        bot.subscription(42, renderedButton("Подтвердить переход").getCallbackData());
         assertThat(subscriptions.state(42).pending()).isEqualTo("start");
         assertThat(subscriptions.state(42).plan()).isEqualTo("plus");
+    }
+
+    @Test
+    void renewalCrossingAManagedUpgradeIsRefundedInsteadOfReplacingTheNewTier() throws Exception {
+        int end = activate();
+        String original = db.queryForObject("SELECT payload FROM recap_checkouts WHERE first_charge='initial'", String.class);
+        String payload = subscriptions.upgrade(42, subscriptions.plan("plus"));
+        int amount = subscriptions.estimate(42, payload).amount();
+        assertThat(passes.approveSubscription(42, payload, "upgrade", "XTR", amount)).isTrue();
+        assertThat(passes.recordUpgrade(42, payload, "XTR", amount, "upgrade-receipt")).isTrue();
+
+        var renewal = payment(original, "crossed-renewal", false, end + 2592000);
+        assertThat(bot.handle(renewal)).isTrue();
+        assertThat(bot.handle(renewal)).isTrue();
+        assertThat(subscriptions.state(42).plan()).isEqualTo("plus");
+        assertThat(subscriptions.state(42).expires()).isEqualTo(end);
+        assertThat(db.queryForObject("SELECT count(*) FROM recap_payment_review WHERE charge='crossed-renewal' AND retry_after IS NOT NULL",
+                Integer.class)).isOne();
+
+        doReturn(true).when(client).execute(any(RefundStarPayment.class));
+        bot.refundUnappliedPayments();
+        verify(client).execute(RefundStarPayment.builder().userId(42L).telegramPaymentChargeId("crossed-renewal").build());
+        assertThat(db.queryForObject("SELECT count(*) FROM recap_refunds WHERE charge='crossed-renewal'", Integer.class)).isOne();
+        assertThat(subscriptions.state(42).plan()).isEqualTo("plus");
+    }
+
+    @Test
+    void lateUpgradeReceiptIsRecordedOnceBeforeTelegramAcknowledgement() throws Exception {
+        int end = activate();
+        String payload = subscriptions.upgrade(42, subscriptions.plan("plus"));
+        int amount = subscriptions.estimate(42, payload).amount();
+        assertThat(passes.approveSubscription(42, payload, "upgrade", "XTR", amount)).isTrue();
+        db.update("UPDATE recap_orders SET expires=unixepoch()-1 WHERE owner=42");
+        clearInvocations(messenger);
+
+        var receipt = payment(payload, "late-upgrade", false, end);
+        var payment = receipt.getMessage().getSuccessfulPayment();
+        payment.setIsRecurring(null);
+        payment.setTotalAmount(amount);
+        assertThat(bot.handle(receipt)).isTrue();
+        assertThat(bot.handle(receipt)).isTrue();
+
+        verify(messenger).sendSensitive(eq(42L), contains("возврат"), isNull());
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM recap_payment_review WHERE charge='late-upgrade'",
+                Integer.class)).isOne();
+        assertThat(db.queryForObject("SELECT plan_id FROM recap_orders WHERE owner=42", String.class))
+                .isEqualTo("start");
+
+        doThrow(new TelegramApiException("offline")).doReturn(true).when(client).execute(any(RefundStarPayment.class));
+        bot.refundUnappliedPayments();
+        bot.refundUnappliedPayments();
+        verify(client, times(1)).execute(any(RefundStarPayment.class));
+        db.update("UPDATE recap_payment_review SET retry_after=0, attempts=8");
+        bot.refundUnappliedPayments();
+        bot.refundUnappliedPayments();
+        var refunds = ArgumentCaptor.forClass(RefundStarPayment.class);
+        verify(client, times(2)).execute(refunds.capture());
+        assertThat(refunds.getValue().getTelegramPaymentChargeId()).isEqualTo("late-upgrade");
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM recap_refunds WHERE charge='late-upgrade'",
+                Integer.class)).isOne();
     }
 
     @Test
     void cancelAndResumePreserveBalanceAndExpiry() throws Exception {
         int end = activate();
         doReturn(true).when(client).execute(any(EditUserStarSubscription.class));
-        bot.subscription(42,"ai:sub:manage");
-        bot.subscription(42,"ai:sub:cancel");
+        bot.subscription(42, "ai:plans");
+        bot.subscription(42, renderedButton("Управление подпиской").getCallbackData());
+        bot.subscription(42, renderedButton("Отменить продление").getCallbackData());
         assertThat(subscriptions.state(42).cancelled()).isTrue();
-        bot.subscription(42,"ai:sub:manage");
-        bot.subscription(42,"ai:sub:resume");
+        bot.subscription(42, renderedButton("Назад").getCallbackData());
+        bot.subscription(42, renderedButton("Управление подпиской").getCallbackData());
+        bot.subscription(42, renderedButton("Возобновить продление").getCallbackData());
         assertThat(subscriptions.state(42).cancelled()).isFalse();
         assertThat(subscriptions.state(42).expires()).isEqualTo(end);
         assertThat(passes.active(42).orElseThrow().remaining()).isEqualTo(100);
@@ -326,12 +405,14 @@ class RecurringTelegramTest {
     void resumingCurrentTierVoidsUnpaidUpgradesButCannotRaceApprovedPayment() throws Exception {
         int end = activate();
         doReturn(true).when(client).execute(any(EditUserStarSubscription.class));
+        bot.subscription(42,"ai:sub:cancel");
         String confirm = "ai:plan:upgrade:confirm:plus:1:"+end;
         bot.subscription(42,confirm);
         var invoice = ArgumentCaptor.forClass(CreateInvoiceLink.class);
         verify(client).execute(invoice.capture());
         bot.subscription(42,"ai:sub:resume");
         assertThat(passes.approveSubscription(42,invoice.getValue().getPayload(),"stale","XTR",100)).isFalse();
+        bot.subscription(42,"ai:sub:cancel");
         bot.subscription(42,confirm);
         verify(client,times(2)).execute(invoice.capture());
         String current = invoice.getValue().getPayload();
@@ -385,13 +466,24 @@ class RecurringTelegramTest {
     }
 
     @Test
-    void upgradeRejectedByTelegramVoidsDraft() throws Exception {
+    void paidUpgradeRetriesStoppingOldRenewal() throws Exception {
         int end = activate();
-        doReturn(false).when(client).execute(any(EditUserStarSubscription.class));
+        doReturn(false).doReturn(true).when(client).execute(any(EditUserStarSubscription.class));
         bot.subscription(42,"ai:plan:upgrade:confirm:plus:1:"+end);
+        verify(client,never()).execute(any(EditUserStarSubscription.class));
+        String payload = db.queryForObject("SELECT payload FROM recap_checkouts WHERE purpose='upgrade'",String.class);
+        assertThat(passes.approveSubscription(42,payload,"approved","XTR",100)).isTrue();
+        assertThat(passes.recordUpgrade(42,payload,"XTR",100,"upgrade")).isTrue();
+
+        bot.cancelUpgradedRenewals();
         assertThat(subscriptions.state(42).cancelled()).isFalse();
-        assertThat(db.queryForObject("SELECT COUNT(*) FROM recap_checkouts WHERE purpose='upgrade'",Integer.class)).isZero();
-        verify(messenger,never()).trySendWithKeyboardOutcome(anyLong(),anyString(),any());
+        bot.cancelUpgradedRenewals();
+        verify(client,times(1)).execute(any(EditUserStarSubscription.class));
+        db.update("UPDATE recap_checkouts SET cancel_retry_at=0 WHERE first_charge='initial'");
+        bot.cancelUpgradedRenewals();
+        bot.cancelUpgradedRenewals();
+        verify(client,times(2)).execute(any(EditUserStarSubscription.class));
+        assertThat(subscriptions.state(42).cancelled()).isTrue();
     }
 
     @Test

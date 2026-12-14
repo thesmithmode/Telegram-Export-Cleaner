@@ -1127,14 +1127,21 @@ public class BotAiFlow {
             say(owner, "off");
             return;
         }
-        var active = passes.active(owner);
+        var active = passes.activeLegacy(owner);
         List<InlineKeyboardRow> rows = new ArrayList<>();
         String text;
         if (managed()) {
             var pass = access(owner).orElseThrow();
-            text = profile(owner, pass) + "\n" + passes.terms + " · " + passes.support;
+            text = profile(owner, pass);
             rows.add(row(label(owner, "tariffs"), "ai:plans"));
             rows.add(row(label(owner, "other_connection"), "ai:keys"));
+            if (passes.terms != null && passes.terms.matches("https://[^\\s]{4,200}")
+                    && passes.support != null && passes.support.matches("@[A-Za-z0-9_]{5,32}")) {
+                rows.add(new InlineKeyboardRow(
+                        InlineKeyboardButton.builder().text(label(owner, "terms_button")).url(passes.terms).build(),
+                        InlineKeyboardButton.builder().text(label(owner, "support_button"))
+                                .url("https://t.me/" + passes.support.substring(1)).build()));
+            }
         } else if (active.isPresent()) {
             var pass = active.get();
             var until = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")

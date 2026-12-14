@@ -111,11 +111,6 @@ class RecapSubscriptions {
                 .stream().findFirst().orElseThrow(AiVault.Unavailable::new);
     }
 
-    void removeUpgrade(long owner, String payload) {
-        db.update("DELETE FROM recap_checkouts WHERE owner=? AND payload=? AND purpose='upgrade' AND pre_checkout IS NULL",
-                owner, payload);
-    }
-
     // A Telegram link can be opened from chat history. Invalidate drafts before re-enabling
     // the old contract, but preserve every authorized payment for delayed settlement.
     boolean prepareResume(long owner) {
@@ -129,8 +124,41 @@ class RecapSubscriptions {
     }
 
     void setCancelled(long owner, boolean cancelled) {
-        db.update("UPDATE recap_recurring SET cancelled=?,notice_after=0,updated=unixepoch() WHERE owner=?",cancelled?1:0,owner);
+        new org.springframework.transaction.support.TransactionTemplate(
+                new org.springframework.jdbc.datasource.DataSourceTransactionManager(db.getDataSource())).executeWithoutResult(status -> {
+            db.update("UPDATE recap_recurring SET cancelled=?,notice_after=0,updated=unixepoch() WHERE owner=?",cancelled?1:0,owner);
+            db.update("""
+                    UPDATE recap_checkouts SET cancel_retry_at=NULL,
+                        stop_after=CASE WHEN ? THEN stop_after END
+                    WHERE first_charge=(SELECT charge FROM recap_recurring WHERE owner=?)
+                    """,cancelled,owner);
+        });
     }
+
+    record RenewalCancellation(long owner, String charge) {}
+
+    java.util.List<RenewalCancellation> claimRenewalCancellations() {
+        return db.query("""
+                UPDATE recap_checkouts SET cancel_retry_at=unixepoch()+60
+                WHERE payload IN (SELECT payload FROM recap_checkouts WHERE cancel_retry_at<=unixepoch()
+                    ORDER BY cancel_retry_at,payload LIMIT 5)
+                RETURNING owner,first_charge
+                """, (rs, row) -> new RenewalCancellation(rs.getLong(1),rs.getString(2)));
+    }
+
+    void renewalCancelled(RenewalCancellation cancellation) {
+        new org.springframework.transaction.support.TransactionTemplate(
+                new org.springframework.jdbc.datasource.DataSourceTransactionManager(db.getDataSource())).executeWithoutResult(status -> {
+            db.update("""
+                    UPDATE recap_recurring SET cancelled=1,notice_after=0,updated=unixepoch()
+                    WHERE owner=? AND charge=?
+                    """, cancellation.owner(), cancellation.charge());
+            db.update("""
+                    UPDATE recap_checkouts SET cancel_retry_at=NULL WHERE owner=? AND first_charge=?
+                    """, cancellation.owner(), cancellation.charge());
+        });
+    }
+
     boolean scheduleDowngrade(long owner, String target) {
         Plan plan=plan(target); State active=state(owner);
         if(plan==null||active==null||plan.price()>=active.paidPrice()) return false;

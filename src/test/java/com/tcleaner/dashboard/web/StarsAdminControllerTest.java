@@ -195,9 +195,31 @@ class StarsAdminControllerTest {
     }
 
     @Test
+    void listsUnresolvedPaymentsWithNextRefundAttempt() throws Exception {
+        db.update("""
+                INSERT INTO recap_payment_review(charge,owner,payload,price,created,retry_after,attempts) VALUES
+                ('late-upgrade',42,'late',100,3,2000000000,8),
+                ('manual-review',51,'manual',300,2,NULL,0),
+                ('refund-checkout',42,'resolved',5,1,NULL,0)
+                """);
+        mvc.perform(get(API).with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.summary.paymentsToReview").value(2));
+        mvc.perform(get(API + "/payment-review").param("size", "1").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.totalPages").value(2))
+                .andExpect(jsonPath("$.content[0].charge").value("late-upgrade"))
+                .andExpect(jsonPath("$.content[0].owner").value("42"))
+                .andExpect(jsonPath("$.content[0].price").value(100))
+                .andExpect(jsonPath("$.content[0].retryAfter").value(2000000000));
+        mvc.perform(get(API + "/payment-review").param("page", "1").param("size", "1")
+                        .with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.content[0].charge").value("manual-review"))
+                .andExpect(jsonPath("$.content[0].retryAfter").doesNotExist());
+    }
+
+    @Test
     void onlyVerifiedOwnerMayReadOrMutateAndPostsNeedCsrf() throws Exception {
         for (String endpoint : new String[]{"/dashboard/stars", API, API + "/rights", API + "/usage",
-                API + "/plans", API + "/overrides?owner=42"}) {
+                API + "/plans", API + "/payment-review", API + "/overrides?owner=42"}) {
             mvc.perform(get(endpoint)).andExpect(status().is3xxRedirection());
             mvc.perform(get(endpoint).with(user(DashboardTestUsers.user("reader", 42))))
                     .andExpect(status().isForbidden());

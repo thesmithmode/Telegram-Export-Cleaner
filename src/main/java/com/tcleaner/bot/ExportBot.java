@@ -197,8 +197,8 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
     }
 
     // TelegramBots filters previously received update IDs even when our offset has
-    // not advanced. Retain failed receipt writes in this polling thread until the
-    // next poll. The unacknowledged Telegram window bounds this map to 100 updates.
+    // not advanced. Retain failed receipt writes and deferred recap confirmations
+    // until the next poll. The unacknowledged Telegram window bounds this map to 100 updates.
     private final java.util.Map<Integer, Update> retryWrites = new java.util.LinkedHashMap<>();
 
     @Override
@@ -212,13 +212,18 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
 
     private void admitUpdate(Update update) {
         try {
+            boolean confirmation = isAnalysisConfirmation(update);
             var completion = stars != null && stars.handle(update)
-                    ? CompletableFuture.<Void>completedFuture(null) : enqueueUpdate(update);
+                    ? CompletableFuture.<Void>completedFuture(null) : enqueueUpdate(update, confirmation);
+            if (completion == null) {
+                retryWrites.put(update.getUpdateId(), update);
+                return;
+            }
             retryWrites.remove(update.getUpdateId());
             // A recap confirmation is acknowledged only after the handler has had a chance to persist it.
             // Other slow UI callbacks must not keep Telegram pinned to the first polling page.
             Integer id = update.getUpdateId();
-            if (isAnalysisConfirmation(update)) completion.whenComplete((unused, failure) -> pollingAcknowledgements.finished(id));
+            if (confirmation) completion.whenComplete((unused, failure) -> pollingAcknowledgements.finished(id));
             else pollingAcknowledgements.finished(id);
         } catch (RuntimeException unavailable) {
             recordConsumeError();
@@ -233,7 +238,8 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
         return pollingAcknowledgements.nextRequest(receivedWatermark);
     }
 
-    private CompletableFuture<Void> enqueueUpdate(Update update) {
+    // Null leaves a saturated confirmation in the polling window for readmission.
+    private CompletableFuture<Void> enqueueUpdate(Update update, boolean deferOnOverload) {
         long owner = extractUserId(update);
         if (owner <= 0) {
             return CompletableFuture.completedFuture(null);
@@ -254,6 +260,7 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
                             || pendingCancelContinuations >= MAX_PENDING_CANCEL_CONTINUATIONS
                     : pendingUpdates >= MAX_PENDING_UPDATES
                             || pending != null && pending.ordinary >= MAX_PENDING_PER_OWNER) {
+                if (deferOnOverload) return null;
                 overloadDrops.increment();
                 if (containsPrivateCredential(update, owner)) {
                     int messageId = update.getMessage().getMessageId();
@@ -414,12 +421,15 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
     private static boolean isAnalysisConfirmation(Update update) {
         if (update.hasCallbackQuery()) {
             String data = update.getCallbackQuery().getData();
-            return data != null && (data.startsWith("ai:summary:") || data.startsWith("ai:charge:") || data.startsWith("ai:resume:")
+            return isPrivateChatCallback(update.getCallbackQuery()) && data != null && (data.startsWith("ai:summary:") || data.startsWith("ai:charge:") || data.startsWith("ai:resume:")
                     || data.startsWith("ai:retry:") || data.startsWith("ai:redeliver:") || data.startsWith("ai:smaller:"));
         }
+        long owner = extractUserId(update);
         return update.hasMessage() && update.getMessage().hasText()
+                && isOwnersPrivateChat(update.getMessage(), owner)
                 && update.getMessage().getReplyToMessage() != null
-                && !update.getMessage().getText().startsWith("/");
+                && !update.getMessage().getText().startsWith("/")
+                && !containsPrivateCredential(update, owner);
     }
 
     private void finishUpdate(long owner, long position, boolean cancel, boolean confirmation) {
@@ -474,7 +484,7 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
     }
 
     void consume(Update update) {
-        enqueueUpdate(update).join();
+        enqueueUpdate(update, false).join();
     }
 
     private void processOrdinaryUpdate(Update update, long userId, BotWorkAdmission admission) {

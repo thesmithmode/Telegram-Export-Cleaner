@@ -161,7 +161,9 @@ class BotAiFlowTest {
         verify(stars, never()).invoice(anyLong());
         callback(OWNER, buy);
         verify(stars).invoice(OWNER);
-        when(passes.active(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("paid", 2000000000, 9, 1024)));
+        var activePass = Optional.of(new RecapPasses.Pass("paid", 2000000000, 9, 1024));
+        when(passes.active(OWNER)).thenReturn(activePass);
+        when(passes.activeLegacy(OWNER)).thenReturn(activePass);
         callback(OWNER, buy);
         verify(stars).invoice(OWNER);
         callback(OWNER, "ai:pass");
@@ -236,7 +238,9 @@ class BotAiFlowTest {
         assertThat(cardActions(offer)).contains(delivery, export)
                 .noneMatch(a -> a.startsWith("ai:retry:") || a.startsWith("ai:otherkey:"));
         String buy = cardActions(offer).stream().filter(a -> a.startsWith("ai:buy:")).findFirst().orElseThrow();
-        when(passes.active(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("new", 2000000000, 5, 1024)));
+        var activePass = Optional.of(new RecapPasses.Pass("new", 2000000000, 5, 1024));
+        when(passes.active(OWNER)).thenReturn(activePass);
+        when(passes.activeLegacy(OWNER)).thenReturn(activePass);
         var active = editPassCard(buy, offer);
         assertThat(cardActions(active)).containsExactlyInAnyOrder(delivery, export, ExportBot.CB_SETTINGS_OPEN);
         callback(OWNER, delivery, 10);
@@ -458,8 +462,18 @@ class BotAiFlowTest {
         callback(OWNER, lastButton("ai:usebot:"));
         assertThat(vault.activeProfile(OWNER)).isEmpty();
         assertThat(vault.profiles(OWNER)).hasSize(1);
+        var configured = new RecapPasses(jdbc, vault, mock(AiProviders.class),
+                new com.fasterxml.jackson.databind.ObjectMapper(), "",
+                "fixture", "https://example.test/terms", "@support_test");
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "passes", configured);
         callback(OWNER, "ai:pass");
-        assertThat(currentActions()).contains("ai:plans");
+        assertThat(lastMarkup().getKeyboard().stream().flatMap(List::stream)
+                .map(InlineKeyboardButton::getUrl).filter(java.util.Objects::nonNull))
+                .containsExactly("https://example.test/terms", "https://t.me/support_test");
+        assertThat(currentActions()).contains("ai:plans", "ai:keys", ExportBot.CB_SETTINGS_OPEN);
+        callback(OWNER, lastButton("ai:keys"));
+        callback(OWNER, lastButton("ai:default:"));
+        assertThat(vault.activeProfile(OWNER)).isPresent();
     }
 
     @Test
@@ -3851,7 +3865,7 @@ class BotAiFlowTest {
                 .map(call -> (InlineKeyboardMarkup) call.getArgument(2))
                 .filter(java.util.Objects::nonNull)
                 .flatMap(markup -> markup.getKeyboard().stream().flatMap(List::stream))
-                .map(button -> button.getCallbackData()).filter(data -> data.startsWith(prefix))
+                .map(button -> button.getCallbackData()).filter(data -> data != null && data.startsWith(prefix))
                 .reduce((a, b) -> b).orElseThrow();
     }
 
@@ -3861,7 +3875,7 @@ class BotAiFlowTest {
                 .filter(call -> call.getArgument(1, Integer.class) == screenId)
                 .map(call -> (InlineKeyboardMarkup) call.getArgument(3))
                 .flatMap(markup -> markup.getKeyboard().stream().flatMap(List::stream))
-                .map(button -> button.getCallbackData()).filter(data -> data.startsWith(prefix))
+                .map(button -> button.getCallbackData()).filter(data -> data != null && data.startsWith(prefix))
                 .reduce((a, b) -> b).orElseThrow();
     }
 

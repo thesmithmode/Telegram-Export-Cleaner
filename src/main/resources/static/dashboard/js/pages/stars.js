@@ -12,8 +12,8 @@
     });
     const actionDialog = get("dialog");
     const giftDialog = get("gift-dialog");
-    const tabs = ["rights", "history", "plans"];
-    const pages = { rights: 0, usage: 0, orders: 0 };
+    const tabs = ["rights", "history", "plans", "payments"];
+    const pages = { rights: 0, usage: 0, orders: 0, payments: 0 };
     const pageData = {};
     let activeAction = null;
     let busy = false;
@@ -30,7 +30,7 @@
         root.setAttribute("aria-busy", String(value));
         get("refresh").disabled = value;
         if (lastSummary) get("toggle").disabled = value || !lastSummary.enabled;
-        for (const [prefix, key] of [["rights-", "rights"], ["usage-", "usage"], ["", "orders"]]) {
+        for (const [prefix, key] of [["rights-", "rights"], ["usage-", "usage"], ["", "orders"], ["payments-", "payments"]]) {
             const data = pageData[key];
             if (!data) continue;
             get(prefix + "prev").disabled = value || data.number <= 0;
@@ -53,7 +53,7 @@
     function summary(s) {
         lastSummary = s;
         const values = { net: s.netStars, gross: s.grossStars, returned: s.refundedStars,
-            current: s.activeSubscriptions, purchases: s.subscriptions, refunds: s.refunds,
+            review: s.paymentsToReview, current: s.activeSubscriptions, purchases: s.subscriptions, refunds: s.refunds,
             today: s.paidToday + s.freeToday, paid: s.paidToday, free: s.freeToday,
             reserve: s.prepaidReserveUsd, credits: s.prepaidCredits };
         for (const [id, value] of Object.entries(values)) text(get(id), number.format(value));
@@ -167,6 +167,19 @@
         const data = await fetchJson(api + "/usage?" + query(value, page));
         renderPage("usage-", data, usageRow, "usage", loadUsage);
     }
+    async function loadPayments(page = pages.payments) {
+        const data = await fetchJson(api + "/payment-review?" + query("", page));
+        renderPage("payments-", data, item => {
+            const row = document.createElement("tr");
+            cell(row, item.owner);
+            cell(row, item.charge);
+            cell(row, number.format(item.price));
+            cell(row, date(item.created));
+            cell(row, item.retryAfter == null ? "—" : date(item.retryAfter));
+            return row;
+        }, "payments", loadPayments);
+    }
+
     async function loadOrders(page = pages.orders) {
         const data = await fetchJson(api + "?" + query("", page));
         summary(data.summary);
@@ -330,7 +343,7 @@
     async function reloadActive() {
         setBusy(true);
         try {
-            await Promise.all([loadOrders(pages.orders), loadRights(pages.rights), loadUsage(pages.usage), loadPlans()]);
+            await Promise.all([loadOrders(pages.orders), loadRights(pages.rights), loadUsage(pages.usage), loadPlans(), loadPayments()]);
         } catch {
             notice(labels.error, true);
         } finally { setBusy(false); }
@@ -344,6 +357,7 @@
         }
         if (name === "history") safeLoad(loadUsage);
         if (name === "plans") safeLoad(loadPlans);
+        if (name === "payments") safeLoad(loadPayments);
     }
 
     onReady(() => {
