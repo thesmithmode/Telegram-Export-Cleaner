@@ -65,19 +65,20 @@ class RecapSubscriptionsTest {
 
     @Test void proratedUpgradeUsesCurrentPeriodSnapshotAndZeroCreditFloor(@TempDir Path temp) {
         JdbcTemplate db=database(temp);
-        var service=new RecapSubscriptions(db);
+        var clock = java.time.Clock.fixed(java.time.Instant.now(), java.time.ZoneOffset.UTC);
+        var service = new RecapSubscriptions(db, clock);
         var passes=new RecapPasses(db,new AiVault(db,Base64.getEncoder().encodeToString(new byte[32]),""),
                 mock(AiProviders.class),new ObjectMapper(),"","synthetic-test-key","https://example.test/terms","@support_test");
         var start=service.plan("start");
         String first=service.checkout(42,start);
         assertThat(passes.approveSubscription(42,first,"first-checkout","XTR",start.price())).isTrue();
-        int expires=(int)(System.currentTimeMillis()/1000+1296001);
+        int expires=(int)(clock.instant().getEpochSecond()+1296000);
         assertThat(passes.recordSubscription(42,first,"XTR",start.price(),"initial-charge",expires,true,true)).isTrue();
         db.update("UPDATE recap_orders SET expires=? WHERE owner=42",expires);
         var plus=service.plan("plus");
         String upgrade=service.upgrade(42,plus);
         var estimate=service.estimate(42,upgrade);
-        assertThat(estimate.amount()).isEqualTo(101);
+        assertThat(estimate.amount()).isEqualTo(100);
         assertThat(estimate.points()).isEqualTo(110);
         assertThat(passes.approveSubscription(42,upgrade,"upgrade-checkout","XTR",estimate.amount())).isTrue();
         assertThat(passes.recordUpgrade(42,upgrade,"XTR",estimate.amount(),"upgrade-charge")).isTrue();
