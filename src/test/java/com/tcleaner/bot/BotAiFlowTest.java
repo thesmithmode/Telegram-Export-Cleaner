@@ -339,6 +339,90 @@ class BotAiFlowTest {
         return passes;
     }
 
+    private RecapQuota serviceAccess() {
+        var passes = paidAccess();
+        when(passes.recurringEnabled()).thenReturn(true);
+        var luna = mock(com.tcleaner.ai.OpenAiRecapService.class);
+        when(luna.enabled()).thenReturn(true);
+        when(luna.generateService(anyString(), anyString(), any())).thenAnswer(call -> {
+            call.getArgument(2, java.util.function.IntConsumer.class).accept(40000);
+            return new com.tcleaner.ai.OpenAiRecapService.Result("Synthetic answer", 40000, 30000, 123);
+        });
+        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/recap-passes.sql"),
+                new ClassPathResource("db/changelog/recap-admin.sql"),
+                new ClassPathResource("db/changelog/recap-quota.sql"),
+                new ClassPathResource("db/changelog/recap-recurring.sql")).execute(jdbc.getDataSource());
+        var quota = new RecapQuota(jdbc, vault);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "luna", luna);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "quota", quota);
+        return quota;
+    }
+
+    @Test
+    void serviceQueueChargesOnceAndRequiresConsentAfterBonus() throws Exception {
+        var quota = serviceAccess();
+        String export = register(EXPORT);
+        callback(OWNER, "ai:export:" + export);
+        callback(OWNER, lastButton("ai:summary:"));
+        assertThat(quota.pending()).hasSize(1);
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(10);
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        assertThat(quota.pending()).isEmpty();
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(9);
+        assertThat(quota.bonus(OWNER, export)).isTrue();
+        callback(OWNER, lastButton("ai:another:"));
+        assertThat(flow.message(message(OWNER, "question one"))).isTrue();
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(9);
+        jdbc.update("UPDATE recap_bonus SET expires=unixepoch()-1");
+        callback(OWNER, lastButton("ai:another:"));
+        flow.message(message(OWNER, "expired question"));
+        assertThat(quota.pending()).isEmpty();
+        callback(OWNER, lastButton("ai:charge:"));
+        assertThat(quota.pending()).hasSize(1);
+        callback(OWNER, lastButton("ai:dequeue:"));
+        assertThat(quota.pending()).isEmpty();
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(9);
+    }
+
+    @Test
+    void paidQuoteRequiresOneConfirmationAndNeverTouchesFreeBalance() throws Exception {
+        var quota = serviceAccess();
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        jdbc.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
+                VALUES ('sub',?,100,100,1048575,unixepoch(),100,'receipt',unixepoch()+3600,'start')
+                """, OWNER);
+        when(passes.active(OWNER)).thenReturn(Optional.of(
+                new RecapPasses.Pass("sub", 2000000000, 100, RecapQuota.MAX_BYTES)));
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:summary:"));
+        assertThat(quota.pending()).isEmpty();
+        var confirmation = lastButton("ai:charge:");
+        callback(OWNER, confirmation);
+        callback(OWNER, confirmation);
+        assertThat(quota.pending()).hasSize(1);
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        assertThat(jdbc.queryForObject("SELECT remaining FROM recap_orders", Integer.class)).isEqualTo(99);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM recap_free", Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT cached FROM recap_usage", Integer.class)).isEqualTo(30000);
+    }
+
+    @Test
+    void serviceCanBeSelectedWithoutForgettingPrivateProfile() {
+        serviceAccess();
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        callback(OWNER, "ai:keys");
+        callback(OWNER, lastButton("ai:usebot:"));
+        assertThat(vault.activeProfile(OWNER)).isEmpty();
+        assertThat(vault.profiles(OWNER)).hasSize(1);
+        callback(OWNER, "ai:pass");
+        assertThat(currentActions()).contains("ai:plans");
+    }
+
     private String managedRecovery(String tail) {
         return vault.rememberRecap(OWNER, register(EXPORT), new AiVault.Credential("managed", "paid", true),
                 "Original question", true, new AiProviders.Model("managed", 1024, null, null), tail);

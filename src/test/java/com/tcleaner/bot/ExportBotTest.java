@@ -226,6 +226,30 @@ class ExportBotTest {
     }
 
     @Test
+    void paidConsentIsNotAcknowledgedBeforeAdmission() throws Exception {
+        var ai = mock(BotAiFlow.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
+        var started = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(ai.callback(any(), any(), any())).thenAnswer(call -> {
+            started.countDown();
+            release.await(10, TimeUnit.SECONDS);
+            return true;
+        });
+        var update = createCallbackUpdate(42, "ai:charge:consent");
+        update.setUpdateId(42);
+        try {
+            bot.consume(List.of(update));
+            assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(bot.nextUpdatesRequest(42).getOffset()).isLessThanOrEqualTo(42);
+        } finally {
+            release.countDown();
+        }
+        org.awaitility.Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                .until(() -> bot.nextUpdatesRequest(42).getOffset() == 43);
+    }
+
+    @Test
     void receiptDatabaseFailurePreventsAcknowledgingThisAndLaterUpdates() {
         var stars = mock(BotStars.class);
         org.springframework.test.util.ReflectionTestUtils.setField(bot, "stars", stars);
