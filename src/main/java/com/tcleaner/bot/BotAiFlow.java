@@ -178,6 +178,7 @@ public class BotAiFlow {
     private final ThreadPoolExecutor notices = new ThreadPoolExecutor(2, 2, 0, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(16), new ThreadPoolExecutor.DiscardPolicy());
     @Autowired private RecapQuota quota;
+    @Autowired private RecapPacing pacing;
     @Autowired private com.tcleaner.ai.OpenAiRecapService luna;
     @Autowired private RecapPasses passes;
     @Autowired private BotStars stars;
@@ -1098,6 +1099,7 @@ public class BotAiFlow {
                     if (quota.cancel(owner, entry.id())) say(owner, "expired");
                     continue;
                 }
+                if (pacing != null && !pacing.admit(now.get().toEpochMilli())) return;
                 var flow = new Flow(Step.RECAP_CHOICE, now.get());
                 flow.queued = entry;
                 flow.screenId = entry.screen();
@@ -1935,6 +1937,7 @@ public class BotAiFlow {
                     var result = luna.generateService(flow.instruction, export, tokens -> {
                         checkActive(job);
                         quota.reserve(flow.queued, tokens);
+                        if (pacing != null) pacing.account(now.get().toEpochMilli(), tokens);
                         checkActive(job);
                     });
                     checkActive(job);
@@ -1972,6 +1975,7 @@ public class BotAiFlow {
         } catch (CancellationException ignored) {
             // The chat already received the cancellation result.
         } catch (AiProviders.Failure ex) {
+            if (flow.queued != null && pacing != null) pacing.failed(now.get().toEpochMilli(), ex.error());
             LOG.info("Recap failed export={} provider={} model={} error={} status={} diagnostic={} elapsedMs={}",
                     flow.exportId, flow.provider, flow.model.id(), ex.error(), ex.providerStatus(), ex.diagnosticCode(),
                     TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt));
