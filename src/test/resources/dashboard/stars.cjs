@@ -1,91 +1,86 @@
-// Exercise the shipped script against a synthetic document and the dashboard's fetch contract.
+// Exercise the shipped Stars dashboard against synthetic admin API responses.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = "src/main/resources/";
 const html = fs.readFileSync(path + "templates/dashboard/stars.html", "utf8");
 class Element {
-    constructor(tag) {
-        this.tag = tag;
-        this.dataset = {};
-        this.children = [];
-        this.listeners = {};
-        this.textContent = "";
-    }
+    constructor(tag) { this.tag = tag; this.dataset = {}; this.children = []; this.listeners = {}; this.value = ""; this.hidden = false; }
     append(...items) { this.children.push(...items); }
     replaceChildren(...items) { this.children = items; }
     addEventListener(type, cb) { this.listeners[type] = cb; }
     setAttribute(name, value) { this[name] = value; }
-    click() { if (!this.disabled) return (this.onclick || this.listeners.click)(); }
+    removeAttribute(name) { delete this[name]; }
+    click() { return this.listeners.click?.({preventDefault() {}}) ?? this.onclick?.({preventDefault() {}}); }
     focus() {}
     showModal() { this.open = true; }
     close() { this.open = false; this.listeners.close?.(); }
     all(tag) { return [...(this.tag === tag ? [this] : []), ...this.children.flatMap(n => n.all(tag))]; }
 }
-const elements = new Map(Array.from(html.matchAll(/id="(stars[\w-]*)"/g), m => [m[1], new Element(m[1])]));
+const ids = Array.from(html.matchAll(/id="(stars[\w-]*)"/g), m => [m[1], new Element(m[1])]);
+const elements = new Map(ids);
 function byId(id) { assert.ok(elements.has(id), id); return elements.get(id); }
-global.document = {documentElement: {lang: "en"}, getElementById: byId, createElement: tag => new Element(tag)};
-for (const [, name] of html.matchAll(/data-([a-z]+)=#\{/g)) byId("stars").dataset[name] = name;
+global.document = {documentElement: {lang: "ru"}, getElementById: byId, createElement: tag => new Element(tag)};
+for (const [, name] of html.matchAll(/data-([a-z-]+)=#\{/g)) byId("stars").dataset[name.replaceAll("-", "")] = name;
 const summary = {enabled: true, salesPaused: false, netStars: 70, grossStars: 100, refundedStars: 30,
-    subscriptions: 5, activeSubscriptions: 3, refunds: 1, paidToday: 6, freeToday: 3};
-const order = {id: "0123456789abcdef0123456789abcdef", owner: 42, quota: 10, remaining: 3, version: 5, compensations: 1,
-    expires: 2000000000, status: "ACTIVE"};
-const rows = [order, {...order, status: "REFUNDED"}, {...order, status: "EXPIRED"},
-    {...order, compensations: 5}, {...order, remaining: 10}];
-const posts = [];
-let firstLoad, status = 204, unavailable = false;
+    subscriptions: 5, activeSubscriptions: 3, refunds: 1, paidToday: 2, freeToday: 1,
+    prepaidReserveUsd: "4.23", prepaidCredits: 1000};
+const balance = {owner: 42, source: "paid", planId: "plus", expires: 2000000000, remaining: 3, quota: 10, status: "ACTIVE", grantId: null};
+const calls = [], posts = [];
+let ready;
+const plans = [{id: "free", price: 0, quota: 10, enabled: true, revision: 1, reserveUsd: "0.05", revenueUsd: "0.00"},
+    {id: "plus", price: 300, quota: 320, enabled: true, revision: 1, reserveUsd: "1.36", revenueUsd: "2.98"}];
 global.window = {Dashboard: {
-    onReady(cb) { firstLoad = cb(); },
-    async fetchJson(url, params) {
-        assert.equal(url, "/dashboard/api/stars");
-        assert.equal(params.size, 20);
-        if (unavailable) throw new Error("private diagnostic");
-        return {summary, orders: {content: params.page ? [] : rows, number: params.page,
-            size: 20, totalPages: 2, totalElements: 21}};
+    onReady(cb) { ready = cb(); },
+    async fetchJson(url) {
+        calls.push(url);
+        if (url.startsWith("/dashboard/api/stars?")) return {summary, orders: {content: [], number: 0, size: 20, totalPages: 0, totalElements: 0}};
+        if (url.startsWith("/dashboard/api/stars/rights")) return {content: [balance], number: 0, size: 20, totalPages: 2, totalElements: 21};
+        if (url.startsWith("/dashboard/api/stars/usage")) return {content: [{id: 1, owner: 42, created: 1, kind: "admin_add", planId: "plus", delta: 2, bytes: 0, tokens: 0, cached: 0, output: 0, actor: "admin", reason: "grant"}], number: 0, size: 20, totalPages: 1, totalElements: 1};
+        if (url === "/dashboard/api/stars/plans") return plans;
+        if (url.startsWith("/dashboard/api/stars/overrides")) return [];
+        throw new Error(url);
     },
-    async fetchPost(url, body) {
-        posts.push([url, body]);
-        if (status === 0) throw new Error("lost reply");
-        return {status, ok: status === 204};
-    }
+    async fetchPost(url, body) { posts.push([url, body]); return {status: 204, ok: true}; }
 }};
 require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
 (async function () {
-    await firstLoad;
+    await ready;
     assert.equal(byId("stars-net").textContent, "70");
-    const actions = byId("stars-body").all("button").filter(b => !b.disabled);
-    assert.equal(actions.length, 1);
-    actions[0].click();
+    assert.equal(byId("stars-reserve").textContent, "4,23");
+    assert.equal(byId("stars-toggle").disabled, false);
+    assert.equal(byId("stars-rights-next").disabled, false);
+    assert.match(calls.find(url => url.includes("/rights?")), /size=20/);
+    assert.equal(byId("stars-rights-body").children.length, 1);
+    assert.equal(byId("stars-rights-body").all("td").some(td => td.textContent.includes("grant")), false);
+
+    byId("stars-owner-filter").value = "42";
+    await byId("stars-search-rights").click();
+    assert.match(calls.at(-1), /owner=42/);
+    await byId("stars-rights-body").all("button")[0].click();
     assert.equal(byId("stars-dialog").open, true);
-    assert.match(byId("stars-detail").textContent, /42/);
-    byId("stars-cancel").click();
-    assert.equal(posts.length, 0);
-    actions[0].click();
-    await Promise.all([byId("stars-confirm").click(), byId("stars-confirm").click()]);
-    assert.deepEqual(posts, [["/dashboard/api/stars/0123456789abcdef0123456789abcdef/compensate", {remaining: 3, version: 5}]]);
-    status = 409;
-    byId("stars-toggle").click();
-    await byId("stars-confirm").click();
-    assert.deepEqual(posts[1], ["/dashboard/api/stars/sales", {paused: true}]);
-    assert.equal(byId("stars-notice").textContent, "conflict");
-    summary.salesPaused = true;
-    await byId("stars-refresh").click();
-    assert.equal(byId("stars-toggle").textContent, "resume");
-    status = 0;
-    byId("stars-toggle").click();
-    await byId("stars-confirm").click();
-    assert.deepEqual(posts[2], ["/dashboard/api/stars/sales", {paused: false}]);
-    assert.equal(byId("stars-notice").textContent, "unknown");
-    assert.equal(byId("stars-toggle").textContent, "resume");
-    await byId("stars-next").click();
-    assert.equal(byId("stars-empty").hidden, false);
-    assert.equal(byId("stars-next").disabled, true);
-    unavailable = true;
-    await byId("stars-prev").click();
-    assert.equal(byId("stars-toggle").disabled, true);
-    assert.equal(byId("stars-notice").textContent, "error");
-    unavailable = false;
-    summary.enabled = false;
-    await byId("stars-refresh").click();
-    assert.equal(byId("stars-toggle").disabled, true);
-    assert.equal(posts.length, 3);
+    byId("stars-operation").value = "add";
+    byId("stars-amount").value = "2";
+    byId("stars-action-reason").value = "manual correction";
+    await byId("stars-action-form").listeners.submit({preventDefault() {}});
+    assert.deepEqual(posts[0], ["/dashboard/api/stars/balance", {owner: 42, source: "paid", planId: "plus", expires: 2000000000,
+        grantId: null, operation: "add", amount: 2, expectedRemaining: 3, reason: "manual correction"}]);
+
+    await byId("stars-tab-history").click();
+    await Promise.resolve();
+    assert.equal(byId("stars-usage-body").children.length, 1);
+    byId("stars-history-owner").value = "42";
+    await byId("stars-search-history").click();
+    assert.match(calls.at(-1), /owner=42/);
+
+    await byId("stars-tab-plans").click();
+    await Promise.resolve();
+    assert.equal(byId("stars-plans-body").children.length, 2);
+    byId("stars-gift-open").click();
+    byId("stars-gift-owner").value = "42";
+    byId("stars-gift-plan").value = "plus";
+    byId("stars-gift-quota").value = "320";
+    byId("stars-gift-days").value = "30";
+    byId("stars-gift-reason").value = "welcome";
+    await byId("stars-gift-form").listeners.submit({preventDefault() {}});
+    assert.deepEqual(posts[1], ["/dashboard/api/stars/gift", {owner: 42, planId: "plus", quota: 320, days: 30, reason: "welcome"}]);
 })().catch(error => { console.error(error); process.exitCode = 1; });

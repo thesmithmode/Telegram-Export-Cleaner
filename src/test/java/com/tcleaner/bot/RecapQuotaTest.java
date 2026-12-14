@@ -1,0 +1,212 @@
+package com.tcleaner.bot;
+
+import com.tcleaner.ai.AiProviders;
+import com.tcleaner.ai.AiVault;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
+
+import java.nio.file.Path;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class RecapQuotaTest {
+    private JdbcTemplate db;
+    private AiVault vault;
+    private RecapQuota quota;
+    private String export;
+    private final AiProviders.Model model = new AiProviders.Model("managed", 1024, null, null);
+
+    @BeforeEach
+    void init(@TempDir Path temp) {
+        db = RecapPassesTest.database(temp);
+        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/ai-analysis.sql"),
+                new ClassPathResource("db/changelog/recap-quota.sql"),
+                new ClassPathResource("db/changelog/recap-recurring.sql")).execute(db.getDataSource());
+        vault = RecapPassesTest.vault(db);
+        quota = new RecapQuota(db, vault);
+        export = vault.register(1, "example".getBytes());
+    }
+
+    private RecapQuota.Entry enqueue(RecapPasses.Pass pass, boolean bonus) {
+        String id = quota.enqueue(1, pass, export, "question", model, bonus, bonus, 12, 0);
+        assertThat(quota.queued(1)).isTrue();
+        assertThat(vault.recovery(1, id)).isPresent();
+        return quota.pending().getFirst();
+    }
+
+    private void deliver(RecapQuota.Entry job, int tokens, int cached, int output) {
+        var id = quota.checkpoint(job, tokens, cached, output, () -> vault.rememberRecap(1, export,
+                new AiVault.Credential("managed", job.order(), true), "question", false, model, "answer"));
+        assertThat(quota.pendingExport(1)).contains(export);
+        assertThat(quota.pending()).isEmpty();
+        assertThat(quota.delivered(1, export, id)).isTrue();
+        assertThat(quota.delivered(1, export, id)).isFalse();
+    }
+
+    @Test
+    void permanentlyUndeliverableAnswerReturnsHoldWithoutStartingPeriod() {
+        var job = enqueue(quota.free(1), false);
+        quota.reserve(job, 100);
+        quota.checkpoint(job, 100, 0, 10, () -> vault.rememberRecap(1, export,
+                new AiVault.Credential("managed", job.order(), true), "question", false, model, "answer"));
+        quota.purge();
+        assertThat(quota.free(1).remaining()).isEqualTo(9);
+        db.update("UPDATE ai_recap_recovery SET expires_at=1");
+        quota.purge();
+        assertThat(quota.free(1).remaining()).isEqualTo(10);
+        assertThat(quota.free(1).expires()).isZero();
+        assertThat(quota.queued(1)).isFalse();
+    }
+
+    @Test
+    void freeClockStartsOnSuccessAndIncludesOnlyTwoQuestions() {
+        var job = enqueue(quota.free(1), false);
+        assertThatThrownBy(() -> enqueue(quota.free(1), false)).isInstanceOf(RecapPasses.Exhausted.class);
+        assertThat(vault.recovery(1, job.id())).isPresent();
+        quota.reserve(job, 100);
+        assertThat(quota.free(1).expires()).isZero();
+        quota.release(job);
+        quota.release(job);
+        assertThat(quota.free(1).remaining()).isEqualTo(10);
+        var next = enqueue(quota.free(1), false);
+        quota.reserve(next, 100);
+        deliver(next, 100, 0, 100);
+        assertThat(quota.free(1).expires()).isPositive();
+        for (int i = 0; i < 2; i++) {
+            assertThat(quota.bonus(1, export)).isTrue();
+            var question = enqueue(quota.free(1), true);
+            quota.reserve(question, 100);
+            deliver(question, 100, 0, 100);
+        }
+        assertThat(quota.bonus(1, export)).isFalse();
+        assertThat(quota.free(1).remaining()).isEqualTo(9);
+        var stale = enqueue(quota.free(1), true);
+        assertThatThrownBy(() -> quota.reserve(stale, 100)).isInstanceOf(RecapPasses.Exhausted.class);
+        quota.release(stale);
+        db.update("UPDATE recap_free SET expires=unixepoch()-1");
+        db.update("INSERT INTO recap_overrides VALUES(1,'free',17)");
+        assertThat(quota.free(1).remaining()).isEqualTo(17);
+    }
+
+    @Test
+    void paidHoldSurvivesRestartAndFailedCheckpointDoesNotDoubleCharge() {
+        db.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
+                VALUES ('x',1,100,100,1000,unixepoch(),3,'receipt',unixepoch()+1000,'start')
+                """);
+        var free = enqueue(quota.free(1), false);
+        assertThatThrownBy(() -> quota.reserve(free, 10)).isInstanceOf(RecapPasses.Exhausted.class);
+        assertThat(quota.cancel(1, free.id())).isTrue();
+        var pass = new RecapPasses.Pass("x", 123, 3, 1000);
+        var job = enqueue(pass, false);
+        quota.reserve(job, 70_000);
+        assertThat(balance()).isZero();
+        quota = new RecapQuota(db, vault);
+        assertThat(quota.pending().getFirst().stage()).isEqualTo("running");
+        assertThatThrownBy(() -> quota.checkpoint(job, 70_000, 60_000, 200, () -> {
+            throw new AiVault.Unavailable();
+        })).isInstanceOf(AiVault.Unavailable.class);
+        quota.release(job);
+        assertThat(balance()).isEqualTo(3);
+        var retry = enqueue(pass, false);
+        quota.reserve(retry, 70_000);
+        deliver(retry, 70_000, 60_000, 200);
+        quota.release(retry);
+        assertThat(balance()).isEqualTo(2);
+        assertThat(db.queryForObject("SELECT delta FROM recap_usage", Integer.class)).isEqualTo(-1);
+        assertThat(quota.queued(1)).isFalse();
+    }
+
+    private int balance() {
+        return db.queryForObject("SELECT remaining FROM recap_orders", Integer.class);
+    }
+
+    @Test
+    void priceBoundaries() {
+        assertThat(RecapQuota.points(24_576, 0)).isOne();
+        assertThat(RecapQuota.points(24_577, 0)).isEqualTo(2);
+        assertThat(RecapQuota.points(272_000, 0)).isEqualTo(12);
+        assertThatThrownBy(() -> RecapQuota.points(272_001, 0)).isInstanceOf(AiVault.Unavailable.class);
+    }
+
+    @Test
+    void giftedAccessBlocksFreeRequestsAndSurvivesRevocationDuringGeneration() {
+        db.update("INSERT INTO recap_grants VALUES('bonus',1,unixepoch()+500,4,4,'plus',0)");
+        var free = enqueue(quota.free(1), false);
+        assertThatThrownBy(() -> quota.reserve(free, 10)).isInstanceOf(RecapPasses.Exhausted.class);
+        assertThat(quota.cancelPending(1)).isTrue();
+        var grant = new RecapPasses.Pass("grant:bonus", 123, 4, 1000);
+        assertThat(quota.legacy(grant)).isFalse();
+        var job = enqueue(grant, false);
+        quota.reserve(job, 50_000);
+        db.update("UPDATE recap_grants SET revoked=1");
+        quota.release(job);
+        assertThat(db.queryForObject("SELECT remaining FROM recap_grants",Integer.class)).isEqualTo(4);
+        var rejected = enqueue(grant, false);
+        assertThatThrownBy(() -> quota.reserve(rejected, 1)).isInstanceOf(RecapPasses.Exhausted.class);
+        quota.release(rejected);
+        assertThat(quota.free(1).remaining()).isEqualTo(10);
+    }
+
+    @Test
+    void failedBonusAndExpiredBonusNeverSpendOrdinaryAllowance() {
+        db.update("INSERT INTO recap_bonus VALUES(1,?,unixepoch()+300,1)",export);
+        var job = enqueue(quota.free(1),true);
+        quota.reserve(job,123);
+        assertThat(quota.bonus(1,export)).isFalse();
+        quota.release(job);
+        assertThat(quota.bonus(1,export)).isTrue();
+        db.update("UPDATE recap_bonus SET expires=unixepoch()-1");
+        quota.purge();
+        assertThat(quota.bonus(1,export)).isFalse();
+        assertThat(quota.free(1).remaining()).isEqualTo(10);
+    }
+
+    @Test
+    void legacyPassKeepsOneUnitWhileNewPlanRejectsChargeOverConfirmedCeiling() {
+        db.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires)
+                VALUES ('x',1,100,3,1000,unixepoch(),3,'receipt',unixepoch()+1000)
+                """);
+        var pass = new RecapPasses.Pass("x",123,3,1000);
+        assertThat(quota.legacy(pass)).isTrue();
+        quota.enqueue(1,pass,export,"question",model,true,false,1,0);
+        var old = quota.pending().getFirst();
+        quota.reserve(old,50_000);
+        deliver(old,50_000,0,20);
+        assertThat(balance()).isEqualTo(2);
+        db.update("UPDATE recap_orders SET plan_id='start'");
+        assertThat(quota.legacy(pass)).isFalse();
+        quota.enqueue(1,pass,export,"question",model,true,false,1,0);
+        var job = quota.pending().getFirst();
+        assertThatThrownBy(() -> quota.reserve(job,50_000)).isInstanceOf(RecapPasses.Exhausted.class);
+        assertThat(quota.cancel(2,job.id())).isFalse();
+        assertThat(quota.cancel(1,job.id())).isTrue();
+        assertThat(balance()).isEqualTo(2);
+    }
+
+    @Test
+    void invalidUsageCannotReduceThePrice() {
+        assertThatThrownBy(() -> RecapQuota.points(0,0)).isInstanceOf(AiVault.Unavailable.class);
+        assertThatThrownBy(() -> RecapQuota.points(1,-1)).isInstanceOf(AiVault.Unavailable.class);
+        assertThatThrownBy(() -> RecapQuota.points(10,11)).isInstanceOf(AiVault.Unavailable.class);
+    }
+
+    @Test
+    void purgeOnlyRemovesExpiredDraftsAndPreservesPotentialReceipts() {
+        db.update("""
+                INSERT INTO recap_checkouts(payload,owner,plan_id,price,quota,revision,created,pre_checkout)
+                VALUES ('draft',1,'start',100,100,1,unixepoch()-1801,NULL),
+                       ('fresh',2,'start',100,100,1,unixepoch(),NULL),
+                       ('approved',3,'start',100,100,1,unixepoch()-3600,'ok')
+                """);
+        quota.purge();
+        assertThat(db.queryForList("SELECT payload FROM recap_checkouts",String.class))
+                .containsExactlyInAnyOrder("approved","fresh");
+    }
+}

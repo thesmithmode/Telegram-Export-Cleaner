@@ -56,6 +56,46 @@ class RecapRemindersTest {
         return db.queryForObject("SELECT reminder FROM recap_orders WHERE owner=?", Long.class, owner);
     }
 
+    @Test
+    void renewalReminderIsSentThreeDaysBeforeExpiryWithoutPromisingCancellation() {
+        when(passes.recurringEnabled()).thenReturn(true);
+        migrate();
+        order(42, 259200);
+        db.update("UPDATE recap_orders SET plan_id='plus'");
+        worker(-1).sendNext();
+        verifyNoInteractions(messenger);
+        worker(0).sendNext();
+        verify(messenger).trySendWithKeyboardOutcome(eq(42L), contains("plus"), any());
+        assertThat(marker(42)).isOne();
+    }
+
+    private void migrate() {
+        new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
+                new org.springframework.core.io.ClassPathResource("db/changelog/recap-quota.sql"),
+                new org.springframework.core.io.ClassPathResource("db/changelog/recap-recurring.sql"))
+                .execute(db.getDataSource());
+    }
+
+    @Test
+    void changedPriceNeedsNewConsentAtExpiryAndRetriesOnlyUndeliveredNotice() {
+        migrate();
+        when(passes.recurringEnabled()).thenReturn(true);
+        db.update("""
+                INSERT INTO recap_recurring(owner,plan_id,charge,expires,cancelled,pending_plan)
+                VALUES(42,'plus','charge',?,1,'start')
+                """, NOW.getEpochSecond());
+        when(messenger.trySendWithKeyboardOutcome(anyLong(), anyString(), any()))
+                .thenReturn(BotMessenger.SendOutcome.RETRYABLE_FAILURE, BotMessenger.SendOutcome.DELIVERED);
+        worker(-1).sendNext();
+        verifyNoInteractions(messenger);
+        worker(0).sendNext();
+        worker(1).sendNext();
+        worker(900).sendNext();
+        worker(1800).sendNext();
+        verify(messenger, times(2)).trySendWithKeyboardOutcome(eq(42L), contains("start"),
+                argThat(m -> "ai:plan:start".equals(m.getKeyboard().getFirst().getFirst().getCallbackData())));
+    }
+
     @ParameterizedTest
     @EnumSource(BotLanguage.class)
     void privateLocalizedReminderOnceAtOneDayEvenWithNoQuota(BotLanguage language) {

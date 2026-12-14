@@ -22,7 +22,7 @@ import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
-/** Remind the paying Telegram user privately during the final 24 hours of access. */
+/** Remind the paying Telegram user privately before the end of the paid period. */
 @Component
 @ConditionalOnExpression("'${telegram.bot.token:}' != ''")
 class RecapReminders {
@@ -89,14 +89,23 @@ class RecapReminders {
         if (!passes.enabled()) return;
         try {
             long now = clock.instant().getEpochSecond();
+            long window = passes.recurringEnabled() ? 3 * DAY : DAY;
             var due = db.query("SELECT id,owner,expires FROM recap_orders WHERE " + DUE
                             + " ORDER BY expires,id LIMIT 1",
                     (rs, row) -> new Order(rs.getString(1), rs.getLong(2), rs.getLong(3)),
-                    now, now + DAY, now);
-            if (due.isEmpty()) return;
+                    now, now + window, now);
+            if (due.isEmpty()) {
+                if (passes.recurringEnabled()) inviteToNextPlan(now);
+                return;
+            }
             Order order = due.getFirst();
             var language = users.resolveLanguage(order.owner());
-            String text = i18n.msg(language, "bot.ai.pass_reminder", UTC.format(Instant.ofEpochSecond(order.expires())));
+            String end = UTC.format(Instant.ofEpochSecond(order.expires()));
+            String text = passes.recurringEnabled()
+                    ? db.query("SELECT plan_id FROM recap_orders WHERE id=? AND plan_id IS NOT NULL",
+                        (rs, row) -> i18n.msg(language, "bot.ai.sub_status", rs.getString(1), end), order.id())
+                        .stream().findFirst().orElseGet(() -> i18n.msg(language, "bot.ai.pass_reminder", end))
+                    : i18n.msg(language, "bot.ai.pass_reminder", end);
             var button = InlineKeyboardButton.builder().text(i18n.msg(language, "bot.ai.pass_title"))
                     .callbackData("ai:pass").build();
             var keyboard = InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(button)).build();
@@ -106,13 +115,47 @@ class RecapReminders {
             now = clock.instant().getEpochSecond();
             long lease = now + RETRY_DELAY;
             if (db.update("UPDATE recap_orders SET reminder=? WHERE id=? AND owner=? AND expires=? AND " + DUE,
-                    lease, order.id(), order.owner(), order.expires(), now, now + DAY, now) != 1) return;
+                    lease, order.id(), order.owner(), order.expires(), now, now + window, now) != 1) return;
             var outcome = messenger.trySendWithKeyboardOutcome(order.owner(), text, keyboard);
             if (outcome != BotMessenger.SendOutcome.RETRYABLE_FAILURE) {
                 db.update("UPDATE recap_orders SET reminder=1 WHERE id=? AND reminder=?", order.id(), lease);
             }
         } catch (RuntimeException unavailable) {
             log.warn("Unable to deliver recap reminder. Pending reminders will be reconsidered.");
+        }
+    }
+
+    private record Invitation(long owner, String plan, long expires, int price, int quota) { }
+
+    // Only the subscriber can authorize the next recurring invoice at a different price.
+    private void inviteToNextPlan(long now) {
+        var due = db.query("""
+                SELECT r.owner,r.pending_plan,r.expires,p.price,p.quota
+                FROM recap_recurring r JOIN recap_plans p ON p.id=r.pending_plan
+                WHERE r.cancelled=1 AND r.expires<=? AND r.expires>? AND r.notice_after<=?
+                  AND p.enabled=1 AND p.price>0 AND (SELECT paused FROM recap_sales WHERE id=1)=0
+                  AND NOT EXISTS(SELECT 1 FROM recap_orders o WHERE o.owner=r.owner AND o.refunded=0
+                      AND o.charge IS NOT NULL AND o.expires>?)
+                ORDER BY r.expires,r.owner LIMIT 1
+                """, (rs, i) -> new Invitation(rs.getLong(1), rs.getString(2), rs.getLong(3),
+                rs.getInt(4), rs.getInt(5)), now, now - 7 * DAY, now, now);
+        if (due.isEmpty()) return;
+        var invite = due.getFirst();
+        if (db.update("""
+                UPDATE recap_recurring SET notice_after=? WHERE owner=? AND expires=?
+                AND pending_plan=? AND cancelled=1 AND notice_after<=?
+                """, now + RETRY_DELAY, invite.owner(), invite.expires(), invite.plan(), now) != 1) return;
+        var language = users.resolveLanguage(invite.owner());
+        var button = InlineKeyboardButton.builder().text(i18n.msg(language, "bot.ai.sub_pay", invite.price()))
+                .callbackData("ai:plan:" + invite.plan()).build();
+        var menu = InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(button)).build();
+        var outcome = messenger.trySendWithKeyboardOutcome(invite.owner(),
+                i18n.msg(language, "bot.ai.sub_invoice", invite.plan(), invite.quota()), menu);
+        if (outcome != BotMessenger.SendOutcome.RETRYABLE_FAILURE) {
+            db.update("""
+                    UPDATE recap_recurring SET notice_after=? WHERE owner=? AND expires=?
+                    AND pending_plan=? AND notice_after=?
+                    """, now + 8 * DAY, invite.owner(), invite.expires(), invite.plan(), now + RETRY_DELAY);
         }
     }
 }
