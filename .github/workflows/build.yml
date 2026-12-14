@@ -175,6 +175,8 @@ jobs:
           JAVA_API_KEY: ${{ secrets.JAVA_API_KEY }}
           REDIS_PASSWORD: ${{ secrets.REDIS_PASSWORD }}
           AI_ANALYSIS_ENABLED: ${{ vars.AI_ANALYSIS_ENABLED }}
+          RECAP_RPM: ${{ vars.RECAP_RPM }}
+          RECAP_TPM: ${{ vars.RECAP_TPM }}
           RECAP_STARS_CONFIG: ${{ secrets.RECAP_STARS_CONFIG }}
           RECAP_OPENAI_API_KEY: ${{ secrets.RECAP_OPENAI_API_KEY }}
           RECAP_TERMS_URL: ${{ secrets.RECAP_TERMS_URL }}
@@ -216,6 +218,8 @@ jobs:
             write_env JAVA_API_KEY
             write_env REDIS_PASSWORD
             write_env AI_ANALYSIS_ENABLED
+            write_env RECAP_RPM
+            write_env RECAP_TPM
             write_env RECAP_STARS_CONFIG
             write_env RECAP_OPENAI_API_KEY
             write_env RECAP_TERMS_URL
