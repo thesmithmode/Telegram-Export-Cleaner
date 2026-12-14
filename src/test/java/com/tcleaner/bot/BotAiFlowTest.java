@@ -388,6 +388,45 @@ class BotAiFlowTest {
     }
 
     @Test
+    void serviceDeliveryResumesWithoutAnotherGenerationOrNewFreePeriod() throws Exception {
+        var quota = serviceAccess();
+        String export = register(EXPORT);
+        when(messenger.sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("Synthetic answer"), isNull()))
+                .thenReturn(false, true);
+        callback(OWNER, "ai:export:" + export);
+        callback(OWNER, lastButton("ai:summary:"));
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        assertThat(quota.pendingExport(OWNER)).contains(export);
+        assertThat(quota.free(OWNER).expires()).isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM recap_usage", Integer.class)).isZero();
+        callback(OWNER, "ai:export:" + export);
+        callback(OWNER, lastButton("ai:redeliver:"));
+        awaitAnalysisWorkers();
+        assertThat(quota.pendingExport(OWNER)).isEmpty();
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(9);
+        assertThat(quota.free(OWNER).expires()).isPositive();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM recap_usage", Integer.class)).isOne();
+        var luna = (com.tcleaner.ai.OpenAiRecapService)
+                org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
+        verify(luna).generateService(anyString(), anyString(), any());
+    }
+
+    @Test
+    void serviceRestoresInterruptedHoldWithoutReplayingProviderOperation() {
+        var quota = serviceAccess();
+        String export = register(EXPORT);
+        callback(OWNER, "ai:export:" + export);
+        callback(OWNER, lastButton("ai:summary:"));
+        var entry = quota.pending().getFirst();
+        quota.reserve(entry, 500);
+        flow.pumpRecaps();
+        assertThat(quota.queued(OWNER)).isFalse();
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(10);
+        assertThat(currentActions()).contains("ai:export:" + export);
+    }
+
+    @Test
     void paidQuoteRequiresOneConfirmationAndNeverTouchesFreeBalance() throws Exception {
         var quota = serviceAccess();
         var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
