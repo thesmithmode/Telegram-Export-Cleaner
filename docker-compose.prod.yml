@@ -204,6 +204,8 @@ services:
       - REDIS_HOST=redis
       - REDIS_PORT=6379
       - REDIS_QUEUE_NAME=telegram_export
+      - RECAP_RPM=${RECAP_RPM:-60}
+      - RECAP_TPM=${RECAP_TPM:-600000}
       - TELEGRAM_BOT_USERNAME=${TELEGRAM_BOT_USERNAME}
       # Внутренний API ключ — ApiKeyFilter fail-fast без него.
       - AI_ANALYSIS_ENABLED=${AI_ANALYSIS_ENABLED:-false}
