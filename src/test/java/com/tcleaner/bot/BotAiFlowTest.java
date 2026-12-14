@@ -4519,4 +4519,69 @@ class BotAiFlowTest {
         assertThat(quota.free(OWNER).remaining()).isZero();
         assertThat(jdbc.queryForObject("SELECT count(*) FROM recap_usage WHERE kind='bonus'",Integer.class)).isOne();
     }
+
+    @Test
+    void oneOffCatalogAdmissionDenialAndEmptyCatalogKeepTheRecapRecoverable() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        openFailedRecapChoice();
+        when(validationAdmission.acquire(OWNER, "openai")).thenReturn(
+                new AiValidationAdmission.Decision(AiValidationAdmission.Status.SATURATED, null),
+                new AiValidationAdmission.Decision(AiValidationAdmission.Status.ADMITTED, () -> { }));
+
+        callback(OWNER, lastButton("ai:oncemodels:"));
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.contains("The AI queue is busy"), any());
+        assertThat(currentActions()).anyMatch(a -> a.startsWith("ai:resume:"))
+                .noneMatch(a -> a.startsWith("ai:oncemodel:"));
+
+        when(adapter.listTextCatalog(any(byte[].class))).thenReturn(
+                new AiProviders.CatalogResult(List.of(), AiProviders.CatalogState.AVAILABLE));
+        callback(OWNER, lastButton("ai:oncemodels:"));
+        verify(adapter, timeout(2000)).listTextCatalog(any(byte[].class));
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.contains("No compatible text models"), any());
+        org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(2)).untilAsserted(
+                () -> assertThat(currentActions()).anyMatch(a -> a.startsWith("ai:resume:"))
+                        .noneMatch(a -> a.startsWith("ai:oncemodel:")));
+        assertThat(vault.activeProfile(OWNER)).isPresent();
+    }
+
+    @Test
+    void snapshotDownloadFailureEndsOnItsLoadingCard() throws Exception {
+        org.mockito.Mockito.doReturn(717).when(messenger).sendAiStatusGetId(eq(OWNER), anyString(), any());
+        when(messenger.readExportDocument(eq("broken-snapshot"), anyInt()))
+                .thenThrow(new IllegalStateException("synthetic download failure"));
+
+        openOfferedDocument(OWNER, "broken-snapshot");
+
+        verify(messenger, timeout(2000)).tryEditMessageWithOutcome(eq(OWNER), eq(717), anyString(), any());
+        assertThat(flow.isInteractive(OWNER)).isFalse();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM ai_exports", Integer.class)).isZero();
+    }
+
+    @Test
+    void forbiddenCatalogWithoutAdmissionEndsSetupWithoutSavingCandidate() {
+        when(adapter.listTextCatalog(any(byte[].class))).thenReturn(
+                new AiProviders.CatalogResult(List.of(), AiProviders.CatalogState.FORBIDDEN));
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "validationAdmission", null);
+
+        beginSetup(OWNER);
+        assertThat(flow.message(message(OWNER, FAKE))).isTrue();
+
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.contains("does not allow this account"), any());
+        assertThat(vault.credentials(OWNER)).isEmpty();
+        verify(adapter, never()).probeRecap(any(), any());
+    }
+
+    @Test
+    void subscriptionCallbacksAreDelegatedWithTheirExactRoute() {
+        var stars = mock(BotStars.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "stars", stars);
+
+        for (String action : List.of("ai:plans", "ai:plan:start", "ai:sub:manage")) {
+            callback(OWNER, action);
+            verify(stars).subscription(OWNER, action);
+        }
+    }
 }
