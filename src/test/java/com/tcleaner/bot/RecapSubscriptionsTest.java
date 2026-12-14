@@ -75,6 +75,9 @@ class RecapSubscriptionsTest {
         int expires=(int)(clock.instant().getEpochSecond()+1296000);
         assertThat(passes.recordSubscription(42,first,"XTR",start.price(),"initial-charge",expires,true,true)).isTrue();
         db.update("UPDATE recap_orders SET expires=? WHERE owner=42",expires);
+        db.update("UPDATE recap_plans SET price=400,enabled=0 WHERE id='start'");
+        assertThat(service.state(42).paidPrice()).isEqualTo(100);
+        assertThat(service.scheduleDowngrade(42,"plus")).isFalse();
         var plus=service.plan("plus");
         String upgrade=service.upgrade(42,plus);
         var estimate=service.estimate(42,upgrade);
@@ -131,5 +134,59 @@ class RecapSubscriptionsTest {
         assertThat(service.state(42).plan()).isEqualTo("pro");
         assertThat(service.state(42).pending()).isEqualTo("plus");
         assertThat(service.scheduleDowngrade(42,"max")).isFalse();
+    }
+
+    @Test
+    void incompleteOrForeignReceiptsNeverGrantAccess(@TempDir Path temp) {
+        var db = database(temp);
+        var service = new RecapSubscriptions(db);
+        var vault = RecapPassesTest.vault(db);
+        var providers = mock(AiProviders.class);
+        var passes = new RecapPasses(db,vault,providers,new ObjectMapper(),"","synthetic-test-key",
+                "https://example.test/terms","@support_test");
+        String payload = service.checkout(42,service.plan("start"));
+        int end = db.queryForObject("SELECT unixepoch()+1000",Integer.class);
+        assertThat(passes.approveSubscription(42,payload,null,"XTR",100)).isFalse();
+        assertThat(passes.approveSubscription(42,payload,"ok","XTR",100)).isTrue();
+        for (String id : new String[]{null," "}) {
+            assertThat(passes.recordSubscription(42,payload,"XTR",100,id,end,true,true)).isFalse();
+            assertThat(passes.recordUpgrade(42,payload,"XTR",100,id)).isFalse();
+            assertThat(passes.refundSubscription(42,payload,"XTR",100,id)).isFalse();
+        }
+        assertThat(passes.recordSubscription(42,payload,"USD",100,"id",end,true,true)).isFalse();
+        assertThat(passes.recordSubscription(42,payload,"XTR",100,"id",end,false,true)).isFalse();
+        assertThat(passes.recordSubscription(42,payload,"XTR",100,"id",null,true,true)).isFalse();
+        assertThat(passes.recordSubscription(42,payload,"XTR",100,"id",end,true,false)).isFalse();
+        assertThat(passes.recordUpgrade(42,payload,"USD",100,"id")).isFalse();
+        assertThat(passes.refundSubscription(42,payload,"USD",100,"id")).isFalse();
+        assertThat(passes.refundSubscription(41,payload,"XTR",100,"id")).isFalse();
+        assertThat(passes.record(42,payload,"XTR",100,"id",false)).isFalse();
+        assertThat(passes.active(42)).isEmpty();
+        assertThat(passes.recordSubscription(42,payload,"XTR",100,"id",end,true,true)).isTrue();
+        assertThat(passes.refundSubscription(42,payload,"XTR",100,"id")).isTrue();
+        assertThat(passes.refundSubscription(42,payload,"XTR",100,"id")).isFalse();
+        assertThat(service.state(42)).isNull();
+        assertThat(service.setPending(42,"plus")).isFalse();
+    }
+
+    @Test
+    void invalidPeriodsAndUnsafePlanDeltasCannotBecomeInvoices(@TempDir Path temp) {
+        for (int[] args : new int[][]{{0,1,1},{1,-1,1},{1,1,0},{1,1,2_592_001}}) {
+            assertThatThrownBy(() -> RecapSubscriptions.quote(args[0],args[1],args[2])).isInstanceOf(AiVault.Unavailable.class);
+        }
+        var db=database(temp);
+        var service=new RecapSubscriptions(db);
+        db.update("INSERT INTO recap_recurring(owner,plan_id,charge,expires) VALUES (42,'start','id',unixepoch()+5000)");
+        db.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id,plan_price,plan_quota)
+                VALUES ('x',42,100,100,1000,unixepoch(),100,'id',unixepoch()+5000,'start',100,100)
+                """);
+        assertThatThrownBy(() -> service.upgrade(42,null)).isInstanceOf(AiVault.Unavailable.class);
+        assertThatThrownBy(() -> service.upgrade(42,service.plan("start"))).isInstanceOf(AiVault.Unavailable.class);
+        assertThatThrownBy(() -> service.upgrade(42,new RecapSubscriptions.Plan("plus",101,320,1)))
+                .isInstanceOf(AiVault.Unavailable.class);
+        assertThat(service.scheduleDowngrade(42,"missing")).isFalse();
+        db.update("UPDATE recap_sales SET paused=1");
+        assertThatThrownBy(() -> service.upgrade(42,service.plan("max"))).isInstanceOf(AiVault.Unavailable.class);
     }
 }
