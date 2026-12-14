@@ -165,10 +165,17 @@ public class StarsAdminController {
         pageArgs(page, size);
         long filter = owner == null ? 0 : owner(owner);
         String union = """
-                SELECT owner,'free' source,'free' plan_id,expires,remaining,quota,
-                       CASE WHEN expires=0 THEN 'READY' WHEN expires>unixepoch() THEN 'ACTIVE' ELSE 'EXPIRED' END status,
+                SELECT f.owner,'free' source,'free' plan_id,
+                       CASE WHEN f.expires>unixepoch() THEN f.expires ELSE 0 END expires,
+                       CASE WHEN f.expires=0 OR f.expires>unixepoch() THEN f.remaining
+                            ELSE COALESCE(o.quota,p.quota) END remaining,
+                       CASE WHEN f.expires=0 OR f.expires>unixepoch() THEN f.quota
+                            ELSE COALESCE(o.quota,p.quota) END quota,
+                       CASE WHEN f.expires>unixepoch() THEN 'ACTIVE' ELSE 'READY' END status,
                        NULL grant_id
-                FROM recap_free WHERE (?=0 OR owner=?)
+                FROM recap_free f JOIN recap_plans p ON p.id='free'
+                LEFT JOIN recap_overrides o ON o.owner=f.owner AND o.plan_id=p.id
+                WHERE (?=0 OR f.owner=?)
                 UNION ALL
                 SELECT owner,'paid',COALESCE(plan_id,'legacy'),expires,remaining,quota,
                        CASE WHEN expires>unixepoch()+2592000 THEN 'QUEUED' ELSE 'ACTIVE' END,NULL
@@ -292,8 +299,15 @@ public class StarsAdminController {
             return ResponseEntity.status(HttpStatus.CONFLICT).build();
         }
         int changed = switch (source) {
-            case "free" -> db.update("UPDATE recap_free SET remaining=?,quota=MAX(quota,?) WHERE owner=? AND remaining=?",
-                    next, next, user, old);
+            case "free" -> db.update("""
+                    UPDATE recap_free SET remaining=?,quota=MAX(?,CASE WHEN expires>0 AND expires<=unixepoch()
+                        THEN ? ELSE quota END),expires=CASE WHEN expires>unixepoch() THEN expires ELSE 0 END
+                    WHERE owner=? AND CASE WHEN expires>unixepoch() THEN expires ELSE 0 END=?
+                      AND CASE WHEN expires=0 OR expires>unixepoch() THEN remaining ELSE
+                        (SELECT COALESCE(o.quota,p.quota) FROM recap_plans p
+                         LEFT JOIN recap_overrides o ON o.plan_id=p.id AND o.owner=recap_free.owner
+                         WHERE p.id='free') END=?
+                    """, next, next, old, user, request.expires(), old);
             case "paid" -> db.update("""
                     UPDATE recap_orders SET remaining=?,quota=MAX(quota,?) WHERE owner=? AND COALESCE(plan_id,'legacy')=? AND expires=?
                       AND remaining=? AND charge IS NOT NULL AND refunded=0 AND expires>unixepoch()
