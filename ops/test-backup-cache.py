@@ -83,6 +83,48 @@ class BackupCacheTest(unittest.TestCase):
                 self.assertIn("backup cycle complete", out)
                 self.assertEqual(len(list(self.backups.glob("dashboard-*.db.gz"))), 1)
 
+    def test_legacy_user_repair_is_rehearsed_without_changing_archive(self):
+        dashboard = self.base / "dashboard/dashboard.db"
+        dashboard.parent.mkdir()
+        schema = SCRIPT.parents[1] / "src/main/resources/db/changelog"
+        with sqlite3.connect(dashboard) as db:
+            db.executescript((schema / "db.changelog-master.sql").read_text())
+            db.executescript((schema / "recap-passes.sql").read_text())
+            db.executescript("""
+                CREATE TABLE DATABASECHANGELOG (ID TEXT, AUTHOR TEXT);
+                INSERT INTO chats VALUES(1,'chat','chat',NULL,NULL,NULL,'2026-01-01','2026-01-01');
+                INSERT INTO export_events(task_id,bot_user_id,chat_ref_id,started_at,status,messages_count,bytes_count)
+                  VALUES('old',42,1,'2026-01-01','COMPLETED',7,80);
+                INSERT INTO dashboard_users(username,password_hash,role,bot_user_id,telegram_id,created_at)
+                  VALUES('fixture','','USER',43,43,'2026-01-02');
+                INSERT INTO chat_subscriptions(bot_user_id,chat_ref_id,period_hours,desired_time_msk,
+                    since_date,last_confirm_at,created_at,updated_at)
+                  VALUES(44,1,24,'12:00','2026-01-01','2026-01-01','2026-01-01','2026-01-02');
+            """)
+        result = self.backup(required=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        archive = next(self.backups.glob("dashboard-*.db.gz"))
+        restored = self.root / "restore.db"
+        restored.write_bytes(gzip.decompress(archive.read_bytes()))
+        with sqlite3.connect(restored) as db:
+            self.assertEqual(len(db.execute("PRAGMA foreign_key_check").fetchall()), 3)
+            db.execute("PRAGMA foreign_keys=ON")
+            for _ in range(2):
+                db.executescript((schema / "recover-bot-users.sql").read_text())
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(db.execute("SELECT bot_user_id,total_exports,total_messages,total_bytes "
+                                        "FROM bot_users ORDER BY 1").fetchall(),
+                             [(42, 1, 7, 80), (43, 0, 0, 0), (44, 0, 0, 0)])
+        with sqlite3.connect(dashboard) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM bot_users").fetchone(), (0,))
+            db.execute("INSERT INTO DATABASECHANGELOG VALUES('recover-bot-users','app')")
+        self.assertNotEqual(self.backup(required=True).returncode, 0)
+        with sqlite3.connect(dashboard) as db:
+            db.execute("DELETE FROM DATABASECHANGELOG")
+            db.execute("DELETE FROM chats")
+        self.assertNotEqual(self.backup(required=True).returncode, 0)
+        self.assertTrue(archive.exists())
+
     def test_existing_install_requires_a_restorable_ledger(self):
         dashboard = self.base / "dashboard/dashboard.db"
         dashboard.parent.mkdir()
