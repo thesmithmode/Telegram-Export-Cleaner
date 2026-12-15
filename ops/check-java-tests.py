@@ -2,9 +2,12 @@
 
 from pathlib import Path
 import argparse
+import os
 import sys
 import xml.etree.ElementTree as ET
 
+
+ZAI_OVERLOAD_ABORT = "Z.ai overload (HTTP 429, code 1305) persisted after retries"
 
 REDIS_SUITES = {
     "com.tcleaner.bot.ExportJobProducerRedisIntegrationTest": 9,
@@ -29,6 +32,16 @@ def main() -> int:
             tests, skipped, failures, errors = (
                 int(root.attrib[field]) for field in ("tests", "skipped", "failures", "errors")
             )
+            skipped_tests = root.findall("testcase/skipped")
+            if (
+                group == "ZaiLiveSmokeTest"
+                and os.environ.get("GITHUB_REF") == "refs/heads/dev"
+                and (tests, skipped, failures, errors) == (1, 1, 0, 0)
+                and len(skipped_tests) == 1
+                and skipped_tests[0].get("message") == ZAI_OVERLOAD_ABORT
+            ):
+                print(f"::warning::{suite}: {ZAI_OVERLOAD_ABORT}")
+                continue
             if tests < minimum or skipped or failures or errors:
                 raise ValueError(
                     f"expected at least {minimum} tests and no skips or failures; "

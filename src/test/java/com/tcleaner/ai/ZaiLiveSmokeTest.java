@@ -3,6 +3,7 @@ package com.tcleaner.ai;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.opentest4j.TestAbortedException;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -12,6 +13,8 @@ import static org.junit.jupiter.api.Assertions.fail;
 
 @EnabledIfEnvironmentVariable(named = "ZAI_LIVE_SMOKE", matches = "true")
 class ZaiLiveSmokeTest {
+    private static final int MAX_OVERLOAD_RETRIES = 5;
+    private static final long OVERLOAD_RETRY_DELAY_MS = 10_000;
 
     @Test
     void freeZaiModelRecapsSyntheticExportThroughTheBotAdapter() throws InterruptedException {
@@ -50,7 +53,7 @@ class ZaiLiveSmokeTest {
 
     static String retryOverload(Supplier<String> generate, Sleeper sleeper) throws InterruptedException {
         // Only this synthetic CI request may retry, never a user's paid/private export.
-        for (long delay : new long[]{15_000, 45_000}) {
+        for (int retries = 0; ; retries++) {
             try {
                 return generate.get();
             } catch (AiProviders.Failure ex) {
@@ -58,11 +61,13 @@ class ZaiLiveSmokeTest {
                         || !"OVERLOAD (HTTP 429, Z.ai code 1305)".equals(ex.getMessage())) {
                     throw ex;
                 }
+                if (retries == MAX_OVERLOAD_RETRIES) {
+                    throw new TestAbortedException("Z.ai overload (HTTP 429, code 1305) persisted after retries", ex);
+                }
                 System.out.printf("Z.ai temporarily overloaded (1305); retrying synthetic request in %ds%n",
-                        delay / 1_000);
-                sleeper.pause(delay);
+                        OVERLOAD_RETRY_DELAY_MS / 1_000);
+                sleeper.pause(OVERLOAD_RETRY_DELAY_MS);
             }
         }
-        return generate.get();
     }
 }
