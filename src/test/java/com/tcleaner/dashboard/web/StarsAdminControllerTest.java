@@ -244,11 +244,29 @@ class StarsAdminControllerTest {
                 .andExpect(jsonPath("$.content[0].charge").value("late-upgrade"))
                 .andExpect(jsonPath("$.content[0].owner").value("42"))
                 .andExpect(jsonPath("$.content[0].price").value(100))
-                .andExpect(jsonPath("$.content[0].retryAfter").value(2000000000));
+                .andExpect(jsonPath("$.content[0].retryAfter").doesNotExist());
         mvc.perform(get(API + "/payment-review").param("page", "1").param("size", "1")
                         .with(user(DashboardTestUsers.admin())))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.content[0].charge").value("manual-review"))
                 .andExpect(jsonPath("$.content[0].retryAfter").doesNotExist());
+    }
+
+    @Test
+    void refundApprovalMatchesExactlyOneUnrefundedReceipt() throws Exception {
+        mvc.perform(get(API + "/payment-review").param("owner","42").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.totalElements").value(2));
+        String body = """
+                {"owner":42,"charge":"charge-alpha","price":50}
+                """;
+        postJson(API + "/refund", body.replace("42","43")).andExpect(status().isConflict());
+        postJson(API + "/refund", body.replace("50","51")).andExpect(status().isConflict());
+        postJson(API + "/refund", """
+                {"owner":61,"charge":"charge-gamma","price":20}
+                """).andExpect(status().isConflict());
+        postJson(API + "/refund", body).andExpect(status().isNoContent());
+        postJson(API + "/refund", body).andExpect(status().isConflict());
+        mvc.perform(get(API + "/payment-review").param("owner","42").with(user(DashboardTestUsers.admin())))
+                .andExpect(jsonPath("$.content[0].retryAfter").value(0));
     }
 
     @Test
@@ -274,13 +292,13 @@ class StarsAdminControllerTest {
         }
         mvc.perform(get("/dashboard/stars").with(user(DashboardTestUsers.admin())))
                 .andExpect(status().isOk()).andExpect(view().name("dashboard/stars"));
-        for (String endpoint : new String[]{API + "/sales", API + "/premium", API + "/" + ACTIVE + "/compensate"}) {
+        for (String endpoint : new String[]{API + "/refund", API + "/sales", API + "/premium", API + "/" + ACTIVE + "/compensate"}) {
             mvc.perform(post(endpoint).with(user(DashboardTestUsers.admin()))
                     .contentType(MediaType.APPLICATION_JSON).content("{}")).andExpect(status().isForbidden());
             mvc.perform(post(endpoint).with(csrf()).with(user(DashboardTestUsers.admin(1001L)))
                     .contentType(MediaType.APPLICATION_JSON).content("{}")).andExpect(status().isForbidden());
         }
-        for (String endpoint : new String[]{API + "/balance", API + "/premium", API + "/override", API + "/gift", API + "/plans/plus"}) {
+        for (String endpoint : new String[]{API + "/refund", API + "/balance", API + "/premium", API + "/override", API + "/gift", API + "/plans/plus"}) {
             mvc.perform(post(endpoint).with(csrf()).with(user(DashboardTestUsers.user("reader", 42)))
                     .contentType(MediaType.APPLICATION_JSON).content("{}")).andExpect(status().isForbidden());
             mvc.perform(post(endpoint).with(csrf()).with(user(DashboardTestUsers.admin(1001L)))

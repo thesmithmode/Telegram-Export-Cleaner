@@ -997,6 +997,7 @@ th[data-sort-key].is-sort-asc::after  { content: "▲"; opacity: 1; }
 #stars-empty { text-align: center; padding: 24px; color: var(--tec-muted); }
 #stars-dialog { width: min(420px, calc(100% - 32px)); padding: 24px; border-radius: 16px; color: var(--tec-text);
     background: var(--tec-surface); border: 1px solid var(--tec-border); box-shadow: 0 14px 60px #102a5533; }
+#stars-detail, #stars-payments-body td:nth-child(2) { overflow-wrap: anywhere; }
 #stars-dialog::backdrop { background: #10233c88; }
 #stars-gift-dialog { width: min(460px, calc(100% - 32px)); padding: 24px; border-radius: 16px; color: var(--tec-text);
     background: var(--tec-surface); border: 1px solid var(--tec-border); box-shadow: 0 14px 60px #102a5533; }

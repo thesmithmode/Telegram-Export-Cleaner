@@ -92,7 +92,7 @@ public class StarsAdminController {
                         int version, int compensations) { }
     public record Page<T>(List<T> content, int number, int size, long totalPages, long totalElements) { }
     public record Overview(Summary summary, Page<Order> orders) { }
-    public record PaymentReview(String charge, String owner, int price, long created, Long retryAfter) { }
+    public record PaymentReview(String charge, String owner, int price, Long created, Long retryAfter, String kind) { }
     public record Balance(long owner, String source, String planId, long expires, int remaining, int quota,
                           String status, String grantId) { }
     public record Usage(long id, long owner, long created, String kind, String planId, int delta,
@@ -153,18 +153,45 @@ public class StarsAdminController {
     @ResponseBody
     @Transactional(readOnly = true)
     public Page<PaymentReview> paymentReview(@AuthenticationPrincipal DashboardUserDetails principal,
+                                             @RequestParam(required = false) Long owner,
                                              @RequestParam(defaultValue = "0") int page,
                                              @RequestParam(defaultValue = "20") int size) {
         requireOwner(principal);
         pageArgs(page, size);
-        long total = db.queryForObject("SELECT COUNT(*) " + PENDING_PAYMENTS, Long.class);
+        long filter = owner == null ? 0 : owner(owner);
+        String payments = """
+                FROM recap_refundable p LEFT JOIN recap_refund_approvals q ON q.charge=p.charge
+                WHERE (?=0 AND (p.kind='review' OR q.charge IS NOT NULL)) OR p.owner=?
+                """;
+        long total = db.queryForObject("SELECT COUNT(*) " + payments, Long.class, filter, filter);
         var entries = db.query("""
-                SELECT p.charge,p.owner,p.price,p.created,p.retry_after
+                SELECT p.charge,p.owner,p.price,p.created,q.retry_after,p.kind
                 %s
                 ORDER BY p.created DESC,p.charge LIMIT ? OFFSET ?
-                """.formatted(PENDING_PAYMENTS), (rs, row) -> new PaymentReview(rs.getString(1), rs.getString(2),
-                rs.getInt(3), rs.getLong(4), rs.getString(5) == null ? null : rs.getLong(5)), size, (long) page * size);
+                """.formatted(payments), (rs, row) -> new PaymentReview(rs.getString(1), rs.getString(2),
+                rs.getInt(3), rs.getString(4) == null ? null : rs.getLong(4),
+                rs.getString(5) == null ? null : rs.getLong(5), rs.getString(6)),
+                filter, filter, size, (long) page * size);
         return new Page<>(entries, page, size, (total + size - 1) / size, total);
+    }
+
+    public record RefundRequest(long owner, String charge, int price) { }
+
+    @PostMapping("/api/stars/refund")
+    @ResponseBody
+    @Transactional
+    public ResponseEntity<Void> refund(@AuthenticationPrincipal DashboardUserDetails principal,
+                                       @RequestBody RefundRequest request) {
+        requireOwner(principal);
+        if (request.price() <= 0 || request.charge() == null || request.charge().isBlank()) {
+            return ResponseEntity.badRequest().build();
+        }
+        int queued = db.update("""
+                INSERT INTO recap_refund_approvals(charge,owner,price,payload,kind,actor)
+                SELECT charge,owner,price,payload,kind,? FROM recap_refundable
+                WHERE owner=? AND price=? AND charge=? ON CONFLICT(charge) DO NOTHING
+                """, actor(principal), owner(request.owner()), request.price(), request.charge());
+        return queued == 1 ? ResponseEntity.noContent().build() : ResponseEntity.status(HttpStatus.CONFLICT).build();
     }
 
     private long prepaidCredits() {
