@@ -164,51 +164,59 @@ class RecapQuota {
                     require(db.update("UPDATE recap_free SET remaining=remaining-1 WHERE owner=? AND remaining>0",
                             job.owner));
                 }
+            } else if (job.order.startsWith("grant:") || legacyOrder(job.order)) {
+                changePaid(job, -cost);
             } else {
-                if (isRecurring(job)) reserveRecurring(job, cost);
-                else changePaid(job, -cost);
+                reserveRecurring(job, cost);
             }
         });
     }
 
-    private boolean isRecurring(Entry job) {
-        return !job.order.startsWith("grant:") && !FREE.equals(job.order) && !legacyOrder(job.order);
+    private boolean legacyOrder(String id) {
+        return Boolean.TRUE.equals(db.queryForObject(
+                "SELECT EXISTS(SELECT 1 FROM recap_orders WHERE id=? AND plan_id IS NULL)", Boolean.class, id));
     }
 
-    private boolean legacyOrder(String id) {
-        return Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM recap_orders WHERE id=? AND plan_id IS NULL)", Boolean.class, id));
-    }
+    private record Allocation(String order, int points) { }
 
     private void reserveRecurring(Entry job, int cost) {
         var orders = db.query("""
                 SELECT id,remaining FROM recap_orders WHERE owner=? AND plan_id IS NOT NULL
                   AND charge IS NOT NULL AND refunded=0 AND expires>unixepoch()
                   AND expires<=unixepoch()+2592000 AND remaining>0 ORDER BY expires,id
-                """, (r,i) -> new Object[]{r.getString(1),r.getInt(2)}, job.owner);
-        int left=cost;
-        for (var order:orders) {
-            if (left==0) break;
-            String id=(String)order[0]; int available=(Integer)order[1]; int take=Math.min(left,available);
-            require(db.update("UPDATE recap_orders SET remaining=remaining-? WHERE id=? AND owner=? AND remaining>=?",take,id,job.owner,take));
-            db.update("INSERT INTO recap_job_allocations(job_id,order_id,points) VALUES(?,?,?)",job.id,id,take);
-            left-=take;
+                """, (r,i) -> new Allocation(r.getString(1),r.getInt(2)), job.owner);
+        int left = cost;
+        for (var order : orders) {
+            int take = Math.min(left, order.points());
+            require(db.update("UPDATE recap_orders SET remaining=remaining-? WHERE id=? AND owner=? AND remaining>=?",
+                    take, order.order(), job.owner, take));
+            db.update("INSERT INTO recap_job_allocations(job_id,order_id,points) VALUES(?,?,?)",
+                    job.id, order.order(), take);
+            left -= take;
+            if (left == 0) return;
         }
-        if (left>0) throw new RecapPasses.Exhausted();
+        throw new RecapPasses.Exhausted();
     }
 
-    private void returnAllocations(String jobId, int amount, boolean reverse) {
-        var allocations=db.query("SELECT order_id,points FROM recap_job_allocations WHERE job_id=? ORDER BY order_id",(r,i)->new Object[]{r.getString(1),r.getInt(2)},jobId);
-        if(reverse) java.util.Collections.reverse(allocations);
-        int left=amount;
-        for(var a:allocations) {
-            if(left==0) break;
-            int n=Math.min(left,(Integer)a[1]);
-            db.update("UPDATE recap_orders SET remaining=remaining+? WHERE id=?",n,a[0]);
-            if (n == (Integer)a[1]) db.update("DELETE FROM recap_job_allocations WHERE job_id=? AND order_id=?",jobId,a[0]);
-            else db.update("UPDATE recap_job_allocations SET points=points-? WHERE job_id=? AND order_id=?",n,jobId,a[0]);
-            left-=n;
+    // Undo the latest-expiring holds first, leaving the earliest credits spent.
+    private void returnPaid(Entry job, int amount) {
+        var allocations = db.query("""
+                SELECT a.order_id,a.points FROM recap_job_allocations a JOIN recap_orders o ON o.id=a.order_id
+                WHERE a.job_id=? ORDER BY o.expires DESC,o.id DESC
+                """, (r,i) -> new Allocation(r.getString(1),r.getInt(2)), job.id);
+        if (allocations.isEmpty()) {
+            changePaid(job, amount); // gifts, legacy passes and holds created before migration
+            return;
         }
-        if(left>0) throw new IllegalStateException("Allocation return exceeds held points");
+        int left = amount;
+        for (var allocation : allocations) {
+            int refund = Math.min(left, allocation.points());
+            require(db.update("UPDATE recap_orders SET remaining=remaining+? WHERE id=? AND owner=?",
+                    refund, allocation.order(), job.owner));
+            left -= refund;
+            if (left == 0) return;
+        }
+        throw new IllegalStateException("Allocation return exceeds held points");
     }
 
     private void changePaid(Entry job, int delta) {
@@ -237,9 +245,8 @@ class RecapQuota {
             } else if (FREE.equals(job.order)) {
                 db.update("UPDATE recap_free SET remaining=remaining+1 WHERE owner=?", job.owner);
             } else {
-                if (isRecurring(job) && db.queryForObject("SELECT EXISTS(SELECT 1 FROM recap_job_allocations WHERE job_id=?)",Boolean.class,job.id)) {
-                    returnAllocations(job.id,held.get(),false);
-                } else changePaid(job, held.get());
+                returnPaid(job, held.get());
+                db.update("DELETE FROM recap_job_allocations WHERE job_id=?", job.id);
             }
         });
     }
@@ -278,9 +285,7 @@ class RecapQuota {
                         ON CONFLICT(owner,export_id) DO UPDATE SET expires=excluded.expires,remaining=2
                         """, job.owner, job.export);
             } else if (held > cost) {
-                if(isRecurring(job) && db.queryForObject("SELECT EXISTS(SELECT 1 FROM recap_job_allocations WHERE job_id=?)",Boolean.class,job.id))
-                    returnAllocations(job.id,held-cost,true);
-                else changePaid(job, held - cost);
+                returnPaid(job, held - cost);
             }
             db.update("DELETE FROM recap_job_allocations WHERE job_id=?",job.id);
             require(db.update("""

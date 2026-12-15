@@ -455,6 +455,17 @@ class BotAiFlowTest {
     }
 
     @Test
+    void passCardShowsTotalAndBothExpirations() {
+        serviceAccess();
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        when(passes.active(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("new",2000000000,360,1048575,
+                List.of(new RecapPasses.Bucket(1999000000,40),new RecapPasses.Bucket(2000000000,320)))));
+        callback(OWNER,"ai:pass");
+        verify(messenger).sendSensitive(eq(OWNER),org.mockito.ArgumentMatchers.argThat(t -> t.contains("360") && t.contains("40")
+                && t.contains("320") && t.split("MSK").length == 3),any());
+    }
+
+    @Test
     void serviceCanBeSelectedWithoutForgettingPrivateProfile() {
         serviceAccess();
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);

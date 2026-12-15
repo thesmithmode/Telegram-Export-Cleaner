@@ -1055,6 +1055,16 @@ public class BotAiFlow {
     }
 
     private String profile(long owner, RecapPasses.Pass pass) {
+        if (pass.buckets().size() > 1) {
+            var format = java.time.format.DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm 'MSK'")
+                    .withZone(java.time.ZoneId.of("Europe/Moscow"));
+            var summary = new StringBuilder(label(owner, "paid_total", pass.remaining()));
+            for (var bucket : pass.buckets()) {
+                summary.append("\n").append(label(owner, "paid_bucket", bucket.remaining(),
+                        format.format(Instant.ofEpochSecond(bucket.expires()))));
+            }
+            return summary + "\n" + label(owner, "service_terms");
+        }
         String end = pass.expires() == 0 ? label(owner, "first_use")
                 : java.time.format.DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm 'MSK'")
                 .withZone(java.time.ZoneId.of("Europe/Moscow")).format(Instant.ofEpochSecond(pass.expires()));

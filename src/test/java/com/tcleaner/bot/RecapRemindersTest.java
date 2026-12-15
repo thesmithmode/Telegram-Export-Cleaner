@@ -57,6 +57,21 @@ class RecapRemindersTest {
     }
 
     @Test
+    void oldCreditsGetAnExpiryReminderEvenWithANewerSubscription() {
+        when(passes.recurringEnabled()).thenReturn(true);
+        order(42, 1000);
+        order(43, 500000);
+        db.update("UPDATE recap_orders SET owner=42,plan_id='plus' WHERE owner=43");
+        db.update("UPDATE recap_orders SET remaining=40,plan_id='start',contract_charge='old' WHERE id='id-42'");
+        db.update("""
+                INSERT INTO recap_checkouts(payload,owner,plan_id,price,quota,revision,first_charge,stop_after)
+                VALUES('p',42,'start',100,100,1,'old',1)
+                """);
+        worker(0).sendNext();
+        verify(messenger).trySendWithKeyboardOutcome(eq(42L), contains("40 баллов"), any());
+    }
+
+    @Test
     void renewalReminderIsSentThreeDaysBeforeExpiryWithoutPromisingCancellation() {
         when(passes.recurringEnabled()).thenReturn(true);
         order(42, 259200);
