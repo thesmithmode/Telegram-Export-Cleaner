@@ -16,7 +16,8 @@ class RecapSubscriptions {
     RecapSubscriptions(JdbcTemplate db) { this.db = db; }
 
     java.util.List<Plan> plans() {
-        return db.query("SELECT id,price,quota,revision FROM recap_plans WHERE enabled=1 AND price>0 ORDER BY price,id",
+        return db.query("SELECT id,price,quota,revision FROM recap_plans WHERE enabled=1 AND price>0 "
+                + "AND EXISTS(SELECT 1 FROM recap_sales WHERE id=1 AND paused=0) ORDER BY price,id",
                 (rs,n)->new Plan(rs.getString(1),rs.getInt(2),rs.getInt(3),rs.getInt(4)));
     }
     Plan plan(String id) {

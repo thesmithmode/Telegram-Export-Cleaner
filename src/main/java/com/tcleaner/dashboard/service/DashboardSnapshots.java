@@ -28,7 +28,8 @@ public class DashboardSnapshots {
     private static final String[] TABLES = {
             "recap_sales", "recap_orders", "recap_free_day", "recap_plans", "recap_free", "recap_overrides",
             "recap_usage", "recap_jobs", "recap_bonus", "recap_recurring", "recap_checkouts", "recap_adjustments",
-            "recap_refunds", "recap_grants", "recap_payment_review", "recap_refund_approvals", "recap_job_allocations"
+            "recap_refunds", "recap_grants", "recap_payment_review", "recap_refund_approvals", "recap_job_allocations",
+            "export_premium"
     };
     private final Path source;
     private final Path directory;

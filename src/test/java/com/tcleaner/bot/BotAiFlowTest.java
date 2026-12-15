@@ -4715,7 +4715,7 @@ class BotAiFlowTest {
         assertThat(lastButton("billing:")).isEqualTo("billing:support");
         verify(producer, never()).enqueueShorter(anyLong(), anyLong(), any());
 
-        when(passes.recurringEnabled()).thenReturn(true);
+        when(passes.recurringSalesOpen()).thenReturn(true);
         when(producer.requiresPremium(eq(OWNER), anyString())).thenReturn(false);
         when(producer.enqueueShorter(eq(OWNER), eq(OWNER), any())).thenThrow(new ExportAccess.PremiumRequired());
         callback(OWNER, action);

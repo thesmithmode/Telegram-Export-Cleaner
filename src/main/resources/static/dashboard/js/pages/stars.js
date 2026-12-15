@@ -98,7 +98,7 @@
     }
 
     function hasPremium(owner) {
-        return pageData.rights?.content.some(item => item.source === "premium" && item.owner === Number(owner));
+        return pageData.rights?.content.some(item => item.lifetimePremium && item.owner === Number(owner));
     }
 
     function updatePremiumButton() {
@@ -124,7 +124,7 @@
         }
         if (!lifetime) action(labels.edit, () => openBalance(item));
         if (lifetime) action(labels.revoke, () => premium(item.owner, false));
-        else if (!hasPremium(item.owner)) action(labels.give, () => premium(item.owner, true));
+        else if (!item.lifetimePremium) action(labels.give, () => premium(item.owner, true));
         return row;
     }
 

@@ -124,6 +124,13 @@ class RecapPasses {
                 """, (rs, i) -> rs.getString(1), user).stream().findFirst();
     }
 
+    boolean recurringSalesOpen() {
+        return recurringEnabled() && Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM recap_sales WHERE id=1 AND paused=0)
+                   AND EXISTS(SELECT 1 FROM recap_plans WHERE enabled=1 AND price>0)
+                """, Boolean.class));
+    }
+
     boolean salesOpen() {
         return billingReady && !recurringEnabled() && router != null && vault.enabled() && Boolean.TRUE.equals(db.queryForObject(
                 "SELECT EXISTS(SELECT 1 FROM recap_sales WHERE id=1 AND paused=0)", Boolean.class));
@@ -449,7 +456,8 @@ class RecapPasses {
         return transaction.execute(status -> {
             // Claim the refund before reading the schedule, under the SQLite
             // writer lock. Refund-before-payment creates no time to remove.
-            String source = subscription ? "plan_id IS NOT NULL" : "checkout IS NOT NULL";
+            String source = subscription ? "plan_id IS NOT NULL"
+                    : "plan_id IS NULL AND (checkout IS NOT NULL OR charge IS NOT NULL)";
             if (db.update("""
                     UPDATE recap_orders SET charge=?, refunded=1, expires=COALESCE(expires,unixepoch())
                     WHERE owner=? AND id=? AND price=? AND %s AND refunded=0
@@ -476,7 +484,7 @@ class RecapPasses {
                     FROM recap_orders AS removed
                     WHERE removed.id=? AND removed.expires>unixepoch()
                       AND later.owner=removed.owner AND later.charge IS NOT NULL AND later.refunded=0
-                      AND later.expires>removed.expires
+                      AND later.plan_id IS NULL AND later.expires>removed.expires
                     """, id);
             return true;
         });
