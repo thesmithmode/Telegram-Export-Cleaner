@@ -1,0 +1,79 @@
+"""Offline regression tests for Maven Central and Z.ai rate limits in CI."""
+
+from pathlib import Path
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+OPS = Path(__file__).resolve().parent
+REASON = "Z.ai overload (HTTP 429, code 1305) persisted after retries"
+ABORT = "org.opentest4j.TestAbortedException"
+TRACE = f'<skipped type="{ABORT}"><![CDATA[{ABORT}: {REASON}\n\tat test()]]></skipped>'
+
+
+class CiGuards(unittest.TestCase):
+    def test_only_exact_zai_overload_is_optional_on_dev(self):
+        for ref, provider, skip, allowed in (
+            ("dev", "Zai", TRACE, True),
+            ("dev", "Zai", f'<skipped message="{REASON}"/>', True),
+            ("main", "Zai", TRACE, False),
+            ("dev", "OpenRouter", TRACE, False),
+            ("dev", "Zai", TRACE.replace("1305", "1302"), False),
+            ("dev", "Zai", TRACE.replace("CDATA[", "CDATA[other cause\\n"), False),
+            ("dev", "Zai", "<skipped/>", False),
+        ):
+            with self.subTest(ref=ref, provider=provider, skip=skip), tempfile.TemporaryDirectory() as tmp:
+                suite = f"{provider}LiveSmokeTest"
+                name = f"com.tcleaner.ai.{suite}"
+                reports = Path(tmp, "target", "surefire-reports")
+                reports.mkdir(parents=True)
+                (reports / f"TEST-{name}.xml").write_text(
+                    f'<testsuite name="{name}" tests="1" skipped="1" failures="0" errors="0">'
+                    f'<testcase>{skip}</testcase></testsuite>'
+                )
+                result = subprocess.run(
+                    [sys.executable, OPS / "check-java-tests.py", suite], cwd=tmp,
+                    env={**os.environ, "GITHUB_REF": f"refs/heads/{ref}"}, capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 0 if allowed else 1, result.stderr)
+                self.assertEqual("::warning::" in result.stdout, allowed)
+
+    def test_package_retries_only_transient_central_errors_before_tests(self):
+        for status, started, recover, calls in (
+            ("429", False, True, 2),
+            ("503", False, False, 3),
+            ("403", False, False, 1),
+            ("429", True, False, 1),
+            ("compile", False, False, 1),
+        ):
+            with self.subTest(status=status, started=started), tempfile.TemporaryDirectory() as tmp:
+                if started:
+                    Path(tmp, "target", "surefire-reports").mkdir(parents=True)
+                for command, script in {
+                    "sleep": "exit 0",
+                    "mvn": """
+echo "$@" >>calls
+if [ "$RECOVER" = True ] && [ "$(wc -l <calls)" -gt 1 ]; then exit 0; fi
+if [ "$STATUS" = compile ]; then echo '[ERROR] Compilation failure'; exit 1; fi
+echo "[ERROR] Could not transfer artifact a:b from/to central (url): status code: $STATUS, reason"
+exit 1
+""",
+                }.items():
+                    stub = Path(tmp, command)
+                    stub.write_text("#!/bin/sh\n" + script)
+                    stub.chmod(0o700)
+                result = subprocess.run(
+                    ["bash", OPS / "maven-package.sh", "-DskipTests", "-q"], cwd=tmp,
+                    env={**os.environ, "PATH": tmp + os.pathsep + os.environ["PATH"],
+                         "RECOVER": str(recover), "STATUS": status},
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 0 if recover else 1, result.stderr)
+                self.assertEqual(Path(tmp, "calls").read_text().splitlines(), ["-B package -DskipTests -q"] * calls)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -38,13 +38,18 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
           cache: 'maven'
+          # API jobs run only the test phase and may cache fewer plugins.
+          cache-dependency-path: |
+            pom.xml
+            .mvn/maven.config
+            ops/maven-package.sh
 
       - name: Build and test
         run: |
           # Fresh checkout, Maven cache only. Refuse stale output without
           # fetching maven-clean-plugin separately on every cold runner.
           test ! -e target && test ! -L target || exit 1
-          mvn package
+          bash ops/maven-package.sh
 
       - name: Require Redis integration tests to pass
         run: python3 ops/check-java-tests.py redis
