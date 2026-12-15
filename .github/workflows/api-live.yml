@@ -1,0 +1,47 @@
+name: API live checks
+
+on:
+  workflow_call:
+    secrets:
+      ZAI_API_KEY:
+        required: true
+      OPENROUTER_API_KEY:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  recap:
+    name: ${{ matrix.provider }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - provider: Z.ai
+            suite: ZaiLiveSmokeTest
+            prefix: ZAI
+          - provider: OpenRouter
+            suite: OpenRouterLiveSmokeTest
+            prefix: OPENROUTER
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+          cache: 'maven'
+      - name: Verify the synthetic export through the application adapter
+        env:
+          PROVIDER: ${{ matrix.prefix }}
+          PROVIDER_KEY: ${{ secrets[format('{0}_API_KEY', matrix.prefix)] }}
+          SUITE: ${{ matrix.suite }}
+        run: |
+          export "${PROVIDER}_LIVE_SMOKE=true" "${PROVIDER}_API_KEY=$PROVIDER_KEY"
+          unset PROVIDER_KEY
+          mvn -q -Dtest="$SUITE" -Djacoco.skip=true test
+          python3 ops/check-java-tests.py "$SUITE"

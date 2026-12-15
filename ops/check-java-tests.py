@@ -1,11 +1,15 @@
-"""Fail CI when a required Redis integration suite did not actually run."""
+"""Fail CI when a required Java suite did not actually run."""
 
 from pathlib import Path
+import argparse
+import os
 import sys
 import xml.etree.ElementTree as ET
 
 
-REQUIRED_SUITES = {
+ZAI_OVERLOAD_ABORT = "Z.ai overload (HTTP 429, code 1305) persisted after retries"
+
+REDIS_SUITES = {
     "com.tcleaner.bot.ExportJobProducerRedisIntegrationTest": 9,
     "com.tcleaner.ai.AiValidationAdmissionRedisIntegrationTest": 3,
     "com.tcleaner.api.IdempotencyKeyFilterIntegrationTest": 6,
@@ -13,9 +17,13 @@ REQUIRED_SUITES = {
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("group", choices=("redis", "ZaiLiveSmokeTest", "OpenRouterLiveSmokeTest"))
+    group = parser.parse_args().group
+    suites = REDIS_SUITES if group == "redis" else {f"com.tcleaner.ai.{group}": 1}
     reports = Path("target/surefire-reports")
     failed = False
-    for suite, minimum in REQUIRED_SUITES.items():
+    for suite, minimum in suites.items():
         report = reports / f"TEST-{suite}.xml"
         try:
             root = ET.parse(report).getroot()
@@ -24,6 +32,16 @@ def main() -> int:
             tests, skipped, failures, errors = (
                 int(root.attrib[field]) for field in ("tests", "skipped", "failures", "errors")
             )
+            skipped_tests = root.findall("testcase/skipped")
+            if (
+                group == "ZaiLiveSmokeTest"
+                and os.environ.get("GITHUB_REF") == "refs/heads/dev"
+                and (tests, skipped, failures, errors) == (1, 1, 0, 0)
+                and len(skipped_tests) == 1
+                and skipped_tests[0].get("message") == ZAI_OVERLOAD_ABORT
+            ):
+                print(f"::warning::{suite}: {ZAI_OVERLOAD_ABORT}")
+                continue
             if tests < minimum or skipped or failures or errors:
                 raise ValueError(
                     f"expected at least {minimum} tests and no skips or failures; "

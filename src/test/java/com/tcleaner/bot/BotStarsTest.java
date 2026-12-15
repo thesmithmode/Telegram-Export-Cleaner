@@ -199,4 +199,14 @@ class BotStarsTest {
         assertThat(i18n.msg(language, "bot.ai.pass_queued", "date1")).contains("date1").doesNotContain("{", "bot.ai.");
         assertThat(i18n.msg(language, "bot.ai.pass_title")).hasSizeBetween(1, 32).doesNotContain("bot.ai.");
     }
+
+    @Test
+    void staleRecurringButtonsCannotIssueInvoicesInLegacyMode() {
+        var legacy = new BotStars(client, passes, i18n, users, messenger, gate, new RecapSubscriptions(db));
+        for (String action : java.util.List.of("ai:plans", "ai:plan:start", "ai:sub:resume")) {
+            assertThat(stars.subscription(42, action)).isFalse();
+            assertThat(legacy.subscription(42, action)).isFalse();
+        }
+        org.mockito.Mockito.verifyNoInteractions(client, messenger);
+    }
 }

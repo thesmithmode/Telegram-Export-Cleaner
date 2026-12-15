@@ -106,6 +106,20 @@ deployment_check_dashboard() (
 deployment_check_data_mounts() {
   local base=$1 containers name directory destination source
   containers=$(docker ps -a --format '{{.Names}}') || return 1
+  # Only an actual first install may start with a missing ledger.
+  if grep -Fxq telegram-export-java-bot <<< "$containers"; then
+    local previous_path
+    previous_path=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' telegram-export-java-bot |
+      sed -n 's/^DASHBOARD_DB_PATH=//p') || return 1
+    if [[ "$previous_path" != /data/stats/dashboard.db ]]; then
+      echo "FAIL: migrate the existing dashboard path before deployment" >&2
+      return 1
+    fi
+    export REQUIRE_DASHBOARD_DB=1
+  elif [[ -L "${DEPLOY_ROOT:-.}/.production-current" || -d "$base/dashboard/checkpoints" || -d "$base/dashboard/finance" ]] ||
+       compgen -G "$base/backups/dashboard-*.db.gz" >/dev/null; then
+    export REQUIRE_DASHBOARD_DB=1
+  fi
   while read -r name directory destination; do
     if ! grep -Fxq "$name" <<< "$containers"; then
       continue

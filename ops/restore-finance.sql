@@ -1,0 +1,52 @@
+-- Offline only. Attach the financial snapshot as finance to a disposable
+-- copy of a migrated dashboard database. Run with sqlite3 -bail.
+BEGIN IMMEDIATE;
+DELETE FROM main.recap_adjustments;
+INSERT INTO main.recap_adjustments (charge, payload, owner, order_id, price, quota_delta, remaining_delta, old_plan_id, old_plan_price, old_plan_quota, plan_id, expires, refunded)
+SELECT charge, payload, owner, order_id, price, quota_delta, remaining_delta, old_plan_id, old_plan_price, old_plan_quota, plan_id, expires, refunded FROM finance.recap_adjustments;
+DELETE FROM main.recap_bonus;
+INSERT INTO main.recap_bonus (owner, export_id, expires, remaining)
+SELECT owner, export_id, expires, remaining FROM finance.recap_bonus;
+DELETE FROM main.recap_checkouts;
+INSERT INTO main.recap_checkouts (payload, owner, plan_id, price, quota, revision, created, purpose, pre_checkout, reserved_until, first_charge, order_id, quota_delta, period_seconds, plan_price, stop_after, cancel_retry_at, replaces_charge)
+SELECT payload, owner, plan_id, price, quota, revision, created, purpose, pre_checkout, reserved_until, first_charge, order_id, quota_delta, period_seconds, plan_price, stop_after, cancel_retry_at, replaces_charge FROM finance.recap_checkouts;
+DELETE FROM main.recap_free;
+INSERT INTO main.recap_free (owner, expires, quota, remaining)
+SELECT owner, expires, quota, remaining FROM finance.recap_free;
+DELETE FROM main.recap_free_day;
+INSERT INTO main.recap_free_day (owner, day, used)
+SELECT owner, day, used FROM finance.recap_free_day;
+DELETE FROM main.recap_grants;
+INSERT INTO main.recap_grants (id, owner, expires, quota, remaining, plan_id, revoked)
+SELECT id, owner, expires, quota, remaining, plan_id, revoked FROM finance.recap_grants;
+DELETE FROM main.recap_job_allocations;
+INSERT INTO main.recap_job_allocations (job_id, order_id, points)
+SELECT job_id, order_id, points FROM finance.recap_job_allocations;
+DELETE FROM main.recap_jobs;
+INSERT INTO main.recap_jobs (owner, order_id, cost, id, export_id, created, stage, question, bonus, ceiling, plan_id, bytes, period, screen, tokens, cached, output)
+SELECT owner, order_id, cost, id, export_id, created, stage, question, bonus, ceiling, plan_id, bytes, period, screen, tokens, cached, output FROM finance.recap_jobs;
+DELETE FROM main.recap_orders;
+INSERT INTO main.recap_orders (id, owner, price, quota, max_bytes, created, checkout, reserved_until, charge, expires, remaining, reminder, refunded, admin_ref, paid_day, paid_today, compensations, plan_id, plan_price, plan_quota, contract_charge)
+SELECT id, owner, price, quota, max_bytes, created, checkout, reserved_until, charge, expires, remaining, reminder, refunded, admin_ref, paid_day, paid_today, compensations, plan_id, plan_price, plan_quota, contract_charge FROM finance.recap_orders;
+DELETE FROM main.recap_overrides;
+INSERT INTO main.recap_overrides (owner, plan_id, quota)
+SELECT owner, plan_id, quota FROM finance.recap_overrides;
+DELETE FROM main.recap_payment_review;
+INSERT INTO main.recap_payment_review (charge, owner, payload, price, created, retry_after, attempts)
+SELECT charge, owner, payload, price, created, retry_after, attempts FROM finance.recap_payment_review;
+DELETE FROM main.recap_plans;
+INSERT INTO main.recap_plans (id, price, quota, enabled, revision)
+SELECT id, price, quota, enabled, revision FROM finance.recap_plans;
+DELETE FROM main.recap_recurring;
+INSERT INTO main.recap_recurring (owner, plan_id, charge, expires, cancelled, pending_plan, revision, updated, notice_after)
+SELECT owner, plan_id, charge, expires, cancelled, pending_plan, revision, updated, notice_after FROM finance.recap_recurring;
+DELETE FROM main.recap_refunds;
+INSERT INTO main.recap_refunds (charge, owner, payload, price, created)
+SELECT charge, owner, payload, price, created FROM finance.recap_refunds;
+DELETE FROM main.recap_sales;
+INSERT INTO main.recap_sales (id, paused)
+SELECT id, paused FROM finance.recap_sales;
+DELETE FROM main.recap_usage;
+INSERT INTO main.recap_usage (id, owner, created, kind, plan_id, delta, bytes, tokens, cached, output, actor, reason)
+SELECT id, owner, created, kind, plan_id, delta, bytes, tokens, cached, output, actor, reason FROM finance.recap_usage;
+COMMIT;
