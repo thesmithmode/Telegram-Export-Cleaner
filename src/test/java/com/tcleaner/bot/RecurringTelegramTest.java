@@ -203,6 +203,29 @@ class RecurringTelegramTest {
     }
 
     @Test
+    void invalidOrStalePlanChangesCannotCreateAnInvoiceOrAlterTheContract() {
+        var plus = subscriptions.plan("plus");
+        var start = subscriptions.plan("start");
+        assertThat(subscriptions.scheduleDowngrade(42, null, "start")).isFalse();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> subscriptions.previewUpgrade(42, plus))
+                .isInstanceOf(com.tcleaner.ai.AiVault.Unavailable.class);
+        activate();
+        var original = subscriptions.state(42);
+        db.update("UPDATE recap_plans SET revision=revision+1, quota=quota+1 WHERE id='plus'");
+        var cheaper = new RecapSubscriptions.Plan("plus", 99, 320, 1);
+        for (var invalid : new RecapSubscriptions.Plan[]{null, start, cheaper, plus}) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> subscriptions.upgrade(42, invalid))
+                    .isInstanceOf(com.tcleaner.ai.AiVault.Unavailable.class);
+        }
+        db.update("UPDATE recap_sales SET paused=1");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> subscriptions.upgrade(42, subscriptions.plan("plus")))
+                .isInstanceOf(com.tcleaner.ai.AiVault.Unavailable.class);
+        assertThat(subscriptions.state(42)).isEqualTo(original);
+        assertThat(db.queryForObject("SELECT count(*) FROM recap_checkouts WHERE replaces_charge IS NOT NULL",
+                Integer.class)).isZero();
+    }
+
+    @Test
     void delayedInitialPurchaseCannotLeaveTwoRenewingContracts() throws Exception {
         var start = subscriptions.plan("start");
         String late = subscriptions.checkout(42, start);
