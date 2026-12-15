@@ -140,6 +140,7 @@ class RecapQuotaTest {
                        ('a',1,300,320,1000,unixepoch(),3,'new',unixepoch()+2000,'plus')
                 """);
         var pass = new RecapPasses.Pass("a", 123, 4, 1000);
+        assertThat(quota.legacy(pass)).isFalse();
         var job = enqueue(pass, false);
         assertThatThrownBy(() -> quota.reserve(job, 120000)).isInstanceOf(RecapPasses.Exhausted.class);
         quota.reserve(job, 70000);
