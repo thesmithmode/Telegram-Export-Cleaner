@@ -64,12 +64,25 @@ class RecapRedeployTest {
         var ai = prior.resolve("ai-analysis.sql");
         Files.writeString(ai, Files.readString(ai).split("--changeset tcleaner:ai-recap-effort")[0]);
         migrate(url, prior);
+        // The legacy writer did not enforce foreign keys. Keep its historical event intact.
+        try (var legacy = DriverManager.getConnection("jdbc:sqlite:" + path); var st = legacy.createStatement()) {
+            st.execute("PRAGMA foreign_keys=OFF");
+            st.executeUpdate("""
+                    INSERT INTO export_events(task_id,bot_user_id,chat_ref_id,started_at,status)
+                    VALUES('historic',42,17,'2026-01-01','COMPLETED')
+                    """);
+        }
         db.update("""
                 INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires)
                 VALUES('old',42,50,10,1024,unixepoch(),7,'legacy',unixepoch()+5000)
                 """);
         db.update("INSERT INTO ai_recap_profiles VALUES(42,'openai','rev','gpt-4.1',28000,1024)");
         migrate(url);
+        assertThat(db.queryForList("PRAGMA foreign_key_check")).isEmpty();
+        assertThat(db.queryForObject("""
+                SELECT c.canonical_chat_id FROM export_events e JOIN chats c ON c.id=e.chat_ref_id
+                JOIN bot_users u ON u.bot_user_id=e.bot_user_id WHERE e.task_id='historic'
+                """, String.class)).isEqualTo("missing-chat:17");
         assertThat(db.queryForObject("PRAGMA synchronous", Integer.class)).isEqualTo(2);
         assertThat(db.queryForObject("PRAGMA foreign_keys", Integer.class)).isEqualTo(1);
         assertThat(db.queryForObject("PRAGMA journal_mode", String.class)).isEqualTo("wal");
