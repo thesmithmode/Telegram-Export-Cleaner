@@ -1945,6 +1945,50 @@ class ExportBotTest {
     }
 
     @Test
+    void subscriptionButtonsOpenTheSameScreensAsCommands() {
+        var stars = mock(BotStars.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "stars", stars);
+        bot.consume(createCallbackUpdate(52L, "billing:terms"));
+        bot.consume(createCallbackUpdate(52L, "billing:support"));
+        verify(stars).support(52L, "/terms");
+        verify(stars).support(52L, "/paysupport");
+    }
+
+    @Test
+    void refundRequestAndPrivateReplyUseBotOnlyOnce() {
+        var repository = mock(BotUserRepository.class);
+        when(repository.findById(52L)).thenReturn(Optional.of(BotUser.builder().feedbackBlocked(true).build()));
+        var cache = new ConcurrentMapCacheManager(com.tcleaner.dashboard.config.CacheConfig.FEEDBACK_RATE_LIMIT);
+        var feedback = new FeedbackService(messengerMock, repository, cache, i18n, 999L);
+        var handler = org.springframework.test.util.ReflectionTestUtils.getField(bot, "commandHandler");
+        org.springframework.test.util.ReflectionTestUtils.setField(handler, "feedback", feedback);
+        when(messengerMock.trySendWithKeyboard(eq(999L), anyString(), any())).thenReturn(true);
+        when(messengerMock.askSensitiveReply(anyLong(), anyString())).thenReturn(71);
+        bot.consume(createCallbackUpdate(52L, "billing:reply:51"));
+        verify(messengerMock, never()).askSensitiveReply(anyLong(), anyString());
+        bot.consume(createCallbackUpdate(52L, "billing:refund"));
+        var prompt = new Message();
+        prompt.setMessageId(71);
+        var request = createTextMessageUpdate(52L, "fixture refund");
+        request.getMessage().setReplyToMessage(prompt);
+        bot.consume(request);
+        bot.consume(request);
+        var keyboard = org.mockito.ArgumentCaptor.forClass(
+                org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup.class);
+        verify(messengerMock).trySendWithKeyboard(eq(999L), contains("fixture refund"), keyboard.capture());
+        var action = keyboard.getValue().getKeyboard().getFirst().getFirst().getCallbackData();
+        assertThat(action).isEqualTo("billing:reply:52");
+        bot.consume(createCallbackUpdate(999L, action));
+        var answer = createTextMessageUpdate(999L, "fixture answer");
+        answer.getMessage().setReplyToMessage(prompt);
+        when(messengerMock.sendSensitive(52L, "fixture answer", null)).thenReturn(false, true);
+        bot.consume(answer);
+        bot.consume(answer);
+        bot.consume(answer);
+        verify(messengerMock, org.mockito.Mockito.times(2)).sendSensitive(52L, "fixture answer", null);
+    }
+
+    @Test
     void ordinaryBotUserCanSendFeedbackOnceAndModerationStillApplies() {
         var repository = mock(BotUserRepository.class);
         when(repository.findById(52L)).thenReturn(Optional.of(BotUser.builder().feedbackBlocked(true).build()));

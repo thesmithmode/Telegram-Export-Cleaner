@@ -2,13 +2,14 @@
 
 ## Запуск
 
-Включите `AI_ANALYSIS_ENABLED` для Java и worker. Сохраните существующий `AI_MASTER_KEY` и базу `/data/stats/dashboard.db`. Сервису нужны три отдельных GitHub Actions Secrets.
+Включите `AI_ANALYSIS_ENABLED` для Java и worker. Сохраните существующий `AI_MASTER_KEY` и базу `/data/stats/dashboard.db`. Сервису нужны два отдельных GitHub Actions Secrets.
 
 | Имя | Значение |
 |---|---|
 | `ChatGPT_Telegram_Export_Cleaner_Luna_6` | Ключ проекта OpenAI с доступом к Responses и подсчёту входных токенов. Если секрет пуст, деплой использует прежний `RECAP_OPENAI_API_KEY`. |
-| `RECAP_TERMS_URL` | Публичный HTTPS-адрес условий, возвратов и обработки данных |
-| `RECAP_SUPPORT` | Контакт поддержки в Telegram в формате @username |
+| `RECAP_TERMS_TEXT` | Согласованный текст для /terms одной строкой до 4096 символов. Без него подписки отключены. |
+
+Через /paysupport пользователь отправляет вопрос или заявку на возврат администратору. Ответ приходит от бота. Для возврата Stars требуется отдельное решение.
 
 Workflow передаёт значения в секреты Compose. Java читает их из configtree. Не давайте ключ Python-воркеру, клиентам или панели. Для ротации создайте новый ключ проекта, обновите GitHub Secret и разверните приложение. После пробного пересказа на синтетическом тексте отзовите прежний ключ. Ротация ключа шифрования личных подключений выполняется отдельно. См. [рекомендации OpenAI](https://developers.openai.com/api/docs/guides/production-best-practices#api-keys).
 
