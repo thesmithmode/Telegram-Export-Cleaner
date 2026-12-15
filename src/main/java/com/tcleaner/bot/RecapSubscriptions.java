@@ -100,7 +100,9 @@ class RecapSubscriptions {
                     UPDATE recap_recurring SET cancelled=?,notice_after=0,updated=unixepoch(),
                         pending_plan=CASE WHEN ? THEN pending_plan END
                     WHERE owner=? AND charge=?
-                    """, cancelled, cancelled, owner, charge) == 1;
+                      AND (? OR NOT EXISTS(SELECT 1 FROM recap_checkouts
+                          WHERE first_charge=? AND plan_id<>recap_recurring.plan_id))
+                    """, cancelled, cancelled, owner, charge, cancelled, charge) == 1;
             if (cancelled || current) {
                 db.update("""
                         UPDATE recap_checkouts SET cancel_retry_at=NULL,
@@ -108,7 +110,7 @@ class RecapSubscriptions {
                         WHERE owner=? AND first_charge=?
                         """, cancelled, owner, charge);
             } else {
-                // Telegram resumed the old contract while its replacement was settling.
+                // A full or legacy prorated upgrade settled while Telegram resumed the old renewal.
                 db.update("""
                         UPDATE recap_checkouts SET cancel_retry_at=unixepoch()
                         WHERE owner=? AND first_charge=? AND stop_after IS NOT NULL
