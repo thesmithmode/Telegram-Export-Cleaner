@@ -93,3 +93,14 @@ ALTER TABLE recap_checkouts ADD COLUMN stop_after INTEGER;
 ALTER TABLE recap_checkouts ADD COLUMN cancel_retry_at INTEGER;
 --rollback ALTER TABLE recap_checkouts DROP COLUMN cancel_retry_at;
 --rollback ALTER TABLE recap_checkouts DROP COLUMN stop_after;
+
+--changeset app:recap-job-allocations
+CREATE TABLE recap_job_allocations (
+    job_id TEXT NOT NULL,
+    order_id TEXT NOT NULL,
+    points INTEGER NOT NULL CHECK(points > 0),
+    PRIMARY KEY(job_id, order_id)
+);
+CREATE INDEX recap_job_allocations_order ON recap_job_allocations(order_id);
+--rollback DROP INDEX recap_job_allocations_order;
+--rollback DROP TABLE recap_job_allocations;
