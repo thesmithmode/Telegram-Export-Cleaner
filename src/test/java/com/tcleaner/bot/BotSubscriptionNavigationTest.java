@@ -156,7 +156,7 @@ class BotSubscriptionNavigationTest {
         click("◀️ Назад");
         click("Главное меню");
 
-        assertThat(labels()).containsExactly("Новая выгрузка", "📅 Подписки", "⚙️ Настройки",
+        assertThat(labels()).containsExactly("Новая выгрузка", "📅 Выгрузки по расписанию", "⚙️ Настройки",
                 i18n.msg(BotLanguage.RU, "bot.button.feedback"));
         verify(subscriptions, never()).createReviewed(anyLong(), anyLong(), anyInt(), anyString(), anyBoolean(), any());
         verify(subscriptions, never()).delete(anyLong());
@@ -286,7 +286,7 @@ class BotSubscriptionNavigationTest {
         when(subscriptions.findOwned(OWNER, archived.getId())).thenReturn(Optional.of(archived));
 
         push(BotSubscriptionCommands.OPEN);
-        assertThat(text).isEqualTo("У вас пока нет подписок.");
+        assertThat(text).isEqualTo("У вас пока нет выгрузок по расписанию.");
         push(BotSubscriptionCommands.OPEN);
         click("🟢 8");
         verify(messenger).send(OWNER, "Подписка не найдена.");

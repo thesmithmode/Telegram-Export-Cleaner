@@ -217,13 +217,16 @@ public class StarsAdminController {
                 SELECT owner,'gift',plan_id,expires,remaining,quota,
                        CASE WHEN expires>unixepoch() THEN 'ACTIVE' ELSE 'EXPIRED' END,id
                 FROM recap_grants WHERE revoked=0 AND expires>unixepoch() AND (?=0 OR owner=?)
+                UNION ALL
+                SELECT owner,'premium','premium',0,0,0,'ACTIVE',NULL
+                FROM export_premium WHERE (?=0 OR owner=?)
                 """;
         Long total = db.queryForObject("SELECT COUNT(*) FROM (" + union + ")", Long.class,
-                filter, filter, filter, filter, filter, filter);
+                filter, filter, filter, filter, filter, filter, filter, filter);
         List<Balance> rows = db.query("SELECT * FROM (" + union + ") ORDER BY owner,source,expires LIMIT ? OFFSET ?",
                 (rs, row) -> new Balance(rs.getLong("owner"), rs.getString("source"), rs.getString("plan_id"),
                         rs.getLong("expires"), rs.getInt("remaining"), rs.getInt("quota"), rs.getString("status"),
-                        rs.getString("grant_id")), filter, filter, filter, filter, filter, filter, size,
+                        rs.getString("grant_id")), filter, filter, filter, filter, filter, filter, filter, filter, size,
                 (long) page * size);
         long count = total == null ? 0 : total;
         return new Page<>(rows, page, size, (count + size - 1) / size, count);
@@ -385,6 +388,27 @@ public class StarsAdminController {
                 """, user, planId, request.quota());
         audit(user, "override_set", planId, request.quota() - (previous == null ? 0 : previous), actor(principal), why);
         return changed == 1 ? ResponseEntity.noContent().build() : ResponseEntity.status(HttpStatus.CONFLICT).build();
+    }
+
+    public record PremiumChange(long owner, Boolean enabled) { }
+
+    @PostMapping("/api/stars/premium")
+    @ResponseBody
+    @Transactional
+    public ResponseEntity<Void> premium(@AuthenticationPrincipal DashboardUserDetails principal,
+                                        @RequestBody PremiumChange request) {
+        requireOwner(principal);
+        long user = owner(request.owner());
+        if (user > (1L << 52) - 1 || request.enabled() == null) {
+            throw new IllegalArgumentException("Invalid Telegram ID or premium state");
+        }
+        int changed = request.enabled()
+                ? db.update("INSERT INTO export_premium(owner,actor) VALUES (?,?) ON CONFLICT(owner) DO NOTHING",
+                        user, actor(principal))
+                : db.update("DELETE FROM export_premium WHERE owner=?", user);
+        if (changed != 1) return ResponseEntity.status(HttpStatus.CONFLICT).build();
+        audit(user, request.enabled() ? "premium_grant" : "premium_revoke", "premium", 0, actor(principal), "");
+        return ResponseEntity.noContent().build();
     }
 
     public record Gift(long owner, String planId, int quota, int days, String reason) { }
