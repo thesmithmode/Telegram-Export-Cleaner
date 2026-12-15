@@ -501,7 +501,7 @@ class ExportJobProducerRedisIntegrationTest {
         ObjectProvider<StatsStreamPublisher> provider = mock(ObjectProvider.class);
         ExportJobProducer result = new ExportJobProducer(template,
                 new ObjectMapper().registerModule(new JavaTimeModule()), queueName, provider,
-                    mock(BotUserUpserter.class));
+                    mock(BotUserUpserter.class), mock(ExportAccess.class));
         ReflectionTestUtils.setField(result, "statsStreamKey", statsStreamKey);
         return result;
     }

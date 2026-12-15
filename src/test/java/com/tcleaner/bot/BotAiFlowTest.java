@@ -190,7 +190,8 @@ class BotAiFlowTest {
         callback(OWNER, buy);
         verify(stars).invoice(OWNER);
         callback(OWNER, "ai:pass");
-        assertThat(lastMarkup().getKeyboard()).hasSize(1);
+        assertThat(cardActions(lastMarkup())).containsExactlyInAnyOrder(
+                "billing:terms", "billing:support", ExportBot.CB_SETTINGS_OPEN);
     }
 
     @Test
@@ -265,7 +266,8 @@ class BotAiFlowTest {
         when(passes.active(OWNER)).thenReturn(activePass);
         when(passes.activeLegacy(OWNER)).thenReturn(activePass);
         var active = editPassCard(buy, offer);
-        assertThat(cardActions(active)).containsExactlyInAnyOrder(delivery, export, ExportBot.CB_SETTINGS_OPEN);
+        assertThat(cardActions(active)).containsExactlyInAnyOrder(delivery, export, "billing:terms",
+                "billing:support", ExportBot.CB_SETTINGS_OPEN);
         callback(OWNER, delivery, 10);
         awaitAnalysisWorkers();
         verify(messenger, org.mockito.Mockito.times(2)).sendSensitive(OWNER, "Saved answer", null);
@@ -331,7 +333,8 @@ class BotAiFlowTest {
                 .map(action -> new InlineKeyboardRow(InlineKeyboardButton.builder()
                         .text("untrusted").callbackData(action).build())).toList();
         var paused = editPassCard("ai:buy:stale", InlineKeyboardMarkup.builder().keyboard(rows).build());
-        assertThat(cardActions(paused)).containsExactlyInAnyOrder(export, ExportBot.CB_SETTINGS_OPEN);
+        assertThat(cardActions(paused)).containsExactlyInAnyOrder(export, "billing:terms", "billing:support",
+                ExportBot.CB_SETTINGS_OPEN);
         assertThat(paused.getKeyboard().stream().flatMap(List::stream).map(InlineKeyboardButton::getText))
                 .doesNotContain("untrusted");
     }
@@ -378,7 +381,8 @@ class BotAiFlowTest {
         new ResourceDatabasePopulator(new ClassPathResource("db/changelog/recap-passes.sql"),
                 new ClassPathResource("db/changelog/recap-admin.sql"),
                 new ClassPathResource("db/changelog/recap-quota.sql"),
-                new ClassPathResource("db/changelog/recap-recurring.sql")).execute(jdbc.getDataSource());
+                new ClassPathResource("db/changelog/recap-recurring.sql"),
+                new ClassPathResource("db/changelog/export-premium.sql")).execute(jdbc.getDataSource());
         var quota = new RecapQuota(jdbc, vault);
         org.springframework.test.util.ReflectionTestUtils.setField(flow, "luna", luna);
         org.springframework.test.util.ReflectionTestUtils.setField(flow, "quota", quota);
@@ -1717,6 +1721,34 @@ class BotAiFlowTest {
         assertThat(java.time.Duration.between(java.time.LocalDateTime.parse(bounds.fromDate()),
                 java.time.LocalDateTime.parse(bounds.toDate()))).isEqualTo(java.time.Duration.ofDays(30));
         verify(producer).markQueueMessageRefFinal("failed_ref_fixture", true);
+    }
+
+    @Test
+    void olderShortenedExportRequiresPremiumOnTheSameCard() throws Exception {
+        var sources = mock(com.tcleaner.ai.AiShorterExportService.class);
+        var producer = mock(ExportJobProducer.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "exportSources", sources);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "exportJobs", producer);
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String id = register(EXPORT);
+        when(sources.lookup(OWNER, id)).thenReturn(Optional.of(
+                new com.tcleaner.ai.AiShorterExportService.Metadata(-123L, null, null, null,
+                        null, null, "2020-01-31T12:00:00", null, null, false, null)));
+        when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT)))
+                .thenThrow(new AiProviders.Failure(AiProviders.Error.CONTEXT));
+        when(producer.historyLocked(OWNER)).thenReturn(true);
+        when(producer.requiresPremium(OWNER, "2020-01-30T12:00:00")).thenReturn(true);
+        callback(OWNER, "ai:export:" + id);
+        callback(OWNER, lastButton("ai:summary:"));
+        awaitAnalysisWorkers();
+        String smaller = lastButton("ai:smaller:");
+        callback(OWNER, smaller, 61);
+        var keyboard = org.mockito.ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
+        verify(messenger).tryEditMessageWithOutcome(eq(OWNER), eq(61), anyString(), keyboard.capture());
+        assertThat(keyboard.getValue().getKeyboard().getFirst().getFirst().getText()).startsWith("🔒");
+        callback(OWNER, lastEditedButton(61, smaller + ":24h"), 61);
+        assertThat(lastEditedButton(61, BotKeyboards.NEW_EXPORT)).isEqualTo(BotKeyboards.NEW_EXPORT);
+        verify(producer, never()).enqueueShorter(anyLong(), anyLong(), any());
     }
 
     @Test
@@ -4621,6 +4653,20 @@ class BotAiFlowTest {
                 org.mockito.ArgumentMatchers.contains("does not allow this account"), any());
         assertThat(vault.credentials(OWNER)).isEmpty();
         verify(adapter, never()).probeRecap(any(), any());
+    }
+
+    @Test
+    void openingPlansReusesTheProfileCard() {
+        var users = mock(com.tcleaner.dashboard.service.ingestion.BotUserUpserter.class);
+        when(users.resolveLanguage(OWNER)).thenReturn(com.tcleaner.core.BotLanguage.RU);
+        var passes = mock(RecapPasses.class);
+        when(passes.recurringEnabled()).thenReturn(true);
+        var stars = new BotStars(null, passes, new BotI18n(new BotI18nConfig().botMessageSource()), users,
+                messenger, null, mock(RecapSubscriptions.class));
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "stars", stars);
+        callback(OWNER, "ai:plans", 77);
+        verify(messenger).editMessage(eq(OWNER), eq(77), anyString(), any());
+        verify(messenger, never()).trySendWithKeyboardOutcome(eq(OWNER), anyString(), any());
     }
 
     @Test

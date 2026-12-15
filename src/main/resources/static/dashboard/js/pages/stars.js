@@ -29,6 +29,7 @@
         busy = value;
         root.setAttribute("aria-busy", String(value));
         get("refresh").disabled = value;
+        updatePremiumButton();
         if (lastSummary) get("toggle").disabled = value || !lastSummary.enabled;
         for (const [prefix, key] of [["rights-", "rights"], ["usage-", "usage"], ["", "orders"], ["payments-", "payments"]]) {
             const data = pageData[key];
@@ -86,19 +87,44 @@
         row.append(td);
         return td;
     }
+    function premium(owner, enabled) {
+        if (!validOwner(owner) || Number(owner) >= 2 ** 52) {
+            notice(labels.owner, true);
+            get("owner-filter").focus();
+            return;
+        }
+        ask(enabled ? labels.give : labels.revoke, 'Telegram ID ' + owner + ' · ' + labels.benefit,
+            api + "/premium", { owner: Number(owner), enabled }, "post");
+    }
+
+    function hasPremium(owner) {
+        return pageData.rights?.content.some(item => item.source === "premium" && item.owner === Number(owner));
+    }
+
+    function updatePremiumButton() {
+        get("premium").disabled = busy || Boolean(hasPremium(get("owner-filter").value.trim()));
+    }
+
     function rightRow(item) {
         const row = document.createElement("tr");
+        const lifetime = item.source === "premium";
         cell(row, item.owner);
         cell(row, labels[item.source] || item.source);
-        cell(row, item.planId);
-        cell(row, date(item.expires));
-        cell(row, `${number.format(item.remaining)} / ${number.format(item.quota)}`);
-        const action = document.createElement("button");
-        action.type = "button";
-        action.className = "btn btn--sm";
-        action.textContent = labels.edit;
-        action.addEventListener("click", () => openBalance(item));
-        cell(row, "").append(action);
+        cell(row, lifetime ? "—" : item.planId);
+        cell(row, lifetime ? labels.unlimited : date(item.expires));
+        cell(row, lifetime ? "—" : number.format(item.remaining) + " / " + number.format(item.quota));
+        const actions = cell(row, "");
+        function action(title, onClick) {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = "btn btn--sm";
+            button.textContent = title;
+            button.addEventListener("click", onClick);
+            actions.append(button);
+        }
+        if (!lifetime) action(labels.edit, () => openBalance(item));
+        if (lifetime) action(labels.revoke, () => premium(item.owner, false));
+        else if (!hasPremium(item.owner)) action(labels.give, () => premium(item.owner, true));
         return row;
     }
 
@@ -159,7 +185,9 @@
         const value = get("owner-filter").value.trim();
         if (value && !validOwner(value)) throw new Error("owner");
         const data = await fetchJson(api + "/rights?" + query(value, page));
+        pageData.rights = data;
         renderPage("rights-", data, rightRow, "rights", loadRights);
+        updatePremiumButton();
     }
     async function loadUsage(page = pages.usage) {
         const value = get("history-owner").value.trim();
@@ -249,9 +277,8 @@
         get("operation").value = "add";
         get("amount").value = "1";
         get("action-reason").value = "";
-        get("operation").hidden = false;
-        get("amount").hidden = false;
-        get("action-reason").hidden = false;
+        get("balance-fields").hidden = false;
+        get("amount").disabled = false;
         get("action-reason").required = true;
         get("confirm").textContent = labels.save;
         actionDialog.showModal();
@@ -260,9 +287,8 @@
         activeAction = { path, body, method, confirmOnly: true };
         text(get("question"), title);
         text(get("detail"), details);
-        get("operation").hidden = true;
-        get("amount").hidden = true;
-        get("action-reason").hidden = true;
+        get("balance-fields").hidden = true;
+        get("amount").disabled = true;
         get("action-reason").required = false;
         get("confirm").textContent = title;
         actionDialog.showModal();
@@ -363,8 +389,10 @@
     onReady(() => {
         for (const tab of tabs) get("tab-" + tab).addEventListener("click", () => activateTab(tab));
         get("refresh").addEventListener("click", reloadActive);
+        get("premium").addEventListener("click", () => premium(get("owner-filter").value.trim(), true));
         get("search-rights").addEventListener("click", () => safeLoad(() => loadRights(0)));
         get("search-history").addEventListener("click", () => safeLoad(() => loadUsage(0)));
+        get("owner-filter").addEventListener("input", updatePremiumButton);
         get("owner-filter").addEventListener("change", () => loadOverrides());
         get("override-plan").addEventListener("change", () => loadOverrides());
         get("override-form").addEventListener("submit", event => submitOverride(event));
@@ -372,6 +400,7 @@
         get("cancel").addEventListener("click", () => actionDialog.close());
         get("action-form").addEventListener("submit", submitAction);
         get("gift-open").addEventListener("click", () => {
+            get("gift-owner").value = get("owner-filter").value.trim();
             get("gift-days").value = "30";
             const plan = pageData.plans?.find(item => item.id === get("gift-plan").value);
             if (plan) get("gift-quota").value = plan.quota;

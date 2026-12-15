@@ -85,6 +85,29 @@ class RecurringTelegramTest {
     }
 
     @Test
+    void planSelectionTermsAndSupportReuseTheLockedExportCard() {
+        var sessions = new BotSessionRegistry();
+        var session = sessions.get(42);
+        session.setState(UserSession.State.AWAITING_DATE_CHOICE);
+        session.rememberPanel(99);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "sessions", sessions);
+        assertThat(bot.subscription(42, "ai:plans", 99)).isTrue();
+        assertThat(bot.support(42, "/terms", 99)).isTrue();
+        assertThat(bot.support(42, "/paysupport", 99)).isTrue();
+        var markup = ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
+        verify(messenger, times(3)).editMessage(eq(42L), eq(99), anyString(), markup.capture());
+        for (var keyboard : markup.getAllValues()) {
+            assertThat(keyboard.getKeyboard().getLast().getFirst().getCallbackData())
+                    .isEqualTo(session.bind(ExportBot.CB_BACK_TO_DATE_CHOICE));
+        }
+        org.mockito.Mockito.clearInvocations(messenger);
+        assertThat(bot.subscription(42, "ai:plan:start", 99)).isTrue();
+        verify(messenger).editMessage(eq(42L), eq(99), contains("всей доступной истории"), any());
+        verify(messenger, never()).sendSensitive(anyLong(), anyString(), any());
+        verify(messenger, never()).trySendWithKeyboardOutcome(anyLong(), anyString(), any());
+    }
+
+    @Test
     void allTariffsOpenCheckoutWithInternalTermsAndSupport() {
         assertThat(subscriptions.plans()).hasSize(4);
         for (var plan : subscriptions.plans()) {
@@ -101,7 +124,7 @@ class RecurringTelegramTest {
         var buttons = ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
         verify(messenger).sendSensitive(eq(42L), terms.capture(), buttons.capture());
         assertThat(terms.getValue()).startsWith("📄 Условия подписки\n\n")
-                .contains("30 дней с момента оплаты", "каждого оплаченного периода", "при автопродлении",
+                .contains("всей доступной истории", "30 дней с момента оплаты", "каждого оплаченного периода", "при автопродлении",
                         "как есть", "независим от Telegram", "/paysupport")
                 .doesNotContain("@", "ИИ", "http");
         assertThat(buttons.getValue().getKeyboard().stream().flatMap(java.util.Collection::stream)
@@ -125,6 +148,7 @@ class RecurringTelegramTest {
         var invoice = ArgumentCaptor.forClass(CreateInvoiceLink.class);
         verify(client).execute(invoice.capture());
         var link = invoice.getValue();
+        assertThat(link.getDescription()).contains("всей доступной истории");
         assertThat(link.getSubscriptionPeriod()).isEqualTo(2_592_000);
         assertThat(link.getCurrency()).isEqualTo("XTR");
         assertThat(link.getPrices().getFirst().getAmount()).isEqualTo(100);
@@ -137,8 +161,11 @@ class RecurringTelegramTest {
         assertThat(passes.active(42)).isEmpty();
         int expires = db.queryForObject("SELECT unixepoch()+2591900", Integer.class);
         Update first = payment(payload, "charge-a", true, expires);
+        var access = new ExportAccess(db);
+        assertThat(access.historyLocked(42)).isTrue();
         bot.handle(first);
         bot.handle(first);
+        assertThat(access.historyLocked(42)).isFalse();
         assertThat(passes.active(42).orElseThrow().remaining()).isEqualTo(100);
         db.update("UPDATE recap_orders SET created=unixepoch()-3600,remaining=7");
         passes.purgeExpiredDrafts();

@@ -1,0 +1,39 @@
+package com.tcleaner.bot;
+
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+
+/** Export rights are independent of recap balances, provider availability and renewal settings. */
+@Service
+public class ExportAccess {
+    private final JdbcTemplate db;
+
+    public ExportAccess(JdbcTemplate db) {
+        this.db = db;
+    }
+
+    public boolean historyLocked(long owner) {
+        // Match the active period in RecapPasses, excluding queued legacy orders.
+        return !Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM export_premium WHERE owner=?)
+                    OR EXISTS(SELECT 1 FROM recap_orders WHERE owner=? AND charge IS NOT NULL
+                        AND refunded=0 AND expires>unixepoch() AND expires<=unixepoch()+2592000)
+                """, Boolean.class, owner, owner));
+    }
+
+    static LocalDate firstFreeDate() {
+        // The 30d preset includes today (UTC).
+        return LocalDate.now(ZoneOffset.UTC).minusDays(29);
+    }
+
+    boolean requiresPremium(long owner, String fromDate) {
+        return (fromDate == null || LocalDateTime.parse(fromDate).toLocalDate().isBefore(firstFreeDate()))
+                && historyLocked(owner);
+    }
+
+    static final class PremiumRequired extends RuntimeException { }
+}
