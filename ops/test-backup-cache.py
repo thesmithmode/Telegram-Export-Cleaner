@@ -45,9 +45,9 @@ class BackupCacheTest(unittest.TestCase):
         executable.write_text("#!/bin/bash\nset -eu\n" + script)
         executable.chmod(0o700)
 
-    def backup(self, keep="1", required=False):
+    def backup(self, keep="1", required=False, script=SCRIPT):
         return subprocess.run(
-            ["bash", str(SCRIPT)], cwd=self.root, timeout=20, text=True, capture_output=True,
+            ["bash", str(script)], cwd=self.root, timeout=20, text=True, capture_output=True,
             env=os.environ | {
                 "PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
                 "TELEGRAM_CLEANER_BASE": str(self.base),
@@ -122,6 +122,61 @@ class BackupCacheTest(unittest.TestCase):
         with sqlite3.connect(dashboard) as db:
             db.execute("DELETE FROM DATABASECHANGELOG")
             db.execute("DELETE FROM chats")
+        self.assertNotEqual(self.backup(required=True).returncode, 0)
+        self.assertTrue(archive.exists())
+
+    def test_missing_export_chats_preserve_events_and_cannot_retarget_subscriptions(self):
+        dashboard = self.base / "dashboard/dashboard.db"
+        dashboard.parent.mkdir()
+        schema = SCRIPT.parents[1] / "src/main/resources/db/changelog"
+        with sqlite3.connect(dashboard) as db:
+            db.executescript((schema / "db.changelog-master.sql").read_text())
+            db.executescript((schema / "recap-passes.sql").read_text())
+            db.executescript("""
+                CREATE TABLE DATABASECHANGELOG (ID TEXT, AUTHOR TEXT);
+                INSERT INTO DATABASECHANGELOG VALUES('recover-bot-users','app');
+                INSERT INTO bot_users(bot_user_id,first_seen,last_seen) VALUES(42,'2026-01-01','2026-01-01');
+                INSERT INTO chats VALUES(1,'real','real',NULL,NULL,NULL,'2026-01-01','2026-01-01');
+            """)
+            db.executemany("INSERT INTO export_events(task_id,bot_user_id,chat_ref_id,started_at,status) "
+                           "VALUES(?,42,?,?,'COMPLETED')",
+                           [(str(i), 1 if i == 0 else 10 + i % 2, f"2026-01-{i+1:02}") for i in range(14)])
+            events = db.execute("SELECT * FROM export_events ORDER BY id").fetchall()
+        # Rehearse from the files actually shipped to the host, without a checkout.
+        repo = SCRIPT.parents[1]
+        candidate = self.root / "candidate"
+        workflow = (repo / ".github/workflows/build.yml").read_text()
+        bundle = next(line.strip() for line in workflow.splitlines()
+                      if line.strip().startswith("source: docker-compose.prod.yml,"))
+        for path in bundle.removeprefix("source: ").split(","):
+            if path == ".env":
+                continue
+            (candidate / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(repo / path, candidate / path)
+        result = self.backup(required=True, script=candidate / "ops/backup-cache.sh")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        archive = next(self.backups.glob("dashboard-*.db.gz"))
+        restored = self.root / "restore.db"
+        restored.write_bytes(gzip.decompress(archive.read_bytes()))
+        with sqlite3.connect(restored) as db:
+            self.assertEqual(len(db.execute("PRAGMA foreign_key_check").fetchall()), 13)
+            db.execute("PRAGMA foreign_keys=ON")
+            for _ in range(2):
+                db.executescript((schema / "recover-export-chats.sql").read_text())
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(db.execute("SELECT * FROM export_events ORDER BY id").fetchall(), events)
+            self.assertEqual(db.execute("SELECT id,canonical_chat_id,first_seen,last_seen FROM chats ORDER BY id").fetchall(),
+                             [(1, 'real', '2026-01-01', '2026-01-01'),
+                              (10, 'missing-chat:10', '2026-01-03', '2026-01-13'),
+                              (11, 'missing-chat:11', '2026-01-02', '2026-01-14')])
+        with sqlite3.connect(dashboard) as db:
+            db.execute("INSERT INTO DATABASECHANGELOG VALUES('recover-export-chats','app')")
+        self.assertNotEqual(self.backup(required=True).returncode, 0)
+        with sqlite3.connect(dashboard) as db:
+            db.execute("DELETE FROM DATABASECHANGELOG")
+            db.execute("""INSERT INTO chat_subscriptions(bot_user_id,chat_ref_id,period_hours,desired_time_msk,
+                          since_date,last_confirm_at,created_at,updated_at)
+                          VALUES(42,10,24,'12:00','2026-01-01','2026-01-01','2026-01-01','2026-01-02')""")
         self.assertNotEqual(self.backup(required=True).returncode, 0)
         self.assertTrue(archive.exists())
 
