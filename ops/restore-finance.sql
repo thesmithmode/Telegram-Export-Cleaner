@@ -31,6 +31,9 @@ SELECT id, owner, price, quota, max_bytes, created, checkout, reserved_until, ch
 DELETE FROM main.recap_overrides;
 INSERT INTO main.recap_overrides (owner, plan_id, quota)
 SELECT owner, plan_id, quota FROM finance.recap_overrides;
+DELETE FROM main.recap_refund_approvals;
+INSERT INTO main.recap_refund_approvals (charge, owner, price, payload, kind, actor, approved_at, retry_after, attempts)
+SELECT charge, owner, price, payload, kind, actor, approved_at, retry_after, attempts FROM finance.recap_refund_approvals;
 DELETE FROM main.recap_payment_review;
 INSERT INTO main.recap_payment_review (charge, owner, payload, price, created, retry_after, attempts)
 SELECT charge, owner, payload, price, created, retry_after, attempts FROM finance.recap_payment_review;

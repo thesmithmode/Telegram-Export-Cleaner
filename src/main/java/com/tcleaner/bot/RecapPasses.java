@@ -221,9 +221,9 @@ class RecapPasses {
                 """,query,payload,user,amount,query)==1;
     }
 
-    enum Settlement { APPLIED, REFUND_PENDING, REVIEW, IGNORED }
+    enum Settlement { APPLIED, REVIEW, IGNORED }
 
-    // Commit the renewal cutoff and the refund queue entry together, before notifying Telegram.
+    // Commit the renewal cutoff and the payment review entry together, before notifying Telegram.
     Settlement settle(long owner, String payload, String currency, int amount, String charge,
                       Integer expiration, boolean recurring, boolean first) {
         var transaction = new org.springframework.transaction.support.TransactionTemplate(
@@ -233,9 +233,8 @@ class RecapPasses {
                     ? recordSubscription(owner, payload, currency, amount, charge, expiration, true, first)
                     : recordUpgrade(owner, payload, currency, amount, charge);
             if (applied) return Settlement.APPLIED;
-            return recordUnappliedSubscription(owner, payload, currency, amount, charge, recurring, expiration)
-                    .map(refund -> refund ? Settlement.REFUND_PENDING : Settlement.REVIEW)
-                    .orElse(Settlement.IGNORED);
+            return recordUnappliedSubscription(owner, payload, currency, amount, charge)
+                    ? Settlement.REVIEW : Settlement.IGNORED;
         });
     }
 
@@ -250,10 +249,11 @@ class RecapPasses {
                     WHERE payload=? AND owner=? AND price=? AND purpose='subscription' AND pre_checkout IS NOT NULL
                       AND (stop_after IS NULL OR ?<=stop_after)
                       AND NOT EXISTS (SELECT 1 FROM recap_refunds WHERE charge=?)
+                      AND NOT EXISTS (SELECT 1 FROM recap_refund_approvals WHERE charge=?)
                       AND NOT EXISTS (SELECT 1 FROM recap_orders WHERE charge=?)
                       AND NOT EXISTS (SELECT 1 FROM recap_adjustments WHERE charge=?)
                     """, (rs,n) -> new Contract(rs.getString(1),rs.getInt(2),rs.getInt(3),rs.getString(4),rs.getString(5)),
-                    payload,user,amount,expiration,charge,charge,charge).stream().findFirst().orElse(null);
+                    payload,user,amount,expiration,charge,charge,charge,charge).stream().findFirst().orElse(null);
             if (contract == null || firstRecurring != (contract.firstCharge() == null)) return false;
             if (firstRecurring) {
                 if (db.update("""
@@ -324,11 +324,12 @@ class RecapPasses {
                       AND c.pre_checkout IS NOT NULL AND c.first_charge IS NULL
                       AND o.refunded=0 AND o.expires>unixepoch() AND o.plan_quota=c.quota-c.quota_delta
                       AND NOT EXISTS (SELECT 1 FROM recap_refunds WHERE charge=?)
+                      AND NOT EXISTS (SELECT 1 FROM recap_refund_approvals WHERE charge=?)
                       AND NOT EXISTS (SELECT 1 FROM recap_orders WHERE charge=?)
                       AND NOT EXISTS (SELECT 1 FROM recap_adjustments WHERE charge=?)
                     """, (rs,n) -> new Change(rs.getString(1),rs.getString(2),rs.getInt(3),rs.getInt(4),
                             rs.getInt(5),rs.getString(6),rs.getInt(7),rs.getInt(8),rs.getLong(9)),
-                    payload,user,amount,charge,charge,charge).stream().findFirst().orElse(null);
+                    payload,user,amount,charge,charge,charge,charge).stream().findFirst().orElse(null);
             if (change == null) return false;
             if (db.update("UPDATE recap_checkouts SET first_charge=?,reserved_until=NULL WHERE payload=? AND first_charge IS NULL",
                     charge,payload)!=1) return false;
@@ -361,40 +362,35 @@ class RecapPasses {
         });
     }
 
-    record UnappliedPayment(long owner, String charge, String payload, int price) {}
+    record ApprovedRefund(long owner, String charge, String payload, int price, boolean legacy) {}
 
-    Optional<Boolean> recordUnappliedSubscription(long owner, String payload, String currency, int price,
-                                                   String charge, boolean recurring, Integer expiration) {
-        if (!"XTR".equals(currency) || charge == null || charge.isBlank()) return Optional.empty();
-        return db.query("""
-                INSERT INTO recap_payment_review(charge,owner,payload,price,retry_after)
-                SELECT ?,c.owner,c.payload,c.price,
-                    CASE WHEN (NOT ? AND c.purpose='upgrade' AND o.expires<=unixepoch())
-                              OR (? AND c.purpose='subscription' AND ?>c.stop_after)
-                         THEN unixepoch() END
-                FROM recap_checkouts c LEFT JOIN recap_orders o ON o.id=c.order_id AND o.owner=c.owner
+    private boolean recordUnappliedSubscription(long owner, String payload, String currency, int price, String charge) {
+        if (!"XTR".equals(currency) || charge == null || charge.isBlank()) return false;
+        return db.update("""
+                INSERT INTO recap_payment_review(charge,owner,payload,price)
+                SELECT ?,c.owner,c.payload,c.price FROM recap_checkouts c
                 WHERE c.payload=? AND c.owner=? AND c.price=? AND c.pre_checkout IS NOT NULL
                   AND NOT EXISTS (SELECT 1 FROM recap_orders WHERE charge=?)
                   AND NOT EXISTS (SELECT 1 FROM recap_adjustments WHERE charge=?)
                   AND NOT EXISTS (SELECT 1 FROM recap_refunds WHERE charge=?)
                 ON CONFLICT(charge) DO NOTHING
-                RETURNING retry_after IS NOT NULL
-                """, (rs, row) -> rs.getBoolean(1), charge, recurring, recurring, expiration, payload, owner, price,
-                charge, charge, charge).stream().findFirst();
+                """, charge, payload, owner, price, charge, charge, charge) == 1;
     }
 
-    List<UnappliedPayment> claimPaymentRefunds() {
+    List<ApprovedRefund> claimPaymentRefunds() {
         return db.query("""
-                UPDATE recap_payment_review
+                UPDATE recap_refund_approvals
                 SET retry_after=unixepoch()+CASE WHEN attempts<7 THEN 900 ELSE 86400 END,
                     attempts=MIN(attempts+1, 8)
                 WHERE charge IN (
-                    SELECT p.charge FROM recap_payment_review p WHERE p.retry_after<=unixepoch()
-                    AND NOT EXISTS (SELECT 1 FROM recap_refunds r WHERE r.charge=p.charge)
-                    ORDER BY p.retry_after,p.charge LIMIT 5
+                    SELECT q.charge FROM recap_refund_approvals q JOIN recap_refundable p
+                      ON p.charge=q.charge AND p.owner=q.owner AND p.price=q.price AND p.kind=q.kind
+                    WHERE q.retry_after<=unixepoch()
+                    ORDER BY q.retry_after,q.charge LIMIT 5
                 )
-                RETURNING owner,charge,payload,price
-                """, (rs, row) -> new UnappliedPayment(rs.getLong(1),rs.getString(2),rs.getString(3),rs.getInt(4)));
+                RETURNING owner,charge,payload,price,kind
+                """, (rs, row) -> new ApprovedRefund(rs.getLong(1),rs.getString(2),rs.getString(3),
+                        rs.getInt(4),"legacy".equals(rs.getString(5))));
     }
 
     boolean refundSubscription(long user,String payload,String currency,int amount,String charge) {

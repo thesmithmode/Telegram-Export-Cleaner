@@ -367,9 +367,8 @@ class BotStars {
                     payment.getSubscriptionExpirationDate(), Boolean.TRUE.equals(payment.getIsRecurring()),
                     Boolean.TRUE.equals(payment.getIsFirstRecurring()));
             changed = result == RecapPasses.Settlement.APPLIED;
-            if (result == RecapPasses.Settlement.REFUND_PENDING || result == RecapPasses.Settlement.REVIEW) {
-                messenger.sendSensitive(user, text(user, result == RecapPasses.Settlement.REFUND_PENDING
-                        ? "sub_payment_refund_pending" : "sub_payment_review", "/paysupport"), null);
+            if (result == RecapPasses.Settlement.REVIEW) {
+                messenger.sendSensitive(user, text(user, "sub_payment_review", "/paysupport"), null);
             }
         } else {
             changed = payment != null
@@ -405,13 +404,16 @@ class BotStars {
     }
 
     @Scheduled(fixedDelay = 30_000)
-    void refundUnappliedPayments() {
+    void refundApprovedPayments() {
         for (var payment : passes.claimPaymentRefunds()) {
             try {
                 boolean refunded = Boolean.TRUE.equals(client.execute(RefundStarPayment.builder()
                         .userId(payment.owner()).telegramPaymentChargeId(payment.charge()).build()));
-                if (refunded && passes.refundSubscription(payment.owner(), payment.payload(), "XTR",
-                        payment.price(), payment.charge())) {
+                if (!refunded) continue;
+                boolean changed = payment.legacy()
+                        ? passes.record(payment.owner(), payment.payload(), "XTR", payment.price(), payment.charge(), true)
+                        : passes.refundSubscription(payment.owner(), payment.payload(), "XTR", payment.price(), payment.charge());
+                if (changed) {
                     messenger.sendSensitive(payment.owner(), text(payment.owner(), "pass_refund"), null);
                 }
             } catch (TelegramApiException failure) {

@@ -307,7 +307,8 @@ class RecurringTelegramTest {
         bot.handle(payment(late, "late", true, end-901));
         assertThat(subscriptions.state(42).charge()).isEqualTo("paid");
         assertThat(passes.active(42).orElseThrow().remaining()).isEqualTo(100);
-        assertThat(passes.claimPaymentRefunds()).extracting(RecapPasses.UnappliedPayment::charge)
+        approveRefund("late");
+        assertThat(passes.claimPaymentRefunds()).extracting(RecapPasses.ApprovedRefund::charge)
                 .containsExactly("late");
         assertThat(subscriptions.claimRenewalCancellations()).extracting(RecapSubscriptions.RenewalCancellation::charge)
                 .containsExactly("late");
@@ -328,9 +329,32 @@ class RecurringTelegramTest {
         bot.handle(receipt);
         assertThat(subscriptions.state(42).charge()).isEqualTo("paid");
         assertThat(passes.active(42).orElseThrow().remaining()).isEqualTo(1200);
-        assertThat(passes.claimPaymentRefunds()).extracting(RecapPasses.UnappliedPayment::charge).containsExactly("late");
+        approveRefund("late");
+        assertThat(passes.claimPaymentRefunds()).extracting(RecapPasses.ApprovedRefund::charge).containsExactly("late");
         assertThat(subscriptions.claimRenewalCancellations()).extracting(RecapSubscriptions.RenewalCancellation::charge)
                 .containsExactlyInAnyOrder("initial","late");
+    }
+
+    private void approveRefund(String charge) {
+        assertThat(passes.claimPaymentRefunds()).isEmpty();
+        assertThat(db.update("""
+                INSERT INTO recap_refund_approvals(charge,owner,price,payload,kind,actor)
+                SELECT charge,owner,price,payload,kind,'owner' FROM recap_refundable WHERE charge=?
+                """, charge)).isOne();
+    }
+
+    @Test
+    void paidSubscriptionRequiresApprovalAndOnlyRefundsOnce() throws Exception {
+        activate();
+        bot.refundApprovedPayments();
+        verify(client, never()).execute(any(RefundStarPayment.class));
+        approveRefund("initial");
+        doReturn(true).when(client).execute(any(RefundStarPayment.class));
+        bot.refundApprovedPayments();
+        db.update("UPDATE recap_refund_approvals SET retry_after=0");
+        bot.refundApprovedPayments();
+        verify(client).execute(RefundStarPayment.builder().userId(42L).telegramPaymentChargeId("initial").build());
+        assertThat(passes.active(42)).isEmpty();
     }
 
     @Test
@@ -347,11 +371,12 @@ class RecurringTelegramTest {
         assertThat(bot.handle(renewal)).isTrue();
         assertThat(subscriptions.state(42).plan()).isEqualTo("plus");
         assertThat(subscriptions.state(42).expires()).isEqualTo(end+1296000);
-        assertThat(db.queryForObject("SELECT count(*) FROM recap_payment_review WHERE charge='crossed-renewal' AND retry_after IS NOT NULL",
+        assertThat(db.queryForObject("SELECT count(*) FROM recap_payment_review WHERE charge='crossed-renewal' AND retry_after IS NULL",
                 Integer.class)).isOne();
 
         doReturn(true).when(client).execute(any(RefundStarPayment.class));
-        bot.refundUnappliedPayments();
+        approveRefund("crossed-renewal");
+        bot.refundApprovedPayments();
         verify(client).execute(RefundStarPayment.builder().userId(42L).telegramPaymentChargeId("crossed-renewal").build());
         assertThat(db.queryForObject("SELECT count(*) FROM recap_refunds WHERE charge='crossed-renewal'", Integer.class)).isOne();
         assertThat(subscriptions.state(42).plan()).isEqualTo("plus");
@@ -391,13 +416,14 @@ class RecurringTelegramTest {
             return true;
         }).when(client).execute(any(RefundStarPayment.class));
 
-        bot.refundUnappliedPayments();
-        bot.refundUnappliedPayments();
+        approveRefund("crossed-renewal");
+        bot.refundApprovedPayments();
+        bot.refundApprovedPayments();
         verify(client).execute(any(RefundStarPayment.class));
         verifyNoInteractions(messenger);
-        db.update("UPDATE recap_payment_review SET retry_after=0 WHERE charge='crossed-renewal'");
-        bot.refundUnappliedPayments();
-        bot.refundUnappliedPayments();
+        db.update("UPDATE recap_refund_approvals SET retry_after=0 WHERE charge='crossed-renewal'");
+        bot.refundApprovedPayments();
+        bot.refundApprovedPayments();
         verify(client, times(2)).execute(any(RefundStarPayment.class));
         verify(messenger).sendSensitive(eq(42L), anyString(), isNull());
         assertThat(subscriptions.state(42).charge()).isEqualTo("replacement");
@@ -420,19 +446,20 @@ class RecurringTelegramTest {
         assertThat(bot.handle(receipt)).isTrue();
         assertThat(bot.handle(receipt)).isTrue();
 
-        verify(messenger).sendSensitive(eq(42L), contains("возврат"), isNull());
+        verify(messenger).sendSensitive(eq(42L), contains("проверяем"), isNull());
         assertThat(db.queryForObject("SELECT COUNT(*) FROM recap_payment_review WHERE charge='late-upgrade'",
                 Integer.class)).isOne();
         assertThat(db.queryForObject("SELECT plan_id FROM recap_orders WHERE owner=42", String.class))
                 .isEqualTo("start");
 
         doThrow(new TelegramApiException("offline")).doReturn(true).when(client).execute(any(RefundStarPayment.class));
-        bot.refundUnappliedPayments();
-        bot.refundUnappliedPayments();
+        approveRefund("late-upgrade");
+        bot.refundApprovedPayments();
+        bot.refundApprovedPayments();
         verify(client, times(1)).execute(any(RefundStarPayment.class));
-        db.update("UPDATE recap_payment_review SET retry_after=0, attempts=8");
-        bot.refundUnappliedPayments();
-        bot.refundUnappliedPayments();
+        db.update("UPDATE recap_refund_approvals SET retry_after=0, attempts=8");
+        bot.refundApprovedPayments();
+        bot.refundApprovedPayments();
         var refunds = ArgumentCaptor.forClass(RefundStarPayment.class);
         verify(client, times(2)).execute(refunds.capture());
         assertThat(refunds.getValue().getTelegramPaymentChargeId()).isEqualTo("late-upgrade");

@@ -34,6 +34,10 @@ global.window = {Dashboard: {
     async fetchJson(url) {
         calls.push(url);
         if (url.startsWith("/dashboard/api/stars?")) return {summary, orders: {content: [], number: 0, size: 20, totalPages: 0, totalElements: 0}};
+        if (url.includes("/payment-review?")) return {content: url.includes("owner=42") ?
+            [{owner: "42", price: 100, charge: "receipt", created: 1, kind: "subscription",
+                retryAfter: posts.some(([path]) => path.endsWith("/refund")) ? 0 : null}] : [],
+            number: 0, size: 20, totalPages: 1, totalElements: 1};
         if (url.startsWith("/dashboard/api/stars/rights")) return {content: [balance], number: 0, size: 20, totalPages: 2, totalElements: 21};
         if (url.startsWith("/dashboard/api/stars/usage")) return {content: [{id: 1, owner: 42, created: 1, kind: "admin_add", planId: "plus", delta: 2, bytes: 0, tokens: 0, cached: 0, output: 0, actor: "admin", reason: "grant"}], number: 0, size: 20, totalPages: 1, totalElements: 1};
         if (url === "/dashboard/api/stars/plans") return plans;
@@ -101,4 +105,15 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
     await byId("stars-rights-body").all("button")[0].click();
     await byId("stars-action-form").listeners.submit({preventDefault() {}});
     assert.deepEqual(posts[3], ["/dashboard/api/stars/premium", {owner: 42, enabled: false}]);
+    byId("stars-payment-owner").value = "42";
+    await byId("stars-search-payments").click();
+    const payments = byId("stars-payments-body");
+    payments.all("button")[0].click();
+    assert.match(byId("stars-detail").textContent, /42.*100.*receipt/);
+    byId("stars-cancel").click();
+    assert.equal(posts.length, 4);
+    payments.all("button")[0].click();
+    await byId("stars-action-form").listeners.submit({preventDefault() {}});
+    assert.deepEqual(posts[4], ["/dashboard/api/stars/refund", {owner: "42", charge: "receipt", price: 100}]);
+    assert.equal(payments.all("button").length, 0);
 })().catch(error => { console.error(error); process.exitCode = 1; });
