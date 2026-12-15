@@ -4679,4 +4679,118 @@ class BotAiFlowTest {
             verify(stars).subscription(OWNER, action);
         }
     }
+
+    @Test
+    void shorterExportRechecksEntitlementAndOffersAvailablePurchaseOrSupport() throws Exception {
+        var sources = mock(com.tcleaner.ai.AiShorterExportService.class);
+        var producer = mock(ExportJobProducer.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "exportSources", sources);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "exportJobs", producer);
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String id = register(EXPORT);
+        var source = new com.tcleaner.ai.AiShorterExportService.Metadata("@fixture_channel", 7, 0, 0, null,
+                "2020-01-01", "2020-01-31", null, null, true, null);
+        when(sources.lookup(OWNER, id)).thenReturn(Optional.of(source));
+        when(adapter.generateRecap(any(), eq(MODEL), eq("Fixture question"), eq(EXPORT)))
+                .thenThrow(new AiProviders.Failure(AiProviders.Error.CONTEXT));
+        callback(OWNER, "ai:export:" + id);
+        callback(OWNER, lastButton("ai:custom:"));
+        assertThat(flow.message(message(OWNER, "Fixture question"))).isTrue();
+        awaitAnalysisWorkers();
+        String smaller = lastButton("ai:smaller:");
+        when(producer.historyLocked(OWNER)).thenReturn(true);
+        callback(OWNER, smaller);
+        String action = smaller + ":7d";
+        assertThat(lastButton(action)).isEqualTo(action);
+        when(producer.requiresPremium(eq(OWNER), anyString())).thenReturn(true);
+        callback(OWNER, action);
+        assertThat(lastButton("billing:")).isEqualTo("billing:support");
+
+        var passes = paidAccess();
+        callback(OWNER, action);
+        assertThat(lastButton("ai:pass")).isEqualTo("ai:pass");
+        when(passes.salesOpen()).thenReturn(false);
+        org.mockito.Mockito.clearInvocations(messenger);
+        callback(OWNER, action);
+        assertThat(lastButton("billing:")).isEqualTo("billing:support");
+        verify(producer, never()).enqueueShorter(anyLong(), anyLong(), any());
+
+        when(passes.recurringEnabled()).thenReturn(true);
+        when(producer.requiresPremium(eq(OWNER), anyString())).thenReturn(false);
+        when(producer.enqueueShorter(eq(OWNER), eq(OWNER), any())).thenThrow(new ExportAccess.PremiumRequired());
+        callback(OWNER, action);
+        assertThat(lastButton("ai:plans")).isEqualTo("ai:plans");
+    }
+
+    private RecapQuota queuedServiceRequest() {
+        var quota = serviceAccess();
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:summary:"));
+        assertThat(quota.pending()).hasSize(1);
+        return quota;
+    }
+
+    @Test
+    void queueSkipsDisabledServiceShutdownAndCancelledSnapshot() {
+        flow.pumpRecaps();
+        var quota = org.mockito.Mockito.spy(queuedServiceRequest());
+        var snapshot = quota.pending();
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "quota", quota);
+        org.mockito.Mockito.doReturn(snapshot).when(quota).pending();
+        assertThat(quota.cancel(OWNER, snapshot.getFirst().id())).isTrue();
+        flow.pumpRecaps();
+        verify(quota).exists(snapshot.getFirst());
+        flow.shutdown();
+        flow.pumpRecaps();
+        verify(quota, org.mockito.Mockito.times(2)).pending();
+        assertThat(quota.queued(OWNER)).isFalse();
+    }
+
+    @Test
+    void queueCancelsMissingRecoveryWithoutCharging() {
+        var quota = queuedServiceRequest();
+        jdbc.update("DELETE FROM ai_recap_recovery WHERE owner=?", OWNER);
+        flow.pumpRecaps();
+        assertThat(quota.pending()).isEmpty();
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(10);
+    }
+
+    @Test
+    void queueRechecksSubscriptionAndHandlesConcurrentCancellation() {
+        var quota = org.mockito.Mockito.spy(queuedServiceRequest());
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "quota", quota);
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        when(passes.active(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("replacement", 2000000000, 3, 1024)));
+        String id = quota.pending().getFirst().id();
+        org.mockito.Mockito.doAnswer(call -> {
+            jdbc.update("DELETE FROM recap_jobs WHERE id=?", id);
+            return call.callRealMethod();
+        }).when(quota).cancel(OWNER, id);
+        flow.pumpRecaps();
+        verify(quota).cancel(OWNER, id);
+        assertThat(quota.queued(OWNER)).isFalse();
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(10);
+    }
+
+    @Test
+    void pacedProviderFailureReleasesPointsAndReportsBackoff() throws Exception {
+        var quota = queuedServiceRequest();
+        var pacing = mock(RecapPacing.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "pacing", pacing);
+        when(pacing.admit(anyLong())).thenReturn(false, true);
+        var luna = (com.tcleaner.ai.OpenAiRecapService)
+                org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
+        org.mockito.Mockito.doAnswer(call -> {
+            call.getArgument(2, java.util.function.IntConsumer.class).accept(40000);
+            throw new AiProviders.Failure(AiProviders.Error.TIMEOUT);
+        }).when(luna).generateService(anyString(), anyString(), any());
+        flow.pumpRecaps();
+        assertThat(quota.queued(OWNER)).isTrue();
+        verify(luna, never()).generateService(anyString(), anyString(), any());
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        verify(pacing).failed(anyLong(), eq(AiProviders.Error.TIMEOUT));
+        assertThat(quota.pending()).isEmpty();
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(10);
+    }
 }
