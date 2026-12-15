@@ -106,10 +106,33 @@ backup_db() (
 
     # A newly initialized, unrelated SQLite file can also pass integrity_check.
     if [[ "$name" == dashboard && ${REQUIRE_DASHBOARD_DB:-0} == 1 ]]; then
-        if ! sqlite3 -readonly "$tmp" 'SELECT charge, remaining FROM recap_orders LIMIT 0;' ||
-           [[ $(sqlite3 -readonly "$tmp" 'PRAGMA foreign_key_check;' || echo failed) != "" ]]; then
-            echo "ERROR: dashboard ledger missing or inconsistent" >&2
+        if ! sqlite3 -readonly "$tmp" 'SELECT charge, remaining FROM recap_orders LIMIT 0;'; then
+            echo "ERROR: dashboard ledger missing" >&2
             return 1
+        fi
+        local violations applied migration remaining
+        violations=$(sqlite3 -readonly "$tmp" 'SELECT count(*) FROM pragma_foreign_key_check;') || return 1
+        if [[ "$violations" != 0 ]]; then
+            echo "Dashboard foreign key violations: $violations (table, parent, count)" >&2
+            sqlite3 -readonly "$tmp" 'SELECT [table],parent,count(*) FROM pragma_foreign_key_check GROUP BY 1,2;' >&2 || return 1
+            applied=$(sqlite3 -readonly "$tmp" "SELECT count(*) FROM DATABASECHANGELOG WHERE ID='recover-bot-users' AND AUTHOR='app';") || return 1
+            migration="$(dirname "$0")/../src/main/resources/db/changelog/recover-bot-users.sql"
+            if [[ "$applied" != 0 || ! -s "$migration" ]]; then
+                echo "ERROR: dashboard references broken without a pending recovery migration" >&2
+                return 1
+            fi
+            # Rehearse the exact pending Liquibase SQL on the snapshot only.
+            # Roll back before compression to retain the pre-upgrade state.
+            remaining=$({
+                echo 'PRAGMA foreign_keys=ON; BEGIN;'
+                cat "$migration" || exit 1
+                echo 'SELECT count(*) FROM pragma_foreign_key_check; ROLLBACK;'
+            } | sqlite3 -bail "$tmp") || return 1
+            if [[ "$remaining" != 0 ]]; then
+                echo "ERROR: dashboard migration leaves $remaining foreign key violations" >&2
+                return 1
+            fi
+            echo "Dashboard recovery verified on snapshot; Liquibase will restore missing bot_users"
         fi
     fi
 
