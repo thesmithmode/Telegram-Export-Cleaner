@@ -104,3 +104,9 @@ CREATE TABLE recap_job_allocations (
 CREATE INDEX recap_job_allocations_order ON recap_job_allocations(order_id);
 --rollback DROP INDEX recap_job_allocations_order;
 --rollback DROP TABLE recap_job_allocations;
+
+--changeset app:recap-full-upgrades
+ALTER TABLE recap_checkouts ADD COLUMN replaces_charge TEXT;
+ALTER TABLE recap_orders ADD COLUMN contract_charge TEXT;
+--rollback ALTER TABLE recap_orders DROP COLUMN contract_charge;
+--rollback ALTER TABLE recap_checkouts DROP COLUMN replaces_charge;

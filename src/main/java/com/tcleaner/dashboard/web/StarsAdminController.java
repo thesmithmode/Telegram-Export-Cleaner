@@ -120,7 +120,7 @@ public class StarsAdminController {
                          + (SELECT COALESCE(SUM(price),0) FROM recap_adjustments WHERE refunded=1)
                          + (SELECT COALESCE(SUM(price),0) FROM recap_refunds) AS returned,
                        (SELECT COUNT(*) FROM recap_orders WHERE charge IS NOT NULL) AS subscriptions,
-                       (SELECT COUNT(*) FROM recap_orders WHERE charge IS NOT NULL AND refunded=0
+                       (SELECT COUNT(DISTINCT owner) FROM recap_orders WHERE charge IS NOT NULL AND refunded=0
                          AND expires>unixepoch() AND expires<=unixepoch()+2592000) AS active,
                        (SELECT COUNT(*) FROM recap_orders WHERE charge IS NOT NULL AND refunded=1)
                          + (SELECT COUNT(*) FROM recap_adjustments WHERE refunded=1)
@@ -173,7 +173,9 @@ public class StarsAdminController {
                 WHERE charge IS NOT NULL AND refunded=0 AND expires>unixepoch()
                 """, Long.class);
         Long holds = db.queryForObject("""
-                SELECT COALESCE(SUM(j.cost),0) FROM recap_jobs j JOIN recap_orders o ON o.id=j.order_id
+                SELECT COALESCE(SUM(COALESCE(a.points,j.cost)),0) FROM recap_jobs j
+                LEFT JOIN recap_job_allocations a ON a.job_id=j.id
+                JOIN recap_orders o ON o.id=COALESCE(a.order_id,j.order_id)
                 WHERE o.charge IS NOT NULL AND o.refunded=0 AND o.expires>unixepoch()
                 """, Long.class);
         return Math.max(0, balances == null ? 0 : balances) + Math.max(0, holds == null ? 0 : holds);

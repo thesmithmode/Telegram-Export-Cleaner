@@ -37,12 +37,12 @@ class RecapReminders {
     private static final String DUE = """
             owner>0 AND charge IS NOT NULL AND refunded=0 AND reminder<>1
             AND expires>? AND expires<=? AND reminder<=?
-            AND NOT EXISTS (
+            AND ((plan_id IS NOT NULL AND remaining>0) OR NOT EXISTS (
                 SELECT 1 FROM recap_orders other
                 WHERE other.owner=recap_orders.owner AND other.refunded=0 AND other.charge IS NOT NULL
                   AND (other.expires>recap_orders.expires
                        OR (other.expires=recap_orders.expires AND other.id>recap_orders.id))
-            )
+            ))
             """;
     private record Order(String id, long owner, long expires) {}
 
@@ -102,8 +102,13 @@ class RecapReminders {
             var language = users.resolveLanguage(order.owner());
             String end = UTC.format(Instant.ofEpochSecond(order.expires()));
             String text = passes.recurringEnabled()
-                    ? db.query("SELECT plan_id FROM recap_orders WHERE id=? AND plan_id IS NOT NULL",
-                        (rs, row) -> i18n.msg(language, "bot.ai.sub_status", rs.getString(1), end), order.id())
+                    ? db.query("""
+                        SELECT plan_id,remaining,EXISTS(SELECT 1 FROM recap_checkouts c
+                            WHERE c.first_charge=recap_orders.contract_charge AND c.stop_after IS NOT NULL)
+                        FROM recap_orders WHERE id=? AND plan_id IS NOT NULL
+                        """, (rs, row) -> rs.getBoolean(3)
+                            ? i18n.msg(language, "bot.ai.paid_bucket", rs.getInt(2), end + " UTC")
+                            : i18n.msg(language, "bot.ai.sub_status", rs.getString(1), end), order.id())
                         .stream().findFirst().orElseGet(() -> i18n.msg(language, "bot.ai.pass_reminder", end))
                     : i18n.msg(language, "bot.ai.pass_reminder", end);
             var button = InlineKeyboardButton.builder().text(i18n.msg(language, "bot.ai.pass_title"))
