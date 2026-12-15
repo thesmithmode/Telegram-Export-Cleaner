@@ -196,14 +196,28 @@
         renderPage("usage-", data, usageRow, "usage", loadUsage);
     }
     async function loadPayments(page = pages.payments) {
-        const data = await fetchJson(api + "/payment-review?" + query("", page));
+        const value = get("payment-owner").value.trim();
+        if (value && !validOwner(value)) throw new Error("owner");
+        const data = await fetchJson(api + "/payment-review?" + query(value, page));
         renderPage("payments-", data, item => {
             const row = document.createElement("tr");
             cell(row, item.owner);
             cell(row, item.charge);
             cell(row, number.format(item.price));
-            cell(row, date(item.created));
-            cell(row, item.retryAfter == null ? "—" : date(item.retryAfter));
+            cell(row, item.created ? date(item.created) : "—");
+            cell(row, labels[item.kind]);
+            const action = cell(row, item.retryAfter == null ? "" : labels.approved);
+            if (item.retryAfter == null) {
+                const button = document.createElement("button");
+                button.type = "button";
+                button.className = "btn btn--sm";
+                button.textContent = labels.refund;
+                button.addEventListener("click", () => ask(labels.refund,
+                    `Telegram ID ${item.owner} · ${item.price} ⭐ · ${item.charge} · ${labels.warning}`,
+                    api + "/refund", {owner: item.owner, charge: item.charge, price: item.price}, "post"));
+                action.append(button);
+            }
+            cell(row, item.retryAfter ? date(item.retryAfter) : "—");
             return row;
         }, "payments", loadPayments);
     }
@@ -314,7 +328,8 @@
                 });
             }
             actionDialog.close();
-            notice(status === 204 ? labels.done : status === 409 ? labels.conflict : labels.error, status !== 204);
+            const success = activeAction?.path === api + "/refund" ? labels.approved : labels.done;
+            notice(status === 204 ? success : status === 409 ? labels.conflict : labels.error, status !== 204);
             await reloadActive();
         } catch {
             actionDialog.close();
@@ -390,6 +405,7 @@
         for (const tab of tabs) get("tab-" + tab).addEventListener("click", () => activateTab(tab));
         get("refresh").addEventListener("click", reloadActive);
         get("premium").addEventListener("click", () => premium(get("owner-filter").value.trim(), true));
+        get("search-payments").addEventListener("click", () => safeLoad(() => loadPayments(0)));
         get("search-rights").addEventListener("click", () => safeLoad(() => loadRights(0)));
         get("search-history").addEventListener("click", () => safeLoad(() => loadUsage(0)));
         get("owner-filter").addEventListener("input", updatePremiumButton);

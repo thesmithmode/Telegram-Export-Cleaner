@@ -97,6 +97,10 @@ class RecapRedeployTest {
                     INSERT INTO recap_recurring(owner,plan_id,charge,expires)
                     VALUES(43,'start','paid',unixepoch()+5000)
                     """);
+            st.executeUpdate("""
+                    INSERT INTO recap_refund_approvals(charge,owner,price,payload,kind,actor)
+                    VALUES('paid',43,100,'new','subscription','admin')
+                    """);
             assertThat(Files.size(temp.resolve("dashboard.db-wal"))).isPositive();
             assertThat(backups.snapshot()).isTrue();
             st.executeUpdate("UPDATE ai_recap_profiles SET model_id='private-model'");
@@ -114,7 +118,7 @@ class RecapRedeployTest {
         }
         var snapshot = new JdbcTemplate(new DriverManagerDataSource("jdbc:sqlite:" + latest));
         assertThat(snapshot.queryForList("SELECT name FROM sqlite_master WHERE type='table'", String.class))
-                .hasSize(16).allMatch(name -> name.startsWith("recap_"));
+                .hasSize(17).allMatch(name -> name.startsWith("recap_"));
         String restoredUrl = "jdbc:sqlite:" + temp.resolve("restored.db");
         migrate(restoredUrl);
         var base = new JdbcTemplate(new DriverManagerDataSource(restoredUrl));
@@ -129,6 +133,8 @@ class RecapRedeployTest {
         assertThat(restored.queryForObject("SELECT remaining FROM recap_orders WHERE charge='legacy'", Integer.class)).isEqualTo(7);
         assertThat(restored.queryForObject("SELECT remaining FROM recap_orders JOIN recap_recurring USING(charge) WHERE charge='paid'", Integer.class)).isEqualTo(86);
         assertThat(restored.queryForObject("SELECT model_id FROM ai_recap_profiles WHERE effort IS NULL", String.class)).isEqualTo("gpt-4.1");
+        assertThat(restored.queryForObject("SELECT actor FROM recap_refund_approvals WHERE charge='paid'", String.class))
+                .isEqualTo("admin");
         assertThat(restored.queryForObject("PRAGMA integrity_check", String.class)).isEqualTo("ok");
     }
 

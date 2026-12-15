@@ -110,3 +110,30 @@ ALTER TABLE recap_checkouts ADD COLUMN replaces_charge TEXT;
 ALTER TABLE recap_orders ADD COLUMN contract_charge TEXT;
 --rollback ALTER TABLE recap_orders DROP COLUMN contract_charge;
 --rollback ALTER TABLE recap_checkouts DROP COLUMN replaces_charge;
+
+--changeset app:recap-owner-refunds
+CREATE TABLE recap_refund_approvals (
+    charge TEXT PRIMARY KEY NOT NULL,
+    owner INTEGER NOT NULL,
+    price INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    approved_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    retry_after INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0
+);
+CREATE VIEW recap_refundable AS
+SELECT charge,owner,price,created,id AS payload,
+       CASE WHEN plan_id IS NULL THEN 'legacy' ELSE 'subscription' END AS kind
+FROM recap_orders WHERE charge IS NOT NULL AND refunded=0
+UNION ALL
+SELECT a.charge,a.owner,a.price,c.created,a.payload,'upgrade'
+FROM recap_adjustments a LEFT JOIN recap_checkouts c ON c.payload=a.payload WHERE a.refunded=0
+UNION ALL
+SELECT p.charge,p.owner,p.price,p.created,p.payload,'review' FROM recap_payment_review p
+WHERE NOT EXISTS (SELECT 1 FROM recap_refunds r WHERE r.charge=p.charge)
+  AND NOT EXISTS (SELECT 1 FROM recap_orders o WHERE o.charge=p.charge)
+  AND NOT EXISTS (SELECT 1 FROM recap_adjustments a WHERE a.charge=p.charge);
+--rollback DROP VIEW recap_refundable;
+--rollback DROP TABLE recap_refund_approvals;
