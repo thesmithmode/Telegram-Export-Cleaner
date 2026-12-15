@@ -166,6 +166,7 @@ class StarsAdminControllerTest {
                 .andExpect(jsonPath("$.content[0].kind").isNotEmpty());
         mvc.perform(get(API + "/plans").with(user(DashboardTestUsers.admin())))
                 .andExpect(status().isOk()).andExpect(jsonPath("$[?(@.id == 'free')].price").value(0))
+                .andExpect(jsonPath("$[?(@.id == 'free')].reserveUsd").value("1.15"))
                 .andExpect(jsonPath("$[?(@.id == 'plus')].quota").value(320));
     }
 
@@ -329,6 +330,7 @@ class StarsAdminControllerTest {
 
     @Test
     void returnsSettledOrdersOnlyWithTodayInUtcAndNoReceiptIdentifiers() throws Exception {
+        db.update("INSERT INTO recap_usage(owner,kind,plan_id,delta) VALUES(51,'bonus','free',0),(61,'summary','gift',-1)");
         var result = mvc.perform(get(API).param("size", "2").with(user(DashboardTestUsers.admin())))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.summary.grossStars").value(130))
                 .andExpect(jsonPath("$.summary.refundedStars").value(35))
@@ -337,7 +339,7 @@ class StarsAdminControllerTest {
                 .andExpect(jsonPath("$.summary.activeSubscriptions").value(1))
                 .andExpect(jsonPath("$.summary.refunds").value(3))
                 .andExpect(jsonPath("$.summary.paidToday").value(5))
-                .andExpect(jsonPath("$.summary.freeToday").value(2))
+                .andExpect(jsonPath("$.summary.freeToday").value(4))
                 .andExpect(jsonPath("$.summary.prepaidCredits").value(13))
                 .andExpect(jsonPath("$.summary.prepaidReserveUsd").value("0.06"))
                 .andExpect(jsonPath("$.orders.totalPages").value(2))
