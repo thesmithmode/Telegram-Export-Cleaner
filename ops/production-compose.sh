@@ -116,7 +116,7 @@ deployment_check_data_mounts() {
       return 1
     fi
     export REQUIRE_DASHBOARD_DB=1
-  elif [[ -L "${DEPLOY_ROOT:-.}/.production-current" || -d "$base/dashboard/checkpoints" ]] ||
+  elif [[ -L "${DEPLOY_ROOT:-.}/.production-current" || -d "$base/dashboard/checkpoints" || -d "$base/dashboard/finance" ]] ||
        compgen -G "$base/backups/dashboard-*.db.gz" >/dev/null; then
     export REQUIRE_DASHBOARD_DB=1
   fi
