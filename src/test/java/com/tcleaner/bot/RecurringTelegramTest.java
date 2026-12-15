@@ -965,4 +965,65 @@ class RecurringTelegramTest {
         assertThat(subscriptions.state(42).expires()).isGreaterThan(end);
         assertThat(subscriptions.state(42).pending()).isEqualTo("start");
     }
+
+    @Test
+    void premiumButtonsFollowAvailableBillingMode() {
+        var lang = BotLanguage.RU;
+        var k = new BotKeyboards(new BotI18n(new BotI18nConfig().botMessageSource()));
+        var session = new BotSessionRegistry().get(42);
+        var access = mock(RecapPasses.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(k, "passes", access);
+        java.util.function.Supplier<java.util.List<String>> menu = () -> k.mainMenuKeyboard(lang)
+                .getKeyboard().stream().flatMap(java.util.Collection::stream)
+                .map(InlineKeyboardButton::getCallbackData).toList();
+        java.util.function.Supplier<String> premium = () -> k.premiumKeyboard(lang, session)
+                .getKeyboard().getFirst().getFirst().getCallbackData();
+        assertThat(menu.get()).doesNotContain("ai:plans", "ai:pass");
+        assertThat(premium.get()).isEqualTo("billing:support");
+
+        when(access.enabled()).thenReturn(true);
+        when(access.salesOpen()).thenReturn(true);
+        assertThat(menu.get()).contains("ai:pass").doesNotContain("ai:plans");
+        assertThat(premium.get()).isEqualTo("ai:pass");
+        assertThat(k.settingsKeyboard(lang, false).getKeyboard().stream().flatMap(java.util.Collection::stream)
+                .map(InlineKeyboardButton::getCallbackData)).contains("ai:pass");
+
+        when(access.recurringEnabled()).thenReturn(true);
+        assertThat(menu.get()).contains("ai:plans").doesNotContain("ai:pass");
+        assertThat(premium.get()).isEqualTo("ai:plans");
+    }
+
+    @Test
+    void rangeNeedsAnActiveExportPrompt() {
+        var k = new BotKeyboards(new BotI18n(new BotI18nConfig().botMessageSource()));
+        var session = new BotSessionRegistry().get(42);
+        for (var state : new UserSession.State[]{UserSession.State.IDLE, UserSession.State.AWAITING_TARGET}) {
+            session.setState(state);
+            assertThatThrownBy(() -> k.rangeKeyboard(BotLanguage.RU, session, true))
+                    .isInstanceOf(IllegalStateException.class);
+        }
+    }
+
+    @Test
+    void onlyCurrentExportPanelCanBeReplacedOrReturnToDates() {
+        var registry = new BotSessionRegistry();
+        var session = registry.get(42);
+        session.setState(UserSession.State.AWAITING_DATE_CHOICE);
+        session.rememberPanel(99);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "sessions", registry);
+        assertThat(bot.backAction(42, 98, "fallback")).isEqualTo("fallback");
+        assertThat(bot.backAction(42, 99, "fallback")).isEqualTo(session.bind(ExportBot.CB_BACK_TO_DATE_CHOICE));
+        when(messenger.editMessage(eq(42L), eq(99), anyString(), any())).thenReturn(0, 99, 100, 101, 102);
+        for (int expected : new int[]{99, 99, 100, 100}) {
+            assertThat(bot.subscription(42, "ai:plans", 99)).isTrue();
+            assertThat(session.panelId()).isEqualTo(expected);
+        }
+        session.setState(UserSession.State.IDLE);
+        session.rememberPanel(100);
+        assertThat(bot.backAction(42, 100, "fallback")).isEqualTo("fallback");
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "sessions", null);
+        assertThat(bot.support(42, "/terms", 99)).isTrue();
+        assertThat(bot.subscription(42, "ai:sub:manage")).isTrue();
+        verify(messenger).sendSensitive(eq(42L), anyString(), isNull());
+    }
 }

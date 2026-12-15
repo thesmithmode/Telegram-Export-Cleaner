@@ -2461,4 +2461,23 @@ class ExportBotTest {
         bot.consume(createTextMessageUpdate(123L, "/subscriptions@other_bot pause 10"));
         verify(subscriptionServiceMock, never()).pause(10L);
     }
+
+    @Test
+    void billingButtonsReuseTextPanelAndFallBackWhenMessageIdIsMissing() {
+        var terms = createCallbackUpdate(52L, "billing:terms");
+        ((Message) terms.getCallbackQuery().getMessage()).setText("Подписка");
+        bot.consume(terms);
+        verify(messengerMock).answerCallback(terms.getCallbackQuery().getId());
+
+        var stars = mock(BotStars.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "stars", stars);
+        bot.consume(terms);
+        verify(stars).support(52L, "/terms", 777);
+        var support = createCallbackUpdate(52L, "billing:support");
+        var message = (Message) support.getCallbackQuery().getMessage();
+        message.setText("Подписка");
+        message.setMessageId(null);
+        bot.consume(support);
+        verify(stars).support(52L, "/paysupport");
+    }
 }
