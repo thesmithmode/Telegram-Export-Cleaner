@@ -2174,7 +2174,7 @@ public class BotAiFlow {
     private void shorterLimit(long owner, int screenId) {
         BotLanguage lang = language(owner);
         var rows = new ArrayList<InlineKeyboardRow>();
-        if (passes != null && passes.recurringEnabled()) rows.add(row(label(owner, "tariffs"), "ai:plans"));
+        if (passes != null && passes.recurringSalesOpen()) rows.add(row(label(owner, "tariffs"), "ai:plans"));
         else if (passes != null && passes.salesOpen()) rows.add(row(label(owner, "pass_title"), "ai:pass"));
         else rows.add(row(label(owner, "support_button"), "billing:support"));
         rows.add(row(i18n.msg(lang, "bot.button.new_export"), BotKeyboards.NEW_EXPORT));

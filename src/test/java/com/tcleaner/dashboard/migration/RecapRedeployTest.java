@@ -101,6 +101,7 @@ class RecapRedeployTest {
                     INSERT INTO recap_refund_approvals(charge,owner,price,payload,kind,actor)
                     VALUES('paid',43,100,'new','subscription','admin')
                     """);
+            st.executeUpdate("INSERT INTO export_premium(owner,granted_at,actor) VALUES(43,123,'admin')");
             assertThat(Files.size(temp.resolve("dashboard.db-wal"))).isPositive();
             assertThat(backups.snapshot()).isTrue();
             st.executeUpdate("UPDATE ai_recap_profiles SET model_id='private-model'");
@@ -118,10 +119,12 @@ class RecapRedeployTest {
         }
         var snapshot = new JdbcTemplate(new DriverManagerDataSource("jdbc:sqlite:" + latest));
         assertThat(snapshot.queryForList("SELECT name FROM sqlite_master WHERE type='table'", String.class))
-                .hasSize(17).allMatch(name -> name.startsWith("recap_"));
+                .hasSize(18).contains("export_premium", "recap_refund_approvals")
+                .allMatch(name -> name.startsWith("recap_") || name.equals("export_premium"));
         String restoredUrl = "jdbc:sqlite:" + temp.resolve("restored.db");
         migrate(restoredUrl);
         var base = new JdbcTemplate(new DriverManagerDataSource(restoredUrl));
+        base.update("INSERT INTO export_premium(owner,actor) VALUES(42,'old')");
         base.update("INSERT INTO ai_recap_profiles VALUES(42,'openai','rev','gpt-4.1',28000,1024,NULL)");
         try (var connection = DriverManager.getConnection(restoredUrl); var statement = connection.createStatement()) {
             statement.execute("ATTACH DATABASE '" + latest + "' AS finance");
@@ -135,6 +138,8 @@ class RecapRedeployTest {
         assertThat(restored.queryForObject("SELECT model_id FROM ai_recap_profiles WHERE effort IS NULL", String.class)).isEqualTo("gpt-4.1");
         assertThat(restored.queryForObject("SELECT actor FROM recap_refund_approvals WHERE charge='paid'", String.class))
                 .isEqualTo("admin");
+        assertThat(restored.queryForList("SELECT owner||':'||granted_at||':'||actor FROM export_premium", String.class))
+                .containsExactly("43:123:admin");
         assertThat(restored.queryForObject("PRAGMA integrity_check", String.class)).isEqualTo("ok");
     }
 

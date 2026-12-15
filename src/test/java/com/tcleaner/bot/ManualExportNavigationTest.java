@@ -109,6 +109,7 @@ class ManualExportNavigationTest {
         when(producer.requiresPremium(OWNER, "2020-01-01T00:00:00")).thenReturn(true);
         var passes = mock(RecapPasses.class);
         when(passes.recurringEnabled()).thenReturn(true);
+        when(passes.recurringSalesOpen()).thenReturn(true);
         org.springframework.test.util.ReflectionTestUtils.setField(keyboards, "passes", passes);
         when(messenger.editMessage(eq(OWNER), eq(7), anyString(), any())).thenAnswer(call -> {
             text = call.getArgument(2);

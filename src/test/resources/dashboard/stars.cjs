@@ -94,6 +94,11 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
     assert.equal(byId("stars-amount").disabled, true);
     await byId("stars-action-form").listeners.submit({preventDefault() {}});
     assert.deepEqual(posts[2], ["/dashboard/api/stars/premium", {owner: 42, enabled: true}]);
+    // The permanent grant can be on the next page, after the paid balance.
+    balance.lifetimePremium = true;
+    await byId("stars-search-rights").click();
+    assert.equal(byId("stars-rights-body").all("button").length, 1);
+    assert.equal(byId("stars-premium").disabled, true);
     balance.source = "premium";
     await byId("stars-search-rights").click();
     assert.equal(byId("stars-rights-body").all("button").length, 1);
