@@ -165,9 +165,50 @@ class RecapQuota {
                             job.owner));
                 }
             } else {
-                changePaid(job, -cost);
+                if (isRecurring(job)) reserveRecurring(job, cost);
+                else changePaid(job, -cost);
             }
         });
+    }
+
+    private boolean isRecurring(Entry job) {
+        return !job.order.startsWith("grant:") && !FREE.equals(job.order) && !legacyOrder(job.order);
+    }
+
+    private boolean legacyOrder(String id) {
+        return Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM recap_orders WHERE id=? AND plan_id IS NULL)", Boolean.class, id));
+    }
+
+    private void reserveRecurring(Entry job, int cost) {
+        var orders = db.query("""
+                SELECT id,remaining FROM recap_orders WHERE owner=? AND plan_id IS NOT NULL
+                  AND charge IS NOT NULL AND refunded=0 AND expires>unixepoch()
+                  AND expires<=unixepoch()+2592000 AND remaining>0 ORDER BY expires,id
+                """, (r,i) -> new Object[]{r.getString(1),r.getInt(2)}, job.owner);
+        int left=cost;
+        for (var order:orders) {
+            if (left==0) break;
+            String id=(String)order[0]; int available=(Integer)order[1]; int take=Math.min(left,available);
+            require(db.update("UPDATE recap_orders SET remaining=remaining-? WHERE id=? AND owner=? AND remaining>=?",take,id,job.owner,take));
+            db.update("INSERT INTO recap_job_allocations(job_id,order_id,points) VALUES(?,?,?)",job.id,id,take);
+            left-=take;
+        }
+        if (left>0) throw new RecapPasses.Exhausted();
+    }
+
+    private void returnAllocations(String jobId, int amount, boolean reverse) {
+        var allocations=db.query("SELECT order_id,points FROM recap_job_allocations WHERE job_id=? ORDER BY order_id",(r,i)->new Object[]{r.getString(1),r.getInt(2)},jobId);
+        if(reverse) java.util.Collections.reverse(allocations);
+        int left=amount;
+        for(var a:allocations) {
+            if(left==0) break;
+            int n=Math.min(left,(Integer)a[1]);
+            db.update("UPDATE recap_orders SET remaining=remaining+? WHERE id=?",n,a[0]);
+            if (n == (Integer)a[1]) db.update("DELETE FROM recap_job_allocations WHERE job_id=? AND order_id=?",jobId,a[0]);
+            else db.update("UPDATE recap_job_allocations SET points=points-? WHERE job_id=? AND order_id=?",n,jobId,a[0]);
+            left-=n;
+        }
+        if(left>0) throw new IllegalStateException("Allocation return exceeds held points");
     }
 
     private void changePaid(Entry job, int delta) {
@@ -196,7 +237,9 @@ class RecapQuota {
             } else if (FREE.equals(job.order)) {
                 db.update("UPDATE recap_free SET remaining=remaining+1 WHERE owner=?", job.owner);
             } else {
-                changePaid(job, held.get());
+                if (isRecurring(job) && db.queryForObject("SELECT EXISTS(SELECT 1 FROM recap_job_allocations WHERE job_id=?)",Boolean.class,job.id)) {
+                    returnAllocations(job.id,held.get(),false);
+                } else changePaid(job, held.get());
             }
         });
     }
@@ -235,8 +278,11 @@ class RecapQuota {
                         ON CONFLICT(owner,export_id) DO UPDATE SET expires=excluded.expires,remaining=2
                         """, job.owner, job.export);
             } else if (held > cost) {
-                changePaid(job, held - cost);
+                if(isRecurring(job) && db.queryForObject("SELECT EXISTS(SELECT 1 FROM recap_job_allocations WHERE job_id=?)",Boolean.class,job.id))
+                    returnAllocations(job.id,held-cost,true);
+                else changePaid(job, held - cost);
             }
+            db.update("DELETE FROM recap_job_allocations WHERE job_id=?",job.id);
             require(db.update("""
                     INSERT INTO recap_usage(owner,kind,plan_id,delta,bytes,tokens,cached,output)
                     SELECT owner,?,plan_id,?,bytes,tokens,cached,output FROM recap_jobs WHERE id=?
