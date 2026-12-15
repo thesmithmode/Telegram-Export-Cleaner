@@ -575,6 +575,26 @@ class RecurringTelegramTest {
     }
 
     @Test
+    void resumeWhileALegacyUpgradeSettlesKeepsTheOriginalRenewalStopped() throws Exception {
+        int end = activate();
+        assertThat(subscriptions.setCancelled(42, "initial", true)).isTrue();
+        var upgrade = legacyUpgrade("plus");
+        doAnswer(call -> {
+            assertThat(passes.recordUpgrade(42, upgrade, "XTR", 100, "legacy-upgrade")).isTrue();
+            return true;
+        }).when(client).execute(any(EditUserStarSubscription.class));
+
+        assertThat(bot.subscription(42, "ai:sub:resume")).isTrue();
+        var state = subscriptions.state(42);
+        assertThat(state.plan()).isEqualTo("plus");
+        assertThat(state.cancelled()).isTrue();
+        assertThat(db.queryForObject("SELECT stop_after FROM recap_checkouts WHERE first_charge='initial'", Long.class))
+                .isEqualTo((long) end);
+        assertThat(subscriptions.claimRenewalCancellations())
+                .containsExactly(new RecapSubscriptions.RenewalCancellation(42, "initial"));
+    }
+
+    @Test
     void failedDowngradeAfterAnUpgradeDoesNotClearTheNewContractsPendingPlan() throws Exception {
         String old = subscriptions.checkout(42, subscriptions.plan("plus"));
         assertThat(passes.approveSubscription(42, old, "initial", "XTR", 300)).isTrue();
