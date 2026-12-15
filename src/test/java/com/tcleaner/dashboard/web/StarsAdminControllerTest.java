@@ -451,7 +451,7 @@ class StarsAdminControllerTest {
         new ResourceDatabasePopulator(new ClassPathResource("db/changelog/recap-quota.sql"),
                 new ClassPathResource("db/changelog/recap-recurring.sql")).execute(source);
         var vault = new AiVault(prior, Base64.getEncoder().encodeToString(new byte[32]), "");
-        var admin = new StarsAdminController(prior, vault, "configured", "fixture terms", 999L);
+        var admin = new StarsAdminController(prior, vault, "configured", true, 999L);
         var page = admin.overview(DashboardTestUsers.admin(), 0, 20);
         assertThat(page.summary().enabled()).isTrue();
         assertThat(page.summary().salesPaused()).isFalse();
@@ -486,12 +486,12 @@ class StarsAdminControllerTest {
 
         String key = Base64.getEncoder().encodeToString(new byte[32]);
         AiVault disabledVault = new AiVault(db, "", "");
-        var noKey = new StarsAdminController(db, controllerVault(key), "", "fixture terms", 999L);
-        var noTerms = new StarsAdminController(db, controllerVault(key), "configured", "", 999L);
-        var noSupport = new StarsAdminController(db, controllerVault(key), "configured", "fixture terms", 0);
-        var vaultOff = new StarsAdminController(db, disabledVault, "configured", "fixture terms", 999L);
+        var noKey = new StarsAdminController(db, controllerVault(key), "", true, 999L);
+        var disabledBilling = new StarsAdminController(db, controllerVault(key), "configured", false, 999L);
+        var noSupport = new StarsAdminController(db, controllerVault(key), "configured", true, 0);
+        var vaultOff = new StarsAdminController(db, disabledVault, "configured", true, 999L);
         assertThat(noKey.overview(DashboardTestUsers.admin(), 0, 20).summary().enabled()).isFalse();
-        assertThat(noTerms.overview(DashboardTestUsers.admin(), 0, 20).summary().enabled()).isFalse();
+        assertThat(disabledBilling.overview(DashboardTestUsers.admin(), 0, 20).summary().enabled()).isFalse();
         assertThat(noSupport.overview(DashboardTestUsers.admin(), 0, 20).summary().enabled()).isFalse();
         assertThat(vaultOff.overview(DashboardTestUsers.admin(), 0, 20).summary().enabled()).isFalse();
     }

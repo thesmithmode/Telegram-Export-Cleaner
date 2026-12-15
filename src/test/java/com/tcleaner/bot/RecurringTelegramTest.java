@@ -42,7 +42,7 @@ class RecurringTelegramTest {
     void init(@TempDir Path temp) throws Exception {
         db = RecapPassesTest.database(temp);
         passes = new RecapPasses(db, RecapPassesTest.vault(db), mock(AiProviders.class), json, "",
-                "fixture", "fixture terms", 999L);
+                "fixture", true, 999L);
         var users = mock(BotUserUpserter.class);
         when(users.resolveLanguage(42)).thenReturn(BotLanguage.RU);
         subscriptions = new RecapSubscriptions(db);
@@ -97,12 +97,20 @@ class RecurringTelegramTest {
             assertThat(renderedButton("Поддержка").getCallbackData()).isEqualTo("billing:support");
         }
         bot.support(42, "/terms");
-        verify(messenger).sendSensitive(42L, "fixture terms", null);
+        var terms = ArgumentCaptor.forClass(String.class);
+        var buttons = ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
+        verify(messenger).sendSensitive(eq(42L), terms.capture(), buttons.capture());
+        assertThat(terms.getValue()).startsWith("📄 Условия подписки\n\n")
+                .contains("30 дней с момента оплаты", "каждого оплаченного периода", "при автопродлении",
+                        "как есть", "независим от Telegram", "/paysupport")
+                .doesNotContain("@", "ИИ", "http");
+        assertThat(buttons.getValue().getKeyboard().stream().flatMap(java.util.Collection::stream)
+                .map(InlineKeyboardButton::getCallbackData)).containsExactly("billing:support", "billing:back");
         bot.support(42, "/paysupport");
         var keyboard = ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
-        verify(messenger).sendSensitive(eq(42L), eq("Поддержка по оплате"), keyboard.capture());
+        verify(messenger).sendSensitive(eq(42L), eq("Поддержка"), keyboard.capture());
         assertThat(keyboard.getValue().getKeyboard().stream().flatMap(java.util.Collection::stream)
-                .map(InlineKeyboardButton::getCallbackData)).containsExactly("billing:help", "billing:refund");
+                .map(InlineKeyboardButton::getCallbackData)).containsExactly("billing:help", "billing:refund", "billing:back");
     }
 
     @Test
@@ -111,7 +119,7 @@ class RecurringTelegramTest {
         assertThat(renderedButton("Назад").getCallbackData()).isEqualTo("ai:pass");
         assertThat(bot.subscription(42, renderedButton("start · 100 ⭐ / 30 дней").getCallbackData())).isTrue();
         assertThat(renderedButton("Условия").getCallbackData()).isEqualTo("billing:terms");
-        assertThat(renderedButton("Поддержка по оплате").getCallbackData()).isEqualTo("billing:support");
+        assertThat(renderedButton("Поддержка").getCallbackData()).isEqualTo("billing:support");
         assertThat(renderedButton("Принимаю условия").getUrl()).isEqualTo("https://t.me/$fixture");
         assertThat(renderedButton("Назад").getCallbackData()).isEqualTo("ai:plans");
         var invoice = ArgumentCaptor.forClass(CreateInvoiceLink.class);
