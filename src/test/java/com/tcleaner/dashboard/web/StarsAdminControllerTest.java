@@ -89,6 +89,11 @@ class StarsAdminControllerTest {
             mvc.perform(post(API + "/premium").with(user(DashboardTestUsers.admin())).with(csrf())
                     .contentType(MediaType.APPLICATION_JSON).content(grant)).andExpect(status().isNoContent());
             assertThat(access.historyLocked(id)).isFalse();
+            mvc.perform(get(API + "/rights").param("owner", Long.toString(id)).param("size", "1")
+                            .with(user(DashboardTestUsers.admin())))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.content[0].source").value(id == 42 ? "paid" : "premium"))
+                    .andExpect(jsonPath("$.content[0].lifetimePremium").value(true));
             mvc.perform(post(API + "/premium").with(user(DashboardTestUsers.admin())).with(csrf())
                     .contentType(MediaType.APPLICATION_JSON).content(grant)).andExpect(status().isConflict());
             mvc.perform(get(API + "/rights").param("owner", Long.toString(id)).with(user(DashboardTestUsers.admin())))

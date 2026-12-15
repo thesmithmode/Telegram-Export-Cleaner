@@ -167,7 +167,7 @@ public class BotKeyboards {
     }
 
     private InlineKeyboardButton planButton(BotLanguage lang) {
-        if (passes != null && passes.recurringEnabled()) return button(lang, "bot.ai.tariffs", "ai:plans");
+        if (passes != null && passes.recurringSalesOpen()) return button(lang, "bot.ai.tariffs", "ai:plans");
         if (passes != null && passes.salesOpen()) return button(lang, "bot.ai.pass_title", "ai:pass");
         return button(lang, "bot.ai.support_button", "billing:support");
     }
@@ -175,8 +175,11 @@ public class BotKeyboards {
     public InlineKeyboardMarkup mainMenuKeyboard(BotLanguage lang) {
         var menu = InlineKeyboardMarkup.builder()
                 .keyboardRow(new InlineKeyboardRow(button(lang, "bot.button.new_export", NEW_EXPORT)));
-        if (passes != null && (passes.recurringEnabled() || passes.salesOpen())) {
-            menu.keyboardRow(new InlineKeyboardRow(planButton(lang)));
+        if (passes != null && passes.recurringEnabled()) {
+            // Existing subscribers still need access to renewal management while sales are paused.
+            menu.keyboardRow(new InlineKeyboardRow(button(lang, "bot.ai.tariffs", "ai:plans")));
+        } else if (passes != null && passes.salesOpen()) {
+            menu.keyboardRow(new InlineKeyboardRow(button(lang, "bot.ai.pass_title", "ai:pass")));
         }
         return menu
                 .keyboardRow(new InlineKeyboardRow(button(lang, "bot.subui.open", BotSubscriptionCommands.OPEN)))

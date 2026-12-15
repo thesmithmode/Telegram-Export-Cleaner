@@ -94,7 +94,7 @@ public class StarsAdminController {
     public record Overview(Summary summary, Page<Order> orders) { }
     public record PaymentReview(String charge, String owner, int price, Long created, Long retryAfter, String kind) { }
     public record Balance(long owner, String source, String planId, long expires, int remaining, int quota,
-                          String status, String grantId) { }
+                          String status, String grantId, boolean lifetimePremium) { }
     public record Usage(long id, long owner, long created, String kind, String planId, int delta,
                         int bytes, int tokens, int cached, int output, String actor, String reason) { }
     public record Plan(String id, int price, int quota, boolean enabled, int revision,
@@ -250,10 +250,14 @@ public class StarsAdminController {
                 """;
         Long total = db.queryForObject("SELECT COUNT(*) FROM (" + union + ")", Long.class,
                 filter, filter, filter, filter, filter, filter, filter, filter);
-        List<Balance> rows = db.query("SELECT * FROM (" + union + ") ORDER BY owner,source,expires LIMIT ? OFFSET ?",
+        List<Balance> rows = db.query("""
+                SELECT rights.*, EXISTS(SELECT 1 FROM export_premium p WHERE p.owner=rights.owner) lifetime_premium
+                FROM (%s) rights ORDER BY owner,source,expires LIMIT ? OFFSET ?
+                """.formatted(union),
                 (rs, row) -> new Balance(rs.getLong("owner"), rs.getString("source"), rs.getString("plan_id"),
                         rs.getLong("expires"), rs.getInt("remaining"), rs.getInt("quota"), rs.getString("status"),
-                        rs.getString("grant_id")), filter, filter, filter, filter, filter, filter, filter, filter, size,
+                        rs.getString("grant_id"), rs.getBoolean("lifetime_premium")),
+                filter, filter, filter, filter, filter, filter, filter, filter, size,
                 (long) page * size);
         long count = total == null ? 0 : total;
         return new Page<>(rows, page, size, (count + size - 1) / size, count);
