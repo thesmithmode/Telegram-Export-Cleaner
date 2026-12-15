@@ -77,6 +77,16 @@ public class UserSession {
     }
 
     private int feedbackReplyId;
+    private String billingAction;
+
+    synchronized void expectBilling(int messageId, String action) {
+        expectFeedback(messageId);
+        billingAction = action;
+    }
+
+    synchronized String billingAction() {
+        return billingAction;
+    }
     private String chatId;
     private String chatDisplay;
     private Integer topicId;
@@ -168,6 +178,7 @@ public class UserSession {
         this.justAccepted = false;
         this.panelId = 0;
         this.feedbackReplyId = 0;
+        this.billingAction = null;
         this.chatId = null;
         this.chatDisplay = null;
         this.topicId = null;

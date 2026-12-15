@@ -117,12 +117,35 @@ public class ExportBotCommandHandler {
         }
     }
 
+    boolean promptBilling(long owner, String action) {
+        BotLanguage lang = resolveLanguage(owner);
+        String topic = feedback.billingTopic(owner, action);
+        if (topic == null) return false;
+        resetSession(owner);
+        int id = messenger.askSensitiveReply(owner, i18n.msg(lang, "bot.ai." + topic) + "\n"
+                + i18n.msg(lang, "bot.ai.payment_prompt"));
+        if (id > 0) getSession(owner).expectBilling(id, action);
+        else messenger.send(owner, i18n.msg(lang, "bot.feedback.failed"));
+        return true;
+    }
+
     boolean handleFeedbackReply(long owner, Integer replyId, String text) {
         UserSession session = getSession(owner);
         if (!session.isFeedbackReply(replyId) || text.startsWith("/")) {
             return false;
         }
         BotLanguage lang = resolveLanguage(owner);
+        String action = session.billingAction();
+        if (action != null) {
+            if (text.isBlank() || text.length() > FeedbackRequest.MAX_LENGTH) {
+                messenger.send(owner, i18n.msg(lang, "bot.ai.payment_prompt"));
+                return true;
+            }
+            String status = feedbackStatus(feedback.submitBilling(owner, action, text));
+            if ("sent".equals(status)) resetSession(owner);
+            messenger.send(owner, i18n.msg(lang, "bot.feedback." + status));
+            return true;
+        }
         String result = submitFeedback(owner, text);
         int panel = session.panelId();
         resetSession(owner);
@@ -138,7 +161,11 @@ public class ExportBotCommandHandler {
         if (message.isBlank() || message.length() > FeedbackRequest.MAX_LENGTH) {
             return "usage";
         }
-        return switch (feedback.submit(userId, message)) {
+        return feedbackStatus(feedback.submit(userId, message));
+    }
+
+    private String feedbackStatus(FeedbackService.Result result) {
+        return switch (result) {
             case SENT -> "sent";
             case RATE_LIMITED -> "rate_limited";
             case SEND_FAILED -> "failed";

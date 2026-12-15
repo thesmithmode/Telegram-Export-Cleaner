@@ -40,10 +40,10 @@ public class StarsAdminController {
 
     public StarsAdminController(JdbcTemplate db, AiVault vault,
             @Value("${RECAP_OPENAI_API_KEY:}") String openAiKey,
-            @Value("${RECAP_TERMS_URL:}") String terms,
-            @Value("${RECAP_SUPPORT:}") String support) {
+            @Value("${RECAP_TERMS_TEXT:}") String terms,
+            @Value("${dashboard.auth.admin.telegram-id:0}") long adminId) {
         this.db = db;
-        this.enabled = !openAiKey.isBlank() && !terms.isBlank() && !support.isBlank() && vault.enabled();
+        this.enabled = !openAiKey.isBlank() && !terms.isBlank() && terms.length() <= 4096 && adminId > 0 && vault.enabled();
     }
 
     private void requireOwner(DashboardUserDetails principal) {
