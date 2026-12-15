@@ -2,6 +2,7 @@
 FROM maven:3.9-eclipse-temurin-21 AS build
 WORKDIR /app
 COPY pom.xml checkstyle.xml ./
+COPY .mvn/maven.config .mvn/maven.config
 # Dependencies in separate layer (cached on rebuild)
 RUN mvn dependency:go-offline -q
 COPY src/ ./src/
