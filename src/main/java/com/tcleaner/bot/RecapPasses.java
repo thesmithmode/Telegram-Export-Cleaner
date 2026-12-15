@@ -27,29 +27,30 @@ class RecapPasses {
     private final AiVault vault;
     private final RecapRouter router;
     final int price, quota, kb;
-    final String terms, support;
-    private final boolean subscriptionConfigured;
+    final String terms, support, subscriptionText;
+    private final boolean subscriptionConfigured, billingReady;
 
     RecapPasses(JdbcTemplate db, AiVault vault, AiProviders providers, ObjectMapper json,
                 @Value("${RECAP_STARS_CONFIG:}") String config) {
-        this(db,vault,providers,json,config,"","","");
+        this(db,vault,providers,json,config,"","",0);
     }
 
     @org.springframework.beans.factory.annotation.Autowired
     RecapPasses(JdbcTemplate db, AiVault vault, AiProviders providers, ObjectMapper json,
                 @Value("${RECAP_STARS_CONFIG:}") String config,
                 @Value("${RECAP_OPENAI_API_KEY:}") String openAiKey,
-                @Value("${RECAP_TERMS_URL:}") String subscriptionTerms,
-                @Value("${RECAP_SUPPORT:}") String subscriptionSupport) {
+                @Value("${RECAP_TERMS_TEXT:}") String subscriptionTerms,
+                @Value("${dashboard.auth.admin.telegram-id:0}") long adminId) {
         this.db = db;
         this.vault = vault;
-        this.subscriptionConfigured = !openAiKey.isBlank() && !subscriptionTerms.isBlank()
-                && !subscriptionSupport.isBlank();
+        this.subscriptionText = subscriptionTerms.length() <= 4096 ? subscriptionTerms : "";
+        this.billingReady = !subscriptionText.isBlank() && adminId > 0;
+        this.subscriptionConfigured = !openAiKey.isBlank() && billingReady;
         if (config.isBlank()) {
             router = null;
             price = quota = kb = 0;
-            terms = subscriptionTerms;
-            support = subscriptionSupport;
+            terms = "";
+            support = "";
             return;
         }
         try {
@@ -60,8 +61,8 @@ class RecapPasses {
             price = exactInteger(node.path("price"));
             quota = exactInteger(node.path("quota"));
             kb = exactInteger(node.path("kb"));
-            terms = subscriptionTerms.isBlank() ? node.path("terms").asText() : subscriptionTerms;
-            support = subscriptionSupport.isBlank() ? node.path("support").asText() : subscriptionSupport;
+            terms = node.path("terms").asText();
+            support = node.path("support").asText();
             if (price < 1 || price > 10000 || quota < 1 || quota > 10000 || kb < 1 || kb > 128
                     || !RecapRouter.withinBudget(price, quota)
                     || !terms.matches("https://[^\\s]{4,200}") || !support.matches("@[A-Za-z0-9_]{5,32}")) {
@@ -125,14 +126,14 @@ class RecapPasses {
     }
 
     boolean salesOpen() {
-        return !recurringEnabled() && router != null && vault.enabled() && Boolean.TRUE.equals(db.queryForObject(
+        return billingReady && !recurringEnabled() && router != null && vault.enabled() && Boolean.TRUE.equals(db.queryForObject(
                 "SELECT EXISTS(SELECT 1 FROM recap_sales WHERE id=1 AND paused=0)", Boolean.class));
     }
 
     // Only the billing screen issues invoices. Limit Telegram sends across
     // restarts as well as duplicate callbacks within a single polling batch.
     Optional<String> invoiceOrder(long user) {
-        if (recurringEnabled()) return Optional.empty();
+        if (!billingReady || recurringEnabled()) return Optional.empty();
         return Optional.ofNullable(order(user, 60));
     }
 
@@ -172,7 +173,7 @@ class RecapPasses {
     }
 
     boolean approve(long user, String id, String query, String currency, int amount) {
-        return !recurringEnabled() && router != null && enabled() && "XTR".equals(currency) && amount == price
+        return billingReady && !recurringEnabled() && router != null && enabled() && "XTR".equals(currency) && amount == price
                 && id != null && id.endsWith("." + offerToken(user, this)) && db.update("""
                 UPDATE recap_orders SET checkout=?, reserved_until=unixepoch()+900
                 WHERE owner=? AND id=? AND price=? AND quota=? AND max_bytes=? AND charge IS NULL

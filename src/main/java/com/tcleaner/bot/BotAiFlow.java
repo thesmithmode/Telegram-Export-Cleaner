@@ -1170,26 +1170,20 @@ public class BotAiFlow {
             text = profile(owner, pass);
             rows.add(row(label(owner, "tariffs"), "ai:plans"));
             rows.add(row(label(owner, "other_connection"), "ai:keys"));
-            if (passes.terms != null && passes.terms.matches("https://[^\\s]{4,200}")
-                    && passes.support != null && passes.support.matches("@[A-Za-z0-9_]{5,32}")) {
-                rows.add(new InlineKeyboardRow(
-                        InlineKeyboardButton.builder().text(label(owner, "terms_button")).url(passes.terms).build(),
-                        InlineKeyboardButton.builder().text(label(owner, "support_button"))
-                                .url("https://t.me/" + passes.support.substring(1)).build()));
-            }
         } else if (active.isPresent()) {
             var pass = active.get();
             var until = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
                     .withZone(java.time.ZoneOffset.UTC).format(Instant.ofEpochSecond(pass.expires()));
-            text = label(owner, "pass_active", until, pass.remaining(), passes.support)
+            text = label(owner, "pass_active", until, pass.remaining(), "/paysupport")
                     + passes.queuedUntil(owner).map(end -> "\n" + label(owner, "pass_queued", end)).orElse("");
         } else if (!passes.salesOpen()) {
-            text = label(owner, "unavailable") + "\n" + label(owner, "pass_support", passes.support, passes.terms);
+            text = label(owner, "unavailable") + "\n" + label(owner, "pass_support", "/paysupport", "/terms");
         } else {
             text = label(owner, "pass_offer", passes.price, passes.quota, passes.kb, passes.routes(),
-                    passes.terms, passes.support);
+                    "/terms", "/paysupport");
             rows.add(row(label(owner, "pass_accept", passes.price), "ai:buy:" + RecapPasses.offerToken(owner, passes)));
         }
+        rows.add(BotStars.helpRow(label(owner, "terms_button"), label(owner, "support_button")));
         // The invoice may outlive the session. Rebuild only navigation whose handlers check ownership.
         if (previous != null && previous.getKeyboard() != null) {
             var actions = previous.getKeyboard().stream().flatMap(List::stream)

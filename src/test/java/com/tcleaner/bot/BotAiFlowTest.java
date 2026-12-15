@@ -498,12 +498,13 @@ class BotAiFlowTest {
         assertThat(vault.profiles(OWNER)).hasSize(1);
         var configured = new RecapPasses(jdbc, vault, mock(AiProviders.class),
                 new com.fasterxml.jackson.databind.ObjectMapper(), "",
-                "fixture", "https://example.test/terms", "@support_test");
+                "fixture", "fixture terms", 999L);
         org.springframework.test.util.ReflectionTestUtils.setField(flow, "passes", configured);
         callback(OWNER, "ai:pass");
         assertThat(lastMarkup().getKeyboard().stream().flatMap(List::stream)
                 .map(InlineKeyboardButton::getUrl).filter(java.util.Objects::nonNull))
-                .containsExactly("https://example.test/terms", "https://t.me/support_test");
+                .isEmpty();
+        assertThat(currentActions()).contains("billing:terms", "billing:support");
         assertThat(currentActions()).contains("ai:plans", "ai:keys", ExportBot.CB_SETTINGS_OPEN);
         callback(OWNER, lastButton("ai:keys"));
         callback(OWNER, lastButton("ai:default:"));

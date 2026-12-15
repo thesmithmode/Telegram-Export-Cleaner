@@ -42,7 +42,7 @@ class RecurringTelegramTest {
     void init(@TempDir Path temp) throws Exception {
         db = RecapPassesTest.database(temp);
         passes = new RecapPasses(db, RecapPassesTest.vault(db), mock(AiProviders.class), json, "",
-                "fixture", "https://example.org/terms", "@example");
+                "fixture", "fixture terms", 999L);
         var users = mock(BotUserUpserter.class);
         when(users.resolveLanguage(42)).thenReturn(BotLanguage.RU);
         subscriptions = new RecapSubscriptions(db);
@@ -85,11 +85,34 @@ class RecurringTelegramTest {
     }
 
     @Test
+    void allTariffsOpenCheckoutWithInternalTermsAndSupport() {
+        assertThat(subscriptions.plans()).hasSize(4);
+        for (var plan : subscriptions.plans()) {
+            assertThat(bot.subscription(42, "ai:plans")).isTrue();
+            String action = renderedButton(plan.id() + " ·").getCallbackData();
+            assertThat(action).isEqualTo("ai:plan:" + plan.id());
+            assertThat(bot.subscription(42, action)).isTrue();
+            assertThat(renderedButton("Принимаю условия").getUrl()).isEqualTo("https://t.me/$fixture");
+            assertThat(renderedButton("Условия").getCallbackData()).isEqualTo("billing:terms");
+            assertThat(renderedButton("Поддержка").getCallbackData()).isEqualTo("billing:support");
+        }
+        bot.support(42, "/terms");
+        verify(messenger).sendSensitive(42L, "fixture terms", null);
+        bot.support(42, "/paysupport");
+        var keyboard = ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
+        verify(messenger).sendSensitive(eq(42L), eq("Поддержка по оплате"), keyboard.capture());
+        assertThat(keyboard.getValue().getKeyboard().stream().flatMap(java.util.Collection::stream)
+                .map(InlineKeyboardButton::getCallbackData)).containsExactly("billing:help", "billing:refund");
+    }
+
+    @Test
     void recurringReceiptAndRenewalSurviveDuplicateTelegramEvents() throws Exception {
         assertThat(bot.subscription(42, "ai:plans")).isTrue();
         assertThat(renderedButton("Назад").getCallbackData()).isEqualTo("ai:pass");
         assertThat(bot.subscription(42, renderedButton("start · 100 ⭐ / 30 дней").getCallbackData())).isTrue();
-        assertThat(renderedButton("Подписаться").getUrl()).isEqualTo("https://t.me/$fixture");
+        assertThat(renderedButton("Условия").getCallbackData()).isEqualTo("billing:terms");
+        assertThat(renderedButton("Поддержка по оплате").getCallbackData()).isEqualTo("billing:support");
+        assertThat(renderedButton("Принимаю условия").getUrl()).isEqualTo("https://t.me/$fixture");
         assertThat(renderedButton("Назад").getCallbackData()).isEqualTo("ai:plans");
         var invoice = ArgumentCaptor.forClass(CreateInvoiceLink.class);
         verify(client).execute(invoice.capture());

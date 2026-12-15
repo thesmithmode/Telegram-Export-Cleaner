@@ -48,7 +48,7 @@ class BotStarsTest {
         var adapter = mock(AiProviders.Adapter.class);
         when(adapter.id()).thenReturn("openai");
         when(providers.get("openai")).thenReturn(adapter);
-        passes = new RecapPasses(db, RecapPassesTest.vault(db), providers, json, RecapPassesTest.CONFIG);
+        passes = new RecapPasses(db, RecapPassesTest.vault(db), providers, json, RecapPassesTest.CONFIG, "", "fixture terms", 999L);
         when(users.resolveLanguage(anyLong())).thenReturn(BotLanguage.EN);
         stars = new BotStars(client, passes, i18n, users, messenger, gate);
     }
@@ -172,7 +172,7 @@ class BotStarsTest {
         assertThat(stars.handle(json.readValue("{\"message\":{\"text\":\"hello\"}}", Update.class))).isFalse();
         assertThat(stars.support(42, "/start")).isFalse();
         var disabled = new RecapPasses(null, null, null, json, "");
-        assertThat(new BotStars(client, disabled, i18n, users, messenger, gate).support(42, "/terms")).isFalse();
+        assertThat(new BotStars(client, disabled, i18n, users, messenger, gate).support(42, "/terms")).isTrue();
     }
 
     @ParameterizedTest
@@ -182,9 +182,9 @@ class BotStarsTest {
         assertThat(stars.support(42, "/paysupport")).isTrue();
         assertThat(stars.support(42, "/terms")).isTrue();
         var text = ArgumentCaptor.forClass(String.class);
-        verify(messenger, times(2)).sendSensitive(eq(42L), text.capture(), isNull());
+        verify(messenger, times(2)).sendSensitive(eq(42L), text.capture(), any());
         assertThat(text.getAllValues()).allSatisfy(line ->
-                assertThat(line).contains(passes.support, passes.terms).doesNotContain("{", "bot.ai."));
+                assertThat(line).doesNotContain(passes.support, passes.terms, "{", "bot.ai."));
         String offer = i18n.msg(language, "bot.ai.pass_offer", "25", "40", "512", "route1",
                 passes.terms, passes.support);
         assertThat(offer).contains("25", "40", "512", "route1", passes.terms, passes.support)

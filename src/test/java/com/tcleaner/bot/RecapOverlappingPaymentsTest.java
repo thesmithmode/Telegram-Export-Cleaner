@@ -39,7 +39,7 @@ class RecapOverlappingPaymentsTest {
     }
 
     private RecapPasses restarted() {
-        return new RecapPasses(db, RecapPassesTest.vault(db), providers, new ObjectMapper(), RecapPassesTest.CONFIG);
+        return new RecapPasses(db, RecapPassesTest.vault(db), providers, new ObjectMapper(), RecapPassesTest.CONFIG, "", "fixture terms", 999L);
     }
 
     private String approve() {

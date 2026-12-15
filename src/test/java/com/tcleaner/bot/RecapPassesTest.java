@@ -66,7 +66,7 @@ class RecapPassesTest {
     }
 
     private RecapPasses configure(String config) {
-        return new RecapPasses(db, vault, providers, new ObjectMapper(), config);
+        return new RecapPasses(db, vault, providers, new ObjectMapper(), config, "", "fixture terms", 999L);
     }
 
     private String settled() {
@@ -366,19 +366,20 @@ class RecapPassesTest {
     @Test
     void managedOnlySetupHasNoLegacyAccess() {
         var recurring = new RecapPasses(db, vault, providers, new ObjectMapper(), "",
-                "fixture", "https://example.test/recurring", "@new_support");
+                "fixture", "fixture terms", 999L);
         assertThat(recurring.access(42)).isEmpty();
         assertThatThrownBy(() -> recurring.generateFree(42, "Question", "Export", () -> {}))
                 .isInstanceOf(RecapPasses.Exhausted.class);
     }
 
     @Test
-    void recurringSetupOverridesLegacyContactsAndBlocksOlderInvoices() {
+    void recurringSetupSeparatesLegacyContactsAndBlocksOlderInvoices() {
         String draft = passes.order(42);
         var recurring = new RecapPasses(db,vault,providers,new ObjectMapper(),CONFIG,
-                "fixture","https://example.test/recurring","@new_support");
-        assertThat(recurring.terms).isEqualTo("https://example.test/recurring");
-        assertThat(recurring.support).isEqualTo("@new_support");
+                "fixture","fixture terms", 999L);
+        assertThat(recurring.subscriptionText).isEqualTo("fixture terms");
+        assertThat(recurring.terms).isEqualTo("https://example.test/terms");
+        assertThat(recurring.support).isEqualTo("@test_support");
         assertThat(recurring.salesOpen()).isFalse();
         assertThat(recurring.invoiceOrder(42)).isEmpty();
         assertThat(recurring.approve(42,draft,"legacy","XTR",25)).isFalse();
@@ -387,12 +388,16 @@ class RecapPassesTest {
 
     @Test
     void missingContactsOrDisabledVaultCannotAcceptPayments() {
+        var pending = new RecapPasses(db, vault, providers, new ObjectMapper(), CONFIG);
+        assertThat(pending.salesOpen()).isFalse();
+        assertThat(pending.invoiceOrder(42)).isEmpty();
+        assertThat(pending.approve(42, passes.order(42), "pending", "XTR", 25)).isFalse();
         for (var incomplete : List.of(
-                new RecapPasses(db,vault,providers,new ObjectMapper(),"","fixture","","@support"),
-                new RecapPasses(db,vault,providers,new ObjectMapper(),"","fixture","https://example.test",""),
-                new RecapPasses(db,null,providers,new ObjectMapper(),"","fixture","https://example.test","@support"),
+                new RecapPasses(db,vault,providers,new ObjectMapper(),"","fixture","",999L),
+                new RecapPasses(db,vault,providers,new ObjectMapper(),"","fixture","fixture terms", 0),
+                new RecapPasses(db,null,providers,new ObjectMapper(),"","fixture","fixture terms", 999L),
                 new RecapPasses(db,new AiVault(db,"",""),providers,new ObjectMapper(),"",
-                        "fixture","https://example.test","@support"))) {
+                        "fixture","fixture terms", 999L))) {
             assertThat(incomplete.recurringEnabled()).isFalse();
             assertThat(incomplete.routes()).isEmpty();
             assertThat(incomplete.active(42)).isEmpty();
