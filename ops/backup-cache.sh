@@ -115,9 +115,19 @@ backup_db() (
         if [[ "$violations" != 0 ]]; then
             echo "Dashboard foreign key violations: $violations (table, parent, count)" >&2
             sqlite3 -readonly "$tmp" 'SELECT [table],parent,count(*) FROM pragma_foreign_key_check GROUP BY 1,2;' >&2 || return 1
-            applied=$(sqlite3 -readonly "$tmp" "SELECT count(*) FROM DATABASECHANGELOG WHERE ID='recover-bot-users' AND AUTHOR='app';") || return 1
-            migration="$(dirname "$0")/../src/main/resources/db/changelog/recover-bot-users.sql"
-            if [[ "$applied" != 0 || ! -s "$migration" ]]; then
+            local id
+            local -a pending=()
+            for id in recover-bot-users recover-export-chats; do
+                applied=$(sqlite3 -readonly "$tmp" "SELECT count(*) FROM DATABASECHANGELOG WHERE ID='$id' AND AUTHOR='app';") || return 1
+                [[ "$applied" == 0 ]] || continue
+                migration="$(dirname "$0")/../src/main/resources/db/changelog/$id.sql"
+                if [[ ! -s "$migration" ]]; then
+                    echo "ERROR: missing recovery migration $id" >&2
+                    return 1
+                fi
+                pending+=("$migration")
+            done
+            if (( ${#pending[@]} == 0 )); then
                 echo "ERROR: dashboard references broken without a pending recovery migration" >&2
                 return 1
             fi
@@ -125,14 +135,14 @@ backup_db() (
             # Roll back before compression to retain the pre-upgrade state.
             remaining=$({
                 echo 'PRAGMA foreign_keys=ON; BEGIN;'
-                cat "$migration" || exit 1
+                cat "${pending[@]}" || exit 1
                 echo 'SELECT count(*) FROM pragma_foreign_key_check; ROLLBACK;'
             } | sqlite3 -bail "$tmp") || return 1
             if [[ "$remaining" != 0 ]]; then
                 echo "ERROR: dashboard migration leaves $remaining foreign key violations" >&2
                 return 1
             fi
-            echo "Dashboard recovery verified on snapshot; Liquibase will restore missing bot_users"
+            echo "Dashboard recovery verified on snapshot; Liquibase will apply pending migrations"
         fi
     fi
 
