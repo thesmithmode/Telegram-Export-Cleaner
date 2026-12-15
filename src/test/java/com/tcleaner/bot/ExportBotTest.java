@@ -226,6 +226,97 @@ class ExportBotTest {
     }
 
     @Test
+    void paidSupportRoutesOnlyPrivateCommandsAndDoesNotConsumeExportRequests() {
+        var stars = mock(BotStars.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot,"stars",stars);
+        when(stars.support(42L,"/paysupport")).thenReturn(true);
+        when(stars.support(42L,"/terms")).thenReturn(true);
+        bot.consume(createTextMessageUpdate(42,"/terms"));
+        bot.consume(createTextMessageUpdate(42,"/paysupport"));
+        var group = createTextMessageUpdate(42,"/terms");
+        group.getMessage().setChat(Chat.builder().id(-100L).type("supergroup").build());
+        bot.consume(group);
+        verify(stars).support(42L,"/terms");
+        verify(stars).support(42L,"/paysupport");
+        bot.consume(createTextMessageUpdate(42,"@test_chat"));
+        verify(messengerMock).sendWithKeyboard(eq(42L),contains("Чат: @test_chat"),any());
+    }
+
+    @Test
+    void paidSupportAndLanguageSetupNeverReceiveMisplacedCredentials() {
+        var stars = mock(BotStars.class);
+        var ai = mock(BotAiFlow.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot,"stars",stars);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot,"aiFlow",ai);
+        String key = "sk-proj-synthetic_not_a_real_key1234";
+        var caption = createTextMessageUpdate(44,null);
+        caption.getMessage().setCaption(key);
+        bot.consume(caption);
+        bot.consume(createTextMessageUpdate(45,"/paysupport "+key));
+        when(userUpserterMock.getLanguage(46L)).thenReturn(Optional.empty());
+        bot.consume(createTextMessageUpdate(46,key));
+        for (long user=44; user<=46; user++) verify(messengerMock).deleteSensitiveMessage(user,1);
+        verify(stars,never()).support(eq(45L),anyString());
+        verify(ai,never()).message(any(),any());
+    }
+
+    @Test
+    void paidConsentIsNotAcknowledgedBeforeAdmission() throws Exception {
+        var ai = mock(BotAiFlow.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
+        var started = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(ai.callback(any(), any(), any())).thenAnswer(call -> {
+            started.countDown();
+            release.await(10, TimeUnit.SECONDS);
+            return true;
+        });
+        var update = createCallbackUpdate(42, "ai:charge:consent");
+        update.setUpdateId(42);
+        try {
+            bot.consume(List.of(update));
+            assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(bot.nextUpdatesRequest(42).getOffset()).isLessThanOrEqualTo(42);
+        } finally {
+            release.countDown();
+        }
+        org.awaitility.Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                .until(() -> bot.nextUpdatesRequest(42).getOffset() == 43);
+    }
+
+    @Test
+    void saturatedOwnerQueueDefersRecapConsentUntilAdmission() throws Exception {
+        var ai = mock(BotAiFlow.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", ai);
+        var started = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(ai.callback(any(), any(), any())).thenAnswer(call -> {
+            started.countDown();
+            assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+            return true;
+        });
+        var batch = new java.util.ArrayList<Update>();
+        for (int id = 1; id <= 16; id++) {
+            var filler = createCallbackUpdate(42, "ai:add");
+            filler.setUpdateId(id);
+            batch.add(filler);
+        }
+        var consent = createCallbackUpdate(42, "ai:charge:consent");
+        consent.setUpdateId(17);
+        batch.add(consent);
+        try {
+            bot.consume(batch);
+            assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(bot.nextUpdatesRequest(17).getOffset()).isEqualTo(17);
+        } finally {
+            release.countDown();
+        }
+        org.awaitility.Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                .until(() -> bot.nextUpdatesRequest(17).getOffset() == 18);
+        verify(ai).callback(eq(consent.getCallbackQuery()), any(), any());
+    }
+
+    @Test
     void receiptDatabaseFailurePreventsAcknowledgingThisAndLaterUpdates() {
         var stars = mock(BotStars.class);
         org.springframework.test.util.ReflectionTestUtils.setField(bot, "stars", stars);

@@ -163,6 +163,10 @@ echo ok
                                 return 0
                             fi
                             [[ $1 == inspect && $MODE != unknown ]] || return 1
+                            if [[ "$*" == *Config.Env* ]]; then
+                                echo DASHBOARD_DB_PATH=/data/stats/dashboard.db
+                                return 0
+                            fi
                             case "$*" in
                                 *telegram-export-java-bot*) name=dashboard ;;
                                 *telegram-export-worker*) name=cache ;;

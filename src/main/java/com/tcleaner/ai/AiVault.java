@@ -23,7 +23,8 @@ import java.util.UUID;
 
 @Service
 public class AiVault {
-    public static final int MAX_BYTES = 2 * 1024 * 1024;
+    /** Maximum stored export is strictly smaller than 1 MiB. */
+    public static final int MAX_BYTES = 1_048_575;
     static final long OWNER_SNAPSHOT_LIMIT = 16L * 1024 * 1024;
     private static final long GLOBAL_SNAPSHOT_LIMIT = 256L * 1024 * 1024;
     private static final long RETENTION = Duration.ofHours(24).toSeconds();
@@ -236,46 +237,66 @@ public class AiVault {
     public void save(long owner, String provider, byte[] key, boolean verified) {
         String revision = UUID.randomUUID().toString();
         byte[] sealed = seal(key, credentialContext(owner, provider, revision));
-        db.update("""
-                INSERT INTO ai_credentials(owner, provider, revision, verified, secret) VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(owner, provider) DO UPDATE SET revision = excluded.revision,
-                    verified = excluded.verified, secret = excluded.secret
-                """, owner, provider, revision, verified ? 1 : 0, sealed);
+        try {
+            db.update("""
+                    INSERT INTO ai_credentials(owner, provider, revision, verified, secret) VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(owner, provider) DO UPDATE SET revision = excluded.revision,
+                        verified = excluded.verified, secret = excluded.secret
+                    """, owner, provider, revision, verified ? 1 : 0, sealed);
+        } finally {
+            Arrays.fill(sealed, (byte) 0);
+        }
     }
 
-    public record Profile(Credential credential, String modelId, int inputBudget, int outputTokens) { }
+    public record Profile(Credential credential, String modelId, int inputBudget, int outputTokens, String effort) {
+        public String displayName() {
+            return effort == null ? modelId : modelId + " · " + effort;
+        }
+
+        public Profile(Credential credential, String modelId, int inputBudget, int outputTokens) {
+            this(credential, modelId, inputBudget, outputTokens, null);
+        }
+    }
 
     public java.util.Optional<Profile> activeProfile(long owner) {
         return db.query("""
-                SELECT c.provider, c.revision, p.model_id, p.input_budget, p.output_tokens
+                SELECT c.provider, c.revision, p.model_id, p.input_budget, p.output_tokens, p.effort
                 FROM ai_recap_profiles p JOIN ai_credentials c
                   ON c.owner = p.owner AND c.provider = p.provider AND c.revision = p.revision
                 WHERE p.owner = ? AND c.verified = 1
                 """, (rs, row) -> new Profile(new Credential(rs.getString(1), rs.getString(2), true),
-                rs.getString(3), rs.getInt(4), rs.getInt(5)), owner).stream().findFirst();
+                rs.getString(3), rs.getInt(4), rs.getInt(5), rs.getString(6)), owner).stream().findFirst();
     }
 
     public List<Profile> profiles(long owner) {
         return db.query("""
-                SELECT c.provider, c.revision, p.model_id, p.input_budget, p.output_tokens
+                SELECT c.provider, c.revision, p.model_id, p.input_budget, p.output_tokens, p.effort
                 FROM ai_recap_connections p JOIN ai_credentials c
                   ON c.owner = p.owner AND c.provider = p.provider AND c.revision = p.revision
                 WHERE p.owner = ? AND c.verified = 1 ORDER BY p.provider
                 """, (rs, row) -> new Profile(new Credential(rs.getString(1), rs.getString(2), true),
-                rs.getString(3), rs.getInt(4), rs.getInt(5)), owner);
+                rs.getString(3), rs.getInt(4), rs.getInt(5), rs.getString(6)), owner);
     }
 
     public boolean setDefault(long owner, String provider, String revision) {
         return db.update("""
-                INSERT INTO ai_recap_profiles(owner, provider, revision, model_id, input_budget, output_tokens)
-                SELECT p.owner, p.provider, p.revision, p.model_id, p.input_budget, p.output_tokens
+                INSERT INTO ai_recap_profiles(owner, provider, revision, model_id, input_budget, output_tokens, effort)
+                SELECT p.owner, p.provider, p.revision, p.model_id, p.input_budget, p.output_tokens, p.effort
                 FROM ai_recap_connections p JOIN ai_credentials c
                   ON c.owner = p.owner AND c.provider = p.provider AND c.revision = p.revision
                 WHERE p.owner = ? AND p.provider = ? AND p.revision = ? AND c.verified = 1
                 ON CONFLICT(owner) DO UPDATE SET provider = excluded.provider, revision = excluded.revision,
                     model_id = excluded.model_id, input_budget = excluded.input_budget,
-                    output_tokens = excluded.output_tokens
+                    output_tokens = excluded.output_tokens, effort = excluded.effort
                 """, owner, provider, revision) == 1;
+    }
+
+    /** Select the service recap route while retaining every saved BYOK connection. */
+    public boolean useService(long owner, String revision) {
+        if (owner <= 0 || revision == null || revision.isBlank()) {
+            return false;
+        }
+        return db.update("DELETE FROM ai_recap_profiles WHERE owner = ? AND revision = ?", owner, revision) == 1;
     }
 
     /** Save only the revision selected before the asynchronous probe, without replacing an unrelated default. */
@@ -310,18 +331,18 @@ public class AiVault {
 
     private void writeProfile(long owner, String provider, AiProviders.Model model) {
         db.update("""
-                INSERT INTO ai_recap_connections(owner, provider, revision, model_id, input_budget, output_tokens)
-                SELECT owner, provider, revision, ?, ?, ? FROM ai_credentials WHERE owner = ? AND provider = ?
+                INSERT INTO ai_recap_connections(owner, provider, revision, model_id, input_budget, output_tokens, effort)
+                SELECT owner, provider, revision, ?, ?, ?, ? FROM ai_credentials WHERE owner = ? AND provider = ?
                 ON CONFLICT(owner, provider) DO UPDATE SET revision = excluded.revision, model_id = excluded.model_id,
-                    input_budget = excluded.input_budget, output_tokens = excluded.output_tokens
-                """, model.id(), model.inputBudget(), model.outputTokens(), owner, provider);
+                    input_budget = excluded.input_budget, output_tokens = excluded.output_tokens, effort = excluded.effort
+                """, model.id(), model.inputBudget(), model.outputTokens(), model.effort(), owner, provider);
         db.update("""
-                INSERT INTO ai_recap_profiles(owner, provider, revision, model_id, input_budget, output_tokens)
-                SELECT owner, provider, revision, ?, ?, ? FROM ai_credentials WHERE owner = ? AND provider = ?
+                INSERT INTO ai_recap_profiles(owner, provider, revision, model_id, input_budget, output_tokens, effort)
+                SELECT owner, provider, revision, ?, ?, ?, ? FROM ai_credentials WHERE owner = ? AND provider = ?
                 ON CONFLICT(owner) DO UPDATE SET provider = excluded.provider, revision = excluded.revision,
                     model_id = excluded.model_id, input_budget = excluded.input_budget,
-                    output_tokens = excluded.output_tokens WHERE ai_recap_profiles.provider = excluded.provider
-                """, model.id(), model.inputBudget(), model.outputTokens(), owner, provider);
+                    output_tokens = excluded.output_tokens, effort = excluded.effort WHERE ai_recap_profiles.provider = excluded.provider
+                """, model.id(), model.inputBudget(), model.outputTokens(), model.effort(), owner, provider);
     }
 
     /** Replace a saved profile only if the probed credential is still current. */
@@ -330,15 +351,19 @@ public class AiVault {
                                  AiProviders.Model model) {
         String revision = UUID.randomUUID().toString();
         byte[] sealed = seal(key, credentialContext(owner, provider, revision));
-        int updated = db.update("""
-                UPDATE ai_credentials SET revision = ?, verified = 1, secret = ?
-                WHERE owner = ? AND provider = ? AND revision = ?
-                """, revision, sealed, owner, provider, expectedRevision);
-        if (updated != 1) {
-            return false;
+        try {
+            int updated = db.update("""
+                    UPDATE ai_credentials SET revision = ?, verified = 1, secret = ?
+                    WHERE owner = ? AND provider = ? AND revision = ?
+                    """, revision, sealed, owner, provider, expectedRevision);
+            if (updated != 1) {
+                return false;
+            }
+            writeProfile(owner, provider, model);
+            return true;
+        } finally {
+            Arrays.fill(sealed, (byte) 0);
         }
-        writeProfile(owner, provider, model);
-        return true;
     }
 
     public void revokeVerification(long owner, Credential key) {
@@ -469,18 +494,18 @@ public class AiVault {
             byte[] encrypted = seal(plain, "recap:" + owner + ":" + id);
             int changed = db.update("""
                     INSERT INTO ai_recap_recovery(id, owner, export_id, provider, revision, instruction,
-                                                  retryable, expires_at, model_id, input_budget, output_tokens, disable_thinking, unsent)
-                    SELECT ?, owner, id, ?, ?, ?, ?, expires_at, ?, ?, ?, ?, ? FROM ai_exports
+                                                  retryable, expires_at, model_id, input_budget, output_tokens, disable_thinking, unsent, effort)
+                    SELECT ?, owner, id, ?, ?, ?, ?, expires_at, ?, ?, ?, ?, ?, ? FROM ai_exports
                     WHERE owner = ? AND id = ? AND expires_at > ?
                     ON CONFLICT(owner, export_id) DO UPDATE SET id = excluded.id, provider = excluded.provider,
                         revision = excluded.revision, instruction = excluded.instruction,
                         retryable = excluded.retryable, expires_at = excluded.expires_at, model_id = excluded.model_id,
-                        input_budget = excluded.input_budget, output_tokens = excluded.output_tokens,
+                        input_budget = excluded.input_budget, output_tokens = excluded.output_tokens, effort = excluded.effort,
                         disable_thinking = excluded.disable_thinking, unsent = excluded.unsent
                     WHERE ai_recap_recovery.unsent IS NULL OR excluded.unsent IS NOT NULL
                     """, id, credential.provider(), credential.revision(), encrypted,
                     retryable ? 1 : 0, model.id(), model.inputBudget(), model.outputTokens(),
-                    model.disableThinking() ? 1 : 0, answer == null ? null : seal(answer, "delivery:" + owner + ":" + id),
+                    model.disableThinking() ? 1 : 0, answer == null ? null : seal(answer, "delivery:" + owner + ":" + id), model.effort(),
                     owner, exportId, Instant.now().getEpochSecond());
             if (changed != 1) {
                 throw new Unavailable();
@@ -565,7 +590,7 @@ public class AiVault {
     public java.util.Optional<Recovery> recovery(long owner, String id) {
         return db.query("""
                 SELECT r.export_id, r.provider, r.revision, r.instruction, r.retryable, r.model_id,
-                       r.input_budget, r.output_tokens, r.disable_thinking
+                       r.input_budget, r.output_tokens, r.disable_thinking, r.effort
                 FROM ai_recap_recovery r JOIN ai_exports e ON e.owner = r.owner AND e.id = r.export_id
                 WHERE r.owner = ? AND r.id = ? AND r.expires_at > ?
                 """, (rs, row) -> {
@@ -574,7 +599,7 @@ public class AiVault {
                 return new Recovery(id, rs.getString(1), rs.getString(2), rs.getString(3),
                         new String(plain, java.nio.charset.StandardCharsets.UTF_8), rs.getBoolean(5),
                         new AiProviders.Model(rs.getString(6), rs.getInt(7), null, null,
-                                rs.getInt(8), rs.getBoolean(9)));
+                                rs.getInt(8), rs.getBoolean(9)).withEffort(rs.getString(10)));
             } finally {
                 Arrays.fill(plain, (byte) 0);
             }

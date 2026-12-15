@@ -8,7 +8,18 @@
               data-off=#{stars.off},data-resume=#{stars.resume},data-pause=#{stars.pause},
               data-stop=#{stars.stop},data-start=#{stars.start},data-credit=#{stars.credit},
               data-grant=#{stars.grant},data-conflict=#{stars.conflict},data-done=#{stars.done},
-              data-error=#{stars.error},data-unknown=#{stars.unknown},data-loading=#{overview.loading}">
+              data-error=#{stars.error},data-unknown=#{stars.unknown},data-loading=#{overview.loading},
+              data-rights=#{stars.rights},data-history=#{stars.history},data-plans=#{stars.plans},
+              data-save=#{stars.save},data-reset=#{stars.reset},data-add=#{stars.add},data-subtract=#{stars.subtract},
+              data-set=#{stars.set},data-free=#{stars.free},data-paid=#{stars.paid},data-gift=#{stars.gift},
+              data-edit=#{stars.edit},data-no-rights=#{stars.noRights},data-reason=#{stars.reason},
+              data-reserve=#{stars.reserve},data-revenue=#{stars.revenue},data-enabled=#{stars.enabled},
+              data-disabled=#{stars.disabled},data-owner=#{stars.owner},data-plan=#{stars.plan},
+              data-until=#{stars.until},data-remaining=#{stars.remaining},data-quota=#{stars.quota},
+              data-kind=#{stars.kind},data-delta=#{stars.delta},data-date=#{stars.date},data-actor=#{stars.actor},
+              data-refresh=#{stars.refresh},data-search=#{stars.search},data-gift-title=#{stars.giftTitle},
+              data-operation=#{stars.operation},data-days=#{stars.days},data-ready=#{stars.ready},
+              data-unlimited=#{stars.unlimited}">
     <div class="page-heading">
         <h1 th:text="#{stars.title}">Telegram Stars</h1>
         <button id="stars-refresh" class="btn" type="button" disabled th:text="#{stars.refresh}">Refresh</button>
@@ -26,69 +37,149 @@
     <section class="stars-grid" id="stars-summary" hidden>
         <article class="stars-card stars-net">
             <h2 th:text="#{stars.net}">Stars after refunds</h2>
-            <div class="stars-value">
-                <svg width="26" height="26" viewBox="0 0 24 24" aria-hidden="true">
-                    <path fill="currentColor" d="M12 1 15.4 8.1 23.2 9.2 17.6 14.7 18.9 22.5 12 18.8 5.1 22.5 6.4 14.7.8 9.2 8.6 8.1Z"/>
-                </svg>
-                <bdi id="stars-net">—</bdi>
-            </div>
+            <div class="stars-value"><bdi id="stars-net">—</bdi></div>
             <dl>
                 <div><dt th:text="#{stars.gross}">Received</dt><dd id="stars-gross"></dd></div>
                 <div><dt th:text="#{stars.returned}">Returned</dt><dd id="stars-returned"></dd></div>
+                <div><dt th:text="#{stars.paymentsToReview}">Payments to review</dt><dd id="stars-review"></dd></div>
             </dl>
         </article>
         <article class="stars-card">
-            <h2 th:text="#{stars.current}">Active passes</h2>
-            <div class="stars-value" id="stars-current">—</div>
-            <dl>
-                <div><dt th:text="#{stars.purchases}">Purchases</dt><dd id="stars-purchases"></dd></div>
-                <div><dt th:text="#{stars.refunds}">Refunds</dt><dd id="stars-refunds"></dd></div>
-            </dl>
+            <h2 th:text="#{stars.current}">Active passes</h2><div class="stars-value" id="stars-current">—</div>
+            <dl><div><dt th:text="#{stars.purchases}">Purchases</dt><dd id="stars-purchases"></dd></div>
+                <div><dt th:text="#{stars.refunds}">Refunds</dt><dd id="stars-refunds"></dd></div></dl>
         </article>
         <article class="stars-card">
-            <h2 th:text="#{stars.today}">Attempts today (UTC)</h2>
-            <div class="stars-value" id="stars-today">—</div>
-            <dl>
-                <div><dt th:text="#{stars.paid}">Paid</dt><dd id="stars-paid"></dd></div>
-                <div><dt th:text="#{stars.free}">Free</dt><dd id="stars-free"></dd></div>
-            </dl>
+            <h2 th:text="#{stars.today}">Attempts today (UTC)</h2><div class="stars-value" id="stars-today">—</div>
+            <dl><div><dt th:text="#{stars.paid}">Paid</dt><dd id="stars-paid"></dd></div>
+                <div><dt th:text="#{stars.free}">Free</dt><dd id="stars-free"></dd></div></dl>
+        </article>
+        <article class="stars-card">
+            <h2 th:text="#{stars.reserve}">Minimum prepaid reserve</h2>
+            <div class="stars-value"><bdi id="stars-reserve">—</bdi> USD</div>
+            <dl><div><dt th:text="#{stars.credits}">Prepaid credits</dt><dd id="stars-credits"></dd></div></dl>
         </article>
     </section>
 
-    <section class="stars-ledger" id="stars-ledger" aria-labelledby="stars-heading" hidden>
-        <div class="stars-heading">
-            <h2 id="stars-heading" th:text="#{stars.purchases}">Purchases</h2>
-            <span id="stars-count"></span>
+    <nav class="stars-tabs" role="tablist" th:attr="aria-label=#{stars.title}">
+        <button type="button" role="tab" id="stars-tab-rights" aria-controls="stars-rights" aria-selected="true" th:text="#{stars.rights}">Rights</button>
+        <button type="button" role="tab" id="stars-tab-history" aria-controls="stars-history" aria-selected="false" th:text="#{stars.history}">History</button>
+        <button type="button" role="tab" id="stars-tab-plans" aria-controls="stars-plans" aria-selected="false" th:text="#{stars.plans}">Plans</button>
+        <button type="button" role="tab" id="stars-tab-payments" aria-controls="stars-payments" aria-selected="false" th:text="#{stars.paymentsToReview}">Payments to review</button>
+    </nav>
+
+    <section class="stars-panel" id="stars-rights" role="tabpanel" aria-labelledby="stars-tab-rights">
+        <div class="stars-toolbar">
+            <label for="stars-owner-filter" th:text="#{stars.owner}">Telegram ID</label>
+            <input id="stars-owner-filter" type="search" inputmode="numeric" autocomplete="off">
+            <button type="button" id="stars-search-rights" class="btn" th:text="#{stars.search}">Search</button>
+            <button type="button" id="stars-gift-open" class="btn" th:text="#{stars.giftTitle}">Gift access</button>
         </div>
-        <p class="stars-help" th:text="#{stars.limit}"></p>
-        <table id="stars-table" aria-labelledby="stars-heading">
-            <thead>
-            <tr>
-                <th scope="col" id="stars-user">Telegram ID</th>
-                <th scope="col" id="stars-state" th:text="#{events.col.status}">Status</th>
-                <th scope="col" id="stars-until" th:text="#{stars.until}">Expiry (MSK)</th>
-                <th scope="col" id="stars-remaining" th:text="#{stars.remaining}">Remaining</th>
-                <th scope="col" id="stars-grants" th:text="#{stars.grants}">Compensations</th>
-                <th scope="col" id="stars-actions" th:text="#{stars.actions}">Actions</th>
-            </tr>
-            </thead>
-            <tbody id="stars-body"></tbody>
-        </table>
-        <p id="stars-empty" hidden th:text="#{stars.empty}">No purchases</p>
-        <div id="stars-pager" class="stars-pager">
-            <button type="button" id="stars-prev" class="btn" th:text="#{stars.prev}">Previous</button>
-            <bdi id="stars-page"></bdi>
-            <button type="button" id="stars-next" class="btn" th:text="#{stars.next}">Next</button>
+        <div class="stars-ledger" id="stars-rights-ledger" hidden>
+            <table id="stars-rights-table">
+                <thead><tr><th th:text="#{stars.owner}">Owner</th><th th:text="#{stars.access}">Access</th>
+                    <th th:text="#{stars.plan}">Plan</th><th th:text="#{stars.until}">Expires</th>
+                    <th th:text="#{stars.remaining}">Remaining / quota</th><th th:text="#{stars.actions}">Actions</th></tr></thead>
+                <tbody id="stars-rights-body"></tbody>
+            </table>
+            <p id="stars-rights-empty" hidden th:text="#{stars.noRights}">No rights found.</p>
+            <div class="stars-pager"><button type="button" id="stars-rights-prev" class="btn" th:text="#{stars.prev}">Previous</button>
+                <bdi id="stars-rights-page"></bdi><button type="button" id="stars-rights-next" class="btn" th:text="#{stars.next}">Next</button></div>
+        </div>
+        <form class="stars-override" id="stars-override-form">
+            <h2 th:text="#{stars.overrideTitle}">Future period override</h2>
+            <label for="stars-override-plan" th:text="#{stars.plan}">Plan</label>
+            <select id="stars-override-plan" required></select>
+            <label for="stars-override-quota" th:text="#{stars.quota}">Quota</label>
+            <input id="stars-override-quota" type="number" min="0" max="10000" required>
+            <label for="stars-override-reason" th:text="#{stars.reason}">Reason</label>
+            <input id="stars-override-reason" type="text" maxlength="500" required>
+            <button type="submit" class="btn btn--primary" th:text="#{stars.save}">Save</button>
+            <button type="button" id="stars-override-reset" class="btn" th:text="#{stars.reset}">Reset</button>
+            <p th:text="#{stars.overrideHelp}">Applies to future periods for this owner and plan. Existing balances are unchanged.</p>
+        </form>
+    </section>
+
+    <section class="stars-panel" id="stars-payments" role="tabpanel" aria-labelledby="stars-tab-payments" hidden>
+        <div class="stars-ledger" id="stars-payments-ledger" hidden>
+            <table><thead><tr>
+                <th th:text="#{stars.owner}">Telegram ID</th><th th:text="#{stars.paymentCharge}">Telegram payment ID</th>
+                <th>Stars</th><th th:text="#{stars.paymentReceived}">Received at</th>
+                <th th:text="#{stars.paymentRetry}">Next refund attempt</th>
+            </tr></thead><tbody id="stars-payments-body"></tbody></table>
+            <p id="stars-payments-empty" hidden th:text="#{stars.noHistory}">No operations found.</p>
+            <div class="stars-pager"><button type="button" id="stars-payments-prev" class="btn" th:text="#{stars.prev}">Previous</button>
+                <bdi id="stars-payments-page"></bdi><button type="button" id="stars-payments-next" class="btn" th:text="#{stars.next}">Next</button></div>
+        </div>
+    </section>
+
+    <section class="stars-panel" id="stars-history" role="tabpanel" aria-labelledby="stars-tab-history" hidden>
+        <div class="stars-toolbar">
+            <label for="stars-history-owner" th:text="#{stars.owner}">Telegram ID</label>
+            <input id="stars-history-owner" type="search" inputmode="numeric" autocomplete="off">
+            <button type="button" id="stars-search-history" class="btn" th:text="#{stars.search}">Search</button>
+        </div>
+        <h2 th:text="#{stars.history}">Usage history</h2>
+        <div class="stars-ledger" id="stars-usage-ledger" hidden>
+            <table id="stars-usage-table"><thead><tr>
+                <th th:text="#{stars.date}">Date</th><th th:text="#{stars.owner}">Owner</th>
+                <th th:text="#{stars.kind}">Operation</th><th th:text="#{stars.plan}">Plan</th>
+                <th th:text="#{stars.delta}">Change</th><th th:text="#{stars.bytes}">Bytes</th>
+                <th th:text="#{stars.tokens}">Input tokens</th><th th:text="#{stars.cached}">Cached tokens</th>
+                <th th:text="#{stars.output}">Output tokens</th><th th:text="#{stars.actor}">Actor</th><th th:text="#{stars.reason}">Reason</th>
+            </tr></thead><tbody id="stars-usage-body"></tbody></table>
+            <p id="stars-usage-empty" hidden th:text="#{stars.noHistory}">No operations found.</p>
+            <div class="stars-pager"><button type="button" id="stars-usage-prev" class="btn" th:text="#{stars.prev}">Previous</button>
+                <bdi id="stars-usage-page"></bdi><button type="button" id="stars-usage-next" class="btn" th:text="#{stars.next}">Next</button></div>
+        </div>
+        <h2 th:text="#{stars.purchases}">Paid periods</h2>
+        <div class="stars-ledger" id="stars-ledger" hidden>
+            <table id="stars-table"><thead><tr>
+                <th th:text="#{stars.owner}">Telegram ID</th><th th:text="#{events.col.status}">Status</th>
+                <th th:text="#{stars.until}">Expires</th><th th:text="#{stars.remaining}">Remaining</th>
+                <th th:text="#{stars.grants}">Compensations</th><th th:text="#{stars.actions}">Actions</th>
+            </tr></thead><tbody id="stars-body"></tbody></table>
+            <p id="stars-empty" hidden th:text="#{stars.empty}">No purchases.</p>
+            <div id="stars-pager" class="stars-pager"><button type="button" id="stars-prev" class="btn" th:text="#{stars.prev}">Previous</button>
+                <bdi id="stars-page"></bdi><button type="button" id="stars-next" class="btn" th:text="#{stars.next}">Next</button></div>
+        </div>
+    </section>
+
+    <section class="stars-panel" id="stars-plans" role="tabpanel" aria-labelledby="stars-tab-plans" hidden>
+        <h2 th:text="#{stars.plans}">Plans</h2>
+        <p th:text="#{stars.planHelp}">Changes apply to new periods. A 2× USD reserve is required.</p>
+        <div class="stars-ledger" id="stars-plans-ledger" hidden>
+            <table id="stars-plans-table"><thead><tr><th th:text="#{stars.plan}">Plan</th>
+                <th th:text="#{stars.price}">Price (Stars)</th><th th:text="#{stars.quota}">Credits</th>
+                <th th:text="#{stars.reserve}">Reserve (USD)</th><th th:text="#{stars.revenue}">Revenue (USD)</th>
+                <th th:text="#{stars.enabled}">Enabled</th><th th:text="#{stars.reason}">Reason</th><th></th></tr></thead>
+                <tbody id="stars-plans-body"></tbody></table>
         </div>
     </section>
 
     <dialog id="stars-dialog" aria-labelledby="stars-question" aria-describedby="stars-detail">
-        <h2 id="stars-question"></h2>
-        <p id="stars-detail"></p>
-        <div class="stars-buttons">
-            <button type="button" id="stars-cancel" class="btn" autofocus th:text="#{stars.cancel}">Cancel</button>
-            <button type="button" id="stars-confirm" class="btn btn--primary"></button>
-        </div>
+        <form method="dialog" id="stars-action-form">
+            <h2 id="stars-question"></h2><p id="stars-detail"></p>
+            <label for="stars-operation" th:text="#{stars.operation}">Operation</label>
+            <select id="stars-operation"><option value="add" th:text="#{stars.add}">Add</option>
+                <option value="subtract" th:text="#{stars.subtract}">Subtract</option><option value="set" th:text="#{stars.set}">Set remaining</option></select>
+            <label for="stars-amount" th:text="#{stars.amount}">Amount</label><input id="stars-amount" type="number" min="0" max="10000" required>
+            <label for="stars-action-reason" th:text="#{stars.reason}">Reason</label><input id="stars-action-reason" type="text" maxlength="500" required>
+            <div class="stars-buttons"><button type="button" id="stars-cancel" class="btn" th:text="#{stars.cancel}">Cancel</button>
+                <button type="submit" id="stars-confirm" class="btn btn--primary" th:text="#{stars.save}">Save</button></div>
+        </form>
+    </dialog>
+    <dialog id="stars-gift-dialog" aria-labelledby="stars-gift-heading">
+        <form id="stars-gift-form">
+            <h2 id="stars-gift-heading" th:text="#{stars.giftTitle}">Gift access</h2>
+            <label for="stars-gift-owner" th:text="#{stars.owner}">Telegram ID</label><input id="stars-gift-owner" inputmode="numeric" required>
+            <label for="stars-gift-plan" th:text="#{stars.plan}">Plan</label><select id="stars-gift-plan" required></select>
+            <label for="stars-gift-quota" th:text="#{stars.quota}">Quota</label><input id="stars-gift-quota" type="number" min="1" max="10000" required>
+            <label for="stars-gift-days" th:text="#{stars.days}">Days</label><input id="stars-gift-days" type="number" min="1" max="3650" required>
+            <label for="stars-gift-reason" th:text="#{stars.reason}">Reason</label><input id="stars-gift-reason" type="text" maxlength="500" required>
+            <div class="stars-buttons"><button type="button" id="stars-gift-cancel" class="btn" th:text="#{stars.cancel}">Cancel</button>
+                <button type="submit" class="btn btn--primary" th:text="#{stars.save}">Save</button></div>
+        </form>
     </dialog>
     <script th:src="@{/dashboard/js/pages/stars.js}" defer></script>
 </div>

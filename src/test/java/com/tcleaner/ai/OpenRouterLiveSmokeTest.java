@@ -16,7 +16,7 @@ class OpenRouterLiveSmokeTest {
     void freeRouterRecapsOneSyntheticExport() {
         String configuredKey = System.getenv("OPENROUTER_API_KEY");
         if (configuredKey == null || configuredKey.isBlank()) {
-            fail("OPENROUTER_API_KEY is required for the explicitly requested live smoke");
+            fail("OPENROUTER_API_KEY is required for the OpenRouter live smoke test");
         }
 
         byte[] key = configuredKey.getBytes(StandardCharsets.US_ASCII);
