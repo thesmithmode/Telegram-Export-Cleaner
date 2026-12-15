@@ -5,9 +5,10 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
-import org.sqlite.SQLiteConnection;
 
-import javax.sql.DataSource;
+
+import java.nio.channels.FileChannel;
+import java.nio.file.StandardOpenOption;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -16,7 +17,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.Comparator;
-import java.util.concurrent.TimeUnit;
+
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Short-term recovery points, independent of host archives and their rotation. */
@@ -24,61 +25,87 @@ import java.util.concurrent.atomic.AtomicBoolean;
 @ConditionalOnProperty(name = "dashboard.snapshots.enabled", havingValue = "true")
 public class DashboardSnapshots {
     private static final org.slf4j.Logger LOG = LoggerFactory.getLogger(DashboardSnapshots.class);
-    private final DataSource source;
+    private static final String[] TABLES = {
+            "recap_sales", "recap_orders", "recap_free_day", "recap_plans", "recap_free", "recap_overrides",
+            "recap_usage", "recap_jobs", "recap_bonus", "recap_recurring", "recap_checkouts", "recap_adjustments",
+            "recap_refunds", "recap_grants", "recap_payment_review", "recap_job_allocations"
+    };
+    private final Path source;
     private final Path directory;
     private final AtomicBoolean busy = new AtomicBoolean();
 
-    public DashboardSnapshots(DataSource source, @Value("${DASHBOARD_DB_PATH}") String database) {
-        this.source = source;
-        directory = Path.of(database).toAbsolutePath().resolveSibling("checkpoints");
+    public DashboardSnapshots(@Value("${DASHBOARD_DB_PATH}") String database) {
+        source = Path.of(database).toAbsolutePath();
+        directory = source.resolveSibling("finance");
     }
 
-    @Scheduled(initialDelay = 5, fixedDelay = 60, timeUnit = TimeUnit.MINUTES)
+    @Scheduled(cron = "0 17 */3 * * *", zone = "UTC")
     void schedule() {
         if (!busy.compareAndSet(false, true)) return;
         Thread.startVirtualThread(() -> {
             try {
-                snapshot();
-                LOG.info("Dashboard checkpoint verified");
+                if (snapshot()) LOG.info("Financial checkpoint verified");
             } catch (Exception ex) {
-                LOG.error("Dashboard checkpoint failed", ex);
+                LOG.error("Financial checkpoint failed", ex);
             } finally {
                 busy.set(false);
             }
         });
     }
 
-    public void snapshot() throws SQLException, IOException {
+    public boolean snapshot() throws SQLException, IOException {
+        var guard = source.resolveSibling(".backup.lock");
+        try {
+            Files.createFile(guard);
+        } catch (java.nio.file.FileAlreadyExistsException exists) {
+            // The host backup uses the same inode with an exclusive POSIX lock.
+        }
+        try (var channel = FileChannel.open(guard, StandardOpenOption.READ);
+             var lock = channel.tryLock(0, Long.MAX_VALUE, true)) {
+            if (lock == null) {
+                LOG.info("Full backup in progress, skipping financial checkpoint");
+                return false;
+            }
+            return writeSnapshot();
+        }
+    }
+
+    private boolean writeSnapshot() throws SQLException, IOException {
         Files.createDirectories(directory, PosixFilePermissions.asFileAttribute(
                 PosixFilePermissions.fromString("rwx------")));
-        var tmp = Files.createTempFile(directory, ".snapshot-", ".tmp",
-                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+        if (Files.getFileStore(directory).getUsableSpace() < 268435456L) {
+            throw new IOException("Insufficient space for financial checkpoint");
+        }
+        var tmp = directory.resolve(".pending");
+        Files.deleteIfExists(tmp);
+        Files.createFile(tmp, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
         try {
-            try (var connection = source.getConnection(); var statement = connection.createStatement()) {
-                try (var size = statement.executeQuery("""
-                        SELECT page_count * page_size FROM pragma_page_count, pragma_page_size
-                        """)) {
-                    if (!size.next() || Files.getFileStore(directory).getUsableSpace() < 2 * size.getLong(1) + 268435456L) {
-                        throw new IOException("Insufficient space for dashboard checkpoint");
-                    }
+            // A new SQLite file never contains free pages from the export database.
+            try (var db = DriverManager.getConnection("jdbc:sqlite:" + tmp);
+                 var attach = db.prepareStatement("ATTACH DATABASE ? AS live");
+                 var statement = db.createStatement()) {
+                statement.executeQuery("PRAGMA journal_mode=MEMORY").close();
+                attach.setString(1, source.toUri() + "?mode=ro");
+                attach.execute();
+                db.setAutoCommit(false);
+                for (String table : TABLES) {
+                    statement.execute("CREATE TABLE main." + table + " AS SELECT * FROM live." + table + " ORDER BY rowid");
                 }
-                var db = connection.unwrap(SQLiteConnection.class).getDatabase();
-                if (db.backup("main", tmp.toString(), null) != 0) throw new SQLException("SQLite backup failed");
+                db.commit();
             }
             try (var check = DriverManager.getConnection("jdbc:sqlite:" + tmp.toUri() + "?mode=ro&immutable=1");
-                 var statement = check.createStatement()) {
-                try (var result = statement.executeQuery("PRAGMA integrity_check")) {
-                    if (!result.next() || !"ok".equals(result.getString(1))) throw new SQLException("Invalid snapshot");
-                }
-                statement.executeQuery("SELECT charge FROM recap_orders LIMIT 1").close();
-                statement.executeQuery("SELECT charge FROM recap_recurring LIMIT 1").close();
+                 var statement = check.createStatement();
+                 var result = statement.executeQuery("PRAGMA integrity_check")) {
+                if (!result.next() || !"ok".equals(result.getString(1))) throw new SQLException("Invalid snapshot");
             }
-            var target = directory.resolve("dashboard-" + System.currentTimeMillis() + ".db");
-            Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE);
             try (var files = Files.list(directory)) {
-                var old = files.filter(p -> p.getFileName().toString().matches("dashboard-[0-9]{13}[.]db"))
-                        .filter(p -> !p.equals(target)).sorted(Comparator.reverseOrder()).skip(5).toList();
-                for (var file : old) Files.delete(file);
+                var old = files.filter(p -> p.getFileName().toString().matches("stars-[0-9]{13}[.]db"))
+                        .sorted(Comparator.reverseOrder()).toList();
+                if (!old.isEmpty() && Files.mismatch(tmp, old.getFirst()) == -1) return false;
+                var target = directory.resolve("stars-" + System.currentTimeMillis() + ".db");
+                Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE);
+                for (int i = 3; i < old.size(); i++) Files.delete(old.get(i));
+                return true;
             }
         } finally {
             Files.deleteIfExists(tmp);

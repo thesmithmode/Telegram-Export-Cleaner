@@ -73,7 +73,7 @@ class RecapRedeployTest {
         assertThat(db.queryForObject("PRAGMA synchronous", Integer.class)).isEqualTo(2);
         assertThat(db.queryForObject("PRAGMA foreign_keys", Integer.class)).isEqualTo(1);
         assertThat(db.queryForObject("PRAGMA journal_mode", String.class)).isEqualTo("wal");
-        var backups = new DashboardSnapshots(source, path.toString());
+        var backups = new DashboardSnapshots(path.toString());
         try (var writer = source.getConnection(); var st = writer.createStatement()) {
             st.execute("PRAGMA wal_autocheckpoint=0");
             st.executeUpdate("""
@@ -85,23 +85,70 @@ class RecapRedeployTest {
                     VALUES(43,'start','paid',unixepoch()+5000)
                     """);
             assertThat(Files.size(temp.resolve("dashboard.db-wal"))).isPositive();
-            var dir = Files.createDirectory(temp.resolve("checkpoints"));
-            for (int i = 0; i < 6; i++) Files.createFile(dir.resolve("dashboard-100000000000" + i + ".db"));
-            backups.snapshot();
+            assertThat(backups.snapshot()).isTrue();
+            st.executeUpdate("UPDATE ai_recap_profiles SET model_id='private-model'");
+            assertThat(backups.snapshot()).isFalse();
+            for (int i = 0; i < 5; i++) {
+                st.executeUpdate("UPDATE recap_orders SET remaining=" + (82+i) + " WHERE charge='paid'");
+                assertThat(backups.snapshot()).isTrue();
+            }
         }
         Path latest;
-        try (var files = Files.list(temp.resolve("checkpoints"))) {
+        try (var files = Files.list(temp.resolve("finance"))) {
             var snapshots = files.sorted().toList();
-            assertThat(snapshots).hasSize(6);
+            assertThat(snapshots).hasSize(4);
             latest = snapshots.getLast();
         }
-        String restoredUrl = "jdbc:sqlite:" + Files.copy(latest, temp.resolve("restored.db"));
+        var snapshot = new JdbcTemplate(new DriverManagerDataSource("jdbc:sqlite:" + latest));
+        assertThat(snapshot.queryForList("SELECT name FROM sqlite_master WHERE type='table'", String.class))
+                .hasSize(16).allMatch(name -> name.startsWith("recap_"));
+        String restoredUrl = "jdbc:sqlite:" + temp.resolve("restored.db");
+        migrate(restoredUrl);
+        var base = new JdbcTemplate(new DriverManagerDataSource(restoredUrl));
+        base.update("INSERT INTO ai_recap_profiles VALUES(42,'openai','rev','gpt-4.1',28000,1024,NULL)");
+        try (var connection = DriverManager.getConnection(restoredUrl); var statement = connection.createStatement()) {
+            statement.execute("ATTACH DATABASE '" + latest + "' AS finance");
+            org.springframework.jdbc.datasource.init.ScriptUtils.executeSqlScript(connection,
+                    new org.springframework.core.io.FileSystemResource("ops/restore-finance.sql"));
+        }
         migrate(restoredUrl);
         var restored = new JdbcTemplate(new DriverManagerDataSource(restoredUrl));
         assertThat(restored.queryForObject("SELECT remaining FROM recap_orders WHERE charge='legacy'", Integer.class)).isEqualTo(7);
         assertThat(restored.queryForObject("SELECT remaining FROM recap_orders JOIN recap_recurring USING(charge) WHERE charge='paid'", Integer.class)).isEqualTo(86);
         assertThat(restored.queryForObject("SELECT model_id FROM ai_recap_profiles WHERE effort IS NULL", String.class)).isEqualTo("gpt-4.1");
         assertThat(restored.queryForObject("PRAGMA integrity_check", String.class)).isEqualTo("ok");
+    }
+
+    @Test
+    @org.junit.jupiter.api.condition.EnabledOnOs(org.junit.jupiter.api.condition.OS.LINUX)
+    void financialSnapshotYieldsToTheHostBackup(@TempDir Path temp) throws Exception {
+        var dashboard = Files.createDirectory(temp.resolve("dashboard"));
+        var path = Files.createFile(dashboard.resolve("dashboard.db"));
+        var bin = Files.createDirectory(temp.resolve("bin"));
+        // Pause the real host script inside the SQLite backup step, with both locks held.
+        var sqlite = Files.writeString(bin.resolve("sqlite3"), """
+                #!/bin/bash
+                echo locked
+                while [ ! -e "$TELEGRAM_CLEANER_BASE/release" ]; do sleep 0.05; done
+                exit 1
+                """);
+        assertThat(sqlite.toFile().setExecutable(true)).isTrue();
+        var builder = new ProcessBuilder("bash", "ops/backup-cache.sh");
+        builder.environment().put("PATH", bin + ":" + System.getenv("PATH"));
+        builder.environment().put("BACKUP_LOCKFILE", temp.resolve("backup.lock").toString());
+        builder.environment().put("TELEGRAM_CLEANER_BASE", temp.toString());
+        Files.writeString(path, "fixture");
+        var full = builder.start();
+        try {
+            var reader = full.inputReader();
+            assertThat(reader.readLine()).contains("skipping messages");
+            assertThat(reader.readLine()).isEqualTo("locked");
+            assertThat(new DashboardSnapshots(path.toString()).snapshot()).isFalse();
+            assertThat(dashboard.resolve("finance")).doesNotExist();
+        } finally {
+            Files.createFile(temp.resolve("release"));
+            assertThat(full.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        }
     }
 
     private void migrate(String url) throws Exception {

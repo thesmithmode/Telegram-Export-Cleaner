@@ -2,7 +2,7 @@
 # Daily SQLite backup for message cache and dashboard DBs.
 #
 # Usage in root user crontab (`sudo crontab -e`):
-#   0 4 * * * TELEGRAM_CLEANER_BASE=/root/telegram-cleaner /root/telegram-export-cleaner/ops/backup-cache.sh >> /var/log/telegram-cleaner-backup.log 2>&1
+#   0 4 * * * TELEGRAM_CLEANER_BASE=/root/telegram-cleaner /root/telegram-export-cleaner/.production-current/ops/backup-cache.sh >> /var/log/telegram-cleaner-backup.log 2>&1
 #
 # Expects the following layout under $BASE:
 #   cache/messages.db        — written by python-worker
@@ -20,6 +20,23 @@ set -uo pipefail
 umask 077
 
 BASE="${TELEGRAM_CLEANER_BASE:-/var/lib/telegram-cleaner}"
+# FileChannel uses POSIX record locks on Linux, distinct from flock(1).
+# Keep the existing host flock as well for compatibility with older full backups.
+if [[ -d "$BASE/dashboard" && ${1:-} != --finance-locked ]]; then
+    exec python3 - "$BASE/dashboard/.backup.lock" "$0" <<'PYLOCK'
+import fcntl
+import os
+import sys
+try:
+    fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o644)
+    os.fchmod(fd, 0o644)
+except FileExistsError:
+    fd = os.open(sys.argv[1], os.O_RDWR | os.O_NOFOLLOW)
+fcntl.lockf(fd, fcntl.LOCK_EX)
+os.set_inheritable(fd, True)
+os.execvp("bash", ["bash", sys.argv[2], "--finance-locked"])
+PYLOCK
+fi
 BACKUPS="$BASE/backups"
 # Include sub-second UTC time and PID so a pre-deploy checkpoint cannot be
 # overwritten by another deploy or the scheduled backup on the same day.
