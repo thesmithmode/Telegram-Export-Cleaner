@@ -921,7 +921,7 @@ class ExportBotCallbackHandlerTest {
             when(noPublisher.getIfAvailable()).thenReturn(null);
             ExportJobProducer realProducer = new ExportJobProducer(
                     redis, new ObjectMapper().registerModule(new JavaTimeModule()), "telegram_export", noPublisher,
-                    mock(BotUserUpserter.class));
+                    mock(BotUserUpserter.class), mock(ExportAccess.class));
 
             BotI18n i18n = new BotI18n(newTestMessageSource());
             BotKeyboards keyboards = new BotKeyboards(i18n);

@@ -19,7 +19,8 @@
               data-kind=#{stars.kind},data-delta=#{stars.delta},data-date=#{stars.date},data-actor=#{stars.actor},
               data-refresh=#{stars.refresh},data-search=#{stars.search},data-gift-title=#{stars.giftTitle},
               data-operation=#{stars.operation},data-days=#{stars.days},data-ready=#{stars.ready},
-              data-unlimited=#{stars.unlimited}">
+              data-unlimited=#{stars.unlimited},data-premium=#{stars.premium},data-give=#{stars.give},
+              data-premium_grant=#{stars.give},data-premium_revoke=#{stars.revoke},data-revoke=#{stars.revoke},data-benefit=#{stars.benefit}">
     <div class="page-heading">
         <h1 th:text="#{stars.title}">Telegram Stars</h1>
         <button id="stars-refresh" class="btn" type="button" disabled th:text="#{stars.refresh}">Refresh</button>
@@ -71,9 +72,10 @@
     <section class="stars-panel" id="stars-rights" role="tabpanel" aria-labelledby="stars-tab-rights">
         <div class="stars-toolbar">
             <label for="stars-owner-filter" th:text="#{stars.owner}">Telegram ID</label>
-            <input id="stars-owner-filter" type="search" inputmode="numeric" autocomplete="off">
+            <input id="stars-owner-filter" type="search" th:value="${param.owner != null ? param.owner[0] : ''}" inputmode="numeric" autocomplete="off">
             <button type="button" id="stars-search-rights" class="btn" th:text="#{stars.search}">Search</button>
-            <button type="button" id="stars-gift-open" class="btn" th:text="#{stars.giftTitle}">Gift access</button>
+            <button type="button" id="stars-gift-open" class="btn" th:text="#{stars.giftTitle}">Gift points</button>
+            <button type="button" id="stars-premium" class="btn" th:text="#{stars.give}">Grant lifetime Premium</button>
         </div>
         <div class="stars-ledger" id="stars-rights-ledger" hidden>
             <table id="stars-rights-table">
@@ -160,11 +162,13 @@
     <dialog id="stars-dialog" aria-labelledby="stars-question" aria-describedby="stars-detail">
         <form method="dialog" id="stars-action-form">
             <h2 id="stars-question"></h2><p id="stars-detail"></p>
-            <label for="stars-operation" th:text="#{stars.operation}">Operation</label>
-            <select id="stars-operation"><option value="add" th:text="#{stars.add}">Add</option>
-                <option value="subtract" th:text="#{stars.subtract}">Subtract</option><option value="set" th:text="#{stars.set}">Set remaining</option></select>
-            <label for="stars-amount" th:text="#{stars.amount}">Amount</label><input id="stars-amount" type="number" min="0" max="10000" required>
-            <label for="stars-action-reason" th:text="#{stars.reason}">Reason</label><input id="stars-action-reason" type="text" maxlength="500" required>
+            <div id="stars-balance-fields">
+                <label for="stars-operation" th:text="#{stars.operation}">Operation</label>
+                <select id="stars-operation"><option value="add" th:text="#{stars.add}">Add</option>
+                    <option value="subtract" th:text="#{stars.subtract}">Subtract</option><option value="set" th:text="#{stars.set}">Set remaining</option></select>
+                <label for="stars-amount" th:text="#{stars.amount}">Amount</label><input id="stars-amount" type="number" min="0" max="10000" required>
+                <label for="stars-action-reason" th:text="#{stars.reason}">Reason</label><input id="stars-action-reason" type="text" maxlength="500" required>
+            </div>
             <div class="stars-buttons"><button type="button" id="stars-cancel" class="btn" th:text="#{stars.cancel}">Cancel</button>
                 <button type="submit" id="stars-confirm" class="btn btn--primary" th:text="#{stars.save}">Save</button></div>
         </form>

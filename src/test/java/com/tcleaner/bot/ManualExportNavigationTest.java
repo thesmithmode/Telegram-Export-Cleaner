@@ -103,6 +103,55 @@ class ManualExportNavigationTest {
     }
 
     @Test
+    void lockedRangesOfferPlansAndReturnToTheSameChatAndFreePreset() {
+        when(producer.historyLocked(OWNER)).thenReturn(true);
+        when(producer.requiresPremium(OWNER, null)).thenReturn(true);
+        when(producer.requiresPremium(OWNER, "2020-01-01T00:00:00")).thenReturn(true);
+        var passes = mock(RecapPasses.class);
+        when(passes.recurringEnabled()).thenReturn(true);
+        org.springframework.test.util.ReflectionTestUtils.setField(keyboards, "passes", passes);
+        when(messenger.editMessage(eq(OWNER), eq(7), anyString(), any())).thenAnswer(call -> {
+            text = call.getArgument(2);
+            screen = call.getArgument(3);
+            return 7;
+        });
+        press(BotKeyboards.NEW_EXPORT);
+        enter("@channel_a");
+        var all = screen.getKeyboard().getFirst().getFirst();
+        assertThat(all.getText()).startsWith("🔒");
+        press(all.getCallbackData());
+        assertThat(text).contains("30", ExportAccess.firstFreeDate().format(BotInputParser.dateFormat()));
+        assertThat(screen.getKeyboard().getFirst().getFirst().getCallbackData()).isEqualTo("ai:plans");
+        click("bot.button.back");
+        assertThat(text).contains("@channel_a");
+        click("bot.button.date_range");
+        var start = screen.getKeyboard().getFirst().getFirst();
+        assertThat(start.getText()).startsWith("🔒");
+        press(start.getCallbackData());
+        assertThat(text).startsWith("🔒");
+        click("bot.button.back");
+        click("bot.button.date_range");
+        enter("01.01.2020");
+        assertThat(text).startsWith("🔒");
+        verify(producer).getActiveExport(OWNER); // Only the initial target check.
+        click("bot.button.last_30d");
+        verify(producer).enqueue(eq(OWNER), eq(OWNER), anyString(), isNull(),
+                eq(ExportAccess.firstFreeDate() + "T00:00:00"), anyString(), isNull(), isNull(), anyString(), eq("30d"));
+        verify(messenger, never()).sendWithKeyboard(eq(OWNER), anyString(), any());
+    }
+
+    @Test
+    void lostPremiumAtEnqueueOpensFreeChoiceWithoutCreatingARetry() {
+        when(producer.enqueue(eq(OWNER), eq(OWNER), anyString(), isNull(), isNull(), isNull(), anyString()))
+                .thenThrow(new ExportAccess.PremiumRequired());
+        enter("@channel_a");
+        click("bot.button.export_all");
+        assertThat(text).startsWith("🔒");
+        assertThat(screen.getKeyboard().getFirst().getFirst().getCallbackData()).isEqualTo("billing:support");
+        assertThat(sessions.get(OWNER).getState()).isEqualTo(UserSession.State.AWAITING_DATE_CHOICE);
+    }
+
+    @Test
     void callbackWithoutPayloadIsAcknowledgedWithoutChangingTheDraft() {
         enter("@channel_a");
         var original = screen;

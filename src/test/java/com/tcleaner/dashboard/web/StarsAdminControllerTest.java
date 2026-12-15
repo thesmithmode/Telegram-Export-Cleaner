@@ -79,6 +79,40 @@ class StarsAdminControllerTest {
     }
 
     @Test
+    void lifetimePremiumIsAuditedAndIndependentOfPaymentsAndPoints() throws Exception {
+        var access = new com.tcleaner.bot.ExportAccess(db);
+        db.update("UPDATE recap_orders SET remaining=0 WHERE owner=42");
+        assertThat(access.historyLocked(42)).isFalse();
+        for (long id : new long[]{51, 61, 71, 88}) assertThat(access.historyLocked(id)).isTrue();
+        for (long id : new long[]{42, 88}) {
+            String grant = "{\"owner\":" + id + ",\"enabled\":true}";
+            mvc.perform(post(API + "/premium").with(user(DashboardTestUsers.admin())).with(csrf())
+                    .contentType(MediaType.APPLICATION_JSON).content(grant)).andExpect(status().isNoContent());
+            assertThat(access.historyLocked(id)).isFalse();
+            mvc.perform(post(API + "/premium").with(user(DashboardTestUsers.admin())).with(csrf())
+                    .contentType(MediaType.APPLICATION_JSON).content(grant)).andExpect(status().isConflict());
+            mvc.perform(get(API + "/rights").param("owner", Long.toString(id)).with(user(DashboardTestUsers.admin())))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.content[*].source",
+                            org.hamcrest.Matchers.hasItem("premium")));
+            mvc.perform(post(API + "/premium").with(user(DashboardTestUsers.admin())).with(csrf())
+                    .contentType(MediaType.APPLICATION_JSON).content("{\"owner\":" + id + ",\"enabled\":false}"))
+                    .andExpect(status().isNoContent());
+            assertThat(access.historyLocked(id)).isEqualTo(id != 42);
+            assertThat(db.queryForList("SELECT kind FROM recap_usage WHERE owner=? AND plan_id='premium' AND delta=0 ORDER BY id",
+                    String.class, id)).containsExactly("premium_grant", "premium_revoke");
+        }
+        assertThat(db.queryForObject("SELECT remaining FROM recap_orders WHERE owner=42", Integer.class)).isZero();
+        assertThat(db.queryForObject("SELECT count(*) FROM recap_orders WHERE owner=88", Integer.class)).isZero();
+        db.update("UPDATE recap_orders SET expires=unixepoch()+2700000 WHERE owner=42");
+        assertThat(access.historyLocked(42)).isTrue();
+        for (String invalid : new String[]{"{\"owner\":0,\"enabled\":true}", "{\"owner\":42}",
+                "{\"owner\":4503599627370496,\"enabled\":true}"}) {
+            mvc.perform(post(API + "/premium").with(user(DashboardTestUsers.admin())).with(csrf())
+                    .contentType(MediaType.APPLICATION_JSON).content(invalid)).andExpect(status().isBadRequest());
+        }
+    }
+
+    @Test
     void rejectsInvalidOwnerFiltersAndPageBounds() throws Exception {
         for (String endpoint : new String[]{API, API + "/rights", API + "/usage"}) {
             for (String[] invalid : new String[][]{{"page", "-1"}, {"size", "0"}, {"size", "101"}}) {
@@ -218,6 +252,17 @@ class StarsAdminControllerTest {
     }
 
     @Test
+    void userCardLinksToTheMatchingAccessFilter() throws Exception {
+        mvc.perform(get("/dashboard/user/42").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk())
+                .andExpect(content().string(org.hamcrest.Matchers.containsString("/dashboard/stars?owner=42")));
+        mvc.perform(get("/dashboard/stars").param("owner", "42").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk())
+                .andExpect(content().string(org.hamcrest.Matchers.matchesPattern(
+                        "(?s).*<input[^>]*id=\"stars-owner-filter\"[^>]*value=\"42\"[^>]*>.*")));
+    }
+
+    @Test
     void onlyVerifiedOwnerMayReadOrMutateAndPostsNeedCsrf() throws Exception {
         for (String endpoint : new String[]{"/dashboard/stars", API, API + "/rights", API + "/usage",
                 API + "/plans", API + "/payment-review", API + "/overrides?owner=42"}) {
@@ -229,13 +274,13 @@ class StarsAdminControllerTest {
         }
         mvc.perform(get("/dashboard/stars").with(user(DashboardTestUsers.admin())))
                 .andExpect(status().isOk()).andExpect(view().name("dashboard/stars"));
-        for (String endpoint : new String[]{API + "/sales", API + "/" + ACTIVE + "/compensate"}) {
+        for (String endpoint : new String[]{API + "/sales", API + "/premium", API + "/" + ACTIVE + "/compensate"}) {
             mvc.perform(post(endpoint).with(user(DashboardTestUsers.admin()))
                     .contentType(MediaType.APPLICATION_JSON).content("{}")).andExpect(status().isForbidden());
             mvc.perform(post(endpoint).with(csrf()).with(user(DashboardTestUsers.admin(1001L)))
                     .contentType(MediaType.APPLICATION_JSON).content("{}")).andExpect(status().isForbidden());
         }
-        for (String endpoint : new String[]{API + "/balance", API + "/override", API + "/gift", API + "/plans/plus"}) {
+        for (String endpoint : new String[]{API + "/balance", API + "/premium", API + "/override", API + "/gift", API + "/plans/plus"}) {
             mvc.perform(post(endpoint).with(csrf()).with(user(DashboardTestUsers.user("reader", 42)))
                     .contentType(MediaType.APPLICATION_JSON).content("{}")).andExpect(status().isForbidden());
             mvc.perform(post(endpoint).with(csrf()).with(user(DashboardTestUsers.admin(1001L)))
@@ -449,7 +494,8 @@ class StarsAdminControllerTest {
                 """);
         new ResourceDatabasePopulator(new ClassPathResource("db/changelog/recap-admin.sql")).execute(source);
         new ResourceDatabasePopulator(new ClassPathResource("db/changelog/recap-quota.sql"),
-                new ClassPathResource("db/changelog/recap-recurring.sql")).execute(source);
+                new ClassPathResource("db/changelog/recap-recurring.sql"),
+                new ClassPathResource("db/changelog/export-premium.sql")).execute(source);
         var vault = new AiVault(prior, Base64.getEncoder().encodeToString(new byte[32]), "");
         var admin = new StarsAdminController(prior, vault, "configured", true, 999L);
         var page = admin.overview(DashboardTestUsers.admin(), 0, 20);

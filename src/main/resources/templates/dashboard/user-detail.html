@@ -1,5 +1,6 @@
 <!DOCTYPE html>
 <html lang="ru" xmlns:th="http://www.thymeleaf.org"
+      xmlns:sec="http://www.thymeleaf.org/extras/spring-security"
       th:replace="~{dashboard/layout :: layout(title=#{userDetail.title}, content=~{::user-detail-content})}">
 <body>
 
@@ -10,6 +11,8 @@
 <div th:fragment="user-detail-content" class="user-detail"
      th:attr="data-bot-user-id=${botUserId}">
     <h1 th:text="#{userDetail.heading}">Пользователь</h1>
+    <a sec:authorize="hasRole('ADMIN')" class="btn"
+       th:href="@{/dashboard/stars(owner=${botUserId})}" th:text="#{stars.rights}">Access and points</a>
 
     <div th:replace="~{dashboard/fragments/period-filter :: period-filter}"></div>
     <p class="tec-caption" th:text="#{stats.delivered}"></p>
