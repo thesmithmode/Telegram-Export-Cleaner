@@ -147,11 +147,11 @@ class BotStars {
                     return true;
                 }
                 String payload=subscriptions.upgrade(owner,target);
-                var estimate=subscriptions.estimate(owner,payload);
+                var estimate=new RecapSubscriptions.Estimate(target.price(),target.quota());
                 String link=client.execute(CreateInvoiceLink.builder().title(text(owner,"sub_invoice_title"))
                         .description(text(owner,"sub_upgrade_invoice",target.id(),estimate.amount(),estimate.points()))
                         .payload(payload).providerToken("").currency("XTR")
-                        .price(new org.telegram.telegrambots.meta.api.objects.payments.LabeledPrice(target.id(),estimate.amount())).build());
+                        .price(new org.telegram.telegrambots.meta.api.objects.payments.LabeledPrice(target.id(),estimate.amount())).subscriptionPeriod(2592000).build());
                 var keyboard=InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
                         InlineKeyboardButton.builder().text(text(owner,"sub_upgrade_pay",estimate.amount())).url(link).build())).keyboardRow(back(owner, "ai:plans")).build();
                 messenger.trySendWithKeyboardOutcome(owner,text(owner,"sub_upgrade_consent",target.id(),estimate.amount(),estimate.points(),passes.terms,passes.support),keyboard);
@@ -162,7 +162,6 @@ class BotStars {
                 var target=subscriptions.plan(targetId);
                 if(target==null) { messenger.sendSensitive(owner,text(owner,"unavailable"),null); return true; }
                 var estimate=subscriptions.previewUpgrade(owner,target);
-                if(estimate.points()==0) { messenger.sendSensitive(owner,text(owner,"sub_upgrade_too_late"),null); return true; }
                 var keyboard=InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
                         InlineKeyboardButton.builder().text(text(owner,"sub_confirm_upgrade",estimate.amount()))
                                 .callbackData("ai:plan:upgrade:confirm:"+target.id()+":"+target.revision()+":"+subscriptions.state(owner).expires()).build()))

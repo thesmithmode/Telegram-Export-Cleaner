@@ -63,10 +63,10 @@ class RecapSubscriptionsTest {
         assertThat(passes.active(42)).isEmpty();
     }
 
-    @Test void proratedUpgradeUsesCurrentPeriodSnapshotAndZeroCreditFloor(@TempDir Path temp) {
+    @Test void fullUpgradePreservesOriginalBalanceAndExpiry(@TempDir Path temp) {
         JdbcTemplate db=database(temp);
         var clock = java.time.Clock.fixed(java.time.Instant.now(), java.time.ZoneOffset.UTC);
-        var service = new RecapSubscriptions(db, clock);
+        var service = new RecapSubscriptions(db);
         var passes=new RecapPasses(db,new AiVault(db,Base64.getEncoder().encodeToString(new byte[32]),""),
                 mock(AiProviders.class),new ObjectMapper(),"","synthetic-test-key","https://example.test/terms","@support_test");
         var start=service.plan("start");
@@ -80,26 +80,23 @@ class RecapSubscriptionsTest {
         assertThat(service.scheduleDowngrade(42,"plus")).isFalse();
         var plus=service.plan("plus");
         String upgrade=service.upgrade(42,plus);
-        var estimate=service.estimate(42,upgrade);
-        assertThat(estimate.amount()).isEqualTo(100);
-        assertThat(estimate.points()).isEqualTo(110);
-        assertThat(passes.approveSubscription(42,upgrade,"upgrade-checkout","XTR",estimate.amount())).isTrue();
-        assertThat(passes.recordUpgrade(42,upgrade,"XTR",estimate.amount(),"upgrade-charge")).isTrue();
-        assertThat(passes.recordUpgrade(42,upgrade,"XTR",estimate.amount(),"upgrade-charge")).isFalse();
-        assertThat(passes.active(42).orElseThrow().remaining()).isEqualTo(210);
+        var estimate=service.previewUpgrade(42,plus);
+        assertThat(estimate.amount()).isEqualTo(300);
+        assertThat(estimate.points()).isEqualTo(320);
+        db.update("UPDATE recap_orders SET remaining=40");
+        assertThat(passes.approveSubscription(42,upgrade,"upgrade-checkout","XTR",300)).isTrue();
+        int end=expires+1296000;
+        assertThat(passes.recordSubscription(42,upgrade,"XTR",300,"new",end,true,true)).isTrue();
+        assertThat(passes.recordSubscription(42,upgrade,"XTR",300,"new",end,true,true)).isFalse();
+        var balance=passes.active(42).orElseThrow();
+        assertThat(balance.remaining()).isEqualTo(360);
+        assertThat(balance.buckets()).containsExactly(new RecapPasses.Bucket(expires,40),new RecapPasses.Bucket(end,320));
         assertThat(service.state(42).plan()).isEqualTo("plus");
-        assertThat(service.state(42).pending()).isEqualTo("plus");
-        assertThat(passes.refundSubscription(42,upgrade,"XTR",estimate.amount(),"upgrade-charge")).isTrue();
-        assertThat(passes.active(42).orElseThrow().remaining()).isEqualTo(100);
-        assertThat(service.state(42).plan()).isEqualTo("start");
-        assertThat(passes.refundSubscription(42,upgrade,"XTR",estimate.amount(),"upgrade-charge")).isFalse();
-
-        assertThat(RecapSubscriptions.quote(200,220,1296000)).isEqualTo(new RecapSubscriptions.Estimate(100,110));
-        assertThat(RecapSubscriptions.quote(200,220,1)).isEqualTo(new RecapSubscriptions.Estimate(1,0));
-        db.update("UPDATE recap_orders SET expires=unixepoch()+1 WHERE owner=42");
-        int checkouts=db.queryForObject("SELECT count(*) FROM recap_checkouts",Integer.class);
-        assertThatThrownBy(()->service.upgrade(42,plus)).isInstanceOf(com.tcleaner.ai.AiVault.Unavailable.class);
-        assertThat(db.queryForObject("SELECT count(*) FROM recap_checkouts",Integer.class)).isEqualTo(checkouts);
+        assertThat(service.state(42).pending()).isNull();
+        assertThat(passes.refundSubscription(42,upgrade,"XTR",300,"new")).isTrue();
+        assertThat(passes.active(42).orElseThrow().remaining()).isEqualTo(40);
+        assertThat(service.state(42)).isNull();
+        assertThat(passes.refundSubscription(42,upgrade,"XTR",300,"new")).isFalse();
     }
 
     @Test void botMenuUsesPlanIdsAndCreatesRecurringStarsInvoiceLink(@TempDir Path temp) throws Exception {
@@ -171,9 +168,6 @@ class RecapSubscriptionsTest {
 
     @Test
     void invalidPeriodsAndUnsafePlanDeltasCannotBecomeInvoices(@TempDir Path temp) {
-        for (int[] args : new int[][]{{0,1,1},{1,-1,1},{1,1,0},{1,1,2_592_001}}) {
-            assertThatThrownBy(() -> RecapSubscriptions.quote(args[0],args[1],args[2])).isInstanceOf(AiVault.Unavailable.class);
-        }
         var db=database(temp);
         var service=new RecapSubscriptions(db);
         db.update("INSERT INTO recap_recurring(owner,plan_id,charge,expires) VALUES (42,'start','id',unixepoch()+5000)");

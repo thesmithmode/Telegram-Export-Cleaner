@@ -3,7 +3,7 @@ package com.tcleaner.bot;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import com.tcleaner.ai.AiVault;
-import java.time.Clock;
+
 import java.util.UUID;
 
 /** Persistence for Telegram Stars recurring billing and the owner's selected plan. */
@@ -13,15 +13,7 @@ class RecapSubscriptions {
     record State(String plan, String charge, long expires, boolean cancelled, String pending, boolean changedPlan, int paidPrice) { }
     record Estimate(int amount,int points) { }
     private final JdbcTemplate db;
-    private final Clock clock;
-    private static final long TERM = 2_592_000;
-    @org.springframework.beans.factory.annotation.Autowired
-    RecapSubscriptions(JdbcTemplate db) { this(db, Clock.systemUTC()); }
-
-    RecapSubscriptions(JdbcTemplate db, Clock clock) {
-        this.db = db;
-        this.clock = clock;
-    }
+    RecapSubscriptions(JdbcTemplate db) { this.db = db; }
 
     java.util.List<Plan> plans() {
         return db.query("SELECT id,price,quota,revision FROM recap_plans WHERE enabled=1 AND price>0 ORDER BY price,id",
@@ -58,67 +50,42 @@ class RecapSubscriptions {
         return payload;
     }
 
-    static Estimate quote(int priceDelta, int pointDelta, long seconds) {
-        if (priceDelta <= 0 || pointDelta <= 0 || seconds <= 0 || seconds > TERM) throw new AiVault.Unavailable();
-        return new Estimate((int) Math.ceilDiv(priceDelta * seconds, TERM), (int) (pointDelta * seconds / TERM));
-    }
-
-    private record Order(String id, long expires, int price, int quota) { }
-    private record Upgrade(Order order, long seconds, Estimate estimate) { }
-
-    private Upgrade upgradeSnapshot(long owner, Plan target) {
-        State state = state(owner);
-        if (state == null || target == null || state.plan().equals(target.id())) throw new AiVault.Unavailable();
-        Order order = db.query("""
-                SELECT id,expires,coalesce(plan_price,price),coalesce(plan_quota,quota)
-                FROM recap_orders WHERE owner=? AND plan_id=? AND refunded=0 AND charge IS NOT NULL
-                  AND expires>unixepoch() AND expires<=unixepoch()+2592000 ORDER BY expires LIMIT 1
-                """, (rs, i) -> new Order(rs.getString(1), rs.getLong(2), rs.getInt(3), rs.getInt(4)),
-                owner, state.plan()).stream().findFirst().orElseThrow(AiVault.Unavailable::new);
-        long seconds = order.expires() - clock.instant().getEpochSecond();
-        int priceDelta = target.price() - order.price();
-        int pointsDelta = target.quota() - order.quota();
-        // Compare in millionths of a dollar. An edited catalog must not make an upgrade loss-making.
-        if (priceDelta * 9945L < pointsDelta * 8448L) throw new AiVault.Unavailable();
-        return new Upgrade(order, seconds, quote(priceDelta, pointsDelta, seconds));
-    }
-
     Estimate previewUpgrade(long owner, Plan target) {
-        return upgradeSnapshot(owner, target).estimate();
+        State current = state(owner);
+        if (current == null || target == null || current.plan().equals(target.id())
+                || target.price() <= current.paidPrice() || !target.equals(plan(target.id()))) {
+            throw new AiVault.Unavailable();
+        }
+        return new Estimate(target.price(), target.quota());
     }
 
     String upgrade(long owner, Plan target) {
-        Upgrade snapshot = upgradeSnapshot(owner, target);
-        if (snapshot.estimate().points() == 0) throw new AiVault.Unavailable();
+        previewUpgrade(owner, target);
         String payload = "rs." + UUID.randomUUID();
         int created = db.update("""
-                INSERT INTO recap_checkouts(payload,owner,plan_id,price,quota,revision,purpose,
-                        order_id,quota_delta,period_seconds,plan_price)
-                SELECT ?,?,?,?,?,?,'upgrade',?,?,?,?
-                WHERE (SELECT paused FROM recap_sales WHERE id=1)=0 AND NOT EXISTS(
-                    SELECT 1 FROM recap_checkouts WHERE owner=? AND reserved_until>unixepoch())
-                """, payload, owner, target.id(), snapshot.estimate().amount(), target.quota(), target.revision(),
-                snapshot.order().id(), target.quota() - snapshot.order().quota(), snapshot.seconds(), target.price(), owner);
+                INSERT INTO recap_checkouts(payload,owner,plan_id,price,quota,revision,plan_price,order_id,replaces_charge)
+                SELECT ?,r.owner,?,?,?,?,?,o.id,r.charge
+                FROM recap_recurring r JOIN recap_orders o ON o.owner=r.owner AND r.expires=o.expires
+                  AND o.plan_id=r.plan_id AND o.refunded=0 AND o.charge IS NOT NULL
+                WHERE r.owner=? AND r.expires>unixepoch() AND r.expires<=unixepoch()+2592000
+                  AND r.plan_id<>? AND COALESCE(o.plan_price,o.price)<?
+                  AND (SELECT paused FROM recap_sales WHERE id=1)=0 AND NOT EXISTS(
+                    SELECT 1 FROM recap_checkouts WHERE owner=r.owner AND reserved_until>unixepoch())
+                LIMIT 1
+                """, payload, target.id(), target.price(), target.quota(), target.revision(), target.price(),
+                owner, target.id(), target.price());
         if (created != 1) throw new AiVault.Unavailable();
         return payload;
-    }
-
-    Estimate estimate(long owner, String payload) {
-        return db.query("""
-                SELECT price,quota_delta*period_seconds/2592000 FROM recap_checkouts
-                WHERE owner=? AND payload=? AND purpose='upgrade'
-                """, (rs, i) -> new Estimate(rs.getInt(1), rs.getInt(2)), owner, payload)
-                .stream().findFirst().orElseThrow(AiVault.Unavailable::new);
     }
 
     // A Telegram link can be opened from chat history. Invalidate drafts before re-enabling
     // the old contract, but preserve every authorized payment for delayed settlement.
     boolean prepareResume(long owner) {
         db.update("""
-                DELETE FROM recap_checkouts WHERE owner=? AND purpose='upgrade' AND pre_checkout IS NULL
+                DELETE FROM recap_checkouts WHERE owner=? AND (purpose='upgrade' OR replaces_charge IS NOT NULL) AND pre_checkout IS NULL
                 """,owner);
         return Boolean.FALSE.equals(db.queryForObject("""
-                SELECT EXISTS(SELECT 1 FROM recap_checkouts WHERE owner=? AND purpose='upgrade'
+                SELECT EXISTS(SELECT 1 FROM recap_checkouts WHERE owner=? AND (purpose='upgrade' OR replaces_charge IS NOT NULL)
                     AND reserved_until>unixepoch())
                 """,Boolean.class,owner));
     }

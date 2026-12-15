@@ -132,6 +132,30 @@ class RecapQuotaTest {
         assertThat(quota.queued(1)).isFalse();
     }
 
+    @Test
+    void splitHoldsSurviveRestartAndDiscountRestoresNewestCreditsFirst() {
+        db.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
+                VALUES ('z',1,100,100,1000,unixepoch(),1,'old',unixepoch()+1000,'start'),
+                       ('a',1,300,320,1000,unixepoch(),3,'new',unixepoch()+2000,'plus')
+                """);
+        var pass = new RecapPasses.Pass("a", 123, 4, 1000);
+        var job = enqueue(pass, false);
+        assertThatThrownBy(() -> quota.reserve(job, 120000)).isInstanceOf(RecapPasses.Exhausted.class);
+        quota.reserve(job, 70000);
+        String balances = "SELECT remaining FROM recap_orders ORDER BY expires";
+        assertThat(db.queryForList(balances, Integer.class)).containsExactly(0,1);
+        quota = new RecapQuota(db,vault);
+        quota.release(job);
+        quota.release(job);
+        assertThat(db.queryForList(balances, Integer.class)).containsExactly(1,3);
+        var retry = enqueue(pass,false);
+        quota.reserve(retry,70000);
+        deliver(retry,70000,60000,200);
+        assertThat(db.queryForList(balances, Integer.class)).containsExactly(0,3);
+        assertThat(db.queryForObject("SELECT count(*) FROM recap_job_allocations",Integer.class)).isZero();
+    }
+
     private int balance() {
         return db.queryForObject("SELECT remaining FROM recap_orders", Integer.class);
     }
