@@ -300,8 +300,10 @@ class RecapPasses {
                     INSERT INTO recap_recurring(owner,plan_id,charge,expires,cancelled,pending_plan,revision,notice_after)
                     VALUES(?,?,?,?,0,NULL,?,0) ON CONFLICT(owner) DO UPDATE SET
                     plan_id=excluded.plan_id,charge=excluded.charge,expires=excluded.expires,
-                    cancelled=0,pending_plan=NULL,revision=excluded.revision,notice_after=0,
-                    updated=unixepoch()
+                    cancelled=0,pending_plan=CASE WHEN excluded.charge=recap_recurring.charge
+                        THEN recap_recurring.pending_plan END,
+                    revision=excluded.revision,notice_after=0,
+                    updated=MAX(updated+1,unixepoch())
                     WHERE excluded.expires>recap_recurring.expires OR recap_recurring.charge=?
                     """,user,plan,firstRecurring ? charge : contract.firstCharge(),expiration,contract.revision(),firstRecurring ? contract.previous() : null);
             return true;
@@ -351,7 +353,7 @@ class RecapPasses {
                     )
                     """,change.expires(),user,change.expires());
             db.update("""
-                    UPDATE recap_recurring SET plan_id=?,pending_plan=?,notice_after=0,updated=unixepoch()
+                    UPDATE recap_recurring SET plan_id=?,pending_plan=?,notice_after=0,updated=MAX(updated+1,unixepoch())
                     WHERE owner=? AND expires=?
                     """,targetPlan,targetPlan,user,change.expires());
             db.update("INSERT INTO recap_usage(owner,kind,plan_id,delta,actor,reason) VALUES(?,'upgrade',?,?,'bot','prorated Stars upgrade')",user,targetPlan,delta);
@@ -428,7 +430,7 @@ class RecapPasses {
                         """,adjustment.prior(),adjustment.priorPrice(),adjustment.priorQuota(),
                         adjustment.order(),user,adjustment.target()) == 1) {
                     db.update("""
-                            UPDATE recap_recurring SET plan_id=?,pending_plan=NULL,notice_after=0,updated=unixepoch()
+                            UPDATE recap_recurring SET plan_id=?,pending_plan=NULL,notice_after=0,updated=MAX(updated+1,unixepoch())
                             WHERE owner=? AND expires=? AND plan_id=?
                             """,adjustment.prior(),user,adjustment.end(),adjustment.target());
                 }
