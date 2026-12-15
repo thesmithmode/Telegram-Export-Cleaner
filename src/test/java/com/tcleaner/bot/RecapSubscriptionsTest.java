@@ -77,7 +77,7 @@ class RecapSubscriptionsTest {
         db.update("UPDATE recap_orders SET expires=? WHERE owner=42",expires);
         db.update("UPDATE recap_plans SET price=400,enabled=0 WHERE id='start'");
         assertThat(service.state(42).paidPrice()).isEqualTo(100);
-        assertThat(service.scheduleDowngrade(42,"plus")).isFalse();
+        assertThat(service.scheduleDowngrade(42, service.state(42), "plus")).isFalse();
         var plus=service.plan("plus");
         String upgrade=service.upgrade(42,plus);
         var estimate=service.previewUpgrade(42,plus);
@@ -127,10 +127,10 @@ class RecapSubscriptionsTest {
         JdbcTemplate db=database(temp);
         var service=new RecapSubscriptions(db);
         db.update("INSERT INTO recap_recurring(owner,plan_id,charge,expires) VALUES(42,'pro','charge',unixepoch()+1000)");
-        assertThat(service.scheduleDowngrade(42,"plus")).isTrue();
+        assertThat(service.scheduleDowngrade(42, service.state(42), "plus")).isTrue();
         assertThat(service.state(42).plan()).isEqualTo("pro");
         assertThat(service.state(42).pending()).isEqualTo("plus");
-        assertThat(service.scheduleDowngrade(42,"max")).isFalse();
+        assertThat(service.scheduleDowngrade(42, service.state(42), "max")).isFalse();
     }
 
     @Test
@@ -163,7 +163,6 @@ class RecapSubscriptionsTest {
         assertThat(passes.refundSubscription(42,payload,"XTR",100,"id")).isTrue();
         assertThat(passes.refundSubscription(42,payload,"XTR",100,"id")).isFalse();
         assertThat(service.state(42)).isNull();
-        assertThat(service.setPending(42,"plus")).isFalse();
     }
 
     @Test
@@ -179,7 +178,7 @@ class RecapSubscriptionsTest {
         assertThatThrownBy(() -> service.upgrade(42,service.plan("start"))).isInstanceOf(AiVault.Unavailable.class);
         assertThatThrownBy(() -> service.upgrade(42,new RecapSubscriptions.Plan("plus",101,320,1)))
                 .isInstanceOf(AiVault.Unavailable.class);
-        assertThat(service.scheduleDowngrade(42,"missing")).isFalse();
+        assertThat(service.scheduleDowngrade(42, service.state(42), "missing")).isFalse();
         db.update("UPDATE recap_sales SET paused=1");
         assertThatThrownBy(() -> service.upgrade(42,service.plan("max"))).isInstanceOf(AiVault.Unavailable.class);
     }

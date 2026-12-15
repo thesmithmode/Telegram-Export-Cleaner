@@ -80,25 +80,41 @@ class RecapSubscriptions {
 
     // A Telegram link can be opened from chat history. Invalidate drafts before re-enabling
     // the old contract, but preserve every authorized payment for delayed settlement.
-    boolean prepareResume(long owner) {
+    boolean prepareResume(long owner, String charge) {
         db.update("""
-                DELETE FROM recap_checkouts WHERE owner=? AND (purpose='upgrade' OR replaces_charge IS NOT NULL) AND pre_checkout IS NULL
-                """,owner);
+                DELETE FROM recap_checkouts WHERE owner=? AND (purpose='upgrade' OR replaces_charge=?)
+                  AND pre_checkout IS NULL
+                  AND EXISTS(SELECT 1 FROM recap_recurring WHERE owner=? AND charge=?)
+                """, owner, charge, owner, charge);
         return Boolean.FALSE.equals(db.queryForObject("""
-                SELECT EXISTS(SELECT 1 FROM recap_checkouts WHERE owner=? AND (purpose='upgrade' OR replaces_charge IS NOT NULL)
-                    AND reserved_until>unixepoch())
-                """,Boolean.class,owner));
+                SELECT NOT EXISTS(SELECT 1 FROM recap_recurring WHERE owner=? AND charge=?)
+                    OR EXISTS(SELECT 1 FROM recap_checkouts WHERE owner=? AND (purpose='upgrade' OR replaces_charge=?)
+                        AND reserved_until>unixepoch())
+                """, Boolean.class, owner, charge, owner, charge));
     }
 
-    void setCancelled(long owner, boolean cancelled) {
-        new org.springframework.transaction.support.TransactionTemplate(
-                new org.springframework.jdbc.datasource.DataSourceTransactionManager(db.getDataSource())).executeWithoutResult(status -> {
-            db.update("UPDATE recap_recurring SET cancelled=?,notice_after=0,updated=unixepoch() WHERE owner=?",cancelled?1:0,owner);
-            db.update("""
-                    UPDATE recap_checkouts SET cancel_retry_at=NULL,
-                        stop_after=CASE WHEN ? THEN stop_after END
-                    WHERE first_charge=(SELECT charge FROM recap_recurring WHERE owner=?)
-                    """,cancelled,owner);
+    boolean setCancelled(long owner, String charge, boolean cancelled) {
+        return new org.springframework.transaction.support.TransactionTemplate(
+                new org.springframework.jdbc.datasource.DataSourceTransactionManager(db.getDataSource())).execute(status -> {
+            boolean current = db.update("""
+                    UPDATE recap_recurring SET cancelled=?,notice_after=0,updated=unixepoch(),
+                        pending_plan=CASE WHEN ? THEN pending_plan END
+                    WHERE owner=? AND charge=?
+                    """, cancelled, cancelled, owner, charge) == 1;
+            if (cancelled || current) {
+                db.update("""
+                        UPDATE recap_checkouts SET cancel_retry_at=NULL,
+                            stop_after=CASE WHEN ? THEN stop_after END
+                        WHERE owner=? AND first_charge=?
+                        """, cancelled, owner, charge);
+            } else {
+                // Telegram resumed the old contract while its replacement was settling.
+                db.update("""
+                        UPDATE recap_checkouts SET cancel_retry_at=unixepoch()
+                        WHERE owner=? AND first_charge=? AND stop_after IS NOT NULL
+                        """, owner, charge);
+            }
+            return current;
         });
     }
 
@@ -114,26 +130,21 @@ class RecapSubscriptions {
     }
 
     void renewalCancelled(RenewalCancellation cancellation) {
-        new org.springframework.transaction.support.TransactionTemplate(
-                new org.springframework.jdbc.datasource.DataSourceTransactionManager(db.getDataSource())).executeWithoutResult(status -> {
-            db.update("""
-                    UPDATE recap_recurring SET cancelled=1,notice_after=0,updated=unixepoch()
-                    WHERE owner=? AND charge=?
-                    """, cancellation.owner(), cancellation.charge());
-            db.update("""
-                    UPDATE recap_checkouts SET cancel_retry_at=NULL WHERE owner=? AND first_charge=?
-                    """, cancellation.owner(), cancellation.charge());
-        });
+        setCancelled(cancellation.owner(), cancellation.charge(), true);
     }
 
-    boolean scheduleDowngrade(long owner, String target) {
-        Plan plan=plan(target); State active=state(owner);
+    boolean scheduleDowngrade(long owner, State active, String target) {
+        Plan plan=plan(target);
         if(plan==null||active==null||plan.price()>=active.paidPrice()) return false;
-        return setPending(owner,target);
+        return db.update("""
+                UPDATE recap_recurring SET pending_plan=?,notice_after=0,updated=unixepoch()
+                WHERE owner=? AND charge=? AND expires>unixepoch()
+                """, target, owner, active.charge()) == 1;
     }
-    boolean setPending(long owner,String target) {
-        return db.update("UPDATE recap_recurring SET pending_plan=?,notice_after=0,updated=unixepoch() WHERE owner=? AND expires>unixepoch()",
-                target,owner)==1;
+    void clearPending(long owner, String charge, String target) {
+        db.update("""
+                UPDATE recap_recurring SET pending_plan=NULL,updated=unixepoch()
+                WHERE owner=? AND charge=? AND pending_plan=?
+                """, owner, charge, target);
     }
-    void clearPending(long owner) { db.update("UPDATE recap_recurring SET pending_plan=NULL,updated=unixepoch() WHERE owner=?",owner); }
 }
