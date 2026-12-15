@@ -309,6 +309,23 @@ class RecurringTelegramTest {
     }
 
     @Test
+    void legacyProratedUpgradeCannotChangeRenewalFromTheManagementScreen() throws Exception {
+        activate();
+        var upgrade = legacyUpgrade("plus");
+        assertThat(passes.recordUpgrade(42, upgrade, "XTR", 100, "legacy-upgrade")).isTrue();
+        assertThat(subscriptions.state(42).changedPlan()).isTrue();
+        assertThat(bot.subscription(42, "ai:sub:manage")).isTrue();
+        assertThat(renderedButton("Назад").getCallbackData()).isEqualTo("ai:plans");
+        assertThat(bot.subscription(42, "ai:sub:cancel")).isTrue();
+
+        assertThat(subscriptions.setCancelled(42, "initial", true)).isTrue();
+        assertThat(bot.subscription(42, "ai:sub:manage")).isTrue();
+        assertThat(renderedButton("Назад").getCallbackData()).isEqualTo("ai:plans");
+        assertThat(bot.subscription(42, "ai:sub:resume")).isTrue();
+        verify(client, never()).execute(any(EditUserStarSubscription.class));
+    }
+
+    @Test
     void refundingOlderUpgradePreservesLaterPlanAndRollsBackToOriginalTier() {
         activate();
         var plus = legacyUpgrade("plus");
@@ -379,7 +396,7 @@ class RecurringTelegramTest {
     void emptySubscriptionOperationsFailCleanlyAndPausedPlanCannotCheckout() {
         assertThat(subscriptions.state(42)).isNull();
         assertThat(subscriptions.plan("absent")).isNull();
-        assertThat(subscriptions.scheduleDowngrade(42,"start")).isFalse();
+        assertThat(subscriptions.scheduleDowngrade(42, subscriptions.state(42), "start")).isFalse();
         assertThatThrownBy(()->subscriptions.upgrade(42,subscriptions.plan("plus")))
                 .isInstanceOf(com.tcleaner.ai.AiVault.Unavailable.class);
         db.update("UPDATE recap_sales SET paused=1");
@@ -489,6 +506,8 @@ class RecurringTelegramTest {
         }
         bot.subscription(42,change);
         assertThat(subscriptions.state(42).pending()).isEqualTo("start");
+        bot.subscription(42,change);
+        verify(client, times(3)).execute(any(EditUserStarSubscription.class));
         bot.subscription(42,"ai:sub:resume");
         assertThat(subscriptions.state(42).pending()).isNull();
         assertThat(subscriptions.state(42).cancelled()).isFalse();
@@ -512,9 +531,80 @@ class RecurringTelegramTest {
     }
 
     @Test
+    void cancellingOldContractWhileUpgradeSettlesLeavesTheNewContractActive() throws Exception {
+        int end = activate();
+        var upgrade = subscriptions.upgrade(42, subscriptions.plan("plus"));
+        assertThat(passes.approveSubscription(42, upgrade, "upgrade", "XTR", 300)).isTrue();
+        doAnswer(call -> {
+            EditUserStarSubscription edit = call.getArgument(0);
+            assertThat(edit.getTelegramPaymentChargeId()).isEqualTo("initial");
+            assertThat(passes.recordSubscription(42, upgrade, "XTR", 300, "replacement",
+                    end + 1_296_000, true, true)).isTrue();
+            return true;
+        }).when(client).execute(any(EditUserStarSubscription.class));
+
+        assertThat(bot.subscription(42, "ai:sub:cancel")).isTrue();
+        assertThat(subscriptions.state(42).charge()).isEqualTo("replacement");
+        assertThat(subscriptions.state(42).cancelled()).isFalse();
+        assertThat(subscriptions.claimRenewalCancellations()).isEmpty();
+    }
+
+    @Test
+    void resumeWhileAnApprovedUpgradeSettlesSchedulesCancellationOfTheOldContract() throws Exception {
+        int end = activate();
+        assertThat(subscriptions.setCancelled(42, "initial", true)).isTrue();
+        var upgrade = subscriptions.upgrade(42, subscriptions.plan("plus"));
+        assertThat(passes.approveSubscription(42, upgrade, "upgrade", "XTR", 300)).isTrue();
+        assertThat(bot.subscription(42, "ai:sub:resume")).isTrue();
+        verify(client, never()).execute(any(EditUserStarSubscription.class));
+
+        db.update("UPDATE recap_checkouts SET reserved_until=unixepoch()-1 WHERE payload=?", upgrade);
+        doAnswer(call -> {
+            EditUserStarSubscription edit = call.getArgument(0);
+            assertThat(edit.getTelegramPaymentChargeId()).isEqualTo("initial");
+            assertThat(passes.recordSubscription(42, upgrade, "XTR", 300, "replacement",
+                    end + 1_296_000, true, true)).isTrue();
+            return true;
+        }).when(client).execute(any(EditUserStarSubscription.class));
+
+        assertThat(bot.subscription(42, "ai:sub:resume")).isTrue();
+        assertThat(subscriptions.state(42).charge()).isEqualTo("replacement");
+        assertThat(subscriptions.state(42).cancelled()).isFalse();
+        assertThat(subscriptions.claimRenewalCancellations())
+                .containsExactly(new RecapSubscriptions.RenewalCancellation(42, "initial"));
+    }
+
+    @Test
+    void failedDowngradeAfterAnUpgradeDoesNotClearTheNewContractsPendingPlan() throws Exception {
+        String old = subscriptions.checkout(42, subscriptions.plan("plus"));
+        assertThat(passes.approveSubscription(42, old, "initial", "XTR", 300)).isTrue();
+        int end = db.queryForObject("SELECT unixepoch()+1296000", Integer.class);
+        assertThat(passes.recordSubscription(42, old, "XTR", 300, "initial", end, true, true)).isTrue();
+        String upgrade = subscriptions.upgrade(42, subscriptions.plan("pro"));
+        assertThat(passes.approveSubscription(42, upgrade, "upgrade", "XTR", 1000)).isTrue();
+        var oldState = subscriptions.state(42);
+        doAnswer(call -> {
+            EditUserStarSubscription edit = call.getArgument(0);
+            assertThat(edit.getTelegramPaymentChargeId()).isEqualTo("initial");
+            assertThat(passes.recordSubscription(42, upgrade, "XTR", 1000, "replacement",
+                    end + 1_296_000, true, true)).isTrue();
+            assertThat(subscriptions.scheduleDowngrade(42, oldState, "start")).isFalse();
+            assertThat(subscriptions.scheduleDowngrade(42, subscriptions.state(42), "start")).isTrue();
+            return false;
+        }).when(client).execute(any(EditUserStarSubscription.class));
+
+        assertThat(bot.subscription(42, "ai:plan:downgrade:confirm:start")).isTrue();
+        var replacement = subscriptions.state(42);
+        assertThat(replacement.charge()).isEqualTo("replacement");
+        assertThat(replacement.pending()).isEqualTo("start");
+        assertThat(replacement.cancelled()).isFalse();
+    }
+
+    @Test
     void paidUpgradeRetriesStoppingOldRenewal() throws Exception {
         int end = activate();
-        doReturn(false).doReturn(true).when(client).execute(any(EditUserStarSubscription.class));
+        doThrow(new TelegramApiException("offline")).doReturn(true)
+                .when(client).execute(any(EditUserStarSubscription.class));
         bot.subscription(42,"ai:plan:upgrade:confirm:plus:1:"+end);
         verify(client,never()).execute(any(EditUserStarSubscription.class));
         String payload = db.queryForObject("SELECT payload FROM recap_checkouts WHERE replaces_charge IS NOT NULL",String.class);

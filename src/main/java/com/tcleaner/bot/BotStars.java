@@ -103,27 +103,30 @@ class BotStars {
                 var state = subscriptions.state(owner);
                 if (state == null) { messenger.sendSensitive(owner,text(owner,"sub_none"),null); return true; }
                 boolean cancel=data.endsWith("cancel");
-                if (state.changedPlan() || cancel == state.cancelled() || (!cancel && !subscriptions.prepareResume(owner))) {
+                if (state.changedPlan() || cancel == state.cancelled()
+                        || (!cancel && !subscriptions.prepareResume(owner, state.charge()))) {
                     messenger.sendSensitive(owner,text(owner,"unavailable"),null);
                     return true;
                 }
                 Boolean ok=client.execute(EditUserStarSubscription.builder().userId(owner)
                         .telegramPaymentChargeId(state.charge()).isCanceled(cancel).build());
-                if (Boolean.TRUE.equals(ok)) {
-                    subscriptions.setCancelled(owner,cancel);
-                    if(!cancel) subscriptions.clearPending(owner);
+                if (Boolean.TRUE.equals(ok) && subscriptions.setCancelled(owner, state.charge(), cancel)) {
                     messenger.sendSensitive(owner,text(owner,cancel?"sub_cancelled":"sub_resumed"),null);
                 } else messenger.sendSensitive(owner,text(owner,"unavailable"),null);
                 return true;
             }
             if (data.startsWith("ai:plan:downgrade:confirm:")) {
                 var state=subscriptions.state(owner); String target=data.substring("ai:plan:downgrade:confirm:".length());
-                boolean valid=state!=null && subscriptions.scheduleDowngrade(owner,target);
-                if(valid) {
-                    boolean ok = stopRenewal(owner,state);
-                    if(ok) { subscriptions.setCancelled(owner,true); messenger.sendSensitive(owner,text(owner,"sub_downgrade"),null); }
-                    else { subscriptions.clearPending(owner); messenger.sendSensitive(owner,text(owner,"unavailable"),null); }
-                } else messenger.sendSensitive(owner,text(owner,"unavailable"),null);
+                if (!subscriptions.scheduleDowngrade(owner, state, target)) {
+                    messenger.sendSensitive(owner, text(owner, "unavailable"), null);
+                    return true;
+                }
+                if (stopRenewal(owner, state) && subscriptions.setCancelled(owner, state.charge(), true)) {
+                    messenger.sendSensitive(owner, text(owner, "sub_downgrade"), null);
+                } else {
+                    subscriptions.clearPending(owner, state.charge(), target);
+                    messenger.sendSensitive(owner, text(owner, "unavailable"), null);
+                }
                 return true;
             }
             if (data.startsWith("ai:plan:downgrade:")) {
