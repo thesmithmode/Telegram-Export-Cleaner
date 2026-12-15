@@ -498,7 +498,7 @@ class BotAiFlowTest {
         assertThat(vault.profiles(OWNER)).hasSize(1);
         var configured = new RecapPasses(jdbc, vault, mock(AiProviders.class),
                 new com.fasterxml.jackson.databind.ObjectMapper(), "",
-                "fixture", "fixture terms", 999L);
+                "fixture", true, 999L);
         org.springframework.test.util.ReflectionTestUtils.setField(flow, "passes", configured);
         callback(OWNER, "ai:pass");
         assertThat(lastMarkup().getKeyboard().stream().flatMap(List::stream)

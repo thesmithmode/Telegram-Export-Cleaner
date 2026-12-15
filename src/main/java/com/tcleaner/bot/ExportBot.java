@@ -568,7 +568,9 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
             }
             if (action != null && action.startsWith("billing:")) {
                 messenger.answerCallback(callback.getId());
-                if ("billing:terms".equals(action) || "billing:support".equals(action)) {
+                if ("billing:back".equals(action)) {
+                    messenger.deleteSensitiveMessage(owner, callback.getMessage().getMessageId());
+                } else if ("billing:terms".equals(action) || "billing:support".equals(action)) {
                     if (stars != null) stars.support(owner, "billing:terms".equals(action) ? "/terms" : "/paysupport");
                 } else if (commandHandler.promptBilling(owner, action) && aiFlow != null) {
                     aiFlow.clearCancelledFlow(owner);
