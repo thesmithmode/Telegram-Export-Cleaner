@@ -20,3 +20,9 @@ databaseChangeLog:
   - include:
       file: recap-admin.sql
       relativeToChangelogFile: true
+  - include:
+      file: recap-quota.sql
+      relativeToChangelogFile: true
+  - include:
+      file: recap-recurring.sql
+      relativeToChangelogFile: true

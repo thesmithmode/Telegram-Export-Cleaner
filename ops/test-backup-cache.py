@@ -1,4 +1,5 @@
 """Offline recovery tests. Run with python3 ops/test-backup-cache.py."""
+import fcntl
 import gzip
 import os
 from pathlib import Path
@@ -44,7 +45,7 @@ class BackupCacheTest(unittest.TestCase):
         executable.write_text("#!/bin/bash\nset -eu\n" + script)
         executable.chmod(0o700)
 
-    def backup(self, keep="1"):
+    def backup(self, keep="1", required=False):
         return subprocess.run(
             ["bash", str(SCRIPT)], cwd=self.root, timeout=20, text=True, capture_output=True,
             env=os.environ | {
@@ -52,6 +53,7 @@ class BackupCacheTest(unittest.TestCase):
                 "TELEGRAM_CLEANER_BASE": str(self.base),
                 "BACKUP_LOCKFILE": str(self.root / "lock"),
                 "BACKUP_KEEP": keep,
+                "REQUIRE_DASHBOARD_DB": "1" if required else "0",
                 "PREVIOUS": str(self.previous),
             },
         )
@@ -59,6 +61,46 @@ class BackupCacheTest(unittest.TestCase):
     def assert_previous_only(self):
         self.assertEqual(list(self.backups.iterdir()), [self.previous])
         self.assertEqual(gzip.decompress(self.previous.read_bytes()), b"previous snapshot")
+
+    def test_full_backup_waits_for_active_financial_snapshot(self):
+        dashboard = self.base / "dashboard"
+        dashboard.mkdir()
+        self.seed(dashboard / "dashboard.db", "dashboard")
+        env = os.environ | {"TELEGRAM_CLEANER_BASE": str(self.base),
+                            "BACKUP_LOCKFILE": str(self.root / "lock")}
+        with (dashboard / ".backup.lock").open("w+") as lock:
+            fcntl.lockf(lock, fcntl.LOCK_SH)
+            with subprocess.Popen(["bash", str(SCRIPT)], env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) as full:
+                try:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        full.wait(timeout=0.5)
+                    self.assert_previous_only()
+                finally:
+                    fcntl.lockf(lock, fcntl.LOCK_UN)
+                out, err = full.communicate(timeout=10)
+                self.assertEqual(full.returncode, 0, err)
+                self.assertIn("backup cycle complete", out)
+                self.assertEqual(len(list(self.backups.glob("dashboard-*.db.gz"))), 1)
+
+    def test_existing_install_requires_a_restorable_ledger(self):
+        dashboard = self.base / "dashboard/dashboard.db"
+        dashboard.parent.mkdir()
+        previous = self.backups / "dashboard-old.db.gz"
+        previous.write_bytes(b"retain this backup")
+        self.assertNotEqual(self.backup(required=True).returncode, 0)
+        self.seed(dashboard, "unrelated")
+        self.assertNotEqual(self.backup(required=True).returncode, 0)
+        self.assertTrue(previous.exists())
+        with sqlite3.connect(dashboard) as db:
+            db.execute("CREATE TABLE recap_orders(charge TEXT, remaining INTEGER)")
+            db.execute("INSERT INTO recap_orders VALUES('paid',87)")
+        result = self.backup(required=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        restored = self.root / "restore.db"
+        restored.write_bytes(gzip.decompress(next(self.backups.glob("dashboard-*.db.gz")).read_bytes()))
+        with sqlite3.connect(restored) as db:
+            self.assertEqual(db.execute("SELECT * FROM recap_orders").fetchall(), [("paid", 87)])
 
     def test_invalid_retention_cannot_remove_the_last_checkpoint(self):
         for keep in ["0", "-1", "1-1", "abc", "18446744073709551616"]:

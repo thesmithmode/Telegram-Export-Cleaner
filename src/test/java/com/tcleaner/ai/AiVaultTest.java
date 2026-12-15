@@ -44,6 +44,22 @@ class AiVaultTest {
     }
 
     @Test
+    void reasoningSurvivesDefaultChangesAndRecoveryWithoutChangingTheKey() {
+        var model = new AiProviders.Model("gpt-6-luna", 1024, null, null).withEffort("high");
+        vault.saveProfile(42, "openai", FIXTURE, model);
+        var profile = vault.profiles(42).getFirst();
+        assertThat(profile.effort()).isEqualTo("high");
+        var key = profile.credential();
+        assertThat(vault.useService(42, key.revision())).isTrue();
+        assertThat(vault.setDefault(42, "openai", key.revision())).isTrue();
+        var providers = new AiProviders(new ObjectMapper(), "", "");
+        assertThat(providers.recapModel(vault.activeProfile(42).orElseThrow()).effort()).isEqualTo("high");
+        String id = vault.rememberRecap(42, vault.register(42, FIXTURE), key, "question", true, model);
+        assertThat(vault.recovery(42, id).orElseThrow().model()).isEqualTo(model);
+        assertThat(vault.openKey(42, key)).isEqualTo(FIXTURE);
+    }
+
+    @Test
     void repeatedOfferForSameDeliveredMessageReturnsTheOriginalCallbackId() {
         String first = vault.offer(42, 17, 100);
         assertThat(vault.offer(42, 17, 100)).isEqualTo(first);
@@ -150,6 +166,25 @@ class AiVaultTest {
     }
 
     @Test
+    void selectingServiceRouteDeletesOnlyTheMatchingDefaultProfile() {
+        var model = new AiProviders.Model("fixture", 1024, null, null);
+        assertThat(vault.saveConnection(42, "openai", null, FIXTURE, model)).isTrue();
+        assertThat(vault.saveConnection(42, "openrouter", null, FIXTURE, model)).isTrue();
+        var selected = vault.activeProfile(42).orElseThrow().credential();
+        var connectionsBefore = vault.profiles(42);
+
+        assertThat(vault.useService(0, selected.revision())).isFalse();
+        assertThat(vault.useService(42, null)).isFalse();
+        assertThat(vault.useService(44, selected.revision())).isFalse();
+        assertThat(vault.useService(42, " ")).isFalse();
+        assertThat(vault.useService(42, selected.revision())).isTrue();
+
+        assertThat(vault.activeProfile(42)).isEmpty();
+        assertThat(vault.profiles(42)).containsExactlyElementsOf(connectionsBefore);
+        assertThat(vault.useService(42, selected.revision())).isFalse();
+    }
+
+    @Test
     void recapRecoveryIsEncryptedScopedAndSupersedesOldButtons() {
         var export = vault.register(42, FIXTURE);
         var credential = new AiVault.Credential("openai", "revision", true);
@@ -247,6 +282,29 @@ class AiVaultTest {
         var model = new AiProviders.Model("fixture", 1024, null, null, 64, true);
         assertThatThrownBy(() -> vault.rememberRecap(42, id, credential, "fixture", true, model))
                 .isInstanceOf(AiVault.Unavailable.class);
+    }
+
+    @Test
+    void rotationAbortsIfAnyPendingRecapOrCredentialCannotBeUpdated() {
+        vault.save(42, "openai", FIXTURE, true);
+        String export = vault.register(42, FIXTURE);
+        var credential = vault.credentials(42).getFirst();
+        var id = vault.rememberRecap(42, export, credential, "fixture question", true,
+                new AiProviders.Model("fixture", 4096, null, null, 64, true));
+        var rotated = new AiVault(db,key(),master);
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
+        for (String table : java.util.List.of("ai_credentials","ai_exports","ai_recap_recovery")) {
+            db.execute("CREATE TRIGGER skip_write BEFORE UPDATE ON " + table + " BEGIN SELECT RAISE(IGNORE); END");
+            try {
+                assertThatThrownBy(() -> tx.execute(status -> rotated.rewrapStoredData()))
+                        .isInstanceOf(AiVault.Unavailable.class);
+            } finally {
+                db.execute("DROP TRIGGER skip_write");
+            }
+            assertThat(vault.openKey(42,credential)).isEqualTo(FIXTURE);
+            assertThat(vault.export(42,export)).isEqualTo(FIXTURE);
+            assertThat(vault.recovery(42,id).orElseThrow().instruction()).isEqualTo("fixture question");
+        }
     }
 
     @Test
@@ -363,7 +421,7 @@ class AiVaultTest {
                 .isInstanceOf(AiVault.Unavailable.class);
         db.update("INSERT INTO ai_exports(id,owner,expires_at,byte_count,content) VALUES (?,?,?,?,?)",
                 "capacity fixture", 1, Instant.now().plusSeconds(120).getEpochSecond(),
-                128L * AiVault.MAX_BYTES, modified);
+                256L * 1024 * 1024, modified);
         assertThatThrownBy(() -> vault.register(2, FIXTURE)).isInstanceOf(AiVault.Unavailable.class);
     }
 

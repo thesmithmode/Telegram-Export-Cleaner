@@ -23,6 +23,17 @@
         <caffeine.version>3.1.8</caffeine.version>
     </properties>
 
+    <dependencyManagement>
+        <dependencies>
+            <!-- Fix the range declared by Chart.js so packaging needs no version metadata. -->
+            <dependency>
+                <groupId>org.webjars.npm</groupId>
+                <artifactId>kurkle__color</artifactId>
+                <version>0.3.4</version>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
     <dependencies>
         <!-- Bundled locally as a pinned Maven artifact, never fetched from a CDN at image build time. -->
         <dependency>

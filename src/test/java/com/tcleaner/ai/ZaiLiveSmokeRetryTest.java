@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.opentest4j.TestAbortedException;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -17,39 +18,31 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class ZaiLiveSmokeRetryTest {
 
     @Test
-    void requiresTheLiveSmokeSecretAndDefersOnlyTransientInfrastructureFailures() {
+    void requiresTheLiveSmokeSecret() {
         assertThatThrownBy(() -> ZaiLiveSmokeTest.requireConfiguredKey(null))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("ZAI_API_KEY");
         assertThatThrownBy(() -> ZaiLiveSmokeTest.requireConfiguredKey("  "))
                 .isInstanceOf(IllegalStateException.class);
         assertThat(ZaiLiveSmokeTest.requireConfiguredKey("synthetic-key")).containsExactly(
                 "synthetic-key".getBytes(StandardCharsets.US_ASCII));
-
-        assertThat(ZaiLiveSmokeTest.isTransientInfrastructureFailure(AiProviders.Error.NETWORK)).isTrue();
-        assertThat(ZaiLiveSmokeTest.isTransientInfrastructureFailure(AiProviders.Error.TIMEOUT)).isTrue();
-        assertThat(ZaiLiveSmokeTest.isTransientInfrastructureFailure(AiProviders.Error.OVERLOAD)).isFalse();
-        assertThat(ZaiLiveSmokeTest.isTransientInfrastructureFailure(AiProviders.Error.AUTH)).isFalse();
-        assertThat(ZaiLiveSmokeTest.isTransientInfrastructureFailure(AiProviders.Error.QUOTA)).isFalse();
-        assertThat(ZaiLiveSmokeTest.isTransientInfrastructureFailure(AiProviders.Error.MODEL)).isFalse();
-        assertThat(ZaiLiveSmokeTest.isTransientInfrastructureFailure(AiProviders.Error.RESPONSE)).isFalse();
     }
 
     @Test
     void retriesOnlyTemporaryOverloadUntilRealOutputIsReturned() throws InterruptedException {
         var calls = new AtomicInteger();
         List<Long> pauses = new ArrayList<>();
-        Supplier<String> recap = callWith(() -> calls.getAndIncrement() < 2
+        Supplier<String> recap = callWith(() -> calls.getAndIncrement() < 5
                 ? reply(429, "1305")
                 : new AiProviders.Reply(200, "{\"choices\":[{\"message\":{\"content\":\"Verified fixture\"}}]}"
                         .getBytes(StandardCharsets.UTF_8)));
 
         assertThat(ZaiLiveSmokeTest.retryOverload(recap, pauses::add)).isEqualTo("Verified fixture");
-        assertThat(calls.get()).isEqualTo(3);
-        assertThat(pauses).containsExactly(15_000L, 45_000L);
+        assertThat(calls.get()).isEqualTo(6);
+        assertThat(pauses).containsExactly(10_000L, 10_000L, 10_000L, 10_000L, 10_000L);
     }
 
     @Test
-    void persistentOverloadFailsRatherThanReturningSuccess() {
+    void persistentOverloadAbortsRatherThanReturningSuccess() {
         var calls = new AtomicInteger();
         List<Long> pauses = new ArrayList<>();
         Supplier<String> recap = callWith(() -> {
@@ -58,9 +51,10 @@ class ZaiLiveSmokeRetryTest {
         });
 
         assertThatThrownBy(() -> ZaiLiveSmokeTest.retryOverload(recap, pauses::add))
-                .isInstanceOf(AiProviders.Failure.class).hasMessageContaining("1305");
-        assertThat(calls.get()).isEqualTo(3);
-        assertThat(pauses).containsExactly(15_000L, 45_000L);
+                .isInstanceOf(TestAbortedException.class).hasMessageContaining("1305")
+                .hasCauseInstanceOf(AiProviders.Failure.class);
+        assertThat(calls.get()).isEqualTo(6);
+        assertThat(pauses).containsExactly(10_000L, 10_000L, 10_000L, 10_000L, 10_000L);
     }
 
     @ParameterizedTest

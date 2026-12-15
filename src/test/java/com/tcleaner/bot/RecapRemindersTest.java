@@ -56,6 +56,52 @@ class RecapRemindersTest {
         return db.queryForObject("SELECT reminder FROM recap_orders WHERE owner=?", Long.class, owner);
     }
 
+    @Test
+    void oldCreditsGetAnExpiryReminderEvenWithANewerSubscription() {
+        when(passes.recurringEnabled()).thenReturn(true);
+        order(42, 1000);
+        order(43, 500000);
+        db.update("UPDATE recap_orders SET owner=42,plan_id='plus' WHERE owner=43");
+        db.update("UPDATE recap_orders SET remaining=40,plan_id='start',contract_charge='old' WHERE id='id-42'");
+        db.update("""
+                INSERT INTO recap_checkouts(payload,owner,plan_id,price,quota,revision,first_charge,stop_after)
+                VALUES('p',42,'start',100,100,1,'old',1)
+                """);
+        worker(0).sendNext();
+        verify(messenger).trySendWithKeyboardOutcome(eq(42L), contains("40 баллов"), any());
+    }
+
+    @Test
+    void renewalReminderIsSentThreeDaysBeforeExpiryWithoutPromisingCancellation() {
+        when(passes.recurringEnabled()).thenReturn(true);
+        order(42, 259200);
+        db.update("UPDATE recap_orders SET plan_id='plus'");
+        worker(-1).sendNext();
+        verifyNoInteractions(messenger);
+        worker(0).sendNext();
+        verify(messenger).trySendWithKeyboardOutcome(eq(42L), contains("plus"), any());
+        assertThat(marker(42)).isOne();
+    }
+
+    @Test
+    void changedPriceNeedsNewConsentAtExpiryAndRetriesOnlyUndeliveredNotice() {
+        when(passes.recurringEnabled()).thenReturn(true);
+        db.update("""
+                INSERT INTO recap_recurring(owner,plan_id,charge,expires,cancelled,pending_plan)
+                VALUES(42,'plus','charge',?,1,'start')
+                """, NOW.getEpochSecond());
+        when(messenger.trySendWithKeyboardOutcome(anyLong(), anyString(), any()))
+                .thenReturn(BotMessenger.SendOutcome.RETRYABLE_FAILURE, BotMessenger.SendOutcome.DELIVERED);
+        worker(-1).sendNext();
+        verifyNoInteractions(messenger);
+        worker(0).sendNext();
+        worker(1).sendNext();
+        worker(900).sendNext();
+        worker(1800).sendNext();
+        verify(messenger, times(2)).trySendWithKeyboardOutcome(eq(42L), contains("start"),
+                argThat(m -> "ai:plan:start".equals(m.getKeyboard().getFirst().getFirst().getCallbackData())));
+    }
+
     @ParameterizedTest
     @EnumSource(BotLanguage.class)
     void privateLocalizedReminderOnceAtOneDayEvenWithNoQuota(BotLanguage language) {
