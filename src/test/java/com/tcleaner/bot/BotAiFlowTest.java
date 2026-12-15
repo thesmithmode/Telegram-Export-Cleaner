@@ -113,6 +113,29 @@ class BotAiFlowTest {
     }
 
     @Test
+    void effortSelectionPrecedesProbeAndIsBoundToTheSelectedModel() {
+        var sol = new AiProviders.Model("gpt-6.2-sol", 28000, null, null);
+        when(adapter.listTextModels(any())).thenReturn(List.of(sol));
+        beginSetup(OWNER);
+        flow.message(message(OWNER, FAKE));
+        awaitModels();
+        callback(OWNER, lastButton("ai:model:"));
+        String old = lastButton("ai:effort:");
+        callback(OWNER, lastButton("ai:effortback:"));
+        callback(OWNER, lastButton("ai:model:"));
+        String current = lastButton("ai:effort:");
+        assertThat(current).isNotEqualTo(old);
+        String prefix = current.substring(0, current.lastIndexOf(':') + 1);
+        callback(OWNER, prefix + "none");
+        verify(adapter, never()).probeRecap(any(), any());
+        callback(OWNER, prefix + "medium");
+        callback(OWNER, lastButton("ai:probe:"));
+        verifySaved(OWNER);
+        verify(adapter).probeRecap(any(), eq(sol.withEffort("medium")));
+        assertThat(vault.activeProfile(OWNER).orElseThrow().displayName()).isEqualTo("gpt-6.2-sol · medium");
+    }
+
+    @Test
     void shutdownWaitsForInterruptedWorkerCleanup() throws Exception {
         var requests = (java.util.concurrent.ThreadPoolExecutor)
                 org.springframework.test.util.ReflectionTestUtils.getField(flow, "requests");

@@ -259,30 +259,31 @@ class BotStars {
         if (payment == null && refund == null) return false;
         if (message.getChat() == null || !"private".equals(message.getChat().getType())) return true;
         long user = message.getChatId();
-        boolean changed = payment != null
-                ? (payment.getInvoicePayload()!=null && payment.getInvoicePayload().startsWith("rs.")
-                    ? (Boolean.TRUE.equals(payment.getIsRecurring())
-                        ? passes.recordSubscription(user,payment.getInvoicePayload(),payment.getCurrency(),payment.getTotalAmount(),
-                            payment.getTelegramPaymentChargeId(),payment.getSubscriptionExpirationDate(),true,Boolean.TRUE.equals(payment.getIsFirstRecurring()))
-                        : passes.recordUpgrade(user,payment.getInvoicePayload(),payment.getCurrency(),payment.getTotalAmount(),payment.getTelegramPaymentChargeId()))
-                    : passes.record(user, payment.getInvoicePayload(), payment.getCurrency(), payment.getTotalAmount(),
-                        payment.getTelegramPaymentChargeId(), false))
+        boolean changed;
+        if (payment != null && payment.getInvoicePayload() != null && payment.getInvoicePayload().startsWith("rs.")) {
+            var result = passes.settle(user, payment.getInvoicePayload(), payment.getCurrency(),
+                    payment.getTotalAmount(), payment.getTelegramPaymentChargeId(),
+                    payment.getSubscriptionExpirationDate(), Boolean.TRUE.equals(payment.getIsRecurring()),
+                    Boolean.TRUE.equals(payment.getIsFirstRecurring()));
+            changed = result == RecapPasses.Settlement.APPLIED;
+            if (result == RecapPasses.Settlement.REFUND_PENDING || result == RecapPasses.Settlement.REVIEW) {
+                messenger.sendSensitive(user, text(user, result == RecapPasses.Settlement.REFUND_PENDING
+                        ? "sub_payment_refund_pending" : "sub_payment_review", passes.support), null);
+            }
+        } else {
+            changed = payment != null
+                ? passes.record(user, payment.getInvoicePayload(), payment.getCurrency(), payment.getTotalAmount(),
+                        payment.getTelegramPaymentChargeId(), false)
                 : (refund.getInvoicePayload()!=null && refund.getInvoicePayload().startsWith("rs.")
                     ? passes.refundSubscription(user,refund.getInvoicePayload(),refund.getCurrency(),refund.getTotalAmount(),refund.getTelegramPaymentChargeId())
                     : passes.record(user, refund.getInvoicePayload(), refund.getCurrency(), refund.getTotalAmount(),
                         refund.getTelegramPaymentChargeId(), true));
+        }
         if (changed) {
             String notice = payment == null ? text(user, "pass_refund")
                     : passes.queuedUntil(user).map(end -> text(user, "pass_queued", end))
                             .orElseGet(() -> text(user, "pass_paid"));
             messenger.sendSensitive(user, notice, null);
-        } else if (payment != null && payment.getInvoicePayload() != null
-                && payment.getInvoicePayload().startsWith("rs.")) {
-            passes.recordUnappliedSubscription(user, payment.getInvoicePayload(), payment.getCurrency(),
-                    payment.getTotalAmount(), payment.getTelegramPaymentChargeId(),
-                    Boolean.TRUE.equals(payment.getIsRecurring()), payment.getSubscriptionExpirationDate())
-                    .ifPresent(refundScheduled -> messenger.sendSensitive(user, text(user,
-                            refundScheduled ? "sub_payment_refund_pending" : "sub_payment_review", passes.support), null));
         }
         return true;
     }

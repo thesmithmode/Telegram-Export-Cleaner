@@ -44,6 +44,22 @@ class AiVaultTest {
     }
 
     @Test
+    void reasoningSurvivesDefaultChangesAndRecoveryWithoutChangingTheKey() {
+        var model = new AiProviders.Model("gpt-6-luna", 1024, null, null).withEffort("high");
+        vault.saveProfile(42, "openai", FIXTURE, model);
+        var profile = vault.profiles(42).getFirst();
+        assertThat(profile.effort()).isEqualTo("high");
+        var key = profile.credential();
+        assertThat(vault.useService(42, key.revision())).isTrue();
+        assertThat(vault.setDefault(42, "openai", key.revision())).isTrue();
+        var providers = new AiProviders(new ObjectMapper(), "", "");
+        assertThat(providers.recapModel(vault.activeProfile(42).orElseThrow()).effort()).isEqualTo("high");
+        String id = vault.rememberRecap(42, vault.register(42, FIXTURE), key, "question", true, model);
+        assertThat(vault.recovery(42, id).orElseThrow().model()).isEqualTo(model);
+        assertThat(vault.openKey(42, key)).isEqualTo(FIXTURE);
+    }
+
+    @Test
     void repeatedOfferForSameDeliveredMessageReturnsTheOriginalCallbackId() {
         String first = vault.offer(42, 17, 100);
         assertThat(vault.offer(42, 17, 100)).isEqualTo(first);

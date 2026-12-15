@@ -210,7 +210,8 @@ services:
       # Внутренний API ключ — ApiKeyFilter fail-fast без него.
       - AI_ANALYSIS_ENABLED=${AI_ANALYSIS_ENABLED:-false}
       # Dashboard SQLite
-      - DASHBOARD_DB_PATH=${DASHBOARD_DB_PATH:-/data/stats/dashboard.db}
+      - DASHBOARD_DB_PATH=/data/stats/dashboard.db
+      - DASHBOARD_SNAPSHOTS_ENABLED=true
       # Dashboard auth (Telegram Login Widget)
       - DASHBOARD_ENABLE_BOOTSTRAP=${DASHBOARD_ENABLE_BOOTSTRAP:-false}
       - DASHBOARD_ADMIN_TG_ID=${DASHBOARD_ADMIN_TG_ID}
