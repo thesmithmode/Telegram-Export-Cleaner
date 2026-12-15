@@ -221,6 +221,24 @@ class RecapPasses {
                 """,query,payload,user,amount,query)==1;
     }
 
+    enum Settlement { APPLIED, REFUND_PENDING, REVIEW, IGNORED }
+
+    // Commit the renewal cutoff and the refund queue entry together, before notifying Telegram.
+    Settlement settle(long owner, String payload, String currency, int amount, String charge,
+                      Integer expiration, boolean recurring, boolean first) {
+        var transaction = new org.springframework.transaction.support.TransactionTemplate(
+                new org.springframework.jdbc.datasource.DataSourceTransactionManager(db.getDataSource()));
+        return transaction.execute(status -> {
+            boolean applied = recurring
+                    ? recordSubscription(owner, payload, currency, amount, charge, expiration, true, first)
+                    : recordUpgrade(owner, payload, currency, amount, charge);
+            if (applied) return Settlement.APPLIED;
+            return recordUnappliedSubscription(owner, payload, currency, amount, charge, recurring, expiration)
+                    .map(refund -> refund ? Settlement.REFUND_PENDING : Settlement.REVIEW)
+                    .orElse(Settlement.IGNORED);
+        });
+    }
+
     boolean recordSubscription(long user,String payload,String currency,int amount,String charge,Integer expiration,
                                boolean recurring,boolean firstRecurring) {
         if (!"XTR".equals(currency)||charge==null||charge.isBlank()||!recurring||expiration==null) return false;
@@ -243,6 +261,14 @@ class RecapPasses {
                         WHERE payload=? AND first_charge IS NULL
                         """, charge,payload) != 1) return false;
             }
+            // The reservation may expire before Telegram delivers the first receipt.
+            // Only the first settled initial purchase may own the recurring contract.
+            if (firstRecurring && contract.previous() == null && db.update("""
+                    UPDATE recap_checkouts SET stop_after=0,cancel_retry_at=unixepoch()
+                    WHERE payload=? AND EXISTS(
+                        SELECT 1 FROM recap_recurring r WHERE r.owner=recap_checkouts.owner
+                          AND r.expires>unixepoch() AND r.charge<>recap_checkouts.first_charge)
+                    """, payload) == 1) return false;
             if (firstRecurring && contract.previous() != null) {
                 // A different approved upgrade or renewal may have settled while this receipt was delayed.
                 // Stop the late contract and let the existing payment review queue refund its charge.

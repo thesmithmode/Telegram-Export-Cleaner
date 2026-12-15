@@ -111,7 +111,7 @@ Chart.js поставляется локально из закреплённог
 ## Config
 
 ```properties
-spring.datasource.url=jdbc:sqlite:${DASHBOARD_DB_PATH:./dashboard.db}?date_class=text
+spring.datasource.url=jdbc:sqlite:${DASHBOARD_DB_PATH:./dashboard.db}?date_class=text&journal_mode=WAL&foreign_keys=on&synchronous=FULL&busy_timeout=5000
 spring.jpa.hibernate.ddl-auto=none
 server.forward-headers-strategy=NATIVE
 dashboard.auth.bootstrap.enabled=${DASHBOARD_ENABLE_BOOTSTRAP:false}

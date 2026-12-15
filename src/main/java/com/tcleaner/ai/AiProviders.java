@@ -25,10 +25,41 @@ import java.util.concurrent.Flow;
 @Service
 public class AiProviders {
     public record Model(String id, int inputBudget, BigDecimal inputPrice, BigDecimal outputPrice,
-                        int outputTokens, boolean disableThinking) {
+                        int outputTokens, boolean disableThinking, String effort) {
+        public Model(String id, int inputBudget, BigDecimal inputPrice, BigDecimal outputPrice,
+                     int outputTokens, boolean disableThinking) {
+            this(id, inputBudget, inputPrice, outputPrice, outputTokens, disableThinking, null);
+        }
+
+        public Model withEffort(String value) {
+            if (value != null && !efforts(id).contains(value)) throw new Failure(Error.MODEL);
+            return new Model(id, inputBudget, inputPrice, outputPrice, outputTokens, disableThinking, value);
+        }
+
+        public String displayName() {
+            return effort == null ? id : id + " · " + effort;
+        }
+
         public Model(String id, int inputBudget, BigDecimal inputPrice, BigDecimal outputPrice) {
             this(id, inputBudget, inputPrice, outputPrice, AiAnalysis.OUTPUT_TOKENS, false);
         }
+    }
+
+    /** /models lists IDs, not supported reasoning levels. Keep unknown variants on provider defaults. */
+    public static List<String> efforts(String id) {
+        String family = id.replaceFirst("-[0-9]{4}-[0-9]{2}-[0-9]{2}$", "");
+        if (family.matches("gpt-6([.]1)?-(sol|luna)|gpt-5[.]6")) {
+            return List.of("none", "low", "medium", "high", "xhigh", "max");
+        }
+        if (family.matches("gpt-6[.][23]-(sol|astra)")) {
+            return List.of("low", "medium", "high", "xhigh", "max");
+        }
+        if (family.matches("gpt-5[.][245]-pro")) return List.of("medium", "high", "xhigh");
+        if (family.matches("gpt-5[.][245](-mini|-nano)?")) return List.of("none", "low", "medium", "high", "xhigh");
+        if (family.equals("gpt-5.1")) return List.of("none", "low", "medium", "high");
+        if (family.matches("gpt-5(-mini|-nano)?")) return List.of("minimal", "low", "medium", "high");
+        if (family.matches("o1|o3(-mini)?|o4-mini")) return List.of("low", "medium", "high");
+        return List.of();
     }
 
     static final String RECAP_SYSTEM = "Follow the user instruction in the JSON field instruction. "
@@ -99,7 +130,7 @@ public class AiProviders {
     public static int probeOutputTokens(String provider, Model model) {
         String id = model.id();
         boolean reasoning = !model.disableThinking() && switch (provider) {
-            case "openai" -> id.equals("gpt-6-luna") || id.matches("(gpt-5|o[134])([.-].*)?");
+            case "openai" -> id.matches("(gpt-[56]|o[134])([.-].*)?");
             case "google" -> id.startsWith("gemini-2.5-pro") || id.equals("gemini-2.5-flash")
                     || id.matches("gemini-3(\\.[0-9]+)?-(pro|flash)(-preview.*)?");
             case "minimax" -> id.equals("MiniMax-M4") || id.equals("MiniMax-M3.1-Flash");
@@ -107,11 +138,11 @@ public class AiProviders {
             case "zai" -> id.equals("glm-5.3") || id.equals("glm-4.7");
             default -> false;
         };
-        return reasoning ? extendedProbeOutputTokens(model) : Math.min(128, model.outputTokens());
+        return Math.min(reasoning ? 1024 : 128, model.outputTokens());
     }
 
     public static int extendedProbeOutputTokens(Model model) {
-        return Math.min(1024, model.outputTokens());
+        return Math.min(model.effort() == null ? 1024 : 4096, model.outputTokens());
     }
 
     public interface Adapter {
@@ -144,13 +175,13 @@ public class AiProviders {
 
         private void probeWithLimit(byte[] secret, Model model, int limit) {
             Model shortReply = new Model(model.id(), model.inputBudget(), model.inputPrice(),
-                    model.outputPrice(), limit, model.disableThinking());
+                    model.outputPrice(), limit, model.disableThinking(), model.effort());
             generateRecap(secret, shortReply, "Reply with OK.", "");
         }
 
         default void probe(byte[] secret, Model model) {
             Model shortReply = new Model(model.id(), model.inputBudget(), model.inputPrice(),
-                    model.outputPrice(), Math.min(32, model.outputTokens()), model.disableThinking());
+                    model.outputPrice(), Math.min(32, model.outputTokens()), model.disableThinking(), model.effort());
             generate(secret, shortReply, "Reply with OK.", "");
         }
     }
@@ -251,12 +282,12 @@ public class AiProviders {
                 .filter(model -> model.id().equals(profile.modelId()))
                 .map(model -> withBudget(model, profile.inputBudget(), profile.outputTokens()))
                 .findFirst().orElseGet(() -> withBudget(model(profile.modelId()),
-                        profile.inputBudget(), profile.outputTokens()));
+                        profile.inputBudget(), profile.outputTokens())).withEffort(profile.effort());
     }
 
     private static Model withBudget(Model model, int budget, int outputTokens) {
         return new Model(model.id(), budget, model.inputPrice(), model.outputPrice(),
-                outputTokens > 0 ? outputTokens : model.outputTokens(), model.disableThinking());
+                outputTokens > 0 ? outputTokens : model.outputTokens(), model.disableThinking(), model.effort());
     }
 
     public static boolean looksLikeKey(String token) {
@@ -385,6 +416,7 @@ public class AiProviders {
                 return models;
             }
             var selected = new java.util.TreeMap<String, Model>();
+            var created = new java.util.HashMap<String, Long>();
             var cursors = new java.util.HashSet<String>();
             String route = "/models";
             long deadline = nanoTime.getAsLong() + Duration.ofSeconds(30).toNanos();
@@ -404,6 +436,7 @@ public class AiProviders {
                     Model available = textModel(entry);
                     if (available != null) {
                         selected.putIfAbsent(available.id(), available);
+                        created.putIfAbsent(available.id(), entry.path("created").asLong());
                     }
                 }
                 String next = protocol == Protocol.GEMINI ? response.path("nextPageToken").asText()
@@ -413,6 +446,10 @@ public class AiProviders {
                         throw new Failure(Error.RESPONSE);
                     }
                     remainingNanos(deadline);
+                    if ("openai".equals(id)) {
+                        return selected.values().stream().sorted(java.util.Comparator
+                                .comparingLong((Model m) -> created.get(m.id())).reversed()).toList();
+                    }
                     return List.copyOf(selected.values());
                 }
                 if (!cursors.add(next)) {
@@ -441,9 +478,8 @@ public class AiProviders {
             }
             Model known = models.stream().filter(m -> m.id().equals(name)).findFirst().orElse(null);
             boolean supported = switch (id) {
-                case "openai" -> known != null || name.equals("gpt-6-luna")
-                        || name.matches("(gpt-(4o?|5)([.-].*)?|o[134]([.-].*)?|ft:gpt-[45].*)")
-                        && !name.matches(".*(audio|realtime|transcribe|tts|image|embedding|moderation|chat-latest|search).*");
+                case "openai" -> name.matches("(gpt-(4o?|[56])([.-].*)?|o[134]([.-].*)?|ft:gpt-[456].*)")
+                        && !name.matches(".*(audio|realtime|transcribe|tts|image|embedding|moderation|chat-latest|search|deep-research|instruct|base|vision).*");
                 case "anthropic" -> name.startsWith("claude-");
                 case "google" -> name.startsWith("gemini-")
                         && !name.matches(".*(image|tts|audio|robotics|native-audio|live|computer-use).*")
@@ -458,6 +494,9 @@ public class AiProviders {
                 return null;
             }
             Model model = known == null ? model(name) : known;
+            if (known == null && "openai".equals(id) && !efforts(name).isEmpty()) {
+                model = withBudget(model, model.inputBudget(), 8192);
+            }
             String budgetField = protocol == Protocol.GEMINI ? "inputTokenLimit"
                     : "moonshot".equals(id) ? "context_length" : "max_input_tokens";
             int advertised = entry.path(budgetField).asInt();
@@ -500,7 +539,11 @@ public class AiProviders {
                             "store", false, "max_output_tokens", model.outputTokens()));
                     if ("gpt-6-luna".equals(model.id())) {
                         request.put("service_tier", "default");
-                        request.put("reasoning", Map.of("effort", "low"));
+                    }
+                    String effort = model.effort();
+                    if (effort == null && "gpt-6-luna".equals(model.id())) effort = "low";
+                    if (effort != null) {
+                        request.put("reasoning", Map.of("effort", effort));
                     }
                     yield call(secret, "/responses", request);
                 }

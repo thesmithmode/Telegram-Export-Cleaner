@@ -203,6 +203,36 @@ class RecurringTelegramTest {
     }
 
     @Test
+    void delayedInitialPurchaseCannotLeaveTwoRenewingContracts() throws Exception {
+        var start = subscriptions.plan("start");
+        String late = subscriptions.checkout(42, start);
+        assertThat(passes.approveSubscription(42, late, "first", "XTR", 100)).isTrue();
+        db.update("UPDATE recap_checkouts SET reserved_until=0 WHERE payload=?", late);
+        String paid = subscriptions.checkout(42, start);
+        assertThat(passes.approveSubscription(42, paid, "second", "XTR", 100)).isTrue();
+        int end = db.queryForObject("SELECT unixepoch()+2592000", Integer.class);
+        bot.handle(payment(paid, "paid", true, end));
+        db.execute("""
+                CREATE TRIGGER reject_review BEFORE INSERT ON recap_payment_review
+                BEGIN SELECT RAISE(ABORT, 'fixture'); END
+                """);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> bot.handle(payment(late, "late", true, end-901)))
+                .isInstanceOf(org.springframework.dao.DataAccessException.class);
+        assertThat(subscriptions.claimRenewalCancellations()).isEmpty();
+        assertThat(db.queryForObject("SELECT first_charge FROM recap_checkouts WHERE payload=?", String.class, late))
+                .isNull();
+        db.execute("DROP TRIGGER reject_review");
+        bot.handle(payment(late, "late", true, end-901));
+        bot.handle(payment(late, "late", true, end-901));
+        assertThat(subscriptions.state(42).charge()).isEqualTo("paid");
+        assertThat(passes.active(42).orElseThrow().remaining()).isEqualTo(100);
+        assertThat(passes.claimPaymentRefunds()).extracting(RecapPasses.UnappliedPayment::charge)
+                .containsExactly("late");
+        assertThat(subscriptions.claimRenewalCancellations()).extracting(RecapSubscriptions.RenewalCancellation::charge)
+                .containsExactly("late");
+    }
+
+    @Test
     void delayedSecondUpgradeCannotLeaveTwoRenewingContracts() throws Exception {
         int end = activate() + 1296000;
         var late = subscriptions.upgrade(42,subscriptions.plan("plus"));
