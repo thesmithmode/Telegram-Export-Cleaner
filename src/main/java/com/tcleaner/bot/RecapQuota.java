@@ -39,7 +39,7 @@ class RecapQuota {
         return db.queryForObject("""
                 SELECT CASE WHEN f.expires>unixepoch() THEN f.expires ELSE 0 END,
                        CASE WHEN f.expires=0 OR f.expires>unixepoch() THEN f.remaining
-                            ELSE coalesce(o.quota,p.quota) END
+                            WHEN p.enabled=0 THEN 0 ELSE coalesce(o.quota,p.quota) END
                 FROM recap_plans p LEFT JOIN recap_free f ON f.owner=?
                 LEFT JOIN recap_overrides o ON o.owner=? AND o.plan_id=p.id
                 WHERE p.id='free'
