@@ -27,24 +27,23 @@ class RecapPasses {
     private final AiVault vault;
     private final RecapRouter router;
     final int price, quota, kb;
-    final String terms, support, subscriptionText;
+    final String terms, support;
     private final boolean subscriptionConfigured, billingReady;
 
     RecapPasses(JdbcTemplate db, AiVault vault, AiProviders providers, ObjectMapper json,
                 @Value("${RECAP_STARS_CONFIG:}") String config) {
-        this(db,vault,providers,json,config,"","",0);
+        this(db,vault,providers,json,config,"",false,0);
     }
 
     @org.springframework.beans.factory.annotation.Autowired
     RecapPasses(JdbcTemplate db, AiVault vault, AiProviders providers, ObjectMapper json,
                 @Value("${RECAP_STARS_CONFIG:}") String config,
                 @Value("${RECAP_OPENAI_API_KEY:}") String openAiKey,
-                @Value("${RECAP_TERMS_TEXT:}") String subscriptionTerms,
+                @Value("${RECAP_BILLING_ENABLED:false}") boolean billingEnabled,
                 @Value("${dashboard.auth.admin.telegram-id:0}") long adminId) {
         this.db = db;
         this.vault = vault;
-        this.subscriptionText = subscriptionTerms.length() <= 4096 ? subscriptionTerms : "";
-        this.billingReady = !subscriptionText.isBlank() && adminId > 0;
+        this.billingReady = billingEnabled && adminId > 0;
         this.subscriptionConfigured = !openAiKey.isBlank() && billingReady;
         if (config.isBlank()) {
             router = null;

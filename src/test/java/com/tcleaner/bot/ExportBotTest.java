@@ -1952,6 +1952,8 @@ class ExportBotTest {
         bot.consume(createCallbackUpdate(52L, "billing:support"));
         verify(stars).support(52L, "/terms");
         verify(stars).support(52L, "/paysupport");
+        bot.consume(createCallbackUpdate(52L, "billing:back"));
+        verify(messengerMock).deleteSensitiveMessage(52L, 777);
     }
 
     @Test

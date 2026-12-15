@@ -66,7 +66,7 @@ class RecapPassesTest {
     }
 
     private RecapPasses configure(String config) {
-        return new RecapPasses(db, vault, providers, new ObjectMapper(), config, "", "fixture terms", 999L);
+        return new RecapPasses(db, vault, providers, new ObjectMapper(), config, "", true, 999L);
     }
 
     private String settled() {
@@ -366,7 +366,7 @@ class RecapPassesTest {
     @Test
     void managedOnlySetupHasNoLegacyAccess() {
         var recurring = new RecapPasses(db, vault, providers, new ObjectMapper(), "",
-                "fixture", "fixture terms", 999L);
+                "fixture", true, 999L);
         assertThat(recurring.access(42)).isEmpty();
         assertThatThrownBy(() -> recurring.generateFree(42, "Question", "Export", () -> {}))
                 .isInstanceOf(RecapPasses.Exhausted.class);
@@ -376,8 +376,7 @@ class RecapPassesTest {
     void recurringSetupSeparatesLegacyContactsAndBlocksOlderInvoices() {
         String draft = passes.order(42);
         var recurring = new RecapPasses(db,vault,providers,new ObjectMapper(),CONFIG,
-                "fixture","fixture terms", 999L);
-        assertThat(recurring.subscriptionText).isEqualTo("fixture terms");
+                "fixture",true, 999L);
         assertThat(recurring.terms).isEqualTo("https://example.test/terms");
         assertThat(recurring.support).isEqualTo("@test_support");
         assertThat(recurring.salesOpen()).isFalse();
@@ -393,11 +392,11 @@ class RecapPassesTest {
         assertThat(pending.invoiceOrder(42)).isEmpty();
         assertThat(pending.approve(42, passes.order(42), "pending", "XTR", 25)).isFalse();
         for (var incomplete : List.of(
-                new RecapPasses(db,vault,providers,new ObjectMapper(),"","fixture","",999L),
-                new RecapPasses(db,vault,providers,new ObjectMapper(),"","fixture","fixture terms", 0),
-                new RecapPasses(db,null,providers,new ObjectMapper(),"","fixture","fixture terms", 999L),
+                new RecapPasses(db,vault,providers,new ObjectMapper(),"","fixture",false,999L),
+                new RecapPasses(db,vault,providers,new ObjectMapper(),"","fixture",true, 0),
+                new RecapPasses(db,null,providers,new ObjectMapper(),"","fixture",true, 999L),
                 new RecapPasses(db,new AiVault(db,"",""),providers,new ObjectMapper(),"",
-                        "fixture","fixture terms", 999L))) {
+                        "fixture",true, 999L))) {
             assertThat(incomplete.recurringEnabled()).isFalse();
             assertThat(incomplete.routes()).isEmpty();
             assertThat(incomplete.active(42)).isEmpty();

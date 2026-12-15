@@ -269,8 +269,16 @@ class BotStars {
 
     boolean support(long owner, String command) {
         if ("/terms".equals(command)) {
-            messenger.sendSensitive(owner, passes.subscriptionText.isBlank()
-                    ? text(owner, "terms_pending") : passes.subscriptionText, null);
+            var keyboard = InlineKeyboardMarkup.builder()
+                    .keyboardRow(new InlineKeyboardRow(InlineKeyboardButton.builder()
+                            .text(text(owner, "support_button")).callbackData("billing:support").build()))
+                    .keyboardRow(back(owner, "billing:back")).build();
+            // The legacy, one-time pass has no automatic renewal or points.
+            String plan = passes.price > 0 && !passes.recurringEnabled()
+                    ? text(owner, "pass_offer", passes.price, passes.quota, passes.kb, passes.routes(),
+                            "/terms", "/paysupport")
+                    : text(owner, "subscription_terms");
+            messenger.sendSensitive(owner, plan + "\n\n" + text(owner, "service_conditions"), keyboard);
             return true;
         }
         if (!"/paysupport".equals(command)) return false;
@@ -278,7 +286,8 @@ class BotStars {
                 .keyboardRow(new InlineKeyboardRow(InlineKeyboardButton.builder()
                         .text(text(owner, "payment_help")).callbackData("billing:help").build()))
                 .keyboardRow(new InlineKeyboardRow(InlineKeyboardButton.builder()
-                        .text(text(owner, "refund_button")).callbackData("billing:refund").build())).build();
+                        .text(text(owner, "refund_button")).callbackData("billing:refund").build()))
+                .keyboardRow(back(owner, "billing:back")).build();
         messenger.sendSensitive(owner, text(owner, "support_button"), keyboard);
         return true;
     }

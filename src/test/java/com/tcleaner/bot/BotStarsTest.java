@@ -48,7 +48,7 @@ class BotStarsTest {
         var adapter = mock(AiProviders.Adapter.class);
         when(adapter.id()).thenReturn("openai");
         when(providers.get("openai")).thenReturn(adapter);
-        passes = new RecapPasses(db, RecapPassesTest.vault(db), providers, json, RecapPassesTest.CONFIG, "", "fixture terms", 999L);
+        passes = new RecapPasses(db, RecapPassesTest.vault(db), providers, json, RecapPassesTest.CONFIG, "", true, 999L);
         when(users.resolveLanguage(anyLong())).thenReturn(BotLanguage.EN);
         stars = new BotStars(client, passes, i18n, users, messenger, gate);
     }
@@ -183,6 +183,13 @@ class BotStarsTest {
         assertThat(stars.support(42, "/terms")).isTrue();
         var text = ArgumentCaptor.forClass(String.class);
         verify(messenger, times(2)).sendSensitive(eq(42L), text.capture(), any());
+        assertThat(text.getValue()).startsWith(i18n.msg(language, "bot.ai.pass_offer", passes.price,
+                passes.quota, passes.kb, passes.routes(), "/terms", "/paysupport"))
+                .contains("/paysupport", passes.routes()).hasSizeLessThanOrEqualTo(4096);
+        String subscription = i18n.msg(language, "bot.ai.subscription_terms") + "\n\n"
+                + i18n.msg(language, "bot.ai.service_conditions");
+        assertThat(subscription).startsWith("📄 ").contains("/paysupport").doesNotContain("@", "bot.ai.", "{")
+                .hasSizeLessThanOrEqualTo(4096);
         assertThat(text.getAllValues()).allSatisfy(line ->
                 assertThat(line).doesNotContain(passes.support, passes.terms, "{", "bot.ai."));
         String offer = i18n.msg(language, "bot.ai.pass_offer", "25", "40", "512", "route1",
