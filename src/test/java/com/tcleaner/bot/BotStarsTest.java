@@ -216,4 +216,39 @@ class BotStarsTest {
         }
         org.mockito.Mockito.verifyNoInteractions(client, messenger);
     }
+
+    @Test
+    void legacyRefundNeedsApprovalAndIsSentOnlyOnce() throws Exception {
+        String id = passes.order(42);
+        assertThat(passes.approve(42, id, "checkout", "XTR", 25)).isTrue();
+        assertThat(passes.record(42, id, "XTR", 25, "legacy-charge", false)).isTrue();
+        var request = org.telegram.telegrambots.meta.api.methods.payments.RefundStarPayment.class;
+        stars.refundApprovedPayments();
+        verify(client, never()).execute(any(request));
+        assertThat(db.update("""
+                INSERT INTO recap_refund_approvals(charge,owner,price,payload,kind,actor)
+                SELECT charge,owner,price,payload,kind,'owner' FROM recap_refundable WHERE charge='legacy-charge'
+                """)).isOne();
+        when(client.execute(any(request))).thenReturn(true);
+        stars.refundApprovedPayments();
+        stars.refundApprovedPayments();
+        var captured = ArgumentCaptor.forClass(request);
+        verify(client).execute(captured.capture());
+        assertThat(captured.getValue().getUserId()).isEqualTo(42L);
+        assertThat(captured.getValue().getTelegramPaymentChargeId()).isEqualTo("legacy-charge");
+        assertThat(passes.active(42)).isEmpty();
+        verify(messenger).sendSensitive(42, i18n.msg(BotLanguage.EN, "bot.ai.pass_refund"), null);
+    }
+
+    @Test
+    void supportReturnsToThePassOrSettingsWhenSubscriptionsAreUnavailable() {
+        assertThat(stars.support(42, "/terms", 7)).isTrue();
+        var disabled = new RecapPasses(db, RecapPassesTest.vault(db), mock(AiProviders.class), json, "", "", false, 0);
+        var offline = new BotStars(client, disabled, i18n, users, messenger, gate);
+        assertThat(offline.support(42, "/terms", 7)).isTrue();
+        var cards = ArgumentCaptor.forClass(org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup.class);
+        verify(messenger, times(2)).editMessage(eq(42L), eq(7), anyString(), cards.capture());
+        assertThat(cards.getAllValues()).extracting(card -> card.getKeyboard().getLast().getFirst().getCallbackData())
+                .containsExactly("ai:pass", BotKeyboards.SETTINGS_BACK);
+    }
 }

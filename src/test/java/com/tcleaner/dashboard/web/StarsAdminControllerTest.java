@@ -581,4 +581,69 @@ class StarsAdminControllerTest {
         assertThat(db.queryForObject("SELECT reason FROM recap_usage WHERE kind='plan_update' AND plan_id='start'", String.class))
                 .contains("enabled true->false");
     }
+
+    @Test
+    void malformedRefundCannotQueueAnApproval() throws Exception {
+        for (String body : new String[]{
+                "{\"owner\":42,\"charge\":\"charge-x\",\"price\":0}",
+                "{\"owner\":42,\"charge\":null,\"price\":1}",
+                "{\"owner\":42,\"charge\":\"  \",\"price\":1}"}) {
+            postJson(API + "/refund", body).andExpect(status().isBadRequest());
+        }
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM recap_refund_approvals", Integer.class)).isZero();
+    }
+
+    @Test
+    void rejectsBlankOrOversizedPlanIdsAndOutOfRangeEntitlements() throws Exception {
+        for (String id : new String[]{"", "x".repeat(41)}) {
+            postJson(API + "/balance", """
+                    {"owner":42,"source":"paid","planId":"%s","expires":0,"operation":"add",
+                     "amount":1,"expectedRemaining":0,"reason":"test"}
+                    """.formatted(id)).andExpect(status().isBadRequest());
+            postJson(API + "/override", """
+                    {"owner":42,"planId":"%s","quota":10,"reset":false,"reason":"test"}
+                    """.formatted(id)).andExpect(status().isBadRequest());
+        }
+        postJson(API + "/override", """
+                {"owner":42,"planId":"plus","quota":10001,"reset":false,"reason":"test"}
+                """).andExpect(status().isBadRequest());
+        for (int[] pair : new int[][]{{0, 7}, {10001, 7}, {10, 0}, {10, 3651}}) {
+            postJson(API + "/gift", """
+                    {"owner":42,"planId":"plus","quota":%d,"days":%d,"reason":"test"}
+                    """.formatted(pair[0], pair[1])).andExpect(status().isBadRequest());
+        }
+    }
+
+    @Test
+    void missingSalesSwitchAndSkippedWritesReportConflict() throws Exception {
+        db.update("DELETE FROM recap_sales");
+        postJson(API + "/sales", "{\"paused\":true}").andExpect(status().isConflict());
+
+        // Simulate a write that lost the race after the controller read the original row.
+        db.execute("CREATE TEMP TRIGGER skip_plan BEFORE UPDATE ON recap_plans BEGIN SELECT RAISE(IGNORE); END");
+        db.execute("CREATE TEMP TRIGGER skip_gift BEFORE INSERT ON recap_grants BEGIN SELECT RAISE(IGNORE); END");
+        db.execute("CREATE TEMP TRIGGER skip_free BEFORE INSERT ON recap_free BEGIN SELECT RAISE(IGNORE); END");
+        postJson(API + "/plans/start", """
+                {"price":105,"quota":100,"enabled":true,"revision":1,"reason":"price review"}
+                """).andExpect(status().isConflict());
+        postJson(API + "/gift", """
+                {"owner":42,"planId":"plus","quota":20,"days":7,"reason":"welcome"}
+                """).andExpect(status().isConflict());
+        postJson(API + "/balance", """
+                {"owner":712,"source":"free","operation":"add","amount":2,"expectedRemaining":0,"reason":"support"}
+                """).andExpect(status().isConflict());
+    }
+
+    @Test
+    void canRestoreDisabledPlanAndCreditDepletedFreeBalance() throws Exception {
+        db.update("UPDATE recap_plans SET enabled=0 WHERE id='start'");
+        postJson(API + "/plans/start", """
+                {"price":105,"quota":100,"enabled":true,"revision":1,"reason":"restore"}
+                """).andExpect(status().isNoContent());
+        db.update("INSERT INTO recap_free(owner,expires,quota,remaining) VALUES(712,0,10,0)");
+        postJson(API + "/balance", """
+                {"owner":712,"source":"free","operation":"add","amount":2,"expectedRemaining":0,"reason":"support"}
+                """).andExpect(status().isNoContent());
+        assertThat(db.queryForObject("SELECT remaining FROM recap_free WHERE owner=712", Integer.class)).isEqualTo(2);
+    }
 }
