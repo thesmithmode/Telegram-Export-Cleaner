@@ -27,7 +27,7 @@ const summary = {enabled: true, salesPaused: false, netStars: 70, grossStars: 10
 const balance = {owner: 42, source: "paid", planId: "plus", expires: 2000000000, remaining: 3, quota: 10, status: "ACTIVE", grantId: null};
 const calls = [], posts = [];
 let ready;
-const plans = [{id: "free", price: 0, quota: 10, enabled: true, revision: 1, reserveUsd: "0.05", revenueUsd: "0.00"},
+const plans = [{id: "free", price: 0, quota: 10, enabled: true, revision: 1, reserveUsd: "1.15", revenueUsd: "0.00"},
     {id: "plus", price: 300, quota: 320, enabled: true, revision: 1, reserveUsd: "1.36", revenueUsd: "2.98"}];
 global.window = {Dashboard: {
     onReady(cb) { ready = cb(); },

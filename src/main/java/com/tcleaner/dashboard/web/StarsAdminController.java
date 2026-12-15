@@ -32,6 +32,8 @@ import java.util.UUID;
 @RequestMapping("/dashboard")
 public class StarsAdminController {
     private static final BigDecimal USD_PER_CREDIT = new BigDecimal("0.004224");
+    // One free summary and two included questions, each up to 272k input + 1536 output.
+    private static final BigDecimal USD_PER_FREE_SUMMARY = new BigDecimal("0.1147344");
     private static final BigDecimal USD_PER_STAR = new BigDecimal("0.009945");
     private final JdbcTemplate db;
     private final boolean enabled;
@@ -124,9 +126,10 @@ public class StarsAdminController {
                          + (SELECT COUNT(*) FROM recap_adjustments WHERE refunded=1)
                          + (SELECT COUNT(*) FROM recap_refunds) AS refunds,
                        (SELECT COUNT(*) FROM recap_usage WHERE created>=unixepoch()/86400*86400
-                         AND kind IN ('summary','question') AND delta<0 AND plan_id<>'free') AS paid,
+                         AND kind IN ('summary','question') AND delta<0 AND plan_id NOT IN ('free','gift')) AS paid,
                        (SELECT COUNT(*) FROM recap_usage WHERE created>=unixepoch()/86400*86400
-                         AND kind IN ('summary','question') AND delta<0 AND plan_id='free') AS free,
+                         AND plan_id IN ('free','gift')
+                         AND (kind='bonus' OR (kind IN ('summary','question') AND delta<0))) AS free,
                        (SELECT COUNT(*) %s) AS pending
                 FROM (SELECT 1)
                 """.formatted(PENDING_PAYMENTS), (rs, row) -> new Summary(enabled, rs.getBoolean("paused"),
@@ -195,9 +198,9 @@ public class StarsAdminController {
                 SELECT f.owner,'free' source,'free' plan_id,
                        CASE WHEN f.expires>unixepoch() THEN f.expires ELSE 0 END expires,
                        CASE WHEN f.expires=0 OR f.expires>unixepoch() THEN f.remaining
-                            ELSE COALESCE(o.quota,p.quota) END remaining,
+                            WHEN p.enabled=0 THEN 0 ELSE COALESCE(o.quota,p.quota) END remaining,
                        CASE WHEN f.expires=0 OR f.expires>unixepoch() THEN f.quota
-                            ELSE COALESCE(o.quota,p.quota) END quota,
+                            WHEN p.enabled=0 THEN 0 ELSE COALESCE(o.quota,p.quota) END quota,
                        CASE WHEN f.expires>unixepoch() THEN 'ACTIVE' ELSE 'READY' END status,
                        NULL grant_id
                 FROM recap_free f JOIN recap_plans p ON p.id='free'
@@ -256,8 +259,9 @@ public class StarsAdminController {
     }
 
     private Plan plan(String id, int price, int quota, boolean active, int revision) {
+        BigDecimal unit = "free".equals(id) ? USD_PER_FREE_SUMMARY : USD_PER_CREDIT;
         return new Plan(id, price, quota, active, revision,
-                USD_PER_CREDIT.multiply(BigDecimal.valueOf(quota)).setScale(2, RoundingMode.CEILING).toPlainString(),
+                unit.multiply(BigDecimal.valueOf(quota)).setScale(2, RoundingMode.CEILING).toPlainString(),
                 USD_PER_STAR.multiply(BigDecimal.valueOf(price)).setScale(2, RoundingMode.HALF_UP).toPlainString());
     }
 
@@ -331,7 +335,7 @@ public class StarsAdminController {
                         THEN ? ELSE quota END),expires=CASE WHEN expires>unixepoch() THEN expires ELSE 0 END
                     WHERE owner=? AND CASE WHEN expires>unixepoch() THEN expires ELSE 0 END=?
                       AND CASE WHEN expires=0 OR expires>unixepoch() THEN remaining ELSE
-                        (SELECT COALESCE(o.quota,p.quota) FROM recap_plans p
+                        (SELECT CASE WHEN p.enabled=0 THEN 0 ELSE COALESCE(o.quota,p.quota) END FROM recap_plans p
                          LEFT JOIN recap_overrides o ON o.plan_id=p.id AND o.owner=recap_free.owner
                          WHERE p.id='free') END=?
                     """, next, next, old, user, request.expires(), old);

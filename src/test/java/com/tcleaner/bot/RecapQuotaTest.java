@@ -62,6 +62,18 @@ class RecapQuotaTest {
     }
 
     @Test
+    void pausedFreePlanDoesNotIssueAnotherPeriod() {
+        db.update("UPDATE recap_plans SET enabled=0 WHERE id='free'");
+        assertThat(quota.free(1).remaining()).isZero();
+        db.update("INSERT INTO recap_free VALUES(1,unixepoch()+500,10,3)");
+        assertThat(quota.free(1).remaining()).isEqualTo(3);
+        db.update("UPDATE recap_free SET expires=unixepoch()-1");
+        assertThat(quota.free(1).remaining()).isZero();
+        db.update("UPDATE recap_plans SET enabled=1 WHERE id='free'");
+        assertThat(quota.free(1).remaining()).isEqualTo(10);
+    }
+
+    @Test
     void freeClockStartsOnSuccessAndIncludesOnlyTwoQuestions() {
         var job = enqueue(quota.free(1), false);
         assertThatThrownBy(() -> enqueue(quota.free(1), false)).isInstanceOf(RecapPasses.Exhausted.class);
