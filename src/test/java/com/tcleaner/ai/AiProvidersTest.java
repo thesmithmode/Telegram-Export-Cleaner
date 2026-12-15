@@ -62,6 +62,44 @@ class AiProvidersTest {
     }
 
     @Test
+    void latestAccessibleModelsFirstAndEffortMatchesProbeAndRecap() {
+        var json = new ObjectMapper();
+        var calls = new AtomicInteger();
+        var adapter = new AiProviders(json, request -> {
+            if (request.method().equals("GET")) return reply(200, """
+                    {"data":[{"id":"gpt-4.1","created":1},{"id":"gpt-6.2-sol","created":3},
+                      {"id":"gpt-6.3-astra-2026-10-12","created":4},{"id":"gpt-6-image","created":5},
+                      {"id":"gpt-6-luna","created":2},{"id":"o3-deep-research","created":6}]}
+                    """);
+            var payload = json.readTree(body(request.bodyPublisher().orElseThrow()));
+            assertThat(payload.at("/reasoning/effort").asText()).isEqualTo("high");
+            assertThat(payload.path("store").booleanValue()).isFalse();
+            calls.incrementAndGet();
+            return reply(200, """
+                    {"output":[{"content":[{"type":"output_text","text":"OK"}]}]}
+                    """);
+        }, "", "").get("openai");
+        var models = adapter.listTextModels(bytes(FAKE));
+        assertThat(models).extracting(AiProviders.Model::id)
+                .containsExactly("gpt-6.3-astra-2026-10-12", "gpt-6.2-sol", "gpt-6-luna", "gpt-4.1");
+        assertThatThrownBy(() -> models.getFirst().withEffort("none")).isInstanceOf(AiProviders.Failure.class);
+        var selected = models.getFirst().withEffort("high");
+        assertThat(AiProviders.probeOutputTokens("openai", selected)).isEqualTo(1024);
+        assertThat(AiProviders.extendedProbeOutputTokens(selected)).isEqualTo(4096);
+        adapter.probeRecap(bytes(FAKE), selected);
+        adapter.generateRecap(bytes(FAKE), selected, "summary", "fixture");
+        assertThat(calls.get()).isEqualTo(2);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "gpt-6-luna,max", "gpt-5.5-pro,medium", "gpt-5.4-mini,none", "gpt-5.1,high",
+            "gpt-5-mini,minimal", "o3,medium"})
+    void supportedEffortFamilies(String id, String value) {
+        assertThat(AiProviders.efforts(id)).contains(value);
+    }
+
+    @Test
     void distinguishesProviderDeadlineFromBadResponseAndPreservesNoRequestDetails() {
         var adapter = new AiProviders(new ObjectMapper(), request -> {
             throw new java.net.http.HttpTimeoutException(FAKE);

@@ -91,3 +91,11 @@ CREATE TABLE ai_shorter_questions (
     expires_at INTEGER NOT NULL
 );
 CREATE INDEX ai_shorter_questions_expiry ON ai_shorter_questions(expires_at);
+
+--changeset tcleaner:ai-recap-effort
+ALTER TABLE ai_recap_connections ADD COLUMN effort TEXT;
+ALTER TABLE ai_recap_profiles ADD COLUMN effort TEXT;
+ALTER TABLE ai_recap_recovery ADD COLUMN effort TEXT;
+--rollback ALTER TABLE ai_recap_recovery DROP COLUMN effort;
+--rollback ALTER TABLE ai_recap_profiles DROP COLUMN effort;
+--rollback ALTER TABLE ai_recap_connections DROP COLUMN effort;

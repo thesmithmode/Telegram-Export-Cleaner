@@ -1,5 +1,6 @@
 package com.tcleaner.dashboard.migration;
 
+import com.tcleaner.dashboard.service.DashboardSnapshots;
 import liquibase.Contexts;
 import liquibase.LabelExpression;
 import liquibase.Liquibase;
@@ -11,6 +12,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.DriverManager;
 
@@ -39,9 +41,76 @@ class RecapRedeployTest {
         assertThat(restored.queryForObject("SELECT stage FROM recap_jobs WHERE owner=42", String.class)).isEqualTo("queued");
     }
 
+    @Test
+    void paidOrdersSurviveUpgradeLiveWalBackupAndRestore(@TempDir Path temp) throws Exception {
+        Path path = temp.resolve("dashboard.db");
+        var settings = new java.util.Properties();
+        try (var in = Files.newInputStream(Path.of("src/main/resources/application.properties"))) {
+            settings.load(in);
+        }
+        String url = settings.getProperty("spring.datasource.url").replace("${DASHBOARD_DB_PATH:./dashboard.db}", path.toString());
+        var source = new DriverManagerDataSource(url);
+        var db = new JdbcTemplate(source);
+        // Apply the pre-subscription schema with its original Liquibase file names and checksums.
+        var original = Path.of("src/main/resources/db/changelog");
+        var prior = Files.createDirectory(temp.resolve("previous"));
+        try (var files = Files.list(original)) {
+            for (var file : files.filter(Files::isRegularFile).toList()) {
+                Files.copy(file, prior.resolve(file.getFileName()));
+            }
+        }
+        var root = prior.resolve("db.changelog-root.yaml");
+        Files.writeString(root, Files.readString(root).split("  - include:\n      file: recap-quota.sql")[0]);
+        var ai = prior.resolve("ai-analysis.sql");
+        Files.writeString(ai, Files.readString(ai).split("--changeset tcleaner:ai-recap-effort")[0]);
+        migrate(url, prior);
+        db.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires)
+                VALUES('old',42,50,10,1024,unixepoch(),7,'legacy',unixepoch()+5000)
+                """);
+        db.update("INSERT INTO ai_recap_profiles VALUES(42,'openai','rev','gpt-4.1',28000,1024)");
+        migrate(url);
+        assertThat(db.queryForObject("PRAGMA synchronous", Integer.class)).isEqualTo(2);
+        assertThat(db.queryForObject("PRAGMA foreign_keys", Integer.class)).isEqualTo(1);
+        assertThat(db.queryForObject("PRAGMA journal_mode", String.class)).isEqualTo("wal");
+        var backups = new DashboardSnapshots(source, path.toString());
+        try (var writer = source.getConnection(); var st = writer.createStatement()) {
+            st.execute("PRAGMA wal_autocheckpoint=0");
+            st.executeUpdate("""
+                    INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
+                    VALUES('new',43,100,100,1024,unixepoch(),86,'paid',unixepoch()+5000,'start')
+                    """);
+            st.executeUpdate("""
+                    INSERT INTO recap_recurring(owner,plan_id,charge,expires)
+                    VALUES(43,'start','paid',unixepoch()+5000)
+                    """);
+            assertThat(Files.size(temp.resolve("dashboard.db-wal"))).isPositive();
+            var dir = Files.createDirectory(temp.resolve("checkpoints"));
+            for (int i = 0; i < 6; i++) Files.createFile(dir.resolve("dashboard-100000000000" + i + ".db"));
+            backups.snapshot();
+        }
+        Path latest;
+        try (var files = Files.list(temp.resolve("checkpoints"))) {
+            var snapshots = files.sorted().toList();
+            assertThat(snapshots).hasSize(6);
+            latest = snapshots.getLast();
+        }
+        String restoredUrl = "jdbc:sqlite:" + Files.copy(latest, temp.resolve("restored.db"));
+        migrate(restoredUrl);
+        var restored = new JdbcTemplate(new DriverManagerDataSource(restoredUrl));
+        assertThat(restored.queryForObject("SELECT remaining FROM recap_orders WHERE charge='legacy'", Integer.class)).isEqualTo(7);
+        assertThat(restored.queryForObject("SELECT remaining FROM recap_orders JOIN recap_recurring USING(charge) WHERE charge='paid'", Integer.class)).isEqualTo(86);
+        assertThat(restored.queryForObject("SELECT model_id FROM ai_recap_profiles WHERE effort IS NULL", String.class)).isEqualTo("gpt-4.1");
+        assertThat(restored.queryForObject("PRAGMA integrity_check", String.class)).isEqualTo("ok");
+    }
+
     private void migrate(String url) throws Exception {
+        migrate(url, Path.of("src/main/resources/db/changelog"));
+    }
+
+    private void migrate(String url, Path changelogs) throws Exception {
         try (var connection = DriverManager.getConnection(url);
-             var resources = new DirectoryResourceAccessor(Path.of("src/main/resources/db/changelog"))) {
+             var resources = new DirectoryResourceAccessor(changelogs)) {
             var database = DatabaseFactory.getInstance().findCorrectDatabaseImplementation(new JdbcConnection(connection));
             new Liquibase("db.changelog-root.yaml", resources, database).update(new Contexts(), new LabelExpression());
         }

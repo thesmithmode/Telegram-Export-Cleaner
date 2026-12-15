@@ -53,6 +53,10 @@ had_error=0
 
 backup_db() (
     local src="$1" name="$2"
+    if [[ "$name" == dashboard && ${REQUIRE_DASHBOARD_DB:-0} == 1 && ! -s "$src" ]]; then
+        echo "ERROR: missing production dashboard database" >&2
+        return 1
+    fi
     if [[ ! -f "$src" ]]; then
         echo "[$(date -u +%FT%TZ)] WARN: $src not found, skipping $name"
         return 0
@@ -81,6 +85,15 @@ backup_db() (
     if ! integrity=$(sqlite3 "$tmp" "PRAGMA integrity_check;" 2>&1) || [[ "$integrity" != "ok" ]]; then
         echo "[$(date -u +%FT%TZ)] ERROR: integrity check failed for $name: $integrity" >&2
         return 1
+    fi
+
+    # A newly initialized, unrelated SQLite file can also pass integrity_check.
+    if [[ "$name" == dashboard && ${REQUIRE_DASHBOARD_DB:-0} == 1 ]]; then
+        if ! sqlite3 -readonly "$tmp" 'SELECT charge, remaining FROM recap_orders LIMIT 0;' ||
+           [[ $(sqlite3 -readonly "$tmp" 'PRAGMA foreign_key_check;' || echo failed) != "" ]]; then
+            echo "ERROR: dashboard ledger missing or inconsistent" >&2
+            return 1
+        fi
     fi
 
     # Compare the complete decompressed stream with the checked snapshot before

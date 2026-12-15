@@ -51,7 +51,7 @@ public class BotAiFlow {
 
     private enum Step {
         KEY, VERIFY, CATALOG_RETRY, PROBE, LOADING, PROVIDER, MODEL, RECAP_CHOICE, INSTRUCTION,
-        RECAP_PROFILE, RECAP_MODEL, SEARCH, REMOVE
+        RECAP_PROFILE, RECAP_MODEL, EFFORT, SEARCH, REMOVE
     }
 
     private static final class Flow {
@@ -63,6 +63,7 @@ public class BotAiFlow {
         String exportId;
         String provider;
         AiProviders.Model model;
+        AiProviders.Model candidate;
         AiVault.Credential credential;
         byte[] pendingKey;
         List<AiProviders.Model> availableModels;
@@ -586,7 +587,7 @@ public class BotAiFlow {
                 String provider = providers.get(key.provider()).label();
                 boolean isDefault = profile.isPresent()
                         && active.filter(p -> p.credential().equals(key)).isPresent();
-                String title = provider + profile.map(p -> " · " + p.modelId()).orElse(" · " + label(owner, "models"));
+                String title = provider + profile.map(p -> " · " + p.displayName()).orElse(" · " + label(owner, "models"));
                 if (isDefault) {
                     title += " · " + label(owner, "default_status");
                 }
@@ -746,6 +747,30 @@ public class BotAiFlow {
         finishKeyScreen(owner, flow, "saved");
     }
 
+    private void chooseModel(long owner, Flow flow, AiProviders.Model model) {
+        var levels = "openai".equals(flow.provider) ? AiProviders.efforts(model.id()) : List.<String>of();
+        if (levels.isEmpty()) {
+            finishModel(owner, flow, model);
+            return;
+        }
+        flow.candidate = model;
+        flow.nonce = UUID.randomUUID().toString();
+        flow.step = Step.EFFORT;
+        List<InlineKeyboardRow> rows = new ArrayList<>();
+        for (String level : levels) rows.add(row(level, action(flow, "effort", level)));
+        rows.add(row(backLabel(owner), action(flow, "effortback", "")));
+        screen(owner, flow.screenId, label(owner, "effort", model.id()), rows);
+    }
+
+    private void finishModel(long owner, Flow flow, AiProviders.Model model) {
+        if (flow.exportId == null) {
+            offerProbe(owner, flow, model);
+        } else {
+            flow.model = model;
+            showRecapChoice(owner, flow);
+        }
+    }
+
     private void offerProbe(long owner, Flow flow, AiProviders.Model model) {
         flow.model = model;
         flow.step = Step.PROBE;
@@ -755,7 +780,7 @@ public class BotAiFlow {
         String price = model.inputPrice() == null || model.outputPrice() == null
                 ? label(owner, "unknown_price")
                 : label(owner, "probe_rates", model.inputPrice().toPlainString(), model.outputPrice().toPlainString());
-        screen(owner, flow.screenId, label(owner, "probe_prompt", provider.label(), model.id(), price,
+        screen(owner, flow.screenId, label(owner, "probe_prompt", provider.label(), model.displayName(), price,
                 Integer.toString(AiProviders.probeOutputTokens(flow.provider, model))),
                 List.of(row(label(owner, "probe"), action(flow, "probe", Integer.toString(++flow.probeRevision))),
                         row(label(owner, "models"), action(flow, "backmodels", ""))));
@@ -1265,6 +1290,7 @@ public class BotAiFlow {
     }
 
     private static final Map<String, Step> ACTION_STAGES = Map.ofEntries(
+            Map.entry("effort", Step.EFFORT), Map.entry("effortback", Step.EFFORT),
             Map.entry("charge", Step.RECAP_CHOICE), Map.entry("service", Step.RECAP_CHOICE),
             Map.entry("delete", Step.REMOVE), Map.entry("extended", Step.PROBE),
             Map.entry("issuer", Step.PROVIDER), Map.entry("page", Step.MODEL), Map.entry("model", Step.MODEL),
@@ -1329,7 +1355,15 @@ public class BotAiFlow {
         switch (action) {
             case "issuer" -> beginKey(owner, flow, argument);
             case "page" -> showModels(owner, flow, Integer.parseInt(argument));
-            case "model" -> offerProbe(owner, flow, flow.availableModels.get(Integer.parseInt(argument)));
+            case "model", "oncemodel" -> chooseModel(owner, flow, flow.availableModels.get(Integer.parseInt(argument)));
+            case "effortback" -> showCatalogPage(owner, flow, flow.modelPage);
+            case "effort" -> {
+                if (!AiProviders.efforts(flow.candidate.id()).contains(argument)) {
+                    say(owner, "expired");
+                    return;
+                }
+                finishModel(owner, flow, flow.candidate.withEffort(argument));
+            }
             case "backmodels" -> showModels(owner, flow, flow.modelPage);
             case "summary" -> startRecap(owner, flow, AiAnalysis.briefInstruction(
                     language(owner).getLocale().getDisplayLanguage(java.util.Locale.ENGLISH)), admission);
@@ -1357,10 +1391,6 @@ public class BotAiFlow {
             case "oncemodels" -> loadOneOffModels(owner, flow);
             case "oncepage" -> showOneOffModels(owner, flow, Integer.parseInt(argument));
             case "recapback", "profileback" -> showRecapChoice(owner, flow);
-            case "oncemodel" -> {
-                flow.model = flow.availableModels.get(Integer.parseInt(argument));
-                showRecapChoice(owner, flow);
-            }
             case "delete" -> removeKey(owner, flow.provider, flow.expectedRevision, flow.screenId);
             case "retrymodels" -> retryModels(owner, flow);
             case "probe", "retryprobe", "extended" -> {
@@ -1585,7 +1615,7 @@ public class BotAiFlow {
                 ? label(owner, "unknown_price")
                 : label(owner, "probe_rates", flow.model.inputPrice().toPlainString(),
                         flow.model.outputPrice().toPlainString());
-        return label(owner, "instruction", providers.get(flow.provider).label(), flow.model.id())
+        return label(owner, "instruction", providers.get(flow.provider).label(), flow.model.displayName())
                 + "\n" + pricing;
     }
 
@@ -1623,7 +1653,7 @@ public class BotAiFlow {
         List<InlineKeyboardRow> rows = new ArrayList<>();
         for (int i = 0; i < flow.choices.size(); i++) {
             var profile = flow.choices.get(i);
-            String title = providers.get(profile.credential().provider()).label() + " · " + profile.modelId();
+            String title = providers.get(profile.credential().provider()).label() + " · " + profile.displayName();
             rows.add(row(telegramButtonLabel(title), action(flow, "pickprofile", Integer.toString(i))));
         }
         rows.add(row(label(owner, "add"), "ai:add"));
@@ -1684,7 +1714,8 @@ public class BotAiFlow {
                     && p.credential().revision().equals(recovery.revision())).findFirst();
         if (previous.isPresent()) {
             useProfile(flow, previous.get());
-            if (!flow.model.id().equals(recovery.model().id())) {
+            if (!flow.model.id().equals(recovery.model().id())
+                    || !java.util.Objects.equals(flow.model.effort(), recovery.model().effort())) {
                 flow.model = recovery.model();
             }
         }
