@@ -10,7 +10,7 @@ import java.util.UUID;
 @Service
 class RecapSubscriptions {
     record Plan(String id, int price, int quota, int revision) { }
-    record State(String plan, String charge, long expires, boolean cancelled, String pending, boolean changedPlan, int paidPrice) { }
+    record State(String plan, String charge, long expires, boolean cancelled, String pending, boolean changedPlan, int paidPrice, long updated) { }
     record Estimate(int amount,int points) { }
     private final JdbcTemplate db;
     RecapSubscriptions(JdbcTemplate db) { this.db = db; }
@@ -28,11 +28,11 @@ class RecapSubscriptions {
         return db.query("""
                 SELECT r.plan_id,r.charge,r.expires,r.cancelled,r.pending_plan,c.plan_id<>r.plan_id,
                        COALESCE((SELECT plan_price FROM recap_orders o WHERE o.owner=r.owner AND o.expires=r.expires
-                           AND o.refunded=0 AND o.plan_id=r.plan_id LIMIT 1),p.price)
+                           AND o.refunded=0 AND o.plan_id=r.plan_id LIMIT 1),p.price),r.updated
                 FROM recap_recurring r LEFT JOIN recap_checkouts c ON c.first_charge=r.charge
                 JOIN recap_plans p ON p.id=r.plan_id WHERE r.owner=? AND r.expires>unixepoch()
                 """,
-                (rs,n)->new State(rs.getString(1),rs.getString(2),rs.getLong(3),rs.getInt(4)!=0,rs.getString(5),rs.getBoolean(6),rs.getInt(7)),owner)
+                (rs,n)->new State(rs.getString(1),rs.getString(2),rs.getLong(3),rs.getInt(4)!=0,rs.getString(5),rs.getBoolean(6),rs.getInt(7),rs.getLong(8)),owner)
                 .stream().findFirst().orElse(null);
     }
     String checkout(long owner, Plan plan) {
@@ -51,7 +51,10 @@ class RecapSubscriptions {
     }
 
     Estimate previewUpgrade(long owner, Plan target) {
-        State current = state(owner);
+        return previewUpgrade(state(owner), target);
+    }
+
+    Estimate previewUpgrade(State current, Plan target) {
         if (current == null || target == null || current.plan().equals(target.id())
                 || target.price() <= current.paidPrice() || !target.equals(plan(target.id()))) {
             throw new AiVault.Unavailable();
@@ -60,7 +63,11 @@ class RecapSubscriptions {
     }
 
     String upgrade(long owner, Plan target) {
-        previewUpgrade(owner, target);
+        return upgrade(owner, target, state(owner));
+    }
+
+    String upgrade(long owner, Plan target, State active) {
+        previewUpgrade(active, target);
         String payload = "rs." + UUID.randomUUID();
         int created = db.update("""
                 INSERT INTO recap_checkouts(payload,owner,plan_id,price,quota,revision,plan_price,order_id,replaces_charge)
@@ -68,12 +75,15 @@ class RecapSubscriptions {
                 FROM recap_recurring r JOIN recap_orders o ON o.owner=r.owner AND r.expires=o.expires
                   AND o.plan_id=r.plan_id AND o.refunded=0 AND o.charge IS NOT NULL
                 WHERE r.owner=? AND r.expires>unixepoch() AND r.expires<=unixepoch()+2592000
+                  AND r.charge=? AND r.expires=? AND r.updated=?
+                  AND EXISTS(SELECT 1 FROM recap_plans WHERE id=? AND enabled=1 AND revision=?)
                   AND r.plan_id<>? AND COALESCE(o.plan_price,o.price)<?
                   AND (SELECT paused FROM recap_sales WHERE id=1)=0 AND NOT EXISTS(
                     SELECT 1 FROM recap_checkouts WHERE owner=r.owner AND reserved_until>unixepoch())
                 LIMIT 1
                 """, payload, target.id(), target.price(), target.quota(), target.revision(), target.price(),
-                owner, target.id(), target.price());
+                owner, active.charge(), active.expires(), active.updated(), target.id(), target.revision(),
+                target.id(), target.price());
         if (created != 1) throw new AiVault.Unavailable();
         return payload;
     }
@@ -97,7 +107,8 @@ class RecapSubscriptions {
         return new org.springframework.transaction.support.TransactionTemplate(
                 new org.springframework.jdbc.datasource.DataSourceTransactionManager(db.getDataSource())).execute(status -> {
             boolean current = db.update("""
-                    UPDATE recap_recurring SET cancelled=?,notice_after=0,updated=unixepoch(),
+                    -- Keep menu versions distinct even for cancel and resume in the same second.
+                    UPDATE recap_recurring SET cancelled=?,notice_after=0,updated=MAX(updated+1,unixepoch()),
                         pending_plan=CASE WHEN ? THEN pending_plan END
                     WHERE owner=? AND charge=?
                       AND (? OR NOT EXISTS(SELECT 1 FROM recap_checkouts
@@ -136,16 +147,23 @@ class RecapSubscriptions {
     }
 
     boolean scheduleDowngrade(long owner, State active, String target) {
-        Plan plan=plan(target);
-        if(plan==null||active==null||plan.price()>=active.paidPrice()) return false;
+        Plan plan = plan(target);
+        return plan != null && scheduleDowngrade(owner, active, target, plan.revision());
+    }
+
+    boolean scheduleDowngrade(long owner, State active, String target, int revision) {
+        if (active == null) return false;
         return db.update("""
-                UPDATE recap_recurring SET pending_plan=?,notice_after=0,updated=unixepoch()
-                WHERE owner=? AND charge=? AND expires>unixepoch()
-                """, target, owner, active.charge()) == 1;
+                UPDATE recap_recurring SET pending_plan=?,notice_after=0,updated=MAX(updated+1,unixepoch())
+                WHERE owner=? AND charge=? AND expires=? AND updated=? AND expires>unixepoch()
+                  AND EXISTS(SELECT 1 FROM recap_plans WHERE id=? AND enabled=1
+                      AND revision=? AND price>0 AND price<?)
+                """, target, owner, active.charge(), active.expires(), active.updated(),
+                target, revision, active.paidPrice()) == 1;
     }
     void clearPending(long owner, String charge, String target) {
         db.update("""
-                UPDATE recap_recurring SET pending_plan=NULL,updated=unixepoch()
+                UPDATE recap_recurring SET pending_plan=NULL,updated=MAX(updated+1,unixepoch())
                 WHERE owner=? AND charge=? AND pending_plan=?
                 """, owner, charge, target);
     }

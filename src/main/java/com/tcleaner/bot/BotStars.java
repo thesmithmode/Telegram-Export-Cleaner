@@ -48,9 +48,25 @@ class BotStars {
 
     // A management message can outlive its contract. Keep callback_data under Telegram's 64-byte limit.
     static String renewalAction(RecapSubscriptions.State state, boolean cancel) {
-        String contract = state.charge() + ":" + state.expires();
+        String contract = state.charge() + ":" + state.expires() + ":" + state.updated();
         return (cancel ? "ai:sub:cancel:" : "ai:sub:resume:")
                 + java.util.UUID.nameUUIDFromBytes(contract.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    private static final String DOWNGRADE = "ai:plan:downgrade:confirm:";
+    private static final String UPGRADE = "ai:plan:upgrade:confirm:";
+
+    // Fixed size even for long Telegram charge IDs (62 bytes for a downgrade).
+    private static String planAction(String prefix, RecapSubscriptions.State state, RecapSubscriptions.Plan target) {
+        String selection = prefix + state.charge() + ":" + state.expires() + ":" + state.updated()
+                + ":" + state.plan() + ":" + target.id() + ":" + target.revision();
+        return prefix + java.util.UUID.nameUUIDFromBytes(selection.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    private RecapSubscriptions.Plan confirmedPlan(String data, String prefix, RecapSubscriptions.State state) {
+        if (state == null) return null;
+        return subscriptions.plans().stream().filter(plan -> planAction(prefix, state, plan).equals(data))
+                .findFirst().orElse(null);
     }
 
     /** Handles subscription menu callbacks in a separate private message. */
@@ -122,16 +138,17 @@ class BotStars {
                 } else messenger.sendSensitive(owner,text(owner,"unavailable"),null);
                 return true;
             }
-            if (data.startsWith("ai:plan:downgrade:confirm:")) {
-                var state=subscriptions.state(owner); String target=data.substring("ai:plan:downgrade:confirm:".length());
-                if (!subscriptions.scheduleDowngrade(owner, state, target)) {
+            if (data.startsWith(DOWNGRADE)) {
+                var state = subscriptions.state(owner);
+                var target = confirmedPlan(data, DOWNGRADE, state);
+                if (target == null || !subscriptions.scheduleDowngrade(owner, state, target.id(), target.revision())) {
                     messenger.sendSensitive(owner, text(owner, "unavailable"), null);
                     return true;
                 }
                 if (stopRenewal(owner, state) && subscriptions.setCancelled(owner, state.charge(), true)) {
                     messenger.sendSensitive(owner, text(owner, "sub_downgrade"), null);
                 } else {
-                    subscriptions.clearPending(owner, state.charge(), target);
+                    subscriptions.clearPending(owner, state.charge(), target.id());
                     messenger.sendSensitive(owner, text(owner, "unavailable"), null);
                 }
                 return true;
@@ -142,21 +159,18 @@ class BotStars {
                 if(target==null||state==null) { messenger.sendSensitive(owner,text(owner,"unavailable"),null); return true; }
                 var keyboard=InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
                         InlineKeyboardButton.builder().text(text(owner,"sub_confirm_downgrade",target.id()))
-                                .callbackData("ai:plan:downgrade:confirm:"+target.id()).build())).keyboardRow(back(owner, "ai:plans")).build();
+                                .callbackData(planAction(DOWNGRADE, state, target)).build())).keyboardRow(back(owner, "ai:plans")).build();
                 messenger.trySendWithKeyboardOutcome(owner,text(owner,"sub_downgrade_consent",target.id(),passes.terms,passes.support),keyboard);
                 return true;
             }
-            if (data.startsWith("ai:plan:upgrade:confirm:")) {
-                String[] selection=data.substring("ai:plan:upgrade:confirm:".length()).split(":");
-                String targetId=selection[0];
-                var target=subscriptions.plan(targetId); var state=subscriptions.state(owner);
-                if(target==null||state==null) { messenger.sendSensitive(owner,text(owner,"unavailable"),null); return true; }
-                if (selection.length!=3 || !selection[1].equals(Integer.toString(target.revision()))
-                        || !selection[2].equals(Long.toString(state.expires()))) {
+            if (data.startsWith(UPGRADE)) {
+                var state = subscriptions.state(owner);
+                var target = confirmedPlan(data, UPGRADE, state);
+                if (target == null) {
                     messenger.sendSensitive(owner,text(owner,"unavailable"),null);
                     return true;
                 }
-                String payload=subscriptions.upgrade(owner,target);
+                String payload=subscriptions.upgrade(owner, target, state);
                 var estimate=new RecapSubscriptions.Estimate(target.price(),target.quota());
                 String link=client.execute(CreateInvoiceLink.builder().title(text(owner,"sub_invoice_title"))
                         .description(text(owner,"sub_upgrade_invoice",target.id(),estimate.amount(),estimate.points()))
@@ -171,10 +185,11 @@ class BotStars {
                 String targetId=data.substring("ai:plan:upgrade:".length());
                 var target=subscriptions.plan(targetId);
                 if(target==null) { messenger.sendSensitive(owner,text(owner,"unavailable"),null); return true; }
-                var estimate=subscriptions.previewUpgrade(owner,target);
+                var state = subscriptions.state(owner);
+                var estimate = subscriptions.previewUpgrade(state, target);
                 var keyboard=InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
                         InlineKeyboardButton.builder().text(text(owner,"sub_confirm_upgrade",estimate.amount()))
-                                .callbackData("ai:plan:upgrade:confirm:"+target.id()+":"+target.revision()+":"+subscriptions.state(owner).expires()).build()))
+                                .callbackData(planAction(UPGRADE, state, target)).build()))
                         .keyboardRow(back(owner, "ai:plans")).build();
                 messenger.trySendWithKeyboardOutcome(owner,text(owner,"sub_upgrade_confirm",target.id(),estimate.amount(),estimate.points(),passes.terms),keyboard);
                 return true;
