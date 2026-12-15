@@ -46,6 +46,13 @@ class BotStars {
         this.subscriptions = subscriptions;
     }
 
+    // A management message can outlive its contract. Keep callback_data under Telegram's 64-byte limit.
+    static String renewalAction(RecapSubscriptions.State state, boolean cancel) {
+        String contract = state.charge() + ":" + state.expires();
+        return (cancel ? "ai:sub:cancel:" : "ai:sub:resume:")
+                + java.util.UUID.nameUUIDFromBytes(contract.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
     /** Handles subscription menu callbacks in a separate private message. */
     boolean subscription(long owner, String data) {
         if (subscriptions == null || !passes.recurringEnabled() || data == null || !data.startsWith("ai:")) return false;
@@ -91,7 +98,7 @@ class BotStars {
                             InlineKeyboardMarkup.builder().keyboardRow(back(owner, "ai:plans")).build());
                     return true;
                 }
-                String action = state.cancelled() ? "ai:sub:resume" : "ai:sub:cancel";
+                String action = renewalAction(state, !state.cancelled());
                 String label = state.cancelled() ? text(owner,"sub_resume") : text(owner,"sub_cancel");
                 var keyboard = InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
                         InlineKeyboardButton.builder().text(label).callbackData(action).build()))
@@ -99,11 +106,11 @@ class BotStars {
                 messenger.trySendWithKeyboardOutcome(owner, status, keyboard);
                 return true;
             }
-            if (data.equals("ai:sub:cancel") || data.equals("ai:sub:resume")) {
+            if (data.startsWith("ai:sub:cancel") || data.startsWith("ai:sub:resume")) {
                 var state = subscriptions.state(owner);
                 if (state == null) { messenger.sendSensitive(owner,text(owner,"sub_none"),null); return true; }
-                boolean cancel=data.endsWith("cancel");
-                if (state.changedPlan() || cancel == state.cancelled()
+                boolean cancel = data.startsWith("ai:sub:cancel:");
+                if (!data.equals(renewalAction(state, cancel)) || state.changedPlan() || cancel == state.cancelled()
                         || (!cancel && !subscriptions.prepareResume(owner, state.charge()))) {
                     messenger.sendSensitive(owner,text(owner,"unavailable"),null);
                     return true;

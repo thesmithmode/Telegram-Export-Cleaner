@@ -417,12 +417,12 @@ class RecurringTelegramTest {
         assertThat(subscriptions.state(42).changedPlan()).isTrue();
         assertThat(bot.subscription(42, "ai:sub:manage")).isTrue();
         assertThat(renderedButton("Назад").getCallbackData()).isEqualTo("ai:plans");
-        assertThat(bot.subscription(42, "ai:sub:cancel")).isTrue();
+        assertThat(bot.subscription(42, BotStars.renewalAction(subscriptions.state(42), true))).isTrue();
 
         assertThat(subscriptions.setCancelled(42, "initial", true)).isTrue();
         assertThat(bot.subscription(42, "ai:sub:manage")).isTrue();
         assertThat(renderedButton("Назад").getCallbackData()).isEqualTo("ai:plans");
-        assertThat(bot.subscription(42, "ai:sub:resume")).isTrue();
+        assertThat(bot.subscription(42, BotStars.renewalAction(subscriptions.state(42), false))).isTrue();
         verify(client, never()).execute(any(EditUserStarSubscription.class));
     }
 
@@ -484,7 +484,7 @@ class RecurringTelegramTest {
         assertThat(bot.subscription(42,null)).isFalse();
         assertThat(bot.subscription(42,"invalid")).isFalse();
         doReturn(false).when(client).execute(any(EditUserStarSubscription.class));
-        assertThat(bot.subscription(42,"ai:sub:cancel")).isTrue();
+        assertThat(bot.subscription(42,BotStars.renewalAction(subscriptions.state(42), true))).isTrue();
         assertThat(subscriptions.state(42).cancelled()).isFalse();
         assertThat(bot.subscription(42,"ai:plan:downgrade:invalid")).isTrue();
         assertThat(bot.subscription(42,"ai:plan:downgrade:confirm:plus")).isTrue();
@@ -522,7 +522,7 @@ class RecurringTelegramTest {
     void networkFailureWhileEditingSubscriptionLeavesStateUntouched() throws Exception {
         activate();
         doThrow(new TelegramApiException("offline")).when(client).execute(any(EditUserStarSubscription.class));
-        assertThat(bot.subscription(42,"ai:sub:cancel")).isTrue();
+        assertThat(bot.subscription(42,BotStars.renewalAction(subscriptions.state(42), true))).isTrue();
         assertThat(subscriptions.state(42).cancelled()).isFalse();
         verify(messenger).sendSensitive(eq(42L),anyString(),any());
     }
@@ -569,19 +569,19 @@ class RecurringTelegramTest {
     void resumingCurrentTierVoidsUnpaidUpgradesButCannotRaceApprovedPayment() throws Exception {
         int end = activate();
         doReturn(true).when(client).execute(any(EditUserStarSubscription.class));
-        bot.subscription(42,"ai:sub:cancel");
+        bot.subscription(42,BotStars.renewalAction(subscriptions.state(42), true));
         String confirm = "ai:plan:upgrade:confirm:plus:1:"+end;
         bot.subscription(42,confirm);
         var invoice = ArgumentCaptor.forClass(CreateInvoiceLink.class);
         verify(client).execute(invoice.capture());
-        bot.subscription(42,"ai:sub:resume");
+        bot.subscription(42,BotStars.renewalAction(subscriptions.state(42), false));
         assertThat(passes.approveSubscription(42,invoice.getValue().getPayload(),"stale","XTR",300)).isFalse();
-        bot.subscription(42,"ai:sub:cancel");
+        bot.subscription(42,BotStars.renewalAction(subscriptions.state(42), true));
         bot.subscription(42,confirm);
         verify(client,times(2)).execute(invoice.capture());
         String current = invoice.getValue().getPayload();
         assertThat(passes.approveSubscription(42,current,"valid","XTR",300)).isTrue();
-        bot.subscription(42,"ai:sub:resume");
+        bot.subscription(42,BotStars.renewalAction(subscriptions.state(42), false));
         assertThat(subscriptions.state(42).cancelled()).isTrue();
         var receipt = payment(current,"supplement",true,end+1296000);
         receipt.getMessage().getSuccessfulPayment().setTotalAmount(300);
@@ -609,7 +609,7 @@ class RecurringTelegramTest {
         assertThat(subscriptions.state(42).pending()).isEqualTo("start");
         bot.subscription(42,change);
         verify(client, times(3)).execute(any(EditUserStarSubscription.class));
-        bot.subscription(42,"ai:sub:resume");
+        bot.subscription(42,BotStars.renewalAction(subscriptions.state(42), false));
         assertThat(subscriptions.state(42).pending()).isNull();
         assertThat(subscriptions.state(42).cancelled()).isFalse();
     }
@@ -626,7 +626,7 @@ class RecurringTelegramTest {
         for (String suffix : java.util.List.of("plus","plus:2:"+end,"plus:1:0")) {
             assertThat(bot.subscription(42,"ai:plan:upgrade:confirm:"+suffix)).isTrue();
         }
-        bot.subscription(42,"ai:sub:resume");
+        bot.subscription(42,BotStars.renewalAction(subscriptions.state(42), false));
         verifyNoInteractions(client);
         assertThat(subscriptions.state(42).cancelled()).isFalse();
     }
@@ -644,7 +644,7 @@ class RecurringTelegramTest {
             return true;
         }).when(client).execute(any(EditUserStarSubscription.class));
 
-        assertThat(bot.subscription(42, "ai:sub:cancel")).isTrue();
+        assertThat(bot.subscription(42, BotStars.renewalAction(subscriptions.state(42), true))).isTrue();
         assertThat(subscriptions.state(42).charge()).isEqualTo("replacement");
         assertThat(subscriptions.state(42).cancelled()).isFalse();
         assertThat(subscriptions.claimRenewalCancellations()).isEmpty();
@@ -656,7 +656,7 @@ class RecurringTelegramTest {
         assertThat(subscriptions.setCancelled(42, "initial", true)).isTrue();
         var upgrade = subscriptions.upgrade(42, subscriptions.plan("plus"));
         assertThat(passes.approveSubscription(42, upgrade, "upgrade", "XTR", 300)).isTrue();
-        assertThat(bot.subscription(42, "ai:sub:resume")).isTrue();
+        assertThat(bot.subscription(42, BotStars.renewalAction(subscriptions.state(42), false))).isTrue();
         verify(client, never()).execute(any(EditUserStarSubscription.class));
 
         db.update("UPDATE recap_checkouts SET reserved_until=unixepoch()-1 WHERE payload=?", upgrade);
@@ -668,7 +668,7 @@ class RecurringTelegramTest {
             return true;
         }).when(client).execute(any(EditUserStarSubscription.class));
 
-        assertThat(bot.subscription(42, "ai:sub:resume")).isTrue();
+        assertThat(bot.subscription(42, BotStars.renewalAction(subscriptions.state(42), false))).isTrue();
         assertThat(subscriptions.state(42).charge()).isEqualTo("replacement");
         assertThat(subscriptions.state(42).cancelled()).isFalse();
         assertThat(subscriptions.claimRenewalCancellations())
@@ -685,7 +685,7 @@ class RecurringTelegramTest {
             return true;
         }).when(client).execute(any(EditUserStarSubscription.class));
 
-        assertThat(bot.subscription(42, "ai:sub:resume")).isTrue();
+        assertThat(bot.subscription(42, BotStars.renewalAction(subscriptions.state(42), false))).isTrue();
         var state = subscriptions.state(42);
         assertThat(state.plan()).isEqualTo("plus");
         assertThat(state.cancelled()).isTrue();
@@ -765,5 +765,21 @@ class RecurringTelegramTest {
         assertThat(bot.handle(reversal)).isTrue();
         assertThat(subscriptions.state(42)).isNull();
         verifyNoInteractions(messenger);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void oldMenuCannotChangeReplacementContract(boolean cancelled) throws Exception {
+        activate();
+        if (cancelled) assertThat(subscriptions.setCancelled(42, "initial", true)).isTrue();
+        bot.subscription(42, "ai:sub:manage");
+        String action = renderedButton(cancelled ? "Возобновить продление" : "Отменить продление").getCallbackData();
+        assertThat(action).startsWith(cancelled ? "ai:sub:resume" : "ai:sub:cancel").hasSizeLessThanOrEqualTo(64);
+
+        db.update("UPDATE recap_recurring SET charge='replacement' WHERE owner=42");
+        assertThat(bot.subscription(42, action)).isTrue();
+        assertThat(bot.subscription(42, cancelled ? "ai:sub:resume" : "ai:sub:cancel")).isTrue();
+        verify(client, never()).execute(any(EditUserStarSubscription.class));
+        assertThat(subscriptions.state(42).cancelled()).isEqualTo(cancelled);
     }
 }
