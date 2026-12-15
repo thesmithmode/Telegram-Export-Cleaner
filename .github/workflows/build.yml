@@ -185,7 +185,7 @@ jobs:
           RECAP_RPM: ${{ vars.RECAP_RPM }}
           RECAP_TPM: ${{ vars.RECAP_TPM }}
           RECAP_STARS_CONFIG: ${{ secrets.RECAP_STARS_CONFIG }}
-          RECAP_OPENAI_API_KEY: ${{ secrets.RECAP_OPENAI_API_KEY }}
+          RECAP_OPENAI_API_KEY: ${{ secrets.ChatGPT_Telegram_Export_Cleaner_Luna_6 || secrets.RECAP_OPENAI_API_KEY }}
           RECAP_TERMS_URL: ${{ secrets.RECAP_TERMS_URL }}
           RECAP_SUPPORT: ${{ secrets.RECAP_SUPPORT }}
           AI_MASTER_KEY: ${{ secrets.AI_MASTER_KEY }}
