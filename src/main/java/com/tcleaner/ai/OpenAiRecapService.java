@@ -158,8 +158,9 @@ public class OpenAiRecapService {
     private Map<String, Object> requestBody(String instruction, String export, boolean generation) {
         Map<String, Object> developerText = Map.of(
                 "type", "input_text",
-                "text", DEVELOPER_PROMPT + (AiAnalysis.isBrief(instruction)
-                        ? " For the brief summary, write 1–2 short paragraphs, at most 900 characters in total." : ""),
+                "text", DEVELOPER_PROMPT + " Only when the request starts with 'Summarize the main points briefly', "
+                        + "select the most important facts and write 1–2 short paragraphs, at most 900 characters "
+                        + "in total. Skip minor topics and do not enumerate messages.",
                 "prompt_cache_breakpoint", Map.of("mode", "explicit", "ttl", "30m"));
         Map<String, Object> exportText = Map.of(
                 "type", "input_text",
@@ -175,8 +176,8 @@ public class OpenAiRecapService {
         body.put("model", MODEL);
         body.put("input", input);
         body.put("reasoning", Map.of("effort", "low"));
-        body.put("service_tier", "default");
         if (generation) {
+            body.put("service_tier", "default");
             body.put("max_output_tokens", OUTPUT_TOKEN_LIMIT);
             body.put("prompt_cache_options", Map.of("mode", "explicit", "ttl", "30m"));
             body.put("store", false);
