@@ -78,7 +78,8 @@ class RecapRouterTest {
                 {"status":"completed","output":[{"content":[{"type":"output_text","text":"Answer"}]}]}
                 """));
         var router = new RecapRouter(providers, json.createArrayNode().add(zai).add(free).add(paid));
-        assertThat(router.disclosure()).isEqualTo(
+        assertThat(router.providerNames(false)).isEqualTo("zai → openrouter → openai");
+        assertThat(router.routeSignature()).isEqualTo(
                 "zai/glm-4.5-flash → openrouter/openrouter/free → openai/gpt-6-luna");
         var checks = new AtomicInteger();
         assertThat(router.generate("Question", "Export", checks::incrementAndGet)).isEqualTo("Answer");
@@ -92,7 +93,7 @@ class RecapRouterTest {
                 {"choices":[{"finish_reason":"length","message":{"content":"partial"}}]}
                 """)), json.createArrayNode().add(zai).add(free).add(paid));
         assertThat(router.hasFree()).isTrue();
-        assertThat(router.freeDisclosure()).isEqualTo("zai/glm-4.5-flash → openrouter/openrouter/free");
+        assertThat(router.providerNames(true)).isEqualTo("zai → openrouter");
         var checks = new AtomicInteger();
         assertThatThrownBy(() -> router.generateFree("Q", "T", checks::incrementAndGet))
                 .isInstanceOfSatisfying(AiProviders.Failure.class,
@@ -105,7 +106,7 @@ class RecapRouterTest {
     void paidOnlyCannotServeAnyFreeRequests() {
         var router = new RecapRouter(providers(), json.createArrayNode().add(paid));
         assertThat(router.hasFree()).isFalse();
-        assertThat(router.freeDisclosure()).isEmpty();
+        assertThat(router.providerNames(true)).isEmpty();
         assertThatThrownBy(() -> router.generateFree("Q", "T", () -> {}))
                 .isInstanceOfSatisfying(AiProviders.Failure.class,
                         failure -> assertThat(failure.error()).isEqualTo(AiProviders.Error.MODEL));

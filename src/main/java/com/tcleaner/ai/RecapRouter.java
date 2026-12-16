@@ -86,7 +86,7 @@ public final class RecapRouter {
             entries.add(new Route(adapter, selected, key));
         }
         routes = List.copyOf(entries);
-        if (containsSecret(disclosure())) {
+        if (containsSecret(routeSignature())) {
             throw invalid();
         }
     }
@@ -107,21 +107,19 @@ public final class RecapRouter {
         return new IllegalArgumentException("Invalid recap routes");
     }
 
-    public String disclosure() {
-        return disclosure(routes.size());
+    /** Kept in the checkout fingerprint so changing models invalidates stale offers. */
+    public String routeSignature() {
+        return routes.stream().map(route -> route.adapter.id() + "/" + route.model.id())
+                .collect(Collectors.joining(" → "));
     }
 
     public boolean hasFree() {
         return routes.size() > 1;
     }
 
-    public String freeDisclosure() {
-        return disclosure(routes.size() - 1);
-    }
-
-    private String disclosure(int limit) {
-        return routes.stream().limit(limit).map(route -> route.adapter.id() + "/" + route.model.id())
-                .collect(Collectors.joining(" → "));
+    public String providerNames(boolean freeOnly) {
+        return routes.stream().limit(freeOnly ? routes.size() - 1 : routes.size())
+                .map(route -> route.adapter.id()).distinct().collect(Collectors.joining(" → "));
     }
 
     private boolean containsSecret(String text) {

@@ -134,8 +134,7 @@ public class BotKeyboards {
             markup.keyboardRow(new InlineKeyboardRow(button(lang, passes.recurringEnabled() ? "bot.ai.profile" : "bot.ai.pass_title", "ai:pass")));
         }
         if (aiEnabled.getAsBoolean()) {
-            markup.keyboardRow(new InlineKeyboardRow(button(lang, "bot.ai.add", "ai:add")))
-                    .keyboardRow(new InlineKeyboardRow(button(lang, "bot.ai.keys_title", "ai:keys")));
+            markup.keyboardRow(new InlineKeyboardRow(button(lang, "bot.ai.keys_title", "ai:keys")));
         }
         return markup.keyboardRow(new InlineKeyboardRow(
                 button(lang, "bot.button.back", SETTINGS_BACK))).build();

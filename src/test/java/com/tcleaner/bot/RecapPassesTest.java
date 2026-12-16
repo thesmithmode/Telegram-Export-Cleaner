@@ -172,6 +172,7 @@ class RecapPassesTest {
                 CONFIG.replace("@test_support", "@x"), CONFIG.replace("sk-proj-", "bad-"))) {
             assertInvalid(invalid);
         }
+        assertThat(passes.providerNames()).isEqualTo("openai");
         assertThat(passes.routes()).contains("openai/gpt-6-luna").doesNotContain("sk-proj-");
     }
 
@@ -342,7 +343,7 @@ class RecapPassesTest {
         assertThat(daily.id()).isEqualTo(RecapPasses.FREE);
         assertThat(daily.remaining()).isEqualTo(3);
         assertThat(daily.maxBytes()).isEqualTo(1024);
-        assertThat(mixed.disclosure(daily.id())).contains("openrouter/free").doesNotContain("openai");
+        assertThat(mixed.disclosure(daily.id())).isEqualTo("openrouter");
         assertThatThrownBy(() -> mixed.generateFree(42, "Q", "я".repeat(513), () -> {}))
                 .isInstanceOf(RecapPasses.Exhausted.class);
         for (int i = 0; i < 3; i++) {
@@ -357,7 +358,7 @@ class RecapPassesTest {
         assertThat(mixed.access(42).orElseThrow().remaining()).isEqualTo(2);
         String paid = settled();
         assertThat(mixed.access(42).orElseThrow().id()).isEqualTo(paid);
-        assertThat(mixed.disclosure(paid)).contains("openai");
+        assertThat(mixed.disclosure(paid)).isEqualTo("openrouter → openai");
         assertThatThrownBy(() -> mixed.generateFree(42, "Q", "T", () -> {}))
                 .isInstanceOf(RecapPasses.Exhausted.class);
         verify(adapter, org.mockito.Mockito.never()).generateRecap(any(), any(), anyString(), anyString());
