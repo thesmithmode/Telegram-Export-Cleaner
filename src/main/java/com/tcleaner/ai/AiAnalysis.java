@@ -31,12 +31,18 @@ public final class AiAnalysis {
     private static final Pattern EMPHASIS = Pattern.compile(
             "(?<![\\p{L}\\p{N}*])\\*\\*(?=\\S)([^*]+?)(?<!\\s)\\*\\*(?![\\p{L}\\p{N}*])");
 
+    static final String BRIEF_GUIDANCE = "Write 1–2 short paragraphs, at most 900 characters in total. "
+            + "Lead with the main takeaway across the whole export. Group related messages into themes, "
+            + "merging repetitions and updates. If useful, use the second paragraph for consequences, "
+            + "decisions or unresolved questions supported by the text. If topics are unrelated, "
+            + "describe the main themes without inventing a connection. Do not list posts or headlines. ";
+
     public static String briefInstruction(String language) {
-        return BRIEF + language + ". Write 1–2 short paragraphs, at most 900 characters in total. "
+        return BRIEF + language + ". " + BRIEF_GUIDANCE
                 + "Use plain text without Markdown, introductions or closing remarks. "
                 + "Use only facts in the export. Keep uncertainty, names, figures and dates accurate. "
                 + "Write month names and ordinary words in the requested language. "
-                + "Keep original proper names, identifiers and URLs. Do not infer missing details.";
+                + "Preserve names, identifiers and URLs only when essential. Do not infer missing details.";
     }
 
     public static boolean isBrief(String instruction) {

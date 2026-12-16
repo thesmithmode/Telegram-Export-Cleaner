@@ -75,24 +75,38 @@ class BotStars {
                 .findFirst().orElse(null);
     }
 
+    RecapSubscriptions.State subscriptionState(long owner) {
+        return subscriptions.state(owner);
+    }
+
     boolean subscription(long owner, String data) {
         return subscription(owner, data, 0);
     }
 
     // Each Telegram message is an independent menu. Never replay a payment or key mutation.
     private record Card(long owner, int id) {}
-    private final Cache<Card, List<String>> navigation = Caffeine.newBuilder()
+    private record Trail(List<String> pages, BotAiFlow.ResultCard recap) {}
+    private final Cache<Card, Trail> navigation = Caffeine.newBuilder()
             .maximumSize(10_000).expireAfterAccess(Duration.ofHours(1)).build();
+
+    void startFromRecap(long owner, int screenId, BotAiFlow.ResultCard recap) {
+        navigation.put(new Card(owner, screenId), new Trail(List.of("ai:backrecap"), recap));
+    }
+
+    BotAiFlow.ResultCard takeRecap(long owner, int screenId) {
+        var trail = navigation.asMap().remove(new Card(owner, screenId));
+        return trail == null ? null : trail.recap();
+    }
 
     void visit(long owner, int screenId, String page) {
         if (screenId <= 0 || !List.of("ai:plans", "ai:pass", "ai:keys", "ai:sub:manage",
                 "billing:terms", "billing:support").contains(page)) return;
         navigation.asMap().compute(new Card(owner, screenId), (key, previous) -> {
-            var path = previous == null ? new ArrayList<String>() : new ArrayList<>(previous);
+            var path = previous == null ? new ArrayList<String>() : new ArrayList<>(previous.pages());
             int index = path.indexOf(page);
             if (index >= 0) path.subList(index + 1, path.size()).clear();
             else path.add(page);
-            return List.copyOf(path);
+            return new Trail(List.copyOf(path), previous == null ? null : previous.recap());
         });
     }
 
@@ -107,7 +121,7 @@ class BotStars {
 
     String backAction(long owner, int screenId, String fallback) {
         var path = navigation.getIfPresent(new Card(owner, screenId));
-        if (path != null && path.size() > 1) return path.get(path.size() - 2);
+        if (path != null && path.pages().size() > 1) return path.pages().get(path.pages().size() - 2);
         if (screenId > 0 && sessions != null) {
             UserSession session = sessions.get(owner);
             if (session.panelId() == screenId && session.getState() == UserSession.State.AWAITING_DATE_CHOICE) {
@@ -360,14 +374,14 @@ class BotStars {
                     .keyboardRow(back(owner, back)).build();
             // The legacy, one-time pass has no automatic renewal or points.
             String plan = passes.price > 0 && !passes.recurringEnabled()
-                    ? text(owner, "pass_offer", passes.price, passes.quota, passes.kb, passes.routes(),
+                    ? text(owner, "pass_offer", passes.price, passes.quota, passes.kb, passes.providerNames(),
                             "/terms", "/paysupport")
                     : text(owner, "subscription_terms");
             String body = plan + "\n\n" + text(owner, "service_conditions");
             if (screenId <= 0) {
                 int id = messenger.sendAiStatusGetId(owner, body, keyboard);
                 if (id > 0) {
-                    navigation.put(new Card(owner, id), List.of("billing:back", "billing:terms"));
+                    navigation.put(new Card(owner, id), new Trail(List.of("billing:back", "billing:terms"), null));
                 }
             } else {
                 supportPanel(owner, screenId, body, keyboard);
@@ -375,8 +389,7 @@ class BotStars {
             return true;
         }
         var keyboard = InlineKeyboardMarkup.builder().keyboardRow(back(owner, back)).build();
-        supportPanel(owner, screenId, text(owner, "support_button") + "\n"
-                + i18n.msg(users.resolveLanguage(owner), "bot.feedback.reply"), keyboard);
+        supportPanel(owner, screenId, i18n.msg(users.resolveLanguage(owner), "bot.feedback.reply"), keyboard);
         return true;
     }
 
