@@ -18,13 +18,27 @@
         const period = readPeriodFromUrl();
         const params = { period: period.period, from: period.from, to: period.to };
         try {
-            const [overview, ...series] = await Promise.all([
-                fetchJson("/dashboard/api/stats/overview", params),
-                ...METRICS.map(m => fetchJson("/dashboard/api/stats/timeseries",
-                        { ...params, metric: m, granularity: "auto" })),
-            ]);
-            const tsExports = series[0];
-            const tsUsers  = series[3];
+            // Start all requests together, and render each response as it arrives.
+            const overviewRequest = fetchJson("/dashboard/api/stats/overview", params);
+            METRICS.forEach(metric => {
+                fetchJson("/dashboard/api/stats/timeseries",
+                    { ...params, metric, granularity: "auto" })
+                    .then(points => {
+                        renderKpiSparkline(metric, points);
+                        if (metric === "exports") {
+                            const peak = points.length
+                                ? Math.max(...points.map(p => Number(p.value) || 0)) : null;
+                            setKpiMeta("exports", peak !== null
+                                ? [{ value: formatNumber(peak), label: "пик" }] : null);
+                            renderTimeseries("chart-timeseries", points);
+                            renderStatsBar("stats-chart-timeseries", points);
+                        } else if (metric === "users") {
+                            renderTimeseries("chart-users", points);
+                        }
+                    })
+                    .catch(e => console.error("time series load failed:", metric, e));
+            });
+            const overview = await overviewRequest;
 
             setKpi("totalExports", formatNumber(overview.totalExports));
             setKpi("totalMessages", formatNumber(overview.totalMessages));
@@ -36,23 +50,13 @@
             setKpiDelta("bytes", overview.deltaBytes, { kind: "percent" });
             setKpiDelta("users", overview.deltaUsers, { kind: "percent" });
 
-            METRICS.forEach((m, i) => renderKpiSparkline(m, series[i]));
-
             const exportsCount = overview.totalExports || 1;
-            const peakExports = tsExports.length
-                ? Math.max(...tsExports.map(p => Number(p.value) || 0)) : null;
-            setKpiMeta("exports", peakExports !== null
-                ? [{ value: formatNumber(peakExports), label: "пик" }] : null);
             setKpiMeta("messages", [
                 { value: formatNumber(Math.round((overview.totalMessages || 0) / exportsCount)), label: "/эксп" },
             ]);
             setKpiMeta("bytes", [
                 { value: formatBytes(Math.round((overview.totalBytes || 0) / exportsCount)), label: "/эксп" },
             ]);
-
-            renderTimeseries("chart-timeseries", tsExports);
-            renderStatsBar("stats-chart-timeseries", tsExports);
-            renderTimeseries("chart-users", tsUsers);
 
             renderStatusDoughnut("chart-status", overview.statusBreakdown || {});
 
