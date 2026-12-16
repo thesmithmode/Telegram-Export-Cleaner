@@ -12,7 +12,7 @@
     });
     const actionDialog = get("dialog");
     const giftDialog = get("gift-dialog");
-    const tabs = ["rights", "history", "plans", "payments"];
+    const tabs = ["rights", "payments", "history", "plans"];
     const pages = { rights: 0, usage: 0, orders: 0, payments: 0 };
     const pageData = {};
     let activeTab = "rights";
@@ -31,6 +31,7 @@
         busy = value;
         root.setAttribute("aria-busy", String(value));
         get("refresh").disabled = value;
+        get("gift-open").disabled = value || !pageData.plans?.some(plan => plan.id !== "free");
         updatePremiumButton();
         switches();
         for (const [prefix, key] of [["rights-", "rights"], ["usage-", "usage"], ["", "orders"], ["payments-", "payments"]]) {
@@ -60,6 +61,7 @@
             today: s.paidToday + s.freeToday, paid: s.paidToday, free: s.freeToday,
             reserve: s.prepaidReserveUsd, credits: s.prepaidCredits };
         for (const [id, value] of Object.entries(values)) text(get(id), number.format(value));
+        get("review").hidden = !s.paymentsToReview;
         get("summary").hidden = false;
         switches();
     }
@@ -137,7 +139,7 @@
         link.href = "/dashboard/stars?owner=" + item.owner;
         text(link, item.owner);
         cell(row, "").append(link);
-        cell(row, labels[item.source] || item.source);
+        cell(row, item.temporaryPremium ? "🎁 Premium" : labels[item.source] || item.source);
         cell(row, lifetime ? "—" : planName(item.planId));
         cell(row, lifetime ? labels.unlimited : date(item.expires));
         cell(row, lifetime ? "—" : number.format(item.remaining) + " / " + number.format(item.quota));
@@ -305,13 +307,13 @@
         for (const selectId of ["gift-plan", "override-plan"]) {
             const select = get(selectId);
             const old = select.value;
-            select.replaceChildren(...plans.map(plan => {
+            select.replaceChildren(...plans.filter(plan => selectId !== "gift-plan" || plan.id !== "free").map(plan => {
                 const option = document.createElement("option");
                 option.value = plan.id;
                 option.textContent = `${planName(plan.id)} · ${plan.quota}`;
                 return option;
             }));
-            if (plans.some(plan => plan.id === old)) select.value = old;
+            if (old && !(selectId === "gift-plan" && old === "free") && plans.some(plan => plan.id === old)) select.value = old;
         }
         get("plans-ledger").hidden = false;
         switches();
@@ -421,6 +423,12 @@
     async function submitGift(event) {
         event.preventDefault();
         if (busy) return;
+        const target = get("gift-owner");
+        if (!validOwner(target.value.trim())) {
+            target.setCustomValidity(labels.owner);
+            target.reportValidity();
+            return;
+        }
         setBusy(true);
         try {
             const status = await post(api + "/gift", {
@@ -430,7 +438,12 @@
             });
             giftDialog.close();
             notice(status === 204 ? labels.done : labels.error, status !== 204);
-            await loadRights();
+            if (status === 204) {
+                get("owner-filter").value = get("gift-owner").value.trim();
+                get("gift-reason").value = "";
+                pages.rights = 0;
+                await activateTab("rights");
+            }
         } catch {
             notice(labels.unknown, true);
             await loadRights();
@@ -519,8 +532,6 @@
             get("usage-ledger").hidden = get("orders").hidden = true;
         });
         get("payment-owner").addEventListener("input", () => { get("payments-ledger").hidden = true; });
-        get("account-history").addEventListener("click", () => activateTab("history"));
-        get("account-payments").addEventListener("click", () => activateTab("payments"));
         for (const tab of tabs) get("tab-" + tab).addEventListener("click", () => activateTab(tab));
         get("refresh").addEventListener("click", reloadActive);
         get("premium").addEventListener("click", () => premium(get("owner-filter").value.trim(), true));
@@ -542,7 +553,9 @@
         get("override-reset").addEventListener("click", () => submitOverride(null, true));
         get("cancel").addEventListener("click", () => actionDialog.close());
         get("action-form").addEventListener("submit", submitAction);
+        get("gift-owner").addEventListener("input", event => event.target.setCustomValidity(""));
         get("gift-open").addEventListener("click", () => {
+            get("gift-owner").setCustomValidity?.("");
             get("gift-owner").value = get("owner-filter").value.trim();
             get("gift-days").value = "30";
             const plan = pageData.plans?.find(item => item.id === get("gift-plan").value);

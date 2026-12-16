@@ -815,12 +815,11 @@ public class ExportJobProducer {
 
     public String enqueueSubscription(long userId, long userChatId, String chatIdentifier, Integer topicId,
                                       String fromDate, String toDate, long subscriptionId, boolean preserveLinks) {
-        // Stable across restarts and loss of the Redis response. Jobs without an
-        // explicit interval have no replay identity and remain independent.
-        UUID run = fromDate == null || toDate == null ? UUID.randomUUID()
-                : UUID.nameUUIDFromBytes((queueName + ":" + userId + ":" + subscriptionId + ":" + toDate)
-                        .getBytes(java.nio.charset.StandardCharsets.UTF_8));
-        String taskId = "sub_" + run.toString().replace("-", "");
+        if (access != null && access.requiresPremium(userId, fromDate)) {
+            fromDate = ExportAccess.firstFreeDate().atStartOfDay().format(java.time.format.DateTimeFormatter.ISO_LOCAL_DATE_TIME);
+            if (toDate != null && toDate.compareTo(fromDate) < 0) throw new ExportAccess.PremiumRequired();
+        }
+        String taskId = subscriptionTaskId(userId, subscriptionId, fromDate == null ? null : toDate);
 
         ExportJobPayload payload = ExportJobPayload.builder()
                 .taskId(taskId)
@@ -881,6 +880,13 @@ public class ExportJobProducer {
         }
 
         return taskId;
+    }
+
+    String subscriptionTaskId(long owner, long subscriptionId, String end) {
+        UUID run = end == null ? UUID.randomUUID()
+                : UUID.nameUUIDFromBytes((queueName + ":" + owner + ":" + subscriptionId + ":" + end)
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return "sub_" + run.toString().replace("-", "");
     }
 
     private void publishExportStarted(String taskId, long userId, Object chatId, Integer topicId,

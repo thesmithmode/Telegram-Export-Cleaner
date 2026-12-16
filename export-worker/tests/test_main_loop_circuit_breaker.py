@@ -272,3 +272,28 @@ async def test_worker_reports_redis_pressure_without_treating_noeviction_as_fail
     assert "Redis queue memory pressure" in caplog.text
     worker.control_redis.info.side_effect = TimeoutError("synthetic outage")
     await worker._check_queue_memory()
+
+
+@pytest.mark.asyncio
+async def test_noncooperative_job_cannot_hold_worker_or_overlap_next_job(monkeypatch):
+    worker = ExportWorker()
+    worker._JOB_STOP_GRACE_SECONDS = 0.01
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def stuck():
+        started.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            await release.wait()
+
+    task = asyncio.create_task(stuck())
+    await started.wait()
+    try:
+        with patch("main.os._exit", side_effect=SystemExit(1)) as restart:
+            with pytest.raises(SystemExit):
+                await worker._stop_job(task)
+            restart.assert_called_once_with(1)
+    finally:
+        release.set()
+        await task

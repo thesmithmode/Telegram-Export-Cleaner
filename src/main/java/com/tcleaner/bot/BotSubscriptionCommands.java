@@ -1,5 +1,7 @@
 package com.tcleaner.bot;
 
+import com.tcleaner.ai.AiProviders;
+import com.tcleaner.ai.AiVault;
 import com.tcleaner.core.BotLanguage;
 import com.tcleaner.dashboard.domain.Chat;
 import com.tcleaner.dashboard.domain.ChatSubscription;
@@ -64,9 +66,16 @@ class BotSubscriptionCommands {
     @org.springframework.beans.factory.annotation.Autowired
     private BotSessionRegistry sessions;
 
+    @org.springframework.beans.factory.annotation.Autowired
+    private ScheduledRecaps recaps;
+    @org.springframework.beans.factory.annotation.Autowired
+    private AiVault vault;
+    @org.springframework.beans.factory.annotation.Autowired
+    private AiProviders providers;
+
     private enum Screen {
         EMPTY, LIST, CHANNEL, BAD_CHANNEL, PERIOD, HOUR, TENS, MINUTE, LINKS, REVIEW,
-        ACTIVE, PAUSED, REVIEW_SCHEDULE, EDIT_LINKS, DELETE
+        ACTIVE, PAUSED, REVIEW_SCHEDULE, EDIT_LINKS, RECAP, PROMPT, CONNECTION, REVIEW_RECAP, DELETE
     }
 
     private static final class Flow {
@@ -88,6 +97,12 @@ class BotSubscriptionCommands {
         private int minute;
         private int minuteStart;
         private Boolean links;
+        private boolean recap;
+        private boolean custom;
+        private String instruction;
+        private String draftInstruction;
+        private String keyId;
+        private String recapRevision;
 
         private Flow(long owner, long chatId, int messageId) {
             this.owner = owner;
@@ -130,11 +145,22 @@ class BotSubscriptionCommands {
         BotLanguage lang = users.resolveLanguage(user.getId());
         try {
             if (channelReply) {
-                selectChannel(flow, user, lang, input);
                 Integer answer = message.getMessageId();
-                if (answer != null && answer > 0 && answer != flow.messageId
-                        && BotInputParser.standaloneTarget(input)) {
-                    messenger.deleteSensitiveMessage(flow.chatId, answer);
+                boolean prompt = flow.screen == Screen.PROMPT;
+                boolean removed = answer != null && answer > 0 && answer != flow.messageId
+                        && (prompt || BotInputParser.standaloneTarget(input))
+                        && messenger.deleteSensitiveMessage(flow.chatId, answer);
+                if (!removed) {
+                    clearPrompt(flow);
+                    flow.messageId = 0;
+                }
+                if (!prompt) {
+                    selectChannel(flow, user, lang, input);
+                } else if (input.isBlank() || input.length() > 2000 || AiProviders.recognizableKey(input)) {
+                    show(flow, lang, Screen.PROMPT, null);
+                } else {
+                    flow.draftInstruction = input;
+                    show(flow, lang, Screen.CONNECTION, null);
                 }
             } else {
                 Flow next = new Flow(user.getId(), message.getChatId(), 0);
@@ -319,9 +345,37 @@ class BotSubscriptionCommands {
                 show(flow, lang, Screen.REVIEW, null);
             }
             case "create" -> {
-                var created = subscriptions.createReviewed(flow.owner, flow.chatRef, PERIODS.get(flow.periodIndex),
-                        time(flow), flow.links, flow.reviewedPausedId);
+                var created = flow.recap
+                        ? recaps.create(flow.owner, flow.chatRef, PERIODS.get(flow.periodIndex), time(flow),
+                                flow.links, flow.reviewedPausedId, flow.keyId, flow.instruction)
+                        : subscriptions.createReviewed(flow.owner, flow.chatRef, PERIODS.get(flow.periodIndex),
+                                time(flow), flow.links, flow.reviewedPausedId);
                 showCard(flow, lang, created);
+            }
+            case "recap" -> show(flow, lang, Screen.RECAP, null);
+            case "brief" -> {
+                flow.draftInstruction = null;
+                show(flow, lang, Screen.CONNECTION, null);
+            }
+            case "prompt" -> show(flow, lang, Screen.PROMPT, null);
+            case "key" -> {
+                flow.instruction = flow.draftInstruction;
+                flow.keyId = "default".equals(parts[1]) ? null : parts[1];
+                flow.recap = true;
+                show(flow, lang, flow.subscriptionId == null ? Screen.REVIEW : Screen.REVIEW_RECAP, null);
+            }
+            case "save_recap" -> showCard(flow, lang, recaps.save(flow.owner, owned(flow).getId(),
+                    flow.recapRevision, flow.keyId, flow.instruction));
+            case "no_recap" -> {
+                if (flow.subscriptionId == null) {
+                    flow.recap = false;
+                    flow.draftInstruction = flow.instruction = flow.keyId = null;
+                    show(flow, lang, Screen.REVIEW, null);
+                } else {
+                    var current = owned(flow);
+                    recaps.disable(flow.owner, current.getId(), flow.recapRevision);
+                    showCard(flow, lang, current);
+                }
             }
             case "pause" -> changeStatus(flow, lang, SubscriptionStatus.ACTIVE);
             case "resume" -> changeStatus(flow, lang, SubscriptionStatus.PAUSED);
@@ -420,6 +474,14 @@ class BotSubscriptionCommands {
 
     private void showCard(Flow flow, BotLanguage lang, ChatSubscription subscription) {
         flow.subscriptionId = subscription.getId();
+        flow.draftInstruction = flow.instruction = flow.keyId = flow.recapRevision = null;
+        flow.recap = false;
+        if (recaps != null) recaps.settings(flow.owner, subscription.getId()).ifPresent(settings -> {
+            flow.recap = true;
+            flow.recapRevision = settings.revision();
+            flow.keyId = settings.keyId();
+            flow.custom = settings.custom();
+        });
         show(flow, lang, subscription.getStatus() == SubscriptionStatus.PAUSED ? Screen.PAUSED : Screen.ACTIVE,
                 subscription);
     }
@@ -470,8 +532,9 @@ class BotSubscriptionCommands {
         if (flow.messageId == 0 || !messenger.tryEditMessage(flow.chatId, flow.messageId, text, keyboard)) {
             flow.messageId = messenger.sendWithKeyboardGetId(flow.chatId, text, keyboard);
         }
-        if (screen == Screen.CHANNEL || screen == Screen.BAD_CHANNEL) {
-            String prompt = i18n.msg(lang, TEXT + "reply_channel");
+        if (screen == Screen.CHANNEL || screen == Screen.BAD_CHANNEL || screen == Screen.PROMPT) {
+            String prompt = screen == Screen.PROMPT ? i18n.msg(lang, "bot.ai.instruction_invalid")
+                    : i18n.msg(lang, TEXT + "reply_channel");
             flow.replyId = messenger.askSensitiveReply(flow.chatId, prompt);
             if (flow.replyId <= 0 && flow.messageId > 0) {
                 // Keep the addressable card even if Telegram also refuses the hint edit.
@@ -482,13 +545,53 @@ class BotSubscriptionCommands {
         }
     }
 
+    private boolean aiEnabled() {
+        return vault != null && vault.enabled();
+    }
+
+    private Map<String, String> connections(long owner) {
+        var labels = new java.util.LinkedHashMap<String, String>();
+        var profiles = vault.profiles(owner);
+        for (var c : vault.connections(owner)) {
+            String provider = c.credential().provider();
+            if (!AiProviders.supportsRecap(provider)) continue;
+            profiles.stream().filter(p -> p.credential().equals(c.credential())).findFirst().ifPresent(p ->
+                    labels.put(c.id(), BotAiFlow.keyLabel(c, providers.get(provider).label()) + " · " + p.displayName()));
+        }
+        return labels;
+    }
+
+    private String recapText(Flow flow, BotLanguage lang, boolean review) {
+        if (!flow.recap) return "";
+        String connection = flow.keyId == null ? i18n.msg(lang, TEXT + "default_key")
+                : connections(flow.owner).getOrDefault(flow.keyId, i18n.msg(lang, "bot.ai.reconfigure"));
+        if (flow.keyId == null) {
+            var active = vault.activeProfile(flow.owner);
+            if (active.isPresent()) {
+                var current = active.get();
+                String name = providers.get(current.credential().provider()).label();
+                connection += " (" + name + " · " + current.displayName() + ")";
+            } else {
+                connection += " (" + i18n.msg(lang, vault.hasPersonalDefault(flow.owner)
+                        ? "bot.ai.reconfigure" : "bot.ai.service") + ")";
+            }
+        }
+        boolean custom = review ? flow.instruction != null : flow.custom;
+        String mode = i18n.msg(lang, custom ? TEXT + "custom" : "bot.ai.summary");
+        String detail = review && custom ? "\n" + flow.instruction : "";
+        return "\n\n" + mode + " · " + connection + detail
+                + (review ? "\n\n" + i18n.msg(lang, TEXT + "consent") : "");
+    }
+
     private String screenText(Flow flow, BotLanguage lang, ChatSubscription subscription) {
         String key = TEXT + flow.screen.name().toLowerCase(Locale.ROOT);
         return switch (flow.screen) {
             case MINUTE -> i18n.msg(lang, key, String.format(Locale.ROOT, "%02d", flow.hour));
             case ACTIVE, PAUSED -> i18n.msg(lang, key, chatName(flow, subscription),
                     i18n.msg(lang, TEXT + "period." + PERIODS.indexOf(subscription.getPeriodHours())),
-                    subscription.getDesiredTimeMsk(), linkValue(lang, subscription.isPreserveLinks()));
+                    subscription.getDesiredTimeMsk(), linkValue(lang, subscription.isPreserveLinks()))
+                    + recapText(flow, lang, false);
+            case REVIEW_RECAP -> i18n.msg(lang, TEXT + "recap") + recapText(flow, lang, true);
             case REVIEW -> {
                 var paused = visibleSubscriptions(flow.owner).stream()
                         .filter(row -> row.getStatus() == SubscriptionStatus.PAUSED).toList();
@@ -496,7 +599,7 @@ class BotSubscriptionCommands {
                 String notice = flow.reviewedPausedId != null
                         ? i18n.msg(lang, TEXT + "paused_replace") : "";
                 yield i18n.msg(lang, key, flow.channel, i18n.msg(lang, TEXT + "period." + flow.periodIndex),
-                        time(flow), linkValue(lang, flow.links), notice);
+                        time(flow), linkValue(lang, flow.links), notice) + recapText(flow, lang, true);
             }
             case REVIEW_SCHEDULE -> i18n.msg(lang, key, i18n.msg(lang, TEXT + "period." + flow.periodIndex), time(flow));
             case DELETE -> i18n.msg(lang, key, chatName(flow, subscription));
@@ -525,12 +628,30 @@ class BotSubscriptionCommands {
             case MINUTE -> addGrid(rows, 10, 5,
                     i -> new Choice(String.format(Locale.ROOT, "%02d:%02d", flow.hour, flow.minuteStart + i), "minute:" + i));
             case LINKS -> rows.add(linkChoices(lang, "links"));
-            case REVIEW -> rows.add(List.of(button(lang, "create", "create")));
+            case REVIEW -> {
+                rows.add(List.of(button(lang, "create", "create")));
+                if (aiEnabled()) rows.add(List.of(button(lang, "recap", "recap")));
+            }
+            case RECAP -> {
+                if (aiEnabled()) {
+                    rows.add(List.of(new Choice(i18n.msg(lang, "bot.ai.summary"), "brief"), button(lang, "custom", "prompt")));
+                }
+                if (flow.subscriptionId == null ? flow.recap : flow.recapRevision != null) {
+                    rows.add(List.of(button(lang, "file_only", "no_recap")));
+                }
+            }
+            case PROMPT -> { }
+            case CONNECTION -> {
+                rows.add(List.of(button(lang, "default_key", "key:default")));
+                connections(flow.owner).forEach((id, title) -> rows.add(List.of(new Choice(BotAiFlow.telegramButtonLabel(title), "key:" + id))));
+            }
+            case REVIEW_RECAP -> rows.add(List.of(button(lang, "save_schedule", "save_recap")));
             case REVIEW_SCHEDULE -> rows.add(List.of(button(lang, "save_schedule", "save_schedule")));
             case EDIT_LINKS -> rows.add(linkChoices(lang, "edit_links"));
             case ACTIVE, PAUSED -> {
                 rows.add(List.of(button(lang, "edit_schedule", "edit_schedule")));
                 rows.add(List.of(button(lang, "edit_links_button", "edit_links")));
+                if (aiEnabled() || flow.recap) rows.add(List.of(button(lang, "recap", "recap")));
                 String status = flow.screen == Screen.ACTIVE ? "pause" : "resume";
                 rows.add(List.of(button(lang, status, status), button(lang, "delete_button", "delete")));
             }
@@ -540,6 +661,10 @@ class BotSubscriptionCommands {
         switch (flow.screen) {
             case EMPTY, LIST -> { }
             case ACTIVE, PAUSED -> rows.add(List.of(button(lang, "back", "back:list")));
+            case RECAP -> rows.add(List.of(button(lang, "back", flow.subscriptionId == null ? "back:review" : "back:card")));
+            case PROMPT, CONNECTION -> rows.add(List.of(button(lang, "back", "back:recap")));
+            case REVIEW_RECAP -> rows.add(List.of(button(lang, "back", "back:connection"), button(lang, "cancel", "cancel")));
+            case CHANNEL, BAD_CHANNEL -> rows.add(List.of(button(lang, "back", "back:list")));
             case EDIT_LINKS -> rows.add(List.of(button(lang, "back", "back:card")));
             case DELETE -> rows.add(List.of(button(lang, "cancel", "cancel")));
             default -> rows.add(List.of(button(lang, "back", "back:" + previous(flow)), button(lang, "cancel", "cancel")));
@@ -550,7 +675,6 @@ class BotSubscriptionCommands {
 
     private static String previous(Flow flow) {
         return switch (flow.screen) {
-            case CHANNEL, BAD_CHANNEL -> "list";
             case PERIOD -> flow.subscriptionId == null ? "channel" : "card";
             case HOUR -> "period";
             case TENS -> "hour";

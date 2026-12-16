@@ -175,7 +175,7 @@ class RecapQuotaTest {
 
     @Test
     void giftedAccessBlocksFreeRequestsAndSurvivesRevocationDuringGeneration() {
-        db.update("INSERT INTO recap_grants VALUES('bonus',1,unixepoch()+500,4,4,'plus',0)");
+        db.update("INSERT INTO recap_grants VALUES('bonus',1,unixepoch()+500,4,4,'plus',0,0)");
         var free = enqueue(quota.free(1), false);
         assertThatThrownBy(() -> quota.reserve(free, 10)).isInstanceOf(RecapPasses.Exhausted.class);
         assertThat(quota.cancelPending(1)).isTrue();
@@ -247,5 +247,21 @@ class RecapQuotaTest {
         quota.purge();
         assertThat(db.queryForList("SELECT payload FROM recap_checkouts",String.class))
                 .containsExactlyInAnyOrder("approved","fresh");
+    }
+
+    @Test
+    void sharedHoldUsesExpiringGiftThenPaidCreditsAndRestoresEachSource() {
+        db.update("INSERT INTO recap_grants VALUES('gift',1,unixepoch()+500,2,2,'plus',0,1)");
+        db.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
+                VALUES ('a',1,100,100,1000,unixepoch(),3,'paid',unixepoch()+1000,'start')
+                """);
+        var job = enqueue(new RecapPasses.Pass("a", 123, 5, 1000), false);
+        quota.reserve(job, 70000);
+        assertThat(balance()).isEqualTo(2);
+        assertThat(db.queryForObject("SELECT remaining FROM recap_grants", Integer.class)).isZero();
+        quota.release(job);
+        assertThat(balance()).isEqualTo(3);
+        assertThat(db.queryForObject("SELECT remaining FROM recap_grants", Integer.class)).isEqualTo(2);
     }
 }

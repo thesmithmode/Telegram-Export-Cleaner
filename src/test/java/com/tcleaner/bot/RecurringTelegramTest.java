@@ -385,6 +385,20 @@ class RecurringTelegramTest {
     }
 
     @Test
+    void approvedRefundReconcilesAConfirmedPriorSuccessAfterLostResponse() throws Exception {
+        activate();
+        approveRefund("initial");
+        var already = mock(org.telegram.telegrambots.meta.exceptions.TelegramApiRequestException.class);
+        when(already.getErrorCode()).thenReturn(400);
+        when(already.getApiResponse()).thenReturn("Bad Request: CHARGE_ALREADY_REFUNDED");
+        doThrow(already).when(client).execute(any(RefundStarPayment.class));
+        bot.refundApprovedPayments();
+        assertThat(passes.active(42)).isEmpty();
+        db.update("UPDATE recap_refund_approvals SET retry_after=0");
+        assertThat(passes.claimPaymentRefunds()).isEmpty();
+    }
+
+    @Test
     void paidSubscriptionRequiresApprovalAndOnlyRefundsOnce() throws Exception {
         activate();
         bot.refundApprovedPayments();
@@ -1083,5 +1097,23 @@ class RecurringTelegramTest {
         assertThat(bot.support(42, "/terms", 99)).isTrue();
         assertThat(bot.subscription(42, "ai:sub:manage")).isTrue();
         verify(messenger).sendSensitive(eq(42L), anyString(), isNull());
+    }
+
+    @Test
+    void premiumGiftIsIndependentOfRealRefundAndHasNoRefundableCharge() {
+        db.update("INSERT INTO recap_grants VALUES('gift',42,unixepoch()+500,5,5,'plus',0,1)");
+        db.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
+                VALUES ('a',42,100,100,1000,unixepoch(),3,'paid',unixepoch()+1000,'start')
+                """);
+        assertThat(passes.active(42).orElseThrow().remaining()).isEqualTo(8);
+        assertThat(db.queryForList("SELECT charge FROM recap_refundable",String.class)).containsExactly("paid");
+        assertThat(passes.refundSubscription(42,"a","XTR",100,"paid")).isTrue();
+        assertThat(passes.refundSubscription(42,"a","XTR",100,"paid")).isFalse();
+        assertThat(passes.active(42).orElseThrow().remaining()).isEqualTo(5);
+        assertThat(new ExportAccess(db).historyLocked(42)).isFalse();
+        db.update("UPDATE recap_grants SET expires=unixepoch()");
+        assertThat(passes.active(42)).isEmpty();
+        assertThat(new ExportAccess(db).historyLocked(42)).isTrue();
     }
 }
