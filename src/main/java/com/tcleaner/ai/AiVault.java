@@ -437,6 +437,13 @@ public class AiVault {
         if (updated != 1) throw new Unavailable();
     }
 
+    /** Identity may outlive the download permission, solely to finish a saved delivery. */
+    public boolean matchesDocument(long owner, String id, int messageId) {
+        return messageId > 0 && Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS (SELECT 1 FROM ai_export_offers WHERE id=? AND owner=? AND message_id=?)
+                """, Boolean.class, id, owner, messageId));
+    }
+
     public int offerSize(long owner, String id, int messageId) {
         return db.query("SELECT byte_count FROM ai_export_offers WHERE id = ? AND owner = ? "
                         + "AND message_id = ? AND expires_at > ?",
@@ -634,7 +641,10 @@ public class AiVault {
         db.update("DELETE FROM ai_shorter_questions WHERE expires_at <= ?", now);
         db.update("DELETE FROM ai_recap_recovery WHERE expires_at <= ?", now);
         db.update("DELETE FROM ai_exports WHERE expires_at <= ?", now);
-        db.update("DELETE FROM ai_export_offers WHERE expires_at <= ?", now);
+        db.update("""
+                DELETE FROM ai_export_offers WHERE expires_at <= ?
+                AND NOT EXISTS (SELECT 1 FROM ai_exports WHERE ai_exports.id = ai_export_offers.id)
+                """, now);
     }
 
     public byte[] seal(byte[] clear, String binding) {

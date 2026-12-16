@@ -1,4 +1,4 @@
-"""AI offers are a best-effort, owner-bound step after normal delivery."""
+"""Optional owner-bound recap buttons travel with the original document."""
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock

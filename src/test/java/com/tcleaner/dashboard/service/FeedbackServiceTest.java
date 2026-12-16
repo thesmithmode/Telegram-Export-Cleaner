@@ -97,7 +97,7 @@ class FeedbackServiceTest {
                 org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup.class);
         verify(botMessenger).trySendWithKeyboard(eq(ADMIN_TG_ID), text.capture(), keyboard.capture());
         assertThat(text.getValue()).contains("📨 Comentario", "(sin nombre de usuario)", "fixture");
-        assertThat(keyboard.getValue().getKeyboard().getFirst().getFirst().getText())
+        assertThat(keyboard.getValue().getKeyboard().get(1).getFirst().getText())
                 .isEqualTo("🚫 Bloquear comentarios");
         assertThat(keyboard.getValue().getKeyboard().getLast().getFirst().getText())
                 .isEqualTo("✅ Permitir comentarios");
@@ -180,8 +180,9 @@ class FeedbackServiceTest {
     @Test
     void notificationIncludesBothActionsForTheSender() {
         var keyboard = service.moderationKeyboard(com.tcleaner.core.BotLanguage.EN, USER_TG_ID);
-        assertThat(keyboard.getKeyboard().get(0).get(0).getCallbackData()).isEqualTo("feedback:block:42");
-        assertThat(keyboard.getKeyboard().get(1).get(0).getCallbackData()).isEqualTo("feedback:unblock:42");
+        assertThat(keyboard.getKeyboard().get(0).get(0).getCallbackData()).isEqualTo("billing:reply:42");
+        assertThat(keyboard.getKeyboard().get(1).get(0).getCallbackData()).isEqualTo("feedback:block:42");
+        assertThat(keyboard.getKeyboard().get(2).get(0).getCallbackData()).isEqualTo("feedback:unblock:42");
     }
 
     @Test

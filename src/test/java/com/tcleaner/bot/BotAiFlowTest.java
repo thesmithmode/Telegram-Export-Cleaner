@@ -490,7 +490,7 @@ class BotAiFlowTest {
                 List.of(new RecapPasses.Bucket(1999000000,40),new RecapPasses.Bucket(2000000000,320)))));
         callback(OWNER,"ai:pass");
         verify(messenger).sendSensitive(eq(OWNER),org.mockito.ArgumentMatchers.argThat(t -> t.contains("360") && t.contains("40")
-                && t.contains("320") && t.split("MSK").length == 3),any());
+                && t.contains("320") && t.split("MSK", -1).length == 3),any());
     }
 
     @Test
@@ -1541,9 +1541,12 @@ class BotAiFlowTest {
                 String.class, export).stream().findFirst().flatMap(id -> vault.unsentAnswer(OWNER, id)).orElse("");
     }
 
-    @Test
-    void originalDocumentCanRecoverPaidAnswerAfterOfferExpiresButCannotRedownload() throws Exception {
-        String id = vault.offer(OWNER, 10, bytes(EXPORT).length);
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void originalDocumentCanRecoverPaidAnswerAfterOfferExpiresButCannotRedownload(boolean prepared) throws Exception {
+        String id = prepared ? vault.prepareOffer(OWNER, bytes(EXPORT).length)
+                : vault.offer(OWNER, 10, bytes(EXPORT).length);
+        if (prepared) vault.bindOffer(OWNER, id, 10);
         vault.materialize(OWNER, id, 10, bytes(EXPORT));
         String delivery = vault.rememberRecap(OWNER, id, new AiVault.Credential("managed", "daily", true),
                 "Saved question", false, MODEL, "Saved answer");
@@ -1959,7 +1962,7 @@ class BotAiFlowTest {
         var other = new AiProviders.Model("another-fixture", 28_000, null, null);
         vault.saveProfile(OWNER, "openai", bytes(REPLACEMENT), other);
         callback(OWNER, retry);
-        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith("Different key"),
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith("🔑 Different key"),
                 any(InlineKeyboardMarkup.class));
         verify(adapter).generateRecap(any(), any(), anyString(), eq(EXPORT));
     }
@@ -3047,7 +3050,7 @@ class BotAiFlowTest {
                 .getStatusCode().value()).isEqualTo(400);
         assertThat(controller.offer(new AiExportController.OfferRequest(-1, 10, 100))
                 .getStatusCode().value()).isEqualTo(400);
-        assertThat(controller.offer(new AiExportController.OfferRequest(OWNER, 0, 100))
+        assertThat(controller.offer(new AiExportController.OfferRequest(OWNER, -1, 100))
                 .getStatusCode().value()).isEqualTo(400);
         var users = mock(BotUserUpserter.class);
         when(users.getLanguage(OWNER)).thenThrow(new IllegalStateException("synthetic DB failure"));
@@ -3567,7 +3570,7 @@ class BotAiFlowTest {
         var standard = endpoint.offer(new AiExportController.OfferRequest(OWNER, 10, 2_048)).getBody();
         var large = endpoint.offer(new AiExportController.OfferRequest(OWNER, 11, AiVault.MAX_BYTES + 1L)).getStatusCode().value();
 
-        assertThat(standard).containsEntry("label", "Zusammenfassung");
+        assertThat(standard).containsEntry("label", "📝 Zusammenfassung");
         assertThat(standard.get("callback")).startsWith("ai:offer:");
         assertThat(large).isEqualTo(404);
     }

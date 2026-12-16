@@ -60,6 +60,23 @@ class AiVaultTest {
     }
 
     @Test
+    void preparedOfferBindsOnceToTheOwnersDocumentEvenIfTheCallbackWinsTheRace() {
+        String id = vault.prepareOffer(42, 100);
+        assertThatThrownBy(() -> vault.bindOffer(43, id, 11)).isInstanceOf(AiVault.Unavailable.class);
+        assertThatThrownBy(() -> vault.bindOffer(42, id, 0)).isInstanceOf(AiVault.Unavailable.class);
+        assertThat(vault.matchesDocument(42, id, 0)).isFalse();
+        vault.bindOffer(42, id, 17);
+        vault.bindOffer(42, id, 17);
+        assertThat(vault.matchesDocument(42, id, 17)).isTrue();
+        assertThat(vault.matchesDocument(43, id, 17)).isFalse();
+        assertThat(vault.matchesDocument(42, id, 18)).isFalse();
+        assertThat(vault.offerSize(42, id, 17)).isEqualTo(100);
+        assertThatThrownBy(() -> vault.bindOffer(42, id, 18)).isInstanceOf(AiVault.Unavailable.class);
+        assertThatThrownBy(() -> vault.offerSize(43, id, 17)).isInstanceOf(AiVault.Unavailable.class);
+        assertThatThrownBy(() -> vault.prepareOffer(42, 1_048_576)).isInstanceOf(AiVault.Unavailable.class);
+    }
+
+    @Test
     void repeatedOfferForSameDeliveredMessageReturnsTheOriginalCallbackId() {
         String first = vault.offer(42, 17, 100);
         assertThat(vault.offer(42, 17, 100)).isEqualTo(first);

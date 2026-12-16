@@ -95,7 +95,16 @@ async def test_delivery_outcome_survives_next_queue_poll(client, tmp_path, monke
 
         worker._job_timeout_watchdog = deadline
         if interrupt == "optional_offer":
-            client._offer_analysis = stall
+            client._prepare_analysis = AsyncMock(return_value={
+                "id": "test", "label": "Recap", "callback": "ai:offer:test",
+            })
+
+            async def post_with_stalled_bind(url, **kwargs):
+                if url.endswith("/ai/bind"):
+                    await stall()
+                return client._post.return_value
+
+            client._post.side_effect = post_with_stalled_bind
         elif interrupt == "upload":
             client._post.side_effect = stall
         elif interrupt in ("partial", "last_receipt"):
@@ -146,6 +155,8 @@ async def test_delivery_outcome_survives_next_queue_poll(client, tmp_path, monke
             assert client._post.await_count == 2
             name = "export_2026-03-01_2026-03-02.txt" if job.subscription_id else "export_history.txt"
             assert await redis.hgetall("job:delivery-receipts:boundary") == {f"part1_{name}": "71"}
+        elif interrupt == "optional_offer":
+            assert client._post.await_count == 2
         else:
             client._post.assert_awaited_once()
         assert not await redis.exists("job:failed:boundary")

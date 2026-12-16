@@ -46,7 +46,7 @@ class OpenAiRecapServiceTest {
         var service = service(new ObjectMapper(), request -> {
             if (request.uri().getPath().endsWith("/input_tokens")) return reply(200, "{\"input_tokens\":321}");
             var body = new ObjectMapper().readTree(body(request));
-            assertThat(body.at("/input/0/content/0/text").asText()).doesNotContain("900 characters");
+            assertThat(body.at("/input/1/content/1/text").asText()).doesNotContain("900 characters");
             return reply(200, """
                     {"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},
                      "usage":{"input_tokens":321,"output_tokens":1536,

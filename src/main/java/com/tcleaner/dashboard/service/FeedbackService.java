@@ -158,6 +158,9 @@ public class FeedbackService {
     InlineKeyboardMarkup moderationKeyboard(BotLanguage language, long userId) {
         return InlineKeyboardMarkup.builder()
                 .keyboardRow(new InlineKeyboardRow(InlineKeyboardButton.builder()
+                        .text(i18n.msg(language, "bot.ai.reply_button"))
+                        .callbackData(REPLY + userId).build()))
+                .keyboardRow(new InlineKeyboardRow(InlineKeyboardButton.builder()
                         .text(i18n.msg(language, "bot.feedback.admin.block_button"))
                         .callbackData(BLOCK_PREFIX + userId).build()))
                 .keyboardRow(new InlineKeyboardRow(InlineKeyboardButton.builder()

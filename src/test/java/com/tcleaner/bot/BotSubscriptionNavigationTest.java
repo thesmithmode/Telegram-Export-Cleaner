@@ -128,7 +128,7 @@ class BotSubscriptionNavigationTest {
                 .thenReturn(Chat.builder().id(90L).build());
 
         push(BotSubscriptionCommands.OPEN);
-        assertThat(labels()).containsExactly("⏸ @older_chat", "➕ Добавить расписание", "Главное меню");
+        assertThat(labels()).containsExactly("⏸ @older_chat", "➕ Добавить расписание", "🏠 Главное меню");
         click("➕ Добавить расписание");
         Message answer = reply("@channel_new", OWNER, REPLY_MESSAGE);
         answer.setMessageId(94321);
@@ -153,7 +153,7 @@ class BotSubscriptionNavigationTest {
         click("🗑 Удалить");
         click("❌ Отмена");
         click("◀️ Назад");
-        click("Главное меню");
+        click("🏠 Главное меню");
 
         assertThat(labels()).containsExactly("📅 Расписание", "⚙️ Настройки",
                 i18n.msg(BotLanguage.RU, "bot.button.feedback"));
@@ -171,7 +171,7 @@ class BotSubscriptionNavigationTest {
                 Chat.builder().chatIdRaw("@older_chat").build()));
 
         push(BotSubscriptionCommands.OPEN);
-        assertThat(labels()).containsExactly("🟢 @older_chat", "Главное меню");
+        assertThat(labels()).containsExactly("🟢 @older_chat", "🏠 Главное меню");
         click("🟢 @older_chat");
         click("⏸ На паузу");
 
@@ -275,7 +275,7 @@ class BotSubscriptionNavigationTest {
 
         push(BotSubscriptionCommands.OPEN);
 
-        assertThat(labels()).containsExactly("⏸ 8", "🟢 9", "Главное меню");
+        assertThat(labels()).containsExactly("⏸ 8", "🟢 9", "🏠 Главное меню");
     }
 
     @Test

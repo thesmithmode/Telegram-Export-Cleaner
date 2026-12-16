@@ -143,7 +143,7 @@ class BotStars {
                 visit(owner, screenId, data);
                 var rows = new java.util.ArrayList<InlineKeyboardRow>();
                 var state = subscriptions.state(owner);
-                for (var plan : subscriptions.plans()) {
+                if (passes.recurringSalesOpen()) for (var plan : subscriptions.plans()) {
                     String action;
                     String suffix;
                     if (state == null) {
