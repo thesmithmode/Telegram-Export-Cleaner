@@ -32,15 +32,20 @@ public final class AiAnalysis {
             "(?<![\\p{L}\\p{N}*])\\*\\*(?=\\S)([^*]+?)(?<!\\s)\\*\\*(?![\\p{L}\\p{N}*])");
 
     public static String briefInstruction(String language) {
-        return BRIEF + language + ". Use plain text without Markdown, introductions or closing remarks. "
+        return BRIEF + language + ". Write 1–2 short paragraphs, at most 900 characters in total. "
+                + "Use plain text without Markdown, introductions or closing remarks. "
                 + "Use only facts in the export. Keep uncertainty, names, figures and dates accurate. "
                 + "Write month names and ordinary words in the requested language. "
                 + "Keep original proper names, identifiers and URLs. Do not infer missing details.";
     }
 
+    public static boolean isBrief(String instruction) {
+        return instruction != null && instruction.startsWith(BRIEF);
+    }
+
     /** Clean presentation only for the built-in summary. User requests may require literal Markdown. */
     public static String presentAnswer(String instruction, String answer) {
-        if (!instruction.startsWith(BRIEF)) {
+        if (!isBrief(instruction)) {
             return answer;
         }
         var result = new StringBuilder();
