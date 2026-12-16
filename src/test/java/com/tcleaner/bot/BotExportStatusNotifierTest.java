@@ -62,6 +62,27 @@ class BotExportStatusNotifierTest {
     }
 
     @Test
+    void progressFallsBackToAnEditWhenDeletionFailsOrTheExportIsEmpty() {
+        var producer = mock(ExportJobProducer.class);
+        var messenger = mock(BotMessenger.class);
+        runTaskMessageActions(messenger);
+        var users = mock(BotUserUpserter.class);
+        when(users.resolveLanguage(42L)).thenReturn(BotLanguage.EN);
+        var notifier = new BotExportStatusNotifier(producer, messenger, new BotI18n(messageSource()), users);
+        when(producer.getQueueMessageRef("delivered")).thenReturn(new ExportJobProducer.QueueMessageRef(42L, 7));
+        when(producer.getQueueMessageRef("empty")).thenReturn(new ExportJobProducer.QueueMessageRef(42L, 8));
+        when(messenger.deleteSensitiveMessage(42L, 7)).thenReturn(false);
+        notifier.handle(StatsEventPayload.builder().type(StatsEventType.EXPORT_COMPLETED)
+                .taskId("delivered").botUserId(42L).messagesCount(5L).source("bot").build());
+        notifier.handle(StatsEventPayload.builder().type(StatsEventType.EXPORT_COMPLETED)
+                .taskId("empty").botUserId(42L).messagesCount(0L).source("bot").build());
+        verify(messenger).deleteSensitiveMessage(42L, 7);
+        verify(messenger, never()).deleteSensitiveMessage(42L, 8);
+        verify(messenger).tryEditMessageWithoutKeyboardWithOutcome(eq(42L), eq(7), anyString());
+        verify(messenger).tryEditMessageWithoutKeyboardWithOutcome(eq(42L), eq(8), anyString());
+    }
+
+    @Test
     void terminalMessageThatExpiredWhileWaitingForTheLockIsNotEdited() {
         var producer = mock(ExportJobProducer.class);
         var messenger = mock(BotMessenger.class);
