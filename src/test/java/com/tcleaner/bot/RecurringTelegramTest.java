@@ -109,10 +109,8 @@ class RecurringTelegramTest {
         assertThat(bot.support(42, "/paysupport", 99)).isTrue();
         var markup = ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
         verify(messenger, times(3)).editMessage(eq(42L), eq(99), anyString(), markup.capture());
-        for (var keyboard : markup.getAllValues()) {
-            assertThat(keyboard.getKeyboard().getLast().getFirst().getCallbackData())
-                    .isEqualTo(session.bind(ExportBot.CB_BACK_TO_DATE_CHOICE));
-        }
+        assertThat(markup.getAllValues()).extracting(k -> k.getKeyboard().getLast().getFirst().getCallbackData())
+                .containsExactly(session.bind(ExportBot.CB_BACK_TO_DATE_CHOICE), "ai:plans", "billing:terms");
         org.mockito.Mockito.clearInvocations(messenger);
         assertThat(bot.subscription(42, "ai:plan:start", 99)).isTrue();
         verify(messenger).editMessage(eq(42L), eq(99), contains("всей доступной истории"), any());
@@ -135,7 +133,7 @@ class RecurringTelegramTest {
         bot.support(42, "/terms");
         var terms = ArgumentCaptor.forClass(String.class);
         var buttons = ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
-        verify(messenger).sendSensitive(eq(42L), terms.capture(), buttons.capture());
+        verify(messenger).sendAiStatusGetId(eq(42L), terms.capture(), buttons.capture());
         assertThat(terms.getValue()).startsWith("📄 Условия подписки\n\n")
                 .contains("всей доступной истории", "30 дней с момента оплаты", "каждого оплаченного периода", "при автопродлении",
                         "как есть", "независим от Telegram", "/paysupport")
@@ -144,15 +142,15 @@ class RecurringTelegramTest {
                 .map(InlineKeyboardButton::getCallbackData)).containsExactly("billing:support", "billing:back");
         bot.support(42, "/paysupport");
         var keyboard = ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
-        verify(messenger).sendSensitive(eq(42L), eq("Поддержка"), keyboard.capture());
+        verify(messenger).sendSensitive(eq(42L), contains("Напишите в поддержку"), keyboard.capture());
         assertThat(keyboard.getValue().getKeyboard().stream().flatMap(java.util.Collection::stream)
-                .map(InlineKeyboardButton::getCallbackData)).containsExactly("billing:help", "billing:refund", "billing:back");
+                .map(InlineKeyboardButton::getCallbackData)).containsExactly("billing:back");
     }
 
     @Test
     void recurringReceiptAndRenewalSurviveDuplicateTelegramEvents() throws Exception {
         assertThat(bot.subscription(42, "ai:plans")).isTrue();
-        assertThat(renderedButton("Назад").getCallbackData()).isEqualTo("ai:pass");
+        assertThat(renderedButton("Назад").getCallbackData()).isEqualTo(BotKeyboards.SETTINGS_BACK);
         assertThat(bot.subscription(42, renderedButton("start · 100 ⭐ / 30 дней").getCallbackData())).isTrue();
         assertThat(renderedButton("Условия").getCallbackData()).isEqualTo("billing:terms");
         assertThat(renderedButton("Поддержка").getCallbackData()).isEqualTo("billing:support");

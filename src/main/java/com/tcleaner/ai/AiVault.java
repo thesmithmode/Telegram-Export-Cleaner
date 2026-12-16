@@ -419,6 +419,31 @@ public class AiVault {
         return id;
     }
 
+    /** Reserve an opaque callback before Telegram assigns the document message ID. */
+    public String prepareOffer(long owner, int bytes) {
+        if (owner <= 0 || bytes <= 0 || bytes > MAX_BYTES) throw new Unavailable();
+        String id = UUID.randomUUID().toString();
+        db.update("INSERT INTO ai_export_offers(id, owner, message_id, byte_count, expires_at) VALUES (?, ?, 0, ?, ?)",
+                id, owner, bytes, Instant.now().getEpochSecond() + RETENTION);
+        return id;
+    }
+
+    /** Bind only the confirmed private-chat message. Repeated binding is harmless. */
+    public void bindOffer(long owner, String id, int messageId) {
+        if (owner <= 0 || messageId <= 0) throw new Unavailable();
+        int updated = db.update("UPDATE ai_export_offers SET message_id=? WHERE id=? AND owner=? "
+                        + "AND (message_id=0 OR message_id=?) AND expires_at>?",
+                messageId, id, owner, messageId, Instant.now().getEpochSecond());
+        if (updated != 1) throw new Unavailable();
+    }
+
+    /** Identity may outlive the download permission, solely to finish a saved delivery. */
+    public boolean matchesDocument(long owner, String id, int messageId) {
+        return messageId > 0 && Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS (SELECT 1 FROM ai_export_offers WHERE id=? AND owner=? AND message_id=?)
+                """, Boolean.class, id, owner, messageId));
+    }
+
     public int offerSize(long owner, String id, int messageId) {
         return db.query("SELECT byte_count FROM ai_export_offers WHERE id = ? AND owner = ? "
                         + "AND message_id = ? AND expires_at > ?",
@@ -616,7 +641,10 @@ public class AiVault {
         db.update("DELETE FROM ai_shorter_questions WHERE expires_at <= ?", now);
         db.update("DELETE FROM ai_recap_recovery WHERE expires_at <= ?", now);
         db.update("DELETE FROM ai_exports WHERE expires_at <= ?", now);
-        db.update("DELETE FROM ai_export_offers WHERE expires_at <= ?", now);
+        db.update("""
+                DELETE FROM ai_export_offers WHERE expires_at <= ?
+                AND NOT EXISTS (SELECT 1 FROM ai_exports WHERE ai_exports.id = ai_export_offers.id)
+                """, now);
     }
 
     public byte[] seal(byte[] clear, String binding) {

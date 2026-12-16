@@ -34,7 +34,8 @@
     "hours_minutes": "{0} h {1} min",
     "telegram_wait": "⏳ Waiting for Telegram for about {0} sec",
     "queue_started": "⏳ Your export has started…",
-    "queued": "🕐 You are in the queue: position {0}/{1}. Please wait…"
+    "queued": "🕐 You are in the queue: position {0}/{1}. Please wait…",
+    "recap_size_notice": "Recap available for files under 1 MB"
   },
   "ru": {
     "choose_period": "Выбрать период",
@@ -71,7 +72,8 @@
     "hours_minutes": "{0} ч {1} мин",
     "telegram_wait": "⏳ Telegram: ожидание ~{0}с",
     "queue_started": "⏳ Ваш экспорт начался...",
-    "queued": "🕐 Вы в очереди: позиция {0}/{1}. Ожидайте..."
+    "queued": "🕐 Вы в очереди: позиция {0}/{1}. Ожидайте...",
+    "recap_size_notice": "Пересказ доступен для файлов меньше 1 МБ"
   },
   "de": {
     "choose_period": "Zeitraum wählen",
@@ -108,7 +110,8 @@
     "hours_minutes": "{0} Std. {1} Min.",
     "telegram_wait": "⏳ Warte ungefähr {0} Sek. auf Telegram",
     "queue_started": "⏳ Dein Export wurde gestartet…",
-    "queued": "🕐 Du bist in der Warteschlange: Platz {0}/{1}. Bitte warten…"
+    "queued": "🕐 Du bist in der Warteschlange: Platz {0}/{1}. Bitte warten…",
+    "recap_size_notice": "Zusammenfassung für Dateien unter 1 MB verfügbar"
   },
   "es": {
     "choose_period": "Elegir período",
@@ -145,7 +148,8 @@
     "hours_minutes": "{0} h {1} min",
     "telegram_wait": "⏳ Esperando a Telegram unos {0} s",
     "queue_started": "⏳ Tu exportación ha empezado…",
-    "queued": "🕐 Estás en cola: posición {0}/{1}. Espera un momento…"
+    "queued": "🕐 Estás en cola: posición {0}/{1}. Espera un momento…",
+    "recap_size_notice": "Resumen disponible para archivos de menos de 1 MB"
   },
   "pt-BR": {
     "choose_period": "Escolher período",
@@ -182,7 +186,8 @@
     "hours_minutes": "{0} h {1} min",
     "telegram_wait": "⏳ Aguardando o Telegram por cerca de {0} s",
     "queue_started": "⏳ Sua exportação começou…",
-    "queued": "🕐 Você está na fila: posição {0}/{1}. Aguarde…"
+    "queued": "🕐 Você está na fila: posição {0}/{1}. Aguarde…",
+    "recap_size_notice": "Resumo disponível para arquivos menores que 1 MB"
   },
   "tr": {
     "choose_period": "Tarih aralığı seç",
@@ -219,7 +224,8 @@
     "hours_minutes": "{0} sa. {1} dk",
     "telegram_wait": "⏳ Telegram yaklaşık {0} sn bekleniyor",
     "queue_started": "⏳ Dışa aktarman başladı…",
-    "queued": "🕐 Sıradasın: {0}/{1}. Lütfen bekle…"
+    "queued": "🕐 Sıradasın: {0}/{1}. Lütfen bekle…",
+    "recap_size_notice": "Özet, 1 MB altındaki dosyalar için kullanılabilir"
   },
   "id": {
     "choose_period": "Pilih periode",
@@ -256,7 +262,8 @@
     "hours_minutes": "{0} jam {1} mnt",
     "telegram_wait": "⏳ Menunggu Telegram sekitar {0} dtk",
     "queue_started": "⏳ Ekspor Anda telah dimulai…",
-    "queued": "🕐 Anda dalam antrean: posisi {0}/{1}. Harap tunggu…"
+    "queued": "🕐 Anda dalam antrean: posisi {0}/{1}. Harap tunggu…",
+    "recap_size_notice": "Ringkasan tersedia untuk file di bawah 1 MB"
   },
   "fa": {
     "choose_period": "انتخاب بازهٔ زمانی",
@@ -293,7 +300,8 @@
     "hours_minutes": "{0} ساعت و {1} دقیقه",
     "telegram_wait": "⏳ حدود {0} ثانیه انتظار برای تلگرام",
     "queue_started": "⏳ خروجی شما شروع شد…",
-    "queued": "🕐 در صف هستید: جایگاه {0}/{1}. لطفاً صبر کنید…"
+    "queued": "🕐 در صف هستید: جایگاه {0}/{1}. لطفاً صبر کنید…",
+    "recap_size_notice": "خلاصه برای فایل‌های کمتر از ۱ مگابایت در دسترس است"
   },
   "ar": {
     "choose_period": "اختيار الفترة",
@@ -330,7 +338,8 @@
     "hours_minutes": "{0} س و{1} د",
     "telegram_wait": "⏳ انتظار تيليجرام نحو {0} ث",
     "queue_started": "⏳ بدأ تصديرك…",
-    "queued": "🕐 أنت في قائمة الانتظار: الموضع {0}/{1}. يُرجى الانتظار…"
+    "queued": "🕐 أنت في قائمة الانتظار: الموضع {0}/{1}. يُرجى الانتظار…",
+    "recap_size_notice": "الملخص متاح للملفات الأصغر من 1 ميغابايت"
   },
   "zh": {
     "choose_period": "选择时间范围",
@@ -367,6 +376,7 @@
     "hours_minutes": "{0} 小时 {1} 分钟",
     "telegram_wait": "⏳ 等待 Telegram 约 {0} 秒",
     "queue_started": "⏳ 你的导出任务已开始…",
-    "queued": "🕐 正在排队：第 {0}/{1} 位。请稍候…"
+    "queued": "🕐 正在排队：第 {0}/{1} 位。请稍候…",
+    "recap_size_notice": "摘要适用于小于 1 MB 的文件"
   }
 }

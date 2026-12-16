@@ -53,6 +53,58 @@ class ManualExportNavigationTest {
     private String text;
     private BotLanguage language;
 
+    @Test
+    void supportFailureDoesNotLeaveAnInputPending() {
+        when(messenger.editMessage(eq(OWNER), eq(7), anyString(), any())).thenReturn(null);
+        assertThat(commands.promptSupport(OWNER, OWNER, 7, BotKeyboards.SETTINGS_BACK)).isZero();
+        assertThat(sessions.get(OWNER).awaitingFeedback()).isFalse();
+        verify(messenger).send(OWNER, i18n.msg(language, "bot.feedback.failed"));
+        when(messenger.sendWithKeyboard(eq(OWNER), anyString(), any())).thenReturn(0);
+        assertThat(commands.promptSupport(OWNER, OWNER, 0, BotKeyboards.SETTINGS_BACK)).isZero();
+        assertThat(commands.handleFeedbackReply(OWNER, null, "ignored")).isFalse();
+    }
+
+    @Test
+    void cancellingSupportKeepsMenuButCancellingSeparatePromptDeletesIt() {
+        when(messenger.editMessage(eq(OWNER), eq(7), anyString(), any())).thenReturn(7);
+        assertThat(commands.promptSupport(OWNER, OWNER, 7, BotKeyboards.SETTINGS_BACK)).isEqualTo(7);
+        commands.cancelPendingSupport(OWNER);
+        assertThat(sessions.get(OWNER).awaitingFeedback()).isFalse();
+        verify(messenger, never()).deleteSensitiveMessage(OWNER, 7);
+        sessions.get(OWNER).expectBilling(9, "billing:reply:51");
+        commands.cancelPendingSupport(OWNER);
+        verify(messenger).deleteSensitiveMessage(OWNER, 9);
+    }
+
+    @Test
+    void billingReplyRequiresMatchingReplyAndRejectsInvalidText() {
+        sessions.get(OWNER).expectBilling(9, "billing:reply:51");
+        assertThat(commands.handleFeedbackReply(OWNER, null, "plain")).isFalse();
+        assertThat(commands.handleFeedbackReply(OWNER, 8, "wrong")).isFalse();
+        assertThat(commands.handleFeedbackReply(OWNER, 9, "/start")).isFalse();
+        assertThat(commands.handleFeedbackReply(OWNER, 9, " ")).isTrue();
+        assertThat(commands.handleFeedbackReply(OWNER, 9, "x".repeat(2001))).isTrue();
+        assertThat(sessions.get(OWNER).awaitingFeedback()).isTrue();
+        verify(messenger, org.mockito.Mockito.times(2)).send(OWNER, i18n.msg(language, "bot.ai.payment_prompt"));
+    }
+
+    @Test
+    void billingPromptHandlesMissingTopicPanelAndTelegramFailure() {
+        var feedback = mock(FeedbackService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(commands, "feedback", feedback);
+        assertThat(commands.promptBilling(OWNER, "unknown", 7)).isFalse();
+        when(feedback.billingTopic(OWNER, "billing:refund")).thenReturn("refund_button");
+        when(feedback.billingTopic(OWNER, "billing:reply:51")).thenReturn("reply_button");
+        assertThat(commands.promptBilling(OWNER, "billing:refund", 7)).isTrue();
+        verify(messenger).send(OWNER, i18n.msg(language, "bot.feedback.failed"));
+        assertThat(commands.promptBilling(OWNER, "billing:reply:51", 7)).isTrue();
+        when(messenger.askSensitiveReply(eq(OWNER), anyString())).thenReturn(9);
+        assertThat(commands.promptBilling(OWNER, "billing:refund", 0)).isTrue();
+        assertThat(sessions.get(OWNER).billingAction()).isEqualTo("billing:refund");
+        assertThat(commands.handleFeedbackReply(OWNER, 9, " ")).isTrue();
+        verify(messenger).send(OWNER, i18n.msg(language, "bot.feedback.reply"));
+    }
+
     @BeforeEach
     void captureScreens() {
         language = BotLanguage.EN;
@@ -171,6 +223,41 @@ class ManualExportNavigationTest {
     }
 
     @Test
+    void supportAcceptsNextPlainMessageWithoutReply() {
+        var feedback = mock(FeedbackService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(commands, "feedback", feedback);
+        when(feedback.submit(OWNER, "Please refund my payment")).thenReturn(FeedbackService.Result.SENT);
+        var session = sessions.get(OWNER);
+        session.expectFeedback(312);
+        assertThat(commands.handleFeedbackReply(OWNER, null, "Please refund my payment")).isTrue();
+        assertThat(session.isFeedbackReply(312)).isFalse();
+    }
+
+    @Test
+    void unrelatedReplyDoesNotSubmitSupport() {
+        var session = sessions.get(OWNER);
+        session.expectFeedback(312);
+        assertThat(commands.handleFeedbackReply(OWNER, 999, "unrelated reply")).isFalse();
+        assertThat(session.isFeedbackReply(312)).isTrue();
+    }
+
+    @Test
+    void navigationCancelsSupportWithoutSendingText() {
+        var session = sessions.get(OWNER);
+        session.expectFeedback(312);
+        commands.cancelPendingSupport(OWNER);
+        assertThat(commands.handleFeedbackReply(OWNER, null, "next message")).isFalse();
+        assertThat(session.isFeedbackReply(312)).isFalse();
+    }
+
+    @Test
+    void supportPromptIsScopedToItsOwner() {
+        sessions.get(OWNER).expectFeedback(312);
+        assertThat(commands.handleFeedbackReply(OWNER + 1, null, "another user")).isFalse();
+        assertThat(sessions.get(OWNER).isFeedbackReply(312)).isTrue();
+    }
+
+    @Test
     void cancellationFallbackCannotReplaceAQueueCardRegisteredDuringSend() {
         String task = "export_race";
         var registered = new ExportJobProducer.QueueMessageRef(OWNER, 7);
@@ -206,9 +293,9 @@ class ManualExportNavigationTest {
         session.setState(UserSession.State.AWAITING_TO_DATE);
         press(ExportBot.CB_TO_TODAY + ":expired");
         assertThat(text).isEqualTo(i18n.msg(language, "bot.start.help"));
-        click("bot.button.new_export");
-        assertThat(session.getState()).isEqualTo(UserSession.State.AWAITING_TARGET);
-        assertThat(text).isEqualTo(i18n.msg(language, "bot.prompt.target"));
+        enter("@channel_a");
+        assertThat(session.getState()).isEqualTo(UserSession.State.AWAITING_DATE_CHOICE);
+        assertThat(text).contains("@channel_a");
         verify(producer, never()).enqueue(anyLong(), anyLong(), any(), any(), any(), any(), anyString());
     }
 
@@ -237,9 +324,9 @@ class ManualExportNavigationTest {
     void everyLocaleOffersAnExportEntryAndAnExitFromEveryDateStep(BotLanguage lang) {
         language = lang;
         enter("/start");
-        click("bot.button.new_export");
-        assertThat(text).contains("https://t.me/");
-        click("bot.button.main_menu");
+        assertThat(screen.getKeyboard().stream().flatMap(List::stream))
+                .noneMatch(button -> BotKeyboards.NEW_EXPORT.equals(button.getCallbackData()));
+        assertThat(text).hasSizeLessThan(230);
         assertThat(text).isEqualTo(i18n.msg(lang, "bot.start.help"));
         enter("https://t.me/channel_a/371");
         click("bot.button.date_range");
@@ -310,7 +397,6 @@ class ManualExportNavigationTest {
         press(ExportBot.CB_EXPORT_ALL + ":expired");
         assertThat(screen).isNotNull();
         verify(messenger, never()).editMessage(eq(OWNER), eq(7), anyString(), any());
-        click("bot.button.new_export");
         enter("@channel_a");
         click("bot.button.main_menu");
         assertThat(text).isEqualTo(i18n.msg(language, "bot.start.help"));
@@ -492,7 +578,6 @@ class ManualExportNavigationTest {
         enter("31.04.2025");
         assertThat(text).contains("01.03.2025", i18n.msg(language, "bot.error.invalid_date_format"));
         click("bot.button.main_menu");
-        click("bot.button.new_export");
         assertThat(text).contains("https://t.me/");
     }
 
@@ -521,7 +606,8 @@ class ManualExportNavigationTest {
         verify(users).setLanguage(OWNER, lang.getCode());
         assertThat(text).contains("TXT", "@telegram", "https://t.me/telegram")
                 .doesNotContain("/123", "rlod_tg");
-        click("bot.button.new_export");
-        assertThat(text).isEqualTo(i18n.msg(lang, "bot.prompt.target"));
+        when(users.getLanguage(OWNER)).thenReturn(Optional.of(lang.getCode()));
+        enter("@channel_a");
+        assertThat(text).contains("@channel_a");
     }
 }
