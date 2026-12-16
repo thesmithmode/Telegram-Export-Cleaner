@@ -81,7 +81,7 @@ class RecapPasses {
 
     boolean enabled() { return vault != null && vault.enabled() && (router != null || subscriptionConfigured); }
     boolean recurringEnabled() { return vault != null && subscriptionConfigured && vault.enabled(); }
-    String routes() { return router == null ? "" : router.disclosure(); }
+    String routes() { return router == null ? "" : router.routeSignature(); }
 
     Optional<Pass> active(long user) {
         if (!enabled() && !recurringEnabled()) return Optional.empty();
@@ -507,7 +507,8 @@ class RecapPasses {
     }
 
     static final String FREE = "daily";
-    String disclosure(String id) { return FREE.equals(id) ? router.freeDisclosure() : routes(); }
+    String providerNames() { return router == null ? "" : router.providerNames(false); }
+    String disclosure(String id) { return FREE.equals(id) ? router.providerNames(true) : providerNames(); }
 
     Optional<Pass> access(long user) {
         var paid = activeLegacy(user);

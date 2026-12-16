@@ -83,7 +83,7 @@
         <article class="stars-card">
             <h2 th:text="#{stars.reserve}">Minimum prepaid reserve</h2>
             <div class="stars-value"><bdi id="stars-reserve">—</bdi> USD</div>
-            <dl><div><dt th:text="#{stars.credits}">Prepaid credits</dt><dd id="stars-credits"></dd></div></dl>
+            <dl><div><dt th:text="#{stars.credits}">Prepaid tokens</dt><dd id="stars-credits"></dd></div></dl>
         </article>
         </section>
     </details>
@@ -110,7 +110,7 @@
             <div class="stars-buttons">
             <button type="button" id="stars-account-history" class="btn btn--primary" th:text="#{stars.history}">History</button>
             <button type="button" id="stars-account-payments" class="btn" th:text="#{stars.payments}">Payments</button>
-            <button type="button" id="stars-gift-open" class="btn" th:text="#{stars.giftTitle}">Gift points</button>
+            <button type="button" id="stars-gift-open" class="btn" th:text="#{stars.giftTitle}">Gift tokens</button>
             <button type="button" id="stars-premium" class="btn" th:text="#{stars.give}">Grant lifetime Premium</button>
             </div>
         </div>
@@ -196,7 +196,7 @@
         <h2><span th:text="#{stars.plans}">Plans</span> <button class="stars-hint" type="button" aria-expanded="false" th:attr="aria-label=#{stars.planHelp}">?</button><span class="stars-tip" role="tooltip" hidden th:text="#{stars.planHelp}"></span></h2>
         <div class="stars-ledger" id="stars-plans-ledger" hidden>
             <table id="stars-plans-table"><thead><tr><th th:text="#{stars.plan}">Plan</th>
-                <th th:text="#{stars.price}">Price (Stars)</th><th th:text="#{stars.quota}">Credits</th>
+                <th th:text="#{stars.price}">Price (Stars)</th><th th:text="#{stars.quota}">Tokens</th>
                 <th th:text="#{stars.reserve} + ' (USD)'">Reserve (USD)</th><th th:text="#{stars.revenue}">Revenue (USD)</th>
                 <th th:text="#{stars.enabled}">Enabled</th><th></th></tr></thead>
                 <tbody id="stars-plans-body"></tbody></table>

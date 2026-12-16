@@ -240,8 +240,8 @@ class BotStarsTest {
         verify(messenger).sendSensitive(eq(42L), text.capture(), any());
         verify(messenger).sendAiStatusGetId(eq(42L), text.capture(), any());
         assertThat(text.getValue()).startsWith(i18n.msg(language, "bot.ai.pass_offer", passes.price,
-                passes.quota, passes.kb, passes.routes(), "/terms", "/paysupport"))
-                .contains("/paysupport", passes.routes()).hasSizeLessThanOrEqualTo(4096);
+                passes.quota, passes.kb, passes.providerNames(), "/terms", "/paysupport"))
+                .contains("/paysupport", passes.providerNames()).hasSizeLessThanOrEqualTo(4096);
         String subscription = i18n.msg(language, "bot.ai.subscription_terms") + "\n\n"
                 + i18n.msg(language, "bot.ai.service_conditions");
         assertThat(subscription).startsWith("📄 ").contains("/paysupport").doesNotContain("@", "bot.ai.", "{")

@@ -80,6 +80,10 @@ class BotAiFlowTest {
         when(messenger.sendSensitive(anyLong(), anyString(), any())).thenReturn(true);
         when(messenger.tryEditMessageWithOutcome(anyLong(), anyInt(), anyString(), any()))
                 .thenReturn(BotMessenger.EditOutcome.UPDATED);
+        when(messenger.sendWithKeyboard(anyLong(), anyString(), any())).thenAnswer(call -> {
+            messenger.sendSensitive(call.getArgument(0), call.getArgument(1), call.getArgument(2));
+            return 0;
+        });
         when(messenger.sendAiStatusGetId(anyLong(), anyString(), any())).thenAnswer(call -> {
             messenger.sendSensitive(call.getArgument(0), call.getArgument(1), call.getArgument(2));
             return 0;
@@ -190,8 +194,7 @@ class BotAiFlowTest {
         callback(OWNER, buy);
         verify(stars).invoice(OWNER);
         callback(OWNER, "ai:pass");
-        assertThat(cardActions(lastMarkup())).containsExactlyInAnyOrder(
-                "billing:terms", "billing:support", ExportBot.CB_SETTINGS_OPEN);
+        assertThat(cardActions(lastMarkup())).containsExactly(ExportBot.CB_SETTINGS_OPEN);
     }
 
     @Test
@@ -266,8 +269,7 @@ class BotAiFlowTest {
         when(passes.active(OWNER)).thenReturn(activePass);
         when(passes.activeLegacy(OWNER)).thenReturn(activePass);
         var active = editPassCard(buy, offer);
-        assertThat(cardActions(active)).containsExactlyInAnyOrder(delivery, export, "billing:terms",
-                "billing:support", ExportBot.CB_SETTINGS_OPEN);
+        assertThat(cardActions(active)).containsExactlyInAnyOrder(delivery, export, ExportBot.CB_SETTINGS_OPEN);
         callback(OWNER, delivery, 10);
         awaitAnalysisWorkers();
         verify(messenger, org.mockito.Mockito.times(2)).sendSensitive(OWNER, "Saved answer", null);
@@ -483,14 +485,13 @@ class BotAiFlowTest {
     }
 
     @Test
-    void passCardShowsTotalAndBothExpirations() {
+    void passCardShowsCombinedBalanceAndAccessEndWithoutRenewal() {
         serviceAccess();
         var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
         when(passes.active(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("new",2000000000,360,1048575,
                 List.of(new RecapPasses.Bucket(1999000000,40),new RecapPasses.Bucket(2000000000,320)))));
         callback(OWNER,"ai:pass");
-        verify(messenger).sendSensitive(eq(OWNER),org.mockito.ArgumentMatchers.argThat(t -> t.contains("360") && t.contains("40")
-                && t.contains("320") && t.split("MSK", -1).length == 3),any());
+        verify(messenger).sendSensitive(eq(OWNER),org.mockito.ArgumentMatchers.argThat(t -> t.startsWith("Balance: 360 tokens\nAccess until: ") && t.split("MSK", -1).length == 2),any());
     }
 
     @Test
@@ -509,7 +510,7 @@ class BotAiFlowTest {
         assertThat(lastMarkup().getKeyboard().stream().flatMap(List::stream)
                 .map(InlineKeyboardButton::getUrl).filter(java.util.Objects::nonNull))
                 .isEmpty();
-        assertThat(currentActions()).contains("billing:terms", "billing:support");
+        assertThat(currentActions()).doesNotContain("billing:terms", "billing:support");
         assertThat(currentActions()).contains("ai:plans", "ai:keys", ExportBot.CB_SETTINGS_OPEN);
         callback(OWNER, lastButton("ai:keys"));
         callback(OWNER, lastButton("ai:default:"));
@@ -770,8 +771,8 @@ class BotAiFlowTest {
         assertThat(currentActions()).contains(another, "ai:add").doesNotContain("ai:pass");
         when(passes.access(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("daily", 0, 1, 1024)));
         callback(OWNER, another);
-        assertThat(currentActions()).anyMatch(a -> a.startsWith("ai:custom:"))
-                .noneMatch(a -> a.startsWith("ai:resume:"));
+        assertThat(currentActions()).anyMatch(a -> a.startsWith("ai:summary:"))
+                .noneMatch(a -> a.startsWith("ai:resume:") || a.startsWith("ai:custom:"));
         verify(passes, never()).generateFree(anyLong(), anyString(), anyString(), any());
     }
 
@@ -1057,7 +1058,7 @@ class BotAiFlowTest {
         awaitAnalysisWorkers();
         verify(messenger).sendAiStatusGetId(eq(OWNER), eq("Loading the export…"), any());
         verify(messenger).tryEditMessageWithOutcome(eq(OWNER), eq(717),
-                org.mockito.ArgumentMatchers.contains("Choose a mode"), any());
+                org.mockito.ArgumentMatchers.contains("Briefly"), any());
     }
 
     @Test
@@ -1116,12 +1117,135 @@ class BotAiFlowTest {
     }
 
     @Test
+    void directReplyOnlyTargetsTheCurrentChoiceCard() {
+        serviceAccess();
+        org.mockito.Mockito.doReturn(99).when(messenger).sendWithKeyboard(eq(OWNER), anyString(), any());
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        var stale = message(OWNER, "old reply");
+        when(stale.getReplyToMessage().getMessageId()).thenReturn(98);
+        assertThat(flow.message(stale)).isFalse();
+        var unrelated = message(OWNER, "ignore");
+        when(unrelated.getReplyToMessage()).thenReturn(null);
+        assertThat(flow.message(unrelated)).isFalse();
+        assertThat(flow.message(message(OWNER, "Only decisions"))).isTrue();
+        verify(messenger, never()).deleteSensitiveMessage(OWNER, 99);
+        assertThat(lastEditedButton(99, "ai:charge:")).isNotBlank();
+        assertThat(flow.message(message(OWNER, "duplicate"))).isFalse();
+    }
+
+    @Test
+    void backFromKeySetupRestoresThePickerAndThenTheExactError() {
+        serviceAccess();
+        String other = "ai:otherkey:" + managedRecovery(null);
+        var row = new InlineKeyboardRow(InlineKeyboardButton.builder().text("Other key").callbackData(other).build());
+        var error = InlineKeyboardMarkup.builder().keyboardRow(row).build();
+        var picker = editPassCard(other, error);
+        assertThat(cardActions(picker)).hasSize(2).contains("ai:add");
+        callback(OWNER, "ai:add", 10);
+        callback(OWNER, latestBack(10), 10);
+        assertThat(latestBack(10)).startsWith("ai:profileback:");
+        callback(OWNER, latestBack(10), 10);
+        verify(messenger).tryEditMessageWithOutcome(OWNER, 10, "Recap", error);
+        verify(adapter, never()).generateRecap(any(), any(), anyString(), anyString());
+    }
+
+    @Test
+    void privateFailureSkipsTheFailedKeyAndBackRetracesModelSelection() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String id = vault.rememberRecap(OWNER, register(EXPORT), vault.credentials(OWNER).getFirst(),
+                "Original question", false, MODEL);
+        String other = "ai:otherkey:" + id;
+        String models = "ai:recovermodel:" + id;
+        var error = InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
+                InlineKeyboardButton.builder().text("Other key").callbackData(other).build(),
+                InlineKeyboardButton.builder().text("Models").callbackData(models).build())).build();
+        var picker = editPassCard(other, error);
+        assertThat(cardActions(picker)).hasSize(2).contains("ai:add");
+        assertThat(editPassCard(latestBack(10), picker)).isEqualTo(error);
+        editPassCard(models, error);
+        verify(messenger, timeout(2000)).tryEditMessageWithOutcome(eq(OWNER), eq(10), eq("Choose a model"), any());
+        callback(OWNER, lastEditedButton(10, "ai:oncemodel:"), 10);
+        callback(OWNER, lastEditedButton(10, "ai:oncemodels:"), 10);
+        verify(messenger, org.mockito.Mockito.times(2)).tryEditMessageWithOutcome(eq(OWNER), eq(10), eq("Choose a model"), any());
+        callback(OWNER, lastEditedButton(10, "ai:recapback:"), 10);
+        verify(messenger, org.mockito.Mockito.times(2)).tryEditMessageWithOutcome(OWNER, 10, "Recap", error);
+        verify(adapter, never()).generateRecap(any(), any(), anyString(), anyString());
+    }
+
+    @Test
+    void profileFromRecapRestoresTheOriginalCardAndLimitRechecksAccess() {
+        serviceAccess();
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        var stars = new BotStars(null, passes, new BotI18n(new BotI18nConfig().botMessageSource()),
+                mock(BotUserUpserter.class), messenger, null, mock(RecapSubscriptions.class));
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "stars", stars);
+        String export = "ai:export:" + register(EXPORT);
+        var row = new InlineKeyboardRow(InlineKeyboardButton.builder().text("Export").callbackData(export).build());
+        var result = InlineKeyboardMarkup.builder().keyboardRow(row).build();
+        var profile = editPassCard("ai:pass", result);
+        assertThat(cardActions(profile)).contains("ai:backrecap").doesNotContain(export);
+        assertThat(editPassCard("ai:backrecap", profile)).isEqualTo(result);
+        assertThat(stars.takeRecap(OWNER, 10)).isNull();
+        when(passes.recurringSalesOpen()).thenReturn(false);
+        jdbc.update("INSERT INTO recap_free VALUES(?,unixepoch()+500,10,0)", OWNER);
+        var limit = editPassCard(export, result);
+        assertThat(cardActions(limit)).contains("ai:pass");
+        var balance = editPassCard("ai:pass", limit);
+        jdbc.update("DELETE FROM recap_free WHERE owner=?", OWNER);
+        assertThat(cardActions(editPassCard("ai:backrecap", balance))).anyMatch(a -> a.startsWith("ai:summary:"));
+    }
+
+    @Test
+    void paidProfileOnlyPromisesRenewalWhileRecurring() {
+        serviceAccess();
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        var stars = mock(BotStars.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "stars", stars);
+        when(passes.active(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("paid", 2000000000, 9, 1024)));
+        when(stars.subscriptionState(OWNER)).thenReturn(
+                new RecapSubscriptions.State("plan", "receipt", 1900000000, false, null, false, 1, 0),
+                new RecapSubscriptions.State("plan", "receipt", 1900000000, true, null, false, 1, 0));
+        callback(OWNER, "ai:pass");
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith(
+                "Balance: 9 tokens\nNext subscription renewal: 17.03.2030"), any());
+        callback(OWNER, "ai:pass");
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith(
+                "Balance: 9 tokens\nAccess until: 18.05.2033"), any());
+    }
+
+    @Test
+    void russianBalanceUsesTokenFormsAndOnlyShowsKnownDates() {
+        serviceAccess();
+        var users = (BotUserUpserter) org.springframework.test.util.ReflectionTestUtils.getField(flow, "users");
+        when(users.getLanguage(OWNER)).thenReturn(Optional.of("ru"));
+        callback(OWNER, "ai:pass");
+        verify(messenger).sendSensitive(eq(OWNER), eq("Баланс: 10 токенов"), any());
+        jdbc.update("INSERT INTO recap_free VALUES(?,2000000000,30,1)", OWNER);
+        for (String amount : List.of("1 токен", "2 токена", "11 токенов", "21 токен", "25 токенов")) {
+            jdbc.update("UPDATE recap_free SET remaining=?", Integer.parseInt(amount.split(" ")[0]));
+            callback(OWNER, "ai:pass");
+            verify(messenger).sendSensitive(eq(OWNER), eq("Баланс: " + amount
+                    + "\nСледующее обновление баланса: 18.05.2033 06:33 MSK"), any());
+        }
+    }
+
+    @Test
+    void freshProfileOnlyShowsTheBalance() {
+        serviceAccess();
+        callback(OWNER, "ai:pass");
+        verify(messenger).sendSensitive(eq(OWNER), eq("Balance: 10 tokens"), any());
+        assertThat(currentActions()).doesNotContain("billing:terms", "billing:support");
+        callback(OWNER, "ai:keys");
+        assertThat(currentActions()).containsExactly("ai:add", ExportBot.CB_SETTINGS_OPEN);
+    }
+
+    @Test
     void normalRecapOnlyOffersModesAndNavigation() {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         callback(OWNER, "ai:export:" + register(EXPORT));
         assertThat(lastMarkup().getKeyboard().stream().flatMap(List::stream)
                 .map(button -> button.getCallbackData().split(":")[1]))
-                .contains("summary", "custom").doesNotContain("oncemodels", "pickrecap");
+                .containsExactly("summary", "back");
     }
 
     @Test
@@ -1173,7 +1297,7 @@ class BotAiFlowTest {
                 "Decisions\n\nTeam A chose C# and https://example.org/a_b.\n\n`a ** b`", null);
         var instruction = org.mockito.ArgumentCaptor.forClass(String.class);
         verify(adapter).generateRecap(any(), any(), instruction.capture(), eq(EXPORT));
-        assertThat(instruction.getValue()).contains("English", "plain text", "facts", "natural");
+        assertThat(instruction.getValue()).contains("English", "plain text", "facts", "natural", "main takeaway", "Do not list posts", "900 characters");
     }
 
     @Test
@@ -1299,7 +1423,7 @@ class BotAiFlowTest {
 
         verify(messenger, never()).askSensitiveReply(eq(OWNER), anyString());
         assertThat(lastButton("ai:summary:")).startsWith("ai:summary:");
-        String custom = lastButton("ai:custom:");
+        String custom = legacyCustomAction();
         assertThat(flow.message(message(OWNER, "unrelated text before selecting custom"))).isFalse();
         callback(OWNER, custom);
         verify(messenger).askSensitiveReply(eq(OWNER), anyString());
@@ -1317,7 +1441,7 @@ class BotAiFlowTest {
                 .thenThrow(new AiProviders.Failure(AiProviders.Error.NETWORK)).thenReturn("Recovered");
         callback(OWNER, "ai:export:" + register(EXPORT));
         if (custom) {
-            callback(OWNER, lastButton("ai:custom:"));
+            callback(OWNER, legacyCustomAction());
             assertThat(flow.message(message(OWNER, instruction))).isTrue();
         } else {
             callback(OWNER, lastButton("ai:summary:"));
@@ -1343,7 +1467,7 @@ class BotAiFlowTest {
                 .thenThrow(new AiProviders.Failure(AiProviders.Error.CONTEXT));
         when(adapter.generateRecap(any(), eq(alternate), anyString(), eq(EXPORT))).thenReturn("Alternate result");
         callback(OWNER, "ai:export:" + register(EXPORT));
-        callback(OWNER, lastButton("ai:custom:"));
+        callback(OWNER, legacyCustomAction());
         assertThat(flow.message(message(OWNER, "Same fixture question"))).isTrue();
         verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
                 org.mockito.ArgumentMatchers.startsWith("This export does not fit"), any(InlineKeyboardMarkup.class));
@@ -1435,7 +1559,7 @@ class BotAiFlowTest {
                 .thenReturn("Recap after timeout");
         try {
             callback(OWNER, "ai:export:" + register(EXPORT));
-            callback(OWNER, lastButton("ai:custom:"));
+            callback(OWNER, legacyCustomAction());
             assertThat(flow.message(message(OWNER, "Fixture question"))).isTrue();
             assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
             var deadlines = (java.util.concurrent.ScheduledThreadPoolExecutor)
@@ -1615,7 +1739,7 @@ class BotAiFlowTest {
         when(adapter.generateRecap(any(), eq(MODEL), eq("Fixture question"), eq(EXPORT)))
                 .thenThrow(new AiProviders.Failure(AiProviders.Error.CONTEXT));
         callback(OWNER, "ai:export:" + id);
-        callback(OWNER, lastButton("ai:custom:"));
+        callback(OWNER, legacyCustomAction());
         assertThat(flow.message(message(OWNER, "Fixture question"))).isTrue();
         verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
                 org.mockito.ArgumentMatchers.startsWith("This export does not fit"), any(InlineKeyboardMarkup.class));
@@ -1680,7 +1804,7 @@ class BotAiFlowTest {
                 .thenThrow(new AiProviders.Failure(AiProviders.Error.CONTEXT));
 
         callback(OWNER, "ai:export:" + id);
-        callback(OWNER, lastButton("ai:custom:"));
+        callback(OWNER, legacyCustomAction());
         assertThat(flow.message(message(OWNER, "Fixture question"))).isTrue();
         verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
                 org.mockito.ArgumentMatchers.startsWith("This export does not fit"), any(InlineKeyboardMarkup.class));
@@ -1795,7 +1919,7 @@ class BotAiFlowTest {
                 .thenThrow(new AiProviders.Failure(AiProviders.Error.CONTEXT));
 
         callback(OWNER, "ai:export:" + id);
-        callback(OWNER, lastButton("ai:custom:"));
+        callback(OWNER, legacyCustomAction());
         assertThat(flow.message(message(OWNER, "Fixture question"))).isTrue();
 
         verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
@@ -1856,7 +1980,7 @@ class BotAiFlowTest {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         when(messenger.askSensitiveReply(eq(OWNER), anyString())).thenReturn(0, 99);
         callback(OWNER, "ai:export:" + register(EXPORT));
-        String custom = lastButton("ai:custom:");
+        String custom = legacyCustomAction();
         callback(OWNER, custom);
         assertThat(flow.message(message(OWNER, "not a valid reply after delivery failed"))).isFalse();
         callback(OWNER, custom);
@@ -1909,7 +2033,7 @@ class BotAiFlowTest {
         verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
                 org.mockito.ArgumentMatchers.startsWith("Could not complete the provider request"), any(InlineKeyboardMarkup.class));
         assertThat(lastButton("ai:retry:")).startsWith("ai:retry:");
-        callback(OWNER, lastButton("ai:custom:"));
+        callback(OWNER, legacyCustomAction());
         verify(messenger).askSensitiveReply(eq(OWNER), anyString());
     }
 
@@ -2271,9 +2395,7 @@ class BotAiFlowTest {
         selectAndProbe(OWNER);
         verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
                 org.mockito.ArgumentMatchers.startsWith("API key saved"), any(InlineKeyboardMarkup.class));
-        assertThat(lastMarkup().getKeyboard().stream().flatMap(List::stream)
-                .map(button -> button.getCallbackData())).contains("ai:otherkey:" + id);
-        callback(OWNER, "ai:otherkey:" + id);
+        assertThat(currentActions()).anyMatch(a -> a.startsWith("ai:pickprofile:"));
         callback(OWNER, lastButton("ai:pickprofile:"));
         verify(adapter, never()).generateRecap(any(), any(), anyString(), anyString());
         when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn("Answer");
@@ -2298,9 +2420,7 @@ class BotAiFlowTest {
         selectAndProbe(OWNER);
         verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
                 org.mockito.ArgumentMatchers.startsWith("API key saved"), any(InlineKeyboardMarkup.class));
-        assertThat(lastMarkup().getKeyboard().stream().flatMap(List::stream)
-                .map(button -> button.getCallbackData())).contains("ai:another:" + id);
-        callback(OWNER, "ai:another:" + id);
+        assertThat(currentActions()).anyMatch(a -> a.startsWith("ai:pickprofile:"));
         callback(OWNER, lastButton("ai:pickprofile:"));
         verify(messenger).askSensitiveReply(eq(OWNER),
                 org.mockito.ArgumentMatchers.contains("analysis instruction"));
@@ -2341,7 +2461,7 @@ class BotAiFlowTest {
         String old = replaceAction(OWNER, "openai");
         vault.saveProfile(OWNER, "openai", bytes(REPLACEMENT), MODEL);
         callback(OWNER, "ai:export:" + register(EXPORT));
-        callback(OWNER, lastButton("ai:custom:"));
+        callback(OWNER, legacyCustomAction());
         callback(OWNER, old, 712);
         verify(messenger, org.mockito.Mockito.times(1)).askSensitiveReply(eq(OWNER), anyString());
         when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn("Answer");
@@ -2438,7 +2558,7 @@ class BotAiFlowTest {
             assertThat(finish.await(2, TimeUnit.SECONDS)).isTrue();
             return "Never deliver this response [L1]";
         });
-        callback(OWNER, lastButton("ai:custom:"));
+        callback(OWNER, legacyCustomAction());
         flow.message(message(OWNER, "What happened?"));
         assertThat(started.await(2, TimeUnit.SECONDS)).isTrue();
         assertThat(cancelFlow(flow, OWNER)).isTrue();
@@ -2608,7 +2728,7 @@ class BotAiFlowTest {
             bot.consume(List.of(pollingCallback(OWNER, "new export", "ai:export:" + export)));
             org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(3))
                     .until(() -> !lastButton("ai:summary:").equals(confirmation));
-            bot.consume(List.of(pollingCallback(OWNER, "custom", lastButton("ai:custom:")),
+            bot.consume(List.of(pollingCallback(OWNER, "custom", legacyCustomAction()),
                     pollingMessage(OWNER, "Focus on the new question")));
             verify(adapter, timeout(3000)).generateRecap(any(), any(), eq("Focus on the new question"), anyString());
         } finally {
@@ -2640,7 +2760,7 @@ class BotAiFlowTest {
                     pollingCallback(OWNER, "open again", "ai:export:" + export)));
             org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(3))
                     .until(() -> !lastButton("ai:summary:").equals(oldConfirm));
-            bot.consume(List.of(pollingCallback(OWNER, "custom", lastButton("ai:custom:")),
+            bot.consume(List.of(pollingCallback(OWNER, "custom", legacyCustomAction()),
                     pollingMessage(OWNER, "Fresh question")));
             verify(adapter, timeout(2000)).generateRecap(any(), any(), eq("Fresh question"), anyString());
             verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
@@ -2855,7 +2975,7 @@ class BotAiFlowTest {
         when(document.getFileId()).thenReturn("fixture-document");
         assertThat(flow.callback(query, msg)).isTrue();
         verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
-                org.mockito.ArgumentMatchers.contains("Choose a mode"), any());
+                org.mockito.ArgumentMatchers.contains("Briefly"), any());
         assertThat(vault.export(OWNER, id)).isEqualTo(bytes(EXPORT));
         callback(OWNER, action);
         verify(messenger).readExportDocument("fixture-document", bytes(EXPORT).length);
@@ -2891,9 +3011,9 @@ class BotAiFlowTest {
             release.countDown();
         }
         verify(messenger, timeout(5000)).sendSensitive(eq(OWNER),
-                org.mockito.ArgumentMatchers.contains("Choose a mode"), any(InlineKeyboardMarkup.class));
+                org.mockito.ArgumentMatchers.contains("Briefly"), any(InlineKeyboardMarkup.class));
         verify(messenger, timeout(5000)).sendSensitive(eq(OTHER),
-                org.mockito.ArgumentMatchers.contains("Choose a mode"), any(InlineKeyboardMarkup.class));
+                org.mockito.ArgumentMatchers.contains("Briefly"), any(InlineKeyboardMarkup.class));
     }
 
     @Test
@@ -2935,7 +3055,7 @@ class BotAiFlowTest {
             released.release(2);
         }
         verify(messenger, timeout(5000)).sendSensitive(eq(OTHER),
-                org.mockito.ArgumentMatchers.contains("Choose a mode"), any(InlineKeyboardMarkup.class));
+                org.mockito.ArgumentMatchers.contains("Briefly"), any(InlineKeyboardMarkup.class));
         org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(5))
                 .until(() -> java.util.Arrays.equals(originalContent, new byte[originalContent.length]));
         assertThat(flow.isInteractive(OWNER)).isFalse();
@@ -2953,7 +3073,7 @@ class BotAiFlowTest {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn("Answer");
         callback(OWNER, "ai:export:" + register(EXPORT));
-        callback(OWNER, lastButton("ai:custom:"));
+        callback(OWNER, legacyCustomAction());
         assertThat(flow.message(message(OWNER, config))).isTrue();
         awaitAnalysisWorkers();
         verify(adapter, never()).generateRecap(any(), any(), anyString(), anyString());
@@ -2972,7 +3092,7 @@ class BotAiFlowTest {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         callback(OWNER, "ai:export:" + register(EXPORT));
 
-        callback(OWNER, lastButton("ai:custom:"));
+        callback(OWNER, legacyCustomAction());
         assertThat(flow.message(message(OWNER, key))).isTrue();
         verify(messenger).deleteSensitiveMessage(OWNER, 10);
         assertThatThrownBy(() -> lastButton("ai:send:")).isInstanceOf(java.util.NoSuchElementException.class);
@@ -3028,7 +3148,7 @@ class BotAiFlowTest {
             beginSetup(OWNER);
             release.countDown();
             verify(messenger, org.mockito.Mockito.after(300).never()).sendSensitive(eq(OWNER),
-                    org.mockito.ArgumentMatchers.contains("Choose a mode"), any());
+                    org.mockito.ArgumentMatchers.contains("Briefly"), any());
             assertThat(flow.message(message(OWNER, FAKE))).isTrue();
             awaitModels();
             selectAndProbe(OWNER);
@@ -3074,7 +3194,7 @@ class BotAiFlowTest {
         callback(OWNER, lastButton("ai:export:"));
         when(adapter.generateRecap(any(), eq(MODEL), eq("Extract the key decisions."), eq(EXPORT)))
                 .thenReturn("Decision");
-        callback(OWNER, lastButton("ai:custom:"));
+        callback(OWNER, legacyCustomAction());
         assertThat(flow.message(message(OWNER, "Extract the key decisions."))).isTrue();
         verify(messenger, timeout(2000)).sendSensitive(OWNER, "Decision", null);
     }
@@ -3232,7 +3352,7 @@ class BotAiFlowTest {
         callback(OWNER, "ai:export:" + export);
         callback(OWNER, oldSummary);
         assertThat(flow.message(message(OWNER, FAKE))).isTrue();
-        callback(OWNER, lastButton("ai:custom:"));
+        callback(OWNER, legacyCustomAction());
         assertThat(flow.message(message(OWNER, " "))).isTrue();
         assertThat(flow.message(message(OWNER, "x".repeat(2001)))).isTrue();
         assertThat(flow.message(message(OWNER, "/unknown"))).isFalse();
@@ -3485,7 +3605,7 @@ class BotAiFlowTest {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         callback(OWNER, "ai:export:" + register(EXPORT));
         when(adapter.generateRecap(any(), any(), anyString(), anyString())).thenReturn("Answer");
-        callback(OWNER, lastButton("ai:custom:"));
+        callback(OWNER, legacyCustomAction());
         assertThat(flow.message(message(OWNER, "Compare this with https://t.me/fixture please"))).isTrue();
         verify(adapter, timeout(2000)).generateRecap(any(), any(), eq("Compare this with https://t.me/fixture please"), eq(EXPORT));
     }
@@ -3541,7 +3661,7 @@ class BotAiFlowTest {
         var keyboard = keys.settingsKeyboard(com.tcleaner.core.BotLanguage.EN, false);
         assertThat(keyboard.getKeyboard().stream().flatMap(List::stream)
                 .map(button -> button.getCallbackData()).filter(BotAiFlow::isAiCallback).count())
-                .isEqualTo(expected ? 2 : 0);
+                .isEqualTo(expected ? 1 : 0);
         var endpoint = new AiExportController(configured, i18n, users);
         when(users.getLanguage(OWNER)).thenReturn(Optional.of("en"));
         if (expected) {
@@ -3716,7 +3836,7 @@ class BotAiFlowTest {
     void attachmentReplyDoesNotSubmitAndStartClearsTheRecapPrompt() {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         callback(OWNER, "ai:export:" + register(EXPORT));
-        callback(OWNER, lastButton("ai:custom:"));
+        callback(OWNER, legacyCustomAction());
         assertThat(flow.message(message(OWNER, null))).isTrue();
         verify(messenger).sendSensitive(eq(OWNER),
                 org.mockito.ArgumentMatchers.startsWith("Send a request"), isNull());
@@ -3930,6 +4050,11 @@ class BotAiFlowTest {
                 .filter(java.util.Objects::nonNull).reduce((a, b) -> b).orElseThrow();
     }
 
+    // Already delivered Telegram keyboards remain clickable after the upgrade.
+    private String legacyCustomAction() {
+        return lastButton("ai:summary:").replace("ai:summary:", "ai:custom:");
+    }
+
     private String lastButton(String prefix) {
         return org.mockito.Mockito.mockingDetails(messenger).getInvocations().stream()
                 .filter(call -> call.getMethod().getName().equals("sendSensitive"))
@@ -3970,7 +4095,7 @@ class BotAiFlowTest {
 
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         callback(OWNER, "ai:export:" + register(EXPORT));
-        callback(OWNER, lastButton("ai:custom:"));
+        callback(OWNER, legacyCustomAction());
         var unrelatedInstruction = message(OWNER, "ordinary message");
         when(unrelatedInstruction.getReplyToMessage()).thenReturn(null);
         assertThat(flow.message(unrelatedInstruction)).isFalse();
@@ -4593,9 +4718,10 @@ class BotAiFlowTest {
         jdbc.update("INSERT INTO recap_free VALUES(?,unixepoch()+500,10,0)", OWNER);
         callback(OWNER, "ai:pass");
         verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.argThat(
-                text -> text.contains("coming soon") && text.contains("MSK")), any());
+                text -> text.startsWith("Balance: 0 tokens\nNext balance reset: ") && text.endsWith("MSK")), any());
         assertThat(currentActions()).doesNotContain("ai:plans");
         callback(OWNER, "ai:export:" + register(EXPORT));
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("coming soon"), any());
         assertThat(currentActions()).doesNotContain("ai:plans");
         assertThat(jdbc.queryForObject("SELECT count(*) FROM recap_jobs", Integer.class)).isZero();
     }
@@ -4803,7 +4929,7 @@ class BotAiFlowTest {
         when(adapter.generateRecap(any(), eq(MODEL), eq("Fixture question"), eq(EXPORT)))
                 .thenThrow(new AiProviders.Failure(AiProviders.Error.CONTEXT));
         callback(OWNER, "ai:export:" + id);
-        callback(OWNER, lastButton("ai:custom:"));
+        callback(OWNER, legacyCustomAction());
         assertThat(flow.message(message(OWNER, "Fixture question"))).isTrue();
         awaitAnalysisWorkers();
         String smaller = lastButton("ai:smaller:");

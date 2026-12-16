@@ -1651,7 +1651,7 @@ class ExportBotTest {
         @org.junit.jupiter.params.provider.EnumSource(BotLanguage.class)
         void helpUsesARealPublicChannelWithoutAnInventedTopic(BotLanguage language) {
             String help = i18n.msg(language, "bot.start.help");
-            assertThat(help).contains("TXT", "@telegram", "https://t.me/telegram", "30");
+            assertThat(help).contains("TXT", "@telegram", "https://t.me/telegram").doesNotContain("30");
             assertThat(i18n.msg(language, "bot.prompt.target")).contains("@telegram", "https://t.me/telegram");
             assertThat(i18n.msg(language, "bot.error.private_chat_forbidden")).contains("t.me/c/", "@telegram");
             assertThat(i18n.msg(language, "bot.error.invalid_format")).contains("@telegram");
@@ -1886,7 +1886,7 @@ class ExportBotTest {
             click.accept("⭐ Подписки");
             assertThat(title.get()).isEqualTo("Платные подписки скоро появятся.");
             click.accept("👤 Поддержка");
-            assertThat(title.get()).contains("Напишите");
+            assertThat(title.get()).isEqualTo("Пришлите в чат ваше сообщение (до 2000 символов).");
             click.accept("◀️ Назад");
             assertThat(title.get()).isEqualTo("Платные подписки скоро появятся.");
             click.accept("◀️ Назад");

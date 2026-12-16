@@ -68,7 +68,7 @@ class RecapRemindersTest {
                 VALUES('p',42,'start',100,100,1,'old',1)
                 """);
         worker(0).sendNext();
-        verify(messenger).trySendWithKeyboardOutcome(eq(42L), contains("40 баллов"), any());
+        verify(messenger).trySendWithKeyboardOutcome(eq(42L), contains("40 токенов"), any());
     }
 
     @Test
