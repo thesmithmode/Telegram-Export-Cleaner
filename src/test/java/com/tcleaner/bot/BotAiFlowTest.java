@@ -1196,6 +1196,49 @@ class BotAiFlowTest {
     }
 
     @Test
+    void consumedRecapBackCannotReplayTheCard() {
+        serviceAccess();
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        var stars = new BotStars(null, passes, new BotI18n(new BotI18nConfig().botMessageSource()),
+                mock(BotUserUpserter.class), messenger, null, mock(RecapSubscriptions.class));
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "stars", stars);
+        var export = InlineKeyboardButton.builder().text("Export").callbackData("ai:export:" + register(EXPORT)).build();
+        var result = InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(export)).build();
+        var profile = editPassCard("ai:pass", result);
+        String back = latestBack(10);
+        assertThat(editPassCard(back, profile)).isEqualTo(result);
+        callback(OWNER, back, 10);
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("expired"), isNull());
+        verify(messenger).tryEditMessageWithOutcome(OWNER, 10, "Recap", result);
+    }
+
+    @Test
+    void paidProfileKeepsManagementWhenSalesCloseWithoutAssumingRenewal() {
+        serviceAccess();
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        when(passes.active(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("paid", 2000000000, 1, 1024)));
+        when(passes.recurringSalesOpen()).thenReturn(false);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "stars", mock(BotStars.class));
+        callback(OWNER, "ai:pass");
+        verify(messenger).sendSensitive(eq(OWNER), eq("Balance: 1 token\nAccess until: 18.05.2033 06:33 MSK"), any());
+        assertThat(currentActions()).contains("ai:sub:manage", "ai:keys").doesNotContain("ai:plans");
+    }
+
+    @Test
+    void previousDefaultModelButtonCannotDeselectPrivateKeyWhenServiceIsDisabled() {
+        serviceAccess();
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var selected = vault.activeProfile(OWNER).orElseThrow();
+        callback(OWNER, "ai:keys");
+        String useDefault = lastButton("ai:usebot:");
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        when(passes.recurringEnabled()).thenReturn(false);
+        callback(OWNER, useDefault);
+        assertThat(vault.activeProfile(OWNER)).contains(selected);
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("expired"), isNull());
+    }
+
+    @Test
     void paidProfileOnlyPromisesRenewalWhileRecurring() {
         serviceAccess();
         var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
@@ -4707,6 +4750,53 @@ class BotAiFlowTest {
         jdbc.update("DELETE FROM ai_recap_recovery");
         flow.pumpRecaps();
         assertThat(quota.queued(OWNER)).isFalse();
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(10);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    void freeLimitRespectsSalesAndNeverInventsAResetDate(boolean freeEnabled, boolean salesOpen) {
+        var quota = serviceAccess();
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        when(passes.recurringSalesOpen()).thenReturn(salesOpen);
+        jdbc.update("UPDATE recap_plans SET enabled=? WHERE id='free'", freeEnabled);
+        jdbc.update("INSERT INTO recap_free VALUES(?,0,10,0)", OWNER);
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        String text = "Free summaries are temporarily unavailable."
+                + (salesOpen ? "" : "\nPaid subscriptions are coming soon.");
+        verify(messenger).sendSensitive(eq(OWNER), eq(text), any());
+        assertThat(currentActions()).contains(salesOpen ? "ai:plans" : "ai:pass")
+                .doesNotContain(salesOpen ? "ai:pass" : "ai:plans");
+        assertThat(quota.queued(OWNER)).isFalse();
+    }
+
+    @Test
+    void exhaustedFreeBalanceOffersOpenPlansAndRechecksBalanceOnBackFromKeys() {
+        serviceAccess();
+        jdbc.update("INSERT INTO recap_free VALUES(?,2000000000,10,0)", OWNER);
+        callback(OWNER, "ai:export:" + register(EXPORT), 10);
+        verify(messenger).tryEditMessageWithOutcome(eq(OWNER), eq(10),
+                eq("You’re out of free tokens. Your balance resets 18.05.2033 06:33 MSK."), any());
+        assertThat(lastEditedButton(10, "ai:plans")).isEqualTo("ai:plans");
+        callback(OWNER, lastEditedButton(10, "ai:pickrecap:"), 10);
+        String back = latestBack(10);
+        assertThat(back).startsWith("ai:profileback:");
+        jdbc.update("UPDATE recap_free SET remaining=1 WHERE owner=?", OWNER);
+        callback(OWNER, back, 10);
+        assertThat(lastEditedButton(10, "ai:summary:")).isNotBlank();
+    }
+
+    @Test
+    void secondExportCannotReplaceAQueuedSummaryOrSpendItsBalance() {
+        var quota = serviceAccess();
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:summary:"));
+        var first = quota.pending();
+        assertThat(first).hasSize(1);
+        callback(OWNER, "ai:export:" + register("Another export"));
+        callback(OWNER, lastButton("ai:summary:"));
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("queue is busy"), isNull());
+        assertThat(quota.pending()).isEqualTo(first);
         assertThat(quota.free(OWNER).remaining()).isEqualTo(10);
     }
 
