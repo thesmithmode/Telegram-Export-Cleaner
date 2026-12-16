@@ -12,7 +12,7 @@
      th:attr="data-bot-user-id=${botUserId}">
     <h1 th:text="#{userDetail.heading}">Пользователь</h1>
     <a sec:authorize="hasRole('ADMIN')" class="btn"
-       th:href="@{/dashboard/stars(owner=${botUserId})}" th:text="#{stars.rights}">Access and points</a>
+       th:href="@{/dashboard/stars(owner=${botUserId})}" th:text="#{stars.rights}">Access and tokens</a>
 
     <div th:replace="~{dashboard/fragments/period-filter :: period-filter}"></div>
     <p class="tec-caption" th:text="#{stats.delivered}"></p>
