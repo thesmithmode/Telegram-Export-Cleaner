@@ -109,6 +109,10 @@ public class UserSession {
         return feedbackReplyId > 0 && Integer.valueOf(feedbackReplyId).equals(messageId);
     }
 
+    synchronized boolean awaitingFeedback() {
+        return feedbackReplyId > 0;
+    }
+
     public synchronized State getState() {
         return state;
     }

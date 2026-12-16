@@ -171,6 +171,41 @@ class ManualExportNavigationTest {
     }
 
     @Test
+    void supportAcceptsNextPlainMessageWithoutReply() {
+        var feedback = mock(FeedbackService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(commands, "feedback", feedback);
+        when(feedback.submit(OWNER, "Please refund my payment")).thenReturn(FeedbackService.Result.SENT);
+        var session = sessions.get(OWNER);
+        session.expectFeedback(312);
+        assertThat(commands.handleFeedbackReply(OWNER, null, "Please refund my payment")).isTrue();
+        assertThat(session.isFeedbackReply(312)).isFalse();
+    }
+
+    @Test
+    void unrelatedReplyDoesNotSubmitSupport() {
+        var session = sessions.get(OWNER);
+        session.expectFeedback(312);
+        assertThat(commands.handleFeedbackReply(OWNER, 999, "unrelated reply")).isFalse();
+        assertThat(session.isFeedbackReply(312)).isTrue();
+    }
+
+    @Test
+    void navigationCancelsSupportWithoutSendingText() {
+        var session = sessions.get(OWNER);
+        session.expectFeedback(312);
+        commands.cancelPendingSupport(OWNER);
+        assertThat(commands.handleFeedbackReply(OWNER, null, "next message")).isFalse();
+        assertThat(session.isFeedbackReply(312)).isFalse();
+    }
+
+    @Test
+    void supportPromptIsScopedToItsOwner() {
+        sessions.get(OWNER).expectFeedback(312);
+        assertThat(commands.handleFeedbackReply(OWNER + 1, null, "another user")).isFalse();
+        assertThat(sessions.get(OWNER).isFeedbackReply(312)).isTrue();
+    }
+
+    @Test
     void cancellationFallbackCannotReplaceAQueueCardRegisteredDuringSend() {
         String task = "export_race";
         var registered = new ExportJobProducer.QueueMessageRef(OWNER, 7);
