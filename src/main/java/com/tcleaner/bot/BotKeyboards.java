@@ -56,7 +56,7 @@ public class BotKeyboards {
         };
         keyboard.getKeyboard().forEach(row -> row.forEach(button -> {
             String action = button.getCallbackData();
-            if (locked && (ExportBot.CB_EXPORT_ALL.equals(action) || ExportBot.CB_FROM_START.equals(action))) {
+            if (locked && (ExportBot.CB_EXPORT_ALL.equals(action) || ExportBot.CB_LAST_30D.equals(action) || ExportBot.CB_FROM_START.equals(action))) {
                 button.setText("🔒 " + button.getText().replaceFirst("^(📦|⏮️?)\\s*", ""));
             }
             button.setCallbackData(session.bind(action));
@@ -158,7 +158,7 @@ public class BotKeyboards {
     InlineKeyboardMarkup premiumKeyboard(BotLanguage lang, UserSession session) {
         return InlineKeyboardMarkup.builder()
                 .keyboardRow(new InlineKeyboardRow(planButton(lang)))
-                .keyboardRow(new InlineKeyboardRow(button(lang, "bot.button.last_30d", session.bind(ExportBot.CB_LAST_30D))))
+                .keyboardRow(new InlineKeyboardRow(button(lang, "bot.button.last_7d", session.bind(ExportBot.CB_LAST_7D))))
                 .keyboardRow(new InlineKeyboardRow(
                         button(lang, "bot.button.back", session.bind(ExportBot.CB_BACK_TO_DATE_CHOICE)),
                         button(lang, "bot.button.main_menu", session.bind(ExportBot.CB_BACK_TO_MAIN))))

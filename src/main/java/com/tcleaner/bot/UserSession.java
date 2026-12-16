@@ -36,6 +36,10 @@ public class UserSession {
     // A task status is never a draft panel: the notifier still owns that message.
     private int panelId;
 
+    synchronized void detachPanel() {
+        panelId = 0;
+    }
+
     synchronized int panelId() {
         return panelId;
     }

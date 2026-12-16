@@ -137,3 +137,8 @@ WHERE NOT EXISTS (SELECT 1 FROM recap_refunds r WHERE r.charge=p.charge)
   AND NOT EXISTS (SELECT 1 FROM recap_adjustments a WHERE a.charge=p.charge);
 --rollback DROP VIEW recap_refundable;
 --rollback DROP TABLE recap_refund_approvals;
+
+--changeset app:temporary-premium
+-- Existing token-only grants keep their original scope.
+ALTER TABLE recap_grants ADD COLUMN full_history INTEGER NOT NULL DEFAULT 0 CHECK(full_history IN (0,1));
+--rollback ALTER TABLE recap_grants DROP COLUMN full_history;
