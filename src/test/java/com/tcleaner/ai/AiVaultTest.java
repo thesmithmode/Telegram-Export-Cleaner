@@ -529,4 +529,51 @@ class AiVaultTest {
         if (failure.get() != null) throw new AssertionError("request body failed", failure.get());
         return bytes.toByteArray();
     }
+
+    @Test
+    void siblingKeysKeepNamesAndDefaultAcrossReplacementAndRotation() {
+        var model = new AiProviders.Model("fixture", 1024, null, null);
+        assertThat(vault.saveConnection(42, "openai", null, FIXTURE, model)).isTrue();
+        assertThat(vault.saveConnection(42, "openai", null, new byte[]{2}, model)).isTrue();
+        var first = vault.connections(42).getFirst();
+        var second = vault.connections(42).getLast();
+        assertThat(vault.rename(43, second.credential().revision(), "work")).isFalse();
+        assertThat(vault.rename(42, second.credential().revision(), "work")).isTrue();
+        assertThat(vault.updateProfile(42, "openai", second.credential().revision(), new byte[]{3}, model)).isTrue();
+        assertThat(vault.activeProfile(42).orElseThrow().credential()).isEqualTo(first.credential());
+        assertThat(vault.namedProfile(43, second.id())).isEmpty();
+        var selected = vault.namedProfile(42, second.id()).orElseThrow();
+        assertThat(vault.openKey(42, selected.credential())).containsExactly(3);
+        assertThat(vault.connections(42).getLast().label()).isEqualTo("work");
+        assertThat(new AiVault(db, key(), master).rewrapStoredData().credentialsRewrapped()).isEqualTo(2);
+    }
+
+    @Test
+    void invalidNamesAndDuplicateSecretsDoNotModifyConnections() {
+        var model = new AiProviders.Model("fixture", 1024, null, null);
+        assertThat(vault.saveConnection(42, "openai", null, FIXTURE, model)).isTrue();
+        var key = vault.connections(42).getFirst();
+        assertThat(vault.saveConnection(42, "openai", null, FIXTURE, model)).isFalse();
+        for (String invalid : java.util.Arrays.asList(null, " ", "z".repeat(33),
+                "sk-proj-" + "x".repeat(55), "two\nlines", "hidden\u200bcharacter")) {
+            assertThat(vault.rename(42, key.credential().revision(), invalid)).isFalse();
+        }
+        assertThat(vault.connections(42)).containsExactly(key);
+        assertThat(vault.rename(42, key.credential().revision(), " Personal ")).isTrue();
+        assertThat(vault.connections(42).getFirst().label()).isEqualTo("Personal");
+    }
+
+    @Test
+    void fullConnectionListStillAllowsRotationOfAnExistingKey() {
+        var model = new AiProviders.Model("fixture", 1024, null, null);
+        for (byte i = 1; i <= 19; i++) {
+            assertThat(vault.saveConnection(42, "openai", null, new byte[]{i}, model)).isTrue();
+        }
+        assertThat(vault.saveConnection(42, "openai", null, new byte[]{20}, model)).isFalse();
+        var key = vault.connections(42).getFirst();
+        assertThat(vault.saveConnection(42, "openai", key.credential().revision(), new byte[]{20}, model)).isTrue();
+        assertThat(vault.saveConnection(42, "openai", key.credential().revision(), new byte[]{21}, model)).isFalse();
+        assertThat(vault.connections(42)).hasSize(19);
+        assertThat(vault.openKey(42, vault.namedProfile(42, key.id()).orElseThrow().credential())).containsExactly(20);
+    }
 }

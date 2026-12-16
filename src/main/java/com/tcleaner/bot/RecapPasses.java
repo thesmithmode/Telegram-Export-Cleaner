@@ -86,14 +86,20 @@ class RecapPasses {
     Optional<Pass> active(long user) {
         if (!enabled() && !recurringEnabled()) return Optional.empty();
         var paid = activeOrder(user, !recurringEnabled());
-        if (paid.isPresent()) return paid;
-        if (!recurringEnabled()) return Optional.empty();
-        return db.query("""
+        if (!recurringEnabled() || paid.filter(p -> p.buckets().isEmpty()).isPresent()) return paid;
+        var gifts = db.query("""
                 SELECT 'grant:'||id, expires, remaining, 1048575 FROM recap_grants
                 WHERE owner=? AND revoked=0 AND expires>unixepoch()
-                ORDER BY expires,id LIMIT 1
-                """, (rs, i) -> new Pass(rs.getString(1), rs.getLong(2), rs.getInt(3), rs.getInt(4)), user)
-                .stream().findFirst();
+                ORDER BY expires,id
+                """, (rs, i) -> new Pass(rs.getString(1), rs.getLong(2), rs.getInt(3), rs.getInt(4)), user);
+        if (gifts.isEmpty()) return paid;
+        // Keep the paid identifier for renewals. A gift has no invoice or charge.
+        var primary = paid.orElse(gifts.getLast());
+        var buckets = new java.util.ArrayList<>(primary.buckets());
+        gifts.forEach(g -> buckets.add(new Bucket(g.expires(), g.remaining())));
+        buckets.sort(java.util.Comparator.comparingLong(Bucket::expires));
+        return Optional.of(new Pass(primary.id(), primary.expires(), buckets.stream().mapToInt(Bucket::remaining).sum(),
+                primary.maxBytes(), List.copyOf(buckets)));
     }
 
     Optional<Pass> activeLegacy(long user) {

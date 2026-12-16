@@ -1129,7 +1129,7 @@ class BotAiFlowTest {
         assertThat(flow.message(unrelated)).isFalse();
         assertThat(flow.message(message(OWNER, "Only decisions"))).isTrue();
         verify(messenger, never()).deleteSensitiveMessage(OWNER, 99);
-        assertThat(lastEditedButton(99, "ai:charge:")).isNotBlank();
+        assertThat(lastButton("ai:charge:")).isNotBlank();
         assertThat(flow.message(message(OWNER, "duplicate"))).isFalse();
     }
 
@@ -3192,7 +3192,7 @@ class BotAiFlowTest {
             release.countDown();
             verify(messenger, org.mockito.Mockito.after(300).never()).sendSensitive(eq(OWNER),
                     org.mockito.ArgumentMatchers.contains("Briefly"), any());
-            assertThat(flow.message(message(OWNER, FAKE))).isTrue();
+            assertThat(flow.message(message(OWNER, REPLACEMENT))).isTrue();
             awaitModels();
             selectAndProbe(OWNER);
             verifySaved(OWNER);
@@ -3739,8 +3739,13 @@ class BotAiFlowTest {
     }
 
     private void awaitAnalysisWorkers() throws InterruptedException {
+        awaitWorkers("requests");
+        awaitWorkers("managedRequests");
+    }
+
+    private void awaitWorkers(String pool) throws InterruptedException {
         var requests = (java.util.concurrent.ThreadPoolExecutor)
-                org.springframework.test.util.ReflectionTestUtils.getField(flow, "requests");
+                org.springframework.test.util.ReflectionTestUtils.getField(flow, pool);
         var idle = new CountDownLatch(2);
         var release = new CountDownLatch(1);
         Runnable barrier = () -> {
@@ -3752,8 +3757,9 @@ class BotAiFlowTest {
             }
         };
         try {
-            requests.execute(barrier);
-            requests.execute(barrier);
+            requests.prestartAllCoreThreads();
+            assertThat(requests.getQueue().offer(barrier, 5, TimeUnit.SECONDS)).isTrue();
+            assertThat(requests.getQueue().offer(barrier, 5, TimeUnit.SECONDS)).isTrue();
             assertThat(idle.await(5, TimeUnit.SECONDS)).isTrue();
         } finally {
             release.countDown();
@@ -5110,5 +5116,210 @@ class BotAiFlowTest {
         verify(pacing).failed(anyLong(), eq(AiProviders.Error.TIMEOUT));
         assertThat(quota.pending()).isEmpty();
         assertThat(quota.free(OWNER).remaining()).isEqualTo(10);
+    }
+
+    @Test
+    void queuedOwnersBehindEightBusyConversationsStillRunAndPayOnce() throws Exception {
+        var quota = serviceAccess();
+        var locks = new java.util.ArrayList<java.util.concurrent.locks.ReentrantLock>();
+        for (long owner = 100; owner < 116; owner++) {
+            var id = vault.register(owner, bytes(EXPORT));
+            quota.enqueue(owner, quota.free(owner), id, "Summarize", new AiProviders.Model("managed",
+                    RecapQuota.MAX_BYTES, null, null), false, false, 1, 0);
+        }
+        try {
+            for (long owner = 100; owner < 108; owner++) {
+                locks.add(org.springframework.test.util.ReflectionTestUtils.invokeMethod(flow, "lockOwner", owner));
+            }
+            java.util.concurrent.CompletableFuture.runAsync(flow::pumpRecaps).get(5, TimeUnit.SECONDS);
+            awaitWorkers("managedRequests");
+            assertThat(quota.free(108).remaining()).isEqualTo(9);
+            assertThat(quota.free(100).remaining()).isEqualTo(10);
+        } finally {
+            for (int i = 0; i < locks.size(); i++) {
+                org.springframework.test.util.ReflectionTestUtils.invokeMethod(flow, "unlockOwner", 100L + i, locks.get(i));
+            }
+        }
+        for (int cycle = 0; cycle < 20 && !quota.pending().isEmpty(); cycle++) {
+            flow.pumpRecaps();
+            awaitWorkers("managedRequests");
+        }
+        assertThat(quota.pending()).isEmpty();
+        for (long owner = 100; owner < 116; owner++) {
+            assertThat(quota.free(owner).remaining()).as("owner %d", owner).isEqualTo(9);
+        }
+    }
+
+    @Test
+    void automaticRecapBindsOnceAndDoesNotWaitForPersonalRequests() throws Exception {
+        var quota = serviceAccess();
+        jdbc.execute("CREATE TABLE chat_subscriptions(id INTEGER PRIMARY KEY,bot_user_id INTEGER,status TEXT)");
+        jdbc.update("INSERT INTO chat_subscriptions VALUES (7,42,'ACTIVE')");
+        var service = mock(com.tcleaner.dashboard.service.subscription.SubscriptionService.class);
+        var run = java.time.Instant.parse("2026-03-01T04:30:00Z");
+        var row = com.tcleaner.dashboard.domain.ChatSubscription.builder().id(7L).botUserId(OWNER)
+                .status(com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE).lastRunAt(run).build();
+        when(service.findOwned(OWNER, 7L)).thenReturn(Optional.of(row));
+        var producer = new ExportJobProducer(null, null, "queue", null, null, null);
+        var schedules = new ScheduledRecaps(jdbc, vault, service, producer);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "schedules", schedules);
+        schedules.save(OWNER, 7, null, null, "Only decisions");
+        jdbc.update("UPDATE ai_schedules SET enabled_at=?", run.getEpochSecond() - 1);
+        String task = producer.subscriptionTaskId(OWNER, 7, "2026-03-01T04:30:00");
+        assertThat(schedules.claim(OTHER, 7, task)).isEmpty();
+        assertThat(schedules.claim(OWNER, 7, "unrelated")).isEmpty();
+        var offer = vault.offer(OWNER, 51, bytes(EXPORT).length);
+        when(messenger.readExportDocument(eq("document"), anyInt())).thenReturn(bytes(EXPORT));
+        var executor = (java.util.concurrent.ThreadPoolExecutor)
+                org.springframework.test.util.ReflectionTestUtils.getField(flow, "requests");
+        var busy = new CountDownLatch(2);
+        var release = new CountDownLatch(1);
+        for (int i = 0; i < 2; i++) executor.submit(() -> {
+            busy.countDown();
+            return release.await(10, TimeUnit.SECONDS);
+        });
+        try {
+            assertThat(busy.await(2, TimeUnit.SECONDS)).isTrue();
+            flow.scheduleRecap(OWNER, 7, task, offer, 51, "document");
+            flow.scheduleRecap(OWNER, 7, task, offer, 51, "document");
+            awaitWorkers("scheduledDownloads");
+            verify(messenger).readExportDocument("document", bytes(EXPORT).length);
+            assertThat(quota.pending()).hasSize(1);
+            assertThat(vault.recovery(OWNER, quota.pending().getFirst().id()).orElseThrow().instruction())
+                    .isEqualTo("Only decisions");
+            flow.pumpRecaps();
+            awaitWorkers("managedRequests");
+            assertThat(quota.free(OWNER).remaining()).isEqualTo(9);
+            assertThat(quota.pending()).isEmpty();
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void scheduledPersonalKeyIsPinnedWithoutChangingTheGlobalDefaultOrFallingBack() throws Exception {
+        var quota = serviceAccess();
+        vault.saveConnection(OWNER, "openai", null, bytes(FAKE), MODEL);
+        vault.saveConnection(OWNER, "openai", null, bytes(REPLACEMENT), MODEL);
+        var chosen = vault.connections(OWNER).getLast();
+        var schedules = mock(ScheduledRecaps.class);
+        var settings = new ScheduledRecaps.Settings("rev", chosen.id(), false);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "schedules", schedules);
+        when(schedules.claim(eq(OWNER), eq(7L), anyString())).thenReturn(Optional.of(settings));
+        when(schedules.instruction(eq(OWNER), eq(7L), eq(settings), anyString())).thenAnswer(call -> call.getArgument(3));
+        when(messenger.readExportDocument(eq("document"), anyInt())).thenAnswer(call -> bytes(EXPORT));
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenAnswer(call -> {
+            assertThat((byte[]) call.getArgument(0)).isEqualTo(bytes(REPLACEMENT));
+            assertThat(AiAnalysis.isBrief(call.getArgument(2))).isTrue();
+            return "Scheduled answer";
+        });
+        String offer = vault.offer(OWNER, 61, bytes(EXPORT).length);
+        flow.scheduleRecap(OWNER, 7, "first", offer, 61, "document");
+        awaitWorkers("scheduledDownloads");
+        awaitAnalysisWorkers();
+        verify(messenger).sendSensitive(OWNER, "Scheduled answer", null);
+        assertThat(vault.activeProfile(OWNER).orElseThrow().credential()).isNotEqualTo(chosen.credential());
+        vault.delete(OWNER, "openai", chosen.credential().revision());
+        flow.scheduleRecap(OWNER, 7, "second", vault.offer(OWNER, 62, bytes(EXPORT).length), 62, "document");
+        awaitWorkers("scheduledDownloads");
+        verify(adapter).generateRecap(any(), any(), anyString(), eq(EXPORT));
+        assertThat(quota.pending()).isEmpty();
+    }
+
+    @Test
+    void renamingWorksOnlyForTheOwnersSavedRevisionAndDoesNotNeedTheSecret() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var key = vault.connections(OWNER).getFirst();
+        String action = "ai:rename:" + key.credential().revision();
+        callback(OTHER, action);
+        verify(messenger, never()).askSensitiveReply(eq(OTHER), anyString());
+
+        callback(OWNER, "ai:keys");
+        assertThat(lastButton("ai:rename:")).isEqualTo(action);
+        when(messenger.askSensitiveReply(eq(OWNER), anyString())).thenReturn(0, 99);
+        callback(OWNER, action);
+        assertThat(flow.message(message(OWNER, "Ignored"))).isFalse();
+        callback(OWNER, action);
+        assertThat(flow.message(message(OWNER, "x".repeat(33)))).isTrue();
+        assertThat(vault.connections(OWNER)).containsExactly(key);
+        assertThat(flow.message(message(OWNER, "Work"))).isTrue();
+        assertThat(vault.connections(OWNER).getFirst().label()).isEqualTo("Work");
+        assertThat(vault.activeProfile(OWNER).orElseThrow().credential()).isEqualTo(key.credential());
+        verify(adapter, never()).listTextModels(any());
+    }
+
+    @Test
+    void scheduledServiceCallsRespectFreePauseBusyOwnerAndRevokedDefault() throws Exception {
+        var quota = serviceAccess();
+        var schedules = mock(ScheduledRecaps.class);
+        var settings = new ScheduledRecaps.Settings("version", null, false);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "schedules", schedules);
+        when(schedules.claim(eq(OWNER), eq(7L), anyString())).thenReturn(Optional.of(settings));
+        when(schedules.instruction(eq(OWNER), eq(7L), eq(settings), anyString())).thenAnswer(call -> call.getArgument(3));
+        when(messenger.readExportDocument(eq("document"), anyInt())).thenAnswer(call -> bytes(EXPORT));
+        var luna = (com.tcleaner.ai.OpenAiRecapService)
+                org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
+
+        jdbc.update("UPDATE recap_plans SET enabled=0 WHERE id='free'");
+        flow.scheduleRecap(OWNER, 7, "paused", vault.offer(OWNER, 71, bytes(EXPORT).length), 71, "document");
+        awaitWorkers("scheduledDownloads");
+        assertThat(quota.pending()).isEmpty();
+        jdbc.update("UPDATE recap_plans SET enabled=1 WHERE id='free'");
+        String export = register(EXPORT);
+        quota.enqueue(OWNER, quota.free(OWNER), export, "Summarize", new AiProviders.Model("managed",
+                RecapQuota.MAX_BYTES, null, null), false, false, 1, 0);
+        flow.scheduleRecap(OWNER, 7, "busy", vault.offer(OWNER, 72, bytes(EXPORT).length), 72, "document");
+        awaitWorkers("scheduledDownloads");
+        assertThat(quota.pending()).hasSize(1);
+        assertThat(quota.cancelPending(OWNER)).isTrue();
+
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        vault.revokeVerification(OWNER, vault.activeProfile(OWNER).orElseThrow().credential());
+        flow.scheduleRecap(OWNER, 7, "revoked", vault.offer(OWNER, 73, bytes(EXPORT).length), 73, "document");
+        awaitWorkers("scheduledDownloads");
+        flow.pumpRecaps();
+        assertThat(quota.pending()).isEmpty();
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(10);
+        verify(luna, never()).generateService(anyString(), anyString(), any());
+        verify(adapter, never()).generateRecap(any(), any(), anyString(), anyString());
+    }
+
+    @Test
+    void scheduledServiceRoutesUseTheBalanceCeilingAndRejectUnavailableService() throws Exception {
+        var quota = serviceAccess();
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        var luna = (com.tcleaner.ai.OpenAiRecapService)
+                org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
+        var schedules = mock(ScheduledRecaps.class);
+        var settings = new ScheduledRecaps.Settings("version", null, false);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "schedules", schedules);
+        when(schedules.claim(eq(OWNER), eq(7L), anyString())).thenReturn(Optional.of(settings));
+        when(schedules.instruction(eq(OWNER), eq(7L), eq(settings), anyString())).thenAnswer(call -> call.getArgument(3));
+        when(messenger.readExportDocument(eq("document"), anyInt())).thenAnswer(call -> bytes(EXPORT));
+        jdbc.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
+                VALUES ('legacy-auto',42,99,20,1048575,unixepoch(),20,'legacy-charge',unixepoch()+500,NULL),
+                       ('paid-auto',42,100,20,1048575,unixepoch(),20,'paid-charge',unixepoch()+1000,'start')
+                """);
+        when(luna.enabled()).thenReturn(false);
+        flow.scheduleRecap(OWNER, 7, "disabled", vault.offer(OWNER, 81, bytes(EXPORT).length), 81, "document");
+        awaitWorkers("scheduledDownloads");
+        assertThat(quota.pending()).isEmpty();
+        when(luna.enabled()).thenReturn(true);
+        when(passes.active(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("legacy-auto", 0, 20, 1)));
+        flow.scheduleRecap(OWNER, 7, "too-large", vault.offer(OWNER, 82, bytes(EXPORT).length), 82, "document");
+        awaitWorkers("scheduledDownloads");
+        assertThat(quota.pending()).isEmpty();
+
+        when(passes.active(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("legacy-auto", 0, 20, 1048575)));
+        flow.scheduleRecap(OWNER, 7, "legacy", vault.offer(OWNER, 83, bytes(EXPORT).length), 83, "document");
+        awaitWorkers("scheduledDownloads");
+        assertThat(quota.pending()).singleElement().extracting(RecapQuota.Entry::ceiling).isEqualTo(1);
+        assertThat(quota.cancelPending(OWNER)).isTrue();
+
+        when(passes.active(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("paid-auto", 0, 20, 1048575)));
+        flow.scheduleRecap(OWNER, 7, "paid", vault.offer(OWNER, 84, bytes(EXPORT).length), 84, "document");
+        awaitWorkers("scheduledDownloads");
+        assertThat(quota.pending()).singleElement().extracting(RecapQuota.Entry::ceiling).isEqualTo(12);
     }
 }

@@ -51,7 +51,7 @@ public class BotAiFlow {
 
     private enum Step {
         KEY, VERIFY, CATALOG_RETRY, PROBE, LOADING, PROVIDER, MODEL, RECAP_CHOICE, INSTRUCTION,
-        RECAP_PROFILE, RECAP_MODEL, EFFORT, SEARCH, REMOVE
+        RECAP_PROFILE, RECAP_MODEL, EFFORT, SEARCH, REMOVE, RENAME
     }
 
     private static final class Flow {
@@ -91,6 +91,7 @@ public class BotAiFlow {
         String expectedRevision;
         int probeRevision;
         String probeAction;
+        boolean scheduled;
         boolean extendedProbe;
         volatile SnapshotDownload download;
         volatile boolean cancelled;
@@ -175,6 +176,9 @@ public class BotAiFlow {
     private final Map<String, SnapshotDownload> snapshotDownloads = new ConcurrentHashMap<>();
     private final ThreadPoolExecutor requests = new ThreadPoolExecutor(2, 2, 0, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(8));
+    // Slow BYOK requests and file downloads must not occupy paid service slots.
+    private final ThreadPoolExecutor managedRequests = new ThreadPoolExecutor(2, 2, 0, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(2));
     private final ThreadPoolExecutor keyChecks = new ThreadPoolExecutor(2, 2, 0, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(8));
     private final ScheduledThreadPoolExecutor deadlines = new ScheduledThreadPoolExecutor(1);
@@ -182,6 +186,9 @@ public class BotAiFlow {
             new ArrayBlockingQueue<>(16));
     private final ThreadPoolExecutor notices = new ThreadPoolExecutor(2, 2, 0, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(16), new ThreadPoolExecutor.DiscardPolicy());
+    @Autowired private ScheduledRecaps schedules;
+    private final ThreadPoolExecutor scheduledDownloads = new ThreadPoolExecutor(2, 2, 0, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(100));
     @Autowired private RecapQuota quota;
     @Autowired private RecapPacing pacing;
     @Autowired private com.tcleaner.ai.OpenAiRecapService luna;
@@ -228,18 +235,26 @@ public class BotAiFlow {
         deadlines.setRemoveOnCancelPolicy(true);
     }
 
-    private OwnerLock lockOwner(long owner) {
-        OwnerLock lock = ownerLocks.compute(owner, (id, current) -> {
+    private OwnerLock acquireReference(long owner) {
+        return ownerLocks.compute(owner, (id, current) -> {
             OwnerLock entry = current == null ? new OwnerLock() : current;
             entry.users++;
             return entry;
         });
+    }
+
+    private OwnerLock lockOwner(long owner) {
+        var lock = acquireReference(owner);
         lock.lock();
         return lock;
     }
 
     private void unlockOwner(long owner, OwnerLock lock) {
         lock.unlock();
+        releaseReference(owner);
+    }
+
+    private void releaseReference(long owner) {
         ownerLocks.computeIfPresent(owner, (id, current) -> --current.users == 0 ? null : current);
     }
 
@@ -366,9 +381,23 @@ public class BotAiFlow {
                 case "smaller" -> smaller(owner, validatedId(args[2]), args.length == 4 ? args[3] : null, admission, screenId);
                 case "export" -> openExport(owner, validatedId(args[2]), screenId);
                 case "offer" -> requestSnapshot(owner, validatedId(args[2]), message);
+                case "rename" -> {
+                    var rename = new Flow(Step.RENAME, now.get());
+                    rename.expectedRevision = validatedId(args[2]);
+                    if (vault.credentials(owner).stream().noneMatch(c -> c.revision().equals(rename.expectedRevision))) {
+                        throw new AiVault.Unavailable();
+                    }
+                    rename.screenId = screenId;
+                    replace(owner, rename);
+                    rename.replyPromptId = messenger.askSensitiveReply(owner, label(owner, "name_prompt"));
+                    if (rename.replyPromptId <= 0) {
+                        clear(owner);
+                        say(owner, "unavailable");
+                    }
+                }
                 case "replace" -> {
                     String revision = validatedId(args[3]);
-                    if (revision.equals(currentRevision(owner, args[2]))) {
+                    if (hasRevision(owner, args[2], revision)) {
                         beginKey(owner, args[2], revision, screenId);
                     } else {
                         say(owner, "expired");
@@ -438,7 +467,9 @@ public class BotAiFlow {
         flow.expectedRevision = revision;
         flow.screenId = screenId;
         replace(owner, flow);
-        String name = AiProviders.supportsRecap(provider) ? providers.get(provider).label() : provider;
+        String providerName = AiProviders.supportsRecap(provider) ? providers.get(provider).label() : provider;
+        String name = vault.connections(owner).stream().filter(c -> c.credential().revision().equals(revision))
+                .map(c -> keyLabel(c, providerName)).findFirst().orElse(providerName);
         screen(owner, screenId, label(owner, "confirm_delete", name), List.of(
                 row(label(owner, "remove"), action(flow, "delete", "")),
                 row(backLabel(owner), "ai:keys")));
@@ -501,7 +532,7 @@ public class BotAiFlow {
                 && flow.screenId > 0 && message.getReplyToMessage() != null
                 && java.util.Objects.equals(message.getReplyToMessage().getMessageId(), flow.screenId);
         if (!direct && (flow == null || !isReply
-                || flow.step != Step.KEY && flow.step != Step.INSTRUCTION && flow.step != Step.SEARCH)) {
+                || flow.step != Step.KEY && flow.step != Step.INSTRUCTION && flow.step != Step.SEARCH && flow.step != Step.RENAME)) {
             if (AiProviders.recognizableKey(text)) {
                 messenger.deleteSensitiveMessage(owner, message.getMessageId());
                 say(owner, "key_outside");
@@ -527,9 +558,18 @@ public class BotAiFlow {
             } else if (AiProviders.recognizableKey(text)) {
                 messenger.deleteSensitiveMessage(owner, message.getMessageId());
                 say(owner, "key_outside");
+            } else if (flow.step == Step.RENAME) {
+                if (vault.rename(owner, flow.expectedRevision, text)) {
+                    clear(owner);
+                    showKeys(owner, 0, null);
+                } else {
+                    say(owner, "name_prompt");
+                }
             } else if (flow.step == Step.SEARCH) {
+                flow.screenId = 0;
                 finishSearch(owner, flow, text);
             } else if (text != null && !text.isBlank() && text.length() <= 2_000) {
+                flow.screenId = 0;
                 flow.question = true;
                 startRecap(owner, flow, text, admission);
             } else {
@@ -563,14 +603,13 @@ public class BotAiFlow {
         screen(owner, screenId, label(owner, "issuer"), rows);
     }
 
-    private String currentRevision(long owner, String provider) {
-        return vault.credentials(owner).stream()
-                .filter(key -> key.provider().equals(provider)).map(AiVault.Credential::revision)
-                .findFirst().orElse(null);
+    private boolean hasRevision(long owner, String provider, String revision) {
+        return vault.credentials(owner).stream().anyMatch(key -> key.provider().equals(provider)
+                && key.revision().equals(revision));
     }
 
     private void beginKey(long owner, Flow flow, String provider) {
-        beginKey(owner, provider, currentRevision(owner, provider), flow.screenId);
+        beginKey(owner, provider, null, flow.screenId);
     }
 
     private void beginKey(long owner, String provider, String expectedRevision, int screenId) {
@@ -601,6 +640,11 @@ public class BotAiFlow {
         }
     }
 
+    static String keyLabel(AiVault.Connection connection, String provider) {
+        String name = connection.label();
+        return provider + " · " + (name.isBlank() ? "#" + connection.id().substring(0, 5) : name);
+    }
+
     private void showKeys(long owner, int screenId, String notice) {
         List<InlineKeyboardRow> rows = new ArrayList<>();
         rows.add(row(label(owner, "add"), "ai:add"));
@@ -609,13 +653,15 @@ public class BotAiFlow {
         if (managed() && active.isPresent()) {
             rows.add(row(label(owner, "service"), "ai:usebot:" + active.get().credential().revision()));
         }
-        for (var key : vault.credentials(owner)) {
+        for (var connection : vault.connections(owner)) {
+            var key = connection.credential();
             var profile = profiles.stream().filter(p -> p.credential().equals(key)).findFirst();
             if (AiProviders.supportsRecap(key.provider())) {
                 String provider = providers.get(key.provider()).label();
                 boolean isDefault = profile.isPresent()
                         && active.filter(p -> p.credential().equals(key)).isPresent();
-                String title = provider + profile.map(p -> " · " + p.displayName()).orElse(" · " + label(owner, "models"));
+                String title = keyLabel(connection, provider + profile.map(p -> " · " + p.displayName())
+                        .orElse(" · " + label(owner, "models")));
                 if (isDefault) {
                     title = "✅ " + title;
                 }
@@ -624,6 +670,7 @@ public class BotAiFlow {
                 if (profile.isPresent() && !isDefault) {
                     controls.add(button(label(owner, "make_default"), "ai:default:" + key.provider() + ":" + key.revision()));
                 }
+                controls.add(button(label(owner, "rename"), "ai:rename:" + key.revision()));
                 controls.add(button(label(owner, "replace"), "ai:replace:" + key.provider() + ":" + key.revision()));
                 controls.add(button(label(owner, "remove"), "ai:remove:" + key.provider() + ":" + key.revision()));
                 rows.add(controls);
@@ -770,7 +817,7 @@ public class BotAiFlow {
     private void saveVerified(long owner, Flow flow, String provider, byte[] key) {
         if (!vault.saveConnection(owner, provider, flow.expectedRevision, key, flow.model)) {
             clear(owner);
-            finishKeyScreen(owner, flow, "expired");
+            finishKeyScreen(owner, flow, flow.expectedRevision == null ? "already_saved" : "expired");
             return;
         }
         clear(owner);
@@ -841,7 +888,7 @@ public class BotAiFlow {
         if (!isCurrent(owner, flow)) {
             return false;
         }
-        if (!java.util.Objects.equals(flow.expectedRevision, currentRevision(owner, flow.provider))) {
+        if (flow.expectedRevision != null && !hasRevision(owner, flow.provider, flow.expectedRevision)) {
             clear(owner);
             finishKeyScreen(owner, flow, "expired");
             return false;
@@ -996,6 +1043,60 @@ public class BotAiFlow {
         } finally {
             unlockOwner(owner, lock);
         }
+    }
+
+    public void scheduleRecap(long owner, long subscription, String task, String id, int message, String fileId) {
+        if (!vault.enabled()) return;
+        var settings = schedules.claim(owner, subscription, task);
+        if (settings.isEmpty()) return;
+        try {
+            scheduledDownloads.execute(() -> {
+                try {
+                    byte[] content = messenger.readExportDocument(fileId, vault.offerSize(owner, id, message));
+                    try {
+                        vault.materialize(owner, id, message, content);
+                    } finally {
+                        Arrays.fill(content, (byte) 0);
+                    }
+                    var lock = lockOwner(owner);
+                    try {
+                        startScheduled(owner, subscription, id, content.length, settings.get());
+                    } finally {
+                        unlockOwner(owner, lock);
+                    }
+                } catch (RuntimeException failure) {
+                    say(owner, "scheduled_failed");
+                }
+            });
+        } catch (RejectedExecutionException full) {
+            say(owner, "busy");
+        }
+    }
+
+    private void startScheduled(long owner, long subscription, String id, int size, ScheduledRecaps.Settings settings) {
+        if (jobs.containsKey(owner) || quota.queued(owner) || vault.pendingDelivery(owner, id).isPresent()) {
+            say(owner, "busy");
+            return;
+        }
+        var flow = new Flow(Step.RECAP_CHOICE, now.get());
+        flow.scheduled = true;
+        flow.exportId = id;
+        flow.instruction = schedules.instruction(owner, subscription, settings,
+                AiAnalysis.briefInstruction(language(owner).getLocale().getDisplayLanguage(java.util.Locale.ENGLISH)));
+        var profile = settings.keyId() == null ? activeProfile(owner)
+                : java.util.Optional.of(vault.namedProfile(owner, settings.keyId()).orElseThrow(AiVault.Unavailable::new));
+        if (profile.isPresent()) {
+            useProfile(flow, profile.get());
+            dispatch(owner, flow, BotWorkAdmission.IMMEDIATE);
+            return;
+        }
+        if (!managed() || vault.hasPersonalDefault(owner)) throw new AiVault.Unavailable();
+        var pass = access(owner).orElseThrow(AiVault.Unavailable::new);
+        if (pass.remaining() <= 0 || size > pass.maxBytes()) throw new AiVault.Unavailable();
+        int ceiling = RecapPasses.FREE.equals(pass.id()) || quota.legacy(pass) ? 1 : Math.min(12, pass.remaining());
+        String queued = quota.enqueue(owner, pass, id, flow.instruction,
+                new AiProviders.Model("managed", pass.maxBytes(), null, null), false, false, ceiling, 0);
+        screen(owner, 0, label(owner, "waiting"), List.of(row(label(owner, "cancel_action"), "ai:dequeue:" + queued)));
     }
 
     private void requestSnapshot(long owner, String id, Message message) {
@@ -1172,12 +1273,17 @@ public class BotAiFlow {
     // An interrupted upstream request has an unknown outcome and must never be replayed automatically.
     @Scheduled(fixedDelay = 1000)
     void pumpRecaps() {
-        if (!managed() || requests.isShutdown()) return;
+        if (!managed() || managedRequests.isShutdown()) return;
         for (var entry : quota.pending()) {
-            if (requests.getActiveCount() + requests.getQueue().size() >= 2) return;
+            if (managedRequests.getActiveCount() + managedRequests.getQueue().size() >= 2) return;
             long owner = entry.owner();
             if (jobs.containsKey(owner)) continue;
-            OwnerLock lock = lockOwner(owner);
+            // Do not block the scheduler or other owners on a slow Telegram conversation.
+            OwnerLock lock = acquireReference(owner);
+            if (!lock.tryLock()) {
+                releaseReference(owner);
+                continue;
+            }
             try {
                 if (jobs.containsKey(owner) || !quota.exists(entry)) continue;
                 if ("running".equals(entry.stage())) {
@@ -1208,6 +1314,9 @@ public class BotAiFlow {
             } catch (AiVault.Unavailable invalid) {
                 quota.release(entry);
                 say(owner, "expired");
+            } catch (RuntimeException failure) {
+                // No replay of running work: the next pass reconciles its hold first.
+                LOG.warn("Recap queue item could not be dispatched: {}", failure.getClass().getSimpleName());
             } finally {
                 unlockOwner(owner, lock);
             }
@@ -1746,9 +1855,12 @@ public class BotAiFlow {
             return;
         }
         List<InlineKeyboardRow> rows = new ArrayList<>();
+        var connections = vault.connections(owner);
         for (int i = 0; i < flow.choices.size(); i++) {
             var profile = flow.choices.get(i);
-            String title = providers.get(profile.credential().provider()).label() + " · " + profile.displayName();
+            String provider = providers.get(profile.credential().provider()).label();
+            String title = connections.stream().filter(c -> c.credential().equals(profile.credential()))
+                    .map(c -> keyLabel(c, provider)).findFirst().orElse(provider) + " · " + profile.displayName();
             rows.add(row(telegramButtonLabel(title), action(flow, "pickprofile", Integer.toString(i))));
         }
         rows.add(row(label(owner, "add"), "ai:add"));
@@ -1887,8 +1999,8 @@ public class BotAiFlow {
         try {
             job.timeout = deadlines.schedule(() -> expireAnalysis(owner, job, flow),
                     ANALYSIS_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-            requests.execute(job.task);
-            if (flow.queued == null) clear(owner);
+            executor(job).execute(job.task);
+            if (flow.queued == null && !flow.scheduled) clear(owner);
             if (job.cancelled.get()) {
                 removeQueuedAnalysis(job);
             } else {
@@ -1919,7 +2031,7 @@ public class BotAiFlow {
             case QUEUED -> {
                 int position = 1;
                 boolean waiting = false;
-                for (Object queued : requests.getQueue().toArray()) {
+                for (Object queued : executor(job).getQueue().toArray()) {
                     if (queued == job.task) {
                         waiting = true;
                         break;
@@ -2026,7 +2138,7 @@ public class BotAiFlow {
             job.stage.set(RecapStage.FAILED);
         }
         if (job.entry != null) quota.release(job.entry);
-        requests.remove(job.task);
+        executor(job).remove(job.task);
         job.task.cancel(true);
         requestRecapStatus(owner, job);
         if (job.redeliveryId == null) {
@@ -2329,7 +2441,7 @@ public class BotAiFlow {
     }
 
     private static Instant shorterStart(Instant end, String period, boolean locked) {
-        if (locked && "30d".equals(period) && end.atOffset(java.time.ZoneOffset.UTC).toLocalDate()
+        if (locked && "7d".equals(period) && end.atOffset(java.time.ZoneOffset.UTC).toLocalDate()
                 .equals(java.time.LocalDate.now(java.time.ZoneOffset.UTC))) {
             return ExportAccess.firstFreeDate().atStartOfDay().toInstant(java.time.ZoneOffset.UTC);
         }
@@ -2442,8 +2554,12 @@ public class BotAiFlow {
         return notice;
     }
 
+    private ThreadPoolExecutor executor(Job job) {
+        return job.entry == null ? requests : managedRequests;
+    }
+
     private void removeQueuedAnalysis(Job job) {
-        if (requests.remove(job.task)) {
+        if (executor(job).remove(job.task)) {
             job.task.cancel(false);
             stopTimeout(job);
         }
@@ -2495,7 +2611,7 @@ public class BotAiFlow {
 
     @PreDestroy
     void shutdown() {
-        var pools = List.of(requests, keyChecks, deadlines, notices, recapNotices);
+        var pools = List.of(requests, managedRequests, scheduledDownloads, keyChecks, deadlines, notices, recapNotices);
         pools.forEach(ThreadPoolExecutor::shutdownNow);
         // A worker can still be checkpointing the last Telegram acknowledgement.
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
@@ -2561,7 +2677,7 @@ public class BotAiFlow {
     }
 
 
-    private static String telegramButtonLabel(String label) {
+    static String telegramButtonLabel(String label) {
         int length = label.codePointCount(0, label.length());
         if (length <= 64) {
             return label;

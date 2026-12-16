@@ -1084,16 +1084,22 @@ class JavaBotClient:
                 "text": offer["label"], "callback_data": offer["callback"],
             }]]}
         sent_messages: list[int] = []
+        document_ids: list[str] = []
+        if offer is not None and payload.source == "subscription":
+            options["document_ids"] = document_ids
         sent = await self._send_file_path_to_user(
             owner, payload.task_id, file_path, filename=filename, sent_messages=sent_messages, **options,
         )
         if sent and sent_messages and offer is not None:
+            binding = {"owner": owner, "id": offer["id"], "messageId": sent_messages[-1]}
+            if document_ids:
+                binding.update(subscriptionId=payload.subscription_id, taskId=payload.task_id, fileId=document_ids[-1])
             # Binding is idempotent. A failed bind never causes a second upload.
             for _ in range(2):
                 try:
                     response = await self._post(
                         f"{self.base_url}/api/internal/ai/bind", headers=self._java_api_headers(),
-                        json={"owner": owner, "id": offer["id"], "messageId": sent_messages[-1]}, timeout=5,
+                        json=binding, timeout=5,
                     )
                     if response.status_code == 200:
                         break
@@ -1129,7 +1135,7 @@ class JavaBotClient:
 
     async def _send_file_path_to_user(
         self, chat_id, task_id, file_path, filename, sent_messages=None, preserve_links=False,
-        export_caption=None, language=None, reply_markup=None,
+        export_caption=None, language=None, reply_markup=None, document_ids=None,
     ) -> bool:
         file_size = os.path.getsize(file_path)
         max_parts = 20
@@ -1137,6 +1143,8 @@ class JavaBotClient:
             logger.warning("Export %s exceeds the Telegram multipart limit", task_id)
             return False
         capture = {"sent_messages": sent_messages} if sent_messages is not None else {}
+        if document_ids is not None:
+            capture["document_ids"] = document_ids
         if reply_markup is not None:
             capture["reply_markup"] = reply_markup
 
@@ -1318,7 +1326,7 @@ class JavaBotClient:
         return message_id if type(message_id) is int and message_id > 0 else None
 
     async def _send_single_file(
-        self, chat_id, task_id, document, filename, caption, sent_messages=None, *, complete_bytes=None, reply_markup=None,
+        self, chat_id, task_id, document, filename, caption, sent_messages=None, *, complete_bytes=None, reply_markup=None, document_ids=None,
     ) -> bool:
         confirm = _document_confirmation.get() if complete_bytes is not None else None
         url = f"https://api.telegram.org/bot{self.bot_token}/sendDocument"
@@ -1359,6 +1367,11 @@ class JavaBotClient:
                 confirm(complete_bytes)
             if sent_messages is not None:
                 sent_messages[:] = [message_id]
+            if document_ids is not None:
+                document_result = response.json()["result"].get("document")
+                file_id = document_result.get("file_id") if isinstance(document_result, dict) else None
+                if isinstance(file_id, str) and file_id:
+                    document_ids.append(file_id)
             if self.delivery_receipt:
                 try:
                     await self.delivery_receipt(task_id, filename, message_id)

@@ -2251,6 +2251,20 @@ class ExportWorker:
             # Keep the helper convenient for existing callers that only have a task id.
             await self.java_client.update_queue_position(user_chat_id, msg_id, position, total)
 
+    _JOB_STOP_GRACE_SECONDS = 15.0
+
+    async def _stop_job(self, task: asyncio.Task) -> None:
+        task.cancel()
+        done, _ = await asyncio.wait({task}, timeout=self._JOB_STOP_GRACE_SECONDS)
+        if not done:
+            # process_job owns shared Telegram state and may still send a file. Never
+            # start a second job alongside it. Leave Redis staging and the delivery
+            # journal intact for restart recovery. asyncio.run would wait forever
+            # for a coroutine that suppresses cancellation.
+            logger.critical("Export ignored cancellation; restarting worker for staging recovery")
+            os._exit(1)
+        await asyncio.gather(task, return_exceptions=True)
+
     async def _process_job_with_deadline(self, job: ExportRequest) -> None:
         started = time.monotonic()
         state = {
@@ -2283,8 +2297,7 @@ class ExportWorker:
             if state["timeout_reason"] is None:
                 raise
             if not process_task.done():
-                process_task.cancel()
-                await asyncio.gather(process_task, return_exceptions=True)
+                await self._stop_job(process_task)
             logger.warning("Export %s exceeded its execution deadline", job.task_id)
             # The terminal Redis script clears the delivery fence before
             # cleanup. Never replace a journalled result with a timeout if the
@@ -2313,8 +2326,7 @@ class ExportWorker:
             watchdog_task.cancel()
             await asyncio.gather(watchdog_task, return_exceptions=True)
             if not process_task.done():
-                process_task.cancel()
-                await asyncio.gather(process_task, return_exceptions=True)
+                await self._stop_job(process_task)
             self._executing_job = None
             self._job_timeout_state = None
 
