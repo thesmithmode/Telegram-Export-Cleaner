@@ -44,7 +44,7 @@ class RecapPasses {
         this.db = db;
         this.vault = vault;
         this.billingReady = billingEnabled && adminId > 0;
-        this.subscriptionConfigured = !openAiKey.isBlank() && billingReady;
+        this.subscriptionConfigured = !openAiKey.isBlank() && adminId > 0;
         if (config.isBlank()) {
             router = null;
             price = quota = kb = 0;

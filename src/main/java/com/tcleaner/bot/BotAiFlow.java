@@ -1171,7 +1171,7 @@ public class BotAiFlow {
         if (managed()) {
             var pass = access(owner).orElseThrow();
             text = profile(owner, pass);
-            rows.add(row(label(owner, "tariffs"), "ai:plans"));
+            rows.add(row(label(owner, passes.recurringSalesOpen() ? "tariffs" : "profile"), "ai:plans"));
             rows.add(row(label(owner, "other_connection"), "ai:keys"));
         } else if (active.isPresent()) {
             var pass = active.get();
@@ -1220,13 +1220,27 @@ public class BotAiFlow {
         flow.model = new AiProviders.Model("managed", pass.maxBytes(), null, null);
         if (size > pass.maxBytes() || (pass.remaining() <= 0 && !included(owner, flow))) {
             var rows = new ArrayList<InlineKeyboardRow>();
-            if (managed() || pass.expires() == 0) rows.add(row(label(owner, "pass_title"), "ai:pass"));
+            boolean free = managed() && RecapPasses.FREE.equals(pass.id());
+            boolean salesOpen = managed() && passes.recurringSalesOpen();
+            if (salesOpen) rows.add(row(label(owner, "tariffs"), "ai:plans"));
+            else if (!managed() && passes.salesOpen()) rows.add(row(label(owner, "pass_title"), "ai:pass"));
+            else if (managed()) rows.add(row(label(owner, "profile"), "ai:pass"));
             rows.add(row(label(owner, "pass_personal"), action(flow, "pickrecap", "")));
             rows.add(row(label(owner, "return_export"), "ai:export:" + flow.exportId));
             rows.add(row(i18n.msg(language(owner), "bot.button.new_export"), BotKeyboards.NEW_EXPORT));
             rows.add(row(i18n.msg(language(owner), "bot.button.main_menu"), BotKeyboards.SETTINGS_BACK));
+            String limit = label(owner, !managed() && pass.expires() == 0 ? "pass_tomorrow" : "pass_limit");
+            if (free && pass.remaining() <= 0) {
+                String reset = pass.expires() > 0
+                        ? java.time.format.DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm 'MSK'")
+                            .withZone(java.time.ZoneId.of("Europe/Moscow")).format(Instant.ofEpochSecond(pass.expires()))
+                        : label(owner, "first_use");
+                limit = !quota.freeEnabled() ? label(owner, "free_paused")
+                        : label(owner, salesOpen ? "free_exhausted" : "free_exhausted_soon", reset);
+                if (!quota.freeEnabled() && !salesOpen) limit += "\n" + label(owner, "sales_soon");
+            }
             screen(owner, flow.screenId, size > pass.maxBytes() ? label(owner, "pass_large", pass.maxBytes()/1024)
-                    : label(owner, !managed() && pass.expires() == 0 ? "pass_tomorrow" : "pass_limit"), rows);
+                    : limit, rows);
             return;
         }
         if (managed() && flow.newQuestion) askRecapInstruction(owner, flow);
@@ -2110,8 +2124,8 @@ public class BotAiFlow {
                 if (current.isPresent()) {
                     var pass = current.get();
                     receipt = "\n" + profile(owner, pass).split("\n", 2)[0];
-                    rows.add(row(label(owner, pass.remaining() == 0 ? "tariffs" : "profile"),
-                            pass.remaining() == 0 ? "ai:plans" : "ai:pass"));
+                    boolean plans = pass.remaining() == 0 && passes.recurringSalesOpen();
+                    rows.add(row(label(owner, plans ? "tariffs" : "profile"), plans ? "ai:plans" : "ai:pass"));
                 }
             }
             if (job.statusMessageId > 0) {

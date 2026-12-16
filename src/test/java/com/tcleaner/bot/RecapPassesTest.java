@@ -78,6 +78,17 @@ class RecapPassesTest {
     }
 
     @Test
+    void recurringAccessDoesNotDependOnLegacyBillingFlag() {
+        var configured = new RecapPasses(db, vault, providers, new ObjectMapper(), "", "synthetic-openai-key", false, 999L);
+        assertThat(configured.recurringEnabled()).isTrue();
+        db.update("UPDATE recap_sales SET paused=1");
+        assertThat(configured.recurringEnabled()).isTrue();
+        assertThat(configured.recurringSalesOpen()).isFalse();
+        assertThat(new RecapPasses(db, vault, providers, new ObjectMapper(), "", "synthetic-openai-key", true, 0L)
+                .recurringEnabled()).isFalse();
+    }
+
+    @Test
     void draftCleanupPreservesCheckoutAndTodaysAllowanceWhileSalesCanPause() {
         assertThat(passes.salesOpen()).isTrue();
         String id = passes.invoiceOrder(42).orElseThrow();
@@ -393,7 +404,6 @@ class RecapPassesTest {
         assertThat(pending.invoiceOrder(42)).isEmpty();
         assertThat(pending.approve(42, passes.order(42), "pending", "XTR", 25)).isFalse();
         for (var incomplete : List.of(
-                new RecapPasses(db,vault,providers,new ObjectMapper(),"","fixture",false,999L),
                 new RecapPasses(db,vault,providers,new ObjectMapper(),"","fixture",true, 0),
                 new RecapPasses(db,null,providers,new ObjectMapper(),"","fixture",true, 999L),
                 new RecapPasses(db,new AiVault(db,"",""),providers,new ObjectMapper(),"",
