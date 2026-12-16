@@ -288,7 +288,7 @@ class BotSubscriptionNavigationTest {
         assertThat(text).isEqualTo("У вас пока нет выгрузок по расписанию.");
         push(BotSubscriptionCommands.OPEN);
         click("🟢 8");
-        verify(messenger).send(OWNER, "Подписка не найдена.");
+        verify(messenger).send(OWNER, "Расписание не найдено.");
     }
 
     @Test

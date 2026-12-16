@@ -511,8 +511,8 @@ class BotAiFlowTest {
                 .map(InlineKeyboardButton::getUrl).filter(java.util.Objects::nonNull))
                 .isEmpty();
         assertThat(currentActions()).doesNotContain("billing:terms", "billing:support");
-        assertThat(currentActions()).contains("ai:plans", "ai:keys", ExportBot.CB_SETTINGS_OPEN);
-        callback(OWNER, lastButton("ai:keys"));
+        assertThat(currentActions()).containsExactly(ExportBot.CB_SETTINGS_OPEN);
+        callback(OWNER, "ai:keys");
         callback(OWNER, lastButton("ai:default:"));
         assertThat(vault.activeProfile(OWNER)).isPresent();
     }
@@ -1213,7 +1213,7 @@ class BotAiFlowTest {
     }
 
     @Test
-    void paidProfileKeepsManagementWhenSalesCloseWithoutAssumingRenewal() {
+    void paidProfileShowsOnlyBalanceAndEndDateWhenSalesClose() {
         serviceAccess();
         var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
         when(passes.active(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("paid", 2000000000, 1, 1024)));
@@ -1221,7 +1221,7 @@ class BotAiFlowTest {
         org.springframework.test.util.ReflectionTestUtils.setField(flow, "stars", mock(BotStars.class));
         callback(OWNER, "ai:pass");
         verify(messenger).sendSensitive(eq(OWNER), eq("Balance: 1 token\nAccess until: 18.05.2033 06:33 MSK"), any());
-        assertThat(currentActions()).contains("ai:sub:manage", "ai:keys").doesNotContain("ai:plans");
+        assertThat(currentActions()).containsExactly(ExportBot.CB_SETTINGS_OPEN);
     }
 
     @Test
@@ -1268,7 +1268,7 @@ class BotAiFlowTest {
             jdbc.update("UPDATE recap_free SET remaining=?", Integer.parseInt(amount.split(" ")[0]));
             callback(OWNER, "ai:pass");
             verify(messenger).sendSensitive(eq(OWNER), eq("Баланс: " + amount
-                    + "\nСледующее обновление баланса: 18.05.2033 06:33 MSK"), any());
+                    + "\nСледующее обновление баланса: 18.05.2033 06:33 МСК"), any());
         }
     }
 
@@ -4909,21 +4909,14 @@ class BotAiFlowTest {
         callback(OWNER, buttons.getFirst().getCallbackData(), 77);
         assertThat(latestBack(77)).isEqualTo(BotKeyboards.SETTINGS_BACK);
         callback(OWNER, "ai:pass", 78);
-        callback(OWNER, lastEditedButton(78, "ai:keys"), 78);
         callback(OWNER, "ai:keys", 79);
         assertThat(latestBack(79)).isEqualTo(ExportBot.CB_SETTINGS_OPEN);
-        assertThat(latestBack(78)).isEqualTo("ai:pass");
-        callback(OWNER, latestBack(78), 78);
         assertThat(latestBack(78)).isEqualTo(ExportBot.CB_SETTINGS_OPEN);
         when(passes.recurringSalesOpen()).thenReturn(true);
-        callback(OWNER, lastEditedButton(78, "ai:keys"), 78);
-        callback(OWNER, latestBack(78), 78);
-        callback(OWNER, lastEditedButton(78, "ai:plans"), 78);
-        assertThat(latestBack(78)).isEqualTo("ai:pass");
-        stars.support(OWNER, "/terms", 78);
-        assertThat(latestBack(78)).isEqualTo("ai:plans");
-        callback(OWNER, latestBack(78), 78);
-        assertThat(latestBack(78)).isEqualTo("ai:pass");
+        stars.support(OWNER, "/terms", 77);
+        assertThat(latestBack(77)).isEqualTo("ai:plans");
+        callback(OWNER, latestBack(77), 77);
+        assertThat(latestBack(77)).isEqualTo(BotKeyboards.SETTINGS_BACK);
     }
 
     @Test
