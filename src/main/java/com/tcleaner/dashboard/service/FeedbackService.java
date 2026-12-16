@@ -61,7 +61,36 @@ public class FeedbackService {
         this.adminTelegramId = adminTelegramId;
     }
 
+    private static final String REPLY = "billing:reply:";
+
+    public String billingTopic(long owner, String action) {
+        if ("billing:refund".equals(action)) return "refund_button";
+        if ("billing:help".equals(action)) return "payment_help";
+        if (owner != adminTelegramId || owner <= 0 || !action.startsWith(REPLY)) return null;
+        try {
+            long target = Long.parseLong(action.substring(REPLY.length()));
+            return target > 0 && target != owner ? "reply_button" : null;
+        } catch (NumberFormatException invalid) {
+            return null;
+        }
+    }
+
+    public Result submitBilling(long owner, String action, String message) {
+        String topic = billingTopic(owner, action);
+        if (topic == null) return Result.FORBIDDEN;
+        if ("reply_button".equals(topic)) {
+            long target = Long.parseLong(action.substring(REPLY.length()));
+            return messenger != null && messenger.sendSensitive(target, message, null)
+                    ? Result.SENT : Result.SEND_FAILED;
+        }
+        return submit(owner, message, topic);
+    }
+
     public Result submit(long botUserId, String rawMessage) {
+        return submit(botUserId, rawMessage, null);
+    }
+
+    private Result submit(long botUserId, String rawMessage, String topic) {
         Objects.requireNonNull(rawMessage, "rawMessage");
         if (messenger == null) {
             log.warn("Feedback rejected (messenger unavailable, bot token missing) botUserId={}", botUserId);
@@ -73,7 +102,7 @@ public class FeedbackService {
         }
 
         BotUser user = botUsers.findById(botUserId).orElse(null);
-        if (user != null && user.isFeedbackBlocked()) {
+        if (topic == null && user != null && user.isFeedbackBlocked()) {
             return Result.BLOCKED;
         }
 
@@ -96,7 +125,16 @@ public class FeedbackService {
             throw ex;
         }
         String text = format(adminLanguage, botUserId, username, displayName, rawMessage.trim());
-        if (!messenger.trySendWithKeyboard(adminTelegramId, text, moderationKeyboard(adminLanguage, botUserId))) {
+        InlineKeyboardMarkup keyboard;
+        if (topic == null) {
+            keyboard = moderationKeyboard(adminLanguage, botUserId);
+        } else {
+            text = "/paysupport · " + i18n.msg(adminLanguage, "bot.ai." + topic) + "\n" + text;
+            keyboard = InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
+                    InlineKeyboardButton.builder().text(i18n.msg(adminLanguage, "bot.ai.reply_button"))
+                            .callbackData(REPLY + botUserId).build())).build();
+        }
+        if (!messenger.trySendWithKeyboard(adminTelegramId, text, keyboard)) {
             // Освобождаем слот: ошибка доставки не расходует лимит пользователя.
             rateLimit.evict(botUserId);
             log.warn("Feedback SEND_FAILED: TG API failure для botUserId={}", botUserId);

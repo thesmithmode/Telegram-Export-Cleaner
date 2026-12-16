@@ -30,8 +30,8 @@ class DailyRecapTest {
                 .thenThrow(new AiProviders.Failure(AiProviders.Error.OVERLOAD));
         String config = RecapPassesTest.CONFIG.replace("[{", """
                 [{"provider":"openrouter","model":"openrouter/free","key":"sk-or-v1-synthetic_key_123456789"},{""");
-        var first = new RecapPasses(db, vault, providers, new ObjectMapper(), config);
-        var second = new RecapPasses(db, vault, providers, new ObjectMapper(), config);
+        var first = new RecapPasses(db, vault, providers, new ObjectMapper(), config, "", true, 999L);
+        var second = new RecapPasses(db, vault, providers, new ObjectMapper(), config, "", true, 999L);
         assertThat(first.access(42).orElseThrow().remaining()).isEqualTo(3);
         assertThat(first.disclosure("daily")).doesNotContain("openai");
         assertThat(first.disclosure("paid")).contains("openai");
@@ -62,6 +62,6 @@ class DailyRecapTest {
         assertThat(first.record(42, id, "XTR", 25, "charge", false)).isTrue();
         assertThat(second.access(42).orElseThrow().id()).isEqualTo(id);
         assertThatThrownBy(() -> first.generateFree(42,"Q","T", () -> {})).isInstanceOf(RecapPasses.Exhausted.class);
-        assertThat(new RecapPasses(db, vault, providers, new ObjectMapper(), RecapPassesTest.CONFIG).access(43)).isEmpty();
+        assertThat(new RecapPasses(db, vault, providers, new ObjectMapper(), RecapPassesTest.CONFIG, "", true, 999L).access(43)).isEmpty();
     }
 }

@@ -184,6 +184,12 @@ class DashboardFrontendAssetsTest {
     }
 
     @Test
+    void overviewShowsTotalsBeforeChartsFinish() throws Exception {
+        ProcessResult result = run("node", "src/test/js/overview-loading.test.cjs");
+        assertThat(result.exitCode()).as("%s %s", result.stdout(), result.stderr()).isZero();
+    }
+
+    @Test
     void starsActionsRequireConfirmationAndRecoverAfterConflict() throws Exception {
         ProcessResult result = run("node", "src/test/resources/dashboard/stars.cjs");
         assertThat(result.exitCode()).as("Stars frontend: %s", result.stderr()).isZero();

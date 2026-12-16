@@ -288,7 +288,10 @@ public class BotAiFlow {
                     if (managed() && vault.useService(owner, validatedId(args[2]))) showKeys(owner, screenId, null);
                     else say(owner, "expired");
                 }
-                case "plans", "plan", "sub" -> stars.subscription(owner, data);
+                case "plans", "plan", "sub" -> {
+                    if (screenId > 0) stars.subscription(owner, data, screenId);
+                    else stars.subscription(owner, data);
+                }
                 case "dequeue" -> {
                     if (quota.cancel(owner, validatedId(args[2]))) say(owner, "cancelled");
                     else say(owner, "expired");
@@ -338,7 +341,7 @@ public class BotAiFlow {
                         say(owner, "expired");
                     }
                 }
-                case "smaller" -> smaller(owner, validatedId(args[2]), args.length == 4 ? args[3] : null, admission);
+                case "smaller" -> smaller(owner, validatedId(args[2]), args.length == 4 ? args[3] : null, admission, screenId);
                 case "export" -> openExport(owner, validatedId(args[2]), screenId);
                 case "offer" -> requestSnapshot(owner, validatedId(args[2]), message);
                 case "replace" -> {
@@ -1076,10 +1079,22 @@ public class BotAiFlow {
 
     private boolean included(long owner, Flow flow) {
         return managed() && flow.access != null && RecapPasses.FREE.equals(flow.access.id())
-                && (flow.newQuestion || flow.question) && quota.bonus(owner, flow.exportId);
+                && (flow.newQuestion || flow.question) && quota.freeEnabled() && quota.bonus(owner, flow.exportId);
+    }
+
+    private String freeLimit(long owner, RecapPasses.Pass pass, boolean salesOpen) {
+        if (!quota.freeEnabled() || pass.expires() == 0) {
+            return label(owner, "free_paused") + (salesOpen ? "" : "\n" + label(owner, "sales_soon"));
+        }
+        String reset = java.time.format.DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm 'MSK'")
+                .withZone(java.time.ZoneId.of("Europe/Moscow")).format(Instant.ofEpochSecond(pass.expires()));
+        return label(owner, salesOpen ? "free_exhausted" : "free_exhausted_soon", reset);
     }
 
     private String profile(long owner, RecapPasses.Pass pass) {
+        if (RecapPasses.FREE.equals(pass.id()) && pass.remaining() == 0) {
+            return freeLimit(owner, pass, passes.recurringSalesOpen()) + "\n" + label(owner, "service_terms");
+        }
         if (pass.buckets().size() > 1) {
             var format = java.time.format.DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm 'MSK'")
                     .withZone(java.time.ZoneId.of("Europe/Moscow"));
@@ -1168,28 +1183,23 @@ public class BotAiFlow {
         if (managed()) {
             var pass = access(owner).orElseThrow();
             text = profile(owner, pass);
-            rows.add(row(label(owner, "tariffs"), "ai:plans"));
+            if (passes.recurringSalesOpen()) rows.add(row(label(owner, "tariffs"), "ai:plans"));
+            else if (!RecapPasses.FREE.equals(pass.id())) rows.add(row(label(owner, "sub_manage"), "ai:sub:manage"));
             rows.add(row(label(owner, "other_connection"), "ai:keys"));
-            if (passes.terms != null && passes.terms.matches("https://[^\\s]{4,200}")
-                    && passes.support != null && passes.support.matches("@[A-Za-z0-9_]{5,32}")) {
-                rows.add(new InlineKeyboardRow(
-                        InlineKeyboardButton.builder().text(label(owner, "terms_button")).url(passes.terms).build(),
-                        InlineKeyboardButton.builder().text(label(owner, "support_button"))
-                                .url("https://t.me/" + passes.support.substring(1)).build()));
-            }
         } else if (active.isPresent()) {
             var pass = active.get();
             var until = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
                     .withZone(java.time.ZoneOffset.UTC).format(Instant.ofEpochSecond(pass.expires()));
-            text = label(owner, "pass_active", until, pass.remaining(), passes.support)
+            text = label(owner, "pass_active", until, pass.remaining(), "/paysupport")
                     + passes.queuedUntil(owner).map(end -> "\n" + label(owner, "pass_queued", end)).orElse("");
         } else if (!passes.salesOpen()) {
-            text = label(owner, "unavailable") + "\n" + label(owner, "pass_support", passes.support, passes.terms);
+            text = label(owner, "unavailable") + "\n" + label(owner, "pass_support", "/paysupport", "/terms");
         } else {
             text = label(owner, "pass_offer", passes.price, passes.quota, passes.kb, passes.routes(),
-                    passes.terms, passes.support);
+                    "/terms", "/paysupport");
             rows.add(row(label(owner, "pass_accept", passes.price), "ai:buy:" + RecapPasses.offerToken(owner, passes)));
         }
+        rows.add(BotStars.helpRow(label(owner, "terms_button"), label(owner, "support_button")));
         // The invoice may outlive the session. Rebuild only navigation whose handlers check ownership.
         if (previous != null && previous.getKeyboard() != null) {
             var actions = previous.getKeyboard().stream().flatMap(List::stream)
@@ -1204,7 +1214,8 @@ public class BotAiFlow {
             }
             restoreAction(owner, rows, actions, "export", "return_export");
         }
-        rows.add(row(backLabel(owner), ExportBot.CB_SETTINGS_OPEN));
+        String back = stars == null ? null : stars.backAction(owner, screenId, null);
+        rows.add(row(backLabel(owner), back != null ? back : ExportBot.CB_SETTINGS_OPEN));
         screen(owner, screenId, text, rows);
     }
 
@@ -1222,13 +1233,21 @@ public class BotAiFlow {
         flow.model = new AiProviders.Model("managed", pass.maxBytes(), null, null);
         if (size > pass.maxBytes() || (pass.remaining() <= 0 && !included(owner, flow))) {
             var rows = new ArrayList<InlineKeyboardRow>();
-            if (managed() || pass.expires() == 0) rows.add(row(label(owner, "pass_title"), "ai:pass"));
+            boolean free = managed() && RecapPasses.FREE.equals(pass.id());
+            boolean salesOpen = managed() && passes.recurringSalesOpen();
+            if (salesOpen) rows.add(row(label(owner, "tariffs"), "ai:plans"));
+            else if (!managed() && pass.expires() == 0) rows.add(row(label(owner, "pass_title"), "ai:pass"));
+            else if (managed()) rows.add(row(label(owner, "profile"), "ai:pass"));
             rows.add(row(label(owner, "pass_personal"), action(flow, "pickrecap", "")));
             rows.add(row(label(owner, "return_export"), "ai:export:" + flow.exportId));
             rows.add(row(i18n.msg(language(owner), "bot.button.new_export"), BotKeyboards.NEW_EXPORT));
             rows.add(row(i18n.msg(language(owner), "bot.button.main_menu"), BotKeyboards.SETTINGS_BACK));
+            String limit = label(owner, !managed() && pass.expires() == 0 ? "pass_tomorrow" : "pass_limit");
+            if (free && pass.remaining() <= 0) {
+                limit = freeLimit(owner, pass, salesOpen);
+            }
             screen(owner, flow.screenId, size > pass.maxBytes() ? label(owner, "pass_large", pass.maxBytes()/1024)
-                    : label(owner, !managed() && pass.expires() == 0 ? "pass_tomorrow" : "pass_limit"), rows);
+                    : limit, rows);
             return;
         }
         if (managed() && flow.newQuestion) askRecapInstruction(owner, flow);
@@ -2112,8 +2131,8 @@ public class BotAiFlow {
                 if (current.isPresent()) {
                     var pass = current.get();
                     receipt = "\n" + profile(owner, pass).split("\n", 2)[0];
-                    rows.add(row(label(owner, pass.remaining() == 0 ? "tariffs" : "profile"),
-                            pass.remaining() == 0 ? "ai:plans" : "ai:pass"));
+                    boolean plans = pass.remaining() == 0 && passes.recurringSalesOpen();
+                    rows.add(row(label(owner, plans ? "tariffs" : "profile"), plans ? "ai:plans" : "ai:pass"));
                 }
             }
             if (job.statusMessageId > 0) {
@@ -2173,30 +2192,68 @@ public class BotAiFlow {
         };
     }
 
-    private void smaller(long owner, String id, String period, BotWorkAdmission admission) {
+    private void shorterLimit(long owner, int screenId) {
+        BotLanguage lang = language(owner);
+        var rows = new ArrayList<InlineKeyboardRow>();
+        if (passes != null && passes.recurringSalesOpen()) rows.add(row(label(owner, "tariffs"), "ai:plans"));
+        else if (passes != null && passes.salesOpen()) rows.add(row(label(owner, "pass_title"), "ai:pass"));
+        else rows.add(row(label(owner, "support_button"), "billing:support"));
+        rows.add(row(i18n.msg(lang, "bot.button.new_export"), BotKeyboards.NEW_EXPORT));
+        screen(owner, screenId, i18n.msg(lang, "bot.export.limit",
+                ExportAccess.firstFreeDate().format(BotInputParser.dateFormat())), rows);
+    }
+
+    private void smaller(long owner, String id, String period, BotWorkAdmission admission, int screenId) {
         var recovery = vault.recovery(owner, id).orElseThrow(AiVault.Unavailable::new);
         var source = exportSources.lookup(owner, recovery.exportId()).orElseThrow(AiVault.Unavailable::new);
+        var choices = periods(source);
+        if (choices.isEmpty()) throw new AiVault.Unavailable();
+        Instant end = bound(source.toDate(), true).truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        boolean locked = exportJobs.historyLocked(owner);
         if (period == null) {
-            send(owner, label(owner, "shorter_period"), periods(source).stream()
-                    .map(p -> row(i18n.msg(language(owner), periodLabel(p)), "ai:smaller:" + id + ":" + p))
-                    .toList());
-        } else if (periods(source).contains(period)) {
-            Instant end = bound(source.toDate(), true).truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+            screen(owner, screenId, label(owner, "shorter_period"), choices.stream().map(p -> {
+                Instant from = shorterStart(end, p, locked);
+                boolean restricted = locked && from.isBefore(ExportAccess.firstFreeDate()
+                        .atStartOfDay().toInstant(java.time.ZoneOffset.UTC));
+                String title = i18n.msg(language(owner), periodLabel(p));
+                return row(restricted ? "🔒 " + title : title, "ai:smaller:" + id + ":" + p);
+            }).toList());
+        } else if (choices.contains(period)) {
+            String from = queueDate(shorterStart(end, period, locked));
+            if (exportJobs.requiresPremium(owner, from)) {
+                shorterLimit(owner, screenId);
+                return;
+            }
             vault.pinQuestion(owner, id);
-            String task = admission.start(() -> exportJobs.enqueueShorter(owner, owner,
-                    new AiShorterExportService.Metadata(source.chatId(), source.topicId(), source.limit(), source.offsetId(),
-                            period, queueDate(end.minus(Duration.ofDays(DAYS.get(period)))), queueDate(end),
-                            source.keywords(), source.excludeKeywords(), source.preserveLinks(), id)));
+            String task;
+            try {
+                task = admission.start(() -> exportJobs.enqueueShorter(owner, owner,
+                        new AiShorterExportService.Metadata(source.chatId(), source.topicId(), source.limit(), source.offsetId(),
+                                period, from, queueDate(end), source.keywords(), source.excludeKeywords(),
+                                source.preserveLinks(), id)));
+            } catch (ExportAccess.PremiumRequired denied) {
+                shorterLimit(owner, screenId);
+                return;
+            }
             if (task != null) {
                 var keyboard = InlineKeyboardMarkup.builder()
                         .keyboardRow(row(i18n.msg(language(owner), "bot.button.cancel_export"),
                                 ExportBot.CB_CANCEL_EXPORT + ":" + task)).build();
-                int sent = messenger.sendWithKeyboardGetId(owner, label(owner, "shorter_queued"), keyboard);
+                int sent = screenId > 0 ? messenger.editMessage(owner, screenId, label(owner, "shorter_queued"), keyboard)
+                        : messenger.sendWithKeyboardGetId(owner, label(owner, "shorter_queued"), keyboard);
                 if (sent <= 0 || !exportJobs.storeQueueMsgId(task, owner, sent)) {
                     exportJobs.markQueueMessageRefFinal(task, true);
                 }
             }
         }
+    }
+
+    private static Instant shorterStart(Instant end, String period, boolean locked) {
+        if (locked && "30d".equals(period) && end.atOffset(java.time.ZoneOffset.UTC).toLocalDate()
+                .equals(java.time.LocalDate.now(java.time.ZoneOffset.UTC))) {
+            return ExportAccess.firstFreeDate().atStartOfDay().toInstant(java.time.ZoneOffset.UTC);
+        }
+        return end.minus(Duration.ofDays(DAYS.get(period)));
     }
 
     private static String queueDate(Instant instant) {

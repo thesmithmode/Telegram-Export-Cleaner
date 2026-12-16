@@ -291,4 +291,29 @@ class FeedbackServiceTest {
         verify(botMessenger).trySendWithKeyboard(eq(ADMIN_TG_ID), body.capture(), any());
         assertThat(body.getValue()).contains("(no username) (ID: 42)", "Name: —").endsWith("fixture");
     }
+
+    @Test
+    void billingRepliesRequireAnAdminAndADifferentValidRecipient() {
+        for (String action : new String[]{"billing:reply:0", "billing:reply:-1", "billing:reply:1000",
+                "billing:reply:xx", "billing:unsupported"}) {
+            assertThat(service.submitBilling(ADMIN_TG_ID, action, "reply")).isEqualTo(FeedbackService.Result.FORBIDDEN);
+        }
+        assertThat(service.submitBilling(USER_TG_ID, "billing:reply:7", "reply"))
+                .isEqualTo(FeedbackService.Result.FORBIDDEN);
+        var disabled = new FeedbackService(botMessenger, botUsers, cacheManager, i18n, 0);
+        assertThat(disabled.billingTopic(0, "billing:reply:42")).isNull();
+        verify(botMessenger, never()).sendSensitive(anyLong(), anyString(), any());
+    }
+
+    @Test
+    void billingReplyRequiresConfirmedDelivery() {
+        var offline = new FeedbackService(null, botUsers, cacheManager, i18n, ADMIN_TG_ID);
+        assertThat(offline.submitBilling(ADMIN_TG_ID, "billing:reply:42", "reply"))
+                .isEqualTo(FeedbackService.Result.SEND_FAILED);
+        when(botMessenger.sendSensitive(USER_TG_ID, "reply", null)).thenReturn(false, true);
+        assertThat(service.submitBilling(ADMIN_TG_ID, "billing:reply:42", "reply"))
+                .isEqualTo(FeedbackService.Result.SEND_FAILED);
+        assertThat(service.submitBilling(ADMIN_TG_ID, "billing:reply:42", "reply"))
+                .isEqualTo(FeedbackService.Result.SENT);
+    }
 }
