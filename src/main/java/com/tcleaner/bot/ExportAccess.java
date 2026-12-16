@@ -20,9 +20,11 @@ public class ExportAccess {
         // Match the active period in RecapPasses, excluding queued legacy orders.
         return !Boolean.TRUE.equals(db.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM export_premium WHERE owner=?)
+                    OR EXISTS(SELECT 1 FROM recap_grants WHERE owner=? AND full_history=1
+                        AND revoked=0 AND expires>unixepoch())
                     OR EXISTS(SELECT 1 FROM recap_orders WHERE owner=? AND charge IS NOT NULL
                         AND refunded=0 AND expires>unixepoch() AND expires<=unixepoch()+2592000)
-                """, Boolean.class, owner, owner));
+                """, Boolean.class, owner, owner, owner));
     }
 
     static LocalDate firstFreeDate() {
@@ -35,5 +37,5 @@ public class ExportAccess {
                 && historyLocked(owner);
     }
 
-    static final class PremiumRequired extends RuntimeException { }
+    public static final class PremiumRequired extends RuntimeException { }
 }

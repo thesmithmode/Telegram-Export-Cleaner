@@ -529,4 +529,22 @@ class AiVaultTest {
         if (failure.get() != null) throw new AssertionError("request body failed", failure.get());
         return bytes.toByteArray();
     }
+
+    @Test
+    void siblingKeysKeepNamesAndDefaultAcrossReplacementAndRotation() {
+        var model = new AiProviders.Model("fixture", 1024, null, null);
+        assertThat(vault.saveConnection(42, "openai", null, FIXTURE, model)).isTrue();
+        assertThat(vault.saveConnection(42, "openai", null, new byte[]{2}, model)).isTrue();
+        var first = vault.connections(42).getFirst();
+        var second = vault.connections(42).getLast();
+        assertThat(vault.rename(43, second.credential().revision(), "work")).isFalse();
+        assertThat(vault.rename(42, second.credential().revision(), "work")).isTrue();
+        assertThat(vault.updateProfile(42, "openai", second.credential().revision(), new byte[]{3}, model)).isTrue();
+        assertThat(vault.activeProfile(42).orElseThrow().credential()).isEqualTo(first.credential());
+        assertThat(vault.namedProfile(43, second.id())).isEmpty();
+        var selected = vault.namedProfile(42, second.id()).orElseThrow();
+        assertThat(vault.openKey(42, selected.credential())).containsExactly(3);
+        assertThat(vault.connections(42).getLast().label()).isEqualTo("work");
+        assertThat(new AiVault(db, key(), master).rewrapStoredData().credentialsRewrapped()).isEqualTo(2);
+    }
 }

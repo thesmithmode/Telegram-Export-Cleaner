@@ -99,3 +99,30 @@ ALTER TABLE ai_recap_recovery ADD COLUMN effort TEXT;
 --rollback ALTER TABLE ai_recap_recovery DROP COLUMN effort;
 --rollback ALTER TABLE ai_recap_profiles DROP COLUMN effort;
 --rollback ALTER TABLE ai_recap_connections DROP COLUMN effort;
+
+--changeset app:named-connections
+-- Preserve revision and provider verbatim: both are authenticated by the existing ciphertext.
+ALTER TABLE ai_credentials RENAME TO ai_credentials_old;
+CREATE TABLE ai_credentials (
+    owner INTEGER NOT NULL, provider TEXT NOT NULL, revision TEXT NOT NULL,
+    verified INTEGER NOT NULL, secret BLOB NOT NULL, key_id TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '', PRIMARY KEY(owner, key_id), UNIQUE(owner, revision)
+);
+INSERT INTO ai_credentials(owner,provider,revision,verified,secret,key_id)
+SELECT owner,provider,revision,verified,secret,revision FROM ai_credentials_old;
+DROP TABLE ai_credentials_old;
+ALTER TABLE ai_recap_connections RENAME TO ai_recap_connections_old;
+CREATE TABLE ai_recap_connections (
+    owner INTEGER NOT NULL, provider TEXT NOT NULL, revision TEXT NOT NULL, model_id TEXT NOT NULL,
+    input_budget INTEGER NOT NULL, output_tokens INTEGER NOT NULL, effort TEXT, PRIMARY KEY(owner, revision)
+);
+INSERT INTO ai_recap_connections SELECT p.* FROM ai_recap_connections_old p JOIN ai_credentials c
+  ON c.owner=p.owner AND c.provider=p.provider AND c.revision=p.revision;
+DROP TABLE ai_recap_connections_old;
+
+--changeset app:scheduled-recaps
+CREATE TABLE ai_schedules (
+    id INTEGER PRIMARY KEY REFERENCES chat_subscriptions(id) ON DELETE CASCADE,
+    owner INTEGER NOT NULL, instruction BLOB, key_id TEXT, revision TEXT NOT NULL,
+    enabled_at INTEGER NOT NULL, last_task TEXT
+);

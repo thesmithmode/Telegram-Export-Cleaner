@@ -197,7 +197,7 @@ class BotSubscriptionCommandsTest {
     }
 
     @Test
-    void channelPromptIgnoresUnrelatedTextAndSupportsBackAndCancel() {
+    void channelPromptIgnoresUnrelatedTextAndHasOneReturnAction() {
         var subscriptions = mock(SubscriptionService.class);
         var chats = mock(ChatUpserter.class);
         var users = mock(BotUserUpserter.class);
@@ -216,7 +216,7 @@ class BotSubscriptionCommandsTest {
         long oldGeneration = commands.generationForTest(42L);
         click(commands, 42L, 200, "new");
         assertTrue(commands.handleCallback(callback(42L, 42L, 200, "subs:" + oldGeneration + ":new")));
-        click(commands, 42L, 200, "cancel");
+        click(commands, 42L, 200, "back:list");
         verify(messenger, times(2)).deleteSensitiveMessage(42L, 301);
         verify(messenger, never()).sendWithKeyboard(anyLong(), anyString(), any());
         verify(subscriptions, never()).createReviewed(anyLong(), anyLong(), anyInt(), anyString(), anyBoolean(), any());

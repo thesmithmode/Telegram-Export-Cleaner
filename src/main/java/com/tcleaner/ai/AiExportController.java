@@ -79,12 +79,24 @@ public class AiExportController {
         }
     }
 
-    public record BindRequest(long owner, String id, int messageId) {}
+    @Autowired(required = false)
+    private com.tcleaner.bot.BotAiFlow ai;
+
+    public record BindRequest(long owner, String id, int messageId, Long subscriptionId, String taskId, String fileId) {
+        public BindRequest(long owner, String id, int messageId) {
+            this(owner, id, messageId, null, null, null);
+        }
+    }
 
     @PostMapping(path = "/api/internal/ai/bind", consumes = "application/json")
     public ResponseEntity<Void> bind(@RequestBody BindRequest request) {
         try {
             vault.bindOffer(request.owner(), request.id(), request.messageId());
+            if (ai != null && request.subscriptionId() != null && request.fileId() != null
+                    && !request.fileId().isBlank() && request.fileId().length() <= 1024) {
+                ai.scheduleRecap(request.owner(), request.subscriptionId(), request.taskId(),
+                        request.id(), request.messageId(), request.fileId());
+            }
             return ResponseEntity.ok().build();
         } catch (RuntimeException ex) {
             return ResponseEntity.status(503).build();

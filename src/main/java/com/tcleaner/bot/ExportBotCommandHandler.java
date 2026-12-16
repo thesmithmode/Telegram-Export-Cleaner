@@ -97,8 +97,12 @@ public class ExportBotCommandHandler {
                 case AWAITING_FROM_DATE, AWAITING_TO_DATE -> text.matches("[0-9]{2}[.][0-9]{2}[.][0-9]{4}");
                 default -> false;
             };
+            // Decide where the response belongs before rendering any part of it.
+            if (inputId != null && inputId > 0 && inputId != session.panelId()
+                    && !(retire && messenger.deleteSensitiveMessage(chatId, inputId))) {
+                session.detachPanel();
+            }
             handleTextInput(chatId, userId, text, admission);
-            if (retire) messenger.deleteSensitiveMessage(chatId, inputId);
         }
     }
 
@@ -168,16 +172,15 @@ public class ExportBotCommandHandler {
             int panel = session.panelId();
             if ("sent".equals(status)) resetSession(owner);
             if (panel > 0 && "sent".equals(status)) {
-                showPanel(owner, session, panel, message, keyboards.mainMenuKeyboard(lang));
+                showPanel(owner, session, 0, message, keyboards.mainMenuKeyboard(lang));
             } else {
                 messenger.send(owner, message);
             }
             return true;
         }
         String result = submitFeedback(owner, text);
-        int panel = session.panelId();
         resetSession(owner);
-        showPanel(owner, session, panel, i18n.msg(lang, "bot.feedback." + result), keyboards.mainMenuKeyboard(lang));
+        showPanel(owner, session, 0, i18n.msg(lang, "bot.feedback." + result), keyboards.mainMenuKeyboard(lang));
         return true;
     }
 

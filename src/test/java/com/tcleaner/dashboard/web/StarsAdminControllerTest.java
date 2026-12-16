@@ -700,4 +700,22 @@ class StarsAdminControllerTest {
                 """).andExpect(status().isNoContent());
         assertThat(db.queryForObject("SELECT remaining FROM recap_free WHERE owner=712", Integer.class)).isEqualTo(2);
     }
+
+    @Test
+    void temporaryPremiumCannotBeSubmittedAsAStarPayment() throws Exception {
+        postJson(API + "/gift", """
+                {"owner":92801,"planId":"plus","quota":320,"days":3,"reason":"gift"}
+                """).andExpect(status().isNoContent());
+        mvc.perform(get(API + "/rights").param("owner", "92801").with(user(DashboardTestUsers.admin())))
+                .andExpect(jsonPath("$.content[0].temporaryPremium").value(true))
+                .andExpect(jsonPath("$.content[0].lifetimePremium").value(false));
+        String id = db.queryForObject("SELECT id FROM recap_grants WHERE owner=92801 AND full_history=1", String.class);
+        postJson(API + "/refund", """
+                {"owner":92801,"price":300,"charge":"%s"}
+                """.formatted(id)).andExpect(status().isConflict());
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM recap_refund_approvals WHERE owner=92801",Integer.class)).isZero();
+        postJson(API + "/gift", """
+                {"owner":92801,"planId":"free","quota":10,"days":3,"reason":"gift"}
+                """).andExpect(status().isBadRequest());
+    }
 }

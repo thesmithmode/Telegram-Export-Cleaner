@@ -1332,7 +1332,7 @@ class ExportBotTest {
             bot.consume(createCallbackUpdate(123L, ExportBot.CB_DATE_RANGE));
             bot.consume(createTextMessageUpdate(123L, "2024-01-01"));
 
-            verify(messengerMock, atLeastOnce()).editMessage(eq(123L), anyInt(),
+            verify(messengerMock).sendWithKeyboard(eq(123L),
                     contains(i18n.msg(BotLanguage.RU, "bot.error.invalid_date_format")), any());
         }
 
@@ -1344,7 +1344,7 @@ class ExportBotTest {
             bot.consume(createTextMessageUpdate(123L, "01.01.2024"));
             bot.consume(createTextMessageUpdate(123L, "31-12-2024"));
 
-            verify(messengerMock, atLeastOnce()).editMessage(eq(123L), anyInt(),
+            verify(messengerMock).sendWithKeyboard(eq(123L),
                     contains(i18n.msg(BotLanguage.RU, "bot.error.invalid_date_format")), any());
         }
     }
@@ -1913,7 +1913,7 @@ class ExportBotTest {
         bot.consume(createCallbackUpdate(51L, BotKeyboards.FEEDBACK));
         bot.consume(createTextMessageUpdate(51L, "fixture"));
         verify(feedback).submit(51L, "fixture");
-        verify(messengerMock).editMessage(eq(51L), eq(777), eq(i18n.msg(BotLanguage.RU, "bot.feedback.sent")), any());
+        verify(messengerMock).sendWithKeyboard(eq(51L), eq(i18n.msg(BotLanguage.RU, "bot.feedback.sent")), any());
         bot.consume(createCallbackUpdate(51L, BotKeyboards.FEEDBACK));
         var reply = createTextMessageUpdate(51L, "reply");
         var prompt = new Message();
@@ -1944,6 +1944,7 @@ class ExportBotTest {
 
     @Test
     void compactWizardOnlyRetiresDedicatedInputs() {
+        when(messengerMock.deleteSensitiveMessage(123L, 1)).thenReturn(true);
         when(messengerMock.editMessage(eq(123L), eq(777), anyString(), any())).thenReturn(777);
         bot.consume(createCallbackUpdate(123L, BotKeyboards.NEW_EXPORT));
         bot.consume(createTextMessageUpdate(123L, "https://t.me/c/123/45"));
@@ -1959,20 +1960,22 @@ class ExportBotTest {
     }
 
     @Test
-    void settingsReturnAndInvalidPastedLinkStayOnTheMenuCard() {
+    void retainedMessagesAlwaysGetANewPanelEvenIfDeletionWasAttempted() {
         when(messengerMock.editMessage(eq(123L), eq(777), anyString(), any())).thenReturn(777);
+        when(messengerMock.sendWithKeyboard(eq(123L), anyString(), any())).thenReturn(800, 801);
         bot.consume(createCallbackUpdate(123L, BotKeyboards.SETTINGS_BACK));
         bot.consume(createTextMessageUpdate(123L, "https://t.me/c/123/45"));
         bot.consume(createTextMessageUpdate(123L, "@sample_channel"));
-        verify(messengerMock).editMessage(eq(123L), eq(777),
+        verify(messengerMock).sendWithKeyboard(eq(123L),
                 eq(i18n.msg(BotLanguage.RU, "bot.error.private_chat_forbidden")), any());
-        verify(messengerMock).editMessage(eq(123L), eq(777), contains("@sample_channel"), any());
-        verify(messengerMock, never()).sendWithKeyboard(anyLong(), anyString(), any());
+        verify(messengerMock).sendWithKeyboard(eq(123L), contains("@sample_channel"), any());
+        verify(messengerMock, never()).editMessage(eq(123L), eq(800), anyString(), any());
         verify(messengerMock, never()).send(anyLong(), anyString());
     }
 
     @Test
     void directPrivateLinkWithoutADraftProvidesNavigationAndReusesItsPanel() {
+        when(messengerMock.deleteSensitiveMessage(123L, 1)).thenReturn(true);
         when(messengerMock.sendWithKeyboard(eq(123L), anyString(), any())).thenReturn(800);
         bot.consume(createTextMessageUpdate(123L, "https://t.me/+Private"));
         verify(messengerMock).sendWithKeyboard(eq(123L), contains("Приватные чаты"),
@@ -2032,7 +2035,7 @@ class ExportBotTest {
         request.getMessage().setReplyToMessage(prompt);
         bot.consume(request);
         bot.consume(request);
-        verify(messengerMock).editMessage(eq(52L), eq(777), eq(i18n.msg(BotLanguage.RU, "bot.feedback.sent")), any());
+        verify(messengerMock).sendWithKeyboard(eq(52L), eq(i18n.msg(BotLanguage.RU, "bot.feedback.sent")), any());
         var keyboard = org.mockito.ArgumentCaptor.forClass(
                 org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup.class);
         verify(messengerMock).trySendWithKeyboard(eq(999L), contains("fixture refund"), keyboard.capture());

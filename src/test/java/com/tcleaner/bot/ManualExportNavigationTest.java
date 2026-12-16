@@ -188,7 +188,7 @@ class ManualExportNavigationTest {
         assertThat(text).startsWith("🔒");
         verify(producer).getActiveExport(OWNER); // Only the initial target check.
         click("bot.button.last_7d");
-                verify(producer).enqueue(eq(OWNER), eq(OWNER), anyString(), isNull(),
+        verify(producer).enqueue(eq(OWNER), eq(OWNER), anyString(), isNull(),
                 eq(ExportAccess.firstFreeDate() + "T00:00:00"), anyString(), isNull(), isNull(), anyString(), eq("7d"));
         verify(messenger, never()).sendWithKeyboard(eq(OWNER), anyString(), any());
     }
