@@ -173,6 +173,10 @@ class BotStars {
                 } else notice(owner, screenId, text(owner,"unavailable"));
                 return true;
             }
+            if (data.startsWith("ai:plan:") && !passes.recurringSalesOpen()) {
+                notice(owner, screenId, text(owner, "sales_soon"));
+                return true;
+            }
             if (data.startsWith(DOWNGRADE)) {
                 var state = subscriptions.state(owner);
                 var target = confirmedPlan(data, DOWNGRADE, state);

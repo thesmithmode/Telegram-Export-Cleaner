@@ -85,6 +85,19 @@ class RecurringTelegramTest {
     }
 
     @Test
+    void pausedSalesExplainOldPlanButtonsAndKeepManagementAvailable() throws Exception {
+        activate();
+        db.update("UPDATE recap_sales SET paused=1");
+        assertThat(bot.subscription(42, "ai:plans")).isTrue();
+        assertThat(renderedButton("Управление подпиской").getCallbackData()).isEqualTo("ai:sub:manage");
+        assertThat(subscriptions.plans()).isEmpty();
+        org.mockito.Mockito.clearInvocations(client, messenger);
+        assertThat(bot.subscription(42, "ai:plan:upgrade:plus", 99)).isTrue();
+        verify(messenger).editMessage(eq(42L), eq(99), contains("скоро появятся"), any());
+        verify(client, never()).execute(any(CreateInvoiceLink.class));
+    }
+
+    @Test
     void planSelectionTermsAndSupportReuseTheLockedExportCard() {
         var sessions = new BotSessionRegistry();
         var session = sessions.get(42);

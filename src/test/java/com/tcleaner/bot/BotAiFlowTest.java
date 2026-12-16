@@ -372,6 +372,7 @@ class BotAiFlowTest {
     private RecapQuota serviceAccess() {
         var passes = paidAccess();
         when(passes.recurringEnabled()).thenReturn(true);
+        when(passes.recurringSalesOpen()).thenReturn(true);
         var luna = mock(com.tcleaner.ai.OpenAiRecapService.class);
         when(luna.enabled()).thenReturn(true);
         when(luna.generateService(anyString(), anyString(), any())).thenAnswer(call -> {
@@ -4579,6 +4580,21 @@ class BotAiFlowTest {
         flow.pumpRecaps();
         assertThat(quota.queued(OWNER)).isFalse();
         assertThat(quota.free(OWNER).remaining()).isEqualTo(10);
+    }
+
+    @Test
+    void exhaustedFreeAllowanceShowsRenewalAndComingSoonWithoutBuyButton() {
+        serviceAccess();
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        when(passes.recurringSalesOpen()).thenReturn(false);
+        jdbc.update("INSERT INTO recap_free VALUES(?,unixepoch()+500,10,0)", OWNER);
+        callback(OWNER, "ai:pass");
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.argThat(
+                text -> text.contains("coming soon") && text.contains("MSK")), any());
+        assertThat(currentActions()).doesNotContain("ai:plans");
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        assertThat(currentActions()).doesNotContain("ai:plans");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM recap_jobs", Integer.class)).isZero();
     }
 
     @Test

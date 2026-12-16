@@ -35,3 +35,26 @@ databaseChangeLog:
   - include:
       file: export-premium.sql
       relativeToChangelogFile: true
+  - changeSet:
+      id: independent-recap-sales
+      author: app
+      preConditions:
+        - onFail: MARK_RAN
+        - sqlCheck:
+            expectedResult: "0"
+            sql: "SELECT lower('${previousBilling}') = 'true'"
+      changes:
+        - sql:
+            sql: UPDATE recap_sales SET paused=1 WHERE id=1
+  - changeSet:
+      id: recap-history-by-date
+      author: app
+      changes:
+        - sql:
+            sql: CREATE INDEX recap_usage_created ON recap_usage(created)
+  - changeSet:
+      id: enable-free-recaps
+      author: app
+      changes:
+        - sql:
+            sql: UPDATE recap_plans SET enabled=1, revision=revision+1 WHERE id='free' AND enabled=0

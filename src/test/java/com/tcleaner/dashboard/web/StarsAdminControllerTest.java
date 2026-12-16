@@ -31,7 +31,8 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
-@SpringBootTest
+@SpringBootTest(properties = {"ai.analysis-enabled=true", "ai.master-key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "RECAP_OPENAI_API_KEY=synthetic"})
 @AutoConfigureMockMvc
 @Transactional
 class StarsAdminControllerTest {
@@ -48,6 +49,7 @@ class StarsAdminControllerTest {
     void seed() {
         db.update("DELETE FROM recap_orders");
         db.update("DELETE FROM recap_free_day");
+        assertThat(db.queryForObject("SELECT paused FROM recap_sales", Integer.class)).isOne();
         db.update("UPDATE recap_sales SET paused=0");
         db.update("""
                 INSERT INTO recap_orders(id,admin_ref,owner,price,quota,max_bytes,created,remaining,
@@ -452,6 +454,53 @@ class StarsAdminControllerTest {
     }
 
     @Test
+    void accountSeparatesUsageFromManualDebitsAndLimitsToOneUser() throws Exception {
+        db.update("""
+                INSERT INTO recap_usage(owner,kind,plan_id,delta) VALUES
+                (42,'admin_subtract','plus',-8),(42,'summary','free',-1),(42,'bonus','free',0),
+                (42,'question','gift',-4),(42,'summary','pro',-6)
+                """);
+        db.update("INSERT INTO recap_free(owner,quota,remaining,expires) VALUES (42,10,9,unixepoch()+500)");
+        mvc.perform(get(API + "/account?owner=42").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.spentCredits").value(12))
+                .andExpect(jsonPath("$.spentFree").value(1)).andExpect(jsonPath("$.remainingCredits").value(1))
+                .andExpect(jsonPath("$.remainingFree").value(0));
+        mvc.perform(get(API + "/account?owner=99").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.remainingFree").value(10))
+                .andExpect(jsonPath("$.spentFree").value(0)).andExpect(jsonPath("$.remainingCredits").value(0));
+        mvc.perform(get(API + "/account?owner=0").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void changingFreeAccessKeepsSalesAndTheStoredAllowance() throws Exception {
+        db.update("INSERT INTO recap_free VALUES(77,unixepoch()+500,10,4)");
+        postJson(API + "/plans/free", "{\"price\":0,\"quota\":10,\"enabled\":false,\"revision\":1}")
+                .andExpect(status().isNoContent());
+        mvc.perform(get(API + "/account?owner=77").with(user(DashboardTestUsers.admin())))
+                .andExpect(jsonPath("$.remainingFree").value(0));
+        assertThat(db.queryForObject("SELECT paused FROM recap_sales", Integer.class)).isZero();
+        postJson(API + "/plans/free", "{\"price\":0,\"quota\":10,\"enabled\":true,\"revision\":2}")
+                .andExpect(status().isNoContent());
+        mvc.perform(get(API + "/account?owner=77").with(user(DashboardTestUsers.admin())))
+                .andExpect(jsonPath("$.remainingFree").value(4));
+        db.update("UPDATE recap_plans SET enabled=0 WHERE price>100");
+        postJson(API + "/plans/start", "{\"price\":100,\"quota\":100,\"enabled\":false,\"revision\":1}")
+                .andExpect(status().isNoContent());
+        assertThat(db.queryForObject("SELECT paused FROM recap_sales", Integer.class)).isOne();
+    }
+
+    @Test
+    void salesCannotOpenWithoutAnEnabledPaidPlan() throws Exception {
+        db.update("UPDATE recap_sales SET paused=1");
+        db.update("UPDATE recap_plans SET enabled=0 WHERE price>0");
+        postJson(API + "/sales", "{\"paused\":false}").andExpect(status().isConflict());
+        mvc.perform(get(API).with(user(DashboardTestUsers.admin())))
+                .andExpect(jsonPath("$.summary.salesPaused").value(true))
+                .andExpect(jsonPath("$.summary.hasPaidPlans").value(false));
+    }
+
+    @Test
     void pauseAndResumeOnlyChangeNewSales() throws Exception {
         for (boolean pause : new boolean[]{true, true, false}) {
             mvc.perform(post(API + "/sales").with(csrf()).with(user(DashboardTestUsers.admin()))
@@ -520,7 +569,7 @@ class StarsAdminControllerTest {
                 new ClassPathResource("db/changelog/recap-recurring.sql"),
                 new ClassPathResource("db/changelog/export-premium.sql")).execute(source);
         var vault = new AiVault(prior, Base64.getEncoder().encodeToString(new byte[32]), "");
-        var admin = new StarsAdminController(prior, vault, "configured", true, 999L);
+        var admin = new StarsAdminController(prior, vault, "configured", 999L);
         var page = admin.overview(DashboardTestUsers.admin(), 0, 20);
         assertThat(page.summary().enabled()).isTrue();
         assertThat(page.summary().salesPaused()).isFalse();
@@ -555,12 +604,12 @@ class StarsAdminControllerTest {
 
         String key = Base64.getEncoder().encodeToString(new byte[32]);
         AiVault disabledVault = new AiVault(db, "", "");
-        var noKey = new StarsAdminController(db, controllerVault(key), "", true, 999L);
-        var disabledBilling = new StarsAdminController(db, controllerVault(key), "configured", false, 999L);
-        var noSupport = new StarsAdminController(db, controllerVault(key), "configured", true, 0);
-        var vaultOff = new StarsAdminController(db, disabledVault, "configured", true, 999L);
+        var noKey = new StarsAdminController(db, controllerVault(key), "", 999L);
+        var configured = new StarsAdminController(db, controllerVault(key), "configured", 999L);
+        var noSupport = new StarsAdminController(db, controllerVault(key), "configured", 0);
+        var vaultOff = new StarsAdminController(db, disabledVault, "configured", 999L);
         assertThat(noKey.overview(DashboardTestUsers.admin(), 0, 20).summary().enabled()).isFalse();
-        assertThat(disabledBilling.overview(DashboardTestUsers.admin(), 0, 20).summary().enabled()).isFalse();
+        assertThat(configured.overview(DashboardTestUsers.admin(), 0, 20).summary().enabled()).isTrue();
         assertThat(noSupport.overview(DashboardTestUsers.admin(), 0, 20).summary().enabled()).isFalse();
         assertThat(vaultOff.overview(DashboardTestUsers.admin(), 0, 20).summary().enabled()).isFalse();
     }
