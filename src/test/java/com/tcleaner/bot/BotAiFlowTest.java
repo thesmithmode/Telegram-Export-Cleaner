@@ -300,7 +300,7 @@ class BotAiFlowTest {
         var original = "ai:summary:" + java.util.UUID.randomUUID();
         var row = new InlineKeyboardRow(InlineKeyboardButton.builder().text("Recap").callbackData(original).build());
         var card = editPassCard(original, InlineKeyboardMarkup.builder().keyboard(List.of(row)).build());
-        assertThat(cardActions(card)).contains(BotKeyboards.NEW_EXPORT, ExportBot.CB_SETTINGS_OPEN,
+        assertThat(cardActions(card)).doesNotContain(BotKeyboards.NEW_EXPORT).contains(ExportBot.CB_SETTINGS_OPEN,
                 BotKeyboards.SETTINGS_BACK).doesNotContain(original);
         verify(adapter, never()).generateRecap(any(), any(), anyString(), anyString());
     }
@@ -490,7 +490,7 @@ class BotAiFlowTest {
                 List.of(new RecapPasses.Bucket(1999000000,40),new RecapPasses.Bucket(2000000000,320)))));
         callback(OWNER,"ai:pass");
         verify(messenger).sendSensitive(eq(OWNER),org.mockito.ArgumentMatchers.argThat(t -> t.contains("360") && t.contains("40")
-                && t.contains("320") && t.split("MSK").length == 3),any());
+                && t.contains("320") && t.split("MSK", -1).length == 3),any());
     }
 
     @Test
@@ -1541,9 +1541,12 @@ class BotAiFlowTest {
                 String.class, export).stream().findFirst().flatMap(id -> vault.unsentAnswer(OWNER, id)).orElse("");
     }
 
-    @Test
-    void originalDocumentCanRecoverPaidAnswerAfterOfferExpiresButCannotRedownload() throws Exception {
-        String id = vault.offer(OWNER, 10, bytes(EXPORT).length);
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void originalDocumentCanRecoverPaidAnswerAfterOfferExpiresButCannotRedownload(boolean prepared) throws Exception {
+        String id = prepared ? vault.prepareOffer(OWNER, bytes(EXPORT).length)
+                : vault.offer(OWNER, 10, bytes(EXPORT).length);
+        if (prepared) vault.bindOffer(OWNER, id, 10);
         vault.materialize(OWNER, id, 10, bytes(EXPORT));
         String delivery = vault.rememberRecap(OWNER, id, new AiVault.Credential("managed", "daily", true),
                 "Saved question", false, MODEL, "Saved answer");
@@ -1748,7 +1751,7 @@ class BotAiFlowTest {
         verify(messenger).tryEditMessageWithOutcome(eq(OWNER), eq(61), anyString(), keyboard.capture());
         assertThat(keyboard.getValue().getKeyboard().getFirst().getFirst().getText()).startsWith("🔒");
         callback(OWNER, lastEditedButton(61, smaller + ":24h"), 61);
-        assertThat(lastEditedButton(61, BotKeyboards.NEW_EXPORT)).isEqualTo(BotKeyboards.NEW_EXPORT);
+        assertThat(lastEditedButton(61, BotKeyboards.SETTINGS_BACK)).isEqualTo(BotKeyboards.SETTINGS_BACK);
         verify(producer, never()).enqueueShorter(anyLong(), anyLong(), any());
     }
 
@@ -1959,7 +1962,7 @@ class BotAiFlowTest {
         var other = new AiProviders.Model("another-fixture", 28_000, null, null);
         vault.saveProfile(OWNER, "openai", bytes(REPLACEMENT), other);
         callback(OWNER, retry);
-        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith("Different key"),
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith("🔑 Different key"),
                 any(InlineKeyboardMarkup.class));
         verify(adapter).generateRecap(any(), any(), anyString(), eq(EXPORT));
     }
@@ -3047,7 +3050,7 @@ class BotAiFlowTest {
                 .getStatusCode().value()).isEqualTo(400);
         assertThat(controller.offer(new AiExportController.OfferRequest(-1, 10, 100))
                 .getStatusCode().value()).isEqualTo(400);
-        assertThat(controller.offer(new AiExportController.OfferRequest(OWNER, 0, 100))
+        assertThat(controller.offer(new AiExportController.OfferRequest(OWNER, -1, 100))
                 .getStatusCode().value()).isEqualTo(400);
         var users = mock(BotUserUpserter.class);
         when(users.getLanguage(OWNER)).thenThrow(new IllegalStateException("synthetic DB failure"));
@@ -3567,7 +3570,7 @@ class BotAiFlowTest {
         var standard = endpoint.offer(new AiExportController.OfferRequest(OWNER, 10, 2_048)).getBody();
         var large = endpoint.offer(new AiExportController.OfferRequest(OWNER, 11, AiVault.MAX_BYTES + 1L)).getStatusCode().value();
 
-        assertThat(standard).containsEntry("label", "Zusammenfassung");
+        assertThat(standard).containsEntry("label", "📝 Zusammenfassung");
         assertThat(standard.get("callback")).startsWith("ai:offer:");
         assertThat(large).isEqualTo(404);
     }
@@ -4669,6 +4672,96 @@ class BotAiFlowTest {
                 org.mockito.ArgumentMatchers.contains("does not allow this account"), any());
         assertThat(vault.credentials(OWNER)).isEmpty();
         verify(adapter, never()).probeRecap(any(), any());
+    }
+
+    @Test
+    void backFollowsTheActualMenuProfileAndKeysPathOnEachMessage() {
+        serviceAccess();
+        var users = mock(com.tcleaner.dashboard.service.ingestion.BotUserUpserter.class);
+        when(users.resolveLanguage(OWNER)).thenReturn(com.tcleaner.core.BotLanguage.RU);
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        when(passes.recurringSalesOpen()).thenReturn(false);
+        var i18n = new BotI18n(new BotI18nConfig().botMessageSource());
+        var stars = new BotStars(null, passes, i18n, users, messenger, null, mock(RecapSubscriptions.class));
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "stars", stars);
+        var menu = new BotKeyboards(i18n);
+        org.springframework.test.util.ReflectionTestUtils.setField(menu, "passes", passes);
+        var buttons = menu.mainMenuKeyboard(com.tcleaner.core.BotLanguage.RU).getKeyboard().stream()
+                .flatMap(List::stream).toList();
+        assertThat(buttons).extracting(InlineKeyboardButton::getText)
+                .containsExactly("⭐ Подписки", "📅 Расписание", "⚙️ Настройки", "👤 Поддержка");
+        callback(OWNER, buttons.getFirst().getCallbackData(), 77);
+        assertThat(latestBack(77)).isEqualTo(BotKeyboards.SETTINGS_BACK);
+        callback(OWNER, "ai:pass", 78);
+        callback(OWNER, lastEditedButton(78, "ai:keys"), 78);
+        callback(OWNER, "ai:keys", 79);
+        assertThat(latestBack(79)).isEqualTo(ExportBot.CB_SETTINGS_OPEN);
+        assertThat(latestBack(78)).isEqualTo("ai:pass");
+        callback(OWNER, latestBack(78), 78);
+        assertThat(latestBack(78)).isEqualTo(ExportBot.CB_SETTINGS_OPEN);
+        when(passes.recurringSalesOpen()).thenReturn(true);
+        callback(OWNER, lastEditedButton(78, "ai:keys"), 78);
+        callback(OWNER, latestBack(78), 78);
+        callback(OWNER, lastEditedButton(78, "ai:plans"), 78);
+        assertThat(latestBack(78)).isEqualTo("ai:pass");
+        stars.support(OWNER, "/terms", 78);
+        assertThat(latestBack(78)).isEqualTo("ai:plans");
+        callback(OWNER, latestBack(78), 78);
+        assertThat(latestBack(78)).isEqualTo("ai:pass");
+    }
+
+    @Test
+    void expiredPreparedOfferCannotBindOrDownloadFromAnotherMessage() {
+        String id = vault.prepareOffer(OWNER, bytes(EXPORT).length);
+        jdbc.update("UPDATE ai_export_offers SET expires_at=0 WHERE id=?", id);
+        callbackForDocument(OWNER, "ai:offer:" + id, "expired-file");
+        assertThat(jdbc.queryForObject("SELECT message_id FROM ai_export_offers WHERE id=?", Integer.class, id))
+                .isZero();
+        verify(messenger, never()).readExportDocument(anyString(), anyInt());
+        verify(messenger).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("AI analysis or this export is unavailable"), isNull());
+    }
+
+    @Test
+    void boundOfferRejectsAnotherDocumentAndMissingDocumentCannotBind() {
+        String id = vault.prepareOffer(OWNER, bytes(EXPORT).length);
+        callback(OWNER, "ai:offer:" + id);
+        assertThat(jdbc.queryForObject("SELECT message_id FROM ai_export_offers WHERE id=?", Integer.class, id))
+                .isZero();
+        vault.bindOffer(OWNER, id, 11);
+        callbackForDocument(OWNER, "ai:offer:" + id, "wrong-file");
+        assertThat(vault.matchesDocument(OWNER, id, 11)).isTrue();
+        assertThat(vault.matchesDocument(OWNER, id, 10)).isFalse();
+        verify(messenger, never()).readExportDocument(anyString(), anyInt());
+    }
+
+    @Test
+    void supportMenuResetsOnlyTheTextCardNavigationBeforeOpeningPlans() {
+        var stars = mock(BotStars.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "stars", stars);
+        var msg = message(OWNER, "Support");
+        when(msg.getMessageId()).thenReturn(77);
+        var keyboard = InlineKeyboardMarkup.builder().keyboard(List.of(new InlineKeyboardRow(
+                InlineKeyboardButton.builder().text("Support").callbackData(BotKeyboards.FEEDBACK).build()))).build();
+        when(msg.getReplyMarkup()).thenReturn(keyboard);
+        callback(msg, "ai:plans");
+        verify(stars).resetNavigation(OWNER, 77);
+        verify(stars).subscription(OWNER, "ai:plans", 77);
+
+        var document = message(OWNER, null);
+        when(document.getMessageId()).thenReturn(78);
+        when(document.getReplyMarkup()).thenReturn(keyboard);
+        callback(document, "ai:plans");
+        verify(stars, never()).resetNavigation(OWNER, 78);
+        verify(stars).subscription(OWNER, "ai:plans");
+    }
+
+    private String latestBack(int card) {
+        return org.mockito.Mockito.mockingDetails(messenger).getInvocations().stream()
+                .filter(call -> List.of("editMessage", "tryEditMessageWithOutcome").contains(call.getMethod().getName()))
+                .filter(call -> call.getArgument(1, Integer.class) == card)
+                .map(call -> call.getArgument(3, InlineKeyboardMarkup.class))
+                .reduce((a,b) -> b).orElseThrow().getKeyboard().getLast().getFirst().getCallbackData();
     }
 
     @Test

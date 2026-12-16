@@ -283,6 +283,13 @@ public class BotAiFlow {
             String action = args[1];
             // Never edit the export document that owns a recap button, or a ForceReply prompt.
             int screenId = message.hasText() && message.getMessageId() != null ? message.getMessageId() : 0;
+            // A successful support request restores the main menu on the same Telegram message.
+            var keyboard = message.getReplyMarkup();
+            if (stars != null && screenId > 0 && keyboard != null && keyboard.getKeyboard() != null
+                    && keyboard.getKeyboard().stream().flatMap(List::stream)
+                    .anyMatch(button -> BotKeyboards.FEEDBACK.equals(button.getCallbackData()))) {
+                stars.resetNavigation(owner, screenId);
+            }
             switch (action) {
                 case "usebot" -> {
                     if (managed() && vault.useService(owner, validatedId(args[2]))) showKeys(owner, screenId, null);
@@ -393,7 +400,6 @@ public class BotAiFlow {
             clear(owner);
         }
         var lang = language(owner);
-        rows.add(row(i18n.msg(lang, "bot.button.new_export"), BotKeyboards.NEW_EXPORT));
         rows.add(row(i18n.msg(lang, "bot.settings.title"), ExportBot.CB_SETTINGS_OPEN));
         rows.add(row(i18n.msg(lang, "bot.button.main_menu"), BotKeyboards.SETTINGS_BACK));
         screen(owner, screenId, notice, rows);
@@ -607,7 +613,9 @@ public class BotAiFlow {
                         "ai:remove:" + key.provider() + ":" + key.revision()));
             }
         }
-        rows.add(row(backLabel(owner), ExportBot.CB_SETTINGS_OPEN));
+        if (stars != null) stars.visit(owner, screenId, "ai:keys");
+        String back = stars == null ? null : stars.backAction(owner, screenId, null);
+        rows.add(row(backLabel(owner), back != null ? back : ExportBot.CB_SETTINGS_OPEN));
         screen(owner, screenId, notice == null ? label(owner, "keys_title")
                 : label(owner, notice) + "\n\n" + label(owner, "keys_title"), rows);
     }
@@ -786,7 +794,7 @@ public class BotAiFlow {
         screen(owner, flow.screenId, label(owner, "probe_prompt", provider.label(), model.displayName(), price,
                 Integer.toString(AiProviders.probeOutputTokens(flow.provider, model))),
                 List.of(row(label(owner, "probe"), action(flow, "probe", Integer.toString(++flow.probeRevision))),
-                        row(label(owner, "models"), action(flow, "backmodels", ""))));
+                        row("🤖 " + label(owner, "models"), action(flow, "backmodels", ""))));
     }
 
     private void dispatchProbe(long owner, Flow flow) {
@@ -937,7 +945,7 @@ public class BotAiFlow {
                     ? label(owner, "extended_probe", Integer.toString(larger)) : label(owner, "regenerate");
             rows.add(row(title, action(flow, flow.probeAction, Integer.toString(++flow.probeRevision))));
         }
-        rows.add(row(label(owner, "models"), action(flow, "backmodels", "")));
+        rows.add(row("🤖 " + label(owner, "models"), action(flow, "backmodels", "")));
         rows.add(row(label(owner, "cancel_action"), "ai:cancelkey:" + flow.nonce));
         screen(owner, flow.screenId, label(owner, messageKey), rows);
     }
@@ -975,7 +983,13 @@ public class BotAiFlow {
         int messageId = message.getMessageId();
         // The file offer may expire before its later encrypted snapshot.
         // Match the exact original Telegram message before resuming delivery.
-        if (AiVault.offerId(owner, messageId).equals(id) && offerPendingDelivery(owner, id, 0)) return;
+        boolean bound = AiVault.offerId(owner, messageId).equals(id) || vault.matchesDocument(owner, id, messageId);
+        if (bound && offerPendingDelivery(owner, id, 0)) return;
+        // A confirmed Telegram callback can finish a binding whose HTTP reply
+        // was lost. The private chat and owner were checked before dispatch.
+        if (!bound && message.getDocument() != null) {
+            vault.bindOffer(owner, id, messageId);
+        }
         int bytes = vault.offerSize(owner, id, messageId);
         SnapshotDownload pending = snapshotDownloads.get(id);
         if (pending != null) {
@@ -1093,7 +1107,7 @@ public class BotAiFlow {
 
     private String profile(long owner, RecapPasses.Pass pass) {
         if (RecapPasses.FREE.equals(pass.id()) && pass.remaining() == 0) {
-            return freeLimit(owner, pass, passes.recurringSalesOpen()) + "\n" + label(owner, "service_terms");
+            return freeLimit(owner, pass, passes.recurringSalesOpen());
         }
         if (pass.buckets().size() > 1) {
             var format = java.time.format.DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm 'MSK'")
@@ -1103,13 +1117,13 @@ public class BotAiFlow {
                 summary.append("\n").append(label(owner, "paid_bucket", bucket.remaining(),
                         format.format(Instant.ofEpochSecond(bucket.expires()))));
             }
-            return summary + "\n" + label(owner, "service_terms");
+            return summary.toString();
         }
         String end = pass.expires() == 0 ? label(owner, "first_use")
                 : java.time.format.DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm 'MSK'")
                 .withZone(java.time.ZoneId.of("Europe/Moscow")).format(Instant.ofEpochSecond(pass.expires()));
         return label(owner, RecapPasses.FREE.equals(pass.id()) ? "free_profile" : "paid_profile",
-                pass.remaining(), end) + "\n" + label(owner, "service_terms");
+                pass.remaining(), end);
     }
 
     private void queue(long owner, Flow flow, BotWorkAdmission admission) {
@@ -1177,6 +1191,7 @@ public class BotAiFlow {
             say(owner, "off");
             return;
         }
+        if (stars != null) stars.visit(owner, screenId, "ai:pass");
         var active = passes.activeLegacy(owner);
         List<InlineKeyboardRow> rows = new ArrayList<>();
         String text;
@@ -1240,7 +1255,6 @@ public class BotAiFlow {
             else if (managed()) rows.add(row(label(owner, "profile"), "ai:pass"));
             rows.add(row(label(owner, "pass_personal"), action(flow, "pickrecap", "")));
             rows.add(row(label(owner, "return_export"), "ai:export:" + flow.exportId));
-            rows.add(row(i18n.msg(language(owner), "bot.button.new_export"), BotKeyboards.NEW_EXPORT));
             rows.add(row(i18n.msg(language(owner), "bot.button.main_menu"), BotKeyboards.SETTINGS_BACK));
             String limit = label(owner, !managed() && pass.expires() == 0 ? "pass_tomorrow" : "pass_limit");
             if (free && pass.remaining() <= 0) {
@@ -1446,7 +1460,7 @@ public class BotAiFlow {
             else rows.add(row(label(owner, "pass_personal"), action(flow, "pickrecap", "")));
         }
         if (flow.access == null && flow.recoveryId != null && !flow.newQuestion) {
-            rows.add(row(label(owner, "models"), action(flow, "oncemodels", "")));
+            rows.add(row("🤖 " + label(owner, "models"), action(flow, "oncemodels", "")));
             rows.add(row(label(owner, "other_connection"), action(flow, "pickrecap", "")));
         }
         rows.add(row(i18n.msg(language(owner), "bot.button.main_menu"), BotKeyboards.SETTINGS_BACK));
@@ -1622,7 +1636,7 @@ public class BotAiFlow {
     private String recapDisclosure(long owner, Flow flow) {
         if (flow.access != null) {
             var pass = flow.access;
-            if (managed()) return profile(owner, pass);
+            if (managed()) return profile(owner, pass) + "\n" + label(owner, "service_terms");
             return pass.expires() == 0
                     ? label(owner, "pass_free", pass.remaining(), pass.maxBytes()/1024, passes.disclosure(pass.id()))
                     : label(owner, "pass_route", pass.remaining(), passes.routes());
@@ -2118,7 +2132,7 @@ public class BotAiFlow {
                 rows.add(row(label(owner, "pass_title"), "ai:pass"));
             } else if (flow.unsent == null) {
                 rows.add(row(label(owner, "other_connection"), "ai:otherkey:" + id));
-                rows.add(row(label(owner, "models"), "ai:recovermodel:" + id));
+                rows.add(row("🤖 " + label(owner, "models"), "ai:recovermodel:" + id));
             }
             rows.add(row(label(owner, "return_export"), "ai:export:" + flow.exportId));
             if ("too_large".equals(message) && exportSources != null && exportSources.lookup(owner, flow.exportId)
@@ -2198,7 +2212,7 @@ public class BotAiFlow {
         if (passes != null && passes.recurringSalesOpen()) rows.add(row(label(owner, "tariffs"), "ai:plans"));
         else if (passes != null && passes.salesOpen()) rows.add(row(label(owner, "pass_title"), "ai:pass"));
         else rows.add(row(label(owner, "support_button"), "billing:support"));
-        rows.add(row(i18n.msg(lang, "bot.button.new_export"), BotKeyboards.NEW_EXPORT));
+        rows.add(row(i18n.msg(lang, "bot.button.main_menu"), BotKeyboards.SETTINGS_BACK));
         screen(owner, screenId, i18n.msg(lang, "bot.export.limit",
                 ExportAccess.firstFreeDate().format(BotInputParser.dateFormat())), rows);
     }
@@ -2544,7 +2558,7 @@ public class BotAiFlow {
     private void finishKeyScreen(long owner, Flow flow, String result) {
         if (flow.setupReturn != null) {
             screen(owner, flow.screenId, label(owner, result), List.of(
-                    row(label(owner, "recap_followup"), flow.setupReturn),
+                    row("💬 " + label(owner, "recap_followup"), flow.setupReturn),
                     row(backLabel(owner), "ai:keys")));
         } else if (flow.screenId > 0) {
             showKeys(owner, flow.screenId, result);
@@ -2559,6 +2573,7 @@ public class BotAiFlow {
             if (messenger.tryEditMessageWithOutcome(owner, messageId, message, keyboard)
                     != BotMessenger.EditOutcome.UPDATED) {
                 int replacement = messenger.sendAiStatusGetId(owner, message, keyboard);
+                if (stars != null) stars.copyNavigation(owner, messageId, replacement);
                 Flow active = flows.get(owner);
                 if (active != null && active.screenId == messageId && replacement > 0) {
                     active.screenId = replacement;

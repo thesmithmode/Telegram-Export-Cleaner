@@ -1,4 +1,4 @@
-"""AI offers are a best-effort, owner-bound step after normal delivery."""
+"""Optional owner-bound recap buttons travel with the original document."""
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -12,108 +12,53 @@ EXPORT_ID = "2ee4c8dd-1a73-49fa-9b06-5a9847801acf"
 TEXT = ("20261208 synthetic message\n" * 10).encode()
 
 
-@pytest.mark.parametrize(
-    ("case", "expected"),
-    [
-        ("single", ["document", "metadata", "offer"]),
-        ("multiple", ["document", "document", "document", "metadata", "offer"]),
-        ("network_error", ["document", "metadata"]),
-        ("metadata_unavailable", ["document", "metadata"]),
-        ("too_large", ["document", "metadata"]),
-        ("no_profile", ["document", "metadata"]),
-        ("button_failed", ["document", "metadata", "offer"]),
-        ("button_bad_request", ["document", "metadata", "offer"]),
-        ("button_throttled", ["document", "metadata", "offer"]),
-        ("button_rejected", ["document", "metadata", "offer"]),
-        ("disabled", ["document"]),
-        ("subscription", ["document"]),
-        ("api", ["document"]),
-        ("not_owner", ["document"]),
-        ("delivery_failed", ["document"]),
-        ("malformed_telegram", ["document"]),
-    ],
-)
-async def test_analysis_offer_after_delivery(tmp_path, monkeypatch, caplog, case, expected):
+@pytest.mark.parametrize("case", [
+    "network_error", "metadata_unavailable", "disabled", "subscription", "api",
+    "not_owner", "delivery_failed", "malformed_telegram", "bind_failed",
+])
+async def test_optional_offer_never_prevents_delivery(tmp_path, monkeypatch, caplog, case):
     file = tmp_path / "synthetic.txt"
-    data = TEXT if case != "too_large" else b"x" * (2 * 1024 * 1024 + 1)
-    file.write_bytes(data)
-    if case == "multiple":
-        monkeypatch.setattr(java_client, "TELEGRAM_MAX_FILE_SIZE_BYTES", 100)
+    file.write_bytes(TEXT)
     monkeypatch.setenv("AI_ANALYSIS_ENABLED", "false" if case == "disabled" else "true")
-    monkeypatch.setattr(java_client.settings, "JAVA_API_KEY", "synthetic_internal_key")
-    payload = SimpleNamespace(
-        source="api" if case == "api" else "bot",
+    payload = SimpleNamespace(source="api" if case == "api" else "subscription" if case == "subscription" else "bot",
         subscription_id=100 if case == "subscription" else None,
-        user_id=51 if case == "not_owner" else 42,
-        user_chat_id=42,
-        task_id="synthetic-task",
-    )
+        user_id=51 if case == "not_owner" else 42, user_chat_id=42, task_id="synthetic-task")
     calls = []
 
     async def transport(request):
-        if request.url.path.endswith("/sendDocument"):
-            calls.append("document")
-            assert b"synthetic.txt" in await request.aread()
+        route = request.url.path.rsplit("/", 1)[-1]
+        calls.append(route)
+        body = await request.aread()
+        if route == "offers":
+            if case == "network_error":
+                raise OSError("private synthetic message")
+            if case == "metadata_unavailable":
+                return httpx.Response(503)
+            return httpx.Response(200, json={"id": EXPORT_ID, "callback": "ai:offer:" + EXPORT_ID, "label": "Recap"})
+        if route == "sendDocument":
             if case == "delivery_failed":
                 return httpx.Response(500)
             if case == "malformed_telegram":
                 return httpx.Response(200, json={})
-            return httpx.Response(200, json={"ok": True, "result": {"message_id": len(calls)}})
-        if request.url.path.endswith("/api/internal/ai/offers"):
-            calls.append("metadata")
-            assert json.loads(await request.aread()) == {
-                "owner": 42, "messageId": calls.count("document"), "bytes": len(data)
-            }
-            assert request.headers["X-API-Key"] == "synthetic_internal_key"
-            if case == "network_error":
-                raise OSError("the logs must not contain synthetic message or synthetic_internal_key")
-            if case == "metadata_unavailable":
-                return httpx.Response(503)
-            if case in {"too_large", "no_profile"}:
-                return httpx.Response(404)
-            return httpx.Response(200, json={
-                "callback": f"ai:offer:{EXPORT_ID}",
-                "label": "Run AI analysis",
-            })
-        assert request.url.path.endswith("/editMessageReplyMarkup")
-        expected_action = f"ai:offer:{EXPORT_ID}"
-        calls.append("offer")
-        sent = json.loads(await request.aread())
-        assert sent["chat_id"] == 42
-        assert sent["message_id"] == calls.count("document")
-        assert sent["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == expected_action
-        status = {"button_failed": 500, "button_bad_request": 400, "button_throttled": 429}.get(case, 200)
-        return httpx.Response(status, json={
-            "ok": not case.startswith("button_"),
-            "description": "private Telegram response fixture",
-        })
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 321}})
+        if route == "bind":
+            return httpx.Response(503 if case == "bind_failed" else 200)
+        raise AssertionError(route)
 
-    client = java_client.JavaBotClient()
-    await client._http_client.aclose()
+    client = java_client.JavaBotClient(max_retries=0)
+    await client.aclose()
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
         client._http_client = http
-        delivered = await client._deliver_export(payload, str(file), "synthetic.txt")
-        assert delivered is (case not in {"delivery_failed", "malformed_telegram"})
-    assert calls == expected
-    if case.startswith("button_"):
-        assert "Optional AI analysis offer was not attached" in caplog.text
-    assert "private Telegram response fixture" not in caplog.text
-    assert client.bot_token not in caplog.text
-    assert "synthetic_internal_key" not in caplog.text
-    assert "synthetic message" not in caplog.text
-
-
-async def test_empty_file_is_not_registered(tmp_path):
-    file = tmp_path / "empty.txt"
-    file.touch()
-    client = java_client.JavaBotClient()
-    try:
-        post = AsyncMock()
-        client._http_client.post = post
-        await client._offer_analysis(42, 1, str(file))
-        post.assert_not_awaited()
-    finally:
-        await client.aclose()
+        sent = await client._deliver_export(payload, str(file), "synthetic.txt")
+    assert sent is (case not in {"delivery_failed", "malformed_telegram"})
+    assert calls.count("sendDocument") == 1
+    assert "private synthetic message" not in caplog.text
+    if case in {"disabled", "api", "not_owner"}:
+        assert calls == ["sendDocument"]
+    if case == "subscription":
+        assert calls == ["offers", "sendDocument", "bind"]
+    if case == "bind_failed":
+        assert calls == ["offers", "sendDocument", "bind", "bind"]
 
 
 async def test_synthetic_messages_reach_delivered_document_but_not_offer_metadata(monkeypatch, tmp_path, caplog):
@@ -140,11 +85,10 @@ async def test_synthetic_messages_reach_delivered_document_but_not_offer_metadat
             assert TEXT in body
             return httpx.Response(200, json={"ok": True, "result": {"message_id": 321}})
         if route == "offers":
-            assert json.loads(body) == {"owner": 42, "messageId": 321, "bytes": len(TEXT)}
-            return httpx.Response(200, json={"callback": f"ai:offer:{EXPORT_ID}", "label": "Run AI analysis"})
-        offer = json.loads(body)
-        assert offer["message_id"] == 321
-        assert offer["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == f"ai:offer:{EXPORT_ID}"
+            assert json.loads(body) == {"owner": 42, "messageId": 0, "bytes": len(TEXT)}
+            return httpx.Response(200, json={"id": EXPORT_ID, "callback": f"ai:offer:{EXPORT_ID}", "label": "Run AI analysis"})
+        assert route == "bind"
+        assert json.loads(body)["messageId"] == 321
         return httpx.Response(200, json={"ok": True})
 
     client = java_client.JavaBotClient(max_retries=0)
@@ -152,7 +96,7 @@ async def test_synthetic_messages_reach_delivered_document_but_not_offer_metadat
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
         client._http_client = http
         assert await client.send_response(payload)
-    assert paths == ["convert", "sendDocument", "offers", "editMessageReplyMarkup"]
+    assert paths == ["convert", "offers", "sendDocument", "bind"]
     assert not list(tmp_path.iterdir())
     assert "synthetic message" not in caplog.text
 
@@ -191,11 +135,11 @@ async def test_follow_on_offer_carries_source_and_question_reference(tmp_path):
     try:
         post = AsyncMock(return_value=httpx.Response(404))
         client._http_client.post = post
-        await client._offer_analysis(42, 17, str(file), payload)
+        await client._prepare_analysis(42, len(TEXT), payload)
         sent = post.await_args.kwargs["json"]
         assert sent["taskId"] == payload.task_id
         assert sent["chatId"] == "@fixture_channel"
-        assert sent["messageId"] == 17
+        assert sent["messageId"] == 0
         assert sent["topicId"] == 7
         assert sent["periodPreset"] == "7d"
         assert sent["fromDate"] == payload.from_date

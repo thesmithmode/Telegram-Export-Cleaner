@@ -1035,8 +1035,8 @@ class JavaBotClient:
         preserve_links = getattr(payload, "preserve_links", False)
         ai_requested = (
             os.environ.get("AI_ANALYSIS_ENABLED", "").lower() == "true"
-            and payload.source == "bot"
-            and payload.subscription_id is None
+            and ((payload.source == "bot" and payload.subscription_id is None)
+                 or (payload.source == "subscription" and payload.subscription_id is not None))
             and owner is not None and owner > 0 and owner == payload.user_chat_id
         )
         labels = {"24h": "hours24", "3d": "days3", "7d": "days7", "30d": "days30"}
@@ -1058,65 +1058,78 @@ class JavaBotClient:
                 payload.user_chat_id, payload.task_id, file_path, filename=filename,
                 **options,
             )
+        size = os.path.getsize(file_path)
+        offer = None
+        if size >= 1048576:
+            notice = msg(language, "recap_size_notice")
+            options["export_caption"] = f"{caption} · {notice}" if caption else f"{msg(language, 'complete')} · {notice}"
+        elif size > 0:
+            # A confirmed receipt can be replayed after a lost worker response.
+            # Its original message already owns its button.
+            if self.delivery_receipt_lookup is not None:
+                try:
+                    confirmed = await self.delivery_receipt_lookup(payload.task_id, filename)
+                except Exception:
+                    logger.warning("Export receipt lookup failed")
+                    return False
+                if confirmed is not None:
+                    # Let the normal receipt path record completion as well.
+                    return await self._send_file_path_to_user(
+                        owner, payload.task_id, file_path, filename=filename, **options,
+                    )
+            offer = await self._prepare_analysis(owner, size, payload)
+
+        if offer is not None:
+            options["reply_markup"] = {"inline_keyboard": [[{
+                "text": offer["label"], "callback_data": offer["callback"],
+            }]]}
         sent_messages: list[int] = []
         sent = await self._send_file_path_to_user(
-            owner, payload.task_id, file_path, filename=filename, sent_messages=sent_messages,
-            **options,
+            owner, payload.task_id, file_path, filename=filename, sent_messages=sent_messages, **options,
         )
-        if sent and sent_messages:
-            await self._offer_analysis(owner, sent_messages[-1], file_path, payload)
+        if sent and sent_messages and offer is not None:
+            # Binding is idempotent. A failed bind never causes a second upload.
+            for _ in range(2):
+                try:
+                    response = await self._post(
+                        f"{self.base_url}/api/internal/ai/bind", headers=self._java_api_headers(),
+                        json={"owner": owner, "id": offer["id"], "messageId": sent_messages[-1]}, timeout=5,
+                    )
+                    if response.status_code == 200:
+                        break
+                except Exception:
+                    pass
+            else:
+                logger.warning("Recap button binding was not confirmed")
         return sent
 
-    async def _offer_analysis(self, owner: int, message_id: int, file_path: str, payload=None) -> None:
-        # Optional: anything that fails here leaves delivery successful.
-
+    async def _prepare_analysis(self, owner: int, size: int, payload) -> Optional[dict]:
+        # Optional registration must never prevent document delivery.
         try:
-            size = os.path.getsize(file_path)
-            if size <= 0:
-                return
             response = await self._post(
-                f"{self.base_url}/api/internal/ai/offers",
-                headers=self._java_api_headers(),
-                json={"owner": owner, "messageId": message_id, "bytes": size,
+                f"{self.base_url}/api/internal/ai/offers", headers=self._java_api_headers(),
+                json={"owner": owner, "messageId": 0, "bytes": size,
                       **({
-                          "chatId": payload.chat_id,
-                          "taskId": payload.task_id,
-                          "topicId": payload.topic_id,
-                          "limit": payload.limit,
-                          "offsetId": payload.offset_id,
-                          "periodPreset": payload.period_preset,
-                          "fromDate": payload.from_date,
-                          "toDate": payload.to_date,
-                          "keywords": payload.keywords,
-                          "excludeKeywords": payload.exclude_keywords,
-                          "preserveLinks": payload.preserve_links,
-                          "recoveryId": payload.recovery_id,
-                      } if payload is not None and getattr(payload, "chat_id", None) is not None else {})},
-                timeout=5,
+                          "chatId": payload.chat_id, "taskId": payload.task_id,
+                          "topicId": payload.topic_id, "limit": payload.limit,
+                          "offsetId": payload.offset_id, "periodPreset": payload.period_preset,
+                          "fromDate": payload.from_date, "toDate": payload.to_date,
+                          "keywords": payload.keywords, "excludeKeywords": payload.exclude_keywords,
+                          "preserveLinks": payload.preserve_links, "recoveryId": payload.recovery_id,
+                      } if getattr(payload, "chat_id", None) is not None else {})}, timeout=5,
             )
-            if response.status_code != 200:
-                return
-            offer = response.json()
-            markup = await self._post(
-                f"https://api.telegram.org/bot{self.bot_token}/editMessageReplyMarkup",
-                json={
-                    "chat_id": owner,
-                    "message_id": message_id,
-                    "reply_markup": {"inline_keyboard": [[{
-                        "text": offer["label"],
-                        "callback_data": offer["callback"],
-                    }]]},
-                },
-                timeout=5,
-            )
-            if markup.status_code != 200 or markup.json().get("ok") is not True:
-                logger.warning("Optional AI analysis offer was not attached (HTTP %s)", markup.status_code)
+            if response.status_code == 200:
+                offer = response.json()
+                if all(isinstance(offer.get(k), str) and offer[k] for k in ("id", "callback", "label")):
+                    return offer
         except Exception:
-            logger.warning("Optional AI analysis offer was not attached")
+            pass
+        logger.warning("Recap button registration was not confirmed")
+        return None
 
     async def _send_file_path_to_user(
         self, chat_id, task_id, file_path, filename, sent_messages=None, preserve_links=False,
-        export_caption=None, language=None,
+        export_caption=None, language=None, reply_markup=None,
     ) -> bool:
         file_size = os.path.getsize(file_path)
         max_parts = 20
@@ -1124,6 +1137,8 @@ class JavaBotClient:
             logger.warning("Export %s exceeds the Telegram multipart limit", task_id)
             return False
         capture = {"sent_messages": sent_messages} if sent_messages is not None else {}
+        if reply_markup is not None:
+            capture["reply_markup"] = reply_markup
 
         if file_size <= TELEGRAM_MAX_FILE_SIZE_BYTES:
             if _document_confirmation.get() is not None:
@@ -1303,7 +1318,7 @@ class JavaBotClient:
         return message_id if type(message_id) is int and message_id > 0 else None
 
     async def _send_single_file(
-        self, chat_id, task_id, document, filename, caption, sent_messages=None, *, complete_bytes=None,
+        self, chat_id, task_id, document, filename, caption, sent_messages=None, *, complete_bytes=None, reply_markup=None,
     ) -> bool:
         confirm = _document_confirmation.get() if complete_bytes is not None else None
         url = f"https://api.telegram.org/bot{self.bot_token}/sendDocument"
@@ -1319,7 +1334,7 @@ class JavaBotClient:
             for attempt in range(3):
                 response = await self._post(
                     url,
-                    data={"chat_id": chat_id, "caption": caption},
+                    data={"chat_id": chat_id, "caption": caption, **({"reply_markup": json.dumps(reply_markup, ensure_ascii=False)} if reply_markup else {})},
                     files={"document": (filename, document, "text/plain")},
                     timeout=self._tg_timeout,
                 )

@@ -557,6 +557,13 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
             publishBotUserSeen(callback.getFrom());
             String action = callback.getData();
             long owner = callback.getFrom().getId();
+            commandHandler.cancelPendingSupport(owner);
+            if (stars != null && action != null && (CB_SETTINGS_OPEN.equals(action)
+                    || BotKeyboards.SETTINGS_BACK.equals(action) || BotKeyboards.FEEDBACK.equals(action)
+                    || action.startsWith(CB_BACK_TO_MAIN) || action.startsWith(CB_BACK_TO_DATE_CHOICE))
+                    && callback.getMessage().getMessageId() != null) {
+                stars.resetNavigation(owner, callback.getMessage().getMessageId());
+            }
             if (action != null && action.startsWith(CB_LANG_PREFIX)) {
                 callbackHandler.handleCallbackSafe(callback, admission);
                 return;
@@ -572,11 +579,20 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
                         && card.getMessageId() != null ? card.getMessageId() : 0;
                 if ("billing:back".equals(action)) {
                     messenger.deleteSensitiveMessage(owner, callback.getMessage().getMessageId());
-                } else if ("billing:terms".equals(action) || "billing:support".equals(action)) {
+                } else if ("billing:support".equals(action) || "billing:help".equals(action)
+                        || "billing:refund".equals(action)) {
+                    String back = BotKeyboards.SETTINGS_BACK;
+                    if (stars != null && panel > 0) {
+                        stars.visit(owner, panel, "billing:support");
+                        back = stars.backAction(owner, panel, BotKeyboards.SETTINGS_BACK);
+                    }
+                    if (aiFlow != null) aiFlow.clearCancelledFlow(owner);
+                    int replacement = commandHandler.promptSupport(owner, owner, panel, back);
+                    if (stars != null && replacement != panel) stars.copyNavigation(owner, panel, replacement);
+                } else if ("billing:terms".equals(action)) {
                     if (stars != null) {
-                        String command = "billing:terms".equals(action) ? "/terms" : "/paysupport";
-                        if (panel > 0) stars.support(owner, command, panel);
-                        else stars.support(owner, command);
+                        if (panel > 0) stars.support(owner, "/terms", panel);
+                        else stars.support(owner, "/terms");
                     }
                 } else if (commandHandler.promptBilling(owner, action, panel) && aiFlow != null) {
                     aiFlow.clearCancelledFlow(owner);
@@ -635,6 +651,14 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
                 message.setText(command.group(1) + input.substring(command.end()));
             }
         }
+        if (message.hasText() && message.getText().stripLeading().startsWith("/")) {
+            commandHandler.cancelPendingSupport(sender);
+        }
+        if ("/paysupport".equals(message.getText())) {
+            if (aiFlow != null) aiFlow.clearCancelledFlow(sender);
+            commandHandler.promptSupport(sender, sender, 0, BotKeyboards.SETTINGS_BACK);
+            return;
+        }
         if (stars != null && stars.support(message.getFrom().getId(), message.getText())) return;
         if (commandHandler.needsLanguage(message.getFrom().getId())) {
             // A pasted credential still needs protection on the very first update.
@@ -647,9 +671,10 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
         if (aiFlow != null && aiFlow.message(message, admission)) {
             return;
         }
-        if (message.hasText() && message.getReplyToMessage() != null
+        if (message.hasText()
                 && commandHandler.handleFeedbackReply(message.getFrom().getId(),
-                        message.getReplyToMessage().getMessageId(), message.getText().strip())) {
+                        message.getReplyToMessage() == null ? null : message.getReplyToMessage().getMessageId(),
+                        message.getText().strip())) {
             return;
         }
         if (subscriptionCommands != null && subscriptionCommands.handle(message)) {
