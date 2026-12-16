@@ -11,6 +11,7 @@ class Element {
     setAttribute(name, value) { this[name] = value; }
     removeAttribute(name) { delete this[name]; }
     click() { return this.listeners.click?.({preventDefault() {}}) ?? this.onclick?.({preventDefault() {}}); }
+    reportValidity() { return true; }
     focus() {}
     showModal() { this.open = true; }
     close() { this.open = false; this.listeners.close?.(); }
@@ -92,6 +93,15 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
     byId("stars-gift-reason").value = "welcome";
     await byId("stars-gift-form").listeners.submit({preventDefault() {}});
     assert.deepEqual(posts[1], ["/dashboard/api/stars/gift", {owner: 42, planId: "plus", quota: 320, days: 30, reason: "welcome"}]);
+    const paidRow = byId("stars-plans-body").children[1];
+    paidRow.children[1].children[0].value = "1";
+    paidRow.all("button")[0].click();
+    assert.equal(byId("stars-dialog").open, false);
+    paidRow.children[1].children[0].value = "350";
+    paidRow.children[2].children[0].value = "330";
+    paidRow.all("button")[0].click();
+    await byId("stars-action-form").listeners.submit({preventDefault() {}});
+    assert.deepEqual(posts.pop(), ["/dashboard/api/stars/plans/plus", {price: 350, quota: 330, enabled: true, revision: 1}]);
     await byId("stars-tab-rights").click();
     await Promise.resolve();
     byId("stars-owner-filter").value = "42";

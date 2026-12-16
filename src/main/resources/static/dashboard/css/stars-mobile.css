@@ -32,7 +32,7 @@
         display: block; margin: 0 0 2px; font-size: 11px; line-height: 1.3;
     }
     .stars-ledger td:last-child:empty { display: none; }
-    .stars-ledger input[type="number"] { width: 100%; max-width: 100%; box-sizing: border-box; }
+    .stars-ledger input[type="number"] { width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box; }
     .stars-ledger progress { max-width: 100%; }
     .stars-pager { padding: 8px; gap: 8px; }
     .stars-pager .btn { padding-inline: 8px; }
@@ -60,7 +60,7 @@
     #stars-plans-table td:nth-child(5) { grid-column: 2; grid-row: 3; }
     #stars-plans-table td:last-child { grid-column: 2; grid-row: 4; justify-self: end; }
     #stars-plans-table td:last-child .btn { width: auto; }
-    #stars-plans-table input[type="number"] { width: 100%; max-width: 100%; }
+    #stars-plans-table input[type="number"] { width: 100%; min-width: 0; max-width: 100%; }
     .stars-ledger td:has(> .btn) { grid-column: 1 / -1; text-align: end; }
     .stars-ledger td:has(> .btn)::before { display: none !important; }
     .stars-ledger td:has(> .btn) .btn + .btn { margin-inline-start: 4px; }
