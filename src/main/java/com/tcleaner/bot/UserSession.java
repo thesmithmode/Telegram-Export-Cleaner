@@ -99,8 +99,16 @@ public class UserSession {
         touch();
     }
 
+    // Support reuses the menu message. Only a separate ForceReply prompt may be deleted.
+    synchronized boolean leaveSupportPanel() {
+        if (!"billing:support".equals(billingAction)) return false;
+        feedbackReplyId = 0;
+        billingAction = null;
+        return true;
+    }
+
     synchronized int resetAndTakePrompt() {
-        int prompt = feedbackReplyId;
+        int prompt = leaveSupportPanel() ? 0 : feedbackReplyId;
         reset();
         return prompt;
     }

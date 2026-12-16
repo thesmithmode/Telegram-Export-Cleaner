@@ -1846,35 +1846,30 @@ class ExportBotTest {
     }
 
     @Test
-    void feedbackButtonAcceptsOnlyOneReplyToTheCurrentPromptAndUsesTheExistingService() {
+    void supportAcceptsPlainInputOrReplyOnceAndBackCancelsInput() {
         var feedback = mock(FeedbackService.class);
         var handler = org.springframework.test.util.ReflectionTestUtils.getField(bot, "commandHandler");
         org.springframework.test.util.ReflectionTestUtils.setField(handler, "feedback", feedback);
-        when(feedback.submit(51L, "fixture")).thenReturn(FeedbackService.Result.SENT);
-        when(messengerMock.askSensitiveReply(eq(51L), anyString())).thenReturn(71, 72, 0);
+        when(feedback.submitBilling(eq(51L), eq("billing:support"), anyString())).thenReturn(FeedbackService.Result.SENT);
+        when(messengerMock.editMessage(eq(51L), eq(777), anyString(), any())).thenReturn(777);
         bot.consume(createCallbackUpdate(51L, BotKeyboards.FEEDBACK));
         bot.consume(createTextMessageUpdate(51L, "fixture"));
-        var reply = createTextMessageUpdate(51L, "fixture");
+        verify(feedback).submitBilling(51L, "billing:support", "fixture");
+        verify(messengerMock).editMessage(eq(51L), eq(777), eq(i18n.msg(BotLanguage.RU, "bot.feedback.sent")), any());
+        bot.consume(createCallbackUpdate(51L, BotKeyboards.FEEDBACK));
+        var reply = createTextMessageUpdate(51L, "reply");
         var prompt = new Message();
-        prompt.setMessageId(70);
+        prompt.setMessageId(777);
         reply.getMessage().setReplyToMessage(prompt);
         bot.consume(reply);
-        verify(feedback, never()).submit(anyLong(), anyString());
-
-        prompt.setMessageId(71);
         bot.consume(reply);
-        bot.consume(reply);
-        verify(messengerMock).editMessage(eq(51L), eq(777), eq(i18n.msg(BotLanguage.RU, "bot.feedback.sent")), any());
-        verify(messengerMock).deleteSensitiveMessage(51L, 71);
-
+        verify(feedback).submitBilling(51L, "billing:support", "reply");
         bot.consume(createCallbackUpdate(51L, BotKeyboards.FEEDBACK));
-        bot.consume(createCallbackUpdate(51L, ExportBot.CB_BACK_TO_MAIN));
-        verify(messengerMock).deleteSensitiveMessage(51L, 72);
-        prompt.setMessageId(72);
-        bot.consume(reply);
-        bot.consume(createCallbackUpdate(51L, BotKeyboards.FEEDBACK));
-        verify(messengerMock).send(51L, i18n.msg(BotLanguage.RU, "bot.feedback.usage"));
-        verify(feedback).submit(51L, "fixture");
+        bot.consume(createCallbackUpdate(51L, BotKeyboards.SETTINGS_BACK));
+        bot.consume(createTextMessageUpdate(51L, "cancelled"));
+        verify(feedback, never()).submitBilling(anyLong(), anyString(), eq("cancelled"));
+        verify(messengerMock, never()).deleteSensitiveMessage(51L, 777);
+        verify(messengerMock, never()).askSensitiveReply(eq(51L), anyString());
     }
 
     @Test
@@ -1968,12 +1963,13 @@ class ExportBotTest {
         when(messengerMock.askSensitiveReply(anyLong(), anyString())).thenReturn(71);
         bot.consume(createCallbackUpdate(52L, "billing:reply:51"));
         verify(messengerMock, never()).askSensitiveReply(anyLong(), anyString());
+        when(messengerMock.editMessage(eq(52L), eq(777), anyString(), any())).thenReturn(777);
         var refund = createCallbackUpdate(52L, "billing:refund");
         ((Message) refund.getCallbackQuery().getMessage()).setText("Поддержка");
         bot.consume(refund);
-        verify(messengerMock).editMessage(eq(52L), eq(777), eq(i18n.msg(BotLanguage.RU, "bot.ai.refund_button")), any());
+        verify(messengerMock).editMessage(eq(52L), eq(777), eq(i18n.msg(BotLanguage.RU, "bot.feedback.reply")), any());
         var prompt = new Message();
-        prompt.setMessageId(71);
+        prompt.setMessageId(777);
         var request = createTextMessageUpdate(52L, "fixture refund");
         request.getMessage().setReplyToMessage(prompt);
         bot.consume(request);
@@ -1985,6 +1981,7 @@ class ExportBotTest {
         var action = keyboard.getValue().getKeyboard().getFirst().getFirst().getCallbackData();
         assertThat(action).isEqualTo("billing:reply:52");
         bot.consume(createCallbackUpdate(999L, action));
+        prompt.setMessageId(71);
         var answer = createTextMessageUpdate(999L, "fixture answer");
         answer.getMessage().setReplyToMessage(prompt);
         when(messengerMock.sendSensitive(52L, "fixture answer", null)).thenReturn(false, true);
