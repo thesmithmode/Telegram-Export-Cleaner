@@ -24,6 +24,7 @@ async def test_optional_offer_never_prevents_delivery(tmp_path, monkeypatch, cap
         subscription_id=100 if case == "subscription" else None,
         user_id=51 if case == "not_owner" else 42, user_chat_id=42, task_id="synthetic-task")
     calls = []
+    bindings = []
 
     async def transport(request):
         route = request.url.path.rsplit("/", 1)[-1]
@@ -40,8 +41,9 @@ async def test_optional_offer_never_prevents_delivery(tmp_path, monkeypatch, cap
                 return httpx.Response(500)
             if case == "malformed_telegram":
                 return httpx.Response(200, json={})
-            return httpx.Response(200, json={"ok": True, "result": {"message_id": 321}})
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 321, "document": {"file_id": "doc"}}})
         if route == "bind":
+            bindings.append(json.loads(body))
             return httpx.Response(503 if case == "bind_failed" else 200)
         raise AssertionError(route)
 
@@ -57,6 +59,10 @@ async def test_optional_offer_never_prevents_delivery(tmp_path, monkeypatch, cap
         assert calls == ["sendDocument"]
     if case == "subscription":
         assert calls == ["offers", "sendDocument", "bind"]
+        assert bindings == [{"id": EXPORT_ID, "owner": 42, "messageId": 321,
+                             "subscriptionId": 100, "taskId": payload.task_id, "fileId": "doc"}]
+    else:
+        assert all("fileId" not in binding for binding in bindings)
     if case == "bind_failed":
         assert calls == ["offers", "sendDocument", "bind", "bind"]
 

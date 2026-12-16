@@ -110,6 +110,7 @@ public class AiVault {
         }
         int credentials = rewrapCredentials();
         int snapshots = rewrapSnapshots()
+                + rewrapTransient("ai_schedules", "instruction", "schedule")
                 + rewrapTransient("ai_export_sources", "metadata", "shorter-export")
                 + rewrapTransient("ai_recap_recovery", "instruction", "recap")
                 + rewrapTransient("ai_shorter_questions", "instruction", "recap")
@@ -234,15 +235,55 @@ public class AiVault {
                 (rs, row) -> new Credential(rs.getString(1), rs.getString(2), rs.getBoolean(3)), owner);
     }
 
+    public record Connection(String id, String label, Credential credential) { }
+
+    public List<Connection> connections(long owner) {
+        return db.query("""
+                SELECT key_id,label,provider,revision,verified FROM ai_credentials WHERE owner=? ORDER BY provider,rowid
+                """, (rs, i) -> new Connection(rs.getString(1), rs.getString(2),
+                new Credential(rs.getString(3), rs.getString(4), rs.getBoolean(5))), owner);
+    }
+
+    public java.util.Optional<Profile> namedProfile(long owner, String id) {
+        return connections(owner).stream().filter(c -> c.id().equals(id)).findFirst()
+                .flatMap(c -> profiles(owner).stream().filter(p -> p.credential().equals(c.credential())).findFirst());
+    }
+
+    public boolean rename(long owner, String revision, String label) {
+        if (label == null || label.isBlank() || label.length() > 32 || AiProviders.recognizableKey(label)
+                || label.codePoints().anyMatch(c -> Character.isISOControl(c) || Character.getType(c) == Character.FORMAT)) {
+            return false;
+        }
+        return db.update("UPDATE ai_credentials SET label=? WHERE owner=? AND revision=?", label.strip(), owner, revision) == 1;
+    }
+
+    @Transactional
     public void save(long owner, String provider, byte[] key, boolean verified) {
+        store(owner, provider, key, verified, firstRevision(owner, provider));
+    }
+
+    private String firstRevision(long owner, String provider) {
+        return db.query("SELECT revision FROM ai_credentials WHERE owner=? AND provider=? ORDER BY rowid LIMIT 1",
+                (rs, i) -> rs.getString(1), owner, provider).stream().findFirst().orElse(null);
+    }
+
+    private String store(long owner, String provider, byte[] key, boolean verified, String expected) {
         String revision = UUID.randomUUID().toString();
         byte[] sealed = seal(key, credentialContext(owner, provider, revision));
         try {
-            db.update("""
-                    INSERT INTO ai_credentials(owner, provider, revision, verified, secret) VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(owner, provider) DO UPDATE SET revision = excluded.revision,
-                        verified = excluded.verified, secret = excluded.secret
-                    """, owner, provider, revision, verified ? 1 : 0, sealed);
+            if (expected == null) {
+                db.update("""
+                        INSERT INTO ai_credentials(owner,provider,revision,verified,secret,key_id)
+                        VALUES (?,?,?,?,?,?)
+                        """, owner, provider, revision, verified, sealed, revision);
+            } else {
+                if (db.update("""
+                        UPDATE ai_credentials SET revision=?,verified=?,secret=?
+                        WHERE owner=? AND provider=? AND revision=?
+                        """, revision, verified, sealed, owner, provider, expected) != 1) return null;
+                db.update("DELETE FROM ai_recap_connections WHERE owner=? AND revision=?", owner, expected);
+            }
+            return revision;
         } finally {
             Arrays.fill(sealed, (byte) 0);
         }
@@ -256,6 +297,12 @@ public class AiVault {
         public Profile(Credential credential, String modelId, int inputBudget, int outputTokens) {
             this(credential, modelId, inputBudget, outputTokens, null);
         }
+    }
+
+    /** A revoked personal default must not silently authorize a paid service call. */
+    public boolean hasPersonalDefault(long owner) {
+        return Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM ai_recap_profiles WHERE owner=?)",
+                Boolean.class, owner));
     }
 
     public java.util.Optional<Profile> activeProfile(long owner) {
@@ -303,67 +350,51 @@ public class AiVault {
     @Transactional
     public boolean saveConnection(long owner, String provider, String expectedRevision, byte[] key,
                                   AiProviders.Model model) {
-        if (expectedRevision != null) {
-            return updateProfile(owner, provider, expectedRevision, key, model);
-        }
-        String revision = UUID.randomUUID().toString();
-        byte[] sealed = seal(key, credentialContext(owner, provider, revision));
-        try {
-            if (db.update("""
-                    INSERT INTO ai_credentials(owner, provider, revision, verified, secret) VALUES (?, ?, ?, 1, ?)
-                    ON CONFLICT(owner, provider) DO NOTHING
-                    """, owner, provider, revision, sealed) != 1) {
-                return false;
+        if (expectedRevision == null) {
+            var existing = credentials(owner);
+            if (existing.size() >= 19) return false; // Keep the entire keyboard within Telegram limits.
+            for (var credential : existing) {
+                if (!credential.provider().equals(provider)) continue;
+                byte[] previousKey = openKey(owner, credential);
+                try {
+                    if (java.security.MessageDigest.isEqual(previousKey, key)) return false;
+                } finally {
+                    Arrays.fill(previousKey, (byte) 0);
+                }
             }
-            writeProfile(owner, provider, model);
-            return true;
-        } finally {
-            Arrays.fill(sealed, (byte) 0);
         }
+        return updateProfile(owner, provider, expectedRevision, key, model);
     }
 
-    /** Switch the active profile only after a successful probe; roll back both writes on failure. */
-    @org.springframework.transaction.annotation.Transactional
+    @Transactional
     public void saveProfile(long owner, String provider, byte[] key, AiProviders.Model model) {
-        save(owner, provider, key, true);
-        writeProfile(owner, provider, model);
+        updateProfile(owner, provider, firstRevision(owner, provider), key, model);
     }
 
-    private void writeProfile(long owner, String provider, AiProviders.Model model) {
-        db.update("""
-                INSERT INTO ai_recap_connections(owner, provider, revision, model_id, input_budget, output_tokens, effort)
-                SELECT owner, provider, revision, ?, ?, ?, ? FROM ai_credentials WHERE owner = ? AND provider = ?
-                ON CONFLICT(owner, provider) DO UPDATE SET revision = excluded.revision, model_id = excluded.model_id,
-                    input_budget = excluded.input_budget, output_tokens = excluded.output_tokens, effort = excluded.effort
-                """, model.id(), model.inputBudget(), model.outputTokens(), model.effort(), owner, provider);
-        db.update("""
-                INSERT INTO ai_recap_profiles(owner, provider, revision, model_id, input_budget, output_tokens, effort)
-                SELECT owner, provider, revision, ?, ?, ?, ? FROM ai_credentials WHERE owner = ? AND provider = ?
-                ON CONFLICT(owner) DO UPDATE SET provider = excluded.provider, revision = excluded.revision,
-                    model_id = excluded.model_id, input_budget = excluded.input_budget,
-                    output_tokens = excluded.output_tokens, effort = excluded.effort WHERE ai_recap_profiles.provider = excluded.provider
-                """, model.id(), model.inputBudget(), model.outputTokens(), model.effort(), owner, provider);
-    }
-
-    /** Replace a saved profile only if the probed credential is still current. */
-    @org.springframework.transaction.annotation.Transactional
+    @Transactional
     public boolean updateProfile(long owner, String provider, String expectedRevision, byte[] key,
                                  AiProviders.Model model) {
-        String revision = UUID.randomUUID().toString();
-        byte[] sealed = seal(key, credentialContext(owner, provider, revision));
-        try {
-            int updated = db.update("""
-                    UPDATE ai_credentials SET revision = ?, verified = 1, secret = ?
-                    WHERE owner = ? AND provider = ? AND revision = ?
-                    """, revision, sealed, owner, provider, expectedRevision);
-            if (updated != 1) {
-                return false;
-            }
-            writeProfile(owner, provider, model);
-            return true;
-        } finally {
-            Arrays.fill(sealed, (byte) 0);
-        }
+        // A legacy credential has no connection until its first model is configured.
+        // Reconfiguring the sole existing connection must preserve an explicit service default.
+        boolean firstConnection = Boolean.FALSE.equals(db.queryForObject(
+                "SELECT EXISTS(SELECT 1 FROM ai_recap_connections WHERE owner=?)", Boolean.class, owner));
+        String revision = store(owner, provider, key, true, expectedRevision);
+        if (revision == null) return false;
+        db.update("""
+                INSERT INTO ai_recap_connections(owner,provider,revision,model_id,input_budget,output_tokens,effort)
+                VALUES (?,?,?,?,?,?,?)
+                """, owner, provider, revision, model.id(), model.inputBudget(), model.outputTokens(), model.effort());
+        db.update("""
+                INSERT INTO ai_recap_profiles(owner,provider,revision,model_id,input_budget,output_tokens,effort)
+                SELECT owner,provider,revision,model_id,input_budget,output_tokens,effort FROM ai_recap_connections
+                WHERE owner=? AND revision=? AND (?
+                    OR EXISTS(SELECT 1 FROM ai_recap_profiles WHERE owner=? AND revision=?))
+                ON CONFLICT(owner) DO UPDATE SET provider=excluded.provider,revision=excluded.revision,
+                    model_id=excluded.model_id,input_budget=excluded.input_budget,
+                    output_tokens=excluded.output_tokens,effort=excluded.effort
+                WHERE ai_recap_profiles.revision=?
+                """, owner, revision, firstConnection, owner, expectedRevision, expectedRevision);
+        return true;
     }
 
     public void revokeVerification(long owner, Credential key) {
@@ -371,9 +402,15 @@ public class AiVault {
                 owner, key.provider(), key.revision());
     }
 
+    @Transactional
     public boolean delete(long owner, String provider, String revision) {
-        return db.update("DELETE FROM ai_credentials WHERE owner = ? AND provider = ? AND revision = ?",
+        boolean removed = db.update("DELETE FROM ai_credentials WHERE owner = ? AND provider = ? AND revision = ?",
                 owner, provider, revision) == 1;
+        if (removed) {
+            db.update("DELETE FROM ai_recap_connections WHERE owner=? AND revision=?", owner, revision);
+            useService(owner, revision);
+        }
+        return removed;
     }
 
     public void markVerified(long owner, Credential key) {

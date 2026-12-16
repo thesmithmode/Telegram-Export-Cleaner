@@ -21,6 +21,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.telegram.telegrambots.meta.api.objects.Update;
 import org.telegram.telegrambots.meta.api.objects.payments.LabeledPrice;
 import org.telegram.telegrambots.meta.exceptions.TelegramApiException;
+import org.telegram.telegrambots.meta.exceptions.TelegramApiRequestException;
 import org.telegram.telegrambots.meta.generics.TelegramClient;
 
 @Service
@@ -465,9 +466,15 @@ class BotStars {
     void refundApprovedPayments() {
         for (var payment : passes.claimPaymentRefunds()) {
             try {
-                boolean refunded = Boolean.TRUE.equals(client.execute(RefundStarPayment.builder()
-                        .userId(payment.owner()).telegramPaymentChargeId(payment.charge()).build()));
-                if (!refunded) continue;
+                try {
+                    if (!Boolean.TRUE.equals(client.execute(RefundStarPayment.builder()
+                            .userId(payment.owner()).telegramPaymentChargeId(payment.charge()).build()))) continue;
+                } catch (TelegramApiRequestException rejected) {
+                    // The previous request may have settled while its response was lost.
+                    // Accept only Telegram's explicit terminal result for this charge.
+                    if (!Integer.valueOf(400).equals(rejected.getErrorCode())
+                            || !"Bad Request: CHARGE_ALREADY_REFUNDED".equals(rejected.getApiResponse())) throw rejected;
+                }
                 boolean changed = payment.legacy()
                         ? passes.record(payment.owner(), payment.payload(), "XTR", payment.price(), payment.charge(), true)
                         : passes.refundSubscription(payment.owner(), payment.payload(), "XTR", payment.price(), payment.charge());

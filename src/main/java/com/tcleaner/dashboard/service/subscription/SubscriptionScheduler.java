@@ -145,7 +145,13 @@ public class SubscriptionScheduler {
                 }
                 return false;
             }
-            enqueueOne(sub, chat, from, startedAt);
+            try {
+                enqueueOne(sub, chat, from, startedAt);
+            } catch (com.tcleaner.bot.ExportAccess.PremiumRequired expired) {
+                // A late replay may be entirely outside the free window after a plan expires.
+                subscriptionService.finishDispatch(sub.getId(), startedAt);
+                return false;
+            }
             subscriptionService.finishDispatch(sub.getId(), startedAt);
             return true;
         } catch (Exception e) {

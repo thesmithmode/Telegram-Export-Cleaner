@@ -98,7 +98,7 @@ public class StarsAdminController {
     public record Overview(Summary summary, Page<Order> orders) { }
     public record PaymentReview(String charge, String owner, int price, Long created, Long retryAfter, String kind) { }
     public record Balance(long owner, String source, String planId, long expires, int remaining, int quota,
-                          String status, String grantId, boolean lifetimePremium) { }
+                          String status, String grantId, boolean lifetimePremium, boolean temporaryPremium) { }
     public record Usage(long id, long owner, long created, String kind, String planId, int delta,
                         int bytes, int tokens, int cached, int output, String actor, String reason) { }
     public record Plan(String id, int price, int quota, boolean enabled, int revision,
@@ -255,12 +255,13 @@ public class StarsAdminController {
         Long total = db.queryForObject("SELECT COUNT(*) FROM (" + union + ")", Long.class,
                 filter, filter, filter, filter, filter, filter, filter, filter);
         List<Balance> rows = db.query("""
-                SELECT rights.*, EXISTS(SELECT 1 FROM export_premium p WHERE p.owner=rights.owner) lifetime_premium
+                SELECT rights.*, EXISTS(SELECT 1 FROM export_premium p WHERE p.owner=rights.owner) lifetime_premium,
+                       EXISTS(SELECT 1 FROM recap_grants g WHERE g.id=rights.grant_id AND g.full_history=1) temporary_premium
                 FROM (%s) rights ORDER BY owner,source,expires LIMIT ? OFFSET ?
                 """.formatted(union),
                 (rs, row) -> new Balance(rs.getLong("owner"), rs.getString("source"), rs.getString("plan_id"),
                         rs.getLong("expires"), rs.getInt("remaining"), rs.getInt("quota"), rs.getString("status"),
-                        rs.getString("grant_id"), rs.getBoolean("lifetime_premium")),
+                        rs.getString("grant_id"), rs.getBoolean("lifetime_premium"), rs.getBoolean("temporary_premium")),
                 filter, filter, filter, filter, filter, filter, filter, filter, size,
                 (long) page * size);
         long count = total == null ? 0 : total;
@@ -280,7 +281,7 @@ public class StarsAdminController {
                          AND charge IS NOT NULL AND refunded=0 AND expires>unixepoch()),
                 current_pass AS (SELECT * FROM paid WHERE expires<=unixepoch()+2592000 ORDER BY expires,id),
                 gift AS (SELECT remaining FROM recap_grants,who WHERE owner=uid AND revoked=0
-                         AND expires>unixepoch() ORDER BY expires,id LIMIT 1),
+                         AND expires>unixepoch()),
                 spend AS (SELECT COALESCE(SUM(-delta) FILTER (WHERE plan_id!='free'),0) credits,
                                  COALESCE(SUM(-delta) FILTER (WHERE plan_id='free'),0) calls
                           FROM recap_usage,who WHERE owner=uid AND kind IN ('summary','question')
@@ -288,8 +289,8 @@ public class StarsAdminController {
                 SELECT credits,calls,
                        COALESCE((SELECT CASE WHEN plan_id IS NULL THEN remaining END
                                  FROM current_pass ORDER BY expires,id LIMIT 1),
-                                (SELECT SUM(remaining) FROM current_pass WHERE plan_id IS NOT NULL),
-                                (SELECT remaining FROM gift),0),
+                                COALESCE((SELECT SUM(remaining) FROM current_pass WHERE plan_id IS NOT NULL),0)
+                                + COALESCE((SELECT SUM(remaining) FROM gift),0)),
                        CASE WHEN p.enabled=0 OR EXISTS(SELECT 1 FROM paid) OR EXISTS(SELECT 1 FROM gift) THEN 0
                             WHEN f.expires=0 OR f.expires>unixepoch() THEN f.remaining
                             ELSE COALESCE(o.quota,p.quota) END
@@ -490,14 +491,14 @@ public class StarsAdminController {
         requireOwner(principal);
         long user = owner(request.owner());
         String planId = validPlan(request.planId());
-        if (request.quota() < 1 || request.quota() > 10000 || request.days() < 1 || request.days() > 3650) {
+        if ("free".equals(planId) || request.quota() < 1 || request.quota() > 10000 || request.days() < 1 || request.days() > 3650) {
             throw new IllegalArgumentException("Invalid gift quota or duration");
         }
         String why = reason(request.reason());
         String id = UUID.randomUUID().toString();
         int changed = db.update("""
-                INSERT INTO recap_grants(id,owner,expires,quota,remaining,plan_id,revoked)
-                VALUES(?,?,unixepoch()+?*86400,?,?,?,0)
+                INSERT INTO recap_grants(id,owner,expires,quota,remaining,plan_id,revoked,full_history)
+                VALUES(?,?,unixepoch()+?*86400,?,?,?,0,1)
                 """, id, user, request.days(), request.quota(), request.quota(), planId);
         if (changed != 1) return ResponseEntity.status(HttpStatus.CONFLICT).build();
         audit(user, "gift", planId, request.quota(), actor(principal), why);

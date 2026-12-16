@@ -1186,4 +1186,18 @@ class ExportJobProducerTest {
             assertFalse(jobProducer.storeQueueMsgId("export_abc", 99L, 42));
         }
     }
+
+    @Test
+    void delayedWeeklyDispatchIsClampedAtTheCurrentUtcBoundary() {
+        var access = mock(ExportAccess.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(jobProducer, "access", access);
+        String old = ExportAccess.firstFreeDate().minusDays(1) + "T12:00:00";
+        String start = ExportAccess.firstFreeDate() + "T00:00:00";
+        when(access.requiresPremium(17L, old)).thenReturn(true);
+        jobProducer.enqueueSubscription(17L, 17L, "@channel", null, old, start, 5L, false);
+        verify(listOps).rightPush(eq("telegram_export_subscription"), argThat(json ->
+                json.contains("\"from_date\":\"" + start + "\"") && !json.contains(old)));
+        assertThrows(ExportAccess.PremiumRequired.class,
+                () -> jobProducer.enqueueSubscription(17L, 17L, "@channel", null, old, old, 5L, false));
+    }
 }

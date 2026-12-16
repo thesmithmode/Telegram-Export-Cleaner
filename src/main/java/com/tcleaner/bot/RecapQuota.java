@@ -79,7 +79,9 @@ class RecapQuota {
     }
 
     List<Entry> pending() {
-        return entries("WHERE stage<>'delivery' ORDER BY created,rowid LIMIT 8");
+        // Enqueue caps the queue at 500. A shorter prefix can starve all later
+        // users when the first conversations are locked by unrelated requests.
+        return entries("WHERE stage<>'delivery' ORDER BY created,rowid");
     }
 
     private List<Entry> entries(String condition, Object... args) {
@@ -171,8 +173,8 @@ class RecapQuota {
                     require(db.update("UPDATE recap_free SET remaining=remaining-1 WHERE owner=? AND remaining>0",
                             job.owner));
                 }
-            } else if (job.order.startsWith("grant:") || legacyOrder(job.order)) {
-                changePaid(job, -cost);
+            } else if (legacyOrder(job.order)) {
+                changePaid(job.owner, job.order, -cost);
             } else {
                 reserveRecurring(job, cost);
             }
@@ -188,15 +190,18 @@ class RecapQuota {
 
     private void reserveRecurring(Entry job, int cost) {
         var orders = db.query("""
-                SELECT id,remaining FROM recap_orders WHERE owner=? AND plan_id IS NOT NULL
+                SELECT id,remaining,expires FROM recap_orders WHERE owner=? AND plan_id IS NOT NULL
                   AND charge IS NOT NULL AND refunded=0 AND expires>unixepoch()
-                  AND expires<=unixepoch()+2592000 AND remaining>0 ORDER BY expires,id
-                """, (r,i) -> new Allocation(r.getString(1),r.getInt(2)), job.owner);
+                  AND expires<=unixepoch()+2592000 AND remaining>0
+                UNION ALL
+                SELECT 'grant:'||id,remaining,expires FROM recap_grants
+                  WHERE owner=? AND revoked=0 AND expires>unixepoch() AND remaining>0
+                ORDER BY expires,id
+                """, (r,i) -> new Allocation(r.getString(1),r.getInt(2)), job.owner,job.owner);
         int left = cost;
         for (var order : orders) {
             int take = Math.min(left, order.points());
-            require(db.update("UPDATE recap_orders SET remaining=remaining-? WHERE id=? AND owner=? AND remaining>=?",
-                    take, order.order(), job.owner, take));
+            changePaid(job.owner, order.order(), -take);
             db.update("INSERT INTO recap_job_allocations(job_id,order_id,points) VALUES(?,?,?)",
                     job.id, order.order(), take);
             left -= take;
@@ -208,36 +213,37 @@ class RecapQuota {
     // Undo the latest-expiring holds first, leaving the earliest credits spent.
     private void returnPaid(Entry job, int amount) {
         var allocations = db.query("""
-                SELECT a.order_id,a.points FROM recap_job_allocations a JOIN recap_orders o ON o.id=a.order_id
-                WHERE a.job_id=? ORDER BY o.expires DESC,o.id DESC
+                SELECT a.order_id,a.points FROM recap_job_allocations a
+                LEFT JOIN recap_orders o ON o.id=a.order_id
+                LEFT JOIN recap_grants g ON g.id=substr(a.order_id,7) AND a.order_id LIKE 'grant:%'
+                WHERE a.job_id=? ORDER BY COALESCE(o.expires,g.expires) DESC,a.order_id DESC
                 """, (r,i) -> new Allocation(r.getString(1),r.getInt(2)), job.id);
         if (allocations.isEmpty()) {
-            changePaid(job, amount); // gifts, legacy passes and holds created before migration
+            changePaid(job.owner, job.order, amount); // gifts, legacy passes and holds created before migration
             return;
         }
         int left = amount;
         for (var allocation : allocations) {
             int refund = Math.min(left, allocation.points());
-            require(db.update("UPDATE recap_orders SET remaining=remaining+? WHERE id=? AND owner=?",
-                    refund, allocation.order(), job.owner));
+            changePaid(job.owner, allocation.order(), refund);
             left -= refund;
             if (left == 0) return;
         }
         throw new IllegalStateException("Allocation return exceeds held points");
     }
 
-    private void changePaid(Entry job, int delta) {
-        if (job.order.startsWith("grant:")) {
+    private void changePaid(long owner, String order, int delta) {
+        if (order.startsWith("grant:")) {
             require(db.update("""
                     UPDATE recap_grants SET remaining=remaining+? WHERE owner=? AND id=? AND remaining+?>=0
                     AND (? >= 0 OR (revoked=0 AND expires>unixepoch()))
-                    """, delta, job.owner, job.order.substring(6), delta, delta));
+                    """, delta, owner, order.substring(6), delta, delta));
         } else {
             require(db.update("""
                     UPDATE recap_orders SET remaining=remaining+? WHERE owner=? AND id=? AND remaining+?>=0
                     AND (? >= 0 OR (charge IS NOT NULL AND refunded=0 AND expires>unixepoch()
                         AND expires<=unixepoch()+2592000))
-                    """, delta, job.owner, job.order, delta, delta));
+                    """, delta, owner, order, delta, delta));
         }
     }
 

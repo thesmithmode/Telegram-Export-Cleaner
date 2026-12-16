@@ -449,4 +449,29 @@ class BotSubscriptionNavigationTest {
         click("✅ Добавить расписание");
         verify(subscriptions).createReviewed(OWNER, 90L, 24, "09:00", false, paused.getId());
     }
+
+    @Test
+    void scheduleOptInReviewsThePromptAndAllowsReturningToFileOnly() {
+        var vault = mock(com.tcleaner.ai.AiVault.class);
+        when(vault.enabled()).thenReturn(true);
+        ReflectionTestUtils.setField(commands, "vault", vault);
+        when(chats.upsert(anyString(), anyString(), any(), any(), any()))
+                .thenReturn(Chat.builder().id(90L).build());
+        commands.handle(message("/subscribe @channel_new 48 09:47", OWNER));
+        click("🔗 Сохранять ссылки");
+        click("✨ Автопересказ");
+        click("Свой запрос");
+        assertThat(commands.handle(reply("Только решения", OWNER, REPLY_MESSAGE))).isTrue();
+        click("Как в настройках");
+        assertThat(text).contains("Только решения", "12 токенов");
+        click("✨ Автопересказ");
+        click("✨ Кратко");
+        click("◀️ Назад");
+        click("◀️ Назад");
+        assertThat(text).contains("Только решения");
+        click("✨ Автопересказ");
+        click("Только файл");
+        assertThat(text).doesNotContain("Только решения", "12 токенов");
+        verify(subscriptions, never()).createReviewed(anyLong(), anyLong(), anyInt(), anyString(), anyBoolean(), any());
+    }
 }

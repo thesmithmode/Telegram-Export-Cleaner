@@ -1,7 +1,14 @@
+.stars .page-heading { flex-wrap: wrap; }
+.stars .page-heading h1 { margin-inline-end: auto; }
+#stars-review:not([hidden]) {
+    display: inline-block; padding: 1px 7px; border-radius: 12px;
+    background: var(--tec-accent); color: var(--tec-surface); font-weight: 700;
+}
+.stars #stars-plans .stars-switches { margin-block-end: 20px; }
 /* Compact controls and readable records on narrow screens. */
 @media (max-width: 760px) {
     .stars .page-heading { margin-block: 0 12px; gap: 8px; }
-    .stars .page-heading h1 { font-size: 1.5rem; }
+    .stars .page-heading h1 { font-size: 1.5rem; flex-basis: 100%; }
     .stars-switches { gap: 0; border: 1px solid var(--tec-border); border-radius: 12px; overflow: hidden; background: var(--tec-surface); }
     .stars-sales { padding: 8px 12px; border: 0; border-radius: 0; box-shadow: none; background: transparent; gap: 10px; align-items: center; }
     .stars-sales + .stars-sales { border-block-start: 1px solid var(--tec-border); }
@@ -41,7 +48,7 @@
     .stars-override input, .stars-override select { grid-column: 1 / -1; width: 100%; min-width: 0; box-sizing: border-box; }
     #stars-account { margin-block: 10px; padding: 12px; border: 1px solid var(--tec-border); border-radius: 12px; background: var(--tec-surface); }
     #stars-account h2 { font-size: 17px; margin: 0; overflow-wrap: anywhere; }
-    #stars-account .stars-buttons { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 6px; }
+    #stars-account .stars-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
     #stars-account .btn { min-width: 0; padding-inline: 6px; white-space: normal; }
     .stars-totals { margin-block: 8px; gap: 8px 24px; }
     .stars dialog { max-height: calc(100dvh - 24px); box-sizing: border-box; padding: 14px; }
