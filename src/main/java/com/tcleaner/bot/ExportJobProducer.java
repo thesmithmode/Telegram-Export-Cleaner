@@ -34,6 +34,7 @@ public class ExportJobProducer {
     private final ObjectMapper objectMapper;
     private final String queueName;
     private final BotUserUpserter users;
+    private final ExportAccess access;
     private final ObjectProvider<StatsStreamPublisher> statsPublisherProvider;
     @Value("${dashboard.stats.stream.key:stats:events}")
     private String statsStreamKey = "stats:events";
@@ -45,13 +46,22 @@ public class ExportJobProducer {
             ObjectMapper objectMapper,
             @Value("${telegram.queue.name}") String queueName,
             ObjectProvider<StatsStreamPublisher> statsPublisherProvider,
-            BotUserUpserter users
+            BotUserUpserter users, ExportAccess access
     ) {
         this.redis = redis;
         this.objectMapper = objectMapper;
         this.queueName = queueName;
         this.users = users;
+        this.access = access;
         this.statsPublisherProvider = statsPublisherProvider;
+    }
+
+    boolean historyLocked(long owner) {
+        return access.historyLocked(owner);
+    }
+
+    boolean requiresPremium(long owner, String fromDate) {
+        return access.requiresPremium(owner, fromDate);
     }
 
     public String enqueue(long userId, long userChatId, long chatId) {
@@ -318,6 +328,7 @@ public class ExportJobProducer {
                            String fromDate, String toDate, String keywords, String excludeKeywords,
                            String cancelButtonText, String periodPreset, String recoveryId,
                            Integer limit, Integer offsetId, Boolean preserveLinks) {
+        if (requiresPremium(userId, fromDate)) throw new ExportAccess.PremiumRequired();
         String taskId = "export_" + UUID.randomUUID().toString().replace("-", "").substring(0, TASK_ID_LENGTH);
 
         ExportJobPayload payload = ExportJobPayload.builder()

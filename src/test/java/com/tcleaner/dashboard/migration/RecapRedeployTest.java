@@ -19,6 +19,26 @@ import java.sql.DriverManager;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class RecapRedeployTest {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void enablesFreeOnceAndRespectsLaterSwitches(boolean previousBilling, @TempDir Path temp) throws Exception {
+        String url = "jdbc:sqlite:" + temp.resolve("dashboard.db");
+        migrate(url);
+        var db = new JdbcTemplate(new DriverManagerDataSource(url));
+        // Simulate the last release with a custom free quota.
+        db.update("DELETE FROM DATABASECHANGELOG WHERE ID IN ('independent-recap-sales','enable-free-recaps')");
+        db.update("UPDATE recap_plans SET enabled=0,quota=17 WHERE id='free'");
+        db.update("UPDATE recap_sales SET paused=0 WHERE id=1");
+        migrate(url, Path.of("src/main/resources/db/changelog"), previousBilling);
+        assertThat(db.queryForObject("SELECT quota FROM recap_plans WHERE id='free' AND enabled=1", Integer.class)).isEqualTo(17);
+        assertThat(db.queryForObject("SELECT paused FROM recap_sales WHERE id=1", Integer.class)).isEqualTo(previousBilling ? 0 : 1);
+        db.update("UPDATE recap_plans SET enabled=0 WHERE id='free'");
+        db.update("UPDATE recap_sales SET paused=0 WHERE id=1");
+        migrate(url);
+        assertThat(db.queryForObject("SELECT enabled FROM recap_plans WHERE id='free'", Integer.class)).isZero();
+        assertThat(db.queryForObject("SELECT paused FROM recap_sales WHERE id=1", Integer.class)).isZero();
+    }
+
     @Test
     void redeployPreservesOwnerEditsUsageAndQueuedWork(@TempDir Path temp) throws Exception {
         String url = "jdbc:sqlite:" + temp.resolve("dashboard.db");
@@ -97,6 +117,11 @@ class RecapRedeployTest {
                     INSERT INTO recap_recurring(owner,plan_id,charge,expires)
                     VALUES(43,'start','paid',unixepoch()+5000)
                     """);
+            st.executeUpdate("""
+                    INSERT INTO recap_refund_approvals(charge,owner,price,payload,kind,actor)
+                    VALUES('paid',43,100,'new','subscription','admin')
+                    """);
+            st.executeUpdate("INSERT INTO export_premium(owner,granted_at,actor) VALUES(43,123,'admin')");
             assertThat(Files.size(temp.resolve("dashboard.db-wal"))).isPositive();
             assertThat(backups.snapshot()).isTrue();
             st.executeUpdate("UPDATE ai_recap_profiles SET model_id='private-model'");
@@ -114,10 +139,12 @@ class RecapRedeployTest {
         }
         var snapshot = new JdbcTemplate(new DriverManagerDataSource("jdbc:sqlite:" + latest));
         assertThat(snapshot.queryForList("SELECT name FROM sqlite_master WHERE type='table'", String.class))
-                .hasSize(16).allMatch(name -> name.startsWith("recap_"));
+                .hasSize(18).contains("export_premium", "recap_refund_approvals")
+                .allMatch(name -> name.startsWith("recap_") || name.equals("export_premium"));
         String restoredUrl = "jdbc:sqlite:" + temp.resolve("restored.db");
         migrate(restoredUrl);
         var base = new JdbcTemplate(new DriverManagerDataSource(restoredUrl));
+        base.update("INSERT INTO export_premium(owner,actor) VALUES(42,'old')");
         base.update("INSERT INTO ai_recap_profiles VALUES(42,'openai','rev','gpt-4.1',28000,1024,NULL)");
         try (var connection = DriverManager.getConnection(restoredUrl); var statement = connection.createStatement()) {
             statement.execute("ATTACH DATABASE '" + latest + "' AS finance");
@@ -129,6 +156,10 @@ class RecapRedeployTest {
         assertThat(restored.queryForObject("SELECT remaining FROM recap_orders WHERE charge='legacy'", Integer.class)).isEqualTo(7);
         assertThat(restored.queryForObject("SELECT remaining FROM recap_orders JOIN recap_recurring USING(charge) WHERE charge='paid'", Integer.class)).isEqualTo(86);
         assertThat(restored.queryForObject("SELECT model_id FROM ai_recap_profiles WHERE effort IS NULL", String.class)).isEqualTo("gpt-4.1");
+        assertThat(restored.queryForObject("SELECT actor FROM recap_refund_approvals WHERE charge='paid'", String.class))
+                .isEqualTo("admin");
+        assertThat(restored.queryForList("SELECT owner||':'||granted_at||':'||actor FROM export_premium", String.class))
+                .containsExactly("43:123:admin");
         assertThat(restored.queryForObject("PRAGMA integrity_check", String.class)).isEqualTo("ok");
     }
 
@@ -169,10 +200,16 @@ class RecapRedeployTest {
     }
 
     private void migrate(String url, Path changelogs) throws Exception {
+        migrate(url, changelogs, false);
+    }
+
+    private void migrate(String url, Path changelogs, boolean previousBilling) throws Exception {
         try (var connection = DriverManager.getConnection(url);
              var resources = new DirectoryResourceAccessor(changelogs)) {
             var database = DatabaseFactory.getInstance().findCorrectDatabaseImplementation(new JdbcConnection(connection));
-            new Liquibase("db.changelog-root.yaml", resources, database).update(new Contexts(), new LabelExpression());
+            var liquibase = new Liquibase("db.changelog-root.yaml", resources, database);
+            liquibase.setChangeLogParameter("previousBilling", Boolean.toString(previousBilling));
+            liquibase.update(new Contexts(), new LabelExpression());
         }
     }
 }

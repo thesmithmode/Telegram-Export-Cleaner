@@ -9,6 +9,7 @@ import com.tcleaner.bot.BotMessenger;
 import com.tcleaner.bot.BotSessionRegistry;
 import com.tcleaner.bot.ExportBotCallbackHandler;
 import com.tcleaner.bot.ExportBotCommandHandler;
+import com.tcleaner.bot.ExportAccess;
 import com.tcleaner.bot.ExportJobProducer;
 import com.tcleaner.bot.UserSession;
 import com.tcleaner.core.BotLanguage;
@@ -233,7 +234,7 @@ class CoverageRound5Tests {
             when(redis.opsForList()).thenReturn(listOps);
             producer = new ExportJobProducer(redis,
                     new ObjectMapper().registerModule(new JavaTimeModule()), "telegram_queue", publisherProvider,
-                    mock(BotUserUpserter.class));
+                    mock(BotUserUpserter.class), mock(ExportAccess.class));
         }
 
         @Test

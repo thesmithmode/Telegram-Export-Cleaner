@@ -48,7 +48,7 @@ class BotStarsTest {
         var adapter = mock(AiProviders.Adapter.class);
         when(adapter.id()).thenReturn("openai");
         when(providers.get("openai")).thenReturn(adapter);
-        passes = new RecapPasses(db, RecapPassesTest.vault(db), providers, json, RecapPassesTest.CONFIG);
+        passes = new RecapPasses(db, RecapPassesTest.vault(db), providers, json, RecapPassesTest.CONFIG, "", true, 999L);
         when(users.resolveLanguage(anyLong())).thenReturn(BotLanguage.EN);
         stars = new BotStars(client, passes, i18n, users, messenger, gate);
     }
@@ -172,7 +172,7 @@ class BotStarsTest {
         assertThat(stars.handle(json.readValue("{\"message\":{\"text\":\"hello\"}}", Update.class))).isFalse();
         assertThat(stars.support(42, "/start")).isFalse();
         var disabled = new RecapPasses(null, null, null, json, "");
-        assertThat(new BotStars(client, disabled, i18n, users, messenger, gate).support(42, "/terms")).isFalse();
+        assertThat(new BotStars(client, disabled, i18n, users, messenger, gate).support(42, "/terms")).isTrue();
     }
 
     @ParameterizedTest
@@ -182,9 +182,16 @@ class BotStarsTest {
         assertThat(stars.support(42, "/paysupport")).isTrue();
         assertThat(stars.support(42, "/terms")).isTrue();
         var text = ArgumentCaptor.forClass(String.class);
-        verify(messenger, times(2)).sendSensitive(eq(42L), text.capture(), isNull());
+        verify(messenger, times(2)).sendSensitive(eq(42L), text.capture(), any());
+        assertThat(text.getValue()).startsWith(i18n.msg(language, "bot.ai.pass_offer", passes.price,
+                passes.quota, passes.kb, passes.routes(), "/terms", "/paysupport"))
+                .contains("/paysupport", passes.routes()).hasSizeLessThanOrEqualTo(4096);
+        String subscription = i18n.msg(language, "bot.ai.subscription_terms") + "\n\n"
+                + i18n.msg(language, "bot.ai.service_conditions");
+        assertThat(subscription).startsWith("📄 ").contains("/paysupport").doesNotContain("@", "bot.ai.", "{")
+                .hasSizeLessThanOrEqualTo(4096);
         assertThat(text.getAllValues()).allSatisfy(line ->
-                assertThat(line).contains(passes.support, passes.terms).doesNotContain("{", "bot.ai."));
+                assertThat(line).doesNotContain(passes.support, passes.terms, "{", "bot.ai."));
         String offer = i18n.msg(language, "bot.ai.pass_offer", "25", "40", "512", "route1",
                 passes.terms, passes.support);
         assertThat(offer).contains("25", "40", "512", "route1", passes.terms, passes.support)
@@ -208,5 +215,40 @@ class BotStarsTest {
             assertThat(legacy.subscription(42, action)).isFalse();
         }
         org.mockito.Mockito.verifyNoInteractions(client, messenger);
+    }
+
+    @Test
+    void legacyRefundNeedsApprovalAndIsSentOnlyOnce() throws Exception {
+        String id = passes.order(42);
+        assertThat(passes.approve(42, id, "checkout", "XTR", 25)).isTrue();
+        assertThat(passes.record(42, id, "XTR", 25, "legacy-charge", false)).isTrue();
+        var request = org.telegram.telegrambots.meta.api.methods.payments.RefundStarPayment.class;
+        stars.refundApprovedPayments();
+        verify(client, never()).execute(any(request));
+        assertThat(db.update("""
+                INSERT INTO recap_refund_approvals(charge,owner,price,payload,kind,actor)
+                SELECT charge,owner,price,payload,kind,'owner' FROM recap_refundable WHERE charge='legacy-charge'
+                """)).isOne();
+        when(client.execute(any(request))).thenReturn(true);
+        stars.refundApprovedPayments();
+        stars.refundApprovedPayments();
+        var captured = ArgumentCaptor.forClass(request);
+        verify(client).execute(captured.capture());
+        assertThat(captured.getValue().getUserId()).isEqualTo(42L);
+        assertThat(captured.getValue().getTelegramPaymentChargeId()).isEqualTo("legacy-charge");
+        assertThat(passes.active(42)).isEmpty();
+        verify(messenger).sendSensitive(42, i18n.msg(BotLanguage.EN, "bot.ai.pass_refund"), null);
+    }
+
+    @Test
+    void supportReturnsToThePassOrSettingsWhenSubscriptionsAreUnavailable() {
+        assertThat(stars.support(42, "/terms", 7)).isTrue();
+        var disabled = new RecapPasses(db, RecapPassesTest.vault(db), mock(AiProviders.class), json, "", "", false, 0);
+        var offline = new BotStars(client, disabled, i18n, users, messenger, gate);
+        assertThat(offline.support(42, "/terms", 7)).isTrue();
+        var cards = ArgumentCaptor.forClass(org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup.class);
+        verify(messenger, times(2)).editMessage(eq(42L), eq(7), anyString(), cards.capture());
+        assertThat(cards.getAllValues()).extracting(card -> card.getKeyboard().getLast().getFirst().getCallbackData())
+                .containsExactly("ai:pass", BotKeyboards.SETTINGS_BACK);
     }
 }

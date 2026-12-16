@@ -913,7 +913,7 @@ class ExportBotTest {
         org.springframework.test.util.ReflectionTestUtils.setField(bot, "subscriptionCommands", commands);
 
         bot.consume(createCallbackUpdate(123L, BotSubscriptionCommands.OPEN));
-        verify(messengerMock).sendWithKeyboardGetId(eq(123L), eq("У вас пока нет подписок."), any());
+        verify(messengerMock).sendWithKeyboardGetId(eq(123L), eq("У вас пока нет выгрузок по расписанию."), any());
 
         bot.consume(createTextMessageUpdate(123L, "/subscribe @sample_chat 24 09:00"));
         verify(messengerMock).sendWithKeyboardGetId(eq(123L),
@@ -1945,6 +1945,56 @@ class ExportBotTest {
     }
 
     @Test
+    void subscriptionButtonsOpenTheSameScreensAsCommands() {
+        var stars = mock(BotStars.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "stars", stars);
+        bot.consume(createCallbackUpdate(52L, "billing:terms"));
+        bot.consume(createCallbackUpdate(52L, "billing:support"));
+        verify(stars).support(52L, "/terms");
+        verify(stars).support(52L, "/paysupport");
+        bot.consume(createCallbackUpdate(52L, "billing:back"));
+        verify(messengerMock).deleteSensitiveMessage(52L, 777);
+    }
+
+    @Test
+    void refundRequestAndPrivateReplyUseBotOnlyOnce() {
+        var repository = mock(BotUserRepository.class);
+        when(repository.findById(52L)).thenReturn(Optional.of(BotUser.builder().feedbackBlocked(true).build()));
+        var cache = new ConcurrentMapCacheManager(com.tcleaner.dashboard.config.CacheConfig.FEEDBACK_RATE_LIMIT);
+        var feedback = new FeedbackService(messengerMock, repository, cache, i18n, 999L);
+        var handler = org.springframework.test.util.ReflectionTestUtils.getField(bot, "commandHandler");
+        org.springframework.test.util.ReflectionTestUtils.setField(handler, "feedback", feedback);
+        when(messengerMock.trySendWithKeyboard(eq(999L), anyString(), any())).thenReturn(true);
+        when(messengerMock.askSensitiveReply(anyLong(), anyString())).thenReturn(71);
+        bot.consume(createCallbackUpdate(52L, "billing:reply:51"));
+        verify(messengerMock, never()).askSensitiveReply(anyLong(), anyString());
+        var refund = createCallbackUpdate(52L, "billing:refund");
+        ((Message) refund.getCallbackQuery().getMessage()).setText("Поддержка");
+        bot.consume(refund);
+        verify(messengerMock).editMessage(eq(52L), eq(777), eq(i18n.msg(BotLanguage.RU, "bot.ai.refund_button")), any());
+        var prompt = new Message();
+        prompt.setMessageId(71);
+        var request = createTextMessageUpdate(52L, "fixture refund");
+        request.getMessage().setReplyToMessage(prompt);
+        bot.consume(request);
+        bot.consume(request);
+        verify(messengerMock).editMessage(eq(52L), eq(777), eq(i18n.msg(BotLanguage.RU, "bot.feedback.sent")), any());
+        var keyboard = org.mockito.ArgumentCaptor.forClass(
+                org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup.class);
+        verify(messengerMock).trySendWithKeyboard(eq(999L), contains("fixture refund"), keyboard.capture());
+        var action = keyboard.getValue().getKeyboard().getFirst().getFirst().getCallbackData();
+        assertThat(action).isEqualTo("billing:reply:52");
+        bot.consume(createCallbackUpdate(999L, action));
+        var answer = createTextMessageUpdate(999L, "fixture answer");
+        answer.getMessage().setReplyToMessage(prompt);
+        when(messengerMock.sendSensitive(52L, "fixture answer", null)).thenReturn(false, true);
+        bot.consume(answer);
+        bot.consume(answer);
+        bot.consume(answer);
+        verify(messengerMock, org.mockito.Mockito.times(2)).sendSensitive(52L, "fixture answer", null);
+    }
+
+    @Test
     void ordinaryBotUserCanSendFeedbackOnceAndModerationStillApplies() {
         var repository = mock(BotUserRepository.class);
         when(repository.findById(52L)).thenReturn(Optional.of(BotUser.builder().feedbackBlocked(true).build()));
@@ -2410,5 +2460,24 @@ class ExportBotTest {
         when(subscriptionServiceMock.findOwned(123L, 10L)).thenReturn(Optional.of(sub));
         bot.consume(createTextMessageUpdate(123L, "/subscriptions@other_bot pause 10"));
         verify(subscriptionServiceMock, never()).pause(10L);
+    }
+
+    @Test
+    void billingButtonsReuseTextPanelAndFallBackWhenMessageIdIsMissing() {
+        var terms = createCallbackUpdate(52L, "billing:terms");
+        ((Message) terms.getCallbackQuery().getMessage()).setText("Подписка");
+        bot.consume(terms);
+        verify(messengerMock).answerCallback(terms.getCallbackQuery().getId());
+
+        var stars = mock(BotStars.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "stars", stars);
+        bot.consume(terms);
+        verify(stars).support(52L, "/terms", 777);
+        var support = createCallbackUpdate(52L, "billing:support");
+        var message = (Message) support.getCallbackQuery().getMessage();
+        message.setText("Подписка");
+        message.setMessageId(null);
+        bot.consume(support);
+        verify(stars).support(52L, "/paysupport");
     }
 }

@@ -43,13 +43,18 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
           cache: 'maven'
+          # API jobs run only the test phase and may cache fewer plugins.
+          cache-dependency-path: |
+            pom.xml
+            .mvn/maven.config
+            ops/maven-package.sh
 
       - name: Build and test
         run: |
           # Fresh checkout, Maven cache only. Refuse stale output without
           # fetching maven-clean-plugin separately on every cold runner.
           test ! -e target && test ! -L target || exit 1
-          mvn package
+          bash ops/maven-package.sh
 
       - name: Require Redis integration tests to pass
         run: python3 ops/check-java-tests.py redis
@@ -155,6 +160,9 @@ jobs:
       - name: Verify dashboard IPs and start bot endpoint before proxy
         run: python3 ops/test-dashboard-edge.py
 
+      - name: Test Maven and live API CI guards offline
+        run: python3 ops/test-ci-guards.py
+
       - name: Test production deploy helpers offline
         run: python3 ops/test-production-deploy.py
 
@@ -237,20 +245,14 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
           cache: 'maven'
+          # API jobs run only the test phase and may cache fewer plugins.
+          cache-dependency-path: |
+            pom.xml
+            .mvn/maven.config
+            ops/maven-package.sh
 
       - name: Build JAR (skip tests)
-        run: |
-          # Retry only artifact downloads rejected by Maven Central. A genuine
-          # compiler or packaging failure must fail the smoke immediately.
-          set -o pipefail
-          for delay in 0 15 45; do
-            sleep "$delay"
-            if mvn package -DskipTests -q 2>&1 | tee "$RUNNER_TEMP/package.log"; then
-              exit 0
-            fi
-            grep -Eq 'Could not transfer artifact .*status code: (429|502|503|504)' "$RUNNER_TEMP/package.log" || exit 1
-          done
-          exit 1
+        run: bash ops/maven-package.sh -DskipTests -q
 
       - name: Generate smoke API key
         run: echo "JAVA_API_KEY=$(openssl rand -hex 32)" >> "$GITHUB_ENV"

@@ -81,7 +81,7 @@ class ExportJobProducerTest {
         ObjectProvider<StatsStreamPublisher> noPublisher = mock(ObjectProvider.class);
         lenient().when(noPublisher.getIfAvailable()).thenReturn(null);
         jobProducer = new ExportJobProducer(redis,
-                new ObjectMapper().registerModule(new JavaTimeModule()), "telegram_export", noPublisher, users);
+                new ObjectMapper().registerModule(new JavaTimeModule()), "telegram_export", noPublisher, users, mock(ExportAccess.class));
     }
 
     private void stubInteractiveEnqueue(long outcome) {
@@ -912,7 +912,7 @@ class ExportJobProducerTest {
             lenient().when(provider.getIfAvailable()).thenReturn(publisherMock);
             producerWithPublisher = new ExportJobProducer(redis,
                     new ObjectMapper().registerModule(new JavaTimeModule()), "telegram_export", provider,
-                    mock(BotUserUpserter.class));
+                    mock(BotUserUpserter.class), mock(ExportAccess.class));
         }
 
         @Test

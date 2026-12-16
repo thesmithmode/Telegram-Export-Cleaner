@@ -36,7 +36,8 @@ class RecapSubscriptionsTest {
         new ResourceDatabasePopulator(new ClassPathResource("db/changelog/recap-passes.sql"),
                 new ClassPathResource("db/changelog/recap-admin.sql"),
                 new ClassPathResource("db/changelog/recap-quota.sql"),
-                new ClassPathResource("db/changelog/recap-recurring.sql")).execute(source);
+                new ClassPathResource("db/changelog/recap-recurring.sql"),
+                new ClassPathResource("db/changelog/export-premium.sql")).execute(source);
         return new JdbcTemplate(source);
     }
     @Test void catalogCheckoutRecurringReceiptsAreIdempotentAndRefundRevokesPeriod(@TempDir Path temp) {
@@ -48,7 +49,7 @@ class RecapSubscriptionsTest {
         var providers=mock(AiProviders.class);
         var vault=new AiVault(db,Base64.getEncoder().encodeToString(new byte[32]),"");
         var passes=new RecapPasses(db,vault,providers,new ObjectMapper(),"","synthetic-test-key",
-                "https://example.test/terms","@support_test");
+                true, 999L);
         assertThat(passes.recurringEnabled()).isTrue();
         assertThat(passes.enabled()).isTrue();
         assertThat(passes.salesOpen()).isFalse(); // Recurring mode never opens legacy one-off checkout.
@@ -68,7 +69,7 @@ class RecapSubscriptionsTest {
         var clock = java.time.Clock.fixed(java.time.Instant.now(), java.time.ZoneOffset.UTC);
         var service = new RecapSubscriptions(db);
         var passes=new RecapPasses(db,new AiVault(db,Base64.getEncoder().encodeToString(new byte[32]),""),
-                mock(AiProviders.class),new ObjectMapper(),"","synthetic-test-key","https://example.test/terms","@support_test");
+                mock(AiProviders.class),new ObjectMapper(),"","synthetic-test-key",true, 999L);
         var start=service.plan("start");
         String first=service.checkout(42,start);
         assertThat(passes.approveSubscription(42,first,"first-checkout","XTR",start.price())).isTrue();
@@ -103,7 +104,7 @@ class RecapSubscriptionsTest {
         JdbcTemplate db=database(temp);
         var vault=new AiVault(db,Base64.getEncoder().encodeToString(new byte[32]),"");
         var passes=new RecapPasses(db,vault,mock(AiProviders.class),new ObjectMapper(),"","synthetic-test-key",
-                "https://example.test/terms","@support_test");
+                true, 999L);
         TelegramClient client=mock(TelegramClient.class);
         doReturn("https://t.me/$test_invoice").when(client).execute(any(CreateInvoiceLink.class));
         var users=mock(BotUserUpserter.class); when(users.resolveLanguage(anyLong())).thenReturn(BotLanguage.EN);
@@ -140,7 +141,7 @@ class RecapSubscriptionsTest {
         var vault = RecapPassesTest.vault(db);
         var providers = mock(AiProviders.class);
         var passes = new RecapPasses(db,vault,providers,new ObjectMapper(),"","synthetic-test-key",
-                "https://example.test/terms","@support_test");
+                true, 999L);
         String payload = service.checkout(42,service.plan("start"));
         int end = db.queryForObject("SELECT unixepoch()+1000",Integer.class);
         assertThat(passes.approveSubscription(42,payload,null,"XTR",100)).isFalse();

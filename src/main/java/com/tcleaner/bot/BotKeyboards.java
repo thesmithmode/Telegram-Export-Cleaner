@@ -41,7 +41,7 @@ public class BotKeyboards {
         };
     }
 
-    InlineKeyboardMarkup rangeKeyboard(BotLanguage lang, UserSession session) {
+    InlineKeyboardMarkup rangeKeyboard(BotLanguage lang, UserSession session, boolean locked) {
         var keyboard = switch (session.getState()) {
             case AWAITING_DATE_CHOICE -> dateChoiceKeyboard(lang);
             case AWAITING_FROM_DATE -> fromDateKeyboard(lang, session.getFromDate());
@@ -54,8 +54,13 @@ public class BotKeyboards {
                     .build();
             case IDLE, AWAITING_TARGET -> throw new IllegalStateException("No active export prompt");
         };
-        keyboard.getKeyboard().forEach(row -> row.forEach(button ->
-                button.setCallbackData(session.bind(button.getCallbackData()))));
+        keyboard.getKeyboard().forEach(row -> row.forEach(button -> {
+            String action = button.getCallbackData();
+            if (locked && (ExportBot.CB_EXPORT_ALL.equals(action) || ExportBot.CB_FROM_START.equals(action))) {
+                button.setText("🔒 " + button.getText().replaceFirst("^(📦|⏮️?)\\s*", ""));
+            }
+            button.setCallbackData(session.bind(action));
+        }));
         return keyboard;
     }
 
@@ -151,9 +156,32 @@ public class BotKeyboards {
                 button(lang, "bot.button.cancel_export", CANCEL_REMINDER + taskId))).build();
     }
 
-    public InlineKeyboardMarkup mainMenuKeyboard(BotLanguage lang) {
+    InlineKeyboardMarkup premiumKeyboard(BotLanguage lang, UserSession session) {
         return InlineKeyboardMarkup.builder()
-                .keyboardRow(new InlineKeyboardRow(button(lang, "bot.button.new_export", NEW_EXPORT)))
+                .keyboardRow(new InlineKeyboardRow(planButton(lang)))
+                .keyboardRow(new InlineKeyboardRow(button(lang, "bot.button.last_30d", session.bind(ExportBot.CB_LAST_30D))))
+                .keyboardRow(new InlineKeyboardRow(
+                        button(lang, "bot.button.back", session.bind(ExportBot.CB_BACK_TO_DATE_CHOICE)),
+                        button(lang, "bot.button.main_menu", session.bind(ExportBot.CB_BACK_TO_MAIN))))
+                .build();
+    }
+
+    private InlineKeyboardButton planButton(BotLanguage lang) {
+        if (passes != null && passes.recurringSalesOpen()) return button(lang, "bot.ai.tariffs", "ai:plans");
+        if (passes != null && passes.salesOpen()) return button(lang, "bot.ai.pass_title", "ai:pass");
+        return button(lang, "bot.ai.support_button", "billing:support");
+    }
+
+    public InlineKeyboardMarkup mainMenuKeyboard(BotLanguage lang) {
+        var menu = InlineKeyboardMarkup.builder()
+                .keyboardRow(new InlineKeyboardRow(button(lang, "bot.button.new_export", NEW_EXPORT)));
+        if (passes != null && passes.recurringEnabled()) {
+            // Existing subscribers still need access to renewal management while sales are paused.
+            menu.keyboardRow(new InlineKeyboardRow(button(lang, "bot.ai.tariffs", "ai:plans")));
+        } else if (passes != null && passes.salesOpen()) {
+            menu.keyboardRow(new InlineKeyboardRow(button(lang, "bot.ai.pass_title", "ai:pass")));
+        }
+        return menu
                 .keyboardRow(new InlineKeyboardRow(button(lang, "bot.subui.open", BotSubscriptionCommands.OPEN)))
                 .keyboardRow(new InlineKeyboardRow(
                         button(lang, "bot.settings.title", ExportBot.CB_SETTINGS_OPEN)))

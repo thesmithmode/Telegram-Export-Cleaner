@@ -34,7 +34,7 @@ class BotExportStatusNotifierTest {
         String task = "export_1234567890abcdef";
         when(values.get("queue_msg:" + task)).thenReturn("42:7");
         when(values.get("failure_notice:" + task)).thenReturn("42");
-        var producer = new ExportJobProducer(redis, null, "queue", null, null);
+        var producer = new ExportJobProducer(redis, null, "queue", null, null, mock(ExportAccess.class));
         var messenger = mock(BotMessenger.class);
         runTaskMessageActions(messenger);
         when(messenger.deleteSensitiveMessage(42L, 7)).thenReturn(true);

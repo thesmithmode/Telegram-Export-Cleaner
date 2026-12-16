@@ -38,12 +38,18 @@ class RecapQuota {
     RecapPasses.Pass free(long owner) {
         return db.queryForObject("""
                 SELECT CASE WHEN f.expires>unixepoch() THEN f.expires ELSE 0 END,
-                       CASE WHEN f.expires=0 OR f.expires>unixepoch() THEN f.remaining
-                            WHEN p.enabled=0 THEN 0 ELSE coalesce(o.quota,p.quota) END
+                       CASE WHEN p.enabled=0 THEN 0
+                            WHEN f.expires=0 OR f.expires>unixepoch() THEN f.remaining
+                            ELSE coalesce(o.quota,p.quota) END
                 FROM recap_plans p LEFT JOIN recap_free f ON f.owner=?
                 LEFT JOIN recap_overrides o ON o.owner=? AND o.plan_id=p.id
                 WHERE p.id='free'
                 """, (rs, i) -> new RecapPasses.Pass(FREE, rs.getLong(1), rs.getInt(2), MAX_BYTES), owner, owner);
+    }
+
+    boolean freeEnabled() {
+        return Boolean.TRUE.equals(db.queryForObject(
+                "SELECT EXISTS(SELECT 1 FROM recap_plans WHERE id='free' AND enabled=1)", Boolean.class));
     }
 
     boolean bonus(long owner, String export) {
@@ -144,6 +150,7 @@ class RecapQuota {
         tx.executeWithoutResult(status -> {
             require(db.update("UPDATE recap_jobs SET cost=?,stage='running' WHERE id=? AND stage='queued'", cost, job.id));
             if (FREE.equals(job.order)) {
+                if (!freeEnabled()) throw new RecapPasses.Exhausted();
                 if (Boolean.TRUE.equals(db.queryForObject("""
                     SELECT EXISTS(SELECT 1 FROM recap_orders WHERE owner=? AND charge IS NOT NULL AND refunded=0
                        AND expires>unixepoch()) OR EXISTS(SELECT 1 FROM recap_grants WHERE owner=? AND revoked=0
