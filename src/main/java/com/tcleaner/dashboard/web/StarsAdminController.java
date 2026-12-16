@@ -36,14 +36,17 @@ public class StarsAdminController {
     private static final BigDecimal USD_PER_FREE_SUMMARY = new BigDecimal("0.1147344");
     private static final BigDecimal USD_PER_STAR = new BigDecimal("0.009945");
     private final JdbcTemplate db;
-    private final boolean enabled;
+    private final String missing;
 
     public StarsAdminController(JdbcTemplate db, AiVault vault,
             @Value("${RECAP_OPENAI_API_KEY:}") String openAiKey,
-            @Value("${RECAP_BILLING_ENABLED:false}") boolean billingEnabled,
             @Value("${dashboard.auth.admin.telegram-id:0}") long adminId) {
         this.db = db;
-        this.enabled = !openAiKey.isBlank() && billingEnabled && adminId > 0 && vault.enabled();
+        var requirements = new java.util.StringJoiner(", ");
+        if (!vault.enabled()) requirements.add("AI_ANALYSIS_ENABLED / AI_MASTER_KEY");
+        if (openAiKey.isBlank()) requirements.add("RECAP_OPENAI_API_KEY");
+        if (adminId <= 0) requirements.add("DASHBOARD_ADMIN_TG_ID");
+        this.missing = requirements.toString();
     }
 
     private void requireOwner(DashboardUserDetails principal) {
@@ -87,7 +90,8 @@ public class StarsAdminController {
 
     public record Summary(boolean enabled, boolean salesPaused, long grossStars, long refundedStars, long netStars,
                           long subscriptions, long activeSubscriptions, long refunds, long paidToday, long freeToday,
-                          String prepaidReserveUsd, long prepaidCredits, String usdPerCredit, long paymentsToReview) { }
+                          String prepaidReserveUsd, long prepaidCredits, String usdPerCredit, long paymentsToReview,
+                          boolean hasPaidPlans, String missing) { }
     public record Order(String id, long owner, int remaining, int quota, long expires, String status,
                         int version, int compensations) { }
     public record Page<T>(List<T> content, int number, int size, long totalPages, long totalElements) { }
@@ -132,11 +136,11 @@ public class StarsAdminController {
                          AND (kind='bonus' OR (kind IN ('summary','question') AND delta<0))) AS free,
                        (SELECT COUNT(*) %s) AS pending
                 FROM (SELECT 1)
-                """.formatted(PENDING_PAYMENTS), (rs, row) -> new Summary(enabled, rs.getBoolean("paused"),
+                """.formatted(PENDING_PAYMENTS), (rs, row) -> new Summary(missing.isEmpty(), rs.getBoolean("paused"),
                 rs.getLong("gross"), rs.getLong("returned"), rs.getLong("gross") - rs.getLong("returned"),
                 rs.getLong("subscriptions"), rs.getLong("active"), rs.getLong("refunds"),
                 rs.getLong("paid"), rs.getLong("free"), reserve, credits,
-                USD_PER_CREDIT.toPlainString(), rs.getLong("pending")));
+                USD_PER_CREDIT.toPlainString(), rs.getLong("pending"), hasPaidPlans(), missing));
         var entries = db.query("""
                 SELECT admin_ref, owner, remaining, quota, expires, compensations,
                        CASE WHEN refunded=1 THEN 'REFUNDED' WHEN expires>unixepoch()+2592000 THEN 'QUEUED'
@@ -263,6 +267,38 @@ public class StarsAdminController {
         return new Page<>(rows, page, size, (count + size - 1) / size, count);
     }
 
+    public record Account(long spentCredits, long spentFree, long remainingCredits, long remainingFree) { }
+
+    @GetMapping("/api/stars/account")
+    @ResponseBody
+    public Account account(@AuthenticationPrincipal DashboardUserDetails principal, @RequestParam long owner) {
+        requireOwner(principal);
+        // Match RecapPasses.activeOrder: a legacy pass is used alone, otherwise combine overlapping plans.
+        return db.queryForObject("""
+                WITH who(uid) AS (VALUES (?)),
+                paid AS (SELECT id,remaining,plan_id,expires FROM recap_orders,who WHERE owner=uid
+                         AND charge IS NOT NULL AND refunded=0 AND expires>unixepoch()),
+                current_pass AS (SELECT * FROM paid WHERE expires<=unixepoch()+2592000 ORDER BY expires,id),
+                gift AS (SELECT remaining FROM recap_grants,who WHERE owner=uid AND revoked=0
+                         AND expires>unixepoch() ORDER BY expires,id LIMIT 1),
+                spend AS (SELECT COALESCE(SUM(-delta) FILTER (WHERE plan_id!='free'),0) credits,
+                                 COALESCE(SUM(-delta) FILTER (WHERE plan_id='free'),0) calls
+                          FROM recap_usage,who WHERE owner=uid AND kind IN ('summary','question')
+                          AND delta<0 AND created>=unixepoch('now','-12 months'))
+                SELECT credits,calls,
+                       COALESCE((SELECT CASE WHEN plan_id IS NULL THEN remaining END
+                                 FROM current_pass ORDER BY expires,id LIMIT 1),
+                                (SELECT SUM(remaining) FROM current_pass WHERE plan_id IS NOT NULL),
+                                (SELECT remaining FROM gift),0),
+                       CASE WHEN p.enabled=0 OR EXISTS(SELECT 1 FROM paid) OR EXISTS(SELECT 1 FROM gift) THEN 0
+                            WHEN f.expires=0 OR f.expires>unixepoch() THEN f.remaining
+                            ELSE COALESCE(o.quota,p.quota) END
+                FROM spend,who JOIN recap_plans p ON p.id='free'
+                LEFT JOIN recap_free f ON f.owner=uid
+                LEFT JOIN recap_overrides o ON o.owner=uid AND o.plan_id=p.id
+                """, (rs, i) -> new Account(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getLong(4)), owner(owner));
+    }
+
     @GetMapping("/api/stars/usage")
     @ResponseBody
     @Transactional(readOnly = true)
@@ -272,15 +308,17 @@ public class StarsAdminController {
                              @RequestParam(defaultValue = "20") int size) {
         requireOwner(principal);
         pageArgs(page, size);
-        long filter = owner == null ? 0 : owner(owner);
-        Long total = db.queryForObject("SELECT COUNT(*) FROM recap_usage WHERE (?=0 OR owner=?)",
-                Long.class, filter, filter);
+        String where = owner == null ? "" : " WHERE owner=?";
+        Object[] filter = owner == null ? new Object[0] : new Object[] { owner(owner) };
+        Long total = db.queryForObject("SELECT COUNT(*) FROM recap_usage" + where, Long.class, filter);
+        long offset = (long) page * size;
+        Object[] args = owner == null ? new Object[] { size, offset } : new Object[] { owner, size, offset };
         List<Usage> rows = db.query("""
                 SELECT id,owner,created,kind,plan_id,delta,bytes,tokens,cached,output,actor,reason
-                FROM recap_usage WHERE (?=0 OR owner=?) ORDER BY created DESC,id DESC LIMIT ? OFFSET ?
-                """, (rs, row) -> new Usage(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getString(4),
+                FROM recap_usage""" + where + " ORDER BY created DESC,id DESC LIMIT ? OFFSET ?",
+                (rs, row) -> new Usage(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getString(4),
                 rs.getString(5), rs.getInt(6), rs.getInt(7), rs.getInt(8), rs.getInt(9), rs.getInt(10),
-                rs.getString(11), rs.getString(12)), filter, filter, size, (long) page * size);
+                rs.getString(11), rs.getString(12)), args);
         long count = total == null ? 0 : total;
         return new Page<>(rows, page, size, (count + size - 1) / size, count);
     }
@@ -475,7 +513,7 @@ public class StarsAdminController {
                                            @PathVariable String id, @RequestBody PlanChange request) {
         requireOwner(principal);
         String planId = validPlan(id);
-        String why = reason(request.reason());
+        String why = request.reason() == null || request.reason().isBlank() ? "" : reason(request.reason());
         if (request.price() < 0 || request.price() > 10000 || request.quota() < 1 || request.quota() > 10000
                 || request.revision() < 1 || !economicsValid(planId, request.price(), request.quota())) {
             throw new IllegalArgumentException("Plan violates limits or reserve policy");
@@ -493,6 +531,9 @@ public class StarsAdminController {
         if (changed != 1) return ResponseEntity.status(HttpStatus.CONFLICT).build();
         String details = "price " + oldPrice + "->" + request.price() + "; quota " + oldQuota + "->"
                 + request.quota() + "; enabled " + oldEnabled + "->" + request.enabled() + "; " + why;
+        if (!request.enabled() && !"free".equals(planId) && !hasPaidPlans()) {
+            db.update("UPDATE recap_sales SET paused=1 WHERE id=1");
+        }
         audit(0, "plan_update", planId, request.quota() - oldQuota, actor(principal), details);
         return ResponseEntity.noContent().build();
     }
@@ -519,6 +560,11 @@ public class StarsAdminController {
                 """, user, kind, planId, delta, actor, reason);
     }
 
+    private boolean hasPaidPlans() {
+        return Boolean.TRUE.equals(db.queryForObject(
+                "SELECT EXISTS(SELECT 1 FROM recap_plans WHERE enabled=1 AND price>0)", Boolean.class));
+    }
+
     @PostMapping("/api/stars/sales")
     @ResponseBody
     @Transactional
@@ -527,6 +573,9 @@ public class StarsAdminController {
         requireOwner(principal);
         if (input.size() != 1 || !(input.get("paused") instanceof Boolean paused)) {
             return ResponseEntity.badRequest().build();
+        }
+        if (!paused && (!missing.isEmpty() || !hasPaidPlans())) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).build();
         }
         int count = db.update("UPDATE recap_sales SET paused=? WHERE id=1", paused ? 1 : 0);
         if (count == 1) audit(0, paused ? "sales_paused" : "sales_resumed", "all", 0,

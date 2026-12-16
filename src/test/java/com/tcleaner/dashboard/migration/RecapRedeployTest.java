@@ -19,6 +19,26 @@ import java.sql.DriverManager;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class RecapRedeployTest {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void enablesFreeOnceAndRespectsLaterSwitches(boolean previousBilling, @TempDir Path temp) throws Exception {
+        String url = "jdbc:sqlite:" + temp.resolve("dashboard.db");
+        migrate(url);
+        var db = new JdbcTemplate(new DriverManagerDataSource(url));
+        // Simulate the last release with a custom free quota.
+        db.update("DELETE FROM DATABASECHANGELOG WHERE ID IN ('independent-recap-sales','enable-free-recaps')");
+        db.update("UPDATE recap_plans SET enabled=0,quota=17 WHERE id='free'");
+        db.update("UPDATE recap_sales SET paused=0 WHERE id=1");
+        migrate(url, Path.of("src/main/resources/db/changelog"), previousBilling);
+        assertThat(db.queryForObject("SELECT quota FROM recap_plans WHERE id='free' AND enabled=1", Integer.class)).isEqualTo(17);
+        assertThat(db.queryForObject("SELECT paused FROM recap_sales WHERE id=1", Integer.class)).isEqualTo(previousBilling ? 0 : 1);
+        db.update("UPDATE recap_plans SET enabled=0 WHERE id='free'");
+        db.update("UPDATE recap_sales SET paused=0 WHERE id=1");
+        migrate(url);
+        assertThat(db.queryForObject("SELECT enabled FROM recap_plans WHERE id='free'", Integer.class)).isZero();
+        assertThat(db.queryForObject("SELECT paused FROM recap_sales WHERE id=1", Integer.class)).isZero();
+    }
+
     @Test
     void redeployPreservesOwnerEditsUsageAndQueuedWork(@TempDir Path temp) throws Exception {
         String url = "jdbc:sqlite:" + temp.resolve("dashboard.db");
@@ -180,10 +200,16 @@ class RecapRedeployTest {
     }
 
     private void migrate(String url, Path changelogs) throws Exception {
+        migrate(url, changelogs, false);
+    }
+
+    private void migrate(String url, Path changelogs, boolean previousBilling) throws Exception {
         try (var connection = DriverManager.getConnection(url);
              var resources = new DirectoryResourceAccessor(changelogs)) {
             var database = DatabaseFactory.getInstance().findCorrectDatabaseImplementation(new JdbcConnection(connection));
-            new Liquibase("db.changelog-root.yaml", resources, database).update(new Contexts(), new LabelExpression());
+            var liquibase = new Liquibase("db.changelog-root.yaml", resources, database);
+            liquibase.setChangeLogParameter("previousBilling", Boolean.toString(previousBilling));
+            liquibase.update(new Contexts(), new LabelExpression());
         }
     }
 }

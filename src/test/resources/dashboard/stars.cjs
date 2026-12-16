@@ -21,7 +21,7 @@ const elements = new Map(ids);
 function byId(id) { assert.ok(elements.has(id), id); return elements.get(id); }
 global.document = {documentElement: {lang: "ru"}, getElementById: byId, createElement: tag => new Element(tag)};
 for (const [, name] of html.matchAll(/data-([a-z-]+)=#\{/g)) byId("stars").dataset[name.replaceAll("-", "")] = name;
-const summary = {enabled: true, salesPaused: false, netStars: 70, grossStars: 100, refundedStars: 30,
+const summary = {enabled: true, hasPaidPlans: true, salesPaused: false, netStars: 70, grossStars: 100, refundedStars: 30,
     subscriptions: 5, activeSubscriptions: 3, refunds: 1, paidToday: 2, freeToday: 1,
     prepaidReserveUsd: "4.23", prepaidCredits: 1000};
 const balance = {owner: 42, source: "paid", planId: "plus", expires: 2000000000, remaining: 3, quota: 10, status: "ACTIVE", grantId: null};
@@ -38,6 +38,7 @@ global.window = {Dashboard: {
             [{owner: "42", price: 100, charge: "receipt", created: 1, kind: "subscription",
                 retryAfter: posts.some(([path]) => path.endsWith("/refund")) ? 0 : null}] : [],
             number: 0, size: 20, totalPages: 1, totalElements: 1};
+        if (url.endsWith("/account?owner=42")) return {spentCredits: 29, spentFree: 1, remainingCredits: 3, remainingFree: 0};
         if (url.startsWith("/dashboard/api/stars/rights")) return {content: [balance], number: 0, size: 20, totalPages: 2, totalElements: 21};
         if (url.startsWith("/dashboard/api/stars/usage")) return {content: [{id: 1, owner: 42, created: 1, kind: "admin_add", planId: "plus", delta: 2, bytes: 0, tokens: 0, cached: 0, output: 0, actor: "admin", reason: "grant"}], number: 0, size: 20, totalPages: 1, totalElements: 1};
         if (url === "/dashboard/api/stars/plans") return plans;
@@ -49,6 +50,7 @@ global.window = {Dashboard: {
 require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
 (async function () {
     await ready;
+    assert.equal(calls.some(url => /payment-review|usage/.test(url)), false);
     assert.equal(byId("stars-net").textContent, "70");
     assert.equal(byId("stars-reserve").textContent, "4,23");
     assert.equal(byId("stars-toggle").disabled, false);
@@ -60,6 +62,8 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
     byId("stars-owner-filter").value = "42";
     await byId("stars-search-rights").click();
     assert.match(calls.at(-1), /owner=42/);
+    assert.match(byId("stars-spent").textContent, /29/);
+    assert.match(byId("stars-balance").textContent, /3/);
     await byId("stars-rights-body").all("button")[0].click();
     assert.equal(byId("stars-dialog").open, true);
     byId("stars-operation").value = "add";
@@ -110,6 +114,7 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
     await byId("stars-rights-body").all("button")[0].click();
     await byId("stars-action-form").listeners.submit({preventDefault() {}});
     assert.deepEqual(posts[3], ["/dashboard/api/stars/premium", {owner: 42, enabled: false}]);
+    await byId("stars-tab-payments").click();
     byId("stars-payment-owner").value = "42";
     await byId("stars-search-payments").click();
     const payments = byId("stars-payments-body");
@@ -121,4 +126,11 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
     await byId("stars-action-form").listeners.submit({preventDefault() {}});
     assert.deepEqual(posts[4], ["/dashboard/api/stars/refund", {owner: "42", charge: "receipt", price: 100}]);
     assert.equal(payments.all("button").length, 0);
+    assert.equal(byId("stars-free-toggle")["aria-checked"], "true");
+    byId("stars-free-toggle").click();
+    await byId("stars-action-form").listeners.submit({preventDefault() {}});
+    assert.deepEqual(posts[5], ["/dashboard/api/stars/plans/free", {price: 0, quota: 10, revision: 1, enabled: false}]);
+    byId("stars-toggle").click();
+    await byId("stars-action-form").listeners.submit({preventDefault() {}});
+    assert.deepEqual(posts[6], ["/dashboard/api/stars/sales", {paused: true}]);
 })().catch(error => { console.error(error); process.exitCode = 1; });

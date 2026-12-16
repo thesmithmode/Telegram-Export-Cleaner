@@ -945,11 +945,35 @@ th[data-sort-key].is-sort-asc::after  { content: "▲"; opacity: 1; }
     gap: 10px 16px;
     flex-wrap: wrap;
 }
-.stars-sales { padding: 16px 20px; justify-content: space-between; }
-#stars-status { margin: 5px 0 0; color: var(--tec-muted); display: flex; align-items: center; gap: 7px; }
-#stars-status::before { content: ""; flex: none; width: 8px; height: 8px; background: currentColor; border-radius: 50%; }
-#stars-status[data-state="open"] { color: #17703c; }
-#stars-status[data-state="paused"] { color: #955600; }
+.stars-switches { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,310px),1fr)); gap: 12px; }
+.stars-sales { padding: 14px 18px; justify-content: space-between; flex-wrap: nowrap; }
+.stars-sales p { margin: 4px 0 0; color: var(--tec-muted); font-size: 14px; }
+.stars-sales p[data-state="open"] { color: #17703c; }
+.stars-switch { flex: 0 0 44px; height: 44px; border: 0; padding: 0; background: transparent; position: relative; cursor: pointer; }
+.stars-switch::before, .stars-switch::after { content: ""; position: absolute; border-radius: 22px; }
+.stars-switch::before { inset: 10px 0; background: #778393; }
+.stars-switch::after { inset-block-start: 13px; inset-inline-start: 3px; width: 18px; height: 18px; background: white; }
+.stars-switch[aria-checked="true"]::before { background: #167747; }
+.stars-switch[aria-checked="true"]::after { inset-inline-start: 23px; }
+.stars-switch:disabled { cursor: default; opacity: .55; }
+.stars-hint { display: inline-grid; place-items: center; vertical-align: middle; padding: 0; cursor: help; font: 600 13px/1 system-ui;
+    width: 21px; height: 21px; border: 1px solid var(--tec-border); border-radius: 50%; background: var(--tec-surface-alt); color: var(--tec-muted); }
+.stars-sales, .stars-panel, .stars-override, #stars-personal, .stars dialog form { position: relative; }
+.stars-tip { position: absolute; inset-inline-start: 0; display: block; z-index: 6; width: min(100%,320px); padding: 10px 13px;
+    color: #fff; background: #192f4e; border-radius: 9px; font-size: 14px; font-weight: 400; line-height: 1.4; box-shadow: var(--tec-shadow-sm); }
+.stars-sales .stars-tip { inset-block-start: calc(100% - 4px); }
+.stars details { margin-block: 14px; }
+.stars summary { cursor: pointer; font-weight: 500; color: var(--tec-accent-hover); }
+#stars-missing { overflow-wrap: anywhere; color: #955600; }
+#stars-account { margin-block: 18px; }
+#stars-account .stars-buttons { justify-content: flex-start; gap: 8px; }
+.stars-totals { display: flex; flex-wrap: wrap; gap: 10px 36px; }
+.stars-totals dt { color: var(--tec-muted); font-size: 13px; }
+.stars-totals dd { margin: 3px 0 0; font-weight: 600; }
+#stars-plans-table input[type="checkbox"] { width: 18px; height: 18px; margin: 0; vertical-align: middle; accent-color: var(--tec-accent); }
+#stars-plans-table input[type="number"] { width: 100px; }
+#stars-usage-table details { margin: 0; overflow-wrap: anywhere; max-width: 290px; }
+#stars-plans-ledger { margin-top: 12px; }
 #stars-notice {
     position: sticky;
     top: 72px;
@@ -1008,13 +1032,12 @@ th[data-sort-key].is-sort-asc::after  { content: "▲"; opacity: 1; }
     color: var(--tec-muted); cursor: pointer; }
 .stars-tabs button[aria-selected="true"] { color: var(--tec-accent); border-color: var(--tec-accent); font-weight: 700; }
 .stars-panel { min-width: 0; }
-.stars-toolbar, .stars-override { display: flex; align-items: end; flex-wrap: wrap; gap: 10px; padding: 16px; margin-block: 14px;
+.stars-toolbar, .stars-override { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 16px; margin-block: 14px;
     border: 1px solid var(--tec-border); border-radius: 12px; background: var(--tec-surface); }
 .stars-toolbar label, .stars-override label, #stars-dialog label, #stars-gift-dialog label { color: var(--tec-muted); font-size: 13px; }
-.stars-override h2, .stars-override p { flex-basis: 100%; margin: 0; }
-.stars-override p { color: var(--tec-muted); font-size: 13px; }
+
 .stars-toolbar input, .stars-override input, .stars-override select, #stars-dialog input, #stars-dialog select,
-#stars-gift-dialog input, #stars-gift-dialog select, #stars-plans-table input { min-width: 100px; min-height: 40px; padding: 8px 10px;
+#stars-gift-dialog input, #stars-gift-dialog select, #stars-plans-table input[type="number"] { min-width: 100px; min-height: 40px; padding: 8px 10px;
     border: 1px solid var(--tec-border); border-radius: 8px; background: var(--tec-surface); color: var(--tec-text); }
 .stars-ledger { overflow-x: auto; border: 1px solid var(--tec-border); border-radius: 12px; background: var(--tec-surface); }
 .stars-ledger table { width: 100%; border-collapse: collapse; text-align: start; }
@@ -1044,6 +1067,19 @@ th[data-sort-key].is-sort-asc::after  { content: "▲"; opacity: 1; }
     .stars-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
     .stars-card { padding: 16px; }
     .stars-net { grid-column: 1 / -1; }
+}
+@media (max-width: 760px) {
+    .stars-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 2px; }
+    .stars-tabs button { padding: 10px 4px; min-height: 44px; }
+    .stars-tabs button[aria-selected="true"] { background: var(--tec-surface); }
+    .stars-ledger table:not(#stars-table), .stars-ledger tbody { display: block; }
+    .stars-ledger thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+    .stars-ledger table:not(#stars-table) tr { display: grid; gap: 7px; padding: 14px; border-top: 1px solid var(--tec-border); }
+    .stars-ledger table:not(#stars-table) td { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 0; border: 0;
+        min-width: 0; overflow-wrap: anywhere; }
+    .stars-ledger td[data-label]:not([data-label=""])::before { content: attr(data-label); margin-inline-end: auto; font-size: 13px; color: var(--tec-muted); }
+    #stars-plans-table td:last-child button, #stars-account .btn { flex: 1 1 auto; }
+    #stars-plans-table input[type="checkbox"] { margin: 8px; }
 }
 @media (max-width: 560px) {
     .stars-sales { padding: 16px; }
