@@ -547,4 +547,19 @@ class AiVaultTest {
         assertThat(vault.connections(42).getLast().label()).isEqualTo("work");
         assertThat(new AiVault(db, key(), master).rewrapStoredData().credentialsRewrapped()).isEqualTo(2);
     }
+
+    @Test
+    void invalidNamesAndDuplicateSecretsDoNotModifyConnections() {
+        var model = new AiProviders.Model("fixture", 1024, null, null);
+        assertThat(vault.saveConnection(42, "openai", null, FIXTURE, model)).isTrue();
+        var key = vault.connections(42).getFirst();
+        assertThat(vault.saveConnection(42, "openai", null, FIXTURE, model)).isFalse();
+        for (String invalid : java.util.Arrays.asList(null, " ", "z".repeat(33),
+                "sk-proj-" + "x".repeat(55), "two\nlines", "hidden\u200bcharacter")) {
+            assertThat(vault.rename(42, key.credential().revision(), invalid)).isFalse();
+        }
+        assertThat(vault.connections(42)).containsExactly(key);
+        assertThat(vault.rename(42, key.credential().revision(), " Personal ")).isTrue();
+        assertThat(vault.connections(42).getFirst().label()).isEqualTo("Personal");
+    }
 }

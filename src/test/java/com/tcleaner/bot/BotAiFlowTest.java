@@ -5225,4 +5225,62 @@ class BotAiFlowTest {
         verify(adapter).generateRecap(any(), any(), anyString(), eq(EXPORT));
         assertThat(quota.pending()).isEmpty();
     }
+
+    @Test
+    void renamingWorksOnlyForTheOwnersSavedRevisionAndDoesNotNeedTheSecret() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var key = vault.connections(OWNER).getFirst();
+        String action = "ai:rename:" + key.credential().revision();
+        callback(OTHER, action);
+        verify(messenger, never()).askSensitiveReply(eq(OTHER), anyString());
+
+        callback(OWNER, "ai:keys");
+        assertThat(lastButton("ai:rename:")).isEqualTo(action);
+        when(messenger.askSensitiveReply(eq(OWNER), anyString())).thenReturn(0, 99);
+        callback(OWNER, action);
+        assertThat(flow.message(message(OWNER, "Ignored"))).isFalse();
+        callback(OWNER, action);
+        assertThat(flow.message(message(OWNER, "x".repeat(33)))).isTrue();
+        assertThat(vault.connections(OWNER)).containsExactly(key);
+        assertThat(flow.message(message(OWNER, "Work"))).isTrue();
+        assertThat(vault.connections(OWNER).getFirst().label()).isEqualTo("Work");
+        assertThat(vault.activeProfile(OWNER).orElseThrow().credential()).isEqualTo(key.credential());
+        verify(adapter, never()).listTextModels(any());
+    }
+
+    @Test
+    void scheduledServiceCallsRespectFreePauseBusyOwnerAndRevokedDefault() throws Exception {
+        var quota = serviceAccess();
+        var schedules = mock(ScheduledRecaps.class);
+        var settings = new ScheduledRecaps.Settings("version", null, false);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "schedules", schedules);
+        when(schedules.claim(eq(OWNER), eq(7L), anyString())).thenReturn(Optional.of(settings));
+        when(schedules.instruction(eq(OWNER), eq(7L), eq(settings), anyString())).thenAnswer(call -> call.getArgument(3));
+        when(messenger.readExportDocument(eq("document"), anyInt())).thenAnswer(call -> bytes(EXPORT));
+        var luna = (com.tcleaner.ai.OpenAiRecapService)
+                org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
+
+        jdbc.update("UPDATE recap_plans SET enabled=0 WHERE id='free'");
+        flow.scheduleRecap(OWNER, 7, "paused", vault.offer(OWNER, 71, bytes(EXPORT).length), 71, "document");
+        awaitWorkers("scheduledDownloads");
+        assertThat(quota.pending()).isEmpty();
+        jdbc.update("UPDATE recap_plans SET enabled=1 WHERE id='free'");
+        String export = register(EXPORT);
+        quota.enqueue(OWNER, quota.free(OWNER), export, "Summarize", new AiProviders.Model("managed",
+                RecapQuota.MAX_BYTES, null, null), false, false, 1, 0);
+        flow.scheduleRecap(OWNER, 7, "busy", vault.offer(OWNER, 72, bytes(EXPORT).length), 72, "document");
+        awaitWorkers("scheduledDownloads");
+        assertThat(quota.pending()).hasSize(1);
+        assertThat(quota.cancelPending(OWNER)).isTrue();
+
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        vault.revokeVerification(OWNER, vault.activeProfile(OWNER).orElseThrow().credential());
+        flow.scheduleRecap(OWNER, 7, "revoked", vault.offer(OWNER, 73, bytes(EXPORT).length), 73, "document");
+        awaitWorkers("scheduledDownloads");
+        flow.pumpRecaps();
+        assertThat(quota.pending()).isEmpty();
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(10);
+        verify(luna, never()).generateService(anyString(), anyString(), any());
+        verify(adapter, never()).generateRecap(any(), any(), anyString(), anyString());
+    }
 }

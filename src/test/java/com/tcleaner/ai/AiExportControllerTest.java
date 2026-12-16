@@ -125,4 +125,24 @@ class AiExportControllerTest {
         assertThat(offered.getBody()).containsKey("recoveryId").doesNotContainValue("unrecognized-task-id");
     }
 
+
+    @Test
+    void scheduleMetadataIsOptionalAndOnlyForwardedForABoundDocument() {
+        var flow = org.mockito.Mockito.mock(com.tcleaner.bot.BotAiFlow.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(controller, "ai", flow);
+        String id = vault.prepareOffer(42, 100);
+        assertThat(controller.bind(new AiExportController.BindRequest(43, id, 17, 7L, "task", "file"))
+                .getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+        for (var incomplete : java.util.List.of(
+                new AiExportController.BindRequest(42, id, 17),
+                new AiExportController.BindRequest(42, id, 17, 7L, "task", null),
+                new AiExportController.BindRequest(42, id, 17, 7L, "task", " "),
+                new AiExportController.BindRequest(42, id, 17, 7L, "task", "a".repeat(1025)))) {
+            assertThat(controller.bind(incomplete).getStatusCode()).isEqualTo(HttpStatus.OK);
+        }
+        org.mockito.Mockito.verifyNoInteractions(flow);
+        assertThat(controller.bind(new AiExportController.BindRequest(42, id, 17, 7L, "task", "file"))
+                .getStatusCode()).isEqualTo(HttpStatus.OK);
+        org.mockito.Mockito.verify(flow).scheduleRecap(42, 7, "task", id, 17, "file");
+    }
 }

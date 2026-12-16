@@ -245,8 +245,13 @@ public class AiVault {
     }
 
     public java.util.Optional<Profile> namedProfile(long owner, String id) {
-        return connections(owner).stream().filter(c -> c.id().equals(id)).findFirst()
-                .flatMap(c -> profiles(owner).stream().filter(p -> p.credential().equals(c.credential())).findFirst());
+        // A replacement preserves the stable key ID but changes the revision and model together.
+        return db.query("""
+                SELECT c.provider, c.revision, p.model_id, p.input_budget, p.output_tokens, p.effort
+                FROM ai_credentials c JOIN ai_recap_connections p
+                  ON p.owner=c.owner AND p.revision=c.revision AND p.provider=c.provider
+                WHERE c.owner=? AND c.key_id=? AND c.verified=1
+                """, AiVault::readProfile, owner, id).stream().findFirst();
     }
 
     public boolean rename(long owner, String revision, String label) {
@@ -311,8 +316,7 @@ public class AiVault {
                 FROM ai_recap_profiles p JOIN ai_credentials c
                   ON c.owner = p.owner AND c.provider = p.provider AND c.revision = p.revision
                 WHERE p.owner = ? AND c.verified = 1
-                """, (rs, row) -> new Profile(new Credential(rs.getString(1), rs.getString(2), true),
-                rs.getString(3), rs.getInt(4), rs.getInt(5), rs.getString(6)), owner).stream().findFirst();
+                """, AiVault::readProfile, owner).stream().findFirst();
     }
 
     public List<Profile> profiles(long owner) {
@@ -321,8 +325,12 @@ public class AiVault {
                 FROM ai_recap_connections p JOIN ai_credentials c
                   ON c.owner = p.owner AND c.provider = p.provider AND c.revision = p.revision
                 WHERE p.owner = ? AND c.verified = 1 ORDER BY p.provider
-                """, (rs, row) -> new Profile(new Credential(rs.getString(1), rs.getString(2), true),
-                rs.getString(3), rs.getInt(4), rs.getInt(5), rs.getString(6)), owner);
+                """, AiVault::readProfile, owner);
+    }
+
+    private static Profile readProfile(java.sql.ResultSet result, int row) throws java.sql.SQLException {
+        return new Profile(new Credential(result.getString(1), result.getString(2), true),
+                result.getString(3), result.getInt(4), result.getInt(5), result.getString(6));
     }
 
     public boolean setDefault(long owner, String provider, String revision) {
