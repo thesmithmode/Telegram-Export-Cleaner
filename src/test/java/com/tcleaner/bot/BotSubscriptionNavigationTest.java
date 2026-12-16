@@ -80,7 +80,7 @@ class BotSubscriptionNavigationTest {
     @Test
     void mainMenuClosesSubscriptionDraftAndInvalidatesItsReplyAndButtons() {
         push(BotSubscriptionCommands.OPEN);
-        click("➕ Создать подписку");
+        click("➕ Добавить расписание");
         String old = markup.getKeyboard().getFirst().getFirst().getCallbackData();
         click(i18n.msg(BotLanguage.RU, "bot.button.main_menu"));
         assertThat(labels()).contains(i18n.msg(BotLanguage.RU, "bot.subui.open"));
@@ -128,8 +128,8 @@ class BotSubscriptionNavigationTest {
                 .thenReturn(Chat.builder().id(90L).build());
 
         push(BotSubscriptionCommands.OPEN);
-        assertThat(labels()).containsExactly("⏸ @older_chat", "➕ Создать подписку", "Главное меню");
-        click("➕ Создать подписку");
+        assertThat(labels()).containsExactly("⏸ @older_chat", "➕ Добавить расписание", "Главное меню");
+        click("➕ Добавить расписание");
         Message answer = reply("@channel_new", OWNER, REPLY_MESSAGE);
         answer.setMessageId(94321);
         assertThat(commands.handle(answer)).isTrue();
@@ -141,13 +141,13 @@ class BotSubscriptionNavigationTest {
         click("00–09");
         click("10:05");
         click("🔗 Сохранять ссылки");
-        assertThat(text).contains("10:05 МСК", "Подписка на паузе будет архивирована.");
+        assertThat(text).contains("10:05 МСК", "Приостановленное расписание будет архивировано.");
 
         click("❌ Отмена");
         click("⏸ @older_chat");
         click("🕒 Изменить расписание");
         click("◀️ Назад");
-        assertThat(text).contains("Подписка на паузе");
+        assertThat(text).contains("Расписание на паузе");
         click("🔗 Изменить сохранение ссылок");
         click("◀️ Назад");
         click("🗑 Удалить");
@@ -218,7 +218,7 @@ class BotSubscriptionNavigationTest {
 
         push("subs:1:delete:yes");
         verify(messenger).editMessage(eq(OWNER), eq(MENU_MESSAGE),
-                eq("Этот экран подписки устарел. Откройте список подписок заново."), any(InlineKeyboardMarkup.class));
+                eq("Экран устарел. Откройте «Расписание» заново."), any(InlineKeyboardMarkup.class));
         verify(subscriptions, never()).delete(anyLong());
     }
 
@@ -301,7 +301,7 @@ class BotSubscriptionNavigationTest {
         assertThat(commands.handle(reply("@channel_new", OWNER, REPLY_MESSAGE))).isFalse();
         push(cancelData);
         verify(messenger).editMessage(eq(OWNER), eq(MENU_MESSAGE),
-                eq("Этот экран подписки устарел. Откройте список подписок заново."), any(InlineKeyboardMarkup.class));
+                eq("Экран устарел. Откройте «Расписание» заново."), any(InlineKeyboardMarkup.class));
     }
 
     @Test
@@ -445,8 +445,8 @@ class BotSubscriptionNavigationTest {
 
         assertThat(commands.handle(message("/subscribe @channel_new 24 09:00", OWNER))).isTrue();
         click("📄 Без ссылок");
-        assertThat(text).contains("Подписка на паузе будет архивирована.");
-        click("✅ Создать подписку");
+        assertThat(text).contains("Приостановленное расписание будет архивировано.");
+        click("✅ Добавить расписание");
         verify(subscriptions).createReviewed(OWNER, 90L, 24, "09:00", false, paused.getId());
     }
 }

@@ -62,7 +62,7 @@ class BotSubscriptionReviewIntegrationTest {
         var otherChat = chats.upsert("other_channel", "@other_channel", null, null, Instant.now());
         var other = subscriptions.create(OWNER, otherChat.getId(), 24, "11:00", null);
         subscriptions.pause(other.getId());
-        click(commands, message, "✅ Создать подписку");
+        click(commands, message, "✅ Добавить расписание");
 
         assertThat(subscriptions.findOwned(OWNER, other.getId()).orElseThrow().getStatus())
                 .isEqualTo(SubscriptionStatus.PAUSED);

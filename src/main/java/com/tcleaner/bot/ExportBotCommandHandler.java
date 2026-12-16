@@ -81,7 +81,6 @@ public class ExportBotCommandHandler {
     }
 
     void handleMessageText(long chatId, long userId, String text, BotWorkAdmission admission, Integer inputId) {
-        if (text.startsWith("/")) resetSession(userId);
         if (text.matches("(?s)^/start(?:\\s.*)?$")) {
             resetSession(userId);
             handleStart(chatId, userId);
@@ -107,21 +106,24 @@ public class ExportBotCommandHandler {
         promptSupport(chatId, userId, messageId, BotKeyboards.SETTINGS_BACK);
     }
 
-    void promptSupport(long chatId, long userId, int messageId, String back) {
+    int promptSupport(long chatId, long userId, int messageId, String back) {
         BotLanguage lang = resolveLanguage(userId);
-        resetSession(userId);
         UserSession session = getSession(userId);
-        if (messageId > 0) {
-            session.rememberPanel(messageId);
-            var keyboard = InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
-                    InlineKeyboardButton.builder().text(i18n.msg(lang, "bot.button.back"))
-                            .callbackData(back).build())).build();
-            session.rememberPanel(messenger.editMessage(chatId, messageId,
-                    i18n.msg(lang, "bot.feedback.reply"), keyboard));
+        if (messageId <= 0 || session.panelId() != messageId
+                || session.getState() != UserSession.State.AWAITING_DATE_CHOICE) resetSession(userId);
+        var keyboard = InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
+                InlineKeyboardButton.builder().text(i18n.msg(lang, "bot.button.back"))
+                        .callbackData(back).build())).build();
+        String prompt = i18n.msg(lang, "bot.feedback.reply");
+        Integer id = messageId > 0 ? messenger.editMessage(chatId, messageId, prompt, keyboard)
+                : messenger.sendWithKeyboard(chatId, prompt, keyboard);
+        if (id == null || id <= 0) {
+            messenger.send(chatId, i18n.msg(lang, "bot.feedback.failed"));
+            return 0;
         }
-        int replyId = messenger.askSensitiveReply(chatId, i18n.msg(lang, "bot.feedback.reply"));
-        if (replyId > 0) session.expectBilling(replyId, "billing:support");
-        else messenger.send(chatId, i18n.msg(lang, "bot.feedback.failed"));
+        session.rememberPanel(id);
+        session.expectBilling(id, "billing:support");
+        return id;
     }
 
     boolean promptBilling(long owner, String action, int panel) {
@@ -151,8 +153,9 @@ public class ExportBotCommandHandler {
         BotLanguage lang = resolveLanguage(owner);
         String action = session.billingAction();
         if (action != null) {
+            if (action.startsWith("billing:reply:") && replyId == null) return false;
             if (text.isBlank() || text.length() > FeedbackRequest.MAX_LENGTH) {
-                messenger.send(owner, i18n.msg(lang, "bot.ai.payment_prompt"));
+                messenger.send(owner, i18n.msg(lang, "billing:support".equals(action) ? "bot.feedback.reply" : "bot.ai.payment_prompt"));
                 return true;
             }
             String status = feedbackStatus(feedback.submitBilling(owner, action, text));
@@ -367,7 +370,8 @@ public class ExportBotCommandHandler {
     }
 
     void cancelPendingSupport(long owner) {
-        if (getSession(owner).awaitingFeedback()) resetSession(owner);
+        UserSession session = getSession(owner);
+        if (session.awaitingFeedback() && !session.leaveSupportPanel()) resetSession(owner);
     }
 
     void resetSession(long owner) {
