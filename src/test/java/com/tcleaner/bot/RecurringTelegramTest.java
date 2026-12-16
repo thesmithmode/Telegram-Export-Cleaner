@@ -142,9 +142,9 @@ class RecurringTelegramTest {
                 .map(InlineKeyboardButton::getCallbackData)).containsExactly("billing:support", "billing:back");
         bot.support(42, "/paysupport");
         var keyboard = ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
-        verify(messenger).sendSensitive(eq(42L), eq("Поддержка"), keyboard.capture());
+        verify(messenger).sendSensitive(eq(42L), contains("Напишите в поддержку"), keyboard.capture());
         assertThat(keyboard.getValue().getKeyboard().stream().flatMap(java.util.Collection::stream)
-                .map(InlineKeyboardButton::getCallbackData)).containsExactly("billing:help", "billing:refund", "billing:back");
+                .map(InlineKeyboardButton::getCallbackData)).containsExactly("billing:back");
     }
 
     @Test

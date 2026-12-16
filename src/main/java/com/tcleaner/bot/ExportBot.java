@@ -558,6 +558,12 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
             String action = callback.getData();
             long owner = callback.getFrom().getId();
             commandHandler.cancelPendingSupport(owner);
+            if (stars != null && action != null && (CB_SETTINGS_OPEN.equals(action)
+                    || BotKeyboards.SETTINGS_BACK.equals(action) || BotKeyboards.FEEDBACK.equals(action)
+                    || action.startsWith(CB_BACK_TO_MAIN) || action.startsWith(CB_BACK_TO_DATE_CHOICE))
+                    && callback.getMessage().getMessageId() != null) {
+                stars.resetNavigation(owner, callback.getMessage().getMessageId());
+            }
             if (action != null && action.startsWith(CB_LANG_PREFIX)) {
                 callbackHandler.handleCallbackSafe(callback, admission);
                 return;
@@ -577,15 +583,16 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
                         || "billing:refund".equals(action)) {
                     String back = BotKeyboards.SETTINGS_BACK;
                     if (stars != null && panel > 0) {
-                        back = stars.backAction(owner, panel, "ai:plans");
+                        stars.visit(owner, panel, "billing:support");
+                        back = stars.backAction(owner, panel, BotKeyboards.SETTINGS_BACK);
                     }
                     if (aiFlow != null) aiFlow.clearCancelledFlow(owner);
-                    commandHandler.promptSupport(owner, owner, panel, back);
+                    int replacement = commandHandler.promptSupport(owner, owner, panel, back);
+                    if (stars != null && replacement != panel) stars.copyNavigation(owner, panel, replacement);
                 } else if ("billing:terms".equals(action)) {
                     if (stars != null) {
-                        String command = "billing:terms".equals(action) ? "/terms" : "/paysupport";
-                        if (panel > 0) stars.support(owner, command, panel);
-                        else stars.support(owner, command);
+                        if (panel > 0) stars.support(owner, "/terms", panel);
+                        else stars.support(owner, "/terms");
                     }
                 } else if (commandHandler.promptBilling(owner, action, panel) && aiFlow != null) {
                     aiFlow.clearCancelledFlow(owner);
