@@ -31,7 +31,9 @@ class OpenAiRecapServiceTest {
         var service = service(json, request -> {
             var body = json.readTree(body(request));
             String developer = body.at("/input/0/content/0/text").asText();
-            assertThat(developer).contains("1–2 short paragraphs", "900 characters");
+            assertThat(developer).contains("1–2 short paragraphs", "900 characters",
+                    "main takeaway across the whole export", "without inventing a connection",
+                    "Do not list posts or headlines");
             assertThat(body.at("/reasoning/effort").asText()).isEqualTo("low");
             if (request.uri().getPath().endsWith("/input_tokens")) return reply(200, "{\"input_tokens\":321}");
             assertThat(body.path("max_output_tokens").asInt()).isEqualTo(1536);

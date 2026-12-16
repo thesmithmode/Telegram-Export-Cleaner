@@ -159,8 +159,7 @@ public class OpenAiRecapService {
         Map<String, Object> developerText = Map.of(
                 "type", "input_text",
                 "text", DEVELOPER_PROMPT + " Only when the request starts with 'Summarize the main points briefly', "
-                        + "select the most important facts and write 1–2 short paragraphs, at most 900 characters "
-                        + "in total. Skip minor topics and do not enumerate messages.",
+                        + AiAnalysis.BRIEF_GUIDANCE,
                 "prompt_cache_breakpoint", Map.of("mode", "explicit", "ttl", "30m"));
         Map<String, Object> exportText = Map.of(
                 "type", "input_text",
