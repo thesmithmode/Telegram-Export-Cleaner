@@ -26,8 +26,8 @@ public class ExportAccess {
     }
 
     static LocalDate firstFreeDate() {
-        // The 30d preset includes today (UTC).
-        return LocalDate.now(ZoneOffset.UTC).minusDays(29);
+        // The 7 calendar day free window includes today (UTC).
+        return LocalDate.now(ZoneOffset.UTC).minusDays(6);
     }
 
     boolean requiresPremium(long owner, String fromDate) {
