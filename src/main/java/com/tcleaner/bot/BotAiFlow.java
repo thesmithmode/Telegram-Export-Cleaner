@@ -1124,7 +1124,7 @@ public class BotAiFlow {
     }
 
     private static String balanceDate(long seconds) {
-        return java.time.format.DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm 'MSK'")
+        return java.time.format.DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm")
                 .withZone(java.time.ZoneId.of("Europe/Moscow")).format(Instant.ofEpochSecond(seconds));
     }
 
@@ -1236,11 +1236,7 @@ public class BotAiFlow {
         List<InlineKeyboardRow> rows = new ArrayList<>();
         String text;
         if (managed()) {
-            var pass = access(owner).orElseThrow();
-            text = profile(owner, pass);
-            if (passes.recurringSalesOpen()) rows.add(row(label(owner, "tariffs"), "ai:plans"));
-            else if (!RecapPasses.FREE.equals(pass.id())) rows.add(row(label(owner, "sub_manage"), "ai:sub:manage"));
-            rows.add(row(label(owner, "keys_title"), "ai:keys"));
+            text = profile(owner, access(owner).orElseThrow());
         } else if (active.isPresent()) {
             var pass = active.get();
             var until = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
