@@ -226,7 +226,7 @@ public class ExportBotCallbackHandler {
                 if (!requireState(chatId, session, lang, UserSession.State.AWAITING_DATE_CHOICE)) {
                     return;
                 }
-                commandHandler.startQuickRangeExport(chatId, userId, messageId, 30, admission);
+                commandHandler.startQuickRangeExport(chatId, userId, messageId, 7, admission);
             }
             case ExportBot.CB_DATE_RANGE -> {
                 if (!requireState(chatId, session, lang, UserSession.State.AWAITING_DATE_CHOICE)) {

@@ -173,7 +173,7 @@ class ManualExportNavigationTest {
         var all = screen.getKeyboard().getFirst().getFirst();
         assertThat(all.getText()).startsWith("🔒");
         press(all.getCallbackData());
-        assertThat(text).contains("30", ExportAccess.firstFreeDate().format(BotInputParser.dateFormat()));
+        assertThat(text).contains("7", ExportAccess.firstFreeDate().format(BotInputParser.dateFormat()));
         assertThat(screen.getKeyboard().getFirst().getFirst().getCallbackData()).isEqualTo("ai:plans");
         click("bot.button.back");
         assertThat(text).contains("@channel_a");
@@ -187,9 +187,9 @@ class ManualExportNavigationTest {
         enter("01.01.2020");
         assertThat(text).startsWith("🔒");
         verify(producer).getActiveExport(OWNER); // Only the initial target check.
-        click("bot.button.last_30d");
-        verify(producer).enqueue(eq(OWNER), eq(OWNER), anyString(), isNull(),
-                eq(ExportAccess.firstFreeDate() + "T00:00:00"), anyString(), isNull(), isNull(), anyString(), eq("30d"));
+        click("bot.button.last_7d");
+                verify(producer).enqueue(eq(OWNER), eq(OWNER), anyString(), isNull(),
+                eq(ExportAccess.firstFreeDate() + "T00:00:00"), anyString(), isNull(), isNull(), anyString(), eq("7d"));
         verify(messenger, never()).sendWithKeyboard(eq(OWNER), anyString(), any());
     }
 

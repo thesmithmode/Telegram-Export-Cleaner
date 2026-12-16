@@ -18,8 +18,8 @@ class ExportAccessTest {
         var access = new ExportAccess(db);
         var queue = new ExportJobProducer(null, null, "test", null, null, access);
         LocalDate today = LocalDate.now(ZoneOffset.UTC);
-        String old = today.minusDays(30) + "T23:59:59";
-        String start = today.minusDays(29) + "T00:00:00";
+        String old = today.minusDays(7) + "T23:59:59";
+        String start = today.minusDays(6) + "T00:00:00";
         assertThat(queue.historyLocked(42)).isTrue();
         assertThat(queue.requiresPremium(42, start)).isFalse();
         assertThat(queue.requiresPremium(42, old)).isTrue();
