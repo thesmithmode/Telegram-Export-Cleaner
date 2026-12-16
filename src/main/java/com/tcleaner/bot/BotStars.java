@@ -329,13 +329,9 @@ class BotStars {
             supportPanel(owner, screenId, plan + "\n\n" + text(owner, "service_conditions"), keyboard);
             return true;
         }
-        var keyboard = InlineKeyboardMarkup.builder()
-                .keyboardRow(new InlineKeyboardRow(InlineKeyboardButton.builder()
-                        .text(text(owner, "payment_help")).callbackData("billing:help").build()))
-                .keyboardRow(new InlineKeyboardRow(InlineKeyboardButton.builder()
-                        .text(text(owner, "refund_button")).callbackData("billing:refund").build()))
-                .keyboardRow(back(owner, back)).build();
-        supportPanel(owner, screenId, text(owner, "support_button"), keyboard);
+        var keyboard = InlineKeyboardMarkup.builder().keyboardRow(back(owner, back)).build();
+        supportPanel(owner, screenId, text(owner, "support_button") + "\n"
+                + i18n.msg(users.resolveLanguage(owner), "bot.feedback.reply"), keyboard);
         return true;
     }
 
