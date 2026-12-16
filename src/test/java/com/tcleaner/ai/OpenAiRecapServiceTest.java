@@ -26,6 +26,39 @@ class OpenAiRecapServiceTest {
     private static final String EXPORT = "2026-01-01 Alice: decision one";
 
     @Test
+    void briefSummaryCarriesExplicitBoundInDeveloperMessageWithoutChangingBudget() throws Exception {
+        var json = new ObjectMapper();
+        var service = service(json, request -> {
+            var body = json.readTree(body(request));
+            String developer = body.at("/input/0/content/0/text").asText();
+            assertThat(developer).contains("1–2 short paragraphs", "900 characters");
+            assertThat(body.at("/reasoning/effort").asText()).isEqualTo("low");
+            if (request.uri().getPath().endsWith("/input_tokens")) return reply(200, "{\"input_tokens\":321}");
+            assertThat(body.path("max_output_tokens").asInt()).isEqualTo(1536);
+            return reply(200, SUCCESS);
+        }, new SimpleMeterRegistry(), KEY, millis -> { }, () -> 0);
+        service.generateService(AiAnalysis.briefInstruction("Russian"), EXPORT);
+    }
+
+    @Test
+    void customRequestKeepsItsFormatAndIncompleteReasoningUsageIsRecorded() {
+        var meters = new SimpleMeterRegistry();
+        var service = service(new ObjectMapper(), request -> {
+            if (request.uri().getPath().endsWith("/input_tokens")) return reply(200, "{\"input_tokens\":321}");
+            var body = new ObjectMapper().readTree(body(request));
+            assertThat(body.at("/input/1/content/1/text").asText()).doesNotContain("900 characters");
+            return reply(200, """
+                    {"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},
+                     "usage":{"input_tokens":321,"output_tokens":1536,
+                     "output_tokens_details":{"reasoning_tokens":1536}}}
+                    """);
+        }, meters, KEY, millis -> { }, () -> 0);
+        assertThatThrownBy(() -> service.generateService("Write a detailed report", EXPORT))
+                .isInstanceOf(AiProviders.Failure.class);
+        assertThat(meters.get("ai.recap.service.output.tokens").counter().count()).isEqualTo(1536);
+    }
+
+    @Test
     void preflightsThenReservesThenSendsOneNoHistoryLowEffortRequestAndRecordsUsage() throws Exception {
         var json = new ObjectMapper();
         List<HttpRequest> requests = new ArrayList<>();

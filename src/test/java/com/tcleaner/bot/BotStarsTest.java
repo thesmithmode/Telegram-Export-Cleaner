@@ -41,6 +41,61 @@ class BotStarsTest {
     private BotStars stars;
     private org.springframework.jdbc.core.JdbcTemplate db;
 
+    @Test
+    void navigationReturnsToTheActualPageAndTruncatesRevisitedPaths() {
+        stars.visit(42, 7, "ai:pass");
+        stars.visit(42, 7, "ai:plans");
+        stars.visit(42, 7, "ai:sub:manage");
+        stars.visit(42, 7, "billing:support");
+        assertThat(stars.backAction(42, 7, "fallback")).isEqualTo("ai:sub:manage");
+        stars.visit(42, 7, "ai:plans");
+        assertThat(stars.backAction(42, 7, "fallback")).isEqualTo("ai:pass");
+        stars.visit(42, 7, "billing:terms");
+        assertThat(stars.backAction(42, 7, "fallback")).isEqualTo("ai:plans");
+        assertThat(stars.backAction(43, 7, "fallback")).isEqualTo("fallback");
+        assertThat(stars.backAction(42, 8, "fallback")).isEqualTo("fallback");
+    }
+
+    @Test
+    void navigationIgnoresMutationsAndCopiesOnlyToValidReplacementCards() {
+        stars.visit(42, 0, "ai:plans");
+        stars.visit(42, 7, "ai:pass");
+        stars.visit(42, 7, "ai:plan:upgrade:gold");
+        assertThat(stars.backAction(42, 7, "fallback")).isEqualTo("fallback");
+        stars.visit(42, 7, "billing:terms");
+        stars.copyNavigation(42, 7, 0);
+        stars.copyNavigation(42, 99, 8);
+        assertThat(stars.backAction(42, 8, "fallback")).isEqualTo("fallback");
+        stars.copyNavigation(42, 7, 8);
+        stars.resetNavigation(42, 7);
+        assertThat(stars.backAction(42, 7, "fallback")).isEqualTo("fallback");
+        assertThat(stars.backAction(42, 8, "fallback")).isEqualTo("ai:pass");
+    }
+
+    @Test
+    void standaloneTermsAndSupportReturnToTheirOwnSources() {
+        when(messenger.sendAiStatusGetId(eq(42L), anyString(), any())).thenReturn(17);
+        assertThat(stars.support(42, "/terms")).isTrue();
+        assertThat(stars.support(42, "/paysupport", 17)).isTrue();
+        var cards = ArgumentCaptor.forClass(org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup.class);
+        verify(messenger).editMessage(eq(42L), eq(17), anyString(), cards.capture());
+        assertThat(cards.getValue().getKeyboard().getLast().getFirst().getCallbackData())
+                .isEqualTo("billing:terms");
+        stars.visit(42, 17, "billing:terms");
+        assertThat(stars.backAction(42, 17, "fallback")).isEqualTo("billing:back");
+        assertThat(stars.support(42, "/paysupport")).isTrue();
+        verify(messenger).sendSensitive(eq(42L), anyString(), cards.capture());
+        assertThat(cards.getValue().getKeyboard().getLast().getFirst().getCallbackData()).isEqualTo("billing:back");
+    }
+
+    @Test
+    void editingAnExistingCardTransfersHistoryToTheReplacement() {
+        when(messenger.editMessage(eq(42L), eq(7), anyString(), any())).thenReturn(8);
+        stars.visit(42, 7, "ai:pass");
+        assertThat(stars.support(42, "/terms", 7)).isTrue();
+        assertThat(stars.backAction(42, 8, "fallback")).isEqualTo("ai:pass");
+    }
+
     @BeforeEach
     void init(@TempDir Path temp) {
         db = RecapPassesTest.database(temp);
@@ -182,7 +237,8 @@ class BotStarsTest {
         assertThat(stars.support(42, "/paysupport")).isTrue();
         assertThat(stars.support(42, "/terms")).isTrue();
         var text = ArgumentCaptor.forClass(String.class);
-        verify(messenger, times(2)).sendSensitive(eq(42L), text.capture(), any());
+        verify(messenger).sendSensitive(eq(42L), text.capture(), any());
+        verify(messenger).sendAiStatusGetId(eq(42L), text.capture(), any());
         assertThat(text.getValue()).startsWith(i18n.msg(language, "bot.ai.pass_offer", passes.price,
                 passes.quota, passes.kb, passes.routes(), "/terms", "/paysupport"))
                 .contains("/paysupport", passes.routes()).hasSizeLessThanOrEqualTo(4096);

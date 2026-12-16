@@ -64,6 +64,7 @@ public class FeedbackService {
     private static final String REPLY = "billing:reply:";
 
     public String billingTopic(long owner, String action) {
+        if ("billing:support".equals(action)) return "support_button";
         if ("billing:refund".equals(action)) return "refund_button";
         if ("billing:help".equals(action)) return "payment_help";
         if (owner != adminTelegramId || owner <= 0 || !action.startsWith(REPLY)) return null;
@@ -156,6 +157,9 @@ public class FeedbackService {
 
     InlineKeyboardMarkup moderationKeyboard(BotLanguage language, long userId) {
         return InlineKeyboardMarkup.builder()
+                .keyboardRow(new InlineKeyboardRow(InlineKeyboardButton.builder()
+                        .text(i18n.msg(language, "bot.ai.reply_button"))
+                        .callbackData(REPLY + userId).build()))
                 .keyboardRow(new InlineKeyboardRow(InlineKeyboardButton.builder()
                         .text(i18n.msg(language, "bot.feedback.admin.block_button"))
                         .callbackData(BLOCK_PREFIX + userId).build()))

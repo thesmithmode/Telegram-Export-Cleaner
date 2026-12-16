@@ -173,8 +173,7 @@ public class BotKeyboards {
     }
 
     public InlineKeyboardMarkup mainMenuKeyboard(BotLanguage lang) {
-        var menu = InlineKeyboardMarkup.builder()
-                .keyboardRow(new InlineKeyboardRow(button(lang, "bot.button.new_export", NEW_EXPORT)));
+        var menu = InlineKeyboardMarkup.builder();
         if (passes != null && passes.recurringEnabled()) {
             // Existing subscribers still need access to renewal management while sales are paused.
             menu.keyboardRow(new InlineKeyboardRow(button(lang, "bot.ai.tariffs", "ai:plans")));

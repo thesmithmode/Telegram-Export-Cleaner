@@ -1,5 +1,10 @@
 package com.tcleaner.bot;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -74,7 +79,35 @@ class BotStars {
         return subscription(owner, data, 0);
     }
 
+    // Each Telegram message is an independent menu. Never replay a payment or key mutation.
+    private record Card(long owner, int id) {}
+    private final Cache<Card, List<String>> navigation = Caffeine.newBuilder()
+            .maximumSize(10_000).expireAfterAccess(Duration.ofHours(1)).build();
+
+    void visit(long owner, int screenId, String page) {
+        if (screenId <= 0 || !List.of("ai:plans", "ai:pass", "ai:keys", "ai:sub:manage",
+                "billing:terms", "billing:support").contains(page)) return;
+        navigation.asMap().compute(new Card(owner, screenId), (key, previous) -> {
+            var path = previous == null ? new ArrayList<String>() : new ArrayList<>(previous);
+            int index = path.indexOf(page);
+            if (index >= 0) path.subList(index + 1, path.size()).clear();
+            else path.add(page);
+            return List.copyOf(path);
+        });
+    }
+
+    void resetNavigation(long owner, int screenId) {
+        navigation.invalidate(new Card(owner, screenId));
+    }
+
+    void copyNavigation(long owner, int from, int to) {
+        var path = navigation.getIfPresent(new Card(owner, from));
+        if (path != null && to > 0) navigation.put(new Card(owner, to), path);
+    }
+
     String backAction(long owner, int screenId, String fallback) {
+        var path = navigation.getIfPresent(new Card(owner, screenId));
+        if (path != null && path.size() > 1) return path.get(path.size() - 2);
         if (screenId > 0 && sessions != null) {
             UserSession session = sessions.get(owner);
             if (session.panelId() == screenId && session.getState() == UserSession.State.AWAITING_DATE_CHOICE) {
@@ -90,6 +123,7 @@ class BotStars {
             return;
         }
         Integer replacement = messenger.editMessage(owner, screenId, text, keyboard);
+        if (replacement != null) copyNavigation(owner, screenId, replacement);
         if (replacement != null && replacement > 0 && replacement != screenId && sessions != null) {
             UserSession session = sessions.get(owner);
             if (session.panelId() == screenId) session.rememberPanel(replacement);
@@ -106,9 +140,10 @@ class BotStars {
         if (subscriptions == null || !passes.recurringEnabled() || data == null || !data.startsWith("ai:")) return false;
         try {
             if (data.equals("ai:plans")) {
+                visit(owner, screenId, data);
                 var rows = new java.util.ArrayList<InlineKeyboardRow>();
                 var state = subscriptions.state(owner);
-                for (var plan : subscriptions.plans()) {
+                if (passes.recurringSalesOpen()) for (var plan : subscriptions.plans()) {
                     String action;
                     String suffix;
                     if (state == null) {
@@ -131,12 +166,13 @@ class BotStars {
                 if (state != null) rows.add(new InlineKeyboardRow(InlineKeyboardButton.builder()
                         .text(text(owner,"sub_manage")).callbackData("ai:sub:manage").build()));
                 rows.add(helpRow(owner));
-                rows.add(back(owner, backAction(owner, screenId, "ai:pass")));
+                rows.add(back(owner, backAction(owner, screenId, BotKeyboards.SETTINGS_BACK)));
                 String heading = passes.recurringSalesOpen() ? text(owner, "sub_title") : text(owner, "sales_soon");
                 panel(owner, screenId, heading, InlineKeyboardMarkup.builder().keyboard(rows).build());
                 return true;
             }
             if (data.equals("ai:sub:manage")) {
+                visit(owner, screenId, data);
                 var state = subscriptions.state(owner);
                 if (state == null) { notice(owner, screenId, text(owner,"sub_none")); return true; }
                 String end=java.time.format.DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm").withZone(java.time.ZoneOffset.UTC)
@@ -145,7 +181,7 @@ class BotStars {
                 if (state.changedPlan()) {
                     panel(owner, screenId, state.cancelled() ? text(owner, "sub_downgrade") : status,
                             InlineKeyboardMarkup.builder().keyboardRow(helpRow(owner))
-                        .keyboardRow(back(owner, "ai:plans")).build());
+                        .keyboardRow(back(owner, backAction(owner, screenId, "ai:plans"))).build());
                     return true;
                 }
                 String action = renewalAction(state, !state.cancelled());
@@ -153,7 +189,7 @@ class BotStars {
                 var keyboard = InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
                         InlineKeyboardButton.builder().text(label).callbackData(action).build()))
                         .keyboardRow(helpRow(owner))
-                        .keyboardRow(back(owner, "ai:plans")).build();
+                        .keyboardRow(back(owner, backAction(owner, screenId, "ai:plans"))).build();
                 panel(owner, screenId, status, keyboard);
                 return true;
             }
@@ -314,6 +350,7 @@ class BotStars {
 
     boolean support(long owner, String command, int screenId) {
         if (!"/terms".equals(command) && !"/paysupport".equals(command)) return false;
+        visit(owner, screenId, "/terms".equals(command) ? "billing:terms" : "billing:support");
         String back = screenId <= 0 ? "billing:back" : backAction(owner, screenId,
                 passes.recurringEnabled() ? "ai:plans" : passes.enabled() ? "ai:pass" : BotKeyboards.SETTINGS_BACK);
         if ("/terms".equals(command)) {
@@ -326,16 +363,20 @@ class BotStars {
                     ? text(owner, "pass_offer", passes.price, passes.quota, passes.kb, passes.routes(),
                             "/terms", "/paysupport")
                     : text(owner, "subscription_terms");
-            supportPanel(owner, screenId, plan + "\n\n" + text(owner, "service_conditions"), keyboard);
+            String body = plan + "\n\n" + text(owner, "service_conditions");
+            if (screenId <= 0) {
+                int id = messenger.sendAiStatusGetId(owner, body, keyboard);
+                if (id > 0) {
+                    navigation.put(new Card(owner, id), List.of("billing:back", "billing:terms"));
+                }
+            } else {
+                supportPanel(owner, screenId, body, keyboard);
+            }
             return true;
         }
-        var keyboard = InlineKeyboardMarkup.builder()
-                .keyboardRow(new InlineKeyboardRow(InlineKeyboardButton.builder()
-                        .text(text(owner, "payment_help")).callbackData("billing:help").build()))
-                .keyboardRow(new InlineKeyboardRow(InlineKeyboardButton.builder()
-                        .text(text(owner, "refund_button")).callbackData("billing:refund").build()))
-                .keyboardRow(back(owner, back)).build();
-        supportPanel(owner, screenId, text(owner, "support_button"), keyboard);
+        var keyboard = InlineKeyboardMarkup.builder().keyboardRow(back(owner, back)).build();
+        supportPanel(owner, screenId, text(owner, "support_button") + "\n"
+                + i18n.msg(users.resolveLanguage(owner), "bot.feedback.reply"), keyboard);
         return true;
     }
 
