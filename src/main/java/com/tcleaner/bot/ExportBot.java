@@ -566,6 +566,23 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
                 commandHandler.askLanguage(owner);
                 return;
             }
+            if (action != null && action.startsWith("billing:")) {
+                messenger.answerCallback(callback.getId());
+                int panel = callback.getMessage() instanceof Message card && card.hasText()
+                        && card.getMessageId() != null ? card.getMessageId() : 0;
+                if ("billing:back".equals(action)) {
+                    messenger.deleteSensitiveMessage(owner, callback.getMessage().getMessageId());
+                } else if ("billing:terms".equals(action) || "billing:support".equals(action)) {
+                    if (stars != null) {
+                        String command = "billing:terms".equals(action) ? "/terms" : "/paysupport";
+                        if (panel > 0) stars.support(owner, command, panel);
+                        else stars.support(owner, command);
+                    }
+                } else if (commandHandler.promptBilling(owner, action, panel) && aiFlow != null) {
+                    aiFlow.clearCancelledFlow(owner);
+                }
+                return;
+            }
             if (subscriptionCommands != null && subscriptionCommands.handleCallback(callback)) {
                 if (BotSubscriptionCommands.OPEN.equals(callback.getData())) {
                     leaveInputDialogs(callback.getFrom().getId());

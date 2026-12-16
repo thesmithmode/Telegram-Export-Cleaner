@@ -117,12 +117,47 @@ public class ExportBotCommandHandler {
         }
     }
 
+    boolean promptBilling(long owner, String action, int panel) {
+        BotLanguage lang = resolveLanguage(owner);
+        String topic = feedback.billingTopic(owner, action);
+        if (topic == null) return false;
+        resetSession(owner);
+        UserSession session = getSession(owner);
+        // Keep the original request intact when the admin replies to a ticket.
+        if (panel > 0 && !action.startsWith("billing:reply:")) {
+            session.rememberPanel(panel);
+            showPanel(owner, session, panel, i18n.msg(lang, "bot.ai." + topic), keyboards.targetKeyboard(lang, session));
+        }
+        int id = messenger.askSensitiveReply(owner, i18n.msg(lang, "bot.ai." + topic) + "\n"
+                + i18n.msg(lang, "bot.ai.payment_prompt"));
+        if (id > 0) session.expectBilling(id, action);
+        else messenger.send(owner, i18n.msg(lang, "bot.feedback.failed"));
+        return true;
+    }
+
     boolean handleFeedbackReply(long owner, Integer replyId, String text) {
         UserSession session = getSession(owner);
         if (!session.isFeedbackReply(replyId) || text.startsWith("/")) {
             return false;
         }
         BotLanguage lang = resolveLanguage(owner);
+        String action = session.billingAction();
+        if (action != null) {
+            if (text.isBlank() || text.length() > FeedbackRequest.MAX_LENGTH) {
+                messenger.send(owner, i18n.msg(lang, "bot.ai.payment_prompt"));
+                return true;
+            }
+            String status = feedbackStatus(feedback.submitBilling(owner, action, text));
+            String message = i18n.msg(lang, "bot.feedback." + status);
+            int panel = session.panelId();
+            if ("sent".equals(status)) resetSession(owner);
+            if (panel > 0 && "sent".equals(status)) {
+                showPanel(owner, session, panel, message, keyboards.mainMenuKeyboard(lang));
+            } else {
+                messenger.send(owner, message);
+            }
+            return true;
+        }
         String result = submitFeedback(owner, text);
         int panel = session.panelId();
         resetSession(owner);
@@ -138,7 +173,11 @@ public class ExportBotCommandHandler {
         if (message.isBlank() || message.length() > FeedbackRequest.MAX_LENGTH) {
             return "usage";
         }
-        return switch (feedback.submit(userId, message)) {
+        return feedbackStatus(feedback.submit(userId, message));
+    }
+
+    private String feedbackStatus(FeedbackService.Result result) {
+        return switch (result) {
             case SENT -> "sent";
             case RATE_LIMITED -> "rate_limited";
             case SEND_FAILED -> "failed";
@@ -163,6 +202,7 @@ public class ExportBotCommandHandler {
             return;
         }
 
+        if (offerPremiumIfLocked(userId, editMessageId, session, session.getFromDate())) return;
         String taskId;
         String cancelButtonText = i18n.msg(lang, "bot.button.cancel_export");
         try {
@@ -177,6 +217,9 @@ public class ExportBotCommandHandler {
             if (taskId == null) {
                 return;
             }
+        } catch (ExportAccess.PremiumRequired denied) {
+            showPremium(userId, editMessageId, session);
+            return;
         } catch (ExportJobProducer.WorkerUnavailableException ex) {
             offerRetry(chatId, editMessageId, session, periodPreset, lang, "bot.error.export_unavailable");
             return;
@@ -448,8 +491,24 @@ public class ExportBotCommandHandler {
         showPanel(chatId, session, session.panelId(), text, keyboards.targetKeyboard(lang, session));
     }
 
+    boolean offerPremiumIfLocked(long owner, int panel, UserSession session, String from) {
+        if (!jobProducer.requiresPremium(owner, from)) return false;
+        showPremium(owner, panel, session);
+        return true;
+    }
+
+    private void showPremium(long owner, int panel, UserSession session) {
+        BotLanguage lang = resolveLanguage(owner);
+        session.setFromDate(null);
+        session.setToDate(null);
+        session.setState(UserSession.State.AWAITING_DATE_CHOICE);
+        showPanel(owner, session, panel > 0 ? panel : session.panelId(),
+                i18n.msg(lang, "bot.export.limit", ExportAccess.firstFreeDate().format(BotInputParser.dateFormat())),
+                keyboards.premiumKeyboard(lang, session));
+    }
+
     private void showRangePanel(long chatId, UserSession session, BotLanguage lang, String text) {
-        showPanel(chatId, session, session.panelId(), text, keyboards.rangeKeyboard(lang, session));
+        showPanel(chatId, session, session.panelId(), text, keyboards.rangeKeyboard(lang, session, jobProducer.historyLocked(chatId)));
     }
 
     private void showPanel(long chatId, UserSession session, int panel, String text, InlineKeyboardMarkup keyboard) {
@@ -495,7 +554,9 @@ public class ExportBotCommandHandler {
             return;
         }
         UserSession session = getSession(userId);
-        session.setFromDate(date.atStartOfDay().format(DateTimeFormatter.ISO_LOCAL_DATE_TIME));
+        String from = date.atStartOfDay().format(DateTimeFormatter.ISO_LOCAL_DATE_TIME);
+        if (offerPremiumIfLocked(userId, session.panelId(), session, from)) return;
+        session.setFromDate(from);
         session.setState(UserSession.State.AWAITING_TO_DATE);
         showRangePanel(chatId, session, lang, toDatePrompt(lang, session));
     }

@@ -42,7 +42,7 @@ class RecurringTelegramTest {
     void init(@TempDir Path temp) throws Exception {
         db = RecapPassesTest.database(temp);
         passes = new RecapPasses(db, RecapPassesTest.vault(db), mock(AiProviders.class), json, "",
-                "fixture", "https://example.org/terms", "@example");
+                "fixture", true, 999L);
         var users = mock(BotUserUpserter.class);
         when(users.resolveLanguage(42)).thenReturn(BotLanguage.RU);
         subscriptions = new RecapSubscriptions(db);
@@ -85,15 +85,83 @@ class RecurringTelegramTest {
     }
 
     @Test
+    void pausedSalesExplainOldPlanButtonsAndKeepManagementAvailable() throws Exception {
+        activate();
+        db.update("UPDATE recap_sales SET paused=1");
+        assertThat(bot.subscription(42, "ai:plans")).isTrue();
+        assertThat(renderedButton("Управление подпиской").getCallbackData()).isEqualTo("ai:sub:manage");
+        assertThat(subscriptions.plans()).isEmpty();
+        org.mockito.Mockito.clearInvocations(client, messenger);
+        assertThat(bot.subscription(42, "ai:plan:upgrade:plus", 99)).isTrue();
+        verify(messenger).editMessage(eq(42L), eq(99), contains("скоро появятся"), any());
+        verify(client, never()).execute(any(CreateInvoiceLink.class));
+    }
+
+    @Test
+    void planSelectionTermsAndSupportReuseTheLockedExportCard() {
+        var sessions = new BotSessionRegistry();
+        var session = sessions.get(42);
+        session.setState(UserSession.State.AWAITING_DATE_CHOICE);
+        session.rememberPanel(99);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "sessions", sessions);
+        assertThat(bot.subscription(42, "ai:plans", 99)).isTrue();
+        assertThat(bot.support(42, "/terms", 99)).isTrue();
+        assertThat(bot.support(42, "/paysupport", 99)).isTrue();
+        var markup = ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
+        verify(messenger, times(3)).editMessage(eq(42L), eq(99), anyString(), markup.capture());
+        for (var keyboard : markup.getAllValues()) {
+            assertThat(keyboard.getKeyboard().getLast().getFirst().getCallbackData())
+                    .isEqualTo(session.bind(ExportBot.CB_BACK_TO_DATE_CHOICE));
+        }
+        org.mockito.Mockito.clearInvocations(messenger);
+        assertThat(bot.subscription(42, "ai:plan:start", 99)).isTrue();
+        verify(messenger).editMessage(eq(42L), eq(99), contains("всей доступной истории"), any());
+        verify(messenger, never()).sendSensitive(anyLong(), anyString(), any());
+        verify(messenger, never()).trySendWithKeyboardOutcome(anyLong(), anyString(), any());
+    }
+
+    @Test
+    void allTariffsOpenCheckoutWithInternalTermsAndSupport() {
+        assertThat(subscriptions.plans()).hasSize(4);
+        for (var plan : subscriptions.plans()) {
+            assertThat(bot.subscription(42, "ai:plans")).isTrue();
+            String action = renderedButton(plan.id() + " ·").getCallbackData();
+            assertThat(action).isEqualTo("ai:plan:" + plan.id());
+            assertThat(bot.subscription(42, action)).isTrue();
+            assertThat(renderedButton("Принимаю условия").getUrl()).isEqualTo("https://t.me/$fixture");
+            assertThat(renderedButton("Условия").getCallbackData()).isEqualTo("billing:terms");
+            assertThat(renderedButton("Поддержка").getCallbackData()).isEqualTo("billing:support");
+        }
+        bot.support(42, "/terms");
+        var terms = ArgumentCaptor.forClass(String.class);
+        var buttons = ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
+        verify(messenger).sendSensitive(eq(42L), terms.capture(), buttons.capture());
+        assertThat(terms.getValue()).startsWith("📄 Условия подписки\n\n")
+                .contains("всей доступной истории", "30 дней с момента оплаты", "каждого оплаченного периода", "при автопродлении",
+                        "как есть", "независим от Telegram", "/paysupport")
+                .doesNotContain("@", "ИИ", "http");
+        assertThat(buttons.getValue().getKeyboard().stream().flatMap(java.util.Collection::stream)
+                .map(InlineKeyboardButton::getCallbackData)).containsExactly("billing:support", "billing:back");
+        bot.support(42, "/paysupport");
+        var keyboard = ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
+        verify(messenger).sendSensitive(eq(42L), eq("Поддержка"), keyboard.capture());
+        assertThat(keyboard.getValue().getKeyboard().stream().flatMap(java.util.Collection::stream)
+                .map(InlineKeyboardButton::getCallbackData)).containsExactly("billing:help", "billing:refund", "billing:back");
+    }
+
+    @Test
     void recurringReceiptAndRenewalSurviveDuplicateTelegramEvents() throws Exception {
         assertThat(bot.subscription(42, "ai:plans")).isTrue();
         assertThat(renderedButton("Назад").getCallbackData()).isEqualTo("ai:pass");
         assertThat(bot.subscription(42, renderedButton("start · 100 ⭐ / 30 дней").getCallbackData())).isTrue();
-        assertThat(renderedButton("Подписаться").getUrl()).isEqualTo("https://t.me/$fixture");
+        assertThat(renderedButton("Условия").getCallbackData()).isEqualTo("billing:terms");
+        assertThat(renderedButton("Поддержка").getCallbackData()).isEqualTo("billing:support");
+        assertThat(renderedButton("Принимаю условия").getUrl()).isEqualTo("https://t.me/$fixture");
         assertThat(renderedButton("Назад").getCallbackData()).isEqualTo("ai:plans");
         var invoice = ArgumentCaptor.forClass(CreateInvoiceLink.class);
         verify(client).execute(invoice.capture());
         var link = invoice.getValue();
+        assertThat(link.getDescription()).contains("всей доступной истории");
         assertThat(link.getSubscriptionPeriod()).isEqualTo(2_592_000);
         assertThat(link.getCurrency()).isEqualTo("XTR");
         assertThat(link.getPrices().getFirst().getAmount()).isEqualTo(100);
@@ -106,8 +174,11 @@ class RecurringTelegramTest {
         assertThat(passes.active(42)).isEmpty();
         int expires = db.queryForObject("SELECT unixepoch()+2591900", Integer.class);
         Update first = payment(payload, "charge-a", true, expires);
+        var access = new ExportAccess(db);
+        assertThat(access.historyLocked(42)).isTrue();
         bot.handle(first);
         bot.handle(first);
+        assertThat(access.historyLocked(42)).isFalse();
         assertThat(passes.active(42).orElseThrow().remaining()).isEqualTo(100);
         db.update("UPDATE recap_orders SET created=unixepoch()-3600,remaining=7");
         passes.purgeExpiredDrafts();
@@ -249,7 +320,8 @@ class RecurringTelegramTest {
         bot.handle(payment(late, "late", true, end-901));
         assertThat(subscriptions.state(42).charge()).isEqualTo("paid");
         assertThat(passes.active(42).orElseThrow().remaining()).isEqualTo(100);
-        assertThat(passes.claimPaymentRefunds()).extracting(RecapPasses.UnappliedPayment::charge)
+        approveRefund("late");
+        assertThat(passes.claimPaymentRefunds()).extracting(RecapPasses.ApprovedRefund::charge)
                 .containsExactly("late");
         assertThat(subscriptions.claimRenewalCancellations()).extracting(RecapSubscriptions.RenewalCancellation::charge)
                 .containsExactly("late");
@@ -270,9 +342,62 @@ class RecurringTelegramTest {
         bot.handle(receipt);
         assertThat(subscriptions.state(42).charge()).isEqualTo("paid");
         assertThat(passes.active(42).orElseThrow().remaining()).isEqualTo(1200);
-        assertThat(passes.claimPaymentRefunds()).extracting(RecapPasses.UnappliedPayment::charge).containsExactly("late");
+        approveRefund("late");
+        assertThat(passes.claimPaymentRefunds()).extracting(RecapPasses.ApprovedRefund::charge).containsExactly("late");
         assertThat(subscriptions.claimRenewalCancellations()).extracting(RecapSubscriptions.RenewalCancellation::charge)
                 .containsExactlyInAnyOrder("initial","late");
+    }
+
+    private void approveRefund(String charge) {
+        assertThat(passes.claimPaymentRefunds()).isEmpty();
+        assertThat(db.update("""
+                INSERT INTO recap_refund_approvals(charge,owner,price,payload,kind,actor)
+                SELECT charge,owner,price,payload,kind,'owner' FROM recap_refundable WHERE charge=?
+                """, charge)).isOne();
+    }
+
+    @Test
+    void approvedLegacyRefundPreservesTheAbsoluteTelegramExpiry() throws Exception {
+        int end = activate();
+        db.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,checkout)
+                VALUES('old',42,100,100,1024,unixepoch(),86,'old-charge',unixepoch()+5000,'checkout')
+                """);
+        approveRefund("old-charge");
+        doReturn(true).when(client).execute(any(RefundStarPayment.class));
+        bot.refundApprovedPayments();
+        assertThat(db.queryForObject("SELECT expires FROM recap_orders WHERE charge='initial'", Integer.class))
+                .isEqualTo(end);
+    }
+
+    @Test
+    void approvedHistoricRefundWithoutCheckoutIsRecordedOnce() throws Exception {
+        db.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires)
+                VALUES('old',42,100,100,1024,unixepoch(),86,'old-charge',unixepoch()+5000)
+                """);
+        approveRefund("old-charge");
+        doReturn(true).when(client).execute(any(RefundStarPayment.class));
+        bot.refundApprovedPayments();
+        db.update("UPDATE recap_refund_approvals SET retry_after=0");
+        bot.refundApprovedPayments();
+        assertThat(db.queryForObject("SELECT refunded FROM recap_orders WHERE charge='old-charge'", Integer.class))
+                .isOne();
+        verify(client).execute(any(RefundStarPayment.class));
+    }
+
+    @Test
+    void paidSubscriptionRequiresApprovalAndOnlyRefundsOnce() throws Exception {
+        activate();
+        bot.refundApprovedPayments();
+        verify(client, never()).execute(any(RefundStarPayment.class));
+        approveRefund("initial");
+        doReturn(true).when(client).execute(any(RefundStarPayment.class));
+        bot.refundApprovedPayments();
+        db.update("UPDATE recap_refund_approvals SET retry_after=0");
+        bot.refundApprovedPayments();
+        verify(client).execute(RefundStarPayment.builder().userId(42L).telegramPaymentChargeId("initial").build());
+        assertThat(passes.active(42)).isEmpty();
     }
 
     @Test
@@ -289,11 +414,12 @@ class RecurringTelegramTest {
         assertThat(bot.handle(renewal)).isTrue();
         assertThat(subscriptions.state(42).plan()).isEqualTo("plus");
         assertThat(subscriptions.state(42).expires()).isEqualTo(end+1296000);
-        assertThat(db.queryForObject("SELECT count(*) FROM recap_payment_review WHERE charge='crossed-renewal' AND retry_after IS NOT NULL",
+        assertThat(db.queryForObject("SELECT count(*) FROM recap_payment_review WHERE charge='crossed-renewal' AND retry_after IS NULL",
                 Integer.class)).isOne();
 
         doReturn(true).when(client).execute(any(RefundStarPayment.class));
-        bot.refundUnappliedPayments();
+        approveRefund("crossed-renewal");
+        bot.refundApprovedPayments();
         verify(client).execute(RefundStarPayment.builder().userId(42L).telegramPaymentChargeId("crossed-renewal").build());
         assertThat(db.queryForObject("SELECT count(*) FROM recap_refunds WHERE charge='crossed-renewal'", Integer.class)).isOne();
         assertThat(subscriptions.state(42).plan()).isEqualTo("plus");
@@ -333,13 +459,14 @@ class RecurringTelegramTest {
             return true;
         }).when(client).execute(any(RefundStarPayment.class));
 
-        bot.refundUnappliedPayments();
-        bot.refundUnappliedPayments();
+        approveRefund("crossed-renewal");
+        bot.refundApprovedPayments();
+        bot.refundApprovedPayments();
         verify(client).execute(any(RefundStarPayment.class));
         verifyNoInteractions(messenger);
-        db.update("UPDATE recap_payment_review SET retry_after=0 WHERE charge='crossed-renewal'");
-        bot.refundUnappliedPayments();
-        bot.refundUnappliedPayments();
+        db.update("UPDATE recap_refund_approvals SET retry_after=0 WHERE charge='crossed-renewal'");
+        bot.refundApprovedPayments();
+        bot.refundApprovedPayments();
         verify(client, times(2)).execute(any(RefundStarPayment.class));
         verify(messenger).sendSensitive(eq(42L), anyString(), isNull());
         assertThat(subscriptions.state(42).charge()).isEqualTo("replacement");
@@ -362,19 +489,20 @@ class RecurringTelegramTest {
         assertThat(bot.handle(receipt)).isTrue();
         assertThat(bot.handle(receipt)).isTrue();
 
-        verify(messenger).sendSensitive(eq(42L), contains("возврат"), isNull());
+        verify(messenger).sendSensitive(eq(42L), contains("проверяем"), isNull());
         assertThat(db.queryForObject("SELECT COUNT(*) FROM recap_payment_review WHERE charge='late-upgrade'",
                 Integer.class)).isOne();
         assertThat(db.queryForObject("SELECT plan_id FROM recap_orders WHERE owner=42", String.class))
                 .isEqualTo("start");
 
         doThrow(new TelegramApiException("offline")).doReturn(true).when(client).execute(any(RefundStarPayment.class));
-        bot.refundUnappliedPayments();
-        bot.refundUnappliedPayments();
+        approveRefund("late-upgrade");
+        bot.refundApprovedPayments();
+        bot.refundApprovedPayments();
         verify(client, times(1)).execute(any(RefundStarPayment.class));
-        db.update("UPDATE recap_payment_review SET retry_after=0, attempts=8");
-        bot.refundUnappliedPayments();
-        bot.refundUnappliedPayments();
+        db.update("UPDATE recap_refund_approvals SET retry_after=0, attempts=8");
+        bot.refundApprovedPayments();
+        bot.refundApprovedPayments();
         var refunds = ArgumentCaptor.forClass(RefundStarPayment.class);
         verify(client, times(2)).execute(refunds.capture());
         assertThat(refunds.getValue().getTelegramPaymentChargeId()).isEqualTo("late-upgrade");
@@ -879,5 +1007,83 @@ class RecurringTelegramTest {
         bot.subscription(42, action);
         assertThat(subscriptions.state(42).expires()).isGreaterThan(end);
         assertThat(subscriptions.state(42).pending()).isEqualTo("start");
+    }
+
+    @Test
+    void premiumOffersSupportWhenSalesArePausedOrAllPlansDisabled() {
+        var keyboard = new BotKeyboards(new BotI18n(new BotI18nConfig().botMessageSource()));
+        org.springframework.test.util.ReflectionTestUtils.setField(keyboard, "passes", passes);
+        var session = new BotSessionRegistry().get(42);
+        java.util.function.Supplier<String> action = () -> keyboard.premiumKeyboard(BotLanguage.RU, session)
+                .getKeyboard().getFirst().getFirst().getCallbackData();
+        assertThat(action.get()).isEqualTo("ai:plans");
+        db.update("UPDATE recap_sales SET paused=1");
+        assertThat(subscriptions.plans()).isEmpty();
+        assertThat(action.get()).isEqualTo("billing:support");
+        db.update("UPDATE recap_sales SET paused=0");
+        db.update("UPDATE recap_plans SET enabled=0");
+        assertThat(action.get()).isEqualTo("billing:support");
+    }
+
+    @Test
+    void premiumButtonsFollowAvailableBillingMode() {
+        var lang = BotLanguage.RU;
+        var k = new BotKeyboards(new BotI18n(new BotI18nConfig().botMessageSource()));
+        var session = new BotSessionRegistry().get(42);
+        var access = mock(RecapPasses.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(k, "passes", access);
+        java.util.function.Supplier<java.util.List<String>> menu = () -> k.mainMenuKeyboard(lang)
+                .getKeyboard().stream().flatMap(java.util.Collection::stream)
+                .map(InlineKeyboardButton::getCallbackData).toList();
+        java.util.function.Supplier<String> premium = () -> k.premiumKeyboard(lang, session)
+                .getKeyboard().getFirst().getFirst().getCallbackData();
+        assertThat(menu.get()).doesNotContain("ai:plans", "ai:pass");
+        assertThat(premium.get()).isEqualTo("billing:support");
+
+        when(access.enabled()).thenReturn(true);
+        when(access.salesOpen()).thenReturn(true);
+        assertThat(menu.get()).contains("ai:pass").doesNotContain("ai:plans");
+        assertThat(premium.get()).isEqualTo("ai:pass");
+        assertThat(k.settingsKeyboard(lang, false).getKeyboard().stream().flatMap(java.util.Collection::stream)
+                .map(InlineKeyboardButton::getCallbackData)).contains("ai:pass");
+
+        when(access.recurringEnabled()).thenReturn(true);
+        when(access.recurringSalesOpen()).thenReturn(true);
+        assertThat(menu.get()).contains("ai:plans").doesNotContain("ai:pass");
+        assertThat(premium.get()).isEqualTo("ai:plans");
+    }
+
+    @Test
+    void rangeNeedsAnActiveExportPrompt() {
+        var k = new BotKeyboards(new BotI18n(new BotI18nConfig().botMessageSource()));
+        var session = new BotSessionRegistry().get(42);
+        for (var state : new UserSession.State[]{UserSession.State.IDLE, UserSession.State.AWAITING_TARGET}) {
+            session.setState(state);
+            assertThatThrownBy(() -> k.rangeKeyboard(BotLanguage.RU, session, true))
+                    .isInstanceOf(IllegalStateException.class);
+        }
+    }
+
+    @Test
+    void onlyCurrentExportPanelCanBeReplacedOrReturnToDates() {
+        var registry = new BotSessionRegistry();
+        var session = registry.get(42);
+        session.setState(UserSession.State.AWAITING_DATE_CHOICE);
+        session.rememberPanel(99);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "sessions", registry);
+        assertThat(bot.backAction(42, 98, "fallback")).isEqualTo("fallback");
+        assertThat(bot.backAction(42, 99, "fallback")).isEqualTo(session.bind(ExportBot.CB_BACK_TO_DATE_CHOICE));
+        when(messenger.editMessage(eq(42L), eq(99), anyString(), any())).thenReturn(0, 99, 100, 101, 102);
+        for (int expected : new int[]{99, 99, 100, 100}) {
+            assertThat(bot.subscription(42, "ai:plans", 99)).isTrue();
+            assertThat(session.panelId()).isEqualTo(expected);
+        }
+        session.setState(UserSession.State.IDLE);
+        session.rememberPanel(100);
+        assertThat(bot.backAction(42, 100, "fallback")).isEqualTo("fallback");
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "sessions", null);
+        assertThat(bot.support(42, "/terms", 99)).isTrue();
+        assertThat(bot.subscription(42, "ai:sub:manage")).isTrue();
+        verify(messenger).sendSensitive(eq(42L), anyString(), isNull());
     }
 }

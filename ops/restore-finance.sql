@@ -1,6 +1,9 @@
 -- Offline only. Attach the financial snapshot as finance to a disposable
 -- copy of a migrated dashboard database. Run with sqlite3 -bail.
 BEGIN IMMEDIATE;
+DELETE FROM main.export_premium;
+INSERT INTO main.export_premium (owner, granted_at, actor)
+SELECT owner, granted_at, actor FROM finance.export_premium;
 DELETE FROM main.recap_adjustments;
 INSERT INTO main.recap_adjustments (charge, payload, owner, order_id, price, quota_delta, remaining_delta, old_plan_id, old_plan_price, old_plan_quota, plan_id, expires, refunded)
 SELECT charge, payload, owner, order_id, price, quota_delta, remaining_delta, old_plan_id, old_plan_price, old_plan_quota, plan_id, expires, refunded FROM finance.recap_adjustments;
@@ -31,6 +34,9 @@ SELECT id, owner, price, quota, max_bytes, created, checkout, reserved_until, ch
 DELETE FROM main.recap_overrides;
 INSERT INTO main.recap_overrides (owner, plan_id, quota)
 SELECT owner, plan_id, quota FROM finance.recap_overrides;
+DELETE FROM main.recap_refund_approvals;
+INSERT INTO main.recap_refund_approvals (charge, owner, price, payload, kind, actor, approved_at, retry_after, attempts)
+SELECT charge, owner, price, payload, kind, actor, approved_at, retry_after, attempts FROM finance.recap_refund_approvals;
 DELETE FROM main.recap_payment_review;
 INSERT INTO main.recap_payment_review (charge, owner, payload, price, created, retry_after, attempts)
 SELECT charge, owner, payload, price, created, retry_after, attempts FROM finance.recap_payment_review;

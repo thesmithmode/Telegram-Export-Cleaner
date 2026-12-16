@@ -31,7 +31,8 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
-@SpringBootTest
+@SpringBootTest(properties = {"ai.analysis-enabled=true", "ai.master-key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "RECAP_OPENAI_API_KEY=synthetic"})
 @AutoConfigureMockMvc
 @Transactional
 class StarsAdminControllerTest {
@@ -48,6 +49,7 @@ class StarsAdminControllerTest {
     void seed() {
         db.update("DELETE FROM recap_orders");
         db.update("DELETE FROM recap_free_day");
+        assertThat(db.queryForObject("SELECT paused FROM recap_sales", Integer.class)).isOne();
         db.update("UPDATE recap_sales SET paused=0");
         db.update("""
                 INSERT INTO recap_orders(id,admin_ref,owner,price,quota,max_bytes,created,remaining,
@@ -76,6 +78,45 @@ class StarsAdminControllerTest {
                 INSERT INTO recap_jobs(owner,order_id,cost,id,export_id,stage,question,bonus,ceiling,plan_id,bytes,period,screen)
                 VALUES(42,'invoice-alpha',12,'job-a','export-a','delivery',0,0,10,'plus',100,1,1)
                 """);
+    }
+
+    @Test
+    void lifetimePremiumIsAuditedAndIndependentOfPaymentsAndPoints() throws Exception {
+        var access = new com.tcleaner.bot.ExportAccess(db);
+        db.update("UPDATE recap_orders SET remaining=0 WHERE owner=42");
+        assertThat(access.historyLocked(42)).isFalse();
+        for (long id : new long[]{51, 61, 71, 88}) assertThat(access.historyLocked(id)).isTrue();
+        for (long id : new long[]{42, 88}) {
+            String grant = "{\"owner\":" + id + ",\"enabled\":true}";
+            mvc.perform(post(API + "/premium").with(user(DashboardTestUsers.admin())).with(csrf())
+                    .contentType(MediaType.APPLICATION_JSON).content(grant)).andExpect(status().isNoContent());
+            assertThat(access.historyLocked(id)).isFalse();
+            mvc.perform(get(API + "/rights").param("owner", Long.toString(id)).param("size", "1")
+                            .with(user(DashboardTestUsers.admin())))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.content[0].source").value(id == 42 ? "paid" : "premium"))
+                    .andExpect(jsonPath("$.content[0].lifetimePremium").value(true));
+            mvc.perform(post(API + "/premium").with(user(DashboardTestUsers.admin())).with(csrf())
+                    .contentType(MediaType.APPLICATION_JSON).content(grant)).andExpect(status().isConflict());
+            mvc.perform(get(API + "/rights").param("owner", Long.toString(id)).with(user(DashboardTestUsers.admin())))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.content[*].source",
+                            org.hamcrest.Matchers.hasItem("premium")));
+            mvc.perform(post(API + "/premium").with(user(DashboardTestUsers.admin())).with(csrf())
+                    .contentType(MediaType.APPLICATION_JSON).content("{\"owner\":" + id + ",\"enabled\":false}"))
+                    .andExpect(status().isNoContent());
+            assertThat(access.historyLocked(id)).isEqualTo(id != 42);
+            assertThat(db.queryForList("SELECT kind FROM recap_usage WHERE owner=? AND plan_id='premium' AND delta=0 ORDER BY id",
+                    String.class, id)).containsExactly("premium_grant", "premium_revoke");
+        }
+        assertThat(db.queryForObject("SELECT remaining FROM recap_orders WHERE owner=42", Integer.class)).isZero();
+        assertThat(db.queryForObject("SELECT count(*) FROM recap_orders WHERE owner=88", Integer.class)).isZero();
+        db.update("UPDATE recap_orders SET expires=unixepoch()+2700000 WHERE owner=42");
+        assertThat(access.historyLocked(42)).isTrue();
+        for (String invalid : new String[]{"{\"owner\":0,\"enabled\":true}", "{\"owner\":42}",
+                "{\"owner\":4503599627370496,\"enabled\":true}"}) {
+            mvc.perform(post(API + "/premium").with(user(DashboardTestUsers.admin())).with(csrf())
+                    .contentType(MediaType.APPLICATION_JSON).content(invalid)).andExpect(status().isBadRequest());
+        }
     }
 
     @Test
@@ -210,11 +251,40 @@ class StarsAdminControllerTest {
                 .andExpect(jsonPath("$.content[0].charge").value("late-upgrade"))
                 .andExpect(jsonPath("$.content[0].owner").value("42"))
                 .andExpect(jsonPath("$.content[0].price").value(100))
-                .andExpect(jsonPath("$.content[0].retryAfter").value(2000000000));
+                .andExpect(jsonPath("$.content[0].retryAfter").doesNotExist());
         mvc.perform(get(API + "/payment-review").param("page", "1").param("size", "1")
                         .with(user(DashboardTestUsers.admin())))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.content[0].charge").value("manual-review"))
                 .andExpect(jsonPath("$.content[0].retryAfter").doesNotExist());
+    }
+
+    @Test
+    void refundApprovalMatchesExactlyOneUnrefundedReceipt() throws Exception {
+        mvc.perform(get(API + "/payment-review").param("owner","42").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.totalElements").value(2));
+        String body = """
+                {"owner":42,"charge":"charge-alpha","price":50}
+                """;
+        postJson(API + "/refund", body.replace("42","43")).andExpect(status().isConflict());
+        postJson(API + "/refund", body.replace("50","51")).andExpect(status().isConflict());
+        postJson(API + "/refund", """
+                {"owner":61,"charge":"charge-gamma","price":20}
+                """).andExpect(status().isConflict());
+        postJson(API + "/refund", body).andExpect(status().isNoContent());
+        postJson(API + "/refund", body).andExpect(status().isConflict());
+        mvc.perform(get(API + "/payment-review").param("owner","42").with(user(DashboardTestUsers.admin())))
+                .andExpect(jsonPath("$.content[0].retryAfter").value(0));
+    }
+
+    @Test
+    void userCardLinksToTheMatchingAccessFilter() throws Exception {
+        mvc.perform(get("/dashboard/user/42").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk())
+                .andExpect(content().string(org.hamcrest.Matchers.containsString("/dashboard/stars?owner=42")));
+        mvc.perform(get("/dashboard/stars").param("owner", "42").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk())
+                .andExpect(content().string(org.hamcrest.Matchers.matchesPattern(
+                        "(?s).*<input[^>]*id=\"stars-owner-filter\"[^>]*value=\"42\"[^>]*>.*")));
     }
 
     @Test
@@ -229,13 +299,13 @@ class StarsAdminControllerTest {
         }
         mvc.perform(get("/dashboard/stars").with(user(DashboardTestUsers.admin())))
                 .andExpect(status().isOk()).andExpect(view().name("dashboard/stars"));
-        for (String endpoint : new String[]{API + "/sales", API + "/" + ACTIVE + "/compensate"}) {
+        for (String endpoint : new String[]{API + "/refund", API + "/sales", API + "/premium", API + "/" + ACTIVE + "/compensate"}) {
             mvc.perform(post(endpoint).with(user(DashboardTestUsers.admin()))
                     .contentType(MediaType.APPLICATION_JSON).content("{}")).andExpect(status().isForbidden());
             mvc.perform(post(endpoint).with(csrf()).with(user(DashboardTestUsers.admin(1001L)))
                     .contentType(MediaType.APPLICATION_JSON).content("{}")).andExpect(status().isForbidden());
         }
-        for (String endpoint : new String[]{API + "/balance", API + "/override", API + "/gift", API + "/plans/plus"}) {
+        for (String endpoint : new String[]{API + "/refund", API + "/balance", API + "/premium", API + "/override", API + "/gift", API + "/plans/plus"}) {
             mvc.perform(post(endpoint).with(csrf()).with(user(DashboardTestUsers.user("reader", 42)))
                     .contentType(MediaType.APPLICATION_JSON).content("{}")).andExpect(status().isForbidden());
             mvc.perform(post(endpoint).with(csrf()).with(user(DashboardTestUsers.admin(1001L)))
@@ -384,6 +454,53 @@ class StarsAdminControllerTest {
     }
 
     @Test
+    void accountSeparatesUsageFromManualDebitsAndLimitsToOneUser() throws Exception {
+        db.update("""
+                INSERT INTO recap_usage(owner,kind,plan_id,delta) VALUES
+                (42,'admin_subtract','plus',-8),(42,'summary','free',-1),(42,'bonus','free',0),
+                (42,'question','gift',-4),(42,'summary','pro',-6)
+                """);
+        db.update("INSERT INTO recap_free(owner,quota,remaining,expires) VALUES (42,10,9,unixepoch()+500)");
+        mvc.perform(get(API + "/account?owner=42").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.spentCredits").value(12))
+                .andExpect(jsonPath("$.spentFree").value(1)).andExpect(jsonPath("$.remainingCredits").value(1))
+                .andExpect(jsonPath("$.remainingFree").value(0));
+        mvc.perform(get(API + "/account?owner=99").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.remainingFree").value(10))
+                .andExpect(jsonPath("$.spentFree").value(0)).andExpect(jsonPath("$.remainingCredits").value(0));
+        mvc.perform(get(API + "/account?owner=0").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void changingFreeAccessKeepsSalesAndTheStoredAllowance() throws Exception {
+        db.update("INSERT INTO recap_free VALUES(77,unixepoch()+500,10,4)");
+        postJson(API + "/plans/free", "{\"price\":0,\"quota\":10,\"enabled\":false,\"revision\":1}")
+                .andExpect(status().isNoContent());
+        mvc.perform(get(API + "/account?owner=77").with(user(DashboardTestUsers.admin())))
+                .andExpect(jsonPath("$.remainingFree").value(0));
+        assertThat(db.queryForObject("SELECT paused FROM recap_sales", Integer.class)).isZero();
+        postJson(API + "/plans/free", "{\"price\":0,\"quota\":10,\"enabled\":true,\"revision\":2}")
+                .andExpect(status().isNoContent());
+        mvc.perform(get(API + "/account?owner=77").with(user(DashboardTestUsers.admin())))
+                .andExpect(jsonPath("$.remainingFree").value(4));
+        db.update("UPDATE recap_plans SET enabled=0 WHERE price>100");
+        postJson(API + "/plans/start", "{\"price\":100,\"quota\":100,\"enabled\":false,\"revision\":1}")
+                .andExpect(status().isNoContent());
+        assertThat(db.queryForObject("SELECT paused FROM recap_sales", Integer.class)).isOne();
+    }
+
+    @Test
+    void salesCannotOpenWithoutAnEnabledPaidPlan() throws Exception {
+        db.update("UPDATE recap_sales SET paused=1");
+        db.update("UPDATE recap_plans SET enabled=0 WHERE price>0");
+        postJson(API + "/sales", "{\"paused\":false}").andExpect(status().isConflict());
+        mvc.perform(get(API).with(user(DashboardTestUsers.admin())))
+                .andExpect(jsonPath("$.summary.salesPaused").value(true))
+                .andExpect(jsonPath("$.summary.hasPaidPlans").value(false));
+    }
+
+    @Test
     void pauseAndResumeOnlyChangeNewSales() throws Exception {
         for (boolean pause : new boolean[]{true, true, false}) {
             mvc.perform(post(API + "/sales").with(csrf()).with(user(DashboardTestUsers.admin()))
@@ -449,9 +566,10 @@ class StarsAdminControllerTest {
                 """);
         new ResourceDatabasePopulator(new ClassPathResource("db/changelog/recap-admin.sql")).execute(source);
         new ResourceDatabasePopulator(new ClassPathResource("db/changelog/recap-quota.sql"),
-                new ClassPathResource("db/changelog/recap-recurring.sql")).execute(source);
+                new ClassPathResource("db/changelog/recap-recurring.sql"),
+                new ClassPathResource("db/changelog/export-premium.sql")).execute(source);
         var vault = new AiVault(prior, Base64.getEncoder().encodeToString(new byte[32]), "");
-        var admin = new StarsAdminController(prior, vault, "configured", "https://terms.example", "@support");
+        var admin = new StarsAdminController(prior, vault, "configured", 999L);
         var page = admin.overview(DashboardTestUsers.admin(), 0, 20);
         assertThat(page.summary().enabled()).isTrue();
         assertThat(page.summary().salesPaused()).isFalse();
@@ -486,12 +604,12 @@ class StarsAdminControllerTest {
 
         String key = Base64.getEncoder().encodeToString(new byte[32]);
         AiVault disabledVault = new AiVault(db, "", "");
-        var noKey = new StarsAdminController(db, controllerVault(key), "", "https://terms.example", "@support");
-        var noTerms = new StarsAdminController(db, controllerVault(key), "configured", "", "@support");
-        var noSupport = new StarsAdminController(db, controllerVault(key), "configured", "https://terms.example", "");
-        var vaultOff = new StarsAdminController(db, disabledVault, "configured", "https://terms.example", "@support");
+        var noKey = new StarsAdminController(db, controllerVault(key), "", 999L);
+        var configured = new StarsAdminController(db, controllerVault(key), "configured", 999L);
+        var noSupport = new StarsAdminController(db, controllerVault(key), "configured", 0);
+        var vaultOff = new StarsAdminController(db, disabledVault, "configured", 999L);
         assertThat(noKey.overview(DashboardTestUsers.admin(), 0, 20).summary().enabled()).isFalse();
-        assertThat(noTerms.overview(DashboardTestUsers.admin(), 0, 20).summary().enabled()).isFalse();
+        assertThat(configured.overview(DashboardTestUsers.admin(), 0, 20).summary().enabled()).isTrue();
         assertThat(noSupport.overview(DashboardTestUsers.admin(), 0, 20).summary().enabled()).isFalse();
         assertThat(vaultOff.overview(DashboardTestUsers.admin(), 0, 20).summary().enabled()).isFalse();
     }
@@ -516,5 +634,70 @@ class StarsAdminControllerTest {
         assertThat(db.queryForObject("SELECT enabled FROM recap_plans WHERE id='start'", Integer.class)).isZero();
         assertThat(db.queryForObject("SELECT reason FROM recap_usage WHERE kind='plan_update' AND plan_id='start'", String.class))
                 .contains("enabled true->false");
+    }
+
+    @Test
+    void malformedRefundCannotQueueAnApproval() throws Exception {
+        for (String body : new String[]{
+                "{\"owner\":42,\"charge\":\"charge-x\",\"price\":0}",
+                "{\"owner\":42,\"charge\":null,\"price\":1}",
+                "{\"owner\":42,\"charge\":\"  \",\"price\":1}"}) {
+            postJson(API + "/refund", body).andExpect(status().isBadRequest());
+        }
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM recap_refund_approvals", Integer.class)).isZero();
+    }
+
+    @Test
+    void rejectsBlankOrOversizedPlanIdsAndOutOfRangeEntitlements() throws Exception {
+        for (String id : new String[]{"", "x".repeat(41)}) {
+            postJson(API + "/balance", """
+                    {"owner":42,"source":"paid","planId":"%s","expires":0,"operation":"add",
+                     "amount":1,"expectedRemaining":0,"reason":"test"}
+                    """.formatted(id)).andExpect(status().isBadRequest());
+            postJson(API + "/override", """
+                    {"owner":42,"planId":"%s","quota":10,"reset":false,"reason":"test"}
+                    """.formatted(id)).andExpect(status().isBadRequest());
+        }
+        postJson(API + "/override", """
+                {"owner":42,"planId":"plus","quota":10001,"reset":false,"reason":"test"}
+                """).andExpect(status().isBadRequest());
+        for (int[] pair : new int[][]{{0, 7}, {10001, 7}, {10, 0}, {10, 3651}}) {
+            postJson(API + "/gift", """
+                    {"owner":42,"planId":"plus","quota":%d,"days":%d,"reason":"test"}
+                    """.formatted(pair[0], pair[1])).andExpect(status().isBadRequest());
+        }
+    }
+
+    @Test
+    void missingSalesSwitchAndSkippedWritesReportConflict() throws Exception {
+        db.update("DELETE FROM recap_sales");
+        postJson(API + "/sales", "{\"paused\":true}").andExpect(status().isConflict());
+
+        // Simulate a write that lost the race after the controller read the original row.
+        db.execute("CREATE TEMP TRIGGER skip_plan BEFORE UPDATE ON recap_plans BEGIN SELECT RAISE(IGNORE); END");
+        db.execute("CREATE TEMP TRIGGER skip_gift BEFORE INSERT ON recap_grants BEGIN SELECT RAISE(IGNORE); END");
+        db.execute("CREATE TEMP TRIGGER skip_free BEFORE INSERT ON recap_free BEGIN SELECT RAISE(IGNORE); END");
+        postJson(API + "/plans/start", """
+                {"price":105,"quota":100,"enabled":true,"revision":1,"reason":"price review"}
+                """).andExpect(status().isConflict());
+        postJson(API + "/gift", """
+                {"owner":42,"planId":"plus","quota":20,"days":7,"reason":"welcome"}
+                """).andExpect(status().isConflict());
+        postJson(API + "/balance", """
+                {"owner":712,"source":"free","operation":"add","amount":2,"expectedRemaining":0,"reason":"support"}
+                """).andExpect(status().isConflict());
+    }
+
+    @Test
+    void canRestoreDisabledPlanAndCreditDepletedFreeBalance() throws Exception {
+        db.update("UPDATE recap_plans SET enabled=0 WHERE id='start'");
+        postJson(API + "/plans/start", """
+                {"price":105,"quota":100,"enabled":true,"revision":1,"reason":"restore"}
+                """).andExpect(status().isNoContent());
+        db.update("INSERT INTO recap_free(owner,expires,quota,remaining) VALUES(712,0,10,0)");
+        postJson(API + "/balance", """
+                {"owner":712,"source":"free","operation":"add","amount":2,"expectedRemaining":0,"reason":"support"}
+                """).andExpect(status().isNoContent());
+        assertThat(db.queryForObject("SELECT remaining FROM recap_free WHERE owner=712", Integer.class)).isEqualTo(2);
     }
 }

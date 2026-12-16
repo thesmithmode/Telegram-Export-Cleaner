@@ -236,29 +236,31 @@ public class ExportBotCallbackHandler {
                 editPanel(session, chatId, messageId,
                         i18n.msg(lang, "bot.prompt.from_range_header", session.getChatDisplay())
                                 + i18n.msg(lang, "bot.prompt.from_date"),
-                        keyboards.rangeKeyboard(lang, session));
+                        keyboards.rangeKeyboard(lang, session, jobProducer.historyLocked(userId)));
             }
             case BotKeyboards.KEEP_FROM -> {
                 if (!requireState(chatId, session, lang, UserSession.State.AWAITING_FROM_DATE)
                         || session.getFromDate() == null) {
                     return;
                 }
+                if (commandHandler.offerPremiumIfLocked(userId, messageId, session, session.getFromDate())) return;
                 session.setState(UserSession.State.AWAITING_TO_DATE);
                 editPanel(session, chatId, messageId, commandHandler.toDatePrompt(lang, session),
-                        keyboards.rangeKeyboard(lang, session));
+                        keyboards.rangeKeyboard(lang, session, jobProducer.historyLocked(userId)));
             }
             case ExportBot.CB_FROM_START -> {
                 if (!requireState(chatId, session, lang,
                         UserSession.State.AWAITING_FROM_DATE, UserSession.State.AWAITING_TO_DATE)) {
                     return;
                 }
+                if (commandHandler.offerPremiumIfLocked(userId, messageId, session, null)) return;
                 session.setFromDate(null);
                 session.setState(UserSession.State.AWAITING_TO_DATE);
                 editPanel(session, chatId, messageId,
                         i18n.msg(lang, "bot.prompt.from_range_header", session.getChatDisplay())
                                 + i18n.msg(lang, "bot.prompt.from_start_line")
                                 + i18n.msg(lang, "bot.prompt.to_date"),
-                        keyboards.rangeKeyboard(lang, session));
+                        keyboards.rangeKeyboard(lang, session, jobProducer.historyLocked(userId)));
             }
             case ExportBot.CB_TO_TODAY -> {
                 if (!requireState(chatId, session, lang, UserSession.State.AWAITING_TO_DATE)) {
@@ -273,7 +275,7 @@ public class ExportBotCallbackHandler {
                         keyboards.mainMenuKeyboard(lang));
             }
             case ExportBot.CB_BACK_TO_DATE_CHOICE -> {
-                if (!requireState(chatId, session, lang, UserSession.State.AWAITING_RETRY,
+                if (!requireState(chatId, session, lang, UserSession.State.AWAITING_DATE_CHOICE, UserSession.State.AWAITING_RETRY,
                         UserSession.State.AWAITING_FROM_DATE, UserSession.State.AWAITING_TO_DATE)) {
                     return;
                 }
@@ -282,7 +284,7 @@ public class ExportBotCallbackHandler {
                 session.setState(UserSession.State.AWAITING_DATE_CHOICE);
                 editPanel(session, chatId, messageId,
                         i18n.msg(lang, "bot.prompt.choose_range_short", session.getChatDisplay()),
-                        keyboards.rangeKeyboard(lang, session));
+                        keyboards.rangeKeyboard(lang, session, jobProducer.historyLocked(userId)));
             }
             case ExportBot.CB_BACK_TO_FROM_DATE -> {
                 if (!requireState(chatId, session, lang, UserSession.State.AWAITING_TO_DATE)) {
@@ -293,7 +295,7 @@ public class ExportBotCallbackHandler {
                 editPanel(session, chatId, messageId,
                         i18n.msg(lang, "bot.prompt.from_range_header", session.getChatDisplay())
                                 + i18n.msg(lang, "bot.prompt.from_date"),
-                        keyboards.rangeKeyboard(lang, session));
+                        keyboards.rangeKeyboard(lang, session, jobProducer.historyLocked(userId)));
             }
             default -> {
                 if (data.startsWith(ExportBot.CB_CANCEL_EXPORT + ":")) {

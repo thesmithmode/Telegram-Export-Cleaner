@@ -38,13 +38,18 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
           cache: 'maven'
+          # API jobs run only the test phase and may cache fewer plugins.
+          cache-dependency-path: |
+            pom.xml
+            .mvn/maven.config
+            ops/maven-package.sh
 
       - name: Build and test
         run: |
           # Fresh checkout, Maven cache only. Refuse stale output without
           # fetching maven-clean-plugin separately on every cold runner.
           test ! -e target && test ! -L target || exit 1
-          mvn package
+          bash ops/maven-package.sh
 
       - name: Require Redis integration tests to pass
         run: python3 ops/check-java-tests.py redis
@@ -186,8 +191,7 @@ jobs:
           RECAP_TPM: ${{ vars.RECAP_TPM }}
           RECAP_STARS_CONFIG: ${{ secrets.RECAP_STARS_CONFIG }}
           RECAP_OPENAI_API_KEY: ${{ secrets.ChatGPT_Telegram_Export_Cleaner_Luna_6 || secrets.RECAP_OPENAI_API_KEY }}
-          RECAP_TERMS_URL: ${{ secrets.RECAP_TERMS_URL }}
-          RECAP_SUPPORT: ${{ secrets.RECAP_SUPPORT }}
+          RECAP_BILLING_ENABLED: ${{ vars.RECAP_BILLING_ENABLED }}
           AI_MASTER_KEY: ${{ secrets.AI_MASTER_KEY }}
           AI_PREVIOUS_MASTER_KEY: ${{ secrets.AI_PREVIOUS_MASTER_KEY }}
           DONATE_TON: ${{ secrets.DONATE_TON }}
@@ -229,8 +233,7 @@ jobs:
             write_env RECAP_TPM
             write_env RECAP_STARS_CONFIG
             write_env RECAP_OPENAI_API_KEY
-            write_env RECAP_TERMS_URL
-            write_env RECAP_SUPPORT
+            write_env RECAP_BILLING_ENABLED
             write_env AI_MASTER_KEY
             write_env AI_PREVIOUS_MASTER_KEY
             write_env DONATE_TON

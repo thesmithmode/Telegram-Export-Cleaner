@@ -16,6 +16,16 @@ REDIS_SUITES = {
 }
 
 
+def is_zai_overload(skip: ET.Element) -> bool:
+    if "message" in skip.attrib:
+        return skip.get("message") == ZAI_OVERLOAD_ABORT
+    # Surefire can serialize an aborted test as a stack trace in CDATA.
+    # Match the exception itself, never a nested cause or a substring.
+    aborted = "org.opentest4j.TestAbortedException"
+    first_line = (skip.text or "").partition("\n")[0].rstrip("\r")
+    return skip.get("type") == aborted and first_line == f"{aborted}: {ZAI_OVERLOAD_ABORT}"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("group", choices=("redis", "ZaiLiveSmokeTest", "OpenRouterLiveSmokeTest"))
@@ -38,7 +48,7 @@ def main() -> int:
                 and os.environ.get("GITHUB_REF") == "refs/heads/dev"
                 and (tests, skipped, failures, errors) == (1, 1, 0, 0)
                 and len(skipped_tests) == 1
-                and skipped_tests[0].get("message") == ZAI_OVERLOAD_ABORT
+                and is_zai_overload(skipped_tests[0])
             ):
                 print(f"::warning::{suite}: {ZAI_OVERLOAD_ABORT}")
                 continue

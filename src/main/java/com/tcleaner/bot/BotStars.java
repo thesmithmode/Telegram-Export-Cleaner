@@ -28,6 +28,7 @@ class BotStars {
     private final BotMessenger messenger;
     private final BotSecurityGate gate;
     private final RecapSubscriptions subscriptions;
+    @Autowired private BotSessionRegistry sessions;
 
     BotStars(TelegramClient client, RecapPasses passes, BotI18n i18n, BotUserUpserter users,
              BotMessenger messenger, BotSecurityGate gate) {
@@ -69,8 +70,39 @@ class BotStars {
                 .findFirst().orElse(null);
     }
 
-    /** Handles subscription menu callbacks in a separate private message. */
     boolean subscription(long owner, String data) {
+        return subscription(owner, data, 0);
+    }
+
+    String backAction(long owner, int screenId, String fallback) {
+        if (screenId > 0 && sessions != null) {
+            UserSession session = sessions.get(owner);
+            if (session.panelId() == screenId && session.getState() == UserSession.State.AWAITING_DATE_CHOICE) {
+                return session.bind(ExportBot.CB_BACK_TO_DATE_CHOICE);
+            }
+        }
+        return fallback;
+    }
+
+    private void panel(long owner, int screenId, String text, InlineKeyboardMarkup keyboard) {
+        if (screenId <= 0) {
+            messenger.trySendWithKeyboardOutcome(owner, text, keyboard);
+            return;
+        }
+        Integer replacement = messenger.editMessage(owner, screenId, text, keyboard);
+        if (replacement != null && replacement > 0 && replacement != screenId && sessions != null) {
+            UserSession session = sessions.get(owner);
+            if (session.panelId() == screenId) session.rememberPanel(replacement);
+        }
+    }
+
+    private void notice(long owner, int screenId, String text) {
+        if (screenId > 0) panel(owner, screenId, text, InlineKeyboardMarkup.builder()
+                .keyboardRow(back(owner, "ai:plans")).build());
+        else messenger.sendSensitive(owner, text, null);
+    }
+
+    boolean subscription(long owner, String data, int screenId) {
         if (subscriptions == null || !passes.recurringEnabled() || data == null || !data.startsWith("ai:")) return false;
         try {
             if (data.equals("ai:plans")) {
@@ -98,76 +130,84 @@ class BotStars {
                 }
                 if (state != null) rows.add(new InlineKeyboardRow(InlineKeyboardButton.builder()
                         .text(text(owner,"sub_manage")).callbackData("ai:sub:manage").build()));
-                rows.add(back(owner, "ai:pass"));
-                messenger.trySendWithKeyboardOutcome(owner, text(owner,"sub_title"),
-                        InlineKeyboardMarkup.builder().keyboard(rows).build());
+                rows.add(helpRow(owner));
+                rows.add(back(owner, backAction(owner, screenId, "ai:pass")));
+                String heading = passes.recurringSalesOpen() ? text(owner, "sub_title") : text(owner, "sales_soon");
+                panel(owner, screenId, heading, InlineKeyboardMarkup.builder().keyboard(rows).build());
                 return true;
             }
             if (data.equals("ai:sub:manage")) {
                 var state = subscriptions.state(owner);
-                if (state == null) { messenger.sendSensitive(owner,text(owner,"sub_none"),null); return true; }
+                if (state == null) { notice(owner, screenId, text(owner,"sub_none")); return true; }
                 String end=java.time.format.DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm").withZone(java.time.ZoneOffset.UTC)
                         .format(java.time.Instant.ofEpochSecond(state.expires()));
                 String status = text(owner, "sub_status", state.plan(), end);
                 if (state.changedPlan()) {
-                    messenger.trySendWithKeyboardOutcome(owner, state.cancelled() ? text(owner, "sub_downgrade") : status,
-                            InlineKeyboardMarkup.builder().keyboardRow(back(owner, "ai:plans")).build());
+                    panel(owner, screenId, state.cancelled() ? text(owner, "sub_downgrade") : status,
+                            InlineKeyboardMarkup.builder().keyboardRow(helpRow(owner))
+                        .keyboardRow(back(owner, "ai:plans")).build());
                     return true;
                 }
                 String action = renewalAction(state, !state.cancelled());
                 String label = state.cancelled() ? text(owner,"sub_resume") : text(owner,"sub_cancel");
                 var keyboard = InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
                         InlineKeyboardButton.builder().text(label).callbackData(action).build()))
+                        .keyboardRow(helpRow(owner))
                         .keyboardRow(back(owner, "ai:plans")).build();
-                messenger.trySendWithKeyboardOutcome(owner, status, keyboard);
+                panel(owner, screenId, status, keyboard);
                 return true;
             }
             if (data.startsWith("ai:sub:cancel") || data.startsWith("ai:sub:resume")) {
                 var state = subscriptions.state(owner);
-                if (state == null) { messenger.sendSensitive(owner,text(owner,"sub_none"),null); return true; }
+                if (state == null) { notice(owner, screenId, text(owner,"sub_none")); return true; }
                 boolean cancel = data.startsWith("ai:sub:cancel:");
                 if (!data.equals(renewalAction(state, cancel)) || state.changedPlan() || cancel == state.cancelled()
                         || (!cancel && !subscriptions.prepareResume(owner, state.charge()))) {
-                    messenger.sendSensitive(owner,text(owner,"unavailable"),null);
+                    notice(owner, screenId, text(owner,"unavailable"));
                     return true;
                 }
                 Boolean ok=client.execute(EditUserStarSubscription.builder().userId(owner)
                         .telegramPaymentChargeId(state.charge()).isCanceled(cancel).build());
                 if (Boolean.TRUE.equals(ok) && subscriptions.setCancelled(owner, state.charge(), cancel)) {
-                    messenger.sendSensitive(owner,text(owner,cancel?"sub_cancelled":"sub_resumed"),null);
-                } else messenger.sendSensitive(owner,text(owner,"unavailable"),null);
+                    notice(owner, screenId, text(owner,cancel?"sub_cancelled":"sub_resumed"));
+                } else notice(owner, screenId, text(owner,"unavailable"));
+                return true;
+            }
+            if (data.startsWith("ai:plan:") && !passes.recurringSalesOpen()) {
+                notice(owner, screenId, text(owner, "sales_soon"));
                 return true;
             }
             if (data.startsWith(DOWNGRADE)) {
                 var state = subscriptions.state(owner);
                 var target = confirmedPlan(data, DOWNGRADE, state);
                 if (target == null || !subscriptions.scheduleDowngrade(owner, state, target.id(), target.revision())) {
-                    messenger.sendSensitive(owner, text(owner, "unavailable"), null);
+                    notice(owner, screenId, text(owner, "unavailable"));
                     return true;
                 }
                 if (stopRenewal(owner, state) && subscriptions.setCancelled(owner, state.charge(), true)) {
-                    messenger.sendSensitive(owner, text(owner, "sub_downgrade"), null);
+                    notice(owner, screenId, text(owner, "sub_downgrade"));
                 } else {
                     subscriptions.clearPending(owner, state.charge(), target.id());
-                    messenger.sendSensitive(owner, text(owner, "unavailable"), null);
+                    notice(owner, screenId, text(owner, "unavailable"));
                 }
                 return true;
             }
             if (data.startsWith("ai:plan:downgrade:")) {
                 String targetId=data.substring("ai:plan:downgrade:".length());
                 var target=subscriptions.plan(targetId); var state=subscriptions.state(owner);
-                if(target==null||state==null) { messenger.sendSensitive(owner,text(owner,"unavailable"),null); return true; }
+                if(target==null||state==null) { notice(owner, screenId, text(owner,"unavailable")); return true; }
                 var keyboard=InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
                         InlineKeyboardButton.builder().text(text(owner,"sub_confirm_downgrade",target.id()))
-                                .callbackData(planAction(DOWNGRADE, state, target)).build())).keyboardRow(back(owner, "ai:plans")).build();
-                messenger.trySendWithKeyboardOutcome(owner,text(owner,"sub_downgrade_consent",target.id(),passes.terms,passes.support),keyboard);
+                                .callbackData(planAction(DOWNGRADE, state, target)).build())).keyboardRow(helpRow(owner))
+                        .keyboardRow(back(owner, "ai:plans")).build();
+                panel(owner, screenId,text(owner,"sub_downgrade_consent",target.id(),"/terms","/paysupport"),keyboard);
                 return true;
             }
             if (data.startsWith(UPGRADE)) {
                 var state = subscriptions.state(owner);
                 var target = confirmedPlan(data, UPGRADE, state);
                 if (target == null) {
-                    messenger.sendSensitive(owner,text(owner,"unavailable"),null);
+                    notice(owner, screenId, text(owner,"unavailable"));
                     return true;
                 }
                 String payload=subscriptions.upgrade(owner, target, state);
@@ -177,39 +217,42 @@ class BotStars {
                         .payload(payload).providerToken("").currency("XTR")
                         .price(new org.telegram.telegrambots.meta.api.objects.payments.LabeledPrice(target.id(),estimate.amount())).subscriptionPeriod(2592000).build());
                 var keyboard=InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
-                        InlineKeyboardButton.builder().text(text(owner,"sub_upgrade_pay",estimate.amount())).url(link).build())).keyboardRow(back(owner, "ai:plans")).build();
-                messenger.trySendWithKeyboardOutcome(owner,text(owner,"sub_upgrade_consent",target.id(),estimate.amount(),estimate.points(),passes.terms,passes.support),keyboard);
+                        InlineKeyboardButton.builder().text(text(owner,"pass_accept",estimate.amount())).url(link).build())).keyboardRow(helpRow(owner))
+                        .keyboardRow(back(owner, "ai:plans")).build();
+                panel(owner, screenId,text(owner,"sub_upgrade_consent",target.id(),estimate.amount(),estimate.points(),"/terms","/paysupport"),keyboard);
                 return true;
             }
             if (data.startsWith("ai:plan:upgrade:")) {
                 String targetId=data.substring("ai:plan:upgrade:".length());
                 var target=subscriptions.plan(targetId);
-                if(target==null) { messenger.sendSensitive(owner,text(owner,"unavailable"),null); return true; }
+                if(target==null) { notice(owner, screenId, text(owner,"unavailable")); return true; }
                 var state = subscriptions.state(owner);
                 var estimate = subscriptions.previewUpgrade(state, target);
                 var keyboard=InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
                         InlineKeyboardButton.builder().text(text(owner,"sub_confirm_upgrade",estimate.amount()))
                                 .callbackData(planAction(UPGRADE, state, target)).build()))
+                        .keyboardRow(helpRow(owner))
                         .keyboardRow(back(owner, "ai:plans")).build();
-                messenger.trySendWithKeyboardOutcome(owner,text(owner,"sub_upgrade_confirm",target.id(),estimate.amount(),estimate.points(),passes.terms),keyboard);
+                panel(owner, screenId,text(owner,"sub_upgrade_confirm",target.id(),estimate.amount(),estimate.points(),"/terms"),keyboard);
                 return true;
             }
             if (data.startsWith("ai:plan:")) {
                 var plan=subscriptions.plan(data.substring("ai:plan:".length()));
-                if (plan==null) { messenger.sendSensitive(owner,text(owner,"unavailable"),null); return true; }
+                if (plan==null) { notice(owner, screenId, text(owner,"unavailable")); return true; }
                 String payload=subscriptions.checkout(owner,plan);
                 String link=client.execute(CreateInvoiceLink.builder().title(text(owner,"sub_invoice_title"))
                         .description(text(owner,"sub_invoice",plan.id(),plan.quota())).payload(payload)
                         .providerToken("").currency("XTR").price(new org.telegram.telegrambots.meta.api.objects.payments.LabeledPrice(
                                 plan.id(),plan.price())).subscriptionPeriod(2592000).build());
                 var keyboard=InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
-                        InlineKeyboardButton.builder().text(text(owner,"sub_pay",plan.price())).url(link).build())).keyboardRow(back(owner, "ai:plans")).build();
-                messenger.trySendWithKeyboardOutcome(owner,text(owner,"sub_consent",plan.id(),plan.price(),passes.terms,passes.support),keyboard);
+                        InlineKeyboardButton.builder().text(text(owner,"pass_accept",plan.price())).url(link).build())).keyboardRow(helpRow(owner))
+                        .keyboardRow(back(owner, "ai:plans")).build();
+                panel(owner, screenId,text(owner,"sub_consent",plan.id(),plan.price(),"/terms","/paysupport"),keyboard);
                 return true;
             }
             return false;
         } catch (Exception failure) {
-            messenger.sendSensitive(owner,text(owner,"unavailable"),null);
+            notice(owner, screenId, text(owner,"unavailable"));
             return true;
         }
     }
@@ -250,9 +293,49 @@ class BotStars {
         }
     }
 
+    static InlineKeyboardRow helpRow(String terms, String support) {
+        return new InlineKeyboardRow(
+                InlineKeyboardButton.builder().text(terms).callbackData("billing:terms").build(),
+                InlineKeyboardButton.builder().text(support).callbackData("billing:support").build());
+    }
+
+    private InlineKeyboardRow helpRow(long owner) {
+        return helpRow(text(owner, "terms_button"), text(owner, "support_button"));
+    }
+
     boolean support(long owner, String command) {
-        if (!("/paysupport".equals(command) || "/terms".equals(command)) || passes.support.isBlank()) return false;
-        messenger.sendSensitive(owner, text(owner, "pass_support", passes.support, passes.terms), null);
+        return support(owner, command, 0);
+    }
+
+    private void supportPanel(long owner, int screenId, String text, InlineKeyboardMarkup keyboard) {
+        if (screenId > 0) panel(owner, screenId, text, keyboard);
+        else messenger.sendSensitive(owner, text, keyboard);
+    }
+
+    boolean support(long owner, String command, int screenId) {
+        if (!"/terms".equals(command) && !"/paysupport".equals(command)) return false;
+        String back = screenId <= 0 ? "billing:back" : backAction(owner, screenId,
+                passes.recurringEnabled() ? "ai:plans" : passes.enabled() ? "ai:pass" : BotKeyboards.SETTINGS_BACK);
+        if ("/terms".equals(command)) {
+            var keyboard = InlineKeyboardMarkup.builder()
+                    .keyboardRow(new InlineKeyboardRow(InlineKeyboardButton.builder()
+                            .text(text(owner, "support_button")).callbackData("billing:support").build()))
+                    .keyboardRow(back(owner, back)).build();
+            // The legacy, one-time pass has no automatic renewal or points.
+            String plan = passes.price > 0 && !passes.recurringEnabled()
+                    ? text(owner, "pass_offer", passes.price, passes.quota, passes.kb, passes.routes(),
+                            "/terms", "/paysupport")
+                    : text(owner, "subscription_terms");
+            supportPanel(owner, screenId, plan + "\n\n" + text(owner, "service_conditions"), keyboard);
+            return true;
+        }
+        var keyboard = InlineKeyboardMarkup.builder()
+                .keyboardRow(new InlineKeyboardRow(InlineKeyboardButton.builder()
+                        .text(text(owner, "payment_help")).callbackData("billing:help").build()))
+                .keyboardRow(new InlineKeyboardRow(InlineKeyboardButton.builder()
+                        .text(text(owner, "refund_button")).callbackData("billing:refund").build()))
+                .keyboardRow(back(owner, back)).build();
+        supportPanel(owner, screenId, text(owner, "support_button"), keyboard);
         return true;
     }
 
@@ -288,9 +371,8 @@ class BotStars {
                     payment.getSubscriptionExpirationDate(), Boolean.TRUE.equals(payment.getIsRecurring()),
                     Boolean.TRUE.equals(payment.getIsFirstRecurring()));
             changed = result == RecapPasses.Settlement.APPLIED;
-            if (result == RecapPasses.Settlement.REFUND_PENDING || result == RecapPasses.Settlement.REVIEW) {
-                messenger.sendSensitive(user, text(user, result == RecapPasses.Settlement.REFUND_PENDING
-                        ? "sub_payment_refund_pending" : "sub_payment_review", passes.support), null);
+            if (result == RecapPasses.Settlement.REVIEW) {
+                messenger.sendSensitive(user, text(user, "sub_payment_review", "/paysupport"), null);
             }
         } else {
             changed = payment != null
@@ -326,13 +408,16 @@ class BotStars {
     }
 
     @Scheduled(fixedDelay = 30_000)
-    void refundUnappliedPayments() {
+    void refundApprovedPayments() {
         for (var payment : passes.claimPaymentRefunds()) {
             try {
                 boolean refunded = Boolean.TRUE.equals(client.execute(RefundStarPayment.builder()
                         .userId(payment.owner()).telegramPaymentChargeId(payment.charge()).build()));
-                if (refunded && passes.refundSubscription(payment.owner(), payment.payload(), "XTR",
-                        payment.price(), payment.charge())) {
+                if (!refunded) continue;
+                boolean changed = payment.legacy()
+                        ? passes.record(payment.owner(), payment.payload(), "XTR", payment.price(), payment.charge(), true)
+                        : passes.refundSubscription(payment.owner(), payment.payload(), "XTR", payment.price(), payment.charge());
+                if (changed) {
                     messenger.sendSensitive(payment.owner(), text(payment.owner(), "pass_refund"), null);
                 }
             } catch (TelegramApiException failure) {
