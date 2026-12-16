@@ -182,7 +182,8 @@ class BotStarsTest {
         assertThat(stars.support(42, "/paysupport")).isTrue();
         assertThat(stars.support(42, "/terms")).isTrue();
         var text = ArgumentCaptor.forClass(String.class);
-        verify(messenger, times(2)).sendSensitive(eq(42L), text.capture(), any());
+        verify(messenger).sendSensitive(eq(42L), text.capture(), any());
+        verify(messenger).sendAiStatusGetId(eq(42L), text.capture(), any());
         assertThat(text.getValue()).startsWith(i18n.msg(language, "bot.ai.pass_offer", passes.price,
                 passes.quota, passes.kb, passes.routes(), "/terms", "/paysupport"))
                 .contains("/paysupport", passes.routes()).hasSizeLessThanOrEqualTo(4096);

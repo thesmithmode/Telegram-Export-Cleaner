@@ -133,7 +133,7 @@ class RecurringTelegramTest {
         bot.support(42, "/terms");
         var terms = ArgumentCaptor.forClass(String.class);
         var buttons = ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
-        verify(messenger).sendSensitive(eq(42L), terms.capture(), buttons.capture());
+        verify(messenger).sendAiStatusGetId(eq(42L), terms.capture(), buttons.capture());
         assertThat(terms.getValue()).startsWith("📄 Условия подписки\n\n")
                 .contains("всей доступной истории", "30 дней с момента оплаты", "каждого оплаченного периода", "при автопродлении",
                         "как есть", "независим от Telegram", "/paysupport")
