@@ -94,6 +94,7 @@ public class BotAiFlow {
         boolean extendedProbe;
         volatile SnapshotDownload download;
         volatile boolean cancelled;
+        boolean recapSlot;
 
         Flow(Step step, Instant now) {
             this.step = step;
@@ -148,6 +149,7 @@ public class BotAiFlow {
         RecapQuota.Entry entry;
         volatile boolean deliveryExpired;
         volatile boolean started;
+        volatile boolean recapSlot;
         FutureTask<Void> task;
         volatile ScheduledFuture<?> timeout;
         final AtomicReference<RecapStage> stage = new AtomicReference<>(RecapStage.QUEUED);
@@ -175,6 +177,8 @@ public class BotAiFlow {
     private final Map<String, SnapshotDownload> snapshotDownloads = new ConcurrentHashMap<>();
     private final ThreadPoolExecutor requests = new ThreadPoolExecutor(2, 2, 0, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(8));
+    // Managed recap admission is independent of interactive/key work sharing requests.
+    private final java.util.concurrent.Semaphore recapSlots = new java.util.concurrent.Semaphore(2);
     private final ThreadPoolExecutor keyChecks = new ThreadPoolExecutor(2, 2, 0, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(8));
     private final ScheduledThreadPoolExecutor deadlines = new ScheduledThreadPoolExecutor(1);
@@ -1174,7 +1178,7 @@ public class BotAiFlow {
     void pumpRecaps() {
         if (!managed() || requests.isShutdown()) return;
         for (var entry : quota.pending()) {
-            if (requests.getActiveCount() + requests.getQueue().size() >= 2) return;
+            if (recapSlots.availablePermits() == 0) return;
             long owner = entry.owner();
             if (jobs.containsKey(owner)) continue;
             OwnerLock lock = lockOwner(owner);
@@ -1192,9 +1196,14 @@ public class BotAiFlow {
                     if (quota.cancel(owner, entry.id())) say(owner, "expired");
                     continue;
                 }
-                if (pacing != null && !pacing.admit(now.get().toEpochMilli())) return;
+                if (!recapSlots.tryAcquire()) return;
+                if (pacing != null && !pacing.admit(now.get().toEpochMilli())) {
+                    recapSlots.release();
+                    return;
+                }
                 var flow = new Flow(Step.RECAP_CHOICE, now.get());
                 flow.queued = entry;
+                flow.recapSlot = true;
                 flow.screenId = entry.screen();
                 flow.exportId = entry.export();
                 flow.provider = "managed";
@@ -1209,6 +1218,7 @@ public class BotAiFlow {
                 quota.release(entry);
                 say(owner, "expired");
             } finally {
+                // dispatch owns the permit once a matching job was registered.
                 unlockOwner(owner, lock);
             }
         }
@@ -1874,6 +1884,7 @@ public class BotAiFlow {
             return;
         }
         Job job = new Job(now.get().plus(ANALYSIS_TIMEOUT), flow.unsent == null ? null : flow.recoveryId);
+        job.recapSlot = flow.recapSlot;
         job.entry = flow.queued;
         job.task = new FutureTask<>(() -> analyze(owner, job, flow, admission), null);
         Boolean registered = admission.start(() -> jobs.putIfAbsent(owner, job) == null);
@@ -2143,6 +2154,10 @@ public class BotAiFlow {
         } catch (RuntimeException ex) {
             reportJob(owner, job, "unavailable");
         } finally {
+            if (job.recapSlot) {
+                job.recapSlot = false;
+                recapSlots.release();
+            }
             if (flow.queued != null && flow.checkpoint == null) {
                 try {
                     quota.release(flow.queued);
