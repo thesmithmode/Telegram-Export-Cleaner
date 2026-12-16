@@ -5283,4 +5283,43 @@ class BotAiFlowTest {
         verify(luna, never()).generateService(anyString(), anyString(), any());
         verify(adapter, never()).generateRecap(any(), any(), anyString(), anyString());
     }
+
+    @Test
+    void scheduledServiceRoutesUseTheBalanceCeilingAndRejectUnavailableService() throws Exception {
+        var quota = serviceAccess();
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        var luna = (com.tcleaner.ai.OpenAiRecapService)
+                org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
+        var schedules = mock(ScheduledRecaps.class);
+        var settings = new ScheduledRecaps.Settings("version", null, false);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "schedules", schedules);
+        when(schedules.claim(eq(OWNER), eq(7L), anyString())).thenReturn(Optional.of(settings));
+        when(schedules.instruction(eq(OWNER), eq(7L), eq(settings), anyString())).thenAnswer(call -> call.getArgument(3));
+        when(messenger.readExportDocument(eq("document"), anyInt())).thenAnswer(call -> bytes(EXPORT));
+        jdbc.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
+                VALUES ('legacy-auto',42,99,20,1048575,unixepoch(),20,'legacy-charge',unixepoch()+500,NULL),
+                       ('paid-auto',42,100,20,1048575,unixepoch(),20,'paid-charge',unixepoch()+1000,'start')
+                """);
+        when(luna.enabled()).thenReturn(false);
+        flow.scheduleRecap(OWNER, 7, "disabled", vault.offer(OWNER, 81, bytes(EXPORT).length), 81, "document");
+        awaitWorkers("scheduledDownloads");
+        assertThat(quota.pending()).isEmpty();
+        when(luna.enabled()).thenReturn(true);
+        when(passes.active(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("legacy-auto", 0, 20, 1)));
+        flow.scheduleRecap(OWNER, 7, "too-large", vault.offer(OWNER, 82, bytes(EXPORT).length), 82, "document");
+        awaitWorkers("scheduledDownloads");
+        assertThat(quota.pending()).isEmpty();
+
+        when(passes.active(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("legacy-auto", 0, 20, 1048575)));
+        flow.scheduleRecap(OWNER, 7, "legacy", vault.offer(OWNER, 83, bytes(EXPORT).length), 83, "document");
+        awaitWorkers("scheduledDownloads");
+        assertThat(quota.pending()).singleElement().extracting(RecapQuota.Entry::ceiling).isEqualTo(1);
+        assertThat(quota.cancelPending(OWNER)).isTrue();
+
+        when(passes.active(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("paid-auto", 0, 20, 1048575)));
+        flow.scheduleRecap(OWNER, 7, "paid", vault.offer(OWNER, 84, bytes(EXPORT).length), 84, "document");
+        awaitWorkers("scheduledDownloads");
+        assertThat(quota.pending()).singleElement().extracting(RecapQuota.Entry::ceiling).isEqualTo(12);
+    }
 }
