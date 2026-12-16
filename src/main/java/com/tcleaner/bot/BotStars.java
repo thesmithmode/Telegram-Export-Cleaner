@@ -363,7 +363,15 @@ class BotStars {
                     ? text(owner, "pass_offer", passes.price, passes.quota, passes.kb, passes.routes(),
                             "/terms", "/paysupport")
                     : text(owner, "subscription_terms");
-            supportPanel(owner, screenId, plan + "\n\n" + text(owner, "service_conditions"), keyboard);
+            String body = plan + "\n\n" + text(owner, "service_conditions");
+            if (screenId <= 0) {
+                int id = messenger.sendAiStatusGetId(owner, body, keyboard);
+                if (id > 0) {
+                    navigation.put(new Card(owner, id), List.of("billing:back", "billing:terms"));
+                }
+            } else {
+                supportPanel(owner, screenId, body, keyboard);
+            }
             return true;
         }
         var keyboard = InlineKeyboardMarkup.builder().keyboardRow(back(owner, back)).build();

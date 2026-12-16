@@ -2518,6 +2518,18 @@ class ExportBotTest {
     }
 
     @Test
+    void directTermsSupportReturnsToTermsAndClosesOriginalCard() {
+        var passes = mock(RecapPasses.class);
+        var stars = new BotStars(null, passes, i18n, userUpserterMock, messengerMock, null);
+        when(messengerMock.sendAiStatusGetId(eq(52L), anyString(), any())).thenReturn(777);
+        assertThat(stars.support(52L, "/terms")).isTrue();
+        stars.visit(52L, 777, "billing:support");
+        assertThat(stars.backAction(52L, 777, "fallback")).isEqualTo("billing:terms");
+        stars.support(52L, "/terms", 777);
+        assertThat(stars.backAction(52L, 777, "fallback")).isEqualTo("billing:back");
+    }
+
+    @Test
     void billingButtonsReuseTextPanelAndFallBackWhenMessageIdIsMissing() {
         var terms = createCallbackUpdate(52L, "billing:terms");
         ((Message) terms.getCallbackQuery().getMessage()).setText("Подписка");
