@@ -474,4 +474,71 @@ class BotSubscriptionNavigationTest {
         assertThat(text).doesNotContain("Только решения", "12 токенов");
         verify(subscriptions, never()).createReviewed(anyLong(), anyLong(), anyInt(), anyString(), anyBoolean(), any());
     }
+
+    @Test
+    void createsRecapWithNamedConnectionAndTurnsItOffFromTheExistingCard() {
+        var vault = mock(com.tcleaner.ai.AiVault.class);
+        var providers = mock(com.tcleaner.ai.AiProviders.class);
+        var provider = mock(com.tcleaner.ai.AiProviders.Adapter.class);
+        var recaps = mock(ScheduledRecaps.class);
+        var credential = new com.tcleaner.ai.AiVault.Credential("openai", "revision", true);
+        String id = "40b76510-0000-4000-8000-000000000033";
+        var profile = new com.tcleaner.ai.AiVault.Profile(credential, "model", 1024, 100);
+        when(vault.enabled()).thenReturn(true);
+        when(vault.connections(OWNER)).thenReturn(List.of(new com.tcleaner.ai.AiVault.Connection(id, "Work", credential)));
+        when(vault.profiles(OWNER)).thenReturn(List.of(profile));
+        when(providers.get("openai")).thenReturn(provider);
+        when(provider.label()).thenReturn("OpenAI");
+        ReflectionTestUtils.setField(commands, "vault", vault);
+        ReflectionTestUtils.setField(commands, "providers", providers);
+        ReflectionTestUtils.setField(commands, "recaps", recaps);
+        when(chats.upsert(anyString(), anyString(), any(), any(), any())).thenReturn(Chat.builder().id(90L).build());
+        var active = saved(SubscriptionStatus.ACTIVE);
+        when(subscriptions.findOwned(OWNER, active.getId())).thenReturn(Optional.of(active));
+        when(recaps.create(OWNER, 90L, 24, "09:00", false, null, id, null)).thenReturn(active);
+        when(recaps.settings(OWNER, active.getId())).thenReturn(
+                Optional.of(new ScheduledRecaps.Settings("version", id, false)), Optional.empty());
+        commands.handle(message("/subscribe @channel_new 24 09:00", OWNER));
+        click("📄 Без ссылок");
+        click("✨ Автопересказ");
+        click("✨ Кратко");
+        click("OpenAI · Work · model");
+        assertThat(text).contains("OpenAI · Work · model");
+        click("✅ Добавить расписание");
+        verify(recaps).create(OWNER, 90L, 24, "09:00", false, null, id, null);
+        assertThat(text).contains("OpenAI · Work · model");
+        click("✨ Автопересказ");
+        click("Только файл");
+        verify(recaps).disable(OWNER, active.getId(), "version");
+        assertThat(text).doesNotContain("OpenAI · Work · model");
+    }
+
+    @Test
+    void existingScheduleRejectsOversizedPromptAndSavesTheNextReply() {
+        var vault = mock(com.tcleaner.ai.AiVault.class);
+        var recaps = mock(ScheduledRecaps.class);
+        when(vault.enabled()).thenReturn(true);
+        when(vault.hasPersonalDefault(OWNER)).thenReturn(true);
+        ReflectionTestUtils.setField(commands, "vault", vault);
+        ReflectionTestUtils.setField(commands, "recaps", recaps);
+        var active = saved(SubscriptionStatus.ACTIVE);
+        when(subscriptions.listForUser(OWNER)).thenReturn(List.of(active));
+        when(subscriptions.findOwned(OWNER, active.getId())).thenReturn(Optional.of(active));
+        when(recaps.save(OWNER, active.getId(), null, null, "Решения")).thenReturn(active);
+        when(recaps.settings(OWNER, active.getId())).thenReturn(Optional.empty(),
+                Optional.of(new ScheduledRecaps.Settings("version", null, true)));
+        when(messenger.deleteSensitiveMessage(eq(OWNER), anyInt())).thenReturn(true);
+        push(BotSubscriptionCommands.OPEN);
+        click(labels().stream().filter(label -> label.startsWith("🟢")).findFirst().orElseThrow());
+        click("✨ Автопересказ");
+        click("Свой запрос");
+        assertThat(commands.handle(reply("x".repeat(2001), OWNER, REPLY_MESSAGE))).isTrue();
+        verify(messenger, times(2)).askSensitiveReply(eq(OWNER), anyString());
+        assertThat(commands.handle(reply("Решения", OWNER, REPLY_MESSAGE))).isTrue();
+        click("Как в настройках");
+        assertThat(text).contains("Решения", "Ключ или модель больше не работают");
+        click("✅ Сохранить расписание");
+        verify(recaps).save(OWNER, active.getId(), null, null, "Решения");
+        assertThat(text).contains("Свой запрос").doesNotContain("Решения");
+    }
 }

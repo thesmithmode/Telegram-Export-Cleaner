@@ -1116,4 +1116,27 @@ class RecurringTelegramTest {
         assertThat(passes.active(42)).isEmpty();
         assertThat(new ExportAccess(db).historyLocked(42)).isTrue();
     }
+
+    @Test
+    void refundErrorsAndNegativeResponsesKeepThePaidPeriodUntilTelegramConfirms() throws Exception {
+        activate();
+        approveRefund("initial");
+        var badRequest = mock(org.telegram.telegrambots.meta.exceptions.TelegramApiRequestException.class);
+        when(badRequest.getErrorCode()).thenReturn(400);
+        when(badRequest.getApiResponse()).thenReturn("Bad Request: CHARGE_NOT_FOUND");
+        var upstreamError = mock(org.telegram.telegrambots.meta.exceptions.TelegramApiRequestException.class);
+        when(upstreamError.getErrorCode()).thenReturn(500);
+        when(upstreamError.getApiResponse()).thenReturn("Bad Request: CHARGE_ALREADY_REFUNDED");
+        when(client.execute(any(RefundStarPayment.class))).thenThrow(badRequest, upstreamError)
+                .thenReturn(false, true);
+        for (int attempt = 0; attempt < 3; attempt++) {
+            bot.refundApprovedPayments();
+            assertThat(passes.active(42)).isPresent();
+            assertThat(db.queryForObject("SELECT refunded FROM recap_orders WHERE charge='initial'", Integer.class)).isZero();
+            db.update("UPDATE recap_refund_approvals SET retry_after=0");
+        }
+        bot.refundApprovedPayments();
+        assertThat(passes.active(42)).isEmpty();
+        assertThat(db.queryForObject("SELECT refunded FROM recap_orders WHERE charge='initial'", Integer.class)).isOne();
+    }
 }
