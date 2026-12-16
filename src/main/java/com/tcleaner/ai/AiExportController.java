@@ -47,7 +47,7 @@ public class AiExportController {
         if (!vault.enabled()) {
             return ResponseEntity.notFound().build();
         }
-        if (request.owner() <= 0 || request.messageId() <= 0 || request.bytes() <= 0) {
+        if (request.owner() <= 0 || request.messageId() < 0 || request.bytes() <= 0) {
             return ResponseEntity.badRequest().build();
         }
         try {
@@ -63,7 +63,8 @@ public class AiExportController {
                 return ResponseEntity.badRequest().build();
             }
             BotLanguage language = users.getLanguage(owner).flatMap(BotLanguage::fromCode).orElse(BotLanguage.EN);
-            String offerId = vault.offer(owner, request.messageId(), (int) request.bytes());
+            String offerId = request.messageId() == 0 ? vault.prepareOffer(owner, (int) request.bytes())
+                    : vault.offer(owner, request.messageId(), (int) request.bytes());
             if (request.chatId() != null) {
                 shorterExports.record(owner, offerId, metadata);
             }
@@ -71,8 +72,20 @@ public class AiExportController {
                 LOG.info("Recap offer exportTask={} snapshot={} bytes={}", request.taskId(), offerId, request.bytes());
             }
             String callback = "ai:offer:" + offerId;
-            return ResponseEntity.ok(Map.of("callback", callback, "label", i18n.msg(language, "bot.ai.analyze"),
+            return ResponseEntity.ok(Map.of("id", offerId, "callback", callback, "label", i18n.msg(language, "bot.ai.analyze"),
                     "recoveryId", request.recoveryId() == null ? offerId : request.recoveryId()));
+        } catch (RuntimeException ex) {
+            return ResponseEntity.status(503).build();
+        }
+    }
+
+    public record BindRequest(long owner, String id, int messageId) {}
+
+    @PostMapping(path = "/api/internal/ai/bind", consumes = "application/json")
+    public ResponseEntity<Void> bind(@RequestBody BindRequest request) {
+        try {
+            vault.bindOffer(request.owner(), request.id(), request.messageId());
+            return ResponseEntity.ok().build();
         } catch (RuntimeException ex) {
             return ResponseEntity.status(503).build();
         }

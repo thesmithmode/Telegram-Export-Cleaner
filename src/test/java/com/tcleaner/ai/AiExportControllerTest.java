@@ -53,13 +53,29 @@ class AiExportControllerTest {
         vault = new AiVault(db, Base64.getEncoder().encodeToString(new byte[32]), "");
         controller = new AiExportController(vault, new BotI18n(new BotI18nConfig().botMessageSource()), users, sources);
         assertThat(controller.offer(new AiExportController.OfferRequest(0, 9, 100)).getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
-        assertThat(controller.offer(new AiExportController.OfferRequest(42, 0, 100)).getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(controller.offer(new AiExportController.OfferRequest(42, -1, 100)).getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
         assertThat(controller.offer(new AiExportController.OfferRequest(42, 9, 0)).getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
         assertThat(controller.offer(new AiExportController.OfferRequest(42, 9, AiVault.MAX_BYTES + 1)).getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
 
         var invalidShorter = new AiExportController.OfferRequest(42, 9, 100, "@fixture", 0, null,
                 null, "7d", null, null, null, null, null, null, null);
         assertThat(controller.offer(invalidShorter).getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+    }
+
+    @Test
+    void preparedOfferBindsOnlyToItsOwnerAndOneMessage() {
+        var response = controller.offer(new AiExportController.OfferRequest(42, 0, 100));
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        String id = response.getBody().get("id");
+        assertThat(controller.bind(new AiExportController.BindRequest(43, id, 17)).getStatusCode())
+                .isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+        assertThat(controller.bind(new AiExportController.BindRequest(42, id, 17)).getStatusCode())
+                .isEqualTo(HttpStatus.OK);
+        assertThat(controller.bind(new AiExportController.BindRequest(42, id, 17)).getStatusCode())
+                .isEqualTo(HttpStatus.OK);
+        assertThat(controller.bind(new AiExportController.BindRequest(42, id, 18)).getStatusCode())
+                .isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+        assertThat(vault.offerSize(42, id, 17)).isEqualTo(100);
     }
 
     @Test
