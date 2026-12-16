@@ -77,9 +77,28 @@ class BotTranslationCompletenessTest {
         });
     }
 
+    @ParameterizedTest
+    @EnumSource(BotLanguage.class)
+    void dashboardCatalogHasEveryTranslationAndArgument(BotLanguage language) throws Exception {
+        Properties base = read("messages", "");
+        Properties localized = read("messages", language == BotLanguage.EN ? "" : "_" + language.getLocale());
+        assertThat(localized.stringPropertyNames()).isEqualTo(base.stringPropertyNames());
+        for (String key : base.stringPropertyNames()) {
+            String actual = localized.getProperty(key);
+            assertThat(actual).as("%s: %s", language, key).isNotBlank();
+            assertThat(SLOT.matcher(actual).results().map(m -> m.group(1)).sorted().toList())
+                    .as("%s: %s", language, key)
+                    .isEqualTo(SLOT.matcher(base.getProperty(key)).results().map(m -> m.group(1)).sorted().toList());
+        }
+    }
+
     private static Properties read(String suffix) throws Exception {
+        return read("bot_messages", suffix);
+    }
+
+    private static Properties read(String catalog, String suffix) throws Exception {
         Properties properties = new Properties();
-        try (var stream = BotTranslationCompletenessTest.class.getResourceAsStream("/bot_messages" + suffix + ".properties");
+        try (var stream = BotTranslationCompletenessTest.class.getResourceAsStream("/" + catalog + suffix + ".properties");
              var reader = new InputStreamReader(Objects.requireNonNull(stream, suffix), StandardCharsets.UTF_8)) {
             properties.load(reader);
         }
