@@ -76,6 +76,7 @@ public class UserSession {
         setState(State.AWAITING_DATE_CHOICE);
     }
 
+    static final String GENERAL_SUPPORT = "support:general";
     private int feedbackReplyId;
     private String billingAction;
 
@@ -101,7 +102,7 @@ public class UserSession {
 
     // Support reuses the menu message. Only a separate ForceReply prompt may be deleted.
     synchronized boolean leaveSupportPanel() {
-        if (!"billing:support".equals(billingAction)) return false;
+        if (!"billing:support".equals(billingAction) && !GENERAL_SUPPORT.equals(billingAction)) return false;
         feedbackReplyId = 0;
         billingAction = null;
         return true;

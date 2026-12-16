@@ -229,7 +229,6 @@ class ExportBotTest {
     void paidSupportRoutesOnlyPrivateCommandsAndDoesNotConsumeExportRequests() {
         var stars = mock(BotStars.class);
         org.springframework.test.util.ReflectionTestUtils.setField(bot,"stars",stars);
-        when(stars.support(42L,"/paysupport")).thenReturn(true);
         when(stars.support(42L,"/terms")).thenReturn(true);
         bot.consume(createTextMessageUpdate(42,"/terms"));
         bot.consume(createTextMessageUpdate(42,"/paysupport"));
@@ -237,7 +236,7 @@ class ExportBotTest {
         group.getMessage().setChat(Chat.builder().id(-100L).type("supergroup").build());
         bot.consume(group);
         verify(stars).support(42L,"/terms");
-        verify(stars).support(42L,"/paysupport");
+        verify(messengerMock).sendWithKeyboard(eq(42L), eq(i18n.msg(BotLanguage.RU, "bot.feedback.reply")), any());
         bot.consume(createTextMessageUpdate(42,"@test_chat"));
         verify(messengerMock).sendWithKeyboard(eq(42L),contains("Чат: @test_chat"),any());
     }
@@ -917,7 +916,7 @@ class ExportBotTest {
 
         bot.consume(createTextMessageUpdate(123L, "/subscribe @sample_chat 24 09:00"));
         verify(messengerMock).sendWithKeyboardGetId(eq(123L),
-                contains("Сохранять встроенные ссылки в выгрузках по этой подписке?"), any());
+                contains("Сохранять встроенные ссылки?"), any());
         verify(subscriptionServiceMock, never()).create(anyLong(), anyLong(), anyInt(), anyString(), any(), anyBoolean());
 
         bot.consume(createTextMessageUpdate(123L, "@sample_chat"));
@@ -1846,15 +1845,74 @@ class ExportBotTest {
     }
 
     @Test
+    void startSubscriptionsAndBackRestoreTheSameMainMenuWhenSalesArePaused() {
+        var passes = mock(RecapPasses.class);
+        when(passes.recurringEnabled()).thenReturn(true);
+        var handler = org.springframework.test.util.ReflectionTestUtils.getField(bot, "commandHandler");
+        var keyboards = org.springframework.test.util.ReflectionTestUtils.getField(handler, "keyboards");
+        org.springframework.test.util.ReflectionTestUtils.setField(keyboards, "passes", passes);
+        var stars = new BotStars(null, passes, i18n, userUpserterMock, messengerMock, null, mock(RecapSubscriptions.class));
+        var vault = mock(com.tcleaner.ai.AiVault.class);
+        when(vault.enabled()).thenReturn(true);
+        var flow = new BotAiFlow(vault, null, messengerMock, i18n, userUpserterMock);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "stars", stars);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "stars", stars);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "aiFlow", flow);
+        var screen = new java.util.concurrent.atomic.AtomicReference<InlineKeyboardMarkup>();
+        var title = new java.util.concurrent.atomic.AtomicReference<String>();
+        when(messengerMock.sendWithKeyboard(eq(51L), anyString(), any())).thenAnswer(call -> {
+            title.set(call.getArgument(1));
+            screen.set(call.getArgument(2));
+            return 777;
+        });
+        when(messengerMock.editMessage(eq(51L), eq(777), anyString(), any())).thenAnswer(call -> {
+            title.set(call.getArgument(2));
+            screen.set(call.getArgument(3));
+            return 777;
+        });
+        java.util.function.Consumer<String> click = label -> {
+            var button = screen.get().getKeyboard().stream().flatMap(List::stream)
+                    .filter(item -> item.getText().equals(label)).findFirst().orElseThrow();
+            var update = createCallbackUpdate(51L, button.getCallbackData());
+            var card = (Message) update.getCallbackQuery().getMessage();
+            card.setText(title.get());
+            card.setReplyMarkup(screen.get());
+            bot.consume(update);
+        };
+        try {
+            bot.consume(createTextMessageUpdate(51L, "/start"));
+            var home = screen.get();
+            assertThat(title.get()).contains("https://t.me/telegram");
+            click.accept("⭐ Подписки");
+            assertThat(title.get()).isEqualTo("Платные подписки скоро появятся.");
+            click.accept("👤 Поддержка");
+            assertThat(title.get()).contains("Напишите");
+            click.accept("◀️ Назад");
+            assertThat(title.get()).isEqualTo("Платные подписки скоро появятся.");
+            click.accept("◀️ Назад");
+            assertThat(title.get()).isEqualTo(i18n.msg(BotLanguage.RU, "bot.start.help"));
+            assertThat(screen.get()).isEqualTo(home);
+            // Support can replace a profile on this card with the home keyboard after submission.
+            stars.visit(51L, 777, "ai:pass");
+            stars.visit(51L, 777, "billing:support");
+            click.accept("⭐ Подписки");
+            click.accept("◀️ Назад");
+            assertThat(screen.get()).isEqualTo(home);
+        } finally {
+            flow.shutdown();
+        }
+    }
+
+    @Test
     void supportAcceptsPlainInputOrReplyOnceAndBackCancelsInput() {
         var feedback = mock(FeedbackService.class);
         var handler = org.springframework.test.util.ReflectionTestUtils.getField(bot, "commandHandler");
         org.springframework.test.util.ReflectionTestUtils.setField(handler, "feedback", feedback);
-        when(feedback.submitBilling(eq(51L), eq("billing:support"), anyString())).thenReturn(FeedbackService.Result.SENT);
+        when(feedback.submit(eq(51L), anyString())).thenReturn(FeedbackService.Result.SENT);
         when(messengerMock.editMessage(eq(51L), eq(777), anyString(), any())).thenReturn(777);
         bot.consume(createCallbackUpdate(51L, BotKeyboards.FEEDBACK));
         bot.consume(createTextMessageUpdate(51L, "fixture"));
-        verify(feedback).submitBilling(51L, "billing:support", "fixture");
+        verify(feedback).submit(51L, "fixture");
         verify(messengerMock).editMessage(eq(51L), eq(777), eq(i18n.msg(BotLanguage.RU, "bot.feedback.sent")), any());
         bot.consume(createCallbackUpdate(51L, BotKeyboards.FEEDBACK));
         var reply = createTextMessageUpdate(51L, "reply");
@@ -1863,11 +1921,11 @@ class ExportBotTest {
         reply.getMessage().setReplyToMessage(prompt);
         bot.consume(reply);
         bot.consume(reply);
-        verify(feedback).submitBilling(51L, "billing:support", "reply");
+        verify(feedback).submit(51L, "reply");
         bot.consume(createCallbackUpdate(51L, BotKeyboards.FEEDBACK));
         bot.consume(createCallbackUpdate(51L, BotKeyboards.SETTINGS_BACK));
         bot.consume(createTextMessageUpdate(51L, "cancelled"));
-        verify(feedback, never()).submitBilling(anyLong(), anyString(), eq("cancelled"));
+        verify(feedback, never()).submit(anyLong(), eq("cancelled"));
         verify(messengerMock, never()).deleteSensitiveMessage(51L, 777);
         verify(messengerMock, never()).askSensitiveReply(eq(51L), anyString());
     }
@@ -1946,7 +2004,7 @@ class ExportBotTest {
         bot.consume(createCallbackUpdate(52L, "billing:terms"));
         bot.consume(createCallbackUpdate(52L, "billing:support"));
         verify(stars).support(52L, "/terms");
-        verify(stars).support(52L, "/paysupport");
+        verify(messengerMock).sendWithKeyboard(eq(52L), eq(i18n.msg(BotLanguage.RU, "bot.feedback.reply")), any());
         bot.consume(createCallbackUpdate(52L, "billing:back"));
         verify(messengerMock).deleteSensitiveMessage(52L, 777);
     }
@@ -2475,6 +2533,6 @@ class ExportBotTest {
         message.setText("Подписка");
         message.setMessageId(null);
         bot.consume(support);
-        verify(stars).support(52L, "/paysupport");
+        verify(messengerMock).sendWithKeyboard(eq(52L), eq(i18n.msg(BotLanguage.RU, "bot.feedback.reply")), any());
     }
 }
