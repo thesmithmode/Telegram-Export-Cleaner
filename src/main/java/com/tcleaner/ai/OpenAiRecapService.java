@@ -122,9 +122,17 @@ public class OpenAiRecapService {
         if (in <= 0 || out <= 0 || cached < 0 || cached > in) {
             throw new AiProviders.Failure(AiProviders.Error.RESPONSE);
         }
+        requests.increment();
+        inputTokens.increment(in);
+        cachedTokens.increment(cached);
+        outputTokens.increment(out);
+        LOG.info("Service recap usage model={} input_tokens={} cached_tokens={} output_tokens={}",
+                MODEL, in, cached, out);
         String status = response.path("status").asText();
         if ("incomplete".equals(status)
                 && "max_output_tokens".equals(response.at("/incomplete_details/reason").asText())) {
+            LOG.warn("Service recap output limit reached model={} output_tokens={} reasoning_tokens={}",
+                    MODEL, out, usage.at("/output_tokens_details/reasoning_tokens").asInt(-1));
             throw new AiProviders.Failure(AiProviders.Error.OUTPUT_LIMIT);
         }
         if (!"completed".equals(status)) {
@@ -144,19 +152,14 @@ public class OpenAiRecapService {
         if (answer.isEmpty()) {
             throw new AiProviders.Failure(AiProviders.Error.RESPONSE);
         }
-        requests.increment();
-        inputTokens.increment(in);
-        cachedTokens.increment(cached);
-        outputTokens.increment(out);
-        LOG.info("Service recap usage model={} input_tokens={} cached_tokens={} output_tokens={}",
-                MODEL, in, cached, out);
         return new Result(answer.toString(), in, cached, out);
     }
 
     private Map<String, Object> requestBody(String instruction, String export, boolean generation) {
         Map<String, Object> developerText = Map.of(
                 "type", "input_text",
-                "text", DEVELOPER_PROMPT,
+                "text", DEVELOPER_PROMPT + (AiAnalysis.isBrief(instruction)
+                        ? " For the brief summary, write 1–2 short paragraphs, at most 900 characters in total." : ""),
                 "prompt_cache_breakpoint", Map.of("mode", "explicit", "ttl", "30m"));
         Map<String, Object> exportText = Map.of(
                 "type", "input_text",
@@ -172,6 +175,7 @@ public class OpenAiRecapService {
         body.put("model", MODEL);
         body.put("input", input);
         body.put("reasoning", Map.of("effort", "low"));
+        body.put("service_tier", "default");
         if (generation) {
             body.put("max_output_tokens", OUTPUT_TOKEN_LIMIT);
             body.put("prompt_cache_options", Map.of("mode", "explicit", "ttl", "30m"));
