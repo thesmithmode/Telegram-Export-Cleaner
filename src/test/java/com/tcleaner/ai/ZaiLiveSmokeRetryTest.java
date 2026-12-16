@@ -36,9 +36,36 @@ class ZaiLiveSmokeRetryTest {
                 : new AiProviders.Reply(200, "{\"choices\":[{\"message\":{\"content\":\"Verified fixture\"}}]}"
                         .getBytes(StandardCharsets.UTF_8)));
 
-        assertThat(ZaiLiveSmokeTest.retryOverload(recap, pauses::add)).isEqualTo("Verified fixture");
+        assertThat(ZaiLiveSmokeTest.retrySyntheticRecap(recap, pauses::add)).isEqualTo("Verified fixture");
         assertThat(calls.get()).isEqualTo(6);
         assertThat(pauses).containsExactly(10_000L, 10_000L, 10_000L, 10_000L, 10_000L);
+    }
+
+    @Test
+    void retriesOneTimeoutAndRequiresAnActualAnswer() throws InterruptedException {
+        var calls = new AtomicInteger();
+        List<Long> pauses = new ArrayList<>();
+        String result = ZaiLiveSmokeTest.retrySyntheticRecap(() -> {
+            if (calls.getAndIncrement() == 0) throw new AiProviders.Failure(AiProviders.Error.TIMEOUT);
+            return "Verified fixture";
+        }, pauses::add);
+        assertThat(result).isEqualTo("Verified fixture");
+        assertThat(calls.get()).isEqualTo(2);
+        assertThat(pauses).containsExactly(10_000L);
+    }
+
+    @Test
+    void secondTimeoutFailsEvenWithAnInterveningOverload() {
+        var calls = new AtomicInteger();
+        List<Long> pauses = new ArrayList<>();
+        var timeout = new AiProviders.Failure(AiProviders.Error.TIMEOUT);
+        Supplier<String> recap = callWith(() -> {
+            if (calls.getAndIncrement() == 1) return reply(429, "1305");
+            throw timeout;
+        });
+        assertThatThrownBy(() -> ZaiLiveSmokeTest.retrySyntheticRecap(recap, pauses::add)).isSameAs(timeout);
+        assertThat(calls.get()).isEqualTo(3);
+        assertThat(pauses).containsExactly(10_000L, 10_000L);
     }
 
     @Test
@@ -50,7 +77,7 @@ class ZaiLiveSmokeRetryTest {
             return reply(429, "1305");
         });
 
-        assertThatThrownBy(() -> ZaiLiveSmokeTest.retryOverload(recap, pauses::add))
+        assertThatThrownBy(() -> ZaiLiveSmokeTest.retrySyntheticRecap(recap, pauses::add))
                 .isInstanceOf(TestAbortedException.class).hasMessageContaining("1305")
                 .hasCauseInstanceOf(AiProviders.Failure.class);
         assertThat(calls.get()).isEqualTo(6);
@@ -67,7 +94,7 @@ class ZaiLiveSmokeRetryTest {
             return reply(status, code);
         });
 
-        assertThatThrownBy(() -> ZaiLiveSmokeTest.retryOverload(recap, pauses::add))
+        assertThatThrownBy(() -> ZaiLiveSmokeTest.retrySyntheticRecap(recap, pauses::add))
                 .isInstanceOf(AiProviders.Failure.class);
         assertThat(calls.get()).isEqualTo(1);
         assertThat(pauses).isEmpty();
@@ -80,7 +107,7 @@ class ZaiLiveSmokeRetryTest {
             calls.incrementAndGet();
             return reply(429, "1305");
         });
-        assertThatThrownBy(() -> ZaiLiveSmokeTest.retryOverload(recap,
+        assertThatThrownBy(() -> ZaiLiveSmokeTest.retrySyntheticRecap(recap,
                 millis -> { throw new InterruptedException("Cancelled"); }))
                 .isInstanceOf(InterruptedException.class);
         assertThat(calls.get()).isEqualTo(1);
