@@ -60,7 +60,8 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
     assert.equal(byId("stars-rights-body").all("td").some(td => td.textContent.includes("grant")), false);
 
     byId("stars-owner-filter").value = "42";
-    await byId("stars-search-rights").click();
+    byId("stars-owner-filter").listeners.keydown({key: "Enter"});
+    await new Promise(resolve => setImmediate(resolve));
     assert.match(calls.at(-1), /owner=42/);
     assert.match(byId("stars-spent").textContent, /29/);
     assert.match(byId("stars-balance").textContent, /3/);
