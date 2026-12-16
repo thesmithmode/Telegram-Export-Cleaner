@@ -132,8 +132,8 @@ class BotStars {
                         .text(text(owner,"sub_manage")).callbackData("ai:sub:manage").build()));
                 rows.add(helpRow(owner));
                 rows.add(back(owner, backAction(owner, screenId, "ai:pass")));
-                panel(owner, screenId, text(owner,"sub_title"),
-                        InlineKeyboardMarkup.builder().keyboard(rows).build());
+                String heading = passes.recurringSalesOpen() ? text(owner, "sub_title") : text(owner, "sales_soon");
+                panel(owner, screenId, heading, InlineKeyboardMarkup.builder().keyboard(rows).build());
                 return true;
             }
             if (data.equals("ai:sub:manage")) {
