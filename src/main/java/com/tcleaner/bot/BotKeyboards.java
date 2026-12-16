@@ -89,8 +89,7 @@ public class BotKeyboards {
                         button(lang, "bot.button.last_24h", ExportBot.CB_LAST_24H),
                         button(lang, "bot.button.last_3d", ExportBot.CB_LAST_3D)))
                 .keyboardRow(new InlineKeyboardRow(
-                        button(lang, "bot.button.last_7d", ExportBot.CB_LAST_7D),
-                        button(lang, "bot.button.last_30d", ExportBot.CB_LAST_30D)))
+                        button(lang, "bot.button.last_7d", ExportBot.CB_LAST_7D)))
                 .keyboardRow(new InlineKeyboardRow(button(lang, "bot.button.date_range", ExportBot.CB_DATE_RANGE)))
                 .keyboardRow(new InlineKeyboardRow(button(lang, "bot.button.back", CHANGE_TARGET),
                         button(lang, "bot.button.main_menu", ExportBot.CB_BACK_TO_MAIN)))
@@ -158,7 +157,7 @@ public class BotKeyboards {
     InlineKeyboardMarkup premiumKeyboard(BotLanguage lang, UserSession session) {
         return InlineKeyboardMarkup.builder()
                 .keyboardRow(new InlineKeyboardRow(planButton(lang)))
-                .keyboardRow(new InlineKeyboardRow(button(lang, "bot.button.last_30d", session.bind(ExportBot.CB_LAST_30D))))
+                .keyboardRow(new InlineKeyboardRow(button(lang, "bot.button.last_7d", session.bind(ExportBot.CB_LAST_7D))))
                 .keyboardRow(new InlineKeyboardRow(
                         button(lang, "bot.button.back", session.bind(ExportBot.CB_BACK_TO_DATE_CHOICE)),
                         button(lang, "bot.button.main_menu", session.bind(ExportBot.CB_BACK_TO_MAIN))))
