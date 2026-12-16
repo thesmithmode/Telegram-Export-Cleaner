@@ -977,6 +977,11 @@ public class BotAiFlow {
         // The file offer may expire before its later encrypted snapshot.
         // Match the exact original Telegram message before resuming delivery.
         if (AiVault.offerId(owner, messageId).equals(id) && offerPendingDelivery(owner, id, 0)) return;
+        // A confirmed Telegram callback can finish a binding whose HTTP reply
+        // was lost. The private chat and owner were checked before dispatch.
+        if (message.getDocument() != null) {
+            vault.bindOffer(owner, id, messageId);
+        }
         int bytes = vault.offerSize(owner, id, messageId);
         SnapshotDownload pending = snapshotDownloads.get(id);
         if (pending != null) {

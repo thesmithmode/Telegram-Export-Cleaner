@@ -419,6 +419,24 @@ public class AiVault {
         return id;
     }
 
+    /** Reserve an opaque callback before Telegram assigns the document message ID. */
+    public String prepareOffer(long owner, int bytes) {
+        if (owner <= 0 || bytes <= 0 || bytes > MAX_BYTES) throw new Unavailable();
+        String id = UUID.randomUUID().toString();
+        db.update("INSERT INTO ai_export_offers(id, owner, message_id, byte_count, expires_at) VALUES (?, ?, 0, ?, ?)",
+                id, owner, bytes, Instant.now().getEpochSecond() + RETENTION);
+        return id;
+    }
+
+    /** Bind only the confirmed private-chat message. Repeated binding is harmless. */
+    public void bindOffer(long owner, String id, int messageId) {
+        if (owner <= 0 || messageId <= 0) throw new Unavailable();
+        int updated = db.update("UPDATE ai_export_offers SET message_id=? WHERE id=? AND owner=? "
+                        + "AND (message_id=0 OR message_id=?) AND expires_at>?",
+                messageId, id, owner, messageId, Instant.now().getEpochSecond());
+        if (updated != 1) throw new Unavailable();
+    }
+
     public int offerSize(long owner, String id, int messageId) {
         return db.query("SELECT byte_count FROM ai_export_offers WHERE id = ? AND owner = ? "
                         + "AND message_id = ? AND expires_at > ?",
