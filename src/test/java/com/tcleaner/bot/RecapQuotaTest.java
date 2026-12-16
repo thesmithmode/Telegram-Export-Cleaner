@@ -66,7 +66,11 @@ class RecapQuotaTest {
         db.update("UPDATE recap_plans SET enabled=0 WHERE id='free'");
         assertThat(quota.free(1).remaining()).isZero();
         db.update("INSERT INTO recap_free VALUES(1,unixepoch()+500,10,3)");
-        assertThat(quota.free(1).remaining()).isEqualTo(3);
+        assertThat(quota.free(1).remaining()).isZero();
+        assertThat(db.queryForObject("SELECT remaining FROM recap_free WHERE owner=1", Integer.class)).isEqualTo(3);
+        var stale = enqueue(quota.free(1), false);
+        assertThatThrownBy(() -> quota.reserve(stale, 100)).isInstanceOf(RecapPasses.Exhausted.class);
+        quota.release(stale);
         db.update("UPDATE recap_free SET expires=unixepoch()-1");
         assertThat(quota.free(1).remaining()).isZero();
         db.update("UPDATE recap_plans SET enabled=1 WHERE id='free'");
