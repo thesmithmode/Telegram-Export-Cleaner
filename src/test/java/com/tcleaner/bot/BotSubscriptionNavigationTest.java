@@ -83,12 +83,11 @@ class BotSubscriptionNavigationTest {
         click("➕ Создать подписку");
         String old = markup.getKeyboard().getFirst().getFirst().getCallbackData();
         click(i18n.msg(BotLanguage.RU, "bot.button.main_menu"));
-        assertThat(labels()).contains(i18n.msg(BotLanguage.RU, "bot.button.new_export"),
-                i18n.msg(BotLanguage.RU, "bot.subui.open"));
+        assertThat(labels()).contains(i18n.msg(BotLanguage.RU, "bot.subui.open"));
         assertThat(commands.handle(reply("@channel_new", OWNER, REPLY_MESSAGE))).isFalse();
         assertThat(sessions.get(OWNER).panelId()).isEqualTo(MENU_MESSAGE);
         push(old);
-        assertThat(labels()).contains(i18n.msg(BotLanguage.RU, "bot.button.new_export"));
+        assertThat(labels()).doesNotContain(i18n.msg(BotLanguage.RU, "bot.button.new_export"));
         verify(messenger).deleteSensitiveMessage(OWNER, REPLY_MESSAGE);
         verify(chats, never()).upsert(anyString(), anyString(), any(), any(), any());
         verify(subscriptions, never()).createReviewed(anyLong(), anyLong(), anyInt(), anyString(), anyBoolean(), any());
@@ -156,7 +155,7 @@ class BotSubscriptionNavigationTest {
         click("◀️ Назад");
         click("Главное меню");
 
-        assertThat(labels()).containsExactly("Новая выгрузка", "📅 Выгрузки по расписанию", "⚙️ Настройки",
+        assertThat(labels()).containsExactly("📅 Расписание", "⚙️ Настройки",
                 i18n.msg(BotLanguage.RU, "bot.button.feedback"));
         verify(subscriptions, never()).createReviewed(anyLong(), anyLong(), anyInt(), anyString(), anyBoolean(), any());
         verify(subscriptions, never()).delete(anyLong());

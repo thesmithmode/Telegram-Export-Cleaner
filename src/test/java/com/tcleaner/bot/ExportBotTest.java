@@ -1652,7 +1652,7 @@ class ExportBotTest {
         @org.junit.jupiter.params.provider.EnumSource(BotLanguage.class)
         void helpUsesARealPublicChannelWithoutAnInventedTopic(BotLanguage language) {
             String help = i18n.msg(language, "bot.start.help");
-            assertThat(help).contains("TXT", "@telegram", "https://t.me/telegram", "/cancel", "/settings");
+            assertThat(help).contains("TXT", "@telegram", "https://t.me/telegram", "30");
             assertThat(i18n.msg(language, "bot.prompt.target")).contains("@telegram", "https://t.me/telegram");
             assertThat(i18n.msg(language, "bot.error.private_chat_forbidden")).contains("t.me/c/", "@telegram");
             assertThat(i18n.msg(language, "bot.error.invalid_format")).contains("@telegram");

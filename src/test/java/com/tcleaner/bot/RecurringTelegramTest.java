@@ -109,10 +109,8 @@ class RecurringTelegramTest {
         assertThat(bot.support(42, "/paysupport", 99)).isTrue();
         var markup = ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
         verify(messenger, times(3)).editMessage(eq(42L), eq(99), anyString(), markup.capture());
-        for (var keyboard : markup.getAllValues()) {
-            assertThat(keyboard.getKeyboard().getLast().getFirst().getCallbackData())
-                    .isEqualTo(session.bind(ExportBot.CB_BACK_TO_DATE_CHOICE));
-        }
+        assertThat(markup.getAllValues()).extracting(k -> k.getKeyboard().getLast().getFirst().getCallbackData())
+                .containsExactly(session.bind(ExportBot.CB_BACK_TO_DATE_CHOICE), "ai:plans", "billing:terms");
         org.mockito.Mockito.clearInvocations(messenger);
         assertThat(bot.subscription(42, "ai:plan:start", 99)).isTrue();
         verify(messenger).editMessage(eq(42L), eq(99), contains("всей доступной истории"), any());
@@ -152,7 +150,7 @@ class RecurringTelegramTest {
     @Test
     void recurringReceiptAndRenewalSurviveDuplicateTelegramEvents() throws Exception {
         assertThat(bot.subscription(42, "ai:plans")).isTrue();
-        assertThat(renderedButton("Назад").getCallbackData()).isEqualTo("ai:pass");
+        assertThat(renderedButton("Назад").getCallbackData()).isEqualTo(BotKeyboards.SETTINGS_BACK);
         assertThat(bot.subscription(42, renderedButton("start · 100 ⭐ / 30 дней").getCallbackData())).isTrue();
         assertThat(renderedButton("Условия").getCallbackData()).isEqualTo("billing:terms");
         assertThat(renderedButton("Поддержка").getCallbackData()).isEqualTo("billing:support");

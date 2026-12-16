@@ -300,7 +300,7 @@ class BotAiFlowTest {
         var original = "ai:summary:" + java.util.UUID.randomUUID();
         var row = new InlineKeyboardRow(InlineKeyboardButton.builder().text("Recap").callbackData(original).build());
         var card = editPassCard(original, InlineKeyboardMarkup.builder().keyboard(List.of(row)).build());
-        assertThat(cardActions(card)).contains(BotKeyboards.NEW_EXPORT, ExportBot.CB_SETTINGS_OPEN,
+        assertThat(cardActions(card)).doesNotContain(BotKeyboards.NEW_EXPORT).contains(ExportBot.CB_SETTINGS_OPEN,
                 BotKeyboards.SETTINGS_BACK).doesNotContain(original);
         verify(adapter, never()).generateRecap(any(), any(), anyString(), anyString());
     }
@@ -1748,7 +1748,7 @@ class BotAiFlowTest {
         verify(messenger).tryEditMessageWithOutcome(eq(OWNER), eq(61), anyString(), keyboard.capture());
         assertThat(keyboard.getValue().getKeyboard().getFirst().getFirst().getText()).startsWith("🔒");
         callback(OWNER, lastEditedButton(61, smaller + ":24h"), 61);
-        assertThat(lastEditedButton(61, BotKeyboards.NEW_EXPORT)).isEqualTo(BotKeyboards.NEW_EXPORT);
+        assertThat(lastEditedButton(61, BotKeyboards.SETTINGS_BACK)).isEqualTo(BotKeyboards.SETTINGS_BACK);
         verify(producer, never()).enqueueShorter(anyLong(), anyLong(), any());
     }
 
@@ -4669,6 +4669,50 @@ class BotAiFlowTest {
                 org.mockito.ArgumentMatchers.contains("does not allow this account"), any());
         assertThat(vault.credentials(OWNER)).isEmpty();
         verify(adapter, never()).probeRecap(any(), any());
+    }
+
+    @Test
+    void backFollowsTheActualMenuProfileAndKeysPathOnEachMessage() {
+        serviceAccess();
+        var users = mock(com.tcleaner.dashboard.service.ingestion.BotUserUpserter.class);
+        when(users.resolveLanguage(OWNER)).thenReturn(com.tcleaner.core.BotLanguage.RU);
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        when(passes.recurringSalesOpen()).thenReturn(false);
+        var i18n = new BotI18n(new BotI18nConfig().botMessageSource());
+        var stars = new BotStars(null, passes, i18n, users, messenger, null, mock(RecapSubscriptions.class));
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "stars", stars);
+        var menu = new BotKeyboards(i18n);
+        org.springframework.test.util.ReflectionTestUtils.setField(menu, "passes", passes);
+        var buttons = menu.mainMenuKeyboard(com.tcleaner.core.BotLanguage.RU).getKeyboard().stream()
+                .flatMap(List::stream).toList();
+        assertThat(buttons).extracting(InlineKeyboardButton::getText)
+                .containsExactly("⭐ Подписки", "📅 Расписание", "⚙️ Настройки", "👤 Поддержка");
+        callback(OWNER, buttons.getFirst().getCallbackData(), 77);
+        assertThat(latestBack(77)).isEqualTo(BotKeyboards.SETTINGS_BACK);
+        callback(OWNER, "ai:pass", 78);
+        callback(OWNER, lastEditedButton(78, "ai:keys"), 78);
+        callback(OWNER, "ai:keys", 79);
+        assertThat(latestBack(79)).isEqualTo(ExportBot.CB_SETTINGS_OPEN);
+        assertThat(latestBack(78)).isEqualTo("ai:pass");
+        callback(OWNER, latestBack(78), 78);
+        assertThat(latestBack(78)).isEqualTo(ExportBot.CB_SETTINGS_OPEN);
+        when(passes.recurringSalesOpen()).thenReturn(true);
+        callback(OWNER, lastEditedButton(78, "ai:keys"), 78);
+        callback(OWNER, latestBack(78), 78);
+        callback(OWNER, lastEditedButton(78, "ai:plans"), 78);
+        assertThat(latestBack(78)).isEqualTo("ai:pass");
+        stars.support(OWNER, "/terms", 78);
+        assertThat(latestBack(78)).isEqualTo("ai:plans");
+        callback(OWNER, latestBack(78), 78);
+        assertThat(latestBack(78)).isEqualTo("ai:pass");
+    }
+
+    private String latestBack(int card) {
+        return org.mockito.Mockito.mockingDetails(messenger).getInvocations().stream()
+                .filter(call -> List.of("editMessage", "tryEditMessageWithOutcome").contains(call.getMethod().getName()))
+                .filter(call -> call.getArgument(1, Integer.class) == card)
+                .map(call -> call.getArgument(3, InlineKeyboardMarkup.class))
+                .reduce((a,b) -> b).orElseThrow().getKeyboard().getLast().getFirst().getCallbackData();
     }
 
     @Test
