@@ -562,4 +562,18 @@ class AiVaultTest {
         assertThat(vault.rename(42, key.credential().revision(), " Personal ")).isTrue();
         assertThat(vault.connections(42).getFirst().label()).isEqualTo("Personal");
     }
+
+    @Test
+    void fullConnectionListStillAllowsRotationOfAnExistingKey() {
+        var model = new AiProviders.Model("fixture", 1024, null, null);
+        for (byte i = 1; i <= 19; i++) {
+            assertThat(vault.saveConnection(42, "openai", null, new byte[]{i}, model)).isTrue();
+        }
+        assertThat(vault.saveConnection(42, "openai", null, new byte[]{20}, model)).isFalse();
+        var key = vault.connections(42).getFirst();
+        assertThat(vault.saveConnection(42, "openai", key.credential().revision(), new byte[]{20}, model)).isTrue();
+        assertThat(vault.saveConnection(42, "openai", key.credential().revision(), new byte[]{21}, model)).isFalse();
+        assertThat(vault.connections(42)).hasSize(19);
+        assertThat(vault.openKey(42, vault.namedProfile(42, key.id()).orElseThrow().credential())).containsExactly(20);
+    }
 }

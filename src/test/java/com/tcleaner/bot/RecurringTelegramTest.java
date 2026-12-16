@@ -1139,4 +1139,19 @@ class RecurringTelegramTest {
         assertThat(passes.active(42)).isEmpty();
         assertThat(db.queryForObject("SELECT refunded FROM recap_orders WHERE charge='initial'", Integer.class)).isOne();
     }
+
+    @Test
+    void legacyPassKeepsItsOwnBalanceWhileAnIndependentGiftOpensHistory() {
+        db.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires)
+                VALUES ('old',42,99,5,1024,unixepoch(),3,'legacy-payment',unixepoch()+500)
+                """);
+        db.update("INSERT INTO recap_grants VALUES('gift',42,unixepoch()+1000,7,7,'plus',0,1)");
+        assertThat(passes.active(42).orElseThrow().remaining()).isEqualTo(3);
+        assertThat(new ExportAccess(db).historyLocked(42)).isFalse();
+        db.update("UPDATE recap_orders SET expires=unixepoch() WHERE id='old'");
+        var gift = passes.active(42).orElseThrow();
+        assertThat(gift.id()).isEqualTo("grant:gift");
+        assertThat(gift.remaining()).isEqualTo(7);
+    }
 }
