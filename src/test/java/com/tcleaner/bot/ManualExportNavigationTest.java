@@ -206,9 +206,9 @@ class ManualExportNavigationTest {
         session.setState(UserSession.State.AWAITING_TO_DATE);
         press(ExportBot.CB_TO_TODAY + ":expired");
         assertThat(text).isEqualTo(i18n.msg(language, "bot.start.help"));
-        click("bot.button.new_export");
-        assertThat(session.getState()).isEqualTo(UserSession.State.AWAITING_TARGET);
-        assertThat(text).isEqualTo(i18n.msg(language, "bot.prompt.target"));
+        enter("@channel_a");
+        assertThat(session.getState()).isEqualTo(UserSession.State.AWAITING_DATE_CHOICE);
+        assertThat(text).contains("@channel_a");
         verify(producer, never()).enqueue(anyLong(), anyLong(), any(), any(), any(), any(), anyString());
     }
 
@@ -237,9 +237,9 @@ class ManualExportNavigationTest {
     void everyLocaleOffersAnExportEntryAndAnExitFromEveryDateStep(BotLanguage lang) {
         language = lang;
         enter("/start");
-        click("bot.button.new_export");
-        assertThat(text).contains("https://t.me/");
-        click("bot.button.main_menu");
+        assertThat(screen.getKeyboard().stream().flatMap(List::stream))
+                .noneMatch(button -> BotKeyboards.NEW_EXPORT.equals(button.getCallbackData()));
+        assertThat(text).hasSizeLessThan(230);
         assertThat(text).isEqualTo(i18n.msg(lang, "bot.start.help"));
         enter("https://t.me/channel_a/371");
         click("bot.button.date_range");
@@ -310,7 +310,6 @@ class ManualExportNavigationTest {
         press(ExportBot.CB_EXPORT_ALL + ":expired");
         assertThat(screen).isNotNull();
         verify(messenger, never()).editMessage(eq(OWNER), eq(7), anyString(), any());
-        click("bot.button.new_export");
         enter("@channel_a");
         click("bot.button.main_menu");
         assertThat(text).isEqualTo(i18n.msg(language, "bot.start.help"));
@@ -492,7 +491,6 @@ class ManualExportNavigationTest {
         enter("31.04.2025");
         assertThat(text).contains("01.03.2025", i18n.msg(language, "bot.error.invalid_date_format"));
         click("bot.button.main_menu");
-        click("bot.button.new_export");
         assertThat(text).contains("https://t.me/");
     }
 
@@ -521,7 +519,8 @@ class ManualExportNavigationTest {
         verify(users).setLanguage(OWNER, lang.getCode());
         assertThat(text).contains("TXT", "@telegram", "https://t.me/telegram")
                 .doesNotContain("/123", "rlod_tg");
-        click("bot.button.new_export");
-        assertThat(text).isEqualTo(i18n.msg(lang, "bot.prompt.target"));
+        when(users.getLanguage(OWNER)).thenReturn(Optional.of(lang.getCode()));
+        enter("@channel_a");
+        assertThat(text).contains("@channel_a");
     }
 }
