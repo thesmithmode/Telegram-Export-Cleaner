@@ -2547,4 +2547,22 @@ class ExportBotTest {
         bot.consume(support);
         verify(messengerMock).sendWithKeyboard(eq(52L), eq(i18n.msg(BotLanguage.RU, "bot.feedback.reply")), any());
     }
+
+    @Test
+    void supportAliasesPreserveNavigationAndMissingPanelCopiesNavigation() {
+        var stars = mock(BotStars.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "stars", stars);
+        when(stars.backAction(52L, 777, BotKeyboards.SETTINGS_BACK)).thenReturn("billing:terms");
+        when(messengerMock.editMessage(eq(52L), eq(777), anyString(), any())).thenReturn(777);
+        var help = createCallbackUpdate(52L, "billing:help");
+        ((Message) help.getCallbackQuery().getMessage()).setText("Условия");
+        bot.consume(help);
+        verify(stars).visit(52L, 777, "billing:support");
+        verify(messengerMock).editMessage(eq(52L), eq(777), eq(i18n.msg(BotLanguage.RU, "bot.feedback.reply")), any());
+        var refund = createCallbackUpdate(52L, "billing:refund");
+        ((Message) refund.getCallbackQuery().getMessage()).setMessageId(null);
+        when(messengerMock.sendWithKeyboard(eq(52L), anyString(), any())).thenReturn(888);
+        bot.consume(refund);
+        verify(stars).copyNavigation(52L, 0, 888);
+    }
 }

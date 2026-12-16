@@ -4710,6 +4710,52 @@ class BotAiFlowTest {
         assertThat(latestBack(78)).isEqualTo("ai:pass");
     }
 
+    @Test
+    void expiredPreparedOfferCannotBindOrDownloadFromAnotherMessage() {
+        String id = vault.prepareOffer(OWNER, bytes(EXPORT).length);
+        jdbc.update("UPDATE ai_export_offers SET expires_at=0 WHERE id=?", id);
+        callbackForDocument(OWNER, "ai:offer:" + id, "expired-file");
+        assertThat(jdbc.queryForObject("SELECT message_id FROM ai_export_offers WHERE id=?", Integer.class, id))
+                .isZero();
+        verify(messenger, never()).readExportDocument(anyString(), anyInt());
+        verify(messenger).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("AI analysis or this export is unavailable"), isNull());
+    }
+
+    @Test
+    void boundOfferRejectsAnotherDocumentAndMissingDocumentCannotBind() {
+        String id = vault.prepareOffer(OWNER, bytes(EXPORT).length);
+        callback(OWNER, "ai:offer:" + id);
+        assertThat(jdbc.queryForObject("SELECT message_id FROM ai_export_offers WHERE id=?", Integer.class, id))
+                .isZero();
+        vault.bindOffer(OWNER, id, 11);
+        callbackForDocument(OWNER, "ai:offer:" + id, "wrong-file");
+        assertThat(vault.matchesDocument(OWNER, id, 11)).isTrue();
+        assertThat(vault.matchesDocument(OWNER, id, 10)).isFalse();
+        verify(messenger, never()).readExportDocument(anyString(), anyInt());
+    }
+
+    @Test
+    void supportMenuResetsOnlyTheTextCardNavigationBeforeOpeningPlans() {
+        var stars = mock(BotStars.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "stars", stars);
+        var msg = message(OWNER, "Support");
+        when(msg.getMessageId()).thenReturn(77);
+        var keyboard = InlineKeyboardMarkup.builder().keyboard(List.of(new InlineKeyboardRow(
+                InlineKeyboardButton.builder().text("Support").callbackData(BotKeyboards.FEEDBACK).build()))).build();
+        when(msg.getReplyMarkup()).thenReturn(keyboard);
+        callback(msg, "ai:plans");
+        verify(stars).resetNavigation(OWNER, 77);
+        verify(stars).subscription(OWNER, "ai:plans", 77);
+
+        var document = message(OWNER, null);
+        when(document.getMessageId()).thenReturn(78);
+        when(document.getReplyMarkup()).thenReturn(keyboard);
+        callback(document, "ai:plans");
+        verify(stars, never()).resetNavigation(OWNER, 78);
+        verify(stars).subscription(OWNER, "ai:plans");
+    }
+
     private String latestBack(int card) {
         return org.mockito.Mockito.mockingDetails(messenger).getInvocations().stream()
                 .filter(call -> List.of("editMessage", "tryEditMessageWithOutcome").contains(call.getMethod().getName()))
