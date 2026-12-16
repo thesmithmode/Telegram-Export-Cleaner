@@ -1079,10 +1079,22 @@ public class BotAiFlow {
 
     private boolean included(long owner, Flow flow) {
         return managed() && flow.access != null && RecapPasses.FREE.equals(flow.access.id())
-                && (flow.newQuestion || flow.question) && quota.bonus(owner, flow.exportId);
+                && (flow.newQuestion || flow.question) && quota.freeEnabled() && quota.bonus(owner, flow.exportId);
+    }
+
+    private String freeLimit(long owner, RecapPasses.Pass pass, boolean salesOpen) {
+        if (!quota.freeEnabled() || pass.expires() == 0) {
+            return label(owner, "free_paused") + (salesOpen ? "" : "\n" + label(owner, "sales_soon"));
+        }
+        String reset = java.time.format.DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm 'MSK'")
+                .withZone(java.time.ZoneId.of("Europe/Moscow")).format(Instant.ofEpochSecond(pass.expires()));
+        return label(owner, salesOpen ? "free_exhausted" : "free_exhausted_soon", reset);
     }
 
     private String profile(long owner, RecapPasses.Pass pass) {
+        if (RecapPasses.FREE.equals(pass.id()) && pass.remaining() == 0) {
+            return freeLimit(owner, pass, passes.recurringSalesOpen()) + "\n" + label(owner, "service_terms");
+        }
         if (pass.buckets().size() > 1) {
             var format = java.time.format.DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm 'MSK'")
                     .withZone(java.time.ZoneId.of("Europe/Moscow"));
@@ -1171,7 +1183,8 @@ public class BotAiFlow {
         if (managed()) {
             var pass = access(owner).orElseThrow();
             text = profile(owner, pass);
-            rows.add(row(label(owner, passes.recurringSalesOpen() ? "tariffs" : "profile"), "ai:plans"));
+            if (passes.recurringSalesOpen()) rows.add(row(label(owner, "tariffs"), "ai:plans"));
+            else if (!RecapPasses.FREE.equals(pass.id())) rows.add(row(label(owner, "sub_manage"), "ai:sub:manage"));
             rows.add(row(label(owner, "other_connection"), "ai:keys"));
         } else if (active.isPresent()) {
             var pass = active.get();
@@ -1223,7 +1236,7 @@ public class BotAiFlow {
             boolean free = managed() && RecapPasses.FREE.equals(pass.id());
             boolean salesOpen = managed() && passes.recurringSalesOpen();
             if (salesOpen) rows.add(row(label(owner, "tariffs"), "ai:plans"));
-            else if (!managed() && passes.salesOpen()) rows.add(row(label(owner, "pass_title"), "ai:pass"));
+            else if (!managed() && pass.expires() == 0) rows.add(row(label(owner, "pass_title"), "ai:pass"));
             else if (managed()) rows.add(row(label(owner, "profile"), "ai:pass"));
             rows.add(row(label(owner, "pass_personal"), action(flow, "pickrecap", "")));
             rows.add(row(label(owner, "return_export"), "ai:export:" + flow.exportId));
@@ -1231,13 +1244,7 @@ public class BotAiFlow {
             rows.add(row(i18n.msg(language(owner), "bot.button.main_menu"), BotKeyboards.SETTINGS_BACK));
             String limit = label(owner, !managed() && pass.expires() == 0 ? "pass_tomorrow" : "pass_limit");
             if (free && pass.remaining() <= 0) {
-                String reset = pass.expires() > 0
-                        ? java.time.format.DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm 'MSK'")
-                            .withZone(java.time.ZoneId.of("Europe/Moscow")).format(Instant.ofEpochSecond(pass.expires()))
-                        : label(owner, "first_use");
-                limit = !quota.freeEnabled() ? label(owner, "free_paused")
-                        : label(owner, salesOpen ? "free_exhausted" : "free_exhausted_soon", reset);
-                if (!quota.freeEnabled() && !salesOpen) limit += "\n" + label(owner, "sales_soon");
+                limit = freeLimit(owner, pass, salesOpen);
             }
             screen(owner, flow.screenId, size > pass.maxBytes() ? label(owner, "pass_large", pass.maxBytes()/1024)
                     : limit, rows);
