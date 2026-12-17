@@ -154,6 +154,7 @@ public class BotAiFlow {
         final AtomicReference<RecapStage> stage = new AtomicReference<>(RecapStage.QUEUED);
         final AtomicBoolean updatePending = new AtomicBoolean();
         final Object statusLock = new Object();
+        boolean sendingLastPart;
         volatile int statusMessageId;
         volatile String lastStatus;
         volatile ResultCard result;
@@ -1448,7 +1449,7 @@ public class BotAiFlow {
     private boolean offerPendingDelivery(long owner, String exportId, int screenId) {
         var pending = vault.pendingDelivery(owner, exportId);
         if (pending.isEmpty()) return false;
-        if (jobs.containsKey(owner)) {
+        if (jobs.containsKey(owner) || vault.hasReceipt(owner, pending.get())) {
             say(owner, "busy");
             return true;
         }
@@ -2527,10 +2528,19 @@ public class BotAiFlow {
             }
             from = end;
             flow.unsent = from == answer.length() ? null : answer.substring(from);
-            boolean settled = deliveryId == null || (flow.unsent == null && quota != null
-                    && "managed".equals(flow.credential.provider())
-                    ? quota.delivered(owner, flow.exportId, deliveryId)
-                    : vault.advanceDelivery(owner, deliveryId, flow.unsent));
+            boolean settled = true;
+            if (deliveryId != null) {
+                var receipt = new AiVault.Receipt(owner, deliveryId, answer.length() - from,
+                        messageId, published.obsoleteStatusId());
+                vault.saveReceipt(receipt);
+                try {
+                    settled = acknowledge(receipt, flow.exportId, flow.credential.provider(), flow.unsent);
+                } catch (org.springframework.dao.DataAccessException unavailable) {
+                    LOG.warn("Recap acknowledgement deferred");
+                    return;
+                }
+                vault.clearReceipt(receipt);
+            }
             if (!settled) {
                 // Stop for a superseding answer. Expiry alone must not truncate
                 // an in-flight send or cause an expired snapshot to be renewed.
@@ -2560,11 +2570,56 @@ public class BotAiFlow {
         }
     }
 
+    private boolean acknowledge(AiVault.Receipt receipt, String export, String provider, String remaining) {
+        if (remaining == null && quota != null && "managed".equals(provider)) {
+            return quota.delivered(receipt.owner(), export, receipt.id());
+        }
+        return vault.advanceDelivery(receipt.owner(), receipt.id(), remaining);
+    }
+
+    // Only lengths and Telegram identifiers are journalled. Text stays in the encrypted checkpoint.
+    @Scheduled(fixedDelay = 15000)
+    void retryReceipts() {
+        if (!vault.enabled()) return;
+        for (var receipt : vault.receipts()) {
+            long owner = receipt.owner();
+            OwnerLock lock = lockOwner(owner);
+            try {
+                if (jobs.containsKey(owner) || !vault.hasReceipt(owner, receipt.id())) continue;
+                var recovery = vault.recovery(owner, receipt.id());
+                if (recovery.isPresent()) {
+                    String export = recovery.get().exportId();
+                    var text = vault.checkpointText(owner, receipt.id());
+                    if (text.isPresent() && text.get().length() > receipt.remaining()) {
+                        String tail = receipt.remaining() == 0 ? null
+                                : text.get().substring(text.get().length() - receipt.remaining());
+                        acknowledge(receipt, export, recovery.get().provider(), tail);
+                    }
+                    if (receipt.remaining() == 0) moveAnswerKeyboard(owner, export, receipt.messageId());
+                }
+                vault.clearReceipt(receipt);
+                retireStatusCard(owner, receipt.obsolete());
+            } catch (org.springframework.dao.DataAccessException | AiVault.Unavailable unavailable) {
+                LOG.warn("Recap acknowledgement still pending");
+            } finally {
+                unlockOwner(owner, lock);
+            }
+        }
+        for (var old : vault.pendingKeyboards()) {
+            if (messenger.removeInlineKeyboard(old.owner(), old.messageId())) {
+                vault.keyboardRemoved(old.owner(), old.messageId());
+            }
+        }
+    }
+
     private record PublishedPart(int messageId, int obsoleteStatusId) { }
 
     private PublishedPart publishAnswerPart(long owner, Job job, String text, InlineKeyboardMarkup keyboard) {
         synchronized (job.statusLock) {
-            checkActive(job);
+            synchronized (job) {
+                checkActive(job);
+                job.sendingLastPart = keyboard != null;
+            }
             int statusId = job.statusMessageId;
             if (statusId > 0 && messenger.tryEditSensitiveText(owner, statusId, text,
                     keyboard == null ? markup(List.of()) : keyboard)) {
@@ -2613,7 +2668,7 @@ public class BotAiFlow {
             int previous = vault.answerMessage(owner, exportId);
             vault.rememberAnswerMessage(owner, exportId, messageId);
             if (previous > 0 && previous != messageId) {
-                messenger.removeInlineKeyboard(owner, previous);
+                if (!messenger.removeInlineKeyboard(owner, previous)) vault.retryKeyboard(owner, previous);
             }
         } catch (org.springframework.dao.DataAccessException unavailable) {
             LOG.warn("Could not update the recap answer message reference");
@@ -2637,7 +2692,7 @@ public class BotAiFlow {
         }
         CancelNotice notice;
         synchronized (job) {
-            if (job.stage.get().terminal || jobs.get(owner) != job) {
+            if (job.sendingLastPart || job.stage.get().terminal || jobs.get(owner) != job) {
                 return null;
             }
             // Keep the slot until the sender checkpoints the acknowledged suffix.

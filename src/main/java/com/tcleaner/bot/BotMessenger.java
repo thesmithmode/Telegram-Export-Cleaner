@@ -486,14 +486,18 @@ public class BotMessenger {
         return locks;
     }
 
-    public void removeInlineKeyboard(long chatId, int messageId) {
+    public boolean removeInlineKeyboard(long chatId, int messageId) {
         EditMessageReplyMarkup method = EditMessageReplyMarkup.builder()
                 .chatId(String.valueOf(chatId))
                 .messageId(messageId)
                 .replyMarkup(InlineKeyboardMarkup.builder().keyboard(List.of()).build())
                 .build();
-        executeQuietly(method,
-                "Не удалось убрать клавиатуру у сообщения " + messageId + " в чате " + chatId, false);
+        try {
+            return executeWithRateLimitRetry(method) != null;
+        } catch (TelegramApiException failure) {
+            // A deleted or already edited message needs no more cleanup attempts.
+            return isPermanentEditRejection(failure);
+        }
     }
 
     public void answerCallback(String callbackQueryId) {

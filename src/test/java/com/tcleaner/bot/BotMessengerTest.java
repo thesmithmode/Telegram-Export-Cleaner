@@ -57,6 +57,19 @@ class BotMessengerTest {
     }
 
     @Test
+    void keyboardCleanupRetriesTransientFailuresAndStopsOnPermanentRejection() throws TelegramApiException {
+        setupMessenger();
+        var unchanged = telegramRequestException(400, "message is not modified");
+        when(mockTelegramClient.execute(any(org.telegram.telegrambots.meta.api.methods.updatingmessages.EditMessageReplyMarkup.class)))
+                .thenThrow(new TelegramApiException("temporary"))
+                .thenThrow(unchanged)
+                .thenReturn(new Message());
+        org.junit.jupiter.api.Assertions.assertFalse(botMessenger.removeInlineKeyboard(42, 4));
+        assertTrue(botMessenger.removeInlineKeyboard(42, 4));
+        assertTrue(botMessenger.removeInlineKeyboard(42, 5));
+    }
+
+    @Test
     void outgoingMessagesAndEditsShareTheRedisChatSlot() throws TelegramApiException {
         var redis = mock(org.springframework.data.redis.core.StringRedisTemplate.class);
         var keys = List.of("{tec-bot-api}:global", "{tec-bot-api}:chat:42");
