@@ -126,3 +126,28 @@ CREATE TABLE ai_schedules (
     owner INTEGER NOT NULL, instruction BLOB, key_id TEXT, revision TEXT NOT NULL,
     enabled_at INTEGER NOT NULL, last_task TEXT
 );
+
+--changeset app:recap-answer-message
+ALTER TABLE ai_exports ADD COLUMN answer_message_id INTEGER NOT NULL DEFAULT 0;
+--rollback ALTER TABLE ai_exports DROP COLUMN answer_message_id;
+
+--changeset app:recap-confirmation
+ALTER TABLE ai_recap_recovery ADD COLUMN delivered INTEGER NOT NULL DEFAULT 0;
+UPDATE ai_recap_recovery SET delivered=1 WHERE unsent IS NULL AND retryable=0
+    AND export_id IN (SELECT id FROM ai_exports WHERE answer_message_id>0);
+DROP INDEX ai_recap_recovery_export;
+CREATE UNIQUE INDEX ai_recap_recovery_export ON ai_recap_recovery(owner, export_id, delivered);
+CREATE TABLE ai_delivery_receipts (
+    id TEXT PRIMARY KEY, owner INTEGER NOT NULL, remaining INTEGER NOT NULL,
+    message_id INTEGER NOT NULL, obsolete INTEGER NOT NULL
+);
+CREATE TABLE ai_keyboard_cleanup (
+    owner INTEGER NOT NULL, message_id INTEGER NOT NULL, expires INTEGER NOT NULL,
+    PRIMARY KEY(owner, message_id)
+);
+--rollback DROP TABLE ai_keyboard_cleanup;
+--rollback DROP TABLE ai_delivery_receipts;
+--rollback DELETE FROM ai_recap_recovery WHERE delivered=1 AND export_id IN (SELECT export_id FROM ai_recap_recovery WHERE delivered=0);
+--rollback DROP INDEX ai_recap_recovery_export;
+--rollback ALTER TABLE ai_recap_recovery DROP COLUMN delivered;
+--rollback CREATE UNIQUE INDEX ai_recap_recovery_export ON ai_recap_recovery(owner, export_id);

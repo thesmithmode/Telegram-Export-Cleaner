@@ -57,6 +57,19 @@ class BotMessengerTest {
     }
 
     @Test
+    void keyboardCleanupRetriesTransientFailuresAndStopsOnPermanentRejection() throws TelegramApiException {
+        setupMessenger();
+        var unchanged = telegramRequestException(400, "message is not modified");
+        when(mockTelegramClient.execute(any(org.telegram.telegrambots.meta.api.methods.updatingmessages.EditMessageReplyMarkup.class)))
+                .thenThrow(new TelegramApiException("temporary"))
+                .thenThrow(unchanged)
+                .thenReturn(new Message());
+        org.junit.jupiter.api.Assertions.assertFalse(botMessenger.removeInlineKeyboard(42, 4));
+        assertTrue(botMessenger.removeInlineKeyboard(42, 4));
+        assertTrue(botMessenger.removeInlineKeyboard(42, 5));
+    }
+
+    @Test
     void outgoingMessagesAndEditsShareTheRedisChatSlot() throws TelegramApiException {
         var redis = mock(org.springframework.data.redis.core.StringRedisTemplate.class);
         var keys = List.of("{tec-bot-api}:global", "{tec-bot-api}:chat:42");
@@ -79,6 +92,30 @@ class BotMessengerTest {
         outbound.awaitBotApiSlot("42");
         verify(redis, times(4)).execute(any(org.springframework.data.redis.core.script.RedisScript.class),
                 org.mockito.ArgumentMatchers.eq(keys));
+    }
+
+    @Test
+    void privateAnswerEditKeepsPlainTextAndTreatsAnAlreadyAppliedEditAsSuccess() throws TelegramApiException {
+        setupMessenger();
+        var controls = InlineKeyboardMarkup.builder().keyboard(List.of()).build();
+        var applied = new Message();
+        when(mockTelegramClient.execute(any(EditMessageText.class)))
+                .thenReturn(applied)
+                .thenThrow(telegramRequestException(400, "Bad Request: message is not modified"))
+                .thenThrow(new TelegramApiException("connection lost"))
+                .thenThrow(new TelegramApiException());
+
+        assertTrue(botMessenger.tryEditSensitiveText(42, 31, "answer <a>", controls));
+        assertTrue(botMessenger.tryEditSensitiveText(42, 31, "answer <a>", controls));
+        org.junit.jupiter.api.Assertions.assertFalse(botMessenger.tryEditSensitiveText(42, 31, "answer <a>", controls));
+        org.junit.jupiter.api.Assertions.assertFalse(botMessenger.tryEditSensitiveText(42, 31, "answer <a>", controls));
+        var edit = ArgumentCaptor.forClass(EditMessageText.class);
+        verify(mockTelegramClient, times(4)).execute(edit.capture());
+        for (var sent : edit.getAllValues()) {
+            assertEquals(31, sent.getMessageId());
+            assertEquals("answer <a>", sent.getText());
+            assertEquals(controls, sent.getReplyMarkup());
+        }
     }
 
     @Test
