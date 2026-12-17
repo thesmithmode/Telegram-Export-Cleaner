@@ -634,7 +634,11 @@ public class AiVault {
     /** A late acknowledgement must never overwrite a newer recovery for the same export. */
     public boolean advanceDelivery(long owner, String id, String remaining) {
         if (remaining == null) {
-            return db.update("DELETE FROM ai_recap_recovery WHERE owner = ? AND id = ? AND unsent IS NOT NULL",
+            // Keep the continuation button valid while clearing the delivered text.
+            return db.update("""
+                    UPDATE ai_recap_recovery SET unsent = NULL, retryable = 0
+                    WHERE owner = ? AND id = ? AND unsent IS NOT NULL
+                    """,
                     owner, id) == 1;
         }
         byte[] plain = remaining.getBytes(StandardCharsets.UTF_8);

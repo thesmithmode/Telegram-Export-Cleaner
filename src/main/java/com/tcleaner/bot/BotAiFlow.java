@@ -87,6 +87,7 @@ public class BotAiFlow {
         boolean acceptsInstruction;
         List<AiVault.Profile> choices;
         int screenId;
+        int previousAnswerId;
         int replyPromptId;
         String expectedRevision;
         int probeRevision;
@@ -153,6 +154,7 @@ public class BotAiFlow {
         volatile ScheduledFuture<?> timeout;
         final AtomicReference<RecapStage> stage = new AtomicReference<>(RecapStage.QUEUED);
         final AtomicBoolean updatePending = new AtomicBoolean();
+        final Object statusLock = new Object();
         volatile int statusMessageId;
         volatile String lastStatus;
         volatile ResultCard result;
@@ -302,6 +304,12 @@ public class BotAiFlow {
             String action = args[1];
             // Never edit the export document that owns a recap button, or a ForceReply prompt.
             int screenId = message.hasText() && message.getMessageId() != null ? message.getMessageId() : 0;
+            boolean answerCard = message.getReplyMarkup() != null && message.getReplyMarkup().getKeyboard() != null
+                    && message.getReplyMarkup().getKeyboard().stream().flatMap(List::stream)
+                    .anyMatch(b -> String.valueOf(b.getCallbackData()).startsWith("ai:another:"));
+            if (answerCard && ("export".equals(action) || "pass".equals(action) || "plans".equals(action))) {
+                screenId = 0;
+            }
             // A successful support request restores the main menu on the same Telegram message.
             var keyboard = message.getReplyMarkup();
             if (stars != null && screenId > 0 && keyboard != null && keyboard.getKeyboard() != null
@@ -330,10 +338,13 @@ public class BotAiFlow {
                     else stars.subscription(owner, data);
                 }
                 case "dequeue" -> {
-                    if (quota.cancel(owner, validatedId(args[2]))) say(owner, "cancelled");
-                    else say(owner, "expired");
+                    if (quota.cancel(owner, validatedId(args[2]))) {
+                        screen(owner, screenId, label(owner, "cancelled"), List.of());
+                    } else {
+                        say(owner, "expired");
+                    }
                 }
-                case "pass" -> showPass(owner, screenId, message.getReplyMarkup());
+                case "pass" -> showPass(owner, screenId, answerCard ? null : message.getReplyMarkup());
                 case "buy" -> {
                     if (passes.salesOpen() && args[2].equals(RecapPasses.offerToken(owner, passes)) && passes.active(owner).isEmpty()) {
                         stars.invoice(owner);
@@ -569,7 +580,10 @@ public class BotAiFlow {
                 flow.screenId = 0;
                 finishSearch(owner, flow, text);
             } else if (text != null && !text.isBlank() && text.length() <= 2_000) {
-                flow.screenId = 0;
+                if (flow.replyPromptId > 0) {
+                    messenger.deleteSensitiveMessage(owner, flow.replyPromptId);
+                    flow.replyPromptId = 0;
+                }
                 flow.question = true;
                 startRecap(owner, flow, text, admission);
             } else {
@@ -1094,9 +1108,8 @@ public class BotAiFlow {
         var pass = access(owner).orElseThrow(AiVault.Unavailable::new);
         if (pass.remaining() <= 0 || size > pass.maxBytes()) throw new AiVault.Unavailable();
         int ceiling = RecapPasses.FREE.equals(pass.id()) || quota.legacy(pass) ? 1 : Math.min(12, pass.remaining());
-        String queued = quota.enqueue(owner, pass, id, flow.instruction,
+        quota.enqueue(owner, pass, id, flow.instruction,
                 new AiProviders.Model("managed", pass.maxBytes(), null, null), false, false, ceiling, 0);
-        screen(owner, 0, label(owner, "waiting"), List.of(row(label(owner, "cancel_action"), "ai:dequeue:" + queued)));
     }
 
     private void requestSnapshot(long owner, String id, Message message) {
@@ -1265,8 +1278,19 @@ public class BotAiFlow {
                 flow.model, flow.question, flow.bonus, flow.ceiling, flow.screenId));
         if (id == null) return;
         clear(owner);
-        screen(owner, flow.screenId, label(owner, "waiting"),
-                List.of(row(label(owner, "cancel_action"), "ai:dequeue:" + id)));
+        retirePreviousAnswer(owner, flow);
+        String waiting = label(owner, "waiting");
+        var keyboard = markup(List.of(row(label(owner, "cancel_action"), "ai:dequeue:" + id)));
+        if (flow.screenId <= 0 || messenger.tryEditMessageWithOutcome(owner, flow.screenId, waiting, keyboard)
+                != BotMessenger.EditOutcome.UPDATED) {
+            int replacement = messenger.sendAiStatusGetId(owner, waiting, keyboard);
+            if (replacement > 0) {
+                if (flow.screenId > 0) messenger.removeInlineKeyboard(owner, flow.screenId);
+                if (!quota.bindScreen(owner, id, replacement) && !messenger.deleteSensitiveMessage(owner, replacement)) {
+                    messenger.removeInlineKeyboard(owner, replacement);
+                }
+            }
+        }
     }
 
     // One Java bot per SQLite file. Limit admission to the available worker slots.
@@ -1288,14 +1312,16 @@ public class BotAiFlow {
                 if (jobs.containsKey(owner) || !quota.exists(entry)) continue;
                 if ("running".equals(entry.stage())) {
                     quota.release(entry);
-                    send(owner, label(owner, "analysis_timeout"),
+                    screen(owner, entry.screen(), label(owner, "analysis_timeout"),
                             List.of(row(label(owner, "return_export"), "ai:export:" + entry.export())));
                     continue;
                 }
                 var saved = vault.recovery(owner, entry.id());
                 var pass = access(owner).filter(p -> p.id().equals(entry.order()));
                 if (saved.isEmpty() || pass.isEmpty()) {
-                    if (quota.cancel(owner, entry.id())) say(owner, "expired");
+                    if (quota.cancel(owner, entry.id())) {
+                        screen(owner, entry.screen(), label(owner, "expired"), List.of());
+                    }
                     continue;
                 }
                 if (pacing != null && !pacing.admit(now.get().toEpochMilli())) return;
@@ -1871,7 +1897,8 @@ public class BotAiFlow {
 
     private void recover(long owner, String rawId, String action, BotWorkAdmission admission, int screenId, Message message) {
         Job active = jobs.get(owner);
-        if (active != null && rawId.equals(active.redeliveryId)) {
+        if (active != null && (rawId.equals(active.redeliveryId)
+                || ("another".equals(action) && active.stage.get() == RecapStage.DELIVERING))) {
             say(owner, "busy");
             return;
         }
@@ -1891,6 +1918,10 @@ public class BotAiFlow {
         }
         flow.instruction = recovery.instruction();
         flow.newQuestion = "another".equals(action);
+        if (flow.newQuestion) {
+            flow.previousAnswerId = screenId;
+            flow.screenId = 0;
+        }
         if ("redeliver".equals(action)) {
             flow.unsent = vault.unsentAnswer(owner, recovery.id()).orElse(null);
             if (flow.unsent == null) {
@@ -1903,7 +1934,11 @@ public class BotAiFlow {
             dispatch(owner, flow, admission);
             return;
         }
-        if (offerPendingDelivery(owner, recovery.exportId(), screenId)) return;
+        if (offerPendingDelivery(owner, recovery.exportId(), flow.screenId)) return;
+        if ("retry".equals(action) && !recovery.retryable()) {
+            say(owner, "expired");
+            return;
+        }
         if ("managed".equals(recovery.provider()) && !"otherkey".equals(action)) {
             // Re-disclose current routing and limits. Never silently switch to a private key.
             if (flow.newQuestion) flow.instruction = null;
@@ -2000,6 +2035,7 @@ public class BotAiFlow {
             job.timeout = deadlines.schedule(() -> expireAnalysis(owner, job, flow),
                     ANALYSIS_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
             executor(job).execute(job.task);
+            retirePreviousAnswer(owner, flow);
             if (flow.queued == null && !flow.scheduled) clear(owner);
             if (job.cancelled.get()) {
                 removeQueuedAnalysis(job);
@@ -2013,6 +2049,10 @@ public class BotAiFlow {
                 job.statusMessageId = flow.screenId > 0 && messenger.tryEditMessageWithOutcome(
                         owner, flow.screenId, status, keyboard) == BotMessenger.EditOutcome.UPDATED
                         ? flow.screenId : messenger.sendAiStatusGetId(owner, status, keyboard);
+                if (flow.screenId > 0 && job.statusMessageId > 0 && job.statusMessageId != flow.screenId
+                        && !messenger.deleteSensitiveMessage(owner, flow.screenId)) {
+                    messenger.removeInlineKeyboard(owner, flow.screenId);
+                }
                 requestRecapStatus(owner, job);
             }
         } catch (RejectedExecutionException ex) {
@@ -2073,10 +2113,12 @@ public class BotAiFlow {
             recapNotices.execute(() -> {
                 String status = null;
                 try {
-                    status = recapStatus(owner, job);
-                    if (!status.equals(job.lastStatus)
-                            && messenger.tryEditMessage(owner, job.statusMessageId, status, recapStatusKeyboard(owner, job))) {
-                        job.lastStatus = status;
+                    synchronized (job.statusLock) {
+                        status = recapStatus(owner, job);
+                        if (job.statusMessageId > 0 && !status.equals(job.lastStatus)
+                                && messenger.tryEditMessage(owner, job.statusMessageId, status, recapStatusKeyboard(owner, job))) {
+                            job.lastStatus = status;
+                        }
                     }
                 } finally {
                     job.updatePending.set(false);
@@ -2096,7 +2138,7 @@ public class BotAiFlow {
 
     private void retryTerminalStatus(long owner, Job job) {
         synchronized (job) {
-            if (!job.stage.get().terminal || recapStatus(owner, job).equals(job.lastStatus)
+            if (job.statusMessageId <= 0 || !job.stage.get().terminal || recapStatus(owner, job).equals(job.lastStatus)
                     || deadlines.isShutdown()) {
                 return;
             }
@@ -2303,9 +2345,7 @@ public class BotAiFlow {
             if (retryable && flow.unsent == null) {
                 rows.add(row(label(owner, "regenerate"), "ai:retry:" + id));
             }
-            if (message == null) {
-                rows.add(row(label(owner, "another_question"), "ai:another:" + id));
-            } else if ("managed".equals(flow.credential.provider())) {
+            if ("managed".equals(flow.credential.provider())) {
                 if (flow.unsent == null) rows.add(row(label(owner, "other_connection"), "ai:otherkey:" + id));
                 rows.add(row(label(owner, managed() ? "profile" : "pass_title"), "ai:pass"));
             } else if (flow.unsent == null) {
@@ -2317,28 +2357,16 @@ public class BotAiFlow {
                     .filter(source -> !periods(source).isEmpty()).isPresent()) {
                 rows.add(row(label(owner, "shorter_period"), "ai:smaller:" + id));
             }
-            String receipt = "";
-            if (message == null && flow.queued != null) {
-                var current = access(owner);
-                if (current.isPresent()) {
-                    var pass = current.get();
-                    receipt = "\n" + balance(owner, pass.remaining());
-                    boolean plans = pass.remaining() == 0 && passes.recurringSalesOpen();
-                    rows.add(row(label(owner, plans ? "tariffs" : "profile"), plans ? "ai:plans" : "ai:pass"));
-                }
-            }
             if (job.statusMessageId > 0) {
-                job.result = new ResultCard(label(owner, message == null ? "recap_done" : message) + receipt, rows);
+                job.result = new ResultCard(label(owner, message), rows);
                 if (job.stage.get().terminal) {
                     requestRecapStatus(owner, job);
                 }
             } else {
-                send(owner, label(owner, message == null ? "recap_followup" : message) + receipt, rows);
+                send(owner, label(owner, message), rows);
             }
         } catch (AiVault.Unavailable ex) {
-            if (message != null) {
-                say(owner, message);
-            }
+            say(owner, message);
         }
     }
 
@@ -2481,6 +2509,9 @@ public class BotAiFlow {
             }
         }
         requestRecapStatus(owner, job);
+        // Dispatch publishes the progress card under the owner lock.
+        OwnerLock lock = lockOwner(owner);
+        unlockOwner(owner, lock);
         for (int from = 0; from < answer.length();) {
             synchronized (job) {
                 checkActive(job);
@@ -2489,7 +2520,11 @@ public class BotAiFlow {
             if (end < answer.length() && Character.isHighSurrogate(answer.charAt(end - 1))) {
                 end--;
             }
-            if (!messenger.sendSensitive(owner, answer.substring(from, end), null)) {
+            String part = answer.substring(from, end);
+            boolean last = end == answer.length();
+            var keyboard = last ? answerKeyboard(owner, flow, deliveryId) : null;
+            int messageId = publishAnswerPart(owner, job, part, keyboard, from == 0);
+            if (messageId == 0) {
                 reportRetry(owner, job, flow, "delivery_failed");
                 return;
             }
@@ -2507,6 +2542,16 @@ public class BotAiFlow {
                 }
                 deliveryId = null;
             }
+            if (last && flow.queued != null && !job.cancelled.get()) {
+                access(owner).ifPresent(pass -> {
+                    var rows = new ArrayList<>(keyboard.getKeyboard());
+                    if (pass.remaining() == 0 && passes.recurringSalesOpen()) {
+                        rows.add(row(label(owner, "tariffs"), "ai:plans"));
+                    }
+                    messenger.tryEditSensitiveText(owner, messageId,
+                            part + "\n" + balance(owner, pass.remaining()), markup(rows));
+                });
+            }
         }
         synchronized (job) {
             if (job.cancelled.get() || !jobs.remove(owner, job)) {
@@ -2514,14 +2559,48 @@ public class BotAiFlow {
             }
             stopTimeout(job);
         }
-        // Dispatch may still be binding the original mode card. Wait outside the job monitor.
-        OwnerLock lock = lockOwner(owner);
-        try {
-            sendRecovery(owner, job, flow, null, false);
-        } finally {
-            unlockOwner(owner, lock);
-            advanceRecap(owner, job, RecapStage.DONE);
+        advanceRecap(owner, job, RecapStage.DONE);
+    }
+
+    private int publishAnswerPart(long owner, Job job, String text, InlineKeyboardMarkup keyboard,
+                                  boolean first) {
+        synchronized (job.statusLock) {
+            checkActive(job);
+            int statusId = job.statusMessageId;
+            if (first && statusId > 0 && messenger.tryEditSensitiveText(owner, statusId, text,
+                    keyboard == null ? markup(List.of()) : keyboard)) {
+                job.statusMessageId = 0;
+                return statusId;
+            }
+            int sent = messenger.sendSensitiveGetId(owner, text, keyboard);
+            if (first && sent != 0 && statusId > 0) {
+                job.statusMessageId = 0;
+                if (!messenger.deleteSensitiveMessage(owner, statusId)) {
+                    messenger.tryEditMessageWithoutKeyboardWithOutcome(owner, statusId, label(owner, "recap_done"));
+                }
+            }
+            return sent;
         }
+    }
+
+    private InlineKeyboardMarkup answerKeyboard(long owner, Flow flow, String deliveryId) {
+        List<InlineKeyboardRow> rows = new ArrayList<>();
+        if (deliveryId != null) {
+            rows.add(row(label(owner, "another_question"), "ai:another:" + deliveryId));
+        }
+        rows.add(row(label(owner, "return_export"), "ai:export:" + flow.exportId));
+        rows.add(row(label(owner, "profile"), "ai:pass"));
+        return markup(rows);
+    }
+
+    private void retirePreviousAnswer(long owner, Flow flow) {
+        if (flow.previousAnswerId > 0) {
+            messenger.removeInlineKeyboard(owner, flow.previousAnswerId);
+        }
+    }
+
+    private static InlineKeyboardMarkup markup(List<InlineKeyboardRow> rows) {
+        return InlineKeyboardMarkup.builder().keyboard(rows).build();
     }
 
     enum CancelNotice {
@@ -2531,8 +2610,13 @@ public class BotAiFlow {
     CancelNotice stopAnalysis(long owner) {
         Job job = jobs.get(owner);
         if (job == null) {
-            if (managed() && quota.cancelPending(owner)) return CancelNotice.QUEUED;
-            return null;
+            var pending = managed() ? quota.cancelPending(owner) : java.util.Optional.<Integer>empty();
+            pending.filter(id -> id > 0).ifPresent(id -> {
+                if (!messenger.deleteSensitiveMessage(owner, id)) {
+                    messenger.removeInlineKeyboard(owner, id);
+                }
+            });
+            return pending.isPresent() ? CancelNotice.QUEUED : null;
         }
         CancelNotice notice;
         synchronized (job) {

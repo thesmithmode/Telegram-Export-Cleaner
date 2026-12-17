@@ -88,6 +88,10 @@ class BotAiFlowTest {
             messenger.sendSensitive(call.getArgument(0), call.getArgument(1), call.getArgument(2));
             return 0;
         });
+        var answerId = new AtomicInteger(900);
+        when(messenger.sendSensitiveGetId(anyLong(), anyString(), any())).thenAnswer(call ->
+                messenger.sendSensitive(call.getArgument(0), call.getArgument(1), call.getArgument(2))
+                        ? answerId.incrementAndGet() : 0);
         when(messenger.deleteSensitiveMessage(anyLong(), anyInt())).thenReturn(true);
         when(messenger.askSensitiveReply(anyLong(), anyString())).thenReturn(99);
         var i18n = new BotI18n(new BotI18nConfig().botMessageSource());
@@ -211,7 +215,7 @@ class BotAiFlowTest {
         var summary = lastButton("ai:summary:");
         callback(OWNER, summary);
         awaitAnalysisWorkers();
-        verify(messenger).sendSensitive(OWNER, "Daily answer", null);
+        verify(messenger).sendSensitive(eq(OWNER), eq("Daily answer"), any(InlineKeyboardMarkup.class));
         callback(OWNER, summary);
         verify(passes).generateFree(eq(OWNER), anyString(), eq(EXPORT), any());
         when(passes.access(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("daily",0,0,1024)));
@@ -225,7 +229,7 @@ class BotAiFlowTest {
         callback(OWNER, open);
         callback(OWNER, lastButton("ai:summary:"));
         awaitAnalysisWorkers();
-        verify(messenger).sendSensitive(OWNER, "Paid answer", null);
+        verify(messenger).sendSensitive(eq(OWNER), eq("Paid answer"), any(InlineKeyboardMarkup.class));
         verify(adapter, never()).generateRecap(any(), any(), any(), any());
         callback(OWNER, lastButton("ai:another:"));
         var stale = lastButton("ai:summary:");
@@ -255,7 +259,7 @@ class BotAiFlowTest {
         var passes = paidAccess();
         String export = "ai:export:" + register(EXPORT);
         when(passes.generate(eq(OWNER), eq("paid"), anyString(), eq(EXPORT), any())).thenReturn("Saved answer");
-        when(messenger.sendSensitive(OWNER, "Saved answer", null)).thenReturn(false, true);
+        when(messenger.sendSensitive(eq(OWNER), eq("Saved answer"), any(InlineKeyboardMarkup.class))).thenReturn(false, true);
         callback(OWNER, export);
         callback(OWNER, lastButton("ai:summary:"));
         awaitAnalysisWorkers();
@@ -272,7 +276,7 @@ class BotAiFlowTest {
         assertThat(cardActions(active)).containsExactlyInAnyOrder(delivery, export, ExportBot.CB_SETTINGS_OPEN);
         callback(OWNER, delivery, 10);
         awaitAnalysisWorkers();
-        verify(messenger, org.mockito.Mockito.times(2)).sendSensitive(OWNER, "Saved answer", null);
+        verify(messenger, org.mockito.Mockito.times(2)).sendSensitive(eq(OWNER), eq("Saved answer"), any(InlineKeyboardMarkup.class));
         verify(passes).generate(eq(OWNER), eq("paid"), anyString(), eq(EXPORT), any());
     }
 
@@ -425,7 +429,7 @@ class BotAiFlowTest {
     void serviceDeliveryResumesWithoutAnotherGenerationOrNewFreePeriod() throws Exception {
         var quota = serviceAccess();
         String export = register(EXPORT);
-        when(messenger.sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("Synthetic answer"), isNull()))
+        when(messenger.sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("Synthetic answer"), any(InlineKeyboardMarkup.class)))
                 .thenReturn(false, true);
         callback(OWNER, "ai:export:" + export);
         callback(OWNER, lastButton("ai:summary:"));
@@ -607,7 +611,7 @@ class BotAiFlowTest {
         providerMayReturn.countDown();
         assertThat(stopped.await(3, TimeUnit.SECONDS)).isTrue();
         assertThat(jdbc.queryForObject("SELECT count(*) FROM recap_usage", Integer.class)).isZero();
-        verify(messenger, never()).sendSensitive(OWNER, "Synthetic answer", null);
+        verify(messenger, never()).sendSensitive(eq(OWNER), eq("Synthetic answer"), any(InlineKeyboardMarkup.class));
     }
 
     @Test
@@ -639,7 +643,7 @@ class BotAiFlowTest {
         verify(passes).generate(eq(OWNER), eq("paid"), anyString(), eq(EXPORT), any());
         verify(luna, never()).generateService(anyString(), anyString(), any());
         assertThat(quota.queued(OWNER)).isFalse();
-        verify(messenger).sendSensitive(OWNER, "Legacy answer", null);
+        verify(messenger).sendSensitive(eq(OWNER), eq("Legacy answer"), any(InlineKeyboardMarkup.class));
     }
 
     private String managedRecovery(String tail) {
@@ -682,7 +686,7 @@ class BotAiFlowTest {
         callback(OWNER, lastButton("ai:pickprofile:"));
         callback(OWNER, lastButton("ai:summary:"));
         awaitAnalysisWorkers();
-        verify(messenger).sendSensitive(OWNER, "Personal answer", null);
+        verify(messenger).sendSensitive(eq(OWNER), eq("Personal answer"), any(InlineKeyboardMarkup.class));
         verify(passes, never()).generate(anyLong(), anyString(), anyString(), anyString(), any());
     }
 
@@ -695,7 +699,7 @@ class BotAiFlowTest {
         callback(OWNER, "ai:export:" + register(EXPORT));
         callback(OWNER, lastButton("ai:summary:"));
         awaitAnalysisWorkers();
-        verify(messenger).sendSensitive(OWNER, "Personal answer", null);
+        verify(messenger).sendSensitive(eq(OWNER), eq("Personal answer"), any(InlineKeyboardMarkup.class));
         verify(passes, never()).generateFree(anyLong(), anyString(), anyString(), any());
     }
 
@@ -756,7 +760,7 @@ class BotAiFlowTest {
         callback(OWNER, resume);
         awaitAnalysisWorkers();
         verify(passes).generateFree(eq(OWNER), eq("Original question"), eq(EXPORT), any());
-        verify(messenger).sendSensitive(OWNER, "Recovered on free", null);
+        verify(messenger).sendSensitive(eq(OWNER), eq("Recovered on free"), any(InlineKeyboardMarkup.class));
     }
 
     @Test
@@ -785,8 +789,8 @@ class BotAiFlowTest {
         callback(OWNER, "ai:redeliver:" + id);
         awaitAnalysisWorkers();
         verify(messenger).sendSensitive(OWNER, prefix, null);
-        verify(messenger).sendSensitive(OWNER, "🚀tail", null);
-        assertThat(vault.recovery(OWNER, id)).isEmpty();
+        verify(messenger).sendSensitive(eq(OWNER), eq("🚀tail"), any(InlineKeyboardMarkup.class));
+        assertThat(vault.unsentAnswer(OWNER, id)).isEmpty();
         verify(passes, never()).access(OWNER);
         verify(passes, never()).generate(anyLong(), anyString(), anyString(), anyString(), any());
     }
@@ -808,7 +812,7 @@ class BotAiFlowTest {
         String id = managedRecovery("Saved answer");
         var sending = new CountDownLatch(1);
         var release = new java.util.concurrent.CompletableFuture<Boolean>();
-        when(messenger.sendSensitive(OWNER, "Saved answer", null)).thenAnswer(call -> {
+        when(messenger.sendSensitive(eq(OWNER), eq("Saved answer"), any(InlineKeyboardMarkup.class))).thenAnswer(call -> {
             sending.countDown();
             return release.join();
         });
@@ -825,8 +829,8 @@ class BotAiFlowTest {
             release.complete(true);
         }
         awaitAnalysisWorkers();
-        assertThat(vault.recovery(OWNER, id)).isEmpty();
-        verify(messenger).sendSensitive(OWNER, "Saved answer", null);
+        assertThat(vault.unsentAnswer(OWNER, id)).isEmpty();
+        verify(messenger).sendSensitive(eq(OWNER), eq("Saved answer"), any(InlineKeyboardMarkup.class));
         verify(passes, never()).access(OWNER);
     }
 
@@ -843,7 +847,7 @@ class BotAiFlowTest {
         });
         callback(OWNER, "ai:redeliver:" + id);
         awaitAnalysisWorkers();
-        verify(messenger).sendSensitive(OWNER, "Final part", null);
+        verify(messenger).sendSensitive(eq(OWNER), eq("Final part"), any(InlineKeyboardMarkup.class));
         assertThat(jdbc.queryForObject("SELECT count(*) FROM ai_recap_recovery WHERE export_id=?",
                 Integer.class, export)).isZero();
         verify(adapter, never()).generateRecap(any(), any(), anyString(), anyString());
@@ -862,7 +866,7 @@ class BotAiFlowTest {
         });
         callback(OWNER, "ai:redeliver:" + id);
         awaitAnalysisWorkers();
-        verify(messenger, never()).sendSensitive(OWNER, "Old tail", null);
+        verify(messenger, never()).sendSensitive(eq(OWNER), eq("Old tail"), any(InlineKeyboardMarkup.class));
         assertThat(vault.unsentAnswer(OWNER, replacement.get())).contains("New tail");
     }
 
@@ -893,7 +897,7 @@ class BotAiFlowTest {
             resume.complete(null);
         }
         awaitAnalysisWorkers();
-        verify(messenger, never()).sendSensitive(OWNER, "Waiting for delivery", null);
+        verify(messenger, never()).sendSensitive(eq(OWNER), eq("Waiting for delivery"), any(InlineKeyboardMarkup.class));
     }
 
     @Test
@@ -924,7 +928,7 @@ class BotAiFlowTest {
         }
         awaitAnalysisWorkers();
         assertThat(nextRoute.get()).isZero();
-        verify(messenger, never()).sendSensitive(OWNER, "Unexpected answer", null);
+        verify(messenger, never()).sendSensitive(eq(OWNER), eq("Unexpected answer"), any(InlineKeyboardMarkup.class));
     }
 
     @Test
@@ -939,23 +943,22 @@ class BotAiFlowTest {
         when(messenger.tryEditMessage(eq(OWNER), eq(777), anyString(), any())).thenReturn(true);
         callback(OWNER, summary, 731);
         awaitAnalysisWorkers();
-        verify(messenger, timeout(3000)).tryEditMessage(eq(OWNER), eq(777),
-                org.mockito.ArgumentMatchers.contains("Recap sent"), any());
-        verify(messenger).sendSensitive(OWNER, "Paid result", null);
+        verify(messenger).tryEditSensitiveText(eq(OWNER), eq(777), eq("Paid result"), any());
+        verify(messenger).deleteSensitiveMessage(OWNER, 777);
+        verify(messenger).sendSensitive(eq(OWNER), eq("Paid result"), any(InlineKeyboardMarkup.class));
         verify(messenger, never()).tryEditMessage(eq(OWNER), eq(731), anyString(), any());
     }
 
     @Test
-    void persistentStatusEditFailureFallsBackToOneRecoveryCardWithoutNewCharge() throws Exception {
+    void persistentStatusEditFailureFallsBackToOneAnswerWithControlsWithoutNewCharge() throws Exception {
         var passes = paidAccess();
         when(passes.generate(eq(OWNER), eq("paid"), anyString(), eq(EXPORT), any())).thenReturn("Paid result");
         callback(OWNER, "ai:export:" + register(EXPORT), 731);
         callback(OWNER, lastEditedButton(731, "ai:summary:"), 731);
         awaitAnalysisWorkers();
-        verify(messenger, timeout(12000)).sendSensitive(eq(OWNER),
-                org.mockito.ArgumentMatchers.contains("Recap sent"), any());
+        verify(messenger).deleteSensitiveMessage(OWNER, 731);
         assertThat(currentActions()).anyMatch(a -> a.startsWith("ai:another:"));
-        verify(messenger).sendSensitive(OWNER, "Paid result", null);
+        verify(messenger).sendSensitive(eq(OWNER), eq("Paid result"), any(InlineKeyboardMarkup.class));
         verify(passes).generate(eq(OWNER), eq("paid"), anyString(), eq(EXPORT), any());
     }
 
@@ -988,13 +991,15 @@ class BotAiFlowTest {
     }
 
     @Test
-    void terminalRecapEditRetriesEvenAfterAnalysisWasRemoved() throws Exception {
+    void finalRecapEditReplacesStatusWithAnswer() throws Exception {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         var ready = new CountDownLatch(1);
         var attempts = new AtomicInteger();
         org.mockito.Mockito.doReturn(135).when(messenger).sendAiStatusGetId(eq(OWNER), anyString(), any());
-        when(messenger.tryEditMessage(eq(OWNER), eq(135), anyString(), any())).thenAnswer(call ->
-                !call.getArgument(2, String.class).contains("Recap sent") || attempts.incrementAndGet() > 1);
+        when(messenger.tryEditSensitiveText(eq(OWNER), eq(135), eq("Complete"), any())).thenAnswer(call -> {
+            attempts.incrementAndGet();
+            return true;
+        });
         when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenAnswer(call -> {
             ready.await(3, TimeUnit.SECONDS);
             return "Complete";
@@ -1004,7 +1009,7 @@ class BotAiFlowTest {
         ready.countDown();
         awaitAnalysisWorkers();
         org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(4))
-                .untilAsserted(() -> assertThat(attempts.get()).isEqualTo(2));
+                .untilAsserted(() -> assertThat(attempts.get()).isEqualTo(1));
         verify(adapter).generateRecap(any(), any(), anyString(), eq(EXPORT));
     }
 
@@ -1062,35 +1067,6 @@ class BotAiFlowTest {
     }
 
     @Test
-    void deliveredAnswerCannotExpireOrBeCancelledDuringFollowUp() throws Exception {
-        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
-        var sending = new CountDownLatch(1);
-        var release = new CountDownLatch(1);
-        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn("Delivered");
-        when(messenger.sendSensitive(eq(OWNER), eq("Continue with this export"), any())).thenAnswer(call -> {
-            sending.countDown();
-            release.await(5, TimeUnit.SECONDS);
-            return true;
-        });
-        try {
-            callback(OWNER, "ai:export:" + register(EXPORT));
-            callback(OWNER, lastButton("ai:summary:"));
-            assertThat(sending.await(3, TimeUnit.SECONDS)).isTrue();
-            var deadlines = (java.util.concurrent.ScheduledThreadPoolExecutor)
-                    org.springframework.test.util.ReflectionTestUtils.getField(flow, "deadlines");
-            var timer = deadlines.getQueue().peek();
-            if (timer != null) {
-                timer.run();
-            }
-            assertThat(flow.stopAnalysis(OWNER)).isNull();
-            verify(messenger, org.mockito.Mockito.after(300).never()).sendSensitive(eq(OWNER),
-                    org.mockito.ArgumentMatchers.contains("two-minute analysis limit"), any());
-        } finally {
-            release.countDown();
-        }
-    }
-
-    @Test
     void anotherQuestionStillPromptsAfterKeyReplacement() {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         var saved = vault.activeProfile(OWNER).orElseThrow();
@@ -1129,7 +1105,7 @@ class BotAiFlowTest {
         assertThat(flow.message(unrelated)).isFalse();
         assertThat(flow.message(message(OWNER, "Only decisions"))).isTrue();
         verify(messenger, never()).deleteSensitiveMessage(OWNER, 99);
-        assertThat(lastButton("ai:charge:")).isNotBlank();
+        assertThat(lastEditedButton(99, "ai:charge:")).isNotBlank();
         assertThat(flow.message(message(OWNER, "duplicate"))).isFalse();
     }
 
@@ -1292,19 +1268,18 @@ class BotAiFlowTest {
     }
 
     @Test
-    void recapUsesModeCardForStatusAndLeavesOnlyTheAnswerAsANewMessage() throws Exception {
+    void recapReplacesModeCardWithAnswerAndConversationControls() throws Exception {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn("Recap answer");
         when(messenger.tryEditMessage(eq(OWNER), eq(731), anyString(), any())).thenReturn(true);
         callback(OWNER, "ai:export:" + register(EXPORT));
+        when(messenger.tryEditSensitiveText(eq(OWNER), eq(731), eq("Recap answer"), any())).thenReturn(true);
         callback(OWNER, lastButton("ai:summary:"), 731);
         awaitAnalysisWorkers();
         verify(messenger, never()).sendAiStatusGetId(anyLong(), anyString(), any());
-        verify(messenger, org.mockito.Mockito.times(2)).sendSensitive(eq(OWNER), anyString(), any());
-        verify(messenger).sendSensitive(OWNER, "Recap answer", null);
+        verify(messenger, never()).sendSensitiveGetId(anyLong(), anyString(), any());
         var keyboard = org.mockito.ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
-        verify(messenger, timeout(2000)).tryEditMessage(eq(OWNER), eq(731),
-                org.mockito.ArgumentMatchers.contains("Recap sent"), keyboard.capture());
+        verify(messenger).tryEditSensitiveText(eq(OWNER), eq(731), eq("Recap answer"), keyboard.capture());
         assertThat(keyboard.getValue().getKeyboard().stream().flatMap(List::stream)
                 .map(button -> button.getCallbackData().split(":")[1]))
                 .contains("another", "export").doesNotContain("otherkey", "recovermodel", "cancelrecap");
@@ -1336,8 +1311,8 @@ class BotAiFlowTest {
         callback(OWNER, "ai:export:" + register(EXPORT));
         callback(OWNER, lastButton("ai:summary:"));
         awaitAnalysisWorkers();
-        verify(messenger).sendSensitive(OWNER,
-                "Decisions\n\nTeam A chose C# and https://example.org/a_b.\n\n`a ** b`", null);
+        verify(messenger).sendSensitive(eq(OWNER),
+                eq("Decisions\n\nTeam A chose C# and https://example.org/a_b.\n\n`a ** b`"), any(InlineKeyboardMarkup.class));
         var instruction = org.mockito.ArgumentCaptor.forClass(String.class);
         verify(adapter).generateRecap(any(), any(), instruction.capture(), eq(EXPORT));
         assertThat(instruction.getValue()).contains("English", "plain text", "facts", "natural", "main takeaway", "Do not list posts", "900 characters");
@@ -1370,13 +1345,13 @@ class BotAiFlowTest {
         callback(OWNER, "ai:export:" + register(EXPORT));
         callback(OWNER, lastButton("ai:summary:"));
         awaitAnalysisWorkers();
-        verify(messenger, never()).sendSensitive(OWNER, tail, null);
+        verify(messenger, never()).sendSensitive(eq(OWNER), eq(tail), any(InlineKeyboardMarkup.class));
         String resend = lastButton("ai:redeliver:");
         assertThat(vault.unsentAnswer(OWNER, resend.substring("ai:redeliver:".length()))).contains(tail);
         callback(OWNER, resend);
         awaitAnalysisWorkers();
         verify(messenger).sendSensitive(OWNER, first, null);
-        verify(messenger).sendSensitive(OWNER, tail, null);
+        verify(messenger).sendSensitive(eq(OWNER), eq(tail), any(InlineKeyboardMarkup.class));
         verify(adapter).generateRecap(any(), any(), anyString(), eq(EXPORT));
     }
 
@@ -1386,7 +1361,7 @@ class BotAiFlowTest {
         var sending = new CountDownLatch(1);
         var accepted = new java.util.concurrent.CompletableFuture<Boolean>();
         when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn("Last message");
-        when(messenger.sendSensitive(OWNER, "Last message", null)).thenAnswer(call -> {
+        when(messenger.sendSensitive(eq(OWNER), eq("Last message"), any(InlineKeyboardMarkup.class))).thenAnswer(call -> {
             sending.countDown();
             // Telegram can acknowledge a request even after a local interrupt.
             return accepted.join();
@@ -1402,7 +1377,7 @@ class BotAiFlowTest {
             accepted.complete(true);
         }
         awaitAnalysisWorkers();
-        verify(messenger).sendSensitive(eq(OWNER), eq("Continue with this export"), any());
+        verify(messenger, never()).sendSensitive(eq(OWNER), eq("Continue with this export"), any());
         verify(messenger, never()).sendSensitive(eq(OWNER),
                 org.mockito.ArgumentMatchers.contains("two-minute analysis limit"), any());
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ai_recap_recovery WHERE unsent IS NOT NULL",
@@ -1414,7 +1389,7 @@ class BotAiFlowTest {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         String first = "x".repeat(3500);
         when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn(first + "tail");
-        when(messenger.sendSensitive(OWNER, "tail", null)).thenReturn(false, true);
+        when(messenger.sendSensitive(eq(OWNER), eq("tail"), any(InlineKeyboardMarkup.class))).thenReturn(false, true);
         callback(OWNER, "ai:export:" + register(EXPORT));
         callback(OWNER, lastButton("ai:summary:"));
         awaitAnalysisWorkers();
@@ -1424,7 +1399,7 @@ class BotAiFlowTest {
         callback(OWNER, resend);
         awaitAnalysisWorkers();
         verify(messenger).sendSensitive(OWNER, first, null);
-        verify(messenger, org.mockito.Mockito.times(2)).sendSensitive(OWNER, "tail", null);
+        verify(messenger, org.mockito.Mockito.times(2)).sendSensitive(eq(OWNER), eq("tail"), any(InlineKeyboardMarkup.class));
         verify(adapter).generateRecap(any(), any(), anyString(), eq(EXPORT));
     }
 
@@ -1454,7 +1429,7 @@ class BotAiFlowTest {
         verify(adapter, never()).generateRecap(any(), any(), anyString(), anyString());
         callback(OWNER, recap);
         callback(OWNER, recap);
-        verify(messenger, timeout(2000)).sendSensitive(OWNER, "Recap answer", null);
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq("Recap answer"), any(InlineKeyboardMarkup.class));
         verify(adapter).generateRecap(any(), any(), anyString(), eq(EXPORT));
         assertThat(output.getAll()).doesNotContain(FAKE, EXPORT);
     }
@@ -1497,7 +1472,7 @@ class BotAiFlowTest {
         verify(adapter).generateRecap(any(), eq(MODEL), eq(instruction), eq(EXPORT));
         callback(OWNER, retry);
         callback(OWNER, retry);
-        verify(messenger, timeout(2000)).sendSensitive(OWNER, "Recovered", null);
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq("Recovered"), any(InlineKeyboardMarkup.class));
         verify(adapter, org.mockito.Mockito.times(2)).generateRecap(any(), eq(MODEL), eq(instruction), eq(EXPORT));
     }
 
@@ -1518,7 +1493,7 @@ class BotAiFlowTest {
         verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq("Choose a model"), any(InlineKeyboardMarkup.class));
         callback(OWNER, lastButton("ai:oncemodel:"));
         callback(OWNER, lastButton("ai:resume:"));
-        verify(messenger, timeout(2000)).sendSensitive(OWNER, "Alternate result", null);
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq("Alternate result"), any(InlineKeyboardMarkup.class));
         verify(adapter).generateRecap(any(), eq(alternate), eq("Same fixture question"), eq(EXPORT));
         assertThat(vault.activeProfile(OWNER).orElseThrow().modelId()).isEqualTo(MODEL.id());
     }
@@ -1541,7 +1516,7 @@ class BotAiFlowTest {
                 .map(button -> button.getText())).contains("fixture-8");
         callback(OWNER, lastButton("ai:oncemodel:"));
         callback(OWNER, lastButton("ai:resume:"));
-        verify(messenger, timeout(2000)).sendSensitive(OWNER, "Recap", null);
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq("Recap"), any(InlineKeyboardMarkup.class));
         assertThat(vault.activeProfile(OWNER).orElseThrow().modelId()).isEqualTo(MODEL.id());
     }
 
@@ -1580,7 +1555,7 @@ class BotAiFlowTest {
             callback(OWNER, current);
             release.countDown();
             awaitAnalysisWorkers();
-            verify(messenger, never()).sendSensitive(OWNER, "Cancelled fixture answer", null);
+            verify(messenger, never()).sendSensitive(eq(OWNER), eq("Cancelled fixture answer"), any(InlineKeyboardMarkup.class));
             verify(messenger, org.mockito.Mockito.times(2)).sendSensitive(eq(OWNER),
                     org.mockito.ArgumentMatchers.startsWith("This action expired"), isNull());
         } finally {
@@ -1612,7 +1587,7 @@ class BotAiFlowTest {
             verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
                     org.mockito.ArgumentMatchers.startsWith("The two-minute analysis limit"), any(InlineKeyboardMarkup.class));
             callback(OWNER, lastButton("ai:retry:"));
-            verify(messenger, timeout(2000)).sendSensitive(OWNER, "Recap after timeout", null);
+            verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq("Recap after timeout"), any(InlineKeyboardMarkup.class));
             verify(adapter, org.mockito.Mockito.times(2)).generateRecap(any(), eq(MODEL),
                     eq("Fixture question"), eq(EXPORT));
         } finally {
@@ -1682,7 +1657,7 @@ class BotAiFlowTest {
             observed.add(savedTail(export));
             return true;
         });
-        when(messenger.sendSensitive(OWNER, "tail", null)).thenAnswer(call -> {
+        when(messenger.sendSensitive(eq(OWNER), eq("tail"), any(InlineKeyboardMarkup.class))).thenAnswer(call -> {
             observed.add(savedTail(export));
             throw new IllegalStateException("transport interrupted before failure handling");
         }).thenReturn(true);
@@ -1698,7 +1673,7 @@ class BotAiFlowTest {
         callback(OWNER, lastButton("ai:redeliver:"));
         awaitAnalysisWorkers();
         verify(messenger).sendSensitive(OWNER, first, null);
-        verify(messenger, org.mockito.Mockito.times(2)).sendSensitive(OWNER, "tail", null);
+        verify(messenger, org.mockito.Mockito.times(2)).sendSensitive(eq(OWNER), eq("tail"), any(InlineKeyboardMarkup.class));
         verify(passes).generate(eq(OWNER), eq("paid"), anyString(), eq(EXPORT), any());
         assertThat(savedTail(export)).isEmpty();
     }
@@ -1723,7 +1698,7 @@ class BotAiFlowTest {
         assertThat(lastButton("ai:redeliver:")).isEqualTo("ai:redeliver:" + delivery);
         callback(OWNER, "ai:redeliver:" + delivery);
         awaitAnalysisWorkers();
-        verify(messenger).sendSensitive(OWNER, "Saved answer", null);
+        verify(messenger).sendSensitive(eq(OWNER), eq("Saved answer"), any(InlineKeyboardMarkup.class));
         callbackForDocument(OWNER, "ai:offer:" + id, "old-file");
         verify(messenger, never()).readExportDocument(anyString(), anyInt());
         verify(adapter, never()).generateRecap(any(), any(), anyString(), anyString());
@@ -1757,7 +1732,7 @@ class BotAiFlowTest {
     void failedTelegramDeliveryOffersRetryInsteadOfFollowup() {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT))).thenReturn("Fixture answer");
-        when(messenger.sendSensitive(OWNER, "Fixture answer", null)).thenReturn(false);
+        when(messenger.sendSensitive(eq(OWNER), eq("Fixture answer"), any(InlineKeyboardMarkup.class))).thenReturn(false);
         callback(OWNER, "ai:export:" + register(EXPORT));
         callback(OWNER, lastButton("ai:summary:"));
         verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
@@ -1812,7 +1787,7 @@ class BotAiFlowTest {
                 .thenReturn("Expected fixture answer");
         callback(OWNER, "ai:export:" + shortExport);
         callback(OWNER, lastButton("ai:resume:"));
-        verify(messenger, timeout(2000)).sendSensitive(OWNER, "Expected fixture answer", null);
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq("Expected fixture answer"), any(InlineKeyboardMarkup.class));
         awaitAnalysisWorkers();
         assertThat(savedTail(shortExport)).isEmpty();
     }
@@ -1992,18 +1967,33 @@ class BotAiFlowTest {
     }
 
     @Test
-    void followUpUsesTheSameExportEvenAfterOpeningSettings() {
+    void followUpUsesTheSameExportAndMovesControlsToEachNewAnswer() throws Exception {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
-        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn("First answer", "Follow-up answer");
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT)))
+                .thenReturn("First answer", "Follow-up answer", "Third answer");
         callback(OWNER, "ai:export:" + register(EXPORT));
         callback(OWNER, lastButton("ai:summary:"));
-        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq("Continue with this export"), any(InlineKeyboardMarkup.class));
+        awaitAnalysisWorkers();
         String follow = lastButton("ai:another:");
         callback(OWNER, "ai:keys");
-        callback(OWNER, follow);
+        callback(OWNER, follow, 901);
+        verify(messenger, never()).removeInlineKeyboard(OWNER, 901);
         assertThat(flow.message(message(OWNER, "Second fixture question"))).isTrue();
-        verify(messenger, timeout(2000)).sendSensitive(OWNER, "Follow-up answer", null);
+        awaitAnalysisWorkers();
+        verify(messenger).removeInlineKeyboard(OWNER, 901);
         verify(adapter).generateRecap(any(), any(), eq("Second fixture question"), eq(EXPORT));
+
+        callback(OWNER, lastButton("ai:another:"), 902);
+        assertThat(flow.message(message(OWNER, "Third fixture question"))).isTrue();
+        awaitAnalysisWorkers();
+        verify(messenger).removeInlineKeyboard(OWNER, 902);
+        verify(adapter).generateRecap(any(), any(), eq("Third fixture question"), eq(EXPORT));
+        var keyboard = org.mockito.ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
+        verify(messenger).sendSensitiveGetId(eq(OWNER), eq("Third answer"), keyboard.capture());
+        assertThat(keyboard.getValue().getKeyboard().stream().flatMap(List::stream)
+                .map(button -> button.getCallbackData().split(":")[1]))
+                .containsExactly("another", "export", "pass");
+        verify(messenger, never()).removeInlineKeyboard(OWNER, 903);
     }
 
     @Test
@@ -2030,7 +2020,7 @@ class BotAiFlowTest {
         when(adapter.generateRecap(any(), eq(MODEL), eq("Fresh request"), eq(EXPORT)))
                 .thenReturn("Delivered");
         assertThat(flow.message(message(OWNER, "Fresh request"))).isTrue();
-        verify(messenger, timeout(2000)).sendSensitive(OWNER, "Delivered", null);
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq("Delivered"), any(InlineKeyboardMarkup.class));
     }
 
     @Test
@@ -2095,7 +2085,7 @@ class BotAiFlowTest {
         awaitAnalysisWorkers();
         callback(OWNER, "ai:export:" + register(EXPORT));
         callback(OWNER, lastButton("ai:summary:"));
-        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq("Allowed recap"), isNull());
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq("Allowed recap"), any(InlineKeyboardMarkup.class));
     }
 
     @Test
@@ -2194,7 +2184,7 @@ class BotAiFlowTest {
         verify(adapter, org.mockito.Mockito.after(300).never()).generateRecap(any(), any(), anyString(), anyString());
         when(adapter.generateRecap(any(), eq(alternate), anyString(), eq(EXPORT))).thenReturn("OK");
         callback(OWNER, lastButton("ai:resume:"));
-        verify(messenger, timeout(2000)).sendSensitive(OWNER, "OK", null);
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq("OK"), any(InlineKeyboardMarkup.class));
     }
 
     @Test
@@ -2312,11 +2302,11 @@ class BotAiFlowTest {
         }
         callback(OWNER, "ai:redeliver:" + id);
         awaitAnalysisWorkers();
-        assertThat(vault.recovery(OWNER, id)).isEmpty();
+        assertThat(vault.unsentAnswer(OWNER, id)).isEmpty();
         callback(OWNER, "ai:redeliver:" + id);
         callback(OWNER, "ai:retry:" + id);
         awaitAnalysisWorkers();
-        verify(messenger).sendSensitive(OWNER, "Saved answer", null);
+        verify(messenger).sendSensitive(eq(OWNER), eq("Saved answer"), any(InlineKeyboardMarkup.class));
         verify(adapter, never()).generateRecap(any(), any(), anyString(), anyString());
     }
 
@@ -2340,13 +2330,13 @@ class BotAiFlowTest {
             accepted.complete(true);
         }
         awaitAnalysisWorkers();
-        verify(messenger, never()).sendSensitive(OWNER, "tail", null);
+        verify(messenger, never()).sendSensitive(eq(OWNER), eq("tail"), any(InlineKeyboardMarkup.class));
         assertThat(vault.unsentAnswer(OWNER, id)).contains("tail");
         callback(OWNER, "ai:redeliver:" + id);
         awaitAnalysisWorkers();
-        assertThat(vault.recovery(OWNER, id)).isEmpty();
+        assertThat(vault.unsentAnswer(OWNER, id)).isEmpty();
         verify(messenger).sendSensitive(OWNER, first, null);
-        verify(messenger).sendSensitive(OWNER, "tail", null);
+        verify(messenger).sendSensitive(eq(OWNER), eq("tail"), any(InlineKeyboardMarkup.class));
         verify(adapter, never()).generateRecap(any(), any(), anyString(), anyString());
     }
 
@@ -2355,7 +2345,7 @@ class BotAiFlowTest {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         var credential = vault.credentials(OWNER).getFirst();
         when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn("Saved answer");
-        when(messenger.sendSensitive(OWNER, "Saved answer", null)).thenReturn(false, false, true);
+        when(messenger.sendSensitive(eq(OWNER), eq("Saved answer"), any(InlineKeyboardMarkup.class))).thenReturn(false, false, true);
         callback(OWNER, "ai:export:" + register(EXPORT));
         callback(OWNER, lastButton("ai:summary:"));
         awaitAnalysisWorkers();
@@ -2368,7 +2358,7 @@ class BotAiFlowTest {
         callback(OWNER, original);
         callback(OWNER, next);
         awaitAnalysisWorkers();
-        verify(messenger, org.mockito.Mockito.times(3)).sendSensitive(OWNER, "Saved answer", null);
+        verify(messenger, org.mockito.Mockito.times(3)).sendSensitive(eq(OWNER), eq("Saved answer"), any(InlineKeyboardMarkup.class));
         verify(adapter).generateRecap(any(), any(), anyString(), eq(EXPORT));
     }
 
@@ -2807,7 +2797,7 @@ class BotAiFlowTest {
                     pollingMessage(OWNER, "Fresh question")));
             verify(adapter, timeout(2000)).generateRecap(any(), any(), eq("Fresh question"), anyString());
             verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
-                    org.mockito.ArgumentMatchers.startsWith("New answer"), isNull());
+                    org.mockito.ArgumentMatchers.startsWith("New answer"), any(InlineKeyboardMarkup.class));
             releaseOld.countDown();
             awaitAnalysisWorkers();
             verify(messenger, never()).sendSensitive(eq(OWNER),
@@ -3239,7 +3229,7 @@ class BotAiFlowTest {
                 .thenReturn("Decision");
         callback(OWNER, legacyCustomAction());
         assertThat(flow.message(message(OWNER, "Extract the key decisions."))).isTrue();
-        verify(messenger, timeout(2000)).sendSensitive(OWNER, "Decision", null);
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq("Decision"), any(InlineKeyboardMarkup.class));
     }
 
     @Test
@@ -3341,7 +3331,7 @@ class BotAiFlowTest {
 
         callback(OWNER, "ai:export:" + register(EXPORT));
         callback(OWNER, lastButton("ai:summary:"));
-        verify(messenger, timeout(2000)).sendSensitive(OWNER, "GLM recap fixture", null);
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq("GLM recap fixture"), any(InlineKeyboardMarkup.class));
         verify(adapter).generateRecap(any(), eq(glm), anyString(), eq(EXPORT));
     }
 
@@ -3441,7 +3431,7 @@ class BotAiFlowTest {
             release.countDown();
         }
         verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
-                org.mockito.ArgumentMatchers.startsWith("🌿 complete"), isNull());
+                org.mockito.ArgumentMatchers.startsWith("🌿 complete"), any(InlineKeyboardMarkup.class));
         verify(adapter).generateRecap(any(), any(), anyString(), anyString());
     }
 
@@ -3523,7 +3513,7 @@ class BotAiFlowTest {
             assertThat(queueMadeSpace.await(2, TimeUnit.SECONDS)).isTrue();
             callback(OWNER, confirmation);
             verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
-                    org.mockito.ArgumentMatchers.startsWith("Fixture answer"), isNull());
+                    org.mockito.ArgumentMatchers.startsWith("Fixture answer"), any(InlineKeyboardMarkup.class));
             assertThat(retriedCalls.get()).isEqualTo(1);
             verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith("This action expired"),
                     isNull());
@@ -3828,7 +3818,7 @@ class BotAiFlowTest {
 
         callback(OWNER, "ai:retry:" + recovery);
 
-        verify(messenger, timeout(2000)).sendSensitive(OWNER, "Recovered with saved model", null);
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq("Recovered with saved model"), any(InlineKeyboardMarkup.class));
         verify(adapter).generateRecap(any(), eq(savedModel), eq("Saved recovery question"), eq(EXPORT));
         assertThat(vault.activeProfile(OWNER).orElseThrow().modelId()).isEqualTo(MODEL.id());
     }
@@ -4012,7 +4002,7 @@ class BotAiFlowTest {
         callback(OWNER, lastButton("ai:summary:"));
         verify(adapter, timeout(2000)).generateRecap(any(), eq(MODEL),
                 eq(AiAnalysis.briefInstruction("Russian")), eq(EXPORT));
-        verify(messenger, timeout(2000)).sendSensitive(OWNER, "Ответ", null);
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq("Ответ"), any(InlineKeyboardMarkup.class));
     }
 
     private AiProviders.Model fixtureModel(AiVault.Profile profile) {
@@ -4463,7 +4453,7 @@ class BotAiFlowTest {
             verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("Position: 2"),
                     any(InlineKeyboardMarkup.class));
             release.countDown();
-            verify(messenger, timeout(2000)).sendSensitive(OWNER, "Verified recap", null);
+            verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq("Verified recap"), any(InlineKeyboardMarkup.class));
         } finally {
             release.countDown();
         }
@@ -4496,12 +4486,11 @@ class BotAiFlowTest {
                                 && value.contains("Waiting for the model") && !value.contains("%")), any());
             }
             release.countDown();
-            verify(messenger, timeout(2000)).sendSensitive(OWNER, "Delivered without a time estimate", null);
-            verify(messenger, timeout(2000)).tryEditMessage(eq(OWNER), eq(123),
-                    org.mockito.ArgumentMatchers.contains("Recap sent"),
+            verify(messenger, timeout(2000)).tryEditSensitiveText(eq(OWNER), eq(123),
+                    eq("Delivered without a time estimate"),
                     org.mockito.ArgumentMatchers.argThat(keyboard -> keyboard.getKeyboard().stream()
                             .flatMap(List::stream).map(button -> button.getCallbackData().split(":")[1])
-                            .toList().equals(List.of("another", "export"))));
+                            .toList().equals(List.of("another", "export", "pass"))));
             verify(messenger).sendAiStatusGetId(eq(OWNER), anyString(), any());
         } finally {
             release.countDown();
@@ -4580,7 +4569,7 @@ class BotAiFlowTest {
             assertThat(finishProvider.await(5, TimeUnit.SECONDS)).isTrue();
             return "Synthetic result";
         });
-        when(messenger.sendSensitive(OWNER, "Synthetic result", null)).thenAnswer(call -> {
+        when(messenger.sendSensitive(eq(OWNER), eq("Synthetic result"), any(InlineKeyboardMarkup.class))).thenAnswer(call -> {
             sending.countDown();
             assertThat(finishSending.await(5, TimeUnit.SECONDS)).isTrue();
             return false;
@@ -4595,10 +4584,8 @@ class BotAiFlowTest {
 
             // Change the stage while an earlier Telegram edit is in flight.
             finishProvider.countDown();
-            assertThat(sending.await(2, TimeUnit.SECONDS)).isTrue();
             finishOlderEdit.countDown();
-            verify(messenger, timeout(2000)).tryEditMessage(eq(OWNER), eq(135),
-                    org.mockito.ArgumentMatchers.contains("Sending the recap"), any());
+            assertThat(sending.await(2, TimeUnit.SECONDS)).isTrue();
 
             finishSending.countDown();
             verify(messenger, timeout(2000)).tryEditMessage(eq(OWNER), eq(135),
@@ -4640,7 +4627,7 @@ class BotAiFlowTest {
             verify(messenger, timeout(2000)).tryEditMessage(eq(OWNER), eq(136),
                     org.mockito.ArgumentMatchers.contains("cancelled"),
                     org.mockito.ArgumentMatchers.argThat(keyboard -> keyboard.getKeyboard().isEmpty()));
-            verify(messenger, never()).sendSensitive(OWNER, "Unexpected cancelled answer", null);
+            verify(messenger, never()).sendSensitive(eq(OWNER), eq("Unexpected cancelled answer"), any(InlineKeyboardMarkup.class));
         } finally {
             release.countDown();
         }
@@ -4720,7 +4707,7 @@ class BotAiFlowTest {
             verify(messenger, timeout(2000)).tryEditMessage(eq(OWNER), eq(137),
                     org.mockito.ArgumentMatchers.contains("cancelled"),
                     org.mockito.ArgumentMatchers.argThat(keyboard -> keyboard.getKeyboard().isEmpty()));
-            verify(messenger, never()).sendSensitive(OWNER, "No answer after cancel", null);
+            verify(messenger, never()).sendSensitive(eq(OWNER), eq("No answer after cancel"), any(InlineKeyboardMarkup.class));
         } finally {
             startRecap.countDown();
             releaseProvider.countDown();
@@ -4832,7 +4819,11 @@ class BotAiFlowTest {
         flow.pumpRecaps();
         awaitAnalysisWorkers();
         assertThat(quota.free(OWNER).remaining()).isZero();
-        assertThat(currentActions()).contains("ai:plans");
+        var keyboard = org.mockito.ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
+        verify(messenger).tryEditSensitiveText(eq(OWNER), eq(901),
+                org.mockito.ArgumentMatchers.contains("Balance: 0 tokens"), keyboard.capture());
+        assertThat(keyboard.getValue().getKeyboard().stream().flatMap(List::stream)
+                .map(InlineKeyboardButton::getCallbackData)).contains("ai:plans", "ai:pass");
         callback(OWNER,lastButton("ai:another:"));
         assertThat(flow.message(message(OWNER,"What happened next?"))).isTrue();
         assertThat(quota.pending().getFirst().bonus()).isTrue();
@@ -5217,7 +5208,7 @@ class BotAiFlowTest {
         flow.scheduleRecap(OWNER, 7, "first", offer, 61, "document");
         awaitWorkers("scheduledDownloads");
         awaitAnalysisWorkers();
-        verify(messenger).sendSensitive(OWNER, "Scheduled answer", null);
+        verify(messenger).sendSensitive(eq(OWNER), eq("Scheduled answer"), any(InlineKeyboardMarkup.class));
         assertThat(vault.activeProfile(OWNER).orElseThrow().credential()).isNotEqualTo(chosen.credential());
         vault.delete(OWNER, "openai", chosen.credential().revision());
         flow.scheduleRecap(OWNER, 7, "second", vault.offer(OWNER, 62, bytes(EXPORT).length), 62, "document");
@@ -5271,7 +5262,7 @@ class BotAiFlowTest {
         flow.scheduleRecap(OWNER, 7, "busy", vault.offer(OWNER, 72, bytes(EXPORT).length), 72, "document");
         awaitWorkers("scheduledDownloads");
         assertThat(quota.pending()).hasSize(1);
-        assertThat(quota.cancelPending(OWNER)).isTrue();
+        assertThat(quota.cancelPending(OWNER)).contains(0);
 
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         vault.revokeVerification(OWNER, vault.activeProfile(OWNER).orElseThrow().credential());
@@ -5315,11 +5306,13 @@ class BotAiFlowTest {
         flow.scheduleRecap(OWNER, 7, "legacy", vault.offer(OWNER, 83, bytes(EXPORT).length), 83, "document");
         awaitWorkers("scheduledDownloads");
         assertThat(quota.pending()).singleElement().extracting(RecapQuota.Entry::ceiling).isEqualTo(1);
-        assertThat(quota.cancelPending(OWNER)).isTrue();
+        assertThat(quota.cancelPending(OWNER)).contains(0);
 
         when(passes.active(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("paid-auto", 0, 20, 1048575)));
         flow.scheduleRecap(OWNER, 7, "paid", vault.offer(OWNER, 84, bytes(EXPORT).length), 84, "document");
         awaitWorkers("scheduledDownloads");
         assertThat(quota.pending()).singleElement().extracting(RecapQuota.Entry::ceiling).isEqualTo(12);
+        verify(messenger, never()).sendAiStatusGetId(eq(OWNER), anyString(), any());
+        verify(messenger, never()).sendSensitive(eq(OWNER), eq("Your request is queued."), any());
     }
 }
