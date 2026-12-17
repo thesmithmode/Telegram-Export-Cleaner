@@ -93,6 +93,7 @@ class BotAiFlowTest {
                 messenger.sendSensitive(call.getArgument(0), call.getArgument(1), call.getArgument(2))
                         ? answerId.incrementAndGet() : 0);
         when(messenger.deleteSensitiveMessage(anyLong(), anyInt())).thenReturn(true);
+        when(messenger.removeInlineKeyboard(anyLong(), anyInt())).thenReturn(true);
         when(messenger.askSensitiveReply(anyLong(), anyString())).thenReturn(99);
         var i18n = new BotI18n(new BotI18nConfig().botMessageSource());
         var providers = mock(AiProviders.class);
@@ -807,7 +808,7 @@ class BotAiFlowTest {
     }
 
     @Test
-    void duplicateRecoveryClicksStayBlockedUntilCancelledDeliveryIsAcknowledged() throws Exception {
+    void duplicateRecoveryClicksStayBlockedUntilFinalDeliveryIsAcknowledged() throws Exception {
         var passes = paidAccess();
         String id = managedRecovery("Saved answer");
         var sending = new CountDownLatch(1);
@@ -820,7 +821,6 @@ class BotAiFlowTest {
             callback(OWNER, "ai:redeliver:" + id);
             assertThat(sending.await(3, TimeUnit.SECONDS)).isTrue();
             callback(OWNER, "ai:retry:" + id);
-            assertThat(flow.stopAnalysis(OWNER)).isNotNull();
             assertThat(flow.stopAnalysis(OWNER)).isNull();
             callback(OWNER, "ai:redeliver:" + id);
             verify(messenger, org.mockito.Mockito.times(2)).sendSensitive(eq(OWNER),
@@ -1997,6 +1997,117 @@ class BotAiFlowTest {
         callback(OWNER, stale);
         assertThat(vault.activeProfile(OWNER).orElseThrow().credential().provider()).isEqualTo("minimax");
         verify(adapter, never()).probeRecap(any(), any());
+    }
+
+    @Test
+    void continuationSurvivesCancellingQueuedFollowUp() throws Exception {
+        var quota = serviceAccess();
+        String export = register(EXPORT);
+        callback(OWNER, "ai:export:" + export);
+        callback(OWNER, lastButton("ai:summary:"));
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        String follow = lastButton("ai:another:");
+        callback(OWNER, follow, 901);
+        assertThat(flow.message(message(OWNER, "Follow-up to cancel"))).isTrue();
+        assertThat(quota.pending()).hasSize(1);
+        assertThat(flow.stopAnalysis(OWNER)).isEqualTo(BotAiFlow.CancelNotice.QUEUED);
+        callback(OWNER, follow, 901);
+        assertThat(flow.message(message(OWNER, "Try again"))).isTrue();
+        assertThat(quota.pending()).hasSize(1);
+    }
+
+    @Test
+    void lastPartRejectsCancellationDuringSend() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn("Final visible answer");
+        var cancellation = new java.util.concurrent.atomic.AtomicReference<BotAiFlow.CancelNotice>();
+        when(messenger.sendSensitiveGetId(eq(OWNER), eq("Final visible answer"), any())).thenAnswer(call -> {
+            cancellation.set(flow.stopAnalysis(OWNER));
+            return 901;
+        });
+        String export = register(EXPORT);
+        callback(OWNER, "ai:export:" + export);
+        callback(OWNER, lastButton("ai:summary:"));
+        awaitAnalysisWorkers();
+        assertThat(vault.answerMessage(OWNER, export)).isEqualTo(901);
+        assertThat(cancellation.get()).isNull();
+    }
+
+    @Test
+    void databaseFailureAfterTelegramAckDoesNotOfferFullAnswerAgain() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn("Final visible answer");
+        String export = register(EXPORT);
+        jdbc.execute("""
+                CREATE TRIGGER review_fail_last_ack BEFORE UPDATE OF unsent ON ai_recap_recovery
+                WHEN NEW.unsent IS NULL BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END
+                """);
+        callback(OWNER, "ai:export:" + export);
+        callback(OWNER, lastButton("ai:summary:"));
+        awaitAnalysisWorkers();
+        verify(messenger).sendSensitiveGetId(eq(OWNER), eq("Final visible answer"), any());
+        var pending = vault.pendingDelivery(OWNER, export);
+        assertThat(pending.flatMap(id -> vault.unsentAnswer(OWNER, id))).isEmpty();
+        jdbc.execute("DROP TRIGGER review_fail_last_ack");
+        flow.retryReceipts();
+        assertThat(vault.pendingDelivery(OWNER, export)).isEmpty();
+        assertThat(vault.answerMessage(OWNER, export)).isEqualTo(901);
+    }
+
+    @Test
+    void keyboardCleanupRetriesOnlyThePreviousMessage() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String export = register(EXPORT);
+        vault.rememberAnswerMessage(OWNER, export, 811);
+        when(messenger.removeInlineKeyboard(OWNER, 811)).thenReturn(false, false, true);
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn("New answer");
+        callback(OWNER, "ai:export:" + export);
+        callback(OWNER, lastButton("ai:summary:"));
+        awaitAnalysisWorkers();
+        assertThat(vault.pendingKeyboards()).containsExactly(new AiVault.Keyboard(OWNER, 811));
+        flow.retryReceipts();
+        flow.retryReceipts();
+        assertThat(vault.pendingKeyboards()).isEmpty();
+        verify(messenger, never()).removeInlineKeyboard(OWNER, 901);
+    }
+
+    @Test
+    void retryAfterCommittedServiceDeliveryDoesNotSettleTwice() throws Exception {
+        serviceAccess();
+        String export = register(EXPORT);
+        callback(OWNER, "ai:export:" + export);
+        callback(OWNER, lastButton("ai:summary:"));
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        String id = lastButton("ai:another:").substring("ai:another:".length());
+        vault.saveReceipt(new AiVault.Receipt(OWNER, id, 0, 901, 0));
+        flow.retryReceipts();
+        assertThat(vault.receipts()).isEmpty();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM recap_usage", Integer.class)).isOne();
+        verify(messenger, never()).removeInlineKeyboard(OWNER, 901);
+    }
+
+    @Test
+    void delayedPartialAcknowledgementPreservesOnlyUndeliveredText() {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String export = register(EXPORT);
+        String id = vault.rememberRecap(OWNER, export, vault.credentials(OWNER).getFirst(),
+                "Question", false, MODEL, "Sent🌿tail");
+        var receipt = new AiVault.Receipt(OWNER, id, 4, 701, 700);
+        vault.saveReceipt(receipt);
+        callback(OWNER, "ai:export:" + export);
+        assertThat(vault.unsentAnswer(OWNER, id)).isEmpty();
+        flow.retryReceipts();
+        assertThat(vault.unsentAnswer(OWNER, id)).contains("tail");
+        verify(messenger).deleteSensitiveMessage(OWNER, 700);
+        vault.saveReceipt(receipt);
+        flow.retryReceipts();
+        assertThat(vault.unsentAnswer(OWNER, id)).contains("tail");
+        vault.saveReceipt(receipt);
+        vault.forgetRecap(OWNER, id);
+        flow.retryReceipts();
+        assertThat(vault.receipts()).isEmpty();
     }
 
     @Test

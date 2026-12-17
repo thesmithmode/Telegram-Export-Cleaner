@@ -56,7 +56,8 @@ public class BotExportStatusNotifier {
             // The delivered file already has a localized caption and the recap button.
             // Only retire the bot's own progress card. Keep the edit fallback on failure.
             boolean delivered = switch (type) {
-                case EXPORT_COMPLETED -> payload.getMessagesCount() != null && payload.getMessagesCount() > 0;
+                case EXPORT_COMPLETED -> payload.getMessagesCount() != null && (payload.getMessagesCount() > 0
+                        || payload.getMessagesCount() == 0 && "bot".equals(payload.getSource()));
                 case EXPORT_FAILED -> jobProducer.hasFailureNotice(payload.getTaskId(), message.chatId());
                 default -> false;
             };

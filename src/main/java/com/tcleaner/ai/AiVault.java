@@ -567,7 +567,7 @@ public class AiVault {
                                                   retryable, expires_at, model_id, input_budget, output_tokens, disable_thinking, unsent, effort)
                     SELECT ?, owner, id, ?, ?, ?, ?, expires_at, ?, ?, ?, ?, ?, ? FROM ai_exports
                     WHERE owner = ? AND id = ? AND expires_at > ?
-                    ON CONFLICT(owner, export_id) DO UPDATE SET id = excluded.id, provider = excluded.provider,
+                    ON CONFLICT(owner, export_id, delivered) DO UPDATE SET id = excluded.id, provider = excluded.provider,
                         revision = excluded.revision, instruction = excluded.instruction,
                         retryable = excluded.retryable, expires_at = excluded.expires_at, model_id = excluded.model_id,
                         input_budget = excluded.input_budget, output_tokens = excluded.output_tokens, effort = excluded.effort,
@@ -613,7 +613,38 @@ public class AiVault {
                 .or(() -> recovery(owner, id).map(Recovery::instruction));
     }
 
-    /** Locate an interrupted delivery without exposing or decrypting its contents. */
+    public record Receipt(long owner, String id, int remaining, int messageId, int obsolete) { }
+
+    public void saveReceipt(Receipt receipt) {
+        db.update("INSERT OR REPLACE INTO ai_delivery_receipts VALUES(?,?,?,?,?)",
+                receipt.id(), receipt.owner(), receipt.remaining(), receipt.messageId(), receipt.obsolete());
+    }
+
+    public java.util.List<Receipt> receipts() {
+        return db.query("SELECT owner,id,remaining,message_id,obsolete FROM ai_delivery_receipts",
+                (r, i) -> new Receipt(r.getLong(1), r.getString(2), r.getInt(3), r.getInt(4), r.getInt(5)));
+    }
+
+    public void clearReceipt(Receipt receipt) {
+        db.update("DELETE FROM ai_delivery_receipts WHERE id=? AND owner=? AND message_id=?",
+                receipt.id(), receipt.owner(), receipt.messageId());
+    }
+
+    public void retryKeyboard(long owner, int messageId) {
+        db.update("INSERT OR IGNORE INTO ai_keyboard_cleanup VALUES(?,?,unixepoch()+86400)", owner, messageId);
+    }
+
+    public record Keyboard(long owner, int messageId) { }
+
+    public java.util.List<Keyboard> pendingKeyboards() {
+        return db.query("SELECT owner,message_id FROM ai_keyboard_cleanup WHERE expires>unixepoch()",
+                (r, i) -> new Keyboard(r.getLong(1), r.getInt(2)));
+    }
+
+    public void keyboardRemoved(long owner, int messageId) {
+        db.update("DELETE FROM ai_keyboard_cleanup WHERE owner=? AND message_id=?", owner, messageId);
+    }
+
     public int answerMessage(long owner, String exportId) {
         return db.query("""
                 SELECT answer_message_id FROM ai_exports WHERE owner=? AND id=?
@@ -633,6 +664,16 @@ public class AiVault {
     }
 
     public java.util.Optional<String> unsentAnswer(long owner, String id) {
+        if (hasReceipt(owner, id)) return java.util.Optional.empty();
+        return checkpointText(owner, id);
+    }
+
+    public boolean hasReceipt(long owner, String id) {
+        return Boolean.TRUE.equals(db.queryForObject(
+                "SELECT EXISTS(SELECT 1 FROM ai_delivery_receipts WHERE owner=? AND id=?)", Boolean.class, owner, id));
+    }
+
+    public java.util.Optional<String> checkpointText(long owner, String id) {
         return db.query("""
                 SELECT r.unsent FROM ai_recap_recovery r JOIN ai_exports e
                 ON e.id = r.export_id AND e.owner = r.owner
@@ -646,7 +687,7 @@ public class AiVault {
         if (remaining == null) {
             // Keep the continuation button valid while clearing the delivered text.
             return db.update("""
-                    UPDATE ai_recap_recovery SET unsent = NULL, retryable = 0
+                    UPDATE OR REPLACE ai_recap_recovery SET unsent = NULL, retryable = 0, delivered = 1
                     WHERE owner = ? AND id = ? AND unsent IS NOT NULL
                     """,
                     owner, id) == 1;
@@ -691,12 +732,13 @@ public class AiVault {
     }
 
     public void forgetRecap(long owner, String id) {
-        db.update("DELETE FROM ai_recap_recovery WHERE owner = ? AND id = ?", owner, id);
+        db.update("DELETE FROM ai_recap_recovery WHERE owner = ? AND id = ? AND delivered=0", owner, id);
     }
 
     @Scheduled(fixedDelay = 600_000)
     public void purgeExpired() {
         long now = Instant.now().getEpochSecond();
+        db.update("DELETE FROM ai_keyboard_cleanup WHERE expires <= ?", now);
         db.update("DELETE FROM ai_shorter_questions WHERE expires_at <= ?", now);
         db.update("DELETE FROM ai_recap_recovery WHERE expires_at <= ?", now);
         db.update("DELETE FROM ai_exports WHERE expires_at <= ?", now);
