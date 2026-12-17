@@ -78,6 +78,11 @@ class RecapQuota {
         });
     }
 
+    boolean bindScreen(long owner, String id, int messageId) {
+        return db.update("UPDATE recap_jobs SET screen=? WHERE owner=? AND id=?",
+                messageId, owner, id) == 1;
+    }
+
     List<Entry> pending() {
         // Enqueue caps the queue at 500. A shorter prefix can starve all later
         // users when the first conversations are locked by unrelated requests.
@@ -98,9 +103,8 @@ class RecapQuota {
                         Boolean.class, pass.id()));
     }
 
-    boolean exists(Entry job) {
-        return Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM recap_jobs WHERE id=? AND stage=?)",
-                Boolean.class, job.id, job.stage));
+    java.util.Optional<Entry> current(Entry job) {
+        return entries("WHERE owner=? AND id=? AND stage=?", job.owner, job.id, job.stage).stream().findFirst();
     }
 
     @org.springframework.scheduling.annotation.Scheduled(fixedDelay = 3_600_000)
@@ -126,8 +130,9 @@ class RecapQuota {
                 Boolean.class, owner));
     }
 
-    boolean cancelPending(long owner) {
-        return db.update("DELETE FROM recap_jobs WHERE owner=? AND stage='queued'", owner) == 1;
+    java.util.Optional<Integer> cancelPending(long owner) {
+        return db.query("DELETE FROM recap_jobs WHERE owner=? AND stage='queued' RETURNING screen",
+                (rs, row) -> rs.getInt(1), owner).stream().findFirst();
     }
 
     boolean cancel(long owner, String id) {

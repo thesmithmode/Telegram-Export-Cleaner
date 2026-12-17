@@ -248,7 +248,9 @@ class AiVaultTest {
         assertThat(vault.advanceDelivery(42, old, null)).isFalse();
         assertThat(vault.unsentAnswer(42, next)).contains("new answer");
         assertThat(vault.advanceDelivery(42, next, null)).isTrue();
-        assertThat(vault.recovery(42, next)).isEmpty();
+        assertThat(vault.unsentAnswer(42, next)).isEmpty();
+        assertThat(vault.recovery(42, next).orElseThrow().retryable()).isFalse();
+        assertThat(vault.advanceDelivery(42, next, null)).isFalse();
     }
 
     @Test
