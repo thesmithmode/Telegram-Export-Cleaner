@@ -417,6 +417,13 @@ jobs:
                 return
               fi
 
+              # Stop Java before reading the changelog: a running candidate could
+              # otherwise migrate between the check and the old image starting.
+              if ! candidate_compose stop java-bot ||
+                 ! deployment_check_named_connections "$HOST_DATA_PATH/dashboard/dashboard.db" "$PREV_JAVA_ID"; then
+                echo "FAIL: rollback blocked; preserve the current database for recovery"
+                return 1
+              fi
               IMAGE_TAG=rollback previous_compose \
                 up -d --force-recreate --remove-orphans --wait --wait-timeout 300
             }
@@ -427,6 +434,9 @@ jobs:
               echo "FAIL: image pull failed; preserving previous stack"
               exit 1
             fi
+            CANDIDATE_JAVA_IMAGE=$(candidate_compose config --format json |
+              python3 -c 'import json, sys; print(json.load(sys.stdin)["services"]["java-bot"]["image"])') || exit 1
+            deployment_check_named_connections "$HOST_DATA_PATH/dashboard/dashboard.db" "$CANDIDATE_JAVA_IMAGE" || exit 1
             chmod 700 "$RELEASE_GUARD"
             RELEASE_GUARD_HANDOFF=$(mktemp)
             cleanup_pre_compose() {

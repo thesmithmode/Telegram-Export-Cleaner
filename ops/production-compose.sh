@@ -136,3 +136,35 @@ telegram-export-java-bot dashboard /data/stats
 telegram-export-worker cache /data/cache
 MOUNTS
 }
+
+# A pre-named-connections image cannot write the migrated credentials tables.
+# Inspect the live SQLite changelog (including WAL), then the actual image's jar.
+deployment_check_named_connections() {
+  local db=$1 image=$2 state
+  if [[ ! -f "$db" ]]; then
+    [[ "${REQUIRE_DASHBOARD_DB:-0}" != 1 ]] && return 0
+    echo "FAIL: dashboard database is missing; refusing image start" >&2
+    return 1
+  fi
+  if ! state=$(python3 - "$db" <<'PYCODE'
+import pathlib, sqlite3, sys
+try:
+    uri = pathlib.Path(sys.argv[1]).resolve().as_uri() + "?mode=ro"
+    with sqlite3.connect(uri, uri=True, timeout=5) as db:
+        count = db.execute("SELECT count(*) FROM DATABASECHANGELOG WHERE ID=? AND AUTHOR=? AND FILENAME LIKE ?",
+                           ("named-connections", "app", "%/ai-analysis.sql")).fetchone()[0]
+    print("migrated" if count else "unmigrated")
+except (OSError, sqlite3.Error, ValueError):
+    sys.exit(1)
+PYCODE
+  ); then
+    echo "FAIL: cannot verify dashboard migration state; refusing image start" >&2
+    return 1
+  fi
+  if [[ "$state" == migrated ]] && ! docker run --rm --pull=never --network none --read-only \
+      --entrypoint sh "$image" -c \
+      "unzip -p /app/app.jar BOOT-INF/classes/db/changelog/ai-analysis.sql | grep -Fxq -- '--changeset app:named-connections'"; then
+    echo "FAIL: image does not prove named-connections support; refusing image start" >&2
+    return 1
+  fi
+}

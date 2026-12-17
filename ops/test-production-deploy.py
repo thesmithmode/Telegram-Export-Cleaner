@@ -89,6 +89,74 @@ class ProductionComposeTests(unittest.TestCase):
             }
             return result, trace.read_text().splitlines() if trace.exists() else [], files
 
+    def test_named_connection_guard_fails_closed_and_allows_compatible_images(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "dashboard.db"
+            def check(mode, image_ok=True):
+                script = r"""
+                    source "$LIBRARY"
+                    docker() { [[ $IMAGE_OK == 1 ]]; }
+                    deployment_check_named_connections "$DB" example:image
+                """
+                return subprocess.run(["bash", "-ec", script], capture_output=True, text=True,
+                    env={**os.environ, "LIBRARY": str(LIBRARY), "DB": str(db),
+                         "IMAGE_OK": str(int(image_ok)), "REQUIRE_DASHBOARD_DB": mode}).returncode
+            self.assertEqual(check("0", False), 0)
+            self.assertNotEqual(check("1", True), 0)
+            with sqlite3.connect(db) as conn:
+                conn.execute("CREATE TABLE DATABASECHANGELOG (ID TEXT, AUTHOR TEXT, FILENAME TEXT)")
+            self.assertEqual(check("1", False), 0)
+            with sqlite3.connect(db) as conn:
+                conn.execute("INSERT INTO DATABASECHANGELOG VALUES (?, ?, ?)",
+                             ("named-connections", "app", "db/changelog/ai-analysis.sql"))
+            self.assertNotEqual(check("1", False), 0)
+            self.assertEqual(check("1", True), 0)
+            db.write_bytes(b"corrupt")
+            self.assertNotEqual(check("1", True), 0)
+
+    def test_named_connection_guard_covers_deploy_and_stopped_rollback(self):
+        workflow = (LIBRARY.parent.parent / ".github/workflows/build.yml").read_text()
+        rollback = workflow.split("            rollback() {", 1)[1].split("            # If pull/up fails", 1)[0]
+        self.assertLess(rollback.index('candidate_compose stop java-bot'),
+                        rollback.index('deployment_check_named_connections'))
+        self.assertLess(rollback.index('deployment_check_named_connections'),
+                        rollback.index('IMAGE_TAG=rollback previous_compose'))
+        deploy = workflow.split('            if ! candidate_compose pull;', 1)[1]
+        self.assertLess(deploy.index('deployment_check_named_connections'),
+                        deploy.index('candidate_compose up -d --remove-orphans'))
+
+    def test_rollback_stops_java_and_never_starts_incompatible_image(self):
+        import sqlite3
+        workflow = (LIBRARY.parent.parent / ".github/workflows/build.yml").read_text()
+        block = workflow.split("            rollback() {", 1)[1].split("            # If pull/up fails", 1)[0]
+        block = "rollback() {" + textwrap.dedent(block)
+        with tempfile.TemporaryDirectory() as tmp:
+            dashboard = Path(tmp) / "dashboard"
+            dashboard.mkdir()
+            db = dashboard / "dashboard.db"
+            with sqlite3.connect(db) as conn:
+                conn.execute("CREATE TABLE DATABASECHANGELOG (ID TEXT, AUTHOR TEXT, FILENAME TEXT)")
+                conn.execute("INSERT INTO DATABASECHANGELOG VALUES (?, ?, ?)",
+                             ("named-connections", "app", "db/changelog/ai-analysis.sql"))
+            for supported, stop_ok in ((False, True), (True, True), (True, False)):
+                with self.subTest(supported=supported, stop_ok=stop_ok):
+                    script = r"""
+                        source "$LIBRARY"
+                        candidate_compose() { echo stop-java; [[ $STOP_OK == 1 ]]; }
+                        previous_compose() { echo start-previous; }
+                        docker() { [[ $SUPPORTED == 1 ]]; }
+                    """ + block + "\nrollback"
+                    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                        env={**os.environ, "LIBRARY": str(LIBRARY), "HOST_DATA_PATH": tmp,
+                             "PREV_JAVA_ID": "old", "PREV_WORKER_ID": "old-worker",
+                             "CANDIDATE_WORKER_MAY_HAVE_RUN": "0", "REQUIRE_DASHBOARD_DB": "1",
+                             "SUPPORTED": str(int(supported)), "STOP_OK": str(int(stop_ok))})
+                    allowed = supported and stop_ok
+                    self.assertEqual(result.returncode == 0, allowed, result.stdout)
+                    self.assertIn("stop-java", result.stdout)
+                    self.assertEqual("start-previous" in result.stdout, allowed, result.stdout)
+
     def test_backup_error_never_publishes_or_rotates_an_empty_database(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
