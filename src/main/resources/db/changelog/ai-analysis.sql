@@ -126,3 +126,7 @@ CREATE TABLE ai_schedules (
     owner INTEGER NOT NULL, instruction BLOB, key_id TEXT, revision TEXT NOT NULL,
     enabled_at INTEGER NOT NULL, last_task TEXT
 );
+
+--changeset app:recap-answer-message
+ALTER TABLE ai_exports ADD COLUMN answer_message_id INTEGER NOT NULL DEFAULT 0;
+--rollback ALTER TABLE ai_exports DROP COLUMN answer_message_id;

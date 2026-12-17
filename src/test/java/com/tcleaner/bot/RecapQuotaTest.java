@@ -47,6 +47,21 @@ class RecapQuotaTest {
     }
 
     @Test
+    void refreshesTheScreenAfterAQueueSnapshotAndPersistsTheRunningReplacement() {
+        var queued = enqueue(quota.free(1), false);
+        assertThat(quota.bindScreen(2, queued.id(), 88)).isFalse();
+        assertThat(quota.bindScreen(1, queued.id(), 89)).isTrue();
+        assertThat(quota.current(queued).orElseThrow().screen()).isEqualTo(89);
+        quota.reserve(queued, 100);
+        assertThat(quota.current(queued)).isEmpty();
+        assertThat(quota.bindScreen(1, queued.id(), 90)).isTrue();
+        var running = quota.pending().getFirst();
+        assertThat(running.screen()).isEqualTo(90);
+        quota.release(running);
+        assertThat(quota.bindScreen(1, queued.id(), 91)).isFalse();
+    }
+
+    @Test
     void permanentlyUndeliverableAnswerReturnsHoldWithoutStartingPeriod() {
         var job = enqueue(quota.free(1), false);
         quota.reserve(job, 100);

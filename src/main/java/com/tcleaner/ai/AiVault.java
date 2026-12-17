@@ -614,6 +614,16 @@ public class AiVault {
     }
 
     /** Locate an interrupted delivery without exposing or decrypting its contents. */
+    public int answerMessage(long owner, String exportId) {
+        return db.query("""
+                SELECT answer_message_id FROM ai_exports WHERE owner=? AND id=?
+                """, (rs, row) -> rs.getInt(1), owner, exportId).stream().findFirst().orElse(0);
+    }
+
+    public void rememberAnswerMessage(long owner, String exportId, int messageId) {
+        db.update("UPDATE ai_exports SET answer_message_id=? WHERE owner=? AND id=?", messageId, owner, exportId);
+    }
+
     public java.util.Optional<String> pendingDelivery(long owner, String exportId) {
         return db.query("""
                 SELECT id FROM ai_recap_recovery
