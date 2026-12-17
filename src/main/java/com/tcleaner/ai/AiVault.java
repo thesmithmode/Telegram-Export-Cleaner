@@ -615,19 +615,29 @@ public class AiVault {
 
     public record Receipt(long owner, String id, int remaining, int messageId, int obsolete) { }
 
+    // Keep confirmed offsets available even during a transient SQLite write outage.
+    private final java.util.Map<String, Receipt> volatileReceipts = new java.util.concurrent.ConcurrentHashMap<>();
+
     public void saveReceipt(Receipt receipt) {
-        db.update("INSERT OR REPLACE INTO ai_delivery_receipts VALUES(?,?,?,?,?)",
-                receipt.id(), receipt.owner(), receipt.remaining(), receipt.messageId(), receipt.obsolete());
+        try {
+            db.update("INSERT OR REPLACE INTO ai_delivery_receipts VALUES(?,?,?,?,?)",
+                    receipt.id(), receipt.owner(), receipt.remaining(), receipt.messageId(), receipt.obsolete());
+        } catch (org.springframework.dao.DataAccessException unavailable) {
+            volatileReceipts.put(receipt.id(), receipt);
+        }
     }
 
     public java.util.List<Receipt> receipts() {
-        return db.query("SELECT owner,id,remaining,message_id,obsolete FROM ai_delivery_receipts",
+        var pending = db.query("SELECT owner,id,remaining,message_id,obsolete FROM ai_delivery_receipts",
                 (r, i) -> new Receipt(r.getLong(1), r.getString(2), r.getInt(3), r.getInt(4), r.getInt(5)));
+        pending.addAll(volatileReceipts.values());
+        return pending;
     }
 
     public void clearReceipt(Receipt receipt) {
         db.update("DELETE FROM ai_delivery_receipts WHERE id=? AND owner=? AND message_id=?",
                 receipt.id(), receipt.owner(), receipt.messageId());
+        volatileReceipts.remove(receipt.id(), receipt);
     }
 
     public void retryKeyboard(long owner, int messageId) {
@@ -669,6 +679,8 @@ public class AiVault {
     }
 
     public boolean hasReceipt(long owner, String id) {
+        var pending = volatileReceipts.get(id);
+        if (pending != null) return pending.owner() == owner;
         return Boolean.TRUE.equals(db.queryForObject(
                 "SELECT EXISTS(SELECT 1 FROM ai_delivery_receipts WHERE owner=? AND id=?)", Boolean.class, owner, id));
     }
@@ -729,6 +741,14 @@ public class AiVault {
                 Arrays.fill(plain, (byte) 0);
             }
         }, owner, id, Instant.now().getEpochSecond()).stream().findFirst();
+    }
+
+    public void preserveContinuation(long owner, String id) {
+        // Buttons issued before the delivered flag was introduced still identify the original answer.
+        db.update("""
+                UPDATE OR IGNORE ai_recap_recovery SET delivered=1
+                WHERE owner=? AND id=? AND retryable=0 AND unsent IS NULL AND delivered=0
+                """, owner, id);
     }
 
     public void forgetRecap(long owner, String id) {
