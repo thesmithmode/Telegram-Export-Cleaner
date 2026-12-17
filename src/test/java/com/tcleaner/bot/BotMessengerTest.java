@@ -82,6 +82,30 @@ class BotMessengerTest {
     }
 
     @Test
+    void privateAnswerEditKeepsPlainTextAndTreatsAnAlreadyAppliedEditAsSuccess() throws TelegramApiException {
+        setupMessenger();
+        var controls = InlineKeyboardMarkup.builder().keyboard(List.of()).build();
+        var applied = new Message();
+        when(mockTelegramClient.execute(any(EditMessageText.class)))
+                .thenReturn(applied)
+                .thenThrow(telegramRequestException(400, "Bad Request: message is not modified"))
+                .thenThrow(new TelegramApiException("connection lost"))
+                .thenThrow(new TelegramApiException());
+
+        assertTrue(botMessenger.tryEditSensitiveText(42, 31, "answer <a>", controls));
+        assertTrue(botMessenger.tryEditSensitiveText(42, 31, "answer <a>", controls));
+        org.junit.jupiter.api.Assertions.assertFalse(botMessenger.tryEditSensitiveText(42, 31, "answer <a>", controls));
+        org.junit.jupiter.api.Assertions.assertFalse(botMessenger.tryEditSensitiveText(42, 31, "answer <a>", controls));
+        var edit = ArgumentCaptor.forClass(EditMessageText.class);
+        verify(mockTelegramClient, times(4)).execute(edit.capture());
+        for (var sent : edit.getAllValues()) {
+            assertEquals(31, sent.getMessageId());
+            assertEquals("answer <a>", sent.getText());
+            assertEquals(controls, sent.getReplyMarkup());
+        }
+    }
+
+    @Test
     void queueEditsUseDroppableBackgroundAdmission() throws TelegramApiException {
         setupMessenger();
         var redis = mock(org.springframework.data.redis.core.StringRedisTemplate.class);

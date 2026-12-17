@@ -79,7 +79,7 @@ class RecapQuota {
     }
 
     boolean bindScreen(long owner, String id, int messageId) {
-        return db.update("UPDATE recap_jobs SET screen=? WHERE owner=? AND id=? AND stage='queued'",
+        return db.update("UPDATE recap_jobs SET screen=? WHERE owner=? AND id=?",
                 messageId, owner, id) == 1;
     }
 
@@ -103,9 +103,8 @@ class RecapQuota {
                         Boolean.class, pass.id()));
     }
 
-    boolean exists(Entry job) {
-        return Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM recap_jobs WHERE id=? AND stage=?)",
-                Boolean.class, job.id, job.stage));
+    java.util.Optional<Entry> current(Entry job) {
+        return entries("WHERE owner=? AND id=? AND stage=?", job.owner, job.id, job.stage).stream().findFirst();
     }
 
     @org.springframework.scheduling.annotation.Scheduled(fixedDelay = 3_600_000)

@@ -1304,6 +1304,39 @@ class BotAiFlowTest {
     }
 
     @Test
+    void longAnswerReplacesProgressWithItsFirstPartAndPutsControlsOnTheLastPart() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String first = "x".repeat(3500);
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn(first + "tail");
+        when(messenger.tryEditSensitiveText(eq(OWNER), eq(731), eq(first), any())).thenReturn(true);
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:summary:"), 731);
+        awaitAnalysisWorkers();
+        var keyboard = org.mockito.ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
+        verify(messenger).tryEditSensitiveText(eq(OWNER), eq(731), eq(first), keyboard.capture());
+        assertThat(keyboard.getValue().getKeyboard()).isEmpty();
+        verify(messenger).sendSensitiveGetId(eq(OWNER), eq("tail"), keyboard.capture());
+        assertThat(cardActions(keyboard.getValue())).anyMatch(action -> action.startsWith("ai:another:"));
+        verify(messenger, never()).sendSensitiveGetId(eq(OWNER), eq(first), any());
+    }
+
+    @Test
+    void failedTerminalEditsRetryAndSendOneRecoveryWithNoExtraModelRequest() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT)))
+                .thenThrow(new AiProviders.Failure(AiProviders.Error.CONTEXT));
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:summary:"), 731);
+        awaitAnalysisWorkers();
+        verify(messenger, timeout(12000)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.startsWith("This export does not fit"), any(InlineKeyboardMarkup.class));
+        assertThat(currentActions()).anyMatch(action -> action.startsWith("ai:recovermodel:"));
+        verify(messenger, org.mockito.Mockito.times(4)).tryEditMessage(eq(OWNER), eq(731),
+                org.mockito.ArgumentMatchers.startsWith("This export does not fit"), any());
+        verify(adapter).generateRecap(any(), any(), anyString(), eq(EXPORT));
+    }
+
+    @Test
     void briefRecapRequestsNaturalLanguageAndPreservesFactsAndLinksWithoutMarkdownNoise() throws Exception {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT)))
@@ -1994,6 +2027,99 @@ class BotAiFlowTest {
                 .map(button -> button.getCallbackData().split(":")[1]))
                 .containsExactly("another", "export", "pass");
         verify(messenger, never()).removeInlineKeyboard(OWNER, 903);
+    }
+
+    @Test
+    void startingAgainFromAnAnswerMovesTheKeyboardAfterSuccessfulDelivery() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn("Recap", "New recap");
+        String export = register(EXPORT);
+        callback(OWNER, "ai:export:" + export);
+        callback(OWNER, lastButton("ai:summary:"));
+        awaitAnalysisWorkers();
+        String back = lastButton("ai:export:");
+        assertThat(back).isEqualTo("ai:export:" + export + ":answer");
+        callback(OWNER, back, 901);
+        verify(messenger, never()).removeInlineKeyboard(OWNER, 901);
+        verify(messenger, never()).tryEditMessageWithOutcome(eq(OWNER), eq(901), anyString(), any());
+        callback(OWNER, lastButton("ai:summary:"));
+        awaitAnalysisWorkers();
+        verify(messenger).removeInlineKeyboard(OWNER, 901);
+        assertThat(vault.answerMessage(OWNER, export)).isEqualTo(902);
+    }
+
+    @Test
+    void returningFromAnOlderAnswerRecordsItsMessageForTheNextRecap() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String export = register(EXPORT);
+        String continuation = vault.rememberRecap(OWNER, export, vault.credentials(OWNER).getFirst(),
+                "Initial recap", false, MODEL);
+        var previous = message(OWNER, "Already delivered");
+        int previousId = previous.getMessageId();
+        when(previous.getReplyMarkup()).thenReturn(InlineKeyboardMarkup.builder()
+                .keyboardRow(new InlineKeyboardRow(InlineKeyboardButton.builder().text("Another question")
+                        .callbackData("ai:another:" + continuation).build())).build());
+        callback(previous, "ai:export:" + export);
+        assertThat(vault.answerMessage(OWNER, export)).isEqualTo(previousId);
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn("Recap after upgrade");
+        callback(OWNER, lastButton("ai:summary:"));
+        awaitAnalysisWorkers();
+        verify(messenger).removeInlineKeyboard(OWNER, previousId);
+        verify(messenger, never()).tryEditMessageWithOutcome(eq(OWNER), eq(previousId), anyString(), any());
+    }
+
+    @Test
+    void navigationPreservesAnAnswerDeliveredAfterItsSnapshotExpires() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String export = register(EXPORT);
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenAnswer(call -> {
+            jdbc.update("DELETE FROM ai_exports WHERE owner=? AND id=?", OWNER, export);
+            return "Answer after expiration";
+        });
+        callback(OWNER, "ai:export:" + export);
+        callback(OWNER, lastButton("ai:summary:"));
+        awaitAnalysisWorkers();
+        assertThat(currentActions()).containsExactly("ai:export:" + export + ":answer", "ai:pass:answer");
+        callback(OWNER, lastButton("ai:pass:"), 901);
+        callback(OWNER, "ai:export:" + export + ":answer", 901);
+        verify(messenger, never()).tryEditMessageWithOutcome(eq(OWNER), eq(901), anyString(), any());
+    }
+
+    @Test
+    void rejectedAdmissionLeavesTheQuestionPromptAvailableForRetry() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String id = vault.rememberRecap(OWNER, register(EXPORT), vault.credentials(OWNER).getFirst(),
+                "Initial recap", false, MODEL);
+        callback(OWNER, "ai:another:" + id, 42);
+        var question = message(OWNER, "Please retry this question");
+        assertThat(flow.message(question, new BotWorkAdmission() {
+            @Override
+            public <T> T start(java.util.function.Supplier<T> action) {
+                return null;
+            }
+        })).isTrue();
+        verify(messenger, never()).deleteSensitiveMessage(OWNER, 99);
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn("New answer");
+        assertThat(flow.message(question)).isTrue();
+        awaitAnalysisWorkers();
+        verify(messenger).deleteSensitiveMessage(OWNER, 99);
+        verify(adapter).generateRecap(any(), any(), eq("Please retry this question"), eq(EXPORT));
+    }
+
+    @Test
+    void fallbackAcknowledgesDeliveryBeforeCleaningUpTheOldStatus() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String export = register(EXPORT);
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn("Answer");
+        when(messenger.deleteSensitiveMessage(OWNER, 731)).thenAnswer(call -> {
+            assertThat(vault.pendingDelivery(OWNER, export)).isEmpty();
+            return false;
+        });
+        callback(OWNER, "ai:export:" + export);
+        callback(OWNER, lastButton("ai:summary:"), 731);
+        awaitAnalysisWorkers();
+        verify(messenger).removeInlineKeyboard(OWNER, 731);
+        assertThat(vault.answerMessage(OWNER, export)).isEqualTo(901);
     }
 
     @Test
@@ -4816,14 +4942,21 @@ class BotAiFlowTest {
         String export = register(EXPORT);
         callback(OWNER,"ai:export:"+export);
         callback(OWNER,lastButton("ai:summary:"));
+        var cancellation = new java.util.concurrent.atomic.AtomicReference<>(BotAiFlow.CancelNotice.STARTED);
+        when(messenger.tryEditSensitiveText(eq(OWNER), eq(901),
+                org.mockito.ArgumentMatchers.contains("Balance: 0 tokens"), any())).thenAnswer(call -> {
+                    cancellation.set(flow.stopAnalysis(OWNER));
+                    return true;
+                });
         flow.pumpRecaps();
         awaitAnalysisWorkers();
+        assertThat(cancellation.get()).isNull();
         assertThat(quota.free(OWNER).remaining()).isZero();
         var keyboard = org.mockito.ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
         verify(messenger).tryEditSensitiveText(eq(OWNER), eq(901),
                 org.mockito.ArgumentMatchers.contains("Balance: 0 tokens"), keyboard.capture());
         assertThat(keyboard.getValue().getKeyboard().stream().flatMap(List::stream)
-                .map(InlineKeyboardButton::getCallbackData)).contains("ai:plans", "ai:pass");
+                .map(InlineKeyboardButton::getCallbackData)).contains("ai:plans:answer", "ai:pass:answer");
         callback(OWNER,lastButton("ai:another:"));
         assertThat(flow.message(message(OWNER,"What happened next?"))).isTrue();
         assertThat(quota.pending().getFirst().bonus()).isTrue();
@@ -4831,6 +4964,28 @@ class BotAiFlowTest {
         awaitAnalysisWorkers();
         assertThat(quota.free(OWNER).remaining()).isZero();
         assertThat(jdbc.queryForObject("SELECT count(*) FROM recap_usage WHERE kind='bonus'",Integer.class)).isOne();
+    }
+
+    @Test
+    void balanceLookupFailureDoesNotMarkADeliveredAnswerAsFailed() throws Exception {
+        var quota = serviceAccess();
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        String export = register(EXPORT);
+        org.mockito.Mockito.doAnswer(call -> {
+            org.mockito.Mockito.doThrow(new org.springframework.dao.DataAccessResourceFailureException("fixture"))
+                    .when(passes).active(OWNER);
+            return 901;
+        }).when(messenger).sendSensitiveGetId(eq(OWNER),
+                org.mockito.ArgumentMatchers.contains("Synthetic answer"), any());
+        callback(OWNER, "ai:export:" + export);
+        callback(OWNER, lastButton("ai:summary:"));
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        assertThat(quota.pendingExport(OWNER)).isEmpty();
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(9);
+        assertThat(vault.answerMessage(OWNER, export)).isEqualTo(901);
+        verify(messenger, never()).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.contains("AI analysis or this export is unavailable"), any());
     }
 
     @Test
@@ -5054,11 +5209,117 @@ class BotAiFlowTest {
         org.mockito.Mockito.doReturn(snapshot).when(quota).pending();
         assertThat(quota.cancel(OWNER, snapshot.getFirst().id())).isTrue();
         flow.pumpRecaps();
-        verify(quota).exists(snapshot.getFirst());
+        verify(quota).current(snapshot.getFirst());
         flow.shutdown();
         flow.pumpRecaps();
         verify(quota, org.mockito.Mockito.times(2)).pending();
         assertThat(quota.queued(OWNER)).isFalse();
+    }
+
+    @Test
+    void pumpUsesTheLatestStatusReferenceEvenWithAnOlderQueueSnapshot() throws Exception {
+        var quota = org.mockito.Mockito.spy(queuedServiceRequest());
+        var snapshot = quota.pending();
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "quota", quota);
+        org.mockito.Mockito.doReturn(snapshot).when(quota).pending();
+        assertThat(quota.bindScreen(OWNER, snapshot.getFirst().id(), 631)).isTrue();
+        when(messenger.tryEditSensitiveText(eq(OWNER), eq(631), anyString(), any())).thenReturn(true);
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        verify(messenger).tryEditMessageWithOutcome(eq(OWNER), eq(631), anyString(), any());
+        verify(messenger).tryEditSensitiveText(eq(OWNER), eq(631),
+                org.mockito.ArgumentMatchers.argThat(text -> text.contains("Synthetic answer")
+                        && !text.contains("Balance:")), any());
+        assertThat(quota.pendingExport(OWNER)).isEmpty();
+    }
+
+    @Test
+    void manualQueueAndItsCancellationReuseTheExistingModeCard() {
+        var quota = serviceAccess();
+        callback(OWNER, "ai:export:" + register(EXPORT), 635);
+        callback(OWNER, lastEditedButton(635, "ai:summary:"), 635);
+        assertThat(quota.pending().getFirst().screen()).isEqualTo(635);
+        verify(messenger, never()).sendAiStatusGetId(eq(OWNER), eq("Your request is queued."), any());
+        callback(OWNER, lastEditedButton(635, "ai:dequeue:"), 635);
+        verify(messenger).tryEditMessageWithOutcome(eq(OWNER), eq(635), anyString(),
+                org.mockito.ArgumentMatchers.argThat(keys -> keys.getKeyboard().isEmpty()));
+        assertThat(quota.pending()).isEmpty();
+    }
+
+    @Test
+    void replacementStatusRemainsBoundWhileTheServiceProviderIsRunning() throws Exception {
+        var quota = serviceAccess();
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var luna = (com.tcleaner.ai.OpenAiRecapService)
+                org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
+        org.mockito.Mockito.doAnswer(call -> {
+            call.getArgument(2, java.util.function.IntConsumer.class).accept(40000);
+            entered.countDown();
+            if (!release.await(5, TimeUnit.SECONDS)) throw new AssertionError("provider was not released");
+            return new com.tcleaner.ai.OpenAiRecapService.Result("Replacement status answer", 40000, 30000, 123);
+        }).when(luna).generateService(anyString(), anyString(), any());
+        callback(OWNER, "ai:export:" + register(EXPORT), 636);
+        String summary = lastEditedButton(636, "ai:summary:");
+        when(messenger.tryEditMessageWithOutcome(eq(OWNER), eq(636), anyString(), any()))
+                .thenReturn(BotMessenger.EditOutcome.PERMANENT_FAILURE);
+        org.mockito.Mockito.doReturn(637, 638).when(messenger).sendAiStatusGetId(eq(OWNER), anyString(), any());
+        when(messenger.tryEditMessageWithOutcome(eq(OWNER), eq(637), anyString(), any()))
+                .thenReturn(BotMessenger.EditOutcome.PERMANENT_FAILURE);
+        callback(OWNER, summary, 636);
+        assertThat(quota.pending().getFirst().screen()).isEqualTo(637);
+        try {
+            flow.pumpRecaps();
+            assertThat(entered.await(3, TimeUnit.SECONDS)).isTrue();
+            assertThat(quota.pending().getFirst().screen()).isEqualTo(638);
+            verify(messenger).deleteSensitiveMessage(OWNER, 637);
+        } finally {
+            release.countDown();
+        }
+        awaitAnalysisWorkers();
+        verify(messenger).deleteSensitiveMessage(OWNER, 638);
+        assertThat(quota.pending()).isEmpty();
+    }
+
+    @Test
+    void queuedCancellationRemovesTheReplacementWaitingCard() {
+        var quota = serviceAccess();
+        org.mockito.Mockito.doReturn(632).when(messenger)
+                .sendAiStatusGetId(eq(OWNER), eq("Your request is queued."), any());
+        when(messenger.deleteSensitiveMessage(OWNER, 632)).thenReturn(false);
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:summary:"));
+        assertThat(quota.pending().getFirst().screen()).isEqualTo(632);
+        assertThat(flow.stopAnalysis(OWNER)).isEqualTo(BotAiFlow.CancelNotice.QUEUED);
+        verify(messenger, timeout(2000)).removeInlineKeyboard(OWNER, 632);
+        assertThat(quota.pending()).isEmpty();
+    }
+
+    @Test
+    void queueDoesNotLeaveAReplacementCardIfCancelledWhileTelegramSendsIt() {
+        var quota = serviceAccess();
+        when(messenger.sendAiStatusGetId(eq(OWNER), eq("Your request is queued."), any())).thenAnswer(call -> {
+            quota.cancelPending(OWNER);
+            return 633;
+        });
+        when(messenger.deleteSensitiveMessage(OWNER, 633)).thenReturn(false);
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:summary:"));
+        verify(messenger).removeInlineKeyboard(OWNER, 633);
+        assertThat(quota.pending()).isEmpty();
+    }
+
+    @Test
+    void restartedRunningJobReplacesItsWaitingTextAndReleasesTheHold() {
+        var quota = queuedServiceRequest();
+        var entry = quota.pending().getFirst();
+        assertThat(quota.bindScreen(OWNER, entry.id(), 634)).isTrue();
+        quota.reserve(entry, 500);
+        flow.pumpRecaps();
+        verify(messenger).tryEditMessageWithOutcome(eq(OWNER), eq(634),
+                org.mockito.ArgumentMatchers.contains("analysis limit"), any());
+        assertThat(quota.pending()).isEmpty();
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(10);
     }
 
     @Test
