@@ -366,12 +366,16 @@ public class BotMessenger {
 
     /** Returns the existing status card ID so recap progress can edit it in place. */
     public int sendAiStatusGetId(long chatId, String text, InlineKeyboardMarkup keyboard) {
+        return sendSensitiveGetId(chatId, text, keyboard);
+    }
+
+    int sendSensitiveGetId(long chatId, String text, InlineKeyboardMarkup keyboard) {
         try {
             Message sent = executeWithRateLimitRetry(buildMessage(chatId, text)
                     .replyMarkup(keyboard).build());
             return sent == null ? 0 : sent.getMessageId();
         } catch (TelegramApiException | RuntimeException ex) {
-            log.warn("Could not send an AI status card");
+            log.warn("Could not send an AI bot message");
             return 0;
         }
     }
@@ -568,6 +572,21 @@ public class BotMessenger {
         } catch (TelegramApiException | RuntimeException ex) {
             log.warn("Could not send an AI reply prompt");
             return 0;
+        }
+    }
+
+    boolean tryEditSensitiveText(long chatId, int messageId, String text, InlineKeyboardMarkup keyboard) {
+        try {
+            executeWithRateLimitRetry(EditMessageText.builder().chatId(String.valueOf(chatId))
+                    .messageId(messageId).text(text).replyMarkup(keyboard).disableWebPagePreview(true).build());
+            return true;
+        } catch (TelegramApiException | RuntimeException ex) {
+            if (ex.getMessage() != null
+                    && ex.getMessage().toLowerCase(java.util.Locale.ROOT).contains("message is not modified")) {
+                return true;
+            }
+            log.warn("Could not edit an AI bot message");
+            return false;
         }
     }
 

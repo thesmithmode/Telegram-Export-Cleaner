@@ -178,7 +178,7 @@ class RecapQuotaTest {
         db.update("INSERT INTO recap_grants VALUES('bonus',1,unixepoch()+500,4,4,'plus',0,0)");
         var free = enqueue(quota.free(1), false);
         assertThatThrownBy(() -> quota.reserve(free, 10)).isInstanceOf(RecapPasses.Exhausted.class);
-        assertThat(quota.cancelPending(1)).isTrue();
+        assertThat(quota.cancelPending(1)).isPresent();
         var grant = new RecapPasses.Pass("grant:bonus", 123, 4, 1000);
         assertThat(quota.legacy(grant)).isFalse();
         var job = enqueue(grant, false);
