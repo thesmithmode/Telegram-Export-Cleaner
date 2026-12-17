@@ -1919,6 +1919,7 @@ public class BotAiFlow {
         flow.instruction = recovery.instruction();
         flow.newQuestion = "another".equals(action);
         if (flow.newQuestion) {
+            vault.preserveContinuation(owner, recovery.id());
             rememberLegacyAnswer(owner, flow.exportId, screenId);
             flow.screenId = 0;
         }
@@ -2529,8 +2530,9 @@ public class BotAiFlow {
             from = end;
             flow.unsent = from == answer.length() ? null : answer.substring(from);
             boolean settled = true;
+            AiVault.Receipt receipt = null;
             if (deliveryId != null) {
-                var receipt = new AiVault.Receipt(owner, deliveryId, answer.length() - from,
+                receipt = new AiVault.Receipt(owner, deliveryId, answer.length() - from,
                         messageId, published.obsoleteStatusId());
                 vault.saveReceipt(receipt);
                 try {
@@ -2539,7 +2541,6 @@ public class BotAiFlow {
                     LOG.warn("Recap acknowledgement deferred");
                     return;
                 }
-                vault.clearReceipt(receipt);
             }
             if (!settled) {
                 // Stop for a superseding answer. Expiry alone must not truncate
@@ -2557,6 +2558,7 @@ public class BotAiFlow {
                 moveAnswerKeyboard(owner, flow.exportId, messageId);
             }
             retireStatusCard(owner, published.obsoleteStatusId());
+            if (receipt != null) vault.clearReceipt(receipt);
             if (last && flow.queued != null) {
                 access(owner).ifPresent(pass -> {
                     var rows = new ArrayList<>(keyboard.getKeyboard());
@@ -2579,7 +2581,11 @@ public class BotAiFlow {
 
     // Only lengths and Telegram identifiers are journalled. Text stays in the encrypted checkpoint.
     @Scheduled(fixedDelay = 15000)
-    void retryReceipts() {
+    void scheduleReceiptRetry() {
+        notices.execute(this::retryReceipts);
+    }
+
+    synchronized void retryReceipts() {
         if (!vault.enabled()) return;
         for (var receipt : vault.receipts()) {
             long owner = receipt.owner();
@@ -2597,8 +2603,8 @@ public class BotAiFlow {
                     }
                     if (receipt.remaining() == 0) moveAnswerKeyboard(owner, export, receipt.messageId());
                 }
-                vault.clearReceipt(receipt);
                 retireStatusCard(owner, receipt.obsolete());
+                vault.clearReceipt(receipt);
             } catch (org.springframework.dao.DataAccessException | AiVault.Unavailable unavailable) {
                 LOG.warn("Recap acknowledgement still pending");
             } finally {
@@ -2664,14 +2670,14 @@ public class BotAiFlow {
     }
 
     private void moveAnswerKeyboard(long owner, String exportId, int messageId) {
-        try {
-            int previous = vault.answerMessage(owner, exportId);
-            vault.rememberAnswerMessage(owner, exportId, messageId);
-            if (previous > 0 && previous != messageId) {
-                if (!messenger.removeInlineKeyboard(owner, previous)) vault.retryKeyboard(owner, previous);
-            }
-        } catch (org.springframework.dao.DataAccessException unavailable) {
-            LOG.warn("Could not update the recap answer message reference");
+        int previous = vault.answerMessage(owner, exportId);
+        if (previous > 0 && previous != messageId) {
+            // Queue cleanup before replacing the sole reference to the old keyboard.
+            vault.retryKeyboard(owner, previous);
+        }
+        vault.rememberAnswerMessage(owner, exportId, messageId);
+        if (previous > 0 && previous != messageId && messenger.removeInlineKeyboard(owner, previous)) {
+            vault.keyboardRemoved(owner, previous);
         }
     }
 

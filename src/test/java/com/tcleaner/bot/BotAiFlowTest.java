@@ -2056,6 +2056,96 @@ class BotAiFlowTest {
     }
 
     @Test
+    void simultaneousJournalAndSettlementFailureBlocksReplayingAcknowledgedText() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String export = register(EXPORT);
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn("Visible answer");
+        jdbc.execute("""
+                CREATE TRIGGER reject_receipt BEFORE INSERT ON ai_delivery_receipts
+                BEGIN SELECT RAISE(ABORT, 'fixture journal unavailable'); END
+                """);
+        jdbc.execute("""
+                CREATE TRIGGER reject_ack BEFORE UPDATE OF unsent ON ai_recap_recovery
+                BEGIN SELECT RAISE(ABORT, 'fixture settlement unavailable'); END
+                """);
+        callback(OWNER, "ai:export:" + export);
+        callback(OWNER, lastButton("ai:summary:"));
+        awaitAnalysisWorkers();
+        String id = vault.pendingDelivery(OWNER, export).orElseThrow();
+        assertThat(vault.hasReceipt(OWNER + 1, id)).isFalse();
+        assertThat(vault.unsentAnswer(OWNER, id)).isEmpty();
+        flow.retryReceipts();
+        assertThat(vault.receipts()).hasSize(1);
+        jdbc.execute("DROP TRIGGER reject_ack");
+        flow.retryReceipts();
+        assertThat(vault.receipts()).isEmpty();
+        assertThat(vault.pendingDelivery(OWNER, export)).isEmpty();
+        verify(messenger).sendSensitiveGetId(eq(OWNER), eq("Visible answer"), any());
+    }
+
+    @Test
+    void olderAnswerCanStillAskAgainAfterCancellingPersonalRequest() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String export = register(EXPORT);
+        String id = vault.rememberRecap(OWNER, export, vault.credentials(OWNER).getFirst(),
+                "Initial recap", false, MODEL);
+        var started = new CountDownLatch(1);
+        var finish = new CountDownLatch(1);
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenAnswer(call -> {
+            started.countDown();
+            finish.await(5, TimeUnit.SECONDS);
+            return "Cancelled";
+        });
+        callback(OWNER, "ai:another:" + id, 42);
+        try {
+            assertThat(flow.message(message(OWNER, "Question"))).isTrue();
+            assertThat(started.await(3, TimeUnit.SECONDS)).isTrue();
+            assertThat(flow.stopAnalysis(OWNER)).isNotNull();
+        } finally {
+            finish.countDown();
+        }
+        awaitAnalysisWorkers();
+        callback(OWNER, "ai:another:" + id, 42);
+        verify(messenger, org.mockito.Mockito.times(2)).askSensitiveReply(eq(OWNER), anyString());
+        verify(messenger, never()).removeInlineKeyboard(OWNER, 42);
+    }
+
+    @Test
+    void receiptWriteFailureStillSettlesTheDeliveredAnswer() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String export = register(EXPORT);
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn("Already received");
+        jdbc.execute("""
+                CREATE TRIGGER reject_receipt BEFORE INSERT ON ai_delivery_receipts
+                BEGIN SELECT RAISE(ABORT, 'fixture journal unavailable'); END
+                """);
+        callback(OWNER, "ai:export:" + export);
+        callback(OWNER, lastButton("ai:summary:"));
+        awaitAnalysisWorkers();
+        assertThat(vault.pendingDelivery(OWNER, export)).isEmpty();
+        assertThat(vault.answerMessage(OWNER, export)).isEqualTo(901);
+    }
+
+    @Test
+    void retryAfterFailedKeyboardBindingKeepsThePreviousReference() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String export = register(EXPORT);
+        vault.rememberAnswerMessage(OWNER, export, 888);
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn("New answer");
+        jdbc.execute("""
+                CREATE TRIGGER reject_binding BEFORE UPDATE OF answer_message_id ON ai_exports
+                BEGIN SELECT RAISE(ABORT, 'fixture binding unavailable'); END
+                """);
+        callback(OWNER, "ai:export:" + export);
+        callback(OWNER, lastButton("ai:summary:"));
+        awaitAnalysisWorkers();
+        jdbc.execute("DROP TRIGGER reject_binding");
+        flow.retryReceipts();
+        assertThat(vault.answerMessage(OWNER, export)).isEqualTo(901);
+        verify(messenger).removeInlineKeyboard(OWNER, 888);
+    }
+
+    @Test
     void keyboardCleanupRetriesOnlyThePreviousMessage() throws Exception {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         String export = register(EXPORT);
