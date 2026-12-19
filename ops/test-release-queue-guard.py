@@ -219,7 +219,7 @@ class WorkerStartupRollbackTests(unittest.TestCase):
         launch = launch.split('            WORKER_OK=""', 1)[0]
         compose_helpers = SCRIPT.parent / "production-compose.sh"
         command = (
-            f"DEPLOY_ROOT={str(SCRIPT.parent.parent)!r}\n"
+            "DEPLOY_ROOT=$HOST_DATA_PATH\n"
             "DEPLOY_CANDIDATE=$DEPLOY_ROOT\n"
             "DEPLOY_PREVIOUS=$DEPLOY_ROOT\n"
             f"source {str(compose_helpers)!r}\n"
@@ -227,6 +227,7 @@ class WorkerStartupRollbackTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as work:
             folder = Path(work)
+            (folder / ".env").write_text('AI_MASTER_KEY=""\n')
             trace = folder / "docker-calls"
             fake = folder / "docker"
             fake.write_text(textwrap.dedent(r"""

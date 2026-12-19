@@ -51,6 +51,7 @@ jobs:
         run: |
           cd export-worker
           pytest \
+            tests/test_recap_document.py \
             tests/test_models.py \
             tests/test_json_converter.py \
             tests/test_rich_page_text.py \

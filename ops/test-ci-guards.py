@@ -15,6 +15,11 @@ TRACE = f'<skipped type="{ABORT}"><![CDATA[{ABORT}: {REASON}\n\tat test()]]></sk
 
 
 class CiGuards(unittest.TestCase):
+    def test_worker_test_modules_are_in_ci(self):
+        workflow = (OPS.parent / ".github/workflows/python-tests.yml").read_text()
+        tests = (OPS.parent / "export-worker/tests").glob("test_*.py")
+        self.assertEqual([p.name for p in tests if f"tests/{p.name}" not in workflow], [])
+
     def test_only_exact_zai_overload_is_optional_on_dev(self):
         for ref, provider, skip, allowed in (
             ("dev", "Zai", TRACE, True),

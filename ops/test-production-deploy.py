@@ -126,6 +126,12 @@ class ProductionComposeTests(unittest.TestCase):
         self.assertLess(deploy.index('deployment_check_named_connections'),
                         deploy.index('candidate_compose up -d --remove-orphans'))
 
+    def test_rebuild_uses_a_new_tag_for_both_images_and_promotion(self):
+        workflow = (LIBRARY.parent.parent / ".github/workflows/build.yml").read_text()
+        self.assertEqual(workflow.count("format=long,suffix=-${{ github.run_id }}-${{ github.run_attempt }}"), 2)
+        self.assertEqual(workflow.count("IMAGE_TAG: ${{ needs.docker.outputs.image_tag }}"), 2)
+        self.assertIn('"$ref:latest" "$ref:$IMAGE_TAG"', workflow)
+
     def test_rollback_stops_java_and_never_starts_incompatible_image(self):
         import sqlite3
         workflow = (LIBRARY.parent.parent / ".github/workflows/build.yml").read_text()
@@ -139,7 +145,12 @@ class ProductionComposeTests(unittest.TestCase):
                 conn.execute("CREATE TABLE DATABASECHANGELOG (ID TEXT, AUTHOR TEXT, FILENAME TEXT)")
                 conn.execute("INSERT INTO DATABASECHANGELOG VALUES (?, ?, ?)",
                              ("named-connections", "app", "db/changelog/ai-analysis.sql"))
-            for supported, stop_ok in ((False, True), (True, True), (True, False)):
+            previous = Path(tmp) / "old"
+            previous.mkdir()
+            (previous / ".env").write_text("AI_MASTER_KEY='old-key'\n")
+            for supported, stop_ok, key in ((False, True, "old-key"), (True, True, "old-key"),
+                                             (True, False, "old-key"), (True, True, "rotated-key")):
+                (Path(tmp) / ".env").write_text(f"AI_MASTER_KEY='{key}'\n")
                 with self.subTest(supported=supported, stop_ok=stop_ok):
                     script = r"""
                         source "$LIBRARY"
@@ -149,10 +160,11 @@ class ProductionComposeTests(unittest.TestCase):
                     """ + block + "\nrollback"
                     result = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
                         env={**os.environ, "LIBRARY": str(LIBRARY), "HOST_DATA_PATH": tmp,
+                             "DEPLOY_CANDIDATE": tmp, "DEPLOY_PREVIOUS": str(previous),
                              "PREV_JAVA_ID": "old", "PREV_WORKER_ID": "old-worker",
                              "CANDIDATE_WORKER_MAY_HAVE_RUN": "0", "REQUIRE_DASHBOARD_DB": "1",
                              "SUPPORTED": str(int(supported)), "STOP_OK": str(int(stop_ok))})
-                    allowed = supported and stop_ok
+                    allowed = supported and stop_ok and key == 'old-key'
                     self.assertEqual(result.returncode == 0, allowed, result.stdout)
                     self.assertIn("stop-java", result.stdout)
                     self.assertEqual("start-previous" in result.stdout, allowed, result.stdout)
