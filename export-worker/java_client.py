@@ -283,6 +283,8 @@ class JavaBotClient:
         if cleaned_path is None:
             logger.error(f"❌ Java API processing failed for task {payload.task_id}")
             if payload.user_chat_id and self.bot_token:
+                # Cancellation may have been accepted while Java was converting.
+                await payload.begin_delivery()
                 await self.notify_user_failure(
                     payload.user_chat_id, payload.task_id, "Processing service unavailable", "UNAVAILABLE",
                     **({"language": payload.language} if payload.language else {}),

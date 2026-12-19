@@ -3688,6 +3688,104 @@ async def test_cancel_during_heartbeat_cancels_already_scheduled_count():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["cancel", "already_cancelled", "card", "no_card", "restart"])
+async def test_manual_failure_awaits_redis_before_notice(monkeypatch, tmp_path, outcome):
+    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
+    worker = ExportWorker()
+    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+    worker.control_redis = redis
+    worker.java_client = AsyncMock()
+    worker.queue_consumer = QueueConsumer()
+    worker.queue_consumer.redis_client = redis
+    worker._delivery_journal = DeliveryJournal(tmp_path / "finalizations.db")
+    job = ExportRequest(task_id="export_1234567890abcdef", user_id=42, user_chat_id=42, chat_id=100, language="de")
+    try:
+        queue = worker.queue_consumer.staging_name
+        payload = job.model_dump_json()
+        await redis.rpush(queue, payload)
+        await redis.sadd("staging:jobs", job.task_id)
+        await redis.set(f"staging:meta:{job.task_id}", json.dumps({"queue": queue, "payload": payload}))
+        if outcome in ("cancel", "card"):
+            await redis.set(f"queue_msg:{job.task_id}", "42:123")
+        await redis.set(settings.STATS_STREAM_KEY, "wrong-type")
+        await worker._handle_unexpected_error(job, TimeoutError())
+        assert job.task_id in worker._delivery_journal.pending()
+        worker.java_client.send_response.assert_not_awaited()
+        worker.java_client.notify_user_failure.assert_not_awaited()
+        assert not await redis.exists(f"failure_notice_pending:{job.task_id}")
+        if outcome in ("cancel", "already_cancelled"):
+            await redis.set(f"cancel_export:{job.task_id}", "1")
+        client = worker.java_client
+        if outcome == "restart":
+            worker._pending_deliveries = worker._delivery_journal.pending()
+            worker.java_client = None
+            monkeypatch.setattr("main.JavaBotClient", lambda: client)
+        await redis.delete(settings.STATS_STREAM_KEY)
+        if outcome == "already_cancelled":
+            assert await worker.queue_consumer.mark_job_cancelled(job.task_id, job.user_id)
+        await worker._resume_confirmed_deliveries()
+        await worker._resume_confirmed_deliveries()
+        assert not worker._delivery_journal.pending()
+        events = await redis.xrange(settings.STATS_STREAM_KEY)
+        expected = "export.cancelled" if outcome in ("cancel", "already_cancelled") else "export.failed"
+        assert [json.loads(e[1]["payload"])["type"] for e in events] == [expected]
+        assert not await redis.llen(queue)
+        assert not await redis.exists(f"staging:meta:{job.task_id}", f"cancel_export:{job.task_id}")
+        client.send_response.assert_not_awaited()
+        notice = client.notify_user_failure
+        if outcome in ("no_card", "restart"):
+            notice.assert_awaited_once()
+            assert notice.await_args.kwargs["language"] == "de"
+            assert notice.await_args.kwargs["error_code"] == "TIMEOUT"
+            if outcome == "restart":
+                client.aclose.assert_awaited_once()
+        else:
+            notice.assert_not_awaited()
+    finally:
+        await redis.aclose()
+
+
+@pytest.mark.asyncio
+async def test_failed_conversion_respects_cancel_accepted_during_upload(monkeypatch, tmp_path):
+    from java_client import JavaBotClient
+
+    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
+    worker = ExportWorker()
+    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+    worker.control_redis = redis
+    worker.queue_consumer = QueueConsumer()
+    worker.queue_consumer.redis_client = redis
+    worker._covers_history = AsyncMock(return_value=False)
+    worker.heartbeat = AsyncMock()
+    worker.java_client = JavaBotClient.__new__(JavaBotClient)
+    worker.java_client.bot_token = "test-token"
+    worker.java_client.notify_user_failure = AsyncMock()
+    job = ExportRequest(task_id="export_1234567890abcdef", user_id=42, user_chat_id=42, chat_id=100)
+    queue = worker.queue_consumer.staging_name
+    payload = job.model_dump_json()
+    path = tmp_path / "input.json"
+    path.write_text("[]")
+    worker.java_client._stream_to_temp_json = AsyncMock(return_value=str(path))
+
+    async def cancel_during_conversion(*args, **kwargs):
+        await redis.set(f"cancel_export:{job.task_id}", "1")
+        return None
+
+    worker.java_client._upload_file_to_java = cancel_during_conversion
+    try:
+        await redis.rpush(queue, payload)
+        await redis.sadd("staging:jobs", job.task_id)
+        await redis.set(f"staging:meta:{job.task_id}", json.dumps({"queue": queue, "payload": payload}))
+        await worker._send_completed_result(job, 1, [], None)
+        worker.java_client.notify_user_failure.assert_not_awaited()
+        assert await worker.queue_consumer.is_job_cancelled(job.task_id)
+        events = await redis.xrange(settings.STATS_STREAM_KEY)
+        assert [json.loads(e[1]["payload"])["type"] for e in events] == ["export.cancelled"]
+    finally:
+        await redis.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["sent", "failed", "cancelled"])
 async def test_failure_notice_is_fenced_before_terminal_event(outcome, monkeypatch):
     monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)

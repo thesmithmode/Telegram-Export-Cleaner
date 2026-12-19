@@ -33,12 +33,21 @@ class RecapRedeployTest {
                       (2,NULL,'2026-01-01','2026-01-03','2026-01-02'),
                       (3,'Legacy','2026-01-01','2026-01-03',NULL)
                 """);
+        db.update("""
+                INSERT INTO chats(canonical_chat_id,chat_id_raw,chat_title,first_seen,last_seen)
+                VALUES('1','1','Current','2026-01-01','2026-01-03'),
+                      ('2','2',NULL,'2026-01-01','2026-01-03')
+                """);
         migrate(url);
+        String titles = "SELECT title_seen_at FROM chats ORDER BY canonical_chat_id";
+        assertThat(db.queryForList(titles, String.class)).containsExactly("2026-01-03", null);
+        db.update("UPDATE chats SET title_seen_at='2026-01-04' WHERE canonical_chat_id='1'");
         String timestamps = "SELECT display_name_seen_at FROM bot_users WHERE bot_user_id IN (1,2,3) ORDER BY bot_user_id";
         assertThat(db.queryForList(timestamps, String.class)).containsExactly("2026-01-02", null, null);
         db.update("UPDATE bot_users SET display_name_seen_at='2026-01-04' WHERE bot_user_id=1");
         migrate(url);
         assertThat(db.queryForList(timestamps, String.class)).containsExactly("2026-01-04", null, null);
+        assertThat(db.queryForList(titles, String.class)).containsExactly("2026-01-04", null);
     }
 
     @org.junit.jupiter.params.ParameterizedTest
@@ -192,6 +201,20 @@ class RecapRedeployTest {
         assertThat(restored.queryForList("SELECT owner||':'||granted_at||':'||actor FROM export_premium", String.class))
                 .containsExactly("43:123:admin");
         assertThat(restored.queryForObject("PRAGMA integrity_check", String.class)).isEqualTo("ok");
+
+        // A pre-upgrade snapshot has no schedule columns. The target is already migrated.
+        snapshot.execute("ALTER TABLE recap_jobs DROP COLUMN schedule_run");
+        snapshot.execute("ALTER TABLE recap_jobs DROP COLUMN schedule_revision");
+        try (var connection = DriverManager.getConnection(restoredUrl); var statement = connection.createStatement()) {
+            statement.execute("ATTACH DATABASE '" + latest + "' AS finance");
+            org.springframework.jdbc.datasource.init.ScriptUtils.executeSqlScript(connection,
+                    new org.springframework.core.io.FileSystemResource("ops/restore-finance.sql"));
+        }
+        assertThat(restored.queryForObject("""
+                SELECT count(*) FROM recap_jobs WHERE id='job' AND schedule_revision IS NULL AND schedule_run IS NULL
+                """, Integer.class)).isOne();
+        assertThat(restored.queryForObject("SELECT remaining FROM recap_orders WHERE charge='paid'", Integer.class))
+                .isEqualTo(86);
     }
 
     @Test

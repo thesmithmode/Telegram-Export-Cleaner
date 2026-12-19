@@ -32,7 +32,8 @@ end
 -- Java may accept cancellation at any point before the delivery fence.
 -- Decide in the same Redis operation as XADD so a racing failure cannot win.
 if KEYS[1] == 'job:failed:' .. ARGV[1] then
-    if redis.call('EXISTS', 'job:cancelled_event:' .. ARGV[1], KEYS[2]) == 2 then return 2 end
+    -- A cancellation committed during recovery is not a replay of a failure.
+    if redis.call('EXISTS', 'job:cancelled_event:' .. ARGV[1], KEYS[2]) == 2 then return 3 end
     if redis.call('EXISTS', 'cancel_export:' .. ARGV[1]) == 1 then return 3 end
 end
 if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end

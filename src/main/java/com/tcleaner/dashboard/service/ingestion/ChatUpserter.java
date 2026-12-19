@@ -42,8 +42,10 @@ public class ChatUpserter {
                         .lastSeen(ts)
                         .build());
         boolean current = chat.getLastSeen() == null || !ts.isBefore(chat.getLastSeen());
-        if (chatTitle != null && !chatTitle.isBlank() && (current || chat.getChatTitle() == null)) {
+        if (chatTitle != null && !chatTitle.isBlank()
+                && (chat.getTitleSeenAt() == null || !ts.isBefore(chat.getTitleSeenAt()))) {
             chat.setChatTitle(chatTitle);
+            chat.setTitleSeenAt(ts);
         }
         if (current) {
             chat.setLastSeen(ts);

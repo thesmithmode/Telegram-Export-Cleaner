@@ -49,7 +49,10 @@ public class TelegramLoginService {
             role = DashboardRole.ADMIN;
             botUserId = null;
         } else {
-            botUserUpserter.upsert(id, username, firstName,
+            String displayName = java.util.stream.Stream.of(firstName, data.lastName())
+                    .filter(part -> part != null && !part.isBlank())
+                    .collect(java.util.stream.Collectors.joining(" "));
+            botUserUpserter.upsert(id, username, displayName,
                     Instant.ofEpochSecond(data.authDate()));
             role = DashboardRole.USER;
             botUserId = id;

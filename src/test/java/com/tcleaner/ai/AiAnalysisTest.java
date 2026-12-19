@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -26,6 +27,15 @@ class AiAnalysisTest {
                 .isEqualTo(text);
         String list = "**Alice**\n".repeat(900) + "Bob";
         assertThat(AiAnalysis.presentAnswer("List every customer", list)).isEqualTo(list);
+    }
+
+    @Test
+    void earlyAbbreviationCannotDiscardTheRestOfTheBrief() {
+        String prompt = AiAnalysis.briefInstruction("English");
+        for (String prefix : List.of("Dr. Smith ", "г. Москва ", "1. Item ", "Prof. García ")) {
+            String answer = AiAnalysis.presentAnswer(prompt, prefix + "word ".repeat(140));
+            assertThat(answer).startsWith(prefix).endsWith("word…").hasSizeBetween(620, 630);
+        }
     }
 
     @Test

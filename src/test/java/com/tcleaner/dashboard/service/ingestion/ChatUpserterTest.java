@@ -60,6 +60,17 @@ class ChatUpserterTest {
     }
 
     @Test
+    void partialEventDoesNotMakeAnOlderTitleAuthoritative() {
+        Instant first = Instant.parse("2026-04-15T10:00:00Z");
+        upserter.upsert("-100123", "@c", 7, "Old", first);
+        upserter.upsert("-100123", "@c", 7, null, first.plusSeconds(30));
+        upserter.upsert("-100123", "@c", 7, "New", first.plusSeconds(20));
+        Chat chat = upserter.upsert("-100123", "@c", 7, "Stale", first.plusSeconds(10));
+        assertThat(chat.getChatTitle()).isEqualTo("New");
+        assertThat(chat.getLastSeen()).isEqualTo(first.plusSeconds(30));
+    }
+
+    @Test
     void delayedEventCanFillUnknownTitle() {
         Instant latest = Instant.parse("2026-04-15T10:00:00Z");
         upserter.upsert("-100123", "@c", null, null, latest);

@@ -48,6 +48,9 @@ public class Chat {
     @Column(name = "chat_title")
     private String chatTitle;
 
+    @Column(name = "title_seen_at")
+    private Instant titleSeenAt;
+
     @Column(name = "chat_type")
     private String chatType;
 

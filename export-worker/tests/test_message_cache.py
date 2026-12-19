@@ -64,13 +64,14 @@ class TestStoreAndRetrieve:
         assert retrieved[0].text == "version 2"
 
     @pytest.mark.asyncio
-    async def test_legacy_canonical_cache_is_invalidated_once(self, tmp_path):
+    @pytest.mark.parametrize("old_version", ["1", "2"])
+    async def test_legacy_canonical_cache_is_invalidated_once(self, tmp_path, old_version):
         db_path = str(tmp_path / "legacy_content.db")
         first = MessageCache(db_path=db_path)
         await first.initialize()
         await first.store_messages(123, [_make_msg(1, text="legacy")])
         await first._db.execute(
-            "UPDATE cache_metadata SET value='1' WHERE key='canonical_content_version'"
+            "UPDATE cache_metadata SET value=? WHERE key='canonical_content_version'", (old_version,)
         )
         await first._db.commit()
         await first.close()
