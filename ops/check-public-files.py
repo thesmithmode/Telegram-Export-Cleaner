@@ -8,12 +8,14 @@ import subprocess
 import sys
 
 LOCAL_DIRS = {
+    "memories", "rollout_summaries",
     ".codex", ".claude", ".memory", ".agents", ".agent", ".serena", ".qwen",
     ".gemini", ".cursor", ".windsurf", ".opencode", ".aws", ".ssh", ".idea",
     ".vscode", ".planning", ".kilo", ".kilocode", ".continue", ".roo",
     ".agent-memory", ".autoresearch", ".kilofiles", "agent-memory", "autoresearch", "chat_export", "backups",
 }
 LOCAL_FILES = (
+    ".envrc", ".envrc.*",
     "claude.md", "qwen.md", "gemini.md", "memory.md", "agents.local.md",
     ".mcp.json", "opencode.json", ".cursorrules", ".env", ".env.*", "*.env",
     "*.log", "*.log.*", "*.session*", "*.db", "*.db-*", "*.db.*", "*.sqlite*", "*.pem",
@@ -57,7 +59,7 @@ def private_data(data):
                  and re.search(rb'"(?:from_id|actor_id|date_unixtime)"\s*:', data))
                 or (re.search(rb'"type"\s*:\s*"(?:session_meta|response_item|event_msg)"', data)
                     and b'"payload"' in data)
-                or (b'"message"' in data and re.search(rb'"role"\s*:\s*"(?:user|assistant)"', data)
+                or (re.search(rb'"role"\s*:\s*"(?:user|assistant)"', data)
                     and b'"content"' in data))
     return data.startswith(b"<") and b'class="page_wrap"' in data and b'class="message ' in data
 
@@ -68,11 +70,18 @@ def git(*args):
 
 def unsafe_example(data):
     # These fields must stay empty or use the documented example values.
-    for line in data.splitlines():
-        match = re.match(rb"\s*(?:export\s+)?(TELEGRAM_(?:API_ID|API_HASH|PHONE_NUMBER|BOT_TOKEN|SESSION_STRING)"
-                         rb"|AI_(?:PREVIOUS_)?MASTER_KEY|JAVA_API_KEY|REDIS_PASSWORD|DASHBOARD_ADMIN_TG_ID)\s*=(.*)", line)
-        if match and match[2].strip() not in {
-                b"", b"YOUR_API_ID_HERE", b"YOUR_API_HASH_HERE", b"+0000000000", b"your-bot-token-here", b"0"}:
+    examples = {
+        b"TELEGRAM_API_ID": b"YOUR_API_ID_HERE", b"TELEGRAM_API_HASH": b"YOUR_API_HASH_HERE",
+        b"TELEGRAM_PHONE_NUMBER": b"+0000000000", b"TELEGRAM_BOT_TOKEN": b"your-bot-token-here",
+        b"DASHBOARD_ADMIN_TG_ID": b"0", b"TELEGRAM_SESSION_STRING": b"",
+    }
+    for line in data.removeprefix(b"\xef\xbb\xbf").splitlines():
+        match = re.match(rb"\s*(?:export\s+)?['\"]?(\w+)['\"]?\s*=(.*)", line)
+        if not match:
+            continue
+        key, value = match[1].upper(), match[2].strip()
+        sensitive = re.search(rb"(?:^|_)(?:API_KEY|MASTER_KEY|SSH_KEY|PRIVATE_KEY|TOKEN|PASSWORD|SECRET)$", key)
+        if (key in examples or sensitive) and value and value != examples.get(key):
             return True
     return False
 
