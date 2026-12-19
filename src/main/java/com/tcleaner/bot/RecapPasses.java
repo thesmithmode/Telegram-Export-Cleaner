@@ -237,7 +237,7 @@ class RecapPasses {
                           AND CASE WHEN recap_checkouts.payload GLOB 'rs.refresh.*' THEN (%s)
                                    ELSE COALESCE(o.plan_price,o.price)<recap_checkouts.price END))
                   AND (pre_checkout IS NULL OR pre_checkout=?) AND EXISTS(SELECT 1 FROM recap_sales WHERE id=1 AND paused=0)
-                """.formatted(RecapSubscriptions.RENEWAL_SAFE, RecapSubscriptions.EXHAUSTED),query,payload,user,amount,query)==1;
+                """.formatted(RecapSubscriptions.REPLACEMENT_SAFE, RecapSubscriptions.EXHAUSTED),query,payload,user,amount,query)==1;
     }
 
     enum Settlement { APPLIED, REVIEW, IGNORED }
