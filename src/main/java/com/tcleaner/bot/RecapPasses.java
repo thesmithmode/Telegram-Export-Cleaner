@@ -439,6 +439,12 @@ class RecapPasses {
                         UPDATE recap_adjustments SET old_plan_id=?,old_plan_price=?,old_plan_quota=?
                         WHERE order_id=? AND old_plan_id=? AND refunded=0
                         """,adjustment.prior(),adjustment.priorPrice(),adjustment.priorQuota(),adjustment.order(),adjustment.target());
+                // One active job per owner. The part of the refund not covered by
+                // the available balance must also be withheld on release/settlement.
+                db.update("""
+                        UPDATE recap_job_allocations SET revoked=MIN(points,revoked+MAX(0,?-o.remaining))
+                        FROM recap_orders o WHERE order_id=o.id AND o.id=? AND o.owner=?
+                        """,adjustment.points(),adjustment.order(),user);
                 db.update("""
                         UPDATE recap_orders SET quota=MAX(0,quota-?),remaining=MAX(0,remaining-?)
                         WHERE id=? AND owner=?
@@ -482,13 +488,23 @@ class RecapPasses {
                     """.formatted(source), charge, user, id, amount, charge, charge, id) != 1) return false;
 
             if (subscription) {
-                // Telegram specifies an absolute expiry for each renewal.
-                db.update("""
+                // Only a refund of the current period retires this Telegram
+                // contract. Keep its cancellation durable after removing access.
+                record Renewal(String charge, long expires, boolean renewing) {}
+                var retired = db.query("""
                         DELETE FROM recap_recurring WHERE owner=?
                         AND EXISTS(SELECT 1 FROM recap_orders o WHERE o.id=? AND o.expires=recap_recurring.expires
                             AND (o.contract_charge IS NULL OR o.contract_charge=recap_recurring.charge)
                             AND o.plan_id=recap_recurring.plan_id)
-                        """, user,id);
+                        RETURNING charge,expires,cancelled=0
+                        """, (rs, row) -> new Renewal(rs.getString(1), rs.getLong(2), rs.getBoolean(3)), user, id);
+                for (var renewal : retired) {
+                    db.update("""
+                            UPDATE recap_checkouts SET stop_after=COALESCE(stop_after,?),
+                                cancel_retry_at=CASE WHEN ? THEN COALESCE(cancel_retry_at,unixepoch()) END
+                            WHERE owner=? AND first_charge=? AND ?>unixepoch()
+                            """, renewal.expires(), renewal.renewing(), user, renewal.charge(), renewal.expires());
+                }
                 return true;
             }
             // Remove only the unused part of this period. A future period

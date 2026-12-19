@@ -76,6 +76,8 @@ class RecapRedeployTest {
         var prior = previousChangelogs(temp);
         var quota = prior.resolve("recap-quota.sql");
         Files.writeString(quota, Files.readString(quota).split("--changeset app:recap-job-schedule")[0]);
+        var recurring = prior.resolve("recap-recurring.sql");
+        Files.writeString(recurring, Files.readString(recurring).split("--changeset app:recap-revoked-holds")[0]);
         migrate(url, prior);
         var db = new JdbcTemplate(new DriverManagerDataSource(url));
         db.update("UPDATE recap_plans SET price=120,revision=revision+1 WHERE id='start'");
@@ -86,9 +88,11 @@ class RecapRedeployTest {
                 INSERT INTO recap_jobs(owner,order_id,id,export_id,question,bonus,ceiling,plan_id,bytes,period,screen)
                 VALUES(42,'daily','job','file',1,0,1,'free',1024,0,0)
                 """);
+        db.update("INSERT INTO recap_job_allocations(job_id,order_id,points) VALUES('hold','paid',2)");
         migrate(url);
         migrate(url);
         var restored = new JdbcTemplate(new DriverManagerDataSource(url));
+        assertThat(restored.queryForObject("SELECT revoked FROM recap_job_allocations WHERE job_id='hold'", Integer.class)).isZero();
         assertThat(restored.queryForObject("SELECT price FROM recap_plans WHERE id='start'", Integer.class)).isEqualTo(120);
         assertThat(restored.queryForObject("SELECT quota FROM recap_overrides WHERE owner=42", Integer.class)).isEqualTo(101);
         assertThat(restored.queryForObject("SELECT remaining FROM recap_free WHERE owner=42", Integer.class)).isEqualTo(7);
@@ -159,6 +163,12 @@ class RecapRedeployTest {
                     VALUES(43,'new','job','file',0,0,1,'start',1024,0,0,'rev',123)
                     """);
             st.executeUpdate("INSERT INTO export_premium(owner,granted_at,actor) VALUES(43,123,'admin')");
+            st.executeUpdate("INSERT INTO recap_job_allocations(job_id,order_id,points,revoked) VALUES('job','new',2,1)");
+            st.executeUpdate("""
+                    INSERT INTO recap_grants(id,owner,expires,quota,remaining,plan_id,full_history)
+                    VALUES('temporary',43,unixepoch()+5000,10,7,'gift',1),
+                          ('credits',44,unixepoch()+5000,10,6,'gift',0)
+                    """);
             assertThat(Files.size(temp.resolve("dashboard.db-wal"))).isPositive();
             assertThat(backups.snapshot()).isTrue();
             st.executeUpdate("UPDATE ai_recap_profiles SET model_id='private-model'");
@@ -200,9 +210,14 @@ class RecapRedeployTest {
                 .isEqualTo("admin");
         assertThat(restored.queryForList("SELECT owner||':'||granted_at||':'||actor FROM export_premium", String.class))
                 .containsExactly("43:123:admin");
+        assertThat(restored.queryForList("SELECT full_history FROM recap_grants ORDER BY owner", Integer.class))
+                .containsExactly(1, 0);
+        assertThat(restored.queryForObject("SELECT revoked FROM recap_job_allocations", Integer.class)).isOne();
         assertThat(restored.queryForObject("PRAGMA integrity_check", String.class)).isEqualTo("ok");
 
-        // A pre-upgrade snapshot has no schedule columns. The target is already migrated.
+        // Old snapshots predate scheduled jobs and temporary full-history grants.
+        snapshot.execute("ALTER TABLE recap_grants DROP COLUMN full_history");
+        snapshot.execute("ALTER TABLE recap_job_allocations DROP COLUMN revoked");
         snapshot.execute("ALTER TABLE recap_jobs DROP COLUMN schedule_run");
         snapshot.execute("ALTER TABLE recap_jobs DROP COLUMN schedule_revision");
         try (var connection = DriverManager.getConnection(restoredUrl); var statement = connection.createStatement()) {
@@ -215,6 +230,9 @@ class RecapRedeployTest {
                 """, Integer.class)).isOne();
         assertThat(restored.queryForObject("SELECT remaining FROM recap_orders WHERE charge='paid'", Integer.class))
                 .isEqualTo(86);
+        assertThat(restored.queryForList("SELECT full_history FROM recap_grants ORDER BY owner", Integer.class))
+                .containsExactly(0, 0);
+        assertThat(restored.queryForObject("SELECT revoked FROM recap_job_allocations", Integer.class)).isZero();
     }
 
     @Test

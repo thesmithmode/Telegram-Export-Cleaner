@@ -205,7 +205,7 @@ public class StarsAdminController {
                 WHERE charge IS NOT NULL AND refunded=0 AND expires>unixepoch()
                 """, Long.class);
         Long holds = db.queryForObject("""
-                SELECT COALESCE(SUM(COALESCE(a.points,j.cost)),0) FROM recap_jobs j
+                SELECT COALESCE(SUM(COALESCE(a.points-a.revoked,j.cost)),0) FROM recap_jobs j
                 LEFT JOIN recap_job_allocations a ON a.job_id=j.id
                 JOIN recap_orders o ON o.id=COALESCE(a.order_id,j.order_id)
                 WHERE o.charge IS NOT NULL AND o.refunded=0 AND o.expires>unixepoch()
