@@ -1602,6 +1602,17 @@ class JavaBotClient:
         filled = (clamped * width) // 100
         return "▓" * filled + "░" * (width - filled)
 
+    async def delete_progress_message(self, chat_id: int, message_id: int) -> None:
+        try:
+            response = await self._post(
+                f"https://api.telegram.org/bot{self.bot_token}/deleteMessage",
+                data={"chat_id": chat_id, "message_id": message_id}, timeout=self._tg_timeout,
+            )
+            if response is None or response.status_code != 200:
+                logger.warning("Telegram did not remove the duplicate progress card")
+        except (httpx.HTTPError, OSError, RedisError) as exc:
+            logger.warning("Progress card cleanup failed: %s", _safe_err(exc))
+
     async def send_progress_update(
         self,
         user_chat_id,
@@ -1715,6 +1726,8 @@ class ProgressTracker:
         self._task_id = task_id
         self._topic_name = topic_name
         self._message_id: Optional[int] = progress_message_id
+        self._created_here = progress_message_id is None
+        self.on_message: Callable[[ProgressTracker], Awaitable[bool]] | None = None
         self._cancel_button_text = cancel_button_text
         self._language = language
         self._cancelled_fn = cancelled_fn
@@ -1736,7 +1749,25 @@ class ProgressTracker:
             kwargs["language"] = self._language
         if kwargs.get("wait_for_slot") and self._cancelled_fn:
             kwargs["cancelled_fn"] = self._cancelled_fn
-        return await self._client.send_progress_update(*args, **kwargs)
+        mid = await self._client.send_progress_update(*args, **kwargs)
+        if mid and self.on_message:
+            # start() may have been throttled. Register the first actual card,
+            # even if it is only created by track(), seed() or finalize().
+            self._message_id = mid
+            if await self.on_message(self):
+                self.on_message = None
+                if self._message_id != mid and kwargs.get("wait_for_slot"):
+                    # The last update landed on the duplicate we just removed.
+                    kwargs["progress_message_id"] = self._message_id
+                    await self._client.send_progress_update(*args, **kwargs)
+            return self._message_id
+        return mid
+
+    async def adopt_message(self, message_id: int) -> None:
+        duplicate = self._message_id
+        self._message_id = message_id
+        if self._created_here and duplicate and duplicate != message_id:
+            await self._client.delete_progress_message(self._user_chat_id, duplicate)
 
     def _raise_total_to_observed(self, count: int) -> None:
         if self._total is not None and count > self._total:

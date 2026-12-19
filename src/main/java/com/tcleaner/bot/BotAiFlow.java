@@ -2459,9 +2459,7 @@ public class BotAiFlow {
                                 ExportBot.CB_CANCEL_EXPORT + ":" + task)).build();
                 int sent = screenId > 0 ? messenger.editMessage(owner, screenId, label(owner, "shorter_queued"), keyboard)
                         : messenger.sendWithKeyboardGetId(owner, label(owner, "shorter_queued"), keyboard);
-                if (sent <= 0 || !exportJobs.storeQueueMsgId(task, owner, sent)) {
-                    exportJobs.markQueueMessageRefFinal(task, true);
-                }
+                ExportBotCommandHandler.registerQueueCard(exportJobs, messenger, task, owner, sent);
             }
         }
     }
