@@ -33,6 +33,7 @@ from text_format import (
 logger = logging.getLogger(__name__)
 
 TELEGRAM_MAX_FILE_SIZE_BYTES = 45 * 1024 * 1024
+_MAX_EXPORT_PARTS = 20
 _DISK_FREE_CHECK_INTERVAL_BYTES = 16 * 1024 * 1024
 _CONVERT_SENTINEL = b"\n##OK##"
 _NEWLINE_RE = re.compile(r"\r\n|\r|\n")
@@ -1138,8 +1139,7 @@ class JavaBotClient:
         export_caption=None, language=None, reply_markup=None, document_ids=None,
     ) -> bool:
         file_size = os.path.getsize(file_path)
-        max_parts = 20
-        if file_size > max_parts * TELEGRAM_MAX_FILE_SIZE_BYTES:
+        if file_size > _MAX_EXPORT_PARTS * TELEGRAM_MAX_FILE_SIZE_BYTES:
             logger.warning("Export %s exceeds the Telegram multipart limit", task_id)
             return False
         capture = {"sent_messages": sent_messages} if sent_messages is not None else {}
@@ -1168,7 +1168,7 @@ class JavaBotClient:
             async for part_path in parts:
                 part_no += 1
                 try:
-                    if part_no > max_parts:
+                    if part_no > _MAX_EXPORT_PARTS:
                         return False
                     with open(part_path, "rb") as f:
                         # UTF-8 boundaries can make earlier parts shorter than
@@ -1204,11 +1204,19 @@ class JavaBotClient:
                 raise OSError("Not enough free disk space for export split part")
             part = os.fdopen(fd, "wb")
             with open(file_path, "rb") as src:
+                # A UTF-8 cut can leave up to three bytes unused per boundary.
+                # Only spend spare capacity on keeping links in a single part.
+                spare = _MAX_EXPORT_PARTS * (max_bytes - 3) - os.fstat(src.fileno()).st_size if preserve_links else 0
                 for line in src:
                     start = 0
                     while start < len(line):
                         remaining = max_bytes - current_size
-                        if remaining == 0:
+                        # Keep a rendered Telegram message intact when a fresh part can fit it.
+                        # Oversize lines still use the UTF-8 splitter to guarantee progress.
+                        if remaining == 0 or (
+                            remaining <= spare and start == 0 and remaining < len(line) <= max_bytes and b"](" in line
+                        ):
+                            spare -= remaining
                             part.close()
                             yield part_path
                             fd, part_path = self._mkstemp(suffix=".txt", prefix="tg_part_")

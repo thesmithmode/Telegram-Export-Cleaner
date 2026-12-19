@@ -123,6 +123,19 @@ class RecapQuotaTest {
     }
 
     @Test
+    void prepaidFuturePeriodDoesNotBlockCurrentFreeBalance() {
+        db.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
+                VALUES ('x',1,100,100,1000,unixepoch(),3,'receipt',unixepoch()+2595600,'start')
+                """);
+        var job = enqueue(quota.free(1), false);
+        quota.reserve(job, 100);
+        deliver(job, 100, 0, 20);
+        assertThat(quota.free(1).remaining()).isEqualTo(9);
+        assertThat(balance()).isEqualTo(3);
+    }
+
+    @Test
     void paidHoldSurvivesRestartAndFailedCheckpointDoesNotDoubleCharge() {
         db.update("""
                 INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)

@@ -77,9 +77,22 @@ class BotUserUpserterTest {
         Instant tStale = Instant.parse("2026-04-15T10:00:00Z");
 
         upserter.upsert(42L, "alice", "A", t1);
-        BotUser user = upserter.upsert(42L, "alice", "A", tStale);
+        BotUser user = upserter.upsert(42L, "old", "Old Name", tStale);
 
         assertThat(user.getLastSeen()).isEqualTo(t1);
+        assertThat(user.getFirstSeen()).isEqualTo(t1);
+        assertThat(user.getUsername()).isEqualTo("alice");
+        assertThat(user.getDisplayName()).isEqualTo("A");
+    }
+
+    @Test
+    void delayedEventCanFillUnknownDetails() {
+        Instant latest = Instant.parse("2026-04-15T10:00:00Z");
+        upserter.upsert(42L, null, null, latest);
+        BotUser user = upserter.upsert(42L, "alice", "A", latest.minusSeconds(10));
+        assertThat(user.getUsername()).isEqualTo("alice");
+        assertThat(user.getDisplayName()).isEqualTo("A");
+        assertThat(user.getLastSeen()).isEqualTo(latest);
     }
 
     @Test

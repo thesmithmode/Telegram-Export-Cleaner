@@ -40,13 +40,14 @@ public class BotUserUpserter {
                 .totalMessages(0L)
                 .totalBytes(0L)
                 .build());
-        if (username != null && !username.isBlank()) {
+        boolean current = user.getLastSeen() == null || !ts.isBefore(user.getLastSeen());
+        if (username != null && !username.isBlank() && (current || user.getUsername() == null)) {
             user.setUsername(username);
         }
-        if (displayName != null && !displayName.isBlank()) {
+        if (displayName != null && !displayName.isBlank() && (current || user.getDisplayName() == null)) {
             user.setDisplayName(displayName);
         }
-        if (user.getLastSeen() == null || ts.isAfter(user.getLastSeen())) {
+        if (current) {
             user.setLastSeen(ts);
         }
         return repository.save(user);

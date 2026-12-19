@@ -49,6 +49,26 @@ class ChatUpserterTest {
     }
 
     @Test
+    void delayedEventDoesNotRestoreOldTitle() {
+        Instant first = Instant.parse("2026-04-15T10:00:00Z");
+        Instant latest = first.plusSeconds(3600);
+        upserter.upsert("-100123", "@c", null, "Current", latest);
+        Chat chat = upserter.upsert("-100123", "@c", null, "Old", first);
+        assertThat(chat.getChatTitle()).isEqualTo("Current");
+        assertThat(chat.getFirstSeen()).isEqualTo(latest);
+        assertThat(chat.getLastSeen()).isEqualTo(latest);
+    }
+
+    @Test
+    void delayedEventCanFillUnknownTitle() {
+        Instant latest = Instant.parse("2026-04-15T10:00:00Z");
+        upserter.upsert("-100123", "@c", null, null, latest);
+        Chat chat = upserter.upsert("-100123", "@c", null, "Title", latest.minusSeconds(10));
+        assertThat(chat.getChatTitle()).isEqualTo("Title");
+        assertThat(chat.getLastSeen()).isEqualTo(latest);
+    }
+
+    @Test
     @DisplayName("разные topicId на одном canonical — отдельные записи")
     void differentTopicsCreateSeparateRows() {
         Instant ts = Instant.parse("2026-04-15T10:00:00Z");
@@ -74,7 +94,8 @@ class ChatUpserterTest {
     void blankTitlePreservesExisting() {
         Instant ts = Instant.parse("2026-04-15T10:00:00Z");
         upserter.upsert("-100123", "@c", null, "Original", ts);
-        Chat chat = upserter.upsert("-100123", "@c", null, null, ts.plusSeconds(60));
+        upserter.upsert("-100123", "@c", null, null, ts.plusSeconds(60));
+        Chat chat = upserter.upsert("-100123", "@c", null, "  ", ts.plusSeconds(90));
 
         assertThat(chat.getChatTitle()).isEqualTo("Original");
     }

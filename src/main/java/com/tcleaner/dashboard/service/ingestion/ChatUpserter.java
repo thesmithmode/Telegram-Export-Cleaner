@@ -41,10 +41,11 @@ public class ChatUpserter {
                         .firstSeen(ts)
                         .lastSeen(ts)
                         .build());
-        if (chatTitle != null && !chatTitle.isBlank()) {
+        boolean current = chat.getLastSeen() == null || !ts.isBefore(chat.getLastSeen());
+        if (chatTitle != null && !chatTitle.isBlank() && (current || chat.getChatTitle() == null)) {
             chat.setChatTitle(chatTitle);
         }
-        if (chat.getLastSeen() == null || ts.isAfter(chat.getLastSeen())) {
+        if (current) {
             chat.setLastSeen(ts);
         }
         return repository.save(chat);

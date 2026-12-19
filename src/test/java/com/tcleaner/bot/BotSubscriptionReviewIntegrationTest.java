@@ -39,6 +39,23 @@ class BotSubscriptionReviewIntegrationTest {
     private String screen;
 
     @Test
+    void scheduledRecapMatchesTheDispatchPersistedByHibernate(
+            @Autowired org.springframework.jdbc.core.JdbcTemplate db,
+            @Autowired ScheduledRecaps recaps, @Autowired ExportJobProducer producer) {
+        users.setLanguage(OWNER, "ru");
+        var chat = chats.upsert("recap_channel", "@recap_channel", null, null, Instant.now());
+        var sub = subscriptions.create(OWNER, chat.getId(), 24, "10:00", null, true);
+        Instant end = Instant.parse("2026-03-01T04:30:00Z");
+        assertThat(subscriptions.claimRun(sub.getId(), sub.getVersion(), end, end.minusSeconds(86400))).isTrue();
+        db.update("INSERT INTO ai_schedules(id,owner,revision,enabled_at) VALUES (?,?,'initial',?)",
+                sub.getId(), OWNER, end.getEpochSecond() - 1);
+        String task = producer.subscriptionTaskId(OWNER, sub.getId(), "2026-03-01T04:30:00");
+        var claimed = recaps.claim(OWNER, sub.getId(), task).orElseThrow();
+        assertThat(recaps.instruction(OWNER, sub.getId(), claimed, "Brief")).isEqualTo("Brief");
+        assertThat(recaps.claim(OWNER, sub.getId(), task)).isEmpty();
+    }
+
+    @Test
     void aNewPausedSubscriptionCannotBeArchivedByAnEarlierReview() {
         users.setLanguage(OWNER, "ru");
         var messenger = mock(BotMessenger.class);
