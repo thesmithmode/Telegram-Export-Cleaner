@@ -69,6 +69,15 @@ class TelegramLoginServiceTest {
     }
 
     @Test
+    void miniAppPreservesFullTelegramNameInBotProfile() {
+        var data = new TelegramMiniAppLoginData(Map.of("auth_date", "1700000000"),
+                Map.of("id", USER_TG_ID, "username", "alice", "first_name", "Alice", "last_name", "Smith"));
+        service.loginOrCreate(data, ADMIN_TG_ID);
+        verify(botUserUpserter).upsert(USER_TG_ID, "alice", "Alice Smith", Instant.ofEpochSecond(1700000000L));
+        verify(userService).findOrCreate(USER_TG_ID, "Alice", "alice", DashboardRole.USER, USER_TG_ID);
+    }
+
+    @Test
     void userLogin_propagatesUpsertException_andSkipsFindOrCreate() {
         TelegramMiniAppLoginData data = loginData(USER_TG_ID, "bob", "Bob", 1700000000L);
         doThrow(new RuntimeException("DB down"))

@@ -86,10 +86,14 @@ public final class AiAnalysis {
         String text = result.isEmpty() ? answer : result.toString();
         if (text.codePointCount(0, text.length()) <= BRIEF_CHARACTERS) return text;
         int end = text.offsetByCodePoints(0, BRIEF_CHARACTERS);
+        int midpoint = text.offsetByCodePoints(0, BRIEF_CHARACTERS / 2);
         int word = -1;
         for (int i = end - 1; i >= 0; i--) {
             char c = text.charAt(i);
             if ("。！？".indexOf(c) >= 0 || (".!?…؟۔".indexOf(c) >= 0 && Character.isWhitespace(text.charAt(i + 1)))) {
+                // An early abbreviation or list number can look like the only sentence end.
+                // Prefer a whole-word excerpt if that preserves most of the summary.
+                if (i < midpoint && word >= midpoint) break;
                 return text.substring(0, i + 1);
             }
             if (word < 0 && Character.isWhitespace(c)) word = i;

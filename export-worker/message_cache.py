@@ -34,8 +34,8 @@ from config import settings
 _CACHE_RANGES_REDIS_TTL_SECONDS = 30 * 86400
 # Version of the canonical ExportedMessage payload stored in ``messages.data``.
 # Unlike EXPORT_TEXT_FORMAT_VERSION, this cannot be backfilled from old data:
-# Pyrogram discarded CachedPage blocks before they reached the cache.
-_CANONICAL_CONTENT_VERSION = 2
+# v1 lost CachedPage text. v2 can lack media, sender chat and forward origin.
+_CANONICAL_CONTENT_VERSION = 3
 _CHAT_META_SIZE_SELECT_SQL = """
     SELECT COUNT(*), COALESCE(SUM(
         LENGTH(data)
@@ -363,8 +363,8 @@ class MessageCache:
     async def _migrate_canonical_content_if_needed(self) -> None:
         """Invalidate payloads that cannot be repaired from serialized data.
 
-        Old ExportedMessage blobs contain an empty ``text`` for Telegram rich
-        pages because Pyrogram omitted CachedPage.  Clearing all related range
+        Old ExportedMessage blobs may lack rich text or attribution and
+        media metadata. Clearing all related range
         tables is deliberately conservative: retaining coverage would prevent
         Telegram from being queried again, and a text-format bump alone cannot
         recover information that is absent from the blob.

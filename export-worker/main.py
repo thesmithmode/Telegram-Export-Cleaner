@@ -1064,10 +1064,15 @@ class ExportWorker:
             job, {"messages_count": messages_count, "bytes_count": bytes_count},
         )
 
-    def _remember_terminal_result(self, job: ExportRequest, receipt: dict) -> dict:
+    def _remember_terminal_result(
+        self, job: ExportRequest, receipt: dict, *, notify_on_recovery: bool = False,
+    ) -> dict:
         receipt["job"] = job.model_dump(include={
             "task_id", "user_id", "chat_id", "topic_id", "source", "subscription_id",
         })
+        if notify_on_recovery and job.user_chat_id == job.user_id and is_interactive_export_task(job.task_id):
+            # Only the owner's private bot chat is eligible for a deferred notice.
+            receipt["job"].update(user_chat_id=job.user_id, language=job.language)
         # Terminal events may be published after a restart, long after the
         # original subscription window. Old receipts simply omit this field.
         if job.to_date is not None:
@@ -1138,7 +1143,29 @@ class ExportWorker:
     async def _resume_confirmed_deliveries(self) -> None:
         for receipt in list(self._pending_deliveries.values()):
             job = ExportRequest.model_validate(receipt["job"])
-            await self._commit_confirmed_delivery(job, receipt)
+            if not await self._commit_confirmed_delivery(job, receipt) or receipt.get("cancelled"):
+                continue
+            if receipt.get("count_failure"):
+                self.jobs_failed += 1
+            if not ("error" in receipt or "failure_code" in receipt) or not job.user_chat_id:
+                continue
+            if job.user_chat_id != job.user_id or not is_interactive_export_task(job.task_id):
+                continue
+            if await self._has_interactive_failure_card(job):
+                continue
+            # The journal is drained before the regular client starts. A queue
+            # card uses the terminal event instead of a separate notification.
+            client = self.java_client or JavaBotClient()
+            client.bot_rate_redis = self.control_redis
+            try:
+                timeout = receipt.get("error") == "Export timed out" or receipt.get("failure_code") == "TIMEOUT"
+                await client.notify_user_failure(
+                    job.user_chat_id, job.task_id, "Export failed",
+                    error_code="TIMEOUT" if timeout else None, language=job.language,
+                )
+            finally:
+                if self.java_client is None:
+                    await client.aclose()
 
     async def _send_completed_result(
         self,
@@ -1271,7 +1298,7 @@ class ExportWorker:
             "Telegram did not confirm the empty subscription notification"
             if empty_subscription else "Failed to deliver export"
         )
-        await self._record_delivery_failure(job, failure)
+        await self._record_delivery_failure(job, failure, notify_on_recovery=False)
         return True
 
     @asynccontextmanager
@@ -1321,11 +1348,16 @@ class ExportWorker:
 
     async def _record_delivery_failure(
         self, job: ExportRequest, error: str, *, count_failure: bool = True,
+        notify_on_recovery: bool = True,
     ) -> bool:
         logger.error("Export %s: %s", job.task_id, error)
-        receipt = self._remember_terminal_result(job, {"error": error})
-        await self._commit_confirmed_delivery(job, receipt)
+        receipt = self._remember_terminal_result(job, {"error": error}, notify_on_recovery=notify_on_recovery)
+        finalized = await self._commit_confirmed_delivery(job, receipt)
         if receipt.get("cancelled"):
+            return False
+        if not finalized and is_interactive_export_task(job.task_id):
+            # A cancellation may still win until Redis commits the outcome.
+            receipt["count_failure"] = count_failure
             return False
         if count_failure:
             self.jobs_failed += 1
