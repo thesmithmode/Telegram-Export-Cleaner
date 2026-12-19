@@ -220,7 +220,10 @@ class RecapPasses {
                 WHERE payload=? AND owner=? AND price=? AND purpose='subscription' AND created>unixepoch()-1800
                   AND first_charge IS NULL
                   AND EXISTS (SELECT 1 FROM recap_plans p WHERE p.id=recap_checkouts.plan_id AND p.enabled=1
-                      AND p.price=recap_checkouts.plan_price AND p.revision=recap_checkouts.revision AND p.quota=recap_checkouts.quota)
+                      AND p.price=recap_checkouts.plan_price AND p.revision=recap_checkouts.revision AND p.quota=recap_checkouts.quota
+                      AND COALESCE((SELECT quota FROM recap_overrides
+                          WHERE owner=recap_checkouts.owner AND plan_id=p.id),p.quota)
+                          =recap_checkouts.quota+recap_checkouts.quota_delta)
                   AND NOT EXISTS (SELECT 1 FROM recap_checkouts other WHERE other.owner=recap_checkouts.owner
                       AND other.payload<>recap_checkouts.payload AND other.reserved_until>unixepoch())
                   AND ((replaces_charge IS NULL AND NOT EXISTS (SELECT 1 FROM recap_orders o
@@ -256,16 +259,16 @@ class RecapPasses {
         if (!"XTR".equals(currency)||charge==null||charge.isBlank()||!recurring||expiration==null) return false;
         return new org.springframework.transaction.support.TransactionTemplate(
                 new org.springframework.jdbc.datasource.DataSourceTransactionManager(db.getDataSource())).execute(status -> {
-            record Contract(String plan, int quota, int revision, String firstCharge, String previous) {}
+            record Contract(String plan, int quota, int revision, int delta, String firstCharge, String previous) {}
             Contract contract = db.query("""
-                    SELECT plan_id,quota,revision,first_charge,replaces_charge FROM recap_checkouts
+                    SELECT plan_id,quota,revision,quota_delta,first_charge,replaces_charge FROM recap_checkouts
                     WHERE payload=? AND owner=? AND price=? AND purpose='subscription' AND pre_checkout IS NOT NULL
                       AND (stop_after IS NULL OR ?<=stop_after)
                       AND NOT EXISTS (SELECT 1 FROM recap_refunds WHERE charge=?)
                       AND NOT EXISTS (SELECT 1 FROM recap_refund_approvals WHERE charge=?)
                       AND NOT EXISTS (SELECT 1 FROM recap_orders WHERE charge=?)
                       AND NOT EXISTS (SELECT 1 FROM recap_adjustments WHERE charge=?)
-                    """, (rs,n) -> new Contract(rs.getString(1),rs.getInt(2),rs.getInt(3),rs.getString(4),rs.getString(5)),
+                    """, (rs,n) -> new Contract(rs.getString(1),rs.getInt(2),rs.getInt(3),rs.getInt(4),rs.getString(5),rs.getString(6)),
                     payload,user,amount,expiration,charge,charge,charge,charge).stream().findFirst().orElse(null);
             if (contract == null || firstRecurring != (contract.firstCharge() == null)) return false;
             if (firstRecurring) {
@@ -303,7 +306,9 @@ class RecapPasses {
             }
             String plan = contract.plan();
             int quota = contract.quota();
-            int override=db.queryForObject("SELECT COALESCE((SELECT quota FROM recap_overrides WHERE owner=? AND plan_id=?),?)",Integer.class,user,plan,quota);
+            // Freeze the accepted offer for the initial payment. Renewals still
+            // use the current personal allowance or the original catalog quota.
+            int override=firstRecurring ? quota + contract.delta() : db.queryForObject("SELECT COALESCE((SELECT quota FROM recap_overrides WHERE owner=? AND plan_id=?),?)",Integer.class,user,plan,quota);
             String id="sub."+UUID.randomUUID();
             if(db.update("""
                     INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,admin_ref,charge,expires,plan_id,plan_price,plan_quota,contract_charge)

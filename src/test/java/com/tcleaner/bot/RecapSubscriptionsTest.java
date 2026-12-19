@@ -111,6 +111,7 @@ class RecapSubscriptionsTest {
         var messenger=mock(BotMessenger.class);
         var stars=new BotStars(client,passes,new BotI18n(new BotI18nConfig().botMessageSource()),users,messenger,
                 mock(BotSecurityGate.class),new RecapSubscriptions(db));
+        db.update("INSERT INTO recap_overrides VALUES(42,'start',137)");
         assertThat(stars.subscription(42,"ai:plans")).isTrue();
         var menus=ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
         verify(messenger).trySendWithKeyboardOutcome(eq(42L),anyString(),menus.capture());
@@ -118,7 +119,23 @@ class RecapSubscriptionsTest {
                 .map(b->b.getCallbackData())).contains("ai:plan:start","ai:plan:plus","ai:plan:pro","ai:plan:max")
                 .doesNotContain("ai:plan:startstart");
         assertThat(stars.subscription(42,"ai:plan:start")).isTrue();
-        verify(client).execute(any(CreateInvoiceLink.class));
+        var invoice = ArgumentCaptor.forClass(CreateInvoiceLink.class);
+        verify(client).execute(invoice.capture());
+        assertThat(invoice.getValue().getDescription()).contains("137");
+        assertThat(menus.getValue().getKeyboard().stream().flatMap(java.util.Collection::stream)
+                .filter(b -> "ai:plan:start".equals(b.getCallbackData())).findFirst().orElseThrow().getText())
+                .contains("137");
+        db.update("UPDATE recap_overrides SET quota=0");
+        String payload = invoice.getValue().getPayload();
+        assertThat(passes.approveSubscription(42,payload,"expired","XTR",100)).isFalse();
+        db.update("UPDATE recap_overrides SET quota=137");
+        assertThat(passes.approveSubscription(42,payload,"accepted","XTR",100)).isTrue();
+        db.update("DELETE FROM recap_overrides");
+        int expires = (int) java.time.Instant.now().getEpochSecond() + 2592000;
+        assertThat(passes.recordSubscription(42,payload,"XTR",100,"initial",expires,true,true)).isTrue();
+        assertThat(passes.recordSubscription(42,payload,"XTR",100,"renew",expires+2592000,true,false)).isTrue();
+        assertThat(db.queryForList("SELECT quota FROM recap_orders ORDER BY expires", Integer.class))
+                .containsExactly(137,100);
         var links=ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
         verify(messenger,times(2)).trySendWithKeyboardOutcome(eq(42L),anyString(),links.capture());
         assertThat(links.getValue().getKeyboard().getFirst().getFirst().getUrl()).isEqualTo("https://t.me/$test_invoice");

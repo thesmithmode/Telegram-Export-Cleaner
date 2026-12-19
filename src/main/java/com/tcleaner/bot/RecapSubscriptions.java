@@ -9,21 +9,33 @@ import java.util.UUID;
 /** Persistence for Telegram Stars recurring billing and the owner's selected plan. */
 @Service
 class RecapSubscriptions {
-    record Plan(String id, int price, int quota, int revision) { }
+    record Plan(String id, int price, int quota, int revision, int quotaDelta) {
+        Plan(String id, int price, int quota, int revision) {
+            this(id, price, quota, revision, 0);
+        }
+        int offeredQuota() { return quota + quotaDelta; }
+    }
     record State(String plan, String charge, long expires, boolean cancelled, String pending, boolean changedPlan, int paidPrice, long updated) { }
     record Estimate(int amount,int points) { }
     private final JdbcTemplate db;
     RecapSubscriptions(JdbcTemplate db) { this.db = db; }
 
-    java.util.List<Plan> plans() {
-        return db.query("SELECT id,price,quota,revision FROM recap_plans WHERE enabled=1 AND price>0 "
-                + "AND EXISTS(SELECT 1 FROM recap_sales WHERE id=1 AND paused=0) ORDER BY price,id",
-                (rs,n)->new Plan(rs.getString(1),rs.getInt(2),rs.getInt(3),rs.getInt(4)));
+    private static final String CATALOG = """
+            SELECT p.id,p.price,p.quota,p.revision,COALESCE(o.quota-p.quota,0)
+            FROM recap_plans p LEFT JOIN recap_overrides o ON o.owner=? AND o.plan_id=p.id
+            WHERE p.enabled=1 AND p.price>0
+            """;
+    private static final org.springframework.jdbc.core.RowMapper<Plan> PLAN =
+            (rs,n) -> new Plan(rs.getString(1),rs.getInt(2),rs.getInt(3),rs.getInt(4),rs.getInt(5));
+
+    java.util.List<Plan> plans() { return plans(null); }
+    java.util.List<Plan> plans(Long owner) {
+        return db.query(CATALOG + "AND EXISTS(SELECT 1 FROM recap_sales WHERE id=1 AND paused=0) ORDER BY p.price,p.id",
+                PLAN, owner);
     }
-    Plan plan(String id) {
-        return db.query("SELECT id,price,quota,revision FROM recap_plans WHERE id=? AND enabled=1 AND price>0",
-                (rs,n)->new Plan(rs.getString(1),rs.getInt(2),rs.getInt(3),rs.getInt(4)),id)
-                .stream().findFirst().orElse(null);
+    Plan plan(String id) { return plan(null, id); }
+    Plan plan(Long owner, String id) {
+        return db.query(CATALOG + "AND p.id=?", PLAN, owner, id).stream().findFirst().orElse(null);
     }
     State state(long owner) {
         return db.query("""
@@ -39,28 +51,28 @@ class RecapSubscriptions {
     String checkout(long owner, Plan plan) {
         String payload = "rs." + UUID.randomUUID();
         int created = db.update("""
-                INSERT INTO recap_checkouts(payload,owner,plan_id,price,quota,revision,plan_price)
-                SELECT ?,?,id,price,quota,revision,price FROM recap_plans
+                INSERT INTO recap_checkouts(payload,owner,plan_id,price,quota,revision,plan_price,quota_delta)
+                SELECT ?,?,id,price,quota,revision,price,? FROM recap_plans
                 WHERE id=? AND revision=? AND enabled=1 AND price>0
                     AND (SELECT paused FROM recap_sales WHERE id=1)=0
                     AND NOT EXISTS(SELECT 1 FROM recap_orders WHERE owner=? AND refunded=0 AND expires>unixepoch())
                     AND NOT EXISTS(SELECT 1 FROM recap_recurring WHERE owner=? AND expires>unixepoch())
                     AND NOT EXISTS(SELECT 1 FROM recap_checkouts WHERE owner=? AND reserved_until>unixepoch())
-                """, payload, owner, plan.id(), plan.revision(), owner, owner, owner);
+                """, payload, owner, plan.quotaDelta(), plan.id(), plan.revision(), owner, owner, owner);
         if (created != 1) throw new AiVault.Unavailable();
         return payload;
     }
 
     Estimate previewUpgrade(long owner, Plan target) {
-        return previewUpgrade(state(owner), target);
+        return previewUpgrade(owner, state(owner), target);
     }
 
-    Estimate previewUpgrade(State current, Plan target) {
+    Estimate previewUpgrade(long owner, State current, Plan target) {
         if (current == null || target == null || current.plan().equals(target.id())
-                || target.price() <= current.paidPrice() || !target.equals(plan(target.id()))) {
+                || target.price() <= current.paidPrice() || !target.equals(plan(owner, target.id()))) {
             throw new AiVault.Unavailable();
         }
-        return new Estimate(target.price(), target.quota());
+        return new Estimate(target.price(), target.offeredQuota());
     }
 
     String upgrade(long owner, Plan target) {
@@ -68,11 +80,11 @@ class RecapSubscriptions {
     }
 
     String upgrade(long owner, Plan target, State active) {
-        previewUpgrade(active, target);
+        previewUpgrade(owner, active, target);
         String payload = "rs." + UUID.randomUUID();
         int created = db.update("""
-                INSERT INTO recap_checkouts(payload,owner,plan_id,price,quota,revision,plan_price,order_id,replaces_charge)
-                SELECT ?,r.owner,?,?,?,?,?,o.id,r.charge
+                INSERT INTO recap_checkouts(payload,owner,plan_id,price,quota,revision,plan_price,order_id,replaces_charge,quota_delta)
+                SELECT ?,r.owner,?,?,?,?,?,o.id,r.charge,?
                 FROM recap_recurring r JOIN recap_orders o ON o.owner=r.owner AND r.expires=o.expires
                   AND o.plan_id=r.plan_id AND o.refunded=0 AND o.charge IS NOT NULL
                 WHERE r.owner=? AND r.expires>unixepoch() AND r.expires<=unixepoch()+2592000
@@ -82,7 +94,7 @@ class RecapSubscriptions {
                   AND (SELECT paused FROM recap_sales WHERE id=1)=0 AND NOT EXISTS(
                     SELECT 1 FROM recap_checkouts WHERE owner=r.owner AND reserved_until>unixepoch())
                 LIMIT 1
-                """, payload, target.id(), target.price(), target.quota(), target.revision(), target.price(),
+                """, payload, target.id(), target.price(), target.quota(), target.revision(), target.price(), target.quotaDelta(),
                 owner, active.charge(), active.expires(), active.updated(), target.id(), target.revision(),
                 target.id(), target.price());
         if (created != 1) throw new AiVault.Unavailable();
