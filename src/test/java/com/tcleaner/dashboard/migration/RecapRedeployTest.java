@@ -82,6 +82,10 @@ class RecapRedeployTest {
         var db = new JdbcTemplate(new DriverManagerDataSource(url));
         db.update("UPDATE recap_plans SET price=120,revision=revision+1 WHERE id='start'");
         db.update("INSERT INTO recap_overrides VALUES(42,'start',101)");
+        db.update("""
+                INSERT INTO recap_checkouts(payload,owner,plan_id,price,quota,revision,pre_checkout)
+                VALUES('accepted',42,'start',120,100,2,'query'),('draft',42,'start',120,100,2,NULL)
+                """);
         db.update("INSERT INTO recap_free VALUES(42,unixepoch()+5000,10,7)");
         db.update("INSERT INTO recap_usage(owner,kind,plan_id,delta) VALUES(42,'summary','free',-1)");
         db.update("""
@@ -92,6 +96,8 @@ class RecapRedeployTest {
         migrate(url);
         migrate(url);
         var restored = new JdbcTemplate(new DriverManagerDataSource(url));
+        assertThat(restored.queryForList("SELECT quota_delta FROM recap_checkouts ORDER BY payload", Integer.class))
+                .containsExactly(1, 0);
         assertThat(restored.queryForList("""
                 EXPLAIN QUERY PLAN SELECT payload FROM recap_checkouts
                 WHERE cancel_retry_at<=unixepoch() ORDER BY cancel_retry_at,payload LIMIT 5

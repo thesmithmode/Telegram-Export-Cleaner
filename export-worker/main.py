@@ -848,7 +848,7 @@ class ExportWorker:
             error_code = error_reason or "CHAT_NOT_ACCESSIBLE"
             logger.error(f"❌ {error} (reason: {error_reason})")
             async with self._failure_notice_guard(job) as notify:
-                if await self._record_delivery_failure(job, error, count_failure=False) and notify:
+                if await self._record_delivery_failure(job, error, count_failure=False, defer=not notify):
                     await self.java_client.send_response(
                         SendResponsePayload(
                             language=job.language,
@@ -906,7 +906,7 @@ class ExportWorker:
                     f"for user {job.user_id}: {error_code}"
                 )
                 async with self._failure_notice_guard(job) as notify:
-                    if await self._record_delivery_failure(job, error, count_failure=False) and notify:
+                    if await self._record_delivery_failure(job, error, count_failure=False, defer=not notify):
                         await self.java_client.send_response(
                             SendResponsePayload(
                                 language=job.language,
@@ -1326,7 +1326,7 @@ class ExportWorker:
                 raise RuntimeError("Redis unavailable")
             await redis.set(key, str(job.user_chat_id), ex=self._FAILURE_NOTICE_TTL_SECONDS)
         except Exception:
-            # The terminal event can still update the original card safely.
+            # Recovery retries the fence before publishing the terminal event.
             logger.warning("Cannot fence failure notice for %s", job.task_id, exc_info=True)
             yield False
             return
@@ -1360,10 +1360,15 @@ class ExportWorker:
 
     async def _record_delivery_failure(
         self, job: ExportRequest, error: str, *, count_failure: bool = True,
-        notify_on_recovery: bool = True,
+        notify_on_recovery: bool = True, defer: bool = False,
     ) -> bool:
         logger.error("Export %s: %s", job.task_id, error)
         receipt = self._remember_terminal_result(job, {"error": error}, notify_on_recovery=notify_on_recovery)
+        # Without a fence there may be no card to update. Let recovery choose
+        # the notification path before committing and removing the receipt.
+        if defer:
+            receipt["count_failure"] = count_failure
+            return False
         finalized = await self._commit_confirmed_delivery(job, receipt)
         if receipt.get("cancelled"):
             return False
@@ -1384,7 +1389,7 @@ class ExportWorker:
         error_text = "Export timed out" if isinstance(e, TimeoutError) else "Export failed"
 
         async with self._failure_notice_guard(job) as notify:
-            if not await self._record_delivery_failure(job, error_text) or not notify:
+            if not await self._record_delivery_failure(job, error_text, defer=not notify):
                 return
             await self._send_unexpected_failure(job, e, error_text)
 

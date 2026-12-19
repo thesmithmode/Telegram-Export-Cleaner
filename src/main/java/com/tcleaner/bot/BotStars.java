@@ -84,7 +84,8 @@ class BotStars {
     boolean hasUpgrade(long owner) {
         if (subscriptions == null || !passes.recurringEnabled()) return false;
         var state = subscriptions.state(owner);
-        if (state == null || state.renewalImminent()) return false;
+        if (state == null) return subscriptions.exhaustedAfterRefund(owner) && !subscriptions.plans(owner).isEmpty();
+        if (state.renewalImminent()) return false;
         var plans = subscriptions.plans(owner);
         if (plans.isEmpty()) return false;
         var balance = subscriptions.balance(owner);
@@ -201,6 +202,7 @@ class BotStars {
                 var rows = new ArrayList<InlineKeyboardRow>();
                 var state = subscriptions.state(owner);
                 var balance = salesOpen && state != null ? subscriptions.balance(owner) : null;
+                boolean afterRefund = upgrades && state == null && salesOpen && subscriptions.exhaustedAfterRefund(owner);
                 boolean renewal = state != null && state.renewalImminent();
                 boolean canReplace = balance != null && balance.canReplace(state);
                 boolean restart = canReplace && balance.exhausted();
@@ -213,7 +215,7 @@ class BotStars {
                         continue;
                     }
                     if (!canReplace && isUpgrade(state, plan)) continue;
-                    if (upgrades && !isUpgrade(state, plan)) continue;
+                    if (upgrades && !afterRefund && !isUpgrade(state, plan)) continue;
                     String action;
                     String suffix;
                     if (state == null) {

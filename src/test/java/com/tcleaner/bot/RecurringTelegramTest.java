@@ -123,6 +123,38 @@ class RecurringTelegramTest {
     }
 
     @Test
+    void refundedRefreshAllowsAnotherPurchaseAfterCancellation() {
+        var plan = subscriptions.plan("start");
+        int now = (int) java.time.Instant.now().getEpochSecond();
+        String first = subscriptions.checkout(42, plan);
+        assertThat(passes.approveSubscription(42, first, "a", "XTR", 100)).isTrue();
+        assertThat(passes.recordSubscription(42, first, "XTR", 100, "old", now + 86400, true, true)).isTrue();
+        db.update("UPDATE recap_orders SET remaining=0 WHERE owner=42");
+        String next = subscriptions.restart(42, plan, subscriptions.state(42));
+        assertThat(passes.approveSubscription(42, next, "b", "XTR", 100)).isTrue();
+        assertThat(passes.recordSubscription(42, next, "XTR", 100, "new", now + 2592000, true, true)).isTrue();
+        assertThat(passes.refundSubscription(42, next, "XTR", 100, "new")).isTrue();
+        assertThatThrownBy(() -> subscriptions.checkout(42, plan))
+                .isInstanceOf(AiVault.Unavailable.class);
+        assertThat(bot.hasUpgrade(42)).isFalse();
+        subscriptions.claimRenewalCancellations().forEach(subscriptions::renewalCancelled);
+        assertThat(bot.hasUpgrade(42)).isTrue();
+        assertThat(bot.subscription(42, "ai:upgrades", 99)).isTrue();
+        var markup = ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
+        verify(messenger).editMessage(eq(42L), eq(99), anyString(), markup.capture());
+        assertThat(markup.getValue().getKeyboard().stream().flatMap(java.util.Collection::stream)
+                .map(InlineKeyboardButton::getCallbackData).toList()).contains("ai:plan:start", "ai:plan:plus");
+        String retry = subscriptions.checkout(42, plan);
+        db.update("UPDATE recap_orders SET remaining=1 WHERE charge='old'");
+        assertThat(passes.approveSubscription(42, retry, "c", "XTR", 100)).isFalse();
+        db.update("UPDATE recap_orders SET remaining=0 WHERE charge='old'");
+        assertThat(passes.approveSubscription(42, retry, "c", "XTR", 100)).isTrue();
+        assertThat(passes.recordSubscription(42, retry, "XTR", 100, "retry", now + 2592000, true, true)).isTrue();
+        assertThat(passes.recordSubscription(42, retry, "XTR", 100, "retry", now + 2592000, true, true)).isFalse();
+        assertThat(passes.active(42).orElseThrow().remaining()).isEqualTo(100);
+    }
+
+    @Test
     void legacyUpgradeLinkWithRemainingTokensOffersOnlyHigherPlans() {
         assertThat(bot.hasUpgrade(42)).isFalse();
         activate();

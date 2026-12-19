@@ -2186,6 +2186,15 @@ class ExportBotTest {
     @Nested
     @DisplayName("BotI18n")
     class BotI18nTests {
+        @Test
+        void paidUnitsMatchAcrossSubscriptionScreens() {
+            for (String key : List.of("sub_title", "sub_plan_row", "sub_consent", "sub_invoice",
+                    "sub_refresh", "sub_overview", "paid_exhausted", "confirm_cost")) {
+                assertThat(i18n.msg(BotLanguage.ZH, "bot.ai." + key)).contains("代币");
+                assertThat(i18n.msg(BotLanguage.TR, "bot.ai." + key)).containsIgnoringCase("jeton");
+            }
+        }
+
 
         @Test
         @DisplayName("msg резолвит ключ в ru локали")
