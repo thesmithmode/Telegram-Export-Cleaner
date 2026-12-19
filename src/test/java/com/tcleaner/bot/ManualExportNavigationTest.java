@@ -173,6 +173,7 @@ class ManualExportNavigationTest {
         var all = screen.getKeyboard().getFirst().getFirst();
         assertThat(all.getText()).startsWith("🔒");
         press(all.getCallbackData());
+        verify(passes).recurringSalesOpen();
         assertThat(text).contains("7", ExportAccess.firstFreeDate().format(BotInputParser.dateFormat()));
         assertThat(screen.getKeyboard().getFirst().getFirst().getCallbackData()).isEqualTo("ai:plans");
         click("bot.button.back");

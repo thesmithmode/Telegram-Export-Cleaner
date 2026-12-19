@@ -12,13 +12,17 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 /** A durable fallback for receipts when the main database cannot accept writes. */
 final class ReceiptFallback {
     private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(ReceiptFallback.class);
     private final Path database;
+    // The vault is the sole writer. Null until the first successful directory scan.
+    private Set<String> pending;
 
     ReceiptFallback(JdbcTemplate db) {
         // Resolve once while SQLite is available, before the first failed write.
@@ -54,6 +58,7 @@ final class ReceiptFallback {
                 channel.force(true);
             }
             Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            if (pending != null) pending.add(receipt.id());
             syncDirectory(target.getParent());
         } catch (IOException ex) {
             throw new DataAccessResourceFailureException("Cannot persist delivery receipt", ex);
@@ -64,23 +69,34 @@ final class ReceiptFallback {
         }
     }
 
-    List<AiVault.Receipt> all() {
+    synchronized List<AiVault.Receipt> all() {
         if (database == null) return List.of();
-        String prefix = database.getFileName() + ".receipt-";
+        if (pending == null) pending = discover();
+        if (pending.isEmpty()) return List.of();
         var result = new ArrayList<AiVault.Receipt>();
+        for (String id : pending) {
+            try {
+                var receipt = get(id);
+                if (receipt != null) result.add(receipt);
+            } catch (DataAccessResourceFailureException broken) {
+                // Retry this file later. Direct lookups still fail closed.
+                LOG.warn("Cannot recover delivery receipt {}", id, broken);
+            }
+        }
+        return result;
+    }
+
+    private Set<String> discover() {
+        String prefix = database.getFileName() + ".receipt-";
+        var ids = new HashSet<String>();
         try (var files = Files.newDirectoryStream(database.getParent())) {
             for (Path entry : files) {
                 String name = entry.getFileName().toString();
                 if (!name.startsWith(prefix)) continue;
-                try {
-                    var receipt = get(name.substring(prefix.length()));
-                    if (receipt != null) result.add(receipt);
-                } catch (DataAccessResourceFailureException broken) {
-                    // Direct lookups still fail closed for this delivery.
-                    LOG.warn("Cannot recover delivery receipt {}", name, broken);
-                }
+                String id = name.substring(prefix.length());
+                if (validId(id)) ids.add(id);
             }
-            return result;
+            return ids;
         } catch (IOException ex) {
             throw new DataAccessResourceFailureException("Cannot read delivery receipts", ex);
         }
@@ -113,10 +129,12 @@ final class ReceiptFallback {
     }
 
     synchronized void clear(AiVault.Receipt receipt) {
+        if (pending != null && !pending.contains(receipt.id())) return;
         if (!receipt.equals(get(receipt.id()))) return;
         Path file = path(receipt.id());
         try {
             Files.delete(file);
+            if (pending != null) pending.remove(receipt.id());
             syncDirectory(file.getParent());
         } catch (IOException ex) {
             throw new DataAccessResourceFailureException("Cannot remove delivery receipt", ex);

@@ -34,8 +34,8 @@ from config import settings
 _CACHE_RANGES_REDIS_TTL_SECONDS = 30 * 86400
 # Version of the canonical ExportedMessage payload stored in ``messages.data``.
 # Unlike EXPORT_TEXT_FORMAT_VERSION, this cannot be backfilled from old data:
-# v1 lost CachedPage text. v2 can lack media, sender chat and forward origin.
-_CANONICAL_CONTENT_VERSION = 3
+# v1 lost CachedPage text. Optional attribution and media do not affect TXT.
+_CANONICAL_CONTENT_VERSION = 2
 _CHAT_META_SIZE_SELECT_SQL = """
     SELECT COUNT(*), COALESCE(SUM(
         LENGTH(data)
@@ -363,8 +363,7 @@ class MessageCache:
     async def _migrate_canonical_content_if_needed(self) -> None:
         """Invalidate payloads that cannot be repaired from serialized data.
 
-        Old ExportedMessage blobs may lack rich text or attribution and
-        media metadata. Clearing all related range
+        Old ExportedMessage blobs may lack rich page text. Clearing related range
         tables is deliberately conservative: retaining coverage would prevent
         Telegram from being queried again, and a text-format bump alone cannot
         recover information that is absent from the blob.
@@ -376,6 +375,8 @@ class MessageCache:
         ) as cur:
             row = await cur.fetchone()
         current = int(row[0]) if row and str(row[0]).isdigit() else 0
+        if current == 3:  # Development builds added only optional metadata.
+            current = 2
         if current == _CANONICAL_CONTENT_VERSION:
             return
 

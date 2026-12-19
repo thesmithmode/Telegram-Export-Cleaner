@@ -155,9 +155,9 @@ public class BotKeyboards {
                 button(lang, "bot.button.cancel_export", CANCEL_REMINDER + taskId))).build();
     }
 
-    InlineKeyboardMarkup premiumKeyboard(BotLanguage lang, UserSession session) {
+    InlineKeyboardMarkup premiumKeyboard(BotLanguage lang, UserSession session, boolean recurring) {
         return InlineKeyboardMarkup.builder()
-                .keyboardRow(new InlineKeyboardRow(planButton(lang)))
+                .keyboardRow(new InlineKeyboardRow(planButton(lang, recurring)))
                 .keyboardRow(new InlineKeyboardRow(button(lang, "bot.button.last_7d", session.bind(ExportBot.CB_LAST_7D))))
                 .keyboardRow(new InlineKeyboardRow(
                         button(lang, "bot.button.back", session.bind(ExportBot.CB_BACK_TO_DATE_CHOICE)),
@@ -169,8 +169,8 @@ public class BotKeyboards {
         return passes != null && passes.recurringSalesOpen();
     }
 
-    private InlineKeyboardButton planButton(BotLanguage lang) {
-        if (recurringSalesOpen()) return button(lang, "bot.ai.tariffs", "ai:plans");
+    private InlineKeyboardButton planButton(BotLanguage lang, boolean recurring) {
+        if (recurring) return button(lang, "bot.ai.tariffs", "ai:plans");
         if (passes != null && passes.salesOpen()) return button(lang, "bot.ai.pass_title", "ai:pass");
         return button(lang, "bot.ai.support_button", "billing:support");
     }

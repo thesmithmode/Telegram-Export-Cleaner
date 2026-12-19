@@ -64,7 +64,7 @@ class TestStoreAndRetrieve:
         assert retrieved[0].text == "version 2"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("old_version", ["1", "2"])
+    @pytest.mark.parametrize("old_version", ["1", "unknown"])
     async def test_legacy_canonical_cache_is_invalidated_once(self, tmp_path, old_version):
         db_path = str(tmp_path / "legacy_content.db")
         first = MessageCache(db_path=db_path)
@@ -101,7 +101,35 @@ class TestStoreAndRetrieve:
             await final.close()
 
     @pytest.mark.asyncio
-    async def test_version_migration_clears_artifact_only_partial_state(self, tmp_path):
+    @pytest.mark.parametrize("version", ["2", "3"])
+    async def test_optional_metadata_preserves_text_and_checked_gaps(self, tmp_path, version):
+        db_path = str(tmp_path / "compatible.db")
+        first = MessageCache(db_path=db_path)
+        await first.initialize()
+        try:
+            await first.store_messages(123, [_make_msg(1, text="cached")])
+            await first.mark_id_range_checked(123, 2, 5)
+            await first._db.execute(
+                "UPDATE cache_metadata SET value=? WHERE key='canonical_content_version'", (version,)
+            )
+            await first._db.commit()
+        finally:
+            await first.close()
+
+        reopened = MessageCache(db_path=db_path)
+        reopened.redis_client = AsyncMock()
+        await reopened.initialize()
+        try:
+            assert [msg.text for msg in await reopened.get_messages(123, 1, 5)] == ["cached"]
+            assert await reopened.get_cached_ranges(123) == [[1, 1]]
+            assert await reopened.get_missing_ranges(123, 1, 5) == []
+            reopened.redis_client.delete.assert_not_awaited()
+        finally:
+            await reopened.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("version,keep", [("1", False), ("2", True), ("3", True)])
+    async def test_version_migration_handles_artifact_only_partial_state(self, tmp_path, version, keep):
         db_path = str(tmp_path / "partial_content.db")
         artifact_dir = tmp_path / "artifacts"
         artifact_dir.mkdir()
@@ -120,7 +148,7 @@ class TestStoreAndRetrieve:
             (123, 0, "full", 1, 1, 1, 5, str(artifact_path), time.time(), time.time()),
         )
         await first._db.execute(
-            "UPDATE cache_metadata SET value='1' WHERE key='canonical_content_version'"
+            "UPDATE cache_metadata SET value=? WHERE key='canonical_content_version'", (version,)
         )
         await first._db.commit()
         await first.close()
@@ -129,8 +157,8 @@ class TestStoreAndRetrieve:
         await migrated.initialize()
         try:
             async with migrated._db.execute("SELECT COUNT(*) FROM export_artifacts") as cur:
-                assert (await cur.fetchone())[0] == 0
-            assert not artifact_path.exists()
+                assert (await cur.fetchone())[0] == int(keep)
+            assert artifact_path.exists() == keep
         finally:
             await migrated.close()
 

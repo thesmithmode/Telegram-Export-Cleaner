@@ -82,12 +82,11 @@ class BotStars {
     }
 
     boolean hasUpgrade(long owner) {
-        return subscriptions != null && passes.recurringEnabled() && passes.recurringSalesOpen()
-                && hasUpgrade(owner, subscriptions.state(owner), subscriptions.plans(owner));
-    }
-
-    private boolean hasUpgrade(long owner, RecapSubscriptions.State state, List<RecapSubscriptions.Plan> plans) {
-        if (state == null || plans.isEmpty()) return false;
+        if (subscriptions == null || !passes.recurringEnabled()) return false;
+        var state = subscriptions.state(owner);
+        if (state == null || state.renewalImminent()) return false;
+        var plans = subscriptions.plans(owner);
+        if (plans.isEmpty()) return false;
         var balance = subscriptions.balance(owner);
         return balance.canReplace(state) && (balance.exhausted() || plans.stream().anyMatch(plan -> isUpgrade(state, plan)));
     }
@@ -197,14 +196,15 @@ class BotStars {
         try {
             boolean upgrades = data.equals("ai:upgrades");
             if (upgrades || data.equals("ai:plans")) {
-                boolean salesOpen = passes.recurringSalesOpen();
+                var plans = subscriptions.plans(owner);
+                boolean salesOpen = !plans.isEmpty();
                 var rows = new ArrayList<InlineKeyboardRow>();
                 var state = subscriptions.state(owner);
-                var balance = state == null ? null : subscriptions.balance(owner);
+                var balance = salesOpen && state != null ? subscriptions.balance(owner) : null;
                 boolean renewal = state != null && state.renewalImminent();
                 boolean canReplace = balance != null && balance.canReplace(state);
                 boolean restart = canReplace && balance.exhausted();
-                if (salesOpen) for (var plan : subscriptions.plans(owner)) {
+                for (var plan : plans) {
                     if (restart) {
                         String key = plan.id().equals(state.plan()) ? "sub_refresh" : "sub_option";
                         rows.add(new InlineKeyboardRow(InlineKeyboardButton.builder()
