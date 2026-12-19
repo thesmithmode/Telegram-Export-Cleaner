@@ -59,6 +59,7 @@ class BotAiFlowTest {
 
     @TempDir Path temp;
     private AiVault vault;
+    private String masterKey;
     private JdbcTemplate jdbc;
     private BotAiFlow flow;
     private BotMessenger messenger;
@@ -73,7 +74,8 @@ class BotAiFlowTest {
         jdbc = new JdbcTemplate(ds);
         byte[] master = new byte[32];
         new java.security.SecureRandom().nextBytes(master);
-        vault = new AiVault(jdbc, Base64.getEncoder().encodeToString(master), "");
+        masterKey = Base64.getEncoder().encodeToString(master);
+        vault = new AiVault(jdbc, masterKey, "");
         var users = mock(BotUserUpserter.class);
         when(users.getLanguage(anyLong())).thenReturn(Optional.of("en"));
         messenger = mock(BotMessenger.class);
@@ -2081,6 +2083,61 @@ class BotAiFlowTest {
         assertThat(vault.receipts()).isEmpty();
         assertThat(vault.pendingDelivery(OWNER, export)).isEmpty();
         verify(messenger).sendSensitiveGetId(eq(OWNER), eq("Visible answer"), any());
+    }
+
+    @Test
+    void doubleFailureSurvivesRestartForCompleteAnswer() throws Exception {
+        doubleFailureSurvivesRestart("Visible answer", null);
+    }
+
+    @Test
+    void doubleFailureSurvivesRestartForPartialAnswer() throws Exception {
+        doubleFailureSurvivesRestart("x".repeat(3500) + "Remaining tail", "Remaining tail");
+    }
+
+    private void doubleFailureSurvivesRestart(String answer, String tail) throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String export = register(EXPORT);
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn(answer);
+        jdbc.execute("""
+                CREATE TRIGGER reject_receipt BEFORE INSERT ON ai_delivery_receipts
+                BEGIN SELECT RAISE(ABORT, 'fixture journal unavailable'); END
+                """);
+        jdbc.execute("""
+                CREATE TRIGGER reject_ack BEFORE UPDATE OF unsent ON ai_recap_recovery
+                BEGIN SELECT RAISE(ABORT, 'fixture settlement unavailable'); END
+                """);
+        callback(OWNER, "ai:export:" + export);
+        callback(OWNER, lastButton("ai:summary:"));
+        awaitAnalysisWorkers();
+        String id = vault.pendingDelivery(OWNER, export).orElseThrow();
+        flow.shutdown();
+        var process = new ProcessBuilder(java.nio.file.Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp", System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
+                ReceiptRestartProbe.class.getName(), temp.resolve("ai.db").toString(), masterKey, id)
+                .redirectErrorStream(true).start();
+        assertThat(process.waitFor(20, TimeUnit.SECONDS)).isTrue();
+        assertThat(process.exitValue()).as(new String(process.getInputStream().readAllBytes(),
+                java.nio.charset.StandardCharsets.UTF_8)).isZero();
+        vault = new AiVault(jdbc, masterKey, "");
+        var users = mock(BotUserUpserter.class);
+        when(users.getLanguage(anyLong())).thenReturn(Optional.of("en"));
+        flow = new BotAiFlow(vault, mock(AiProviders.class), messenger,
+                new BotI18n(new BotI18nConfig().botMessageSource()), users);
+        assertThat(vault.hasReceipt(OWNER, id)).isTrue();
+        assertThat(vault.unsentAnswer(OWNER, id)).isEmpty();
+        jdbc.execute("DROP TRIGGER reject_ack");
+        flow.retryReceipts();
+        assertThat(vault.receipts()).isEmpty();
+        if (tail == null) {
+            assertThat(vault.pendingDelivery(OWNER, export)).isEmpty();
+        } else {
+            assertThat(vault.unsentAnswer(OWNER, id)).contains(tail);
+            callback(OWNER, "ai:redeliver:" + id);
+            awaitAnalysisWorkers();
+            verify(messenger).sendSensitiveGetId(eq(OWNER), eq(tail), any());
+        }
+        verify(messenger).sendSensitiveGetId(eq(OWNER), eq(answer.substring(0, Math.min(3500, answer.length()))), any());
     }
 
     @Test
