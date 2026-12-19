@@ -50,14 +50,20 @@ public class BotUserUpserter {
                 .totalBytes(0L)
                 .build());
         boolean current = user.getLastSeen() == null || !ts.isBefore(user.getLastSeen());
-        // Only a full Telegram profile can tell us that a public username was released.
-        if (profile) {
-            if (current) user.setUsername(username == null || username.isBlank() ? null : username);
-        } else if (username != null && !username.isBlank() && (current || user.getUsername() == null)) {
-            user.setUsername(username);
-        }
-        if (displayName != null && !displayName.isBlank() && (current || user.getDisplayName() == null)) {
-            user.setDisplayName(displayName);
+        // Export activity can advance lastSeen without carrying a profile.
+        boolean currentProfile = user.getProfileSeenAt() == null || !ts.isBefore(user.getProfileSeenAt());
+        boolean hasUsername = username != null && !username.isBlank();
+        boolean hasDisplayName = displayName != null && !displayName.isBlank();
+        if (currentProfile && (profile || hasUsername || hasDisplayName)) {
+            if (profile) {
+                user.setUsername(hasUsername ? username : null);
+            } else if (hasUsername) {
+                user.setUsername(username);
+            }
+            if (hasDisplayName) {
+                user.setDisplayName(displayName);
+            }
+            user.setProfileSeenAt(ts);
         }
         if (current) {
             user.setLastSeen(ts);
