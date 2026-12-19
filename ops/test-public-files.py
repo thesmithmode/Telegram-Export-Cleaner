@@ -13,6 +13,15 @@ ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 
 
 class PublicFilesTest(unittest.TestCase):
+    def test_docker_context_excludes_agent_instructions(self):
+        root = GUARD.parent.parent
+        for path in (root / ".dockerignore", root / "export-worker/.dockerignore"):
+            with self.subTest(path=path):
+                rules = set(path.read_text().splitlines())
+                for name in ("AGENTS.md", "agents.local.md", "CLAUDE.md", "QWEN.md",
+                             "GEMINI.md", "MEMORY.md", "opencode.json", ".cursorrules"):
+                    self.assertIn(f"**/{name}", rules)
+
     def test_index(self):
         with tempfile.TemporaryDirectory() as repo:
             def git(*args):

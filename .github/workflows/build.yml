@@ -31,6 +31,8 @@ jobs:
       TEC_TEST_REDIS_PORT: 6379
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Check public files
         run: |
@@ -50,6 +52,9 @@ jobs:
             ops/maven-package.sh
 
       - name: Build and test
+        env:
+          # origin/main already points at the candidate on this runner.
+          TEC_MIGRATION_BASE: ${{ github.event.before }}
         run: |
           # Fresh checkout, Maven cache only. Refuse stale output without
           # fetching maven-clean-plugin separately on every cold runner.
@@ -58,6 +63,9 @@ jobs:
 
       - name: Require Redis integration tests to pass
         run: python3 ops/check-java-tests.py redis
+
+      - name: Require SQLite upgrade and recovery tests to pass
+        run: python3 ops/check-java-tests.py migration
 
   api-live:
     name: API
@@ -426,7 +434,7 @@ jobs:
               # otherwise migrate between the check and the old image starting.
               if ! candidate_compose stop java-bot ||
                  ! deployment_check_rollback_key ||
-                 ! deployment_check_named_connections "$HOST_DATA_PATH/dashboard/dashboard.db" "$PREV_JAVA_ID"; then
+                 ! deployment_check_java_compatibility "$HOST_DATA_PATH/dashboard/dashboard.db" "$PREV_JAVA_ID"; then
                 echo "FAIL: rollback blocked; preserve the current database for recovery"
                 return 1
               fi
@@ -442,7 +450,7 @@ jobs:
             fi
             CANDIDATE_JAVA_IMAGE=$(candidate_compose config --format json |
               python3 -c 'import json, sys; print(json.load(sys.stdin)["services"]["java-bot"]["image"])') || exit 1
-            deployment_check_named_connections "$HOST_DATA_PATH/dashboard/dashboard.db" "$CANDIDATE_JAVA_IMAGE" || exit 1
+            deployment_check_java_compatibility "$HOST_DATA_PATH/dashboard/dashboard.db" "$CANDIDATE_JAVA_IMAGE" || exit 1
             chmod 700 "$RELEASE_GUARD"
             RELEASE_GUARD_HANDOFF=$(mktemp)
             cleanup_pre_compose() {

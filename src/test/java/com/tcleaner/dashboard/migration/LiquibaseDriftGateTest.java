@@ -3,104 +3,119 @@ package com.tcleaner.dashboard.migration;
 import liquibase.Contexts;
 import liquibase.LabelExpression;
 import liquibase.Liquibase;
-import liquibase.database.Database;
 import liquibase.database.DatabaseFactory;
 import liquibase.database.jvm.JdbcConnection;
 import liquibase.resource.DirectoryResourceAccessor;
-import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIf;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.sql.Connection;
 import java.sql.DriverManager;
 
-import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThat;
 
-/**
- * Шлюз против Liquibase checksum drift: ловит ValidationFailedException на dev,
- * чтобы прод не падал на старте после очередного push в changelog.
- *
- * Симулирует прод-старт в две фазы:
- *   1. Накатывает changelog из origin/main на пустую SQLite (= "состояние прода",
- *      все changesets записаны в DATABASECHANGELOG со своими хешами).
- *   2. Накатывает changelog с HEAD ветки на ТУ ЖЕ базу. Liquibase повторно
- *      валидирует хеши уже накатанных changesets; если правка в HEAD сместила
- *      границу checksum-области старого changeset, выкидывает
- *      ValidationFailedException — ровно так же как падает прод.
- *
- * Тест читает оба changelog через `git show <ref>:<path>` (raw blob = LF, CRLF
- * на Windows-working-dir не влияет). При отсутствии git выключается через
- * @EnabledIf, чтобы не ломать сборку в средах без VCS.
- */
-@DisplayName("Liquibase drift gate")
-@EnabledIf("hasMainChangelogRef")
+/** Upgrade the actual main changelog, including every SQL include, then restart on the same WAL database. */
+@EnabledIf("hasBase")
 class LiquibaseDriftGateTest {
-
-    private static final String CHANGELOG_PATH = "src/main/resources/db/changelog/db.changelog-master.sql";
-    private static final String CHANGELOG_FILE = "db.changelog-master.sql";
-
-    private static byte[] mainChangelog;
-    private static byte[] headChangelog;
-
-    @BeforeAll
-    static void fetchChangelogs() throws Exception {
-        mainChangelog = gitShow("origin/main:" + CHANGELOG_PATH);
-        headChangelog = gitShow("HEAD:" + CHANGELOG_PATH);
-    }
+    private static final String DIRECTORY = "db/changelog";
+    private static final String ROOT = DIRECTORY + "/db.changelog-root.yaml";
+    private static final String BASE = System.getenv().getOrDefault("TEC_MIGRATION_BASE", "origin/main");
 
     @Test
-    @DisplayName("HEAD не пересчитывает хеши уже накатанных changesets из origin/main")
-    void noChecksumDriftAgainstMain(@TempDir Path tmp) throws Exception {
-        Path mainDir = Files.createDirectory(tmp.resolve("main"));
-        Path headDir = Files.createDirectory(tmp.resolve("head"));
-        Path dbFile = tmp.resolve("shadow.db");
+    void upgradeAndRestartKeepPaidWorkAndChecksums(@TempDir Path tmp) throws Exception {
+        Path before = checkout(BASE, tmp.resolve("before"));
+        Path candidate = checkout("HEAD", tmp.resolve("candidate"));
+        String url = "jdbc:sqlite:" + tmp.resolve("dashboard.db").toAbsolutePath()
+                + "?date_class=text&journal_mode=WAL&foreign_keys=on&synchronous=FULL&busy_timeout=5000";
+        applyChangelog(url, before);
+        var db = new JdbcTemplate(new DriverManagerDataSource(url));
+        db.update("""
+                INSERT INTO bot_users(bot_user_id,username,display_name,first_seen,last_seen)
+                VALUES(42,'fixture','Example','2026-01-01','2026-01-03')
+                """);
+        db.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
+                VALUES('old',42,100,100,1024,unixepoch(),73,'legacy',unixepoch()+5000,'start')
+                """);
+        db.update("""
+                INSERT INTO recap_jobs(owner,order_id,id,export_id,question,bonus,ceiling,plan_id,bytes,period,screen,stage,cost)
+                VALUES(42,'old','job','file',1,0,2,'start',1024,0,0,'running',2)
+                """);
+        db.update("INSERT INTO recap_job_allocations(job_id,order_id,points) VALUES('job','old',2)");
+        db.update("""
+                INSERT INTO chats(canonical_chat_id,chat_id_raw,chat_title,first_seen,last_seen)
+                VALUES('1','1','Current','2026-01-01','2026-01-03')
+                """);
+        // Once main has this column the fixture itself must supply the known title timestamp.
+        if (db.queryForList("SELECT 1 FROM pragma_table_info('chats') WHERE name='title_seen_at'").size() == 1) {
+            db.update("UPDATE chats SET title_seen_at=last_seen WHERE canonical_chat_id='1'");
+        }
 
-        Files.write(mainDir.resolve(CHANGELOG_FILE), mainChangelog);
-        Files.write(headDir.resolve(CHANGELOG_FILE), headChangelog);
-
-        String url = "jdbc:sqlite:" + dbFile.toAbsolutePath();
-
-        applyChangelog(url, mainDir);
-
-        assertThatCode(() -> applyChangelog(url, headDir))
-                .as("HEAD меняет хеши existing changesets — добавь --validCheckSum")
-                .doesNotThrowAnyException();
+        for (int start = 0; start < 2; start++) {
+            applyChangelog(url, candidate);
+            assertThat(db.queryForObject("PRAGMA integrity_check", String.class)).isEqualTo("ok");
+            assertThat(db.queryForList("PRAGMA foreign_key_check")).isEmpty();
+            assertThat(db.queryForObject("""
+                    SELECT count(*) FROM recap_orders o JOIN recap_jobs j ON j.order_id=o.id AND j.owner=o.owner
+                    JOIN recap_job_allocations a ON a.job_id=j.id AND a.order_id=o.id
+                    WHERE o.owner=42 AND o.charge='legacy' AND o.remaining=73 AND j.stage='running'
+                    AND j.cost=2 AND a.points=2 AND a.revoked=0
+                    AND j.schedule_revision IS NULL AND j.schedule_run IS NULL
+                    """, Integer.class)).isOne();
+            assertThat(db.queryForObject("""
+                    SELECT title_seen_at FROM chats WHERE canonical_chat_id='1' AND chat_title='Current'
+                    """, String.class)).isEqualTo("2026-01-03");
+            assertThat(db.queryForObject("""
+                    SELECT count(*) FROM bot_users WHERE bot_user_id=42 AND username='fixture' AND display_name='Example'
+                    AND profile_seen_at IS NULL AND display_name_seen_at IS NULL
+                    """, Integer.class)).isOne();
+        }
     }
 
     private static void applyChangelog(String url, Path dir) throws Exception {
-        try (Connection conn = DriverManager.getConnection(url);
-             DirectoryResourceAccessor accessor = new DirectoryResourceAccessor(dir)) {
-            Database db = DatabaseFactory.getInstance()
-                    .findCorrectDatabaseImplementation(new JdbcConnection(conn));
-            Liquibase lb = new Liquibase(CHANGELOG_FILE, accessor, db);
-            lb.update(new Contexts(), new LabelExpression());
+        try (var conn = DriverManager.getConnection(url);
+             var accessor = new DirectoryResourceAccessor(dir)) {
+            var database = DatabaseFactory.getInstance().findCorrectDatabaseImplementation(new JdbcConnection(conn));
+            var liquibase = new Liquibase(ROOT, accessor, database);
+            liquibase.setChangeLogParameter("previousBilling", "false");
+            liquibase.update(new Contexts(), new LabelExpression());
         }
     }
 
-    private static byte[] gitShow(String ref) throws Exception {
-        Process p = new ProcessBuilder("git", "show", ref).redirectErrorStream(false).start();
-        byte[] out = p.getInputStream().readAllBytes();
-        int code = p.waitFor();
-        if (code != 0) {
-            throw new IllegalStateException("git show " + ref + " exit=" + code);
+    // Read raw Git blobs and preserve the resource paths used in DATABASECHANGELOG.
+    private static Path checkout(String ref, Path dest) throws Exception {
+        String tree = ref + ":src/main/resources/" + DIRECTORY;
+        String files = new String(git("ls-tree", "-r", "--name-only", tree), StandardCharsets.UTF_8);
+        Path dir = Files.createDirectories(dest.resolve(DIRECTORY));
+        for (String file : files.lines().toList()) {
+            Path target = dir.resolve(file).normalize();
+            if (!target.startsWith(dir)) throw new IllegalStateException("Invalid changelog path");
+            Files.createDirectories(target.getParent());
+            Files.write(target, git("show", tree + "/" + file));
         }
+        return dest;
+    }
+
+    private static byte[] git(String... args) throws Exception {
+        var command = new java.util.ArrayList<>(java.util.List.of("git"));
+        command.addAll(java.util.List.of(args));
+        Process process = new ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.INHERIT).start();
+        byte[] out = process.getInputStream().readAllBytes();
+        if (process.waitFor() != 0) throw new IllegalStateException("Cannot read changelog via " + command);
         return out;
     }
 
-    static boolean hasMainChangelogRef() {
-        return commandSucceeds("git", "--version")
-                && commandSucceeds("git", "cat-file", "-e", "origin/main:" + CHANGELOG_PATH);
-    }
-
-    private static boolean commandSucceeds(String... command) {
+    static boolean hasBase() {
+        // A missing checkout in CI must fail the build, never silently skip the rehearsal.
+        if ("true".equals(System.getenv("GITHUB_ACTIONS"))) return true;
         try {
-            Process p = new ProcessBuilder(command).redirectErrorStream(true).start();
-            p.getInputStream().readAllBytes();
-            return p.waitFor() == 0;
+            git("cat-file", "-e", BASE + ":src/main/resources/" + ROOT);
+            return true;
         } catch (Exception e) {
             return false;
         }

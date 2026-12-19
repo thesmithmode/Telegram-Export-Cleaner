@@ -101,11 +101,31 @@ docker pull redis:7-alpine
 "${compose[@]}" exec -T java-bot sh -ec 'test -s /data/stats/dashboard.db'
 echo "Production image started with Compose; Java health and migrated SQLite are ready."
 
+source "$root/ops/production-compose.sh"
 if [[ "$worker_mode" == with-worker ]]; then
-  source "$root/ops/production-compose.sh"
   "${compose[@]}" up -d --no-deps --no-start --pull never python-worker
   worker_id=$(docker inspect --format '{{.Id}}' telegram-export-worker)
   deployment_start_candidate_worker "$worker_id" "${compose[@]}"
   [[ "$(timeout 45s docker wait "$worker_id")" == 0 ]]
   docker logs "$worker_id" | grep -Fx "Production worker secret smoke passed."
 fi
+
+# Exercise the same stopped-Java compatibility check as rollback, including
+# the real image's unzip implementation. Only modify the disposable CI fixture.
+"${compose[@]}" stop java-bot
+mkdir "$tmp/rollback"
+docker cp telegram-export-java-bot:/data/stats/. "$tmp/rollback/"
+db="$tmp/rollback/dashboard.db"
+python3 - "$db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    if not db.execute("SELECT 1 FROM DATABASECHANGELOG WHERE ID='named-connections' AND AUTHOR='app'").fetchone():
+        raise SystemExit("Missing named connections migration")
+    db.execute("INSERT INTO recap_job_allocations(job_id,order_id,points,revoked) VALUES('hold','paid',2,1)")
+    db.execute("""INSERT INTO recap_jobs(owner,order_id,id,export_id,question,bonus,ceiling,plan_id,bytes,
+                   period,screen,schedule_revision,schedule_run)
+                  VALUES(42,'daily','job','file',1,0,1,'free',1024,0,0,'revision',123)""")
+PY
+touch "$db.receipt-00000000-0000-0000-0000-000000000001"
+REQUIRE_DASHBOARD_DB=1 deployment_check_java_compatibility "$db" "$image"
+echo "Candidate image supports the migrated database and outstanding deliveries."
