@@ -50,20 +50,18 @@ public class BotUserUpserter {
                 .totalBytes(0L)
                 .build());
         boolean current = user.getLastSeen() == null || !ts.isBefore(user.getLastSeen());
-        // Export activity can advance lastSeen without carrying a profile.
-        boolean currentProfile = user.getProfileSeenAt() == null || !ts.isBefore(user.getProfileSeenAt());
+        // A partial observation must not advance the clock of the missing field.
+        // Only a complete Telegram profile can confirm removal of a username.
         boolean hasUsername = username != null && !username.isBlank();
-        boolean hasDisplayName = displayName != null && !displayName.isBlank();
-        if (currentProfile && (profile || hasUsername || hasDisplayName)) {
-            if (profile) {
-                user.setUsername(hasUsername ? username : null);
-            } else if (hasUsername) {
-                user.setUsername(username);
-            }
-            if (hasDisplayName) {
-                user.setDisplayName(displayName);
-            }
+        if ((profile || hasUsername)
+                && (user.getProfileSeenAt() == null || !ts.isBefore(user.getProfileSeenAt()))) {
+            user.setUsername(hasUsername ? username : null);
             user.setProfileSeenAt(ts);
+        }
+        if (displayName != null && !displayName.isBlank()
+                && (user.getDisplayNameSeenAt() == null || !ts.isBefore(user.getDisplayNameSeenAt()))) {
+            user.setDisplayName(displayName);
+            user.setDisplayNameSeenAt(ts);
         }
         if (current) {
             user.setLastSeen(ts);

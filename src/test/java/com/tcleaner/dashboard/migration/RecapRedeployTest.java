@@ -19,6 +19,28 @@ import java.sql.DriverManager;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class RecapRedeployTest {
+    @Test
+    void profileUpgradeOnlySeedsKnownNamesAndDoesNotResetThemOnRestart(@TempDir Path temp) throws Exception {
+        String url = "jdbc:sqlite:" + temp.resolve("dashboard.db");
+        var prior = previousChangelogs(temp);
+        var profile = prior.resolve("bot-user-profile.sql");
+        Files.writeString(profile, Files.readString(profile).split("--changeset app:bot-user-display-name-seen")[0]);
+        migrate(url, prior);
+        var db = new JdbcTemplate(new DriverManagerDataSource(url));
+        db.update("""
+                INSERT INTO bot_users(bot_user_id,display_name,first_seen,last_seen,profile_seen_at)
+                VALUES(1,'Name','2026-01-01','2026-01-03','2026-01-02'),
+                      (2,NULL,'2026-01-01','2026-01-03','2026-01-02'),
+                      (3,'Legacy','2026-01-01','2026-01-03',NULL)
+                """);
+        migrate(url);
+        String timestamps = "SELECT display_name_seen_at FROM bot_users WHERE bot_user_id IN (1,2,3) ORDER BY bot_user_id";
+        assertThat(db.queryForList(timestamps, String.class)).containsExactly("2026-01-02", null, null);
+        db.update("UPDATE bot_users SET display_name_seen_at='2026-01-04' WHERE bot_user_id=1");
+        migrate(url);
+        assertThat(db.queryForList(timestamps, String.class)).containsExactly("2026-01-04", null, null);
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void enablesFreeOnceAndRespectsLaterSwitches(boolean previousBilling, @TempDir Path temp) throws Exception {
