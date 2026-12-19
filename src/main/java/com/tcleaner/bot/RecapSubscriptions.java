@@ -41,13 +41,36 @@ class RecapSubscriptions {
         return db.query("""
                 SELECT r.plan_id,r.charge,r.expires,r.cancelled,r.pending_plan,c.plan_id<>r.plan_id,
                        COALESCE((SELECT plan_price FROM recap_orders o WHERE o.owner=r.owner AND o.expires=r.expires
-                           AND o.refunded=0 AND o.plan_id=r.plan_id LIMIT 1),p.price),r.updated
+                           AND o.refunded=0 AND o.plan_id=r.plan_id AND (o.contract_charge IS NULL OR o.contract_charge=r.charge) LIMIT 1),p.price),r.updated
                 FROM recap_recurring r LEFT JOIN recap_checkouts c ON c.first_charge=r.charge
                 JOIN recap_plans p ON p.id=r.plan_id WHERE r.owner=? AND r.expires>unixepoch()
                 """,
                 (rs,n)->new State(rs.getString(1),rs.getString(2),rs.getLong(3),rs.getInt(4)!=0,rs.getString(5),rs.getBoolean(6),rs.getInt(7),rs.getLong(8)),owner)
                 .stream().findFirst().orElse(null);
     }
+    record Balance(long remaining, long quota) {
+        boolean exhausted() { return quota > 0 && remaining == 0; }
+    }
+
+    Balance balance(long owner) {
+        return db.queryForObject("""
+                SELECT SUM(o.remaining),SUM(o.quota) FROM recap_orders o JOIN recap_recurring r ON r.owner=o.owner
+                WHERE o.owner=? AND o.refunded=0 AND o.charge IS NOT NULL AND o.plan_id IS NOT NULL
+                  AND o.expires>unixepoch() AND o.expires<=unixepoch()+2592000
+                  AND (o.remaining>0 OR (o.expires=r.expires AND o.plan_id=r.plan_id
+                       AND (o.contract_charge IS NULL OR o.contract_charge=r.charge)))
+                """, (rs,n) -> new Balance(rs.getLong(1), rs.getLong(2)), owner);
+    }
+
+    // Both the draft and Telegram authorization must see a genuinely spent balance.
+    // A running recap may still return its reserved tokens.
+    static final String EXHAUSTED = """
+            o.remaining=0 AND NOT EXISTS(SELECT 1 FROM recap_orders b WHERE b.owner=r.owner
+                AND b.refunded=0 AND b.charge IS NOT NULL AND b.plan_id IS NOT NULL
+                AND b.expires>unixepoch() AND b.remaining>0)
+            AND NOT EXISTS(SELECT 1 FROM recap_jobs j WHERE j.owner=r.owner AND j.stage='running')
+            """;
+
     String checkout(long owner, Plan plan) {
         String payload = "rs." + UUID.randomUUID();
         int created = db.update("""
@@ -81,22 +104,31 @@ class RecapSubscriptions {
 
     String upgrade(long owner, Plan target, State active) {
         previewUpgrade(owner, active, target);
-        String payload = "rs." + UUID.randomUUID();
+        return replace(owner, target, active, false);
+    }
+
+    String restart(long owner, Plan target, State active) {
+        return replace(owner, target, active, true);
+    }
+
+    private String replace(long owner, Plan target, State active, boolean restart) {
+        String payload = (restart ? "rs.refresh." : "rs.") + UUID.randomUUID();
         int created = db.update("""
                 INSERT INTO recap_checkouts(payload,owner,plan_id,price,quota,revision,plan_price,order_id,replaces_charge,quota_delta)
                 SELECT ?,r.owner,?,?,?,?,?,o.id,r.charge,?
                 FROM recap_recurring r JOIN recap_orders o ON o.owner=r.owner AND r.expires=o.expires
                   AND o.plan_id=r.plan_id AND o.refunded=0 AND o.charge IS NOT NULL
+                  AND (o.contract_charge IS NULL OR o.contract_charge=r.charge)
                 WHERE r.owner=? AND r.expires>unixepoch() AND r.expires<=unixepoch()+2592000
                   AND r.charge=? AND r.expires=? AND r.updated=?
                   AND EXISTS(SELECT 1 FROM recap_plans WHERE id=? AND enabled=1 AND revision=?)
-                  AND r.plan_id<>? AND COALESCE(o.plan_price,o.price)<?
+                  AND CASE WHEN ? THEN (%s) ELSE r.plan_id<>? AND COALESCE(o.plan_price,o.price)<? END
                   AND (SELECT paused FROM recap_sales WHERE id=1)=0 AND NOT EXISTS(
                     SELECT 1 FROM recap_checkouts WHERE owner=r.owner AND reserved_until>unixepoch())
                 LIMIT 1
-                """, payload, target.id(), target.price(), target.quota(), target.revision(), target.price(), target.quotaDelta(),
+                """.formatted(EXHAUSTED), payload, target.id(), target.price(), target.quota(), target.revision(), target.price(), target.quotaDelta(),
                 owner, active.charge(), active.expires(), active.updated(), target.id(), target.revision(),
-                target.id(), target.price());
+                restart, target.id(), target.price());
         if (created != 1) throw new AiVault.Unavailable();
         return payload;
     }
