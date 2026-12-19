@@ -11,7 +11,7 @@ import os
 import tempfile
 import shutil
 from collections import OrderedDict
-from contextlib import nullcontext, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from datetime import date as date_cls, datetime, timedelta, timezone
 from pathlib import Path
 from typing import AsyncGenerator, AsyncIterator, Awaitable, Callable, Literal, Optional
@@ -41,7 +41,10 @@ from queue_consumer import (
     create_queue_consumer,
 )
 from redis_ops import RedisKeys, RedisOps
-from java_client import JavaBotClient, ProgressTracker, _safe_err, create_java_client, on_document_confirmed
+from java_client import (
+    JavaBotClient, ProgressTracker, _safe_err, create_java_client,
+    is_interactive_export_task, on_document_confirmed,
+)
 from message_cache import MessageCache
 from delivery_journal import DeliveryJournal
 from models import ExportRequest, ExportedMessage, SendResponsePayload
@@ -839,19 +842,19 @@ class ExportWorker:
             error = error_messages.get(error_reason, f"No access to chat {job.chat_id}")
             error_code = error_reason or "CHAT_NOT_ACCESSIBLE"
             logger.error(f"❌ {error} (reason: {error_reason})")
-            if await self._record_delivery_failure(job, error, count_failure=False):
-                await self.java_client.send_response(
-                    SendResponsePayload(
-                        language=job.language,
-                        task_id=job.task_id,
-                        status="failed",
-                        messages=[],
-                        error=error,
-                        error_code=error_code,
-                        user_chat_id=job.user_chat_id,
+            async with self._failure_notice_guard(job) as notify:
+                if await self._record_delivery_failure(job, error, count_failure=False) and notify:
+                    await self.java_client.send_response(
+                        SendResponsePayload(
+                            language=job.language,
+                            task_id=job.task_id,
+                            status="failed",
+                            messages=[],
+                            error=error,
+                            error_code=error_code,
+                            user_chat_id=job.user_chat_id,
+                        )
                     )
-                )
-
             # SESSION_INVALID means the configured MTProto session is no longer valid.
             # Do not recover from Redis: MTProto session strings are bearer credentials
             # and must not be read from the shared queue/status database.
@@ -897,18 +900,19 @@ class ExportWorker:
                     f"⛔ Blocked export of {chat_type!r} chat {job.chat_id} "
                     f"for user {job.user_id}: {error_code}"
                 )
-                if await self._record_delivery_failure(job, error, count_failure=False):
-                    await self.java_client.send_response(
-                        SendResponsePayload(
-                            language=job.language,
-                            task_id=job.task_id,
-                            status="failed",
-                            messages=[],
-                            error=error,
-                            error_code=error_code,
-                            user_chat_id=job.user_chat_id,
+                async with self._failure_notice_guard(job) as notify:
+                    if await self._record_delivery_failure(job, error, count_failure=False) and notify:
+                        await self.java_client.send_response(
+                            SendResponsePayload(
+                                language=job.language,
+                                task_id=job.task_id,
+                                status="failed",
+                                messages=[],
+                                error=error,
+                                error_code=error_code,
+                                user_chat_id=job.user_chat_id,
+                            )
                         )
-                    )
                 return False, job, None, None
 
             # Нормализуем chat_id до канонического числового ID.
@@ -1269,6 +1273,44 @@ class ExportWorker:
         await self._record_delivery_failure(job, failure)
         return True
 
+    @asynccontextmanager
+    async def _failure_notice_guard(self, job: ExportRequest):
+        """Fence the interactive card while a separate failure notice is being sent."""
+        manual = bool(job.user_chat_id and is_interactive_export_task(job.task_id))
+        if not manual:
+            yield True
+            return
+        redis = self.control_redis
+        key = f"failure_notice_pending:{job.task_id}"
+        try:
+            if redis is None:
+                raise RuntimeError("Redis unavailable")
+            await redis.set(key, str(job.user_chat_id), ex=180)
+        except Exception:
+            # The terminal event can still update the original card safely.
+            logger.warning("Cannot fence failure notice for %s", job.task_id, exc_info=True)
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            try:
+                await redis.delete(key)
+            except Exception:
+                logger.warning("Could not release failure notice for %s", job.task_id, exc_info=True)
+
+    async def _has_interactive_failure_card(self, job: ExportRequest) -> bool:
+        if not job.user_chat_id or not is_interactive_export_task(job.task_id):
+            return False
+        if self.control_redis is None:
+            return True
+        try:
+            state = await self.control_redis.get(f"queue_msg_ref_state:{job.task_id}")
+            ref = await self.control_redis.get(f"queue_msg:{job.task_id}")
+            return bool(ref) or state == "pending"
+        except Exception:
+            return True
+
     async def _record_delivery_failure(
         self, job: ExportRequest, error: str, *, count_failure: bool = True,
     ) -> bool:
@@ -1289,8 +1331,12 @@ class ExportWorker:
         # Redis status events.
         error_text = "Export timed out" if isinstance(e, TimeoutError) else "Export failed"
 
-        if not await self._record_delivery_failure(job, error_text):
-            return
+        async with self._failure_notice_guard(job) as notify:
+            if not await self._record_delivery_failure(job, error_text) or not notify:
+                return
+            await self._send_unexpected_failure(job, e, error_text)
+
+    async def _send_unexpected_failure(self, job: ExportRequest, e: Exception, error_text: str) -> None:
         # Preferred path: send_response умеет нотифицировать юзера и cleanup.
         # Fallback к notify_user_failure если send_response сам упал (OOM/сеть/баг).
         notification_attempted = False
@@ -1436,29 +1482,35 @@ class ExportWorker:
                 if state == "1" or not await redis_client.exists(f"recovery:review:blocked:{job.task_id}"):
                     continue
                 reason = "Export stopped after repeated worker failures. Please submit it again."
-                if state != "finalized":
-                    try:
-                        if not await self.queue_consumer.mark_job_failed(
-                            job.task_id, reason, job.subscription_id, job.user_id, job=job,
-                        ):
+                # A finalized interactive card may already have shown its fallback.
+                has_card = await self._has_interactive_failure_card(job)
+                async with self._failure_notice_guard(job) as fenced:
+                    notify = fenced and not (has_card and state == "finalized")
+                    if state != "finalized":
+                        try:
+                            if not await self.queue_consumer.mark_job_failed(
+                                job.task_id, reason, job.subscription_id, job.user_id, job=job,
+                            ):
+                                continue
+                        except CancellationRequested:
+                            if await self._finalize_cancelled_job(job):
+                                await redis_client.set(marker, "1", ex=RECOVERY_REVIEW_TTL_SECONDS)
                             continue
-                    except CancellationRequested:
-                        if await self._finalize_cancelled_job(job):
-                            await redis_client.set(marker, "1", ex=RECOVERY_REVIEW_TTL_SECONDS)
-                        continue
-                    await self._cleanup_job(job)
-                    if job.user_chat_id:
-                        # Keep retries of the notice separate from job finalization.
-                        await redis_client.set(marker, "finalized", ex=RECOVERY_REVIEW_TTL_SECONDS)
-                if job.user_chat_id and not await self.java_client.notify_user_failure(
-                    job.user_chat_id,
-                    job.task_id,
-                    reason,
-                    "RECOVERY_EXHAUSTED",
-                    **({"language": job.language} if job.language else {}),
-                ):
-                    continue
-                await redis_client.set(marker, "1", ex=RECOVERY_REVIEW_TTL_SECONDS)
+                        await self._cleanup_job(job)
+                        if job.user_chat_id:
+                            # Keep retries of the notice separate from job finalization.
+                            await redis_client.set(marker, "finalized", ex=RECOVERY_REVIEW_TTL_SECONDS)
+                    if notify and job.user_chat_id and not await self.java_client.notify_user_failure(
+                        job.user_chat_id,
+                        job.task_id,
+                        reason,
+                        "RECOVERY_EXHAUSTED",
+                        **({"language": job.language} if job.language else {}),
+                    ):
+                        if not has_card:
+                            continue
+                        # The card will provide the fallback after the fence is released.
+                    await redis_client.set(marker, "1", ex=RECOVERY_REVIEW_TTL_SECONDS)
             except Exception as exc:
                 logger.warning("Could not notify recovery review job: %s", exc)
 
