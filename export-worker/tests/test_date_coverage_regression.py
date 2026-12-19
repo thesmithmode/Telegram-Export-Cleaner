@@ -246,8 +246,12 @@ async def test_topic_date_range_pages_past_newer_messages(date_worker, monkeypat
         assert query.offset_id == 2
         return SimpleNamespace(messages=[])
 
+    async def parse(client, msg, users, chats, *, replies):
+        assert replies == 0
+        return msg
+
     client.invoke = invoke
-    monkeypatch.setattr(Message, "_parse", AsyncMock(side_effect=lambda _, msg, *_args: msg))
+    monkeypatch.setattr(Message, "_parse", parse)
     job = _job("topic_dates", "2025-01-02", "2025-01-02", topic_id=5)
     count, stream = await date_worker._export_with_date_cache(job)
     assert count == 1
