@@ -124,6 +124,28 @@ class BotUserUpserterTest {
     }
 
     @Test
+    void partialUpdatesDoNotHideAChangeToTheOtherField() {
+        Instant first = Instant.parse("2026-04-15T10:00:00Z");
+        upserter.upsertProfile(42L, "old", "Old Name", first);
+        upserter.upsert(42L, null, "Latest Name", first.plusSeconds(2));
+        entityManager.flush();
+        entityManager.clear();
+
+        BotUser user = upserter.upsertProfile(42L, null, "Earlier Name", first.plusSeconds(1));
+        assertThat(user.getUsername()).isNull();
+        assertThat(user.getDisplayName()).isEqualTo("Latest Name");
+        assertThat(user.getLastSeen()).isEqualTo(first.plusSeconds(2));
+
+        upserter.upsert(42L, "latest", null, first.plusSeconds(4));
+        entityManager.flush();
+        entityManager.clear();
+        user = upserter.upsertProfile(42L, "earlier", "New Name", first.plusSeconds(3));
+        assertThat(user.getUsername()).isEqualTo("latest");
+        assertThat(user.getDisplayName()).isEqualTo("New Name");
+        assertThat(user.getLastSeen()).isEqualTo(first.plusSeconds(4));
+    }
+
+    @Test
     void migratedUserWithoutProfileTimestampAcceptsDelayedProfile() {
         Instant first = Instant.parse("2026-04-15T10:00:00Z");
         BotUser legacy = upserter.upsert(42L, "old", "Old", first);
