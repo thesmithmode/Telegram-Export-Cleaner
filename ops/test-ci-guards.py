@@ -1,7 +1,8 @@
-"""Offline regression tests for Maven Central and Z.ai rate limits in CI."""
+"""Offline regression tests for CI workflows and rate limits."""
 
 from pathlib import Path
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,17 @@ TRACE = f'<skipped type="{ABORT}"><![CDATA[{ABORT}: {REASON}\n\tat test()]]></sk
 
 
 class CiGuards(unittest.TestCase):
+    def test_third_party_actions_are_pinned_to_commits(self):
+        workflows = OPS.parent / ".github/workflows"
+        unpinned = []
+        for path in workflows.glob("*.y*ml"):
+            for line in path.read_text().splitlines():
+                match = re.match(r"""^\s*(?:-\s*)?uses:\s*['"]?([^\s'"#]+)""", line)
+                if match and not match[1].startswith(("actions/", "./")):
+                    if not re.fullmatch(r".+@[0-9a-f]{40}", match[1]):
+                        unpinned.append((path.name, match[1]))
+        self.assertEqual(unpinned, [])
+
     def test_worker_test_modules_are_in_ci(self):
         workflow = (OPS.parent / ".github/workflows/python-tests.yml").read_text()
         tests = (OPS.parent / "export-worker/tests").glob("test_*.py")

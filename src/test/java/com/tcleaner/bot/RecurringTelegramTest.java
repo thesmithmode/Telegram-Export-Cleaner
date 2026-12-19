@@ -2,6 +2,7 @@ package com.tcleaner.bot;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tcleaner.ai.AiProviders;
+import com.tcleaner.ai.AiVault;
 import com.tcleaner.core.BotLanguage;
 import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
 import org.junit.jupiter.api.BeforeEach;
@@ -10,7 +11,9 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 import org.telegram.telegrambots.meta.api.methods.invoices.CreateInvoiceLink;
 import org.telegram.telegrambots.meta.api.methods.AnswerPreCheckoutQuery;
 import org.telegram.telegrambots.meta.exceptions.TelegramApiException;
@@ -417,6 +420,55 @@ class RecurringTelegramTest {
         assertThat(subscriptions.balance(42).exhausted()).isFalse();
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"running", "delivery"})
+    void replacementWaitsForFinalCostButDoesNotBlockRenewalControls(String stage) {
+        activate();
+        var plus = subscriptions.plan("plus");
+        var start = subscriptions.plan("start");
+        var state = subscriptions.state(42);
+        var upgrade = subscriptions.upgrade(42, plus);
+        db.update("UPDATE recap_orders SET remaining=0");
+        var restart = subscriptions.restart(42, start, state);
+        // A credit returned after the invoice was issued is now reserved by a new recap.
+        db.update("UPDATE recap_orders SET remaining=1");
+        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/ai-analysis.sql")).execute(db.getDataSource());
+        var vault = RecapPassesTest.vault(db);
+        var quota = new RecapQuota(db, vault);
+        var export = vault.register(42, "fixture".getBytes());
+        var model = new AiProviders.Model("managed", 1024, null, null);
+        var pass = passes.active(42).orElseThrow();
+        quota.enqueue(42, pass, export, "summary", model, false, false, 1, 1);
+        assertThat(bot.hasUpgrade(42)).isTrue();
+        var job = quota.pending().getFirst();
+        quota.reserve(job, 100);
+        String delivery = stage.equals("delivery") ? quota.checkpoint(job, 100, 0, 10, () ->
+                vault.rememberRecap(42, export, new AiVault.Credential("managed", pass.id(), true),
+                        "summary", false, model, "answer")) : null;
+        assertThat(subscriptions.balance(42).remaining()).isZero();
+        assertThat(passes.approveSubscription(42, restart, "same", "XTR", 100)).isFalse();
+        assertThat(passes.approveSubscription(42, upgrade, "up", "XTR", 300)).isFalse();
+        assertThat(bot.hasUpgrade(42)).isFalse();
+        assertThat(subscriptions.balance(42).exhausted()).isFalse();
+        assertThatThrownBy(() -> subscriptions.upgrade(42, plus))
+                .isInstanceOf(AiVault.Unavailable.class);
+        assertThatThrownBy(() -> subscriptions.restart(42, start, state))
+                .isInstanceOf(AiVault.Unavailable.class);
+        bot.subscription(42, "ai:plans");
+        assertThat(renderedButton("Отключить автопродление").getCallbackData()).startsWith("ai:sub:cancel:");
+        if (delivery != null) {
+            assertThat(quota.delivered(42, export, delivery)).isTrue();
+            assertThat(subscriptions.balance(42).exhausted()).isTrue();
+            assertThat(passes.approveSubscription(42, restart, "after", "XTR", 100)).isTrue();
+        } else {
+            quota.release(job);
+            assertThat(subscriptions.balance(42).remaining()).isOne();
+            assertThat(passes.approveSubscription(42, restart, "after", "XTR", 100)).isFalse();
+            assertThat(bot.hasUpgrade(42)).isTrue();
+            assertThat(passes.approveSubscription(42, upgrade, "after", "XTR", 300)).isTrue();
+        }
+    }
+
     @Test
     void restartRechecksReservedTokensAndAutomaticRenewalWindow() {
         activate();
@@ -521,7 +573,7 @@ class RecurringTelegramTest {
         assertThat(passes.settle(42, initial, "XTR", old.price(), "late-auto", end+2592000, true, false))
                 .isEqualTo(RecapPasses.Settlement.REVIEW);
         assertThat(subscriptions.state(42).charge()).isEqualTo("fresh");
-        assertThat(subscriptions.balance(42)).isEqualTo(new RecapSubscriptions.Balance(100, 100, end + 1296000, false, java.util.List.of()));
+        assertThat(subscriptions.balance(42)).isEqualTo(new RecapSubscriptions.Balance(100, 100, end + 1296000, false, false, java.util.List.of()));
         assertThat(passes.active(42).orElseThrow().remaining()).isEqualTo(100);
         bot.subscription(42, action);
         verify(client, times(2)).execute(any(CreateInvoiceLink.class));

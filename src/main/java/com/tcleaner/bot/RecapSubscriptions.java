@@ -24,7 +24,13 @@ class RecapSubscriptions {
     }
 
     static final int RENEWAL_GUARD_MINUTES = 15;
-    static final String RENEWAL_SAFE = "(r.cancelled=1 OR r.expires>unixepoch()+" + RENEWAL_GUARD_MINUTES * 60 + ")";
+    // Both generation and outstanding delivery can still return held credits.
+    private static final String NO_HOLD = """
+            NOT EXISTS(SELECT 1 FROM recap_jobs j WHERE j.owner=r.owner
+                       AND j.stage IN ('running','delivery') AND j.bonus=0)
+            """;
+    static final String REPLACEMENT_SAFE = "(r.cancelled=1 OR r.expires>unixepoch()+"
+            + RENEWAL_GUARD_MINUTES * 60 + ") AND " + NO_HOLD;
     record Estimate(int amount,int points) { }
     private final JdbcTemplate db;
     RecapSubscriptions(JdbcTemplate db) { this.db = db; }
@@ -57,9 +63,10 @@ class RecapSubscriptions {
                 (rs,n)->new State(rs.getString(1),rs.getString(2),rs.getLong(3),rs.getInt(4)!=0,rs.getString(5),rs.getBoolean(6),rs.getInt(7),rs.getLong(8)),owner)
                 .stream().findFirst().orElse(null);
     }
-    record Balance(long remaining, long quota, long activeUntil, boolean exhausted, List<RecapPasses.Bucket> previous) {
+    record Balance(long remaining, long quota, long activeUntil, boolean exhausted, boolean held,
+                   List<RecapPasses.Bucket> previous) {
         boolean canReplace(State state) {
-            return activeUntil == state.expires() && !state.renewalImminent();
+            return !held && activeUntil == state.expires() && !state.renewalImminent();
         }
     }
 
@@ -71,14 +78,14 @@ class RecapSubscriptions {
                            (o.expires=r.expires AND (o.contract_charge IS NULL OR o.contract_charge=r.charge))
                            OR (r.expires>unixepoch()+2592000 AND o.contract_charge=r.charge)
                        ) AS current_order,
-                       o.expires=r.expires AND (%s) AS exhausted
+                       o.expires=r.expires AND (%s) AS exhausted, NOT (%s) AS held
                 FROM recap_orders o JOIN recap_recurring r ON r.owner=o.owner
                 WHERE o.owner=? AND o.refunded=0 AND o.charge IS NOT NULL AND o.plan_id IS NOT NULL
                   AND o.expires>unixepoch() AND o.expires<=unixepoch()+2592000
                 ORDER BY o.expires,o.id
-                """.formatted(EXHAUSTED), rs -> {
+                """.formatted(EXHAUSTED, NO_HOLD), rs -> {
             long remaining = 0, quota = 0, activeUntil = 0;
-            boolean exhausted = false;
+            boolean exhausted = false, held = false;
             var previous = new ArrayList<RecapPasses.Bucket>();
             while (rs.next()) {
                 if (rs.getBoolean("current_order")) {
@@ -86,21 +93,20 @@ class RecapSubscriptions {
                     quota += rs.getLong("quota");
                     activeUntil = rs.getLong("expires");
                     exhausted = rs.getBoolean("exhausted");
+                    held = rs.getBoolean("held");
                 } else if (rs.getInt("remaining") > 0) {
                     previous.add(new RecapPasses.Bucket(rs.getLong("expires"), rs.getInt("remaining")));
                 }
             }
-            return new Balance(remaining, quota, activeUntil, exhausted, List.copyOf(previous));
+            return new Balance(remaining, quota, activeUntil, exhausted && !held, held, List.copyOf(previous));
         }, owner);
     }
 
     // Both the draft and Telegram authorization must see a genuinely spent balance.
-    // A running recap may still return its reserved tokens.
     static final String EXHAUSTED = """
             o.remaining=0 AND NOT EXISTS(SELECT 1 FROM recap_orders b WHERE b.owner=r.owner
                 AND b.refunded=0 AND b.charge IS NOT NULL AND b.plan_id IS NOT NULL
                 AND b.expires>unixepoch() AND b.remaining>0)
-            AND NOT EXISTS(SELECT 1 FROM recap_jobs j WHERE j.owner=r.owner AND j.stage='running')
             """;
 
     String checkout(long owner, Plan plan) {
@@ -158,7 +164,7 @@ class RecapSubscriptions {
                   AND (SELECT paused FROM recap_sales WHERE id=1)=0 AND NOT EXISTS(
                     SELECT 1 FROM recap_checkouts WHERE owner=r.owner AND reserved_until>unixepoch())
                 LIMIT 1
-                """.formatted(RENEWAL_SAFE, EXHAUSTED), payload, target.id(), target.price(), target.quota(), target.revision(), target.price(), target.quotaDelta(),
+                """.formatted(REPLACEMENT_SAFE, EXHAUSTED), payload, target.id(), target.price(), target.quota(), target.revision(), target.price(), target.quotaDelta(),
                 owner, active.charge(), active.expires(), active.updated(), target.id(), target.revision(),
                 restart, target.id(), target.price());
         if (created != 1) throw new AiVault.Unavailable();
