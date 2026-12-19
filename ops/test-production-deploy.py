@@ -97,7 +97,7 @@ class ProductionComposeTests(unittest.TestCase):
                 script = r"""
                     source "$LIBRARY"
                     docker() { [[ $IMAGE_OK == 1 ]]; }
-                    deployment_check_named_connections "$DB" example:image
+                    deployment_check_java_compatibility "$DB" example:image
                 """
                 return subprocess.run(["bash", "-ec", script], capture_output=True, text=True,
                     env={**os.environ, "LIBRARY": str(LIBRARY), "DB": str(db),
@@ -112,18 +112,63 @@ class ProductionComposeTests(unittest.TestCase):
                              ("named-connections", "app", "db/changelog/ai-analysis.sql"))
             self.assertNotEqual(check("1", False), 0)
             self.assertEqual(check("1", True), 0)
+            with sqlite3.connect(db) as conn:
+                conn.execute("UPDATE DATABASECHANGELOG SET FILENAME='ai-analysis.sql'")
+            self.assertNotEqual(check("1", False), 0)
             db.write_bytes(b"corrupt")
             self.assertNotEqual(check("1", True), 0)
+
+    def test_java_compatibility_requires_support_only_for_outstanding_state(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "dashboard.db"
+            receipt = Path(tmp) / "dashboard.db.receipt-00000000-0000-0000-0000-000000000001"
+
+            def check(missing):
+                script = r"""
+                    source "$LIBRARY"
+                    docker() { [[ "${!#}" != *"$MISSING"* ]]; }
+                    deployment_check_java_compatibility "$DB" example:image
+                """
+                result = subprocess.run(["bash", "-ec", script], capture_output=True, text=True,
+                    env={**os.environ, "LIBRARY": str(LIBRARY), "DB": str(db), "MISSING": missing})
+                return result.returncode == 0
+
+            with sqlite3.connect(db) as conn:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("CREATE TABLE DATABASECHANGELOG (ID TEXT, AUTHOR TEXT, FILENAME TEXT)")
+                conn.execute("INSERT INTO DATABASECHANGELOG VALUES ('named-connections','app','ai-analysis.sql')")
+                conn.execute("CREATE TABLE recap_job_allocations(revoked INTEGER)")
+                conn.execute("CREATE TABLE recap_jobs(stage TEXT, schedule_revision TEXT, schedule_run INTEGER)")
+                conn.execute("INSERT INTO recap_job_allocations VALUES(0)")
+                conn.execute("INSERT INTO recap_jobs VALUES('queued',NULL,NULL)")
+                conn.commit()
+                self.assertTrue(check("recap-revoked-holds"))
+                self.assertTrue(check("recap-job-schedule"))
+                conn.execute("UPDATE recap_job_allocations SET revoked=1")
+                conn.execute("UPDATE recap_jobs SET schedule_revision='revision', schedule_run=123")
+                conn.commit()
+                self.assertFalse(check("recap-revoked-holds"))
+                self.assertFalse(check("recap-job-schedule"))
+                self.assertTrue(check("ReceiptFallback.class"))
+                receipt.touch()
+                self.assertFalse(check("ReceiptFallback.class"))
+                self.assertTrue(check("unrelated"))
+                conn.execute("UPDATE recap_jobs SET stage='delivery'")
+                conn.commit()
+                self.assertTrue(check("recap-job-schedule"))
+                self.assertEqual(conn.execute("SELECT revoked FROM recap_job_allocations").fetchone(), (1,))
+                self.assertTrue(receipt.exists())
 
     def test_named_connection_guard_covers_deploy_and_stopped_rollback(self):
         workflow = (LIBRARY.parent.parent / ".github/workflows/build.yml").read_text()
         rollback = workflow.split("            rollback() {", 1)[1].split("            # If pull/up fails", 1)[0]
         self.assertLess(rollback.index('candidate_compose stop java-bot'),
-                        rollback.index('deployment_check_named_connections'))
-        self.assertLess(rollback.index('deployment_check_named_connections'),
+                        rollback.index('deployment_check_java_compatibility'))
+        self.assertLess(rollback.index('deployment_check_java_compatibility'),
                         rollback.index('IMAGE_TAG=rollback previous_compose'))
         deploy = workflow.split('            if ! candidate_compose pull;', 1)[1]
-        self.assertLess(deploy.index('deployment_check_named_connections'),
+        self.assertLess(deploy.index('deployment_check_java_compatibility'),
                         deploy.index('candidate_compose up -d --remove-orphans'))
 
     def test_rebuild_uses_a_new_tag_for_both_images_and_promotion(self):
@@ -217,6 +262,11 @@ echo ok
         self.assertIn('mkdir -m 700 -- "$candidate"', before_copy)
         self.assertIn('.deploy-${{ github.run_id }}-${{ github.run_attempt }}', before_copy)
         self.assertIn('umask 077', before_copy)
+        # A separate SCP container must be able to read the runner's file.
+        self.assertLess(before_copy.index('} > .env'), before_copy.index('run: chmod 644 .env'))
+        upload, remote = workflow.split("      - name: SSH Deploy", 1)
+        self.assertIn("source: docker-compose.prod.yml,.env,", upload)
+        self.assertLess(remote.index('chmod 600 "$DEPLOY_CANDIDATE/.env"'), remote.index("deployment_preflight"))
 
     def test_java_migration_has_at_least_the_compose_grace_period(self):
         import re
@@ -268,6 +318,24 @@ echo ok
                     self.assertEqual(result.returncode == 0, mode in ("first", "match"), result.stderr)
         self.assertLess(workflow.index('deployment_check_data_mounts "$HOST_DATA_PATH"'),
                         workflow.index('TELEGRAM_CLEANER_BASE="$HOST_DATA_PATH" "$BACKUP_SCRIPT"'))
+
+    def test_missing_ledger_with_database_remnants_is_not_a_first_install(self):
+        for suffix in ("-wal", "-shm", "-journal", ".receipt-001"):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as tmp:
+                dashboard = Path(tmp) / "dashboard"
+                dashboard.mkdir()
+                (dashboard / ("dashboard.db" + suffix)).touch()
+                script = r"""
+                    source "$LIBRARY"
+                    docker() { [[ $1 == ps ]]; }
+                    unset REQUIRE_DASHBOARD_DB
+                    deployment_check_data_mounts "$BASE"
+                    [[ $REQUIRE_DASHBOARD_DB == 1 ]]
+                    ! deployment_check_java_compatibility "$BASE/dashboard/dashboard.db" example:image
+                """
+                result = subprocess.run(["bash", "-ec", script], capture_output=True, text=True,
+                    env={**os.environ, "LIBRARY": str(LIBRARY), "BASE": tmp, "DEPLOY_ROOT": tmp})
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_only_current_main_can_publish_latest_and_deploy(self):
         workflow = (LIBRARY.parent.parent / ".github/workflows/build.yml").read_text()

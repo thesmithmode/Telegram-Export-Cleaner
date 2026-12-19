@@ -94,3 +94,11 @@ session
 **/*.receipt-*
 **/*.7z
 **/*.rar
+**/AGENTS.md
+**/agents.local.md
+**/CLAUDE.md
+**/QWEN.md
+**/GEMINI.md
+**/MEMORY.md
+**/opencode.json
+**/.cursorrules

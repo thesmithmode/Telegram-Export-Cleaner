@@ -32,6 +32,21 @@ class CiGuards(unittest.TestCase):
         tests = (OPS.parent / "export-worker/tests").glob("test_*.py")
         self.assertEqual([p.name for p in tests if f"tests/{p.name}" not in workflow], [])
 
+    def test_migration_reports_must_exist_and_have_no_skips(self):
+        for drift, recovery, expected in ((None, 6, 1), (1, 6, 1), (0, 5, 1), (0, 6, 0)):
+            with self.subTest(drift=drift, recovery=recovery), tempfile.TemporaryDirectory() as tmp:
+                reports = Path(tmp, "target", "surefire-reports")
+                reports.mkdir(parents=True)
+                for suite, count, skips in (("LiquibaseDriftGateTest", 1, drift), ("RecapRedeployTest", recovery, 0)):
+                    if skips is not None:
+                        name = f"com.tcleaner.dashboard.migration.{suite}"
+                        (reports / f"TEST-{name}.xml").write_text(
+                            f'<testsuite name="{name}" tests="{count}" skipped="{skips}" failures="0" errors="0"/>'
+                        )
+                result = subprocess.run([sys.executable, OPS / "check-java-tests.py", "migration"],
+                                        cwd=tmp, capture_output=True, text=True)
+                self.assertEqual(result.returncode, expected, result.stderr)
+
     def test_only_exact_zai_overload_is_optional_on_dev(self):
         for ref, provider, skip, allowed in (
             ("dev", "Zai", TRACE, True),

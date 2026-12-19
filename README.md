@@ -62,7 +62,7 @@ Java форматирует данные. Воркер доставляет го
 ## Документация
 
 - [Установка и настройка](docs/SETUP.md)
-- [Развёртывание на сервере](docs/SERVER_SETUP.md)
+- [Развёртывание, миграции SQLite и безопасный откат](docs/SERVER_SETUP.md)
 - [Архитектура](docs/ARCHITECTURE.md)
 - [REST API](docs/API.md)
 - [Сценарии бота](docs/BOT.md)

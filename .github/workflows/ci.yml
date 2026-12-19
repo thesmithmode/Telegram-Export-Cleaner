@@ -72,6 +72,9 @@ jobs:
       - name: Require Redis integration tests to pass
         run: python3 ops/check-java-tests.py redis
 
+      - name: Require SQLite upgrade and recovery tests to pass
+        run: python3 ops/check-java-tests.py migration
+
       - name: Summarize Java coverage even when regression tests fail
         if: always() && hashFiles('target/jacoco.exec') != ''
         run: |

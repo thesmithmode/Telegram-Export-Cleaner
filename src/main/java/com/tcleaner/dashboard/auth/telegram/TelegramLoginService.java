@@ -52,7 +52,8 @@ public class TelegramLoginService {
             String displayName = java.util.stream.Stream.of(firstName, data.lastName())
                     .filter(part -> part != null && !part.isBlank())
                     .collect(java.util.stream.Collectors.joining(" "));
-            botUserUpserter.upsert(id, username, displayName,
+            // Verified initData contains the complete user object, including an optional username.
+            botUserUpserter.upsertProfile(id, username, displayName,
                     Instant.ofEpochSecond(data.authDate()));
             role = DashboardRole.USER;
             botUserId = id;

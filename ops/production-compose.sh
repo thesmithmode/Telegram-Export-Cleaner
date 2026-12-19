@@ -128,7 +128,11 @@ deployment_check_data_mounts() {
       return 1
     fi
     export REQUIRE_DASHBOARD_DB=1
-  elif [[ -f "$base/dashboard/dashboard.db" || -L "${DEPLOY_ROOT:-.}/.production-current" || -d "$base/dashboard/checkpoints" || -d "$base/dashboard/finance" ]] ||
+  elif [[ -e "$base/dashboard/dashboard.db" || -L "$base/dashboard/dashboard.db" ||
+          -e "$base/dashboard/dashboard.db-wal" || -e "$base/dashboard/dashboard.db-shm" ||
+          -e "$base/dashboard/dashboard.db-journal" || -L "${DEPLOY_ROOT:-.}/.production-current" ||
+          -d "$base/dashboard/checkpoints" || -d "$base/dashboard/finance" ]] ||
+       compgen -G "$base/dashboard/dashboard.db.receipt-*" >/dev/null ||
        compgen -G "$base/backups/dashboard-*.db.gz" >/dev/null; then
     export REQUIRE_DASHBOARD_DB=1
   else
@@ -151,9 +155,10 @@ telegram-export-worker cache /data/cache
 MOUNTS
 }
 
-# A pre-named-connections image cannot write the migrated credentials tables.
-# Inspect the live SQLite changelog (including WAL), then the actual image's jar.
-deployment_check_named_connections() {
+# Inspect live state (including WAL) and the actual image. Additive columns
+# alone don't prevent rollback, but a legacy bot must not resume work it
+# cannot interpret. Only fixed capability names leave the database check.
+deployment_check_java_compatibility() {
   local db=$1 image=$2 state
   if [[ ! -f "$db" ]]; then
     [[ "${REQUIRE_DASHBOARD_DB:-0}" != 1 ]] && return 0
@@ -163,11 +168,21 @@ deployment_check_named_connections() {
   if ! state=$(python3 - "$db" <<'PYCODE'
 import pathlib, sqlite3, sys
 try:
-    uri = pathlib.Path(sys.argv[1]).resolve().as_uri() + "?mode=ro"
+    path = pathlib.Path(sys.argv[1]).resolve()
+    uri = path.as_uri() + "?mode=ro"
     with sqlite3.connect(uri, uri=True, timeout=5) as db:
-        count = db.execute("SELECT count(*) FROM DATABASECHANGELOG WHERE ID=? AND AUTHOR=? AND FILENAME LIKE ?",
-                           ("named-connections", "app", "%/ai-analysis.sql")).fetchone()[0]
-    print("migrated" if count else "unmigrated")
+        db.execute("BEGIN")
+        if db.execute("SELECT 1 FROM DATABASECHANGELOG WHERE ID='named-connections' AND AUTHOR='app'").fetchone():
+            print("ai-analysis.sql:named-connections")
+        if any(c[1] == "revoked" for c in db.execute("PRAGMA table_info(recap_job_allocations)")):
+            if db.execute("SELECT 1 FROM recap_job_allocations WHERE revoked>0 LIMIT 1").fetchone():
+                print("recap-recurring.sql:recap-revoked-holds")
+        if any(c[1] == "schedule_revision" for c in db.execute("PRAGMA table_info(recap_jobs)")):
+            if db.execute("SELECT 1 FROM recap_jobs WHERE stage='queued' AND schedule_revision IS NOT NULL LIMIT 1").fetchone():
+                print("recap-quota.sql:recap-job-schedule")
+    if any(p.name.startswith(path.name + ".receipt-") and not p.name.endswith(".tmp")
+           for p in path.parent.iterdir()):
+        print("ReceiptFallback.class")
 except (OSError, sqlite3.Error, ValueError):
     sys.exit(1)
 PYCODE
@@ -175,10 +190,18 @@ PYCODE
     echo "FAIL: cannot verify dashboard migration state; refusing image start" >&2
     return 1
   fi
-  if [[ "$state" == migrated ]] && ! docker run --rm --pull=never --network none --read-only \
-      --entrypoint sh "$image" -c \
-      "unzip -p /app/app.jar BOOT-INF/classes/db/changelog/ai-analysis.sql | grep -Fxq -- '--changeset app:named-connections'"; then
-    echo "FAIL: image does not prove named-connections support; refusing image start" >&2
+  if [[ -n "$state" ]] && ! docker run --rm --pull=never --network none --read-only \
+      --entrypoint sh "$image" -ec '
+        for capability in $1; do
+          if [ "$capability" = ReceiptFallback.class ]; then
+            unzip -l /app/app.jar | grep -Fq "BOOT-INF/classes/com/tcleaner/ai/$capability"
+          else
+            unzip -p /app/app.jar "BOOT-INF/classes/db/changelog/${capability%:*}" |
+              grep -Fxq -- "--changeset app:${capability#*:}"
+          fi
+        done
+      ' sh "$state"; then
+    echo "FAIL: image cannot safely resume the dashboard state; refusing image start" >&2
     return 1
   fi
 }
