@@ -70,7 +70,7 @@ had_error=0
 
 backup_db() (
     local src="$1" name="$2"
-    if [[ "$name" == dashboard && ${REQUIRE_DASHBOARD_DB:-0} == 1 && ! -s "$src" ]]; then
+    if [[ "$name" == dashboard && ${REQUIRE_DASHBOARD_DB:-1} != 0 && ! -s "$src" ]]; then
         echo "ERROR: missing production dashboard database" >&2
         return 1
     fi
@@ -105,7 +105,7 @@ backup_db() (
     fi
 
     # A newly initialized, unrelated SQLite file can also pass integrity_check.
-    if [[ "$name" == dashboard && ${REQUIRE_DASHBOARD_DB:-0} == 1 ]]; then
+    if [[ "$name" == dashboard && ${REQUIRE_DASHBOARD_DB:-1} != 0 ]]; then
         if ! sqlite3 -readonly "$tmp" 'SELECT charge, remaining FROM recap_orders LIMIT 0;'; then
             echo "ERROR: dashboard ledger missing" >&2
             return 1

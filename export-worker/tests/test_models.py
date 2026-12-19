@@ -11,6 +11,14 @@ from models import (
 
 class TestExportRequest:
 
+    @pytest.mark.parametrize("start,end", [(None, None), ("2026-03-01", None), (None, "2026-03-02")])
+    def test_preset_requires_both_bounds_but_custom_filters_can_be_open(self, start, end):
+        fields = dict(task_id="fixture", user_id=42, chat_id=7, from_date=start, to_date=end)
+        assert ExportRequest(**fields).period_preset is None
+        with pytest.raises(ValidationError, match="period_preset"):
+            ExportRequest(**fields, period_preset="24h")
+
+
     def test_valid_request(self):
         req = ExportRequest(
             task_id="export_12345",

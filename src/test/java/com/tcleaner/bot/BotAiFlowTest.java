@@ -5706,8 +5706,9 @@ class BotAiFlowTest {
         }
     }
 
-    @Test
-    void automaticRecapBindsOnceAndDoesNotWaitForPersonalRequests() throws Exception {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"active", "disabled", "changed", "paused", "newer", "counting"})
+    void automaticRecapBindsOnceAndDoesNotWaitForPersonalRequests(String state) throws Exception {
         var quota = serviceAccess();
         jdbc.execute("CREATE TABLE chat_subscriptions(id INTEGER PRIMARY KEY,bot_user_id INTEGER,status TEXT,last_run_at TEXT)");
         var service = mock(com.tcleaner.dashboard.service.subscription.SubscriptionService.class);
@@ -5743,9 +5744,28 @@ class BotAiFlowTest {
             assertThat(quota.pending()).hasSize(1);
             assertThat(vault.recovery(OWNER, quota.pending().getFirst().id()).orElseThrow().instruction())
                     .isEqualTo("Only decisions");
+            var luna = (com.tcleaner.ai.OpenAiRecapService)
+                    org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
+            var generatedAfterRevocation = new java.util.concurrent.atomic.AtomicBoolean();
+            switch (state) {
+                case "counting" -> org.mockito.Mockito.doAnswer(call -> {
+                    schedules.disable(OWNER, 7, schedules.settings(OWNER, 7).orElseThrow().revision());
+                    call.getArgument(2, java.util.function.IntConsumer.class).accept(40000);
+                    generatedAfterRevocation.set(true);
+                    return new com.tcleaner.ai.OpenAiRecapService.Result("Unexpected answer", 40000, 30000, 123);
+                }).when(luna).generateService(anyString(), anyString(), any());
+                case "disabled" -> schedules.disable(OWNER, 7, schedules.settings(OWNER, 7).orElseThrow().revision());
+                case "changed" -> schedules.save(OWNER, 7, schedules.settings(OWNER, 7).orElseThrow().revision(),
+                        null, "New instructions");
+                case "paused" -> jdbc.update("UPDATE chat_subscriptions SET status='PAUSED'");
+                case "newer" -> jdbc.update("UPDATE chat_subscriptions SET last_run_at=datetime(last_run_at,'+1 day')");
+            }
             flow.pumpRecaps();
             awaitWorkers("managedRequests");
-            assertThat(quota.free(OWNER).remaining()).isEqualTo(9);
+            assertThat(generatedAfterRevocation).isFalse();
+            verify(luna, org.mockito.Mockito.times("active".equals(state) || "counting".equals(state) ? 1 : 0))
+                    .generateService(anyString(), anyString(), any());
+            assertThat(quota.free(OWNER).remaining()).isEqualTo("active".equals(state) ? 9 : 10);
             assertThat(quota.pending()).isEmpty();
         } finally {
             release.countDown();
@@ -5759,7 +5779,8 @@ class BotAiFlowTest {
         vault.saveConnection(OWNER, "openai", null, bytes(REPLACEMENT), MODEL);
         var chosen = vault.connections(OWNER).getLast();
         var schedules = mock(ScheduledRecaps.class);
-        var settings = new ScheduledRecaps.Settings("rev", chosen.id(), false);
+        var settings = new ScheduledRecaps.Settings("rev", chosen.id(), false, java.time.Instant.EPOCH);
+        when(schedules.current(OWNER, new ScheduledRecaps.Dispatch("rev", 0))).thenReturn(true);
         org.springframework.test.util.ReflectionTestUtils.setField(flow, "schedules", schedules);
         when(schedules.claim(eq(OWNER), eq(7L), anyString())).thenReturn(Optional.of(settings));
         when(schedules.instruction(eq(OWNER), eq(7L), eq(settings), anyString())).thenAnswer(call -> call.getArgument(3));
@@ -5808,7 +5829,7 @@ class BotAiFlowTest {
     void scheduledServiceCallsRespectFreePauseBusyOwnerAndRevokedDefault() throws Exception {
         var quota = serviceAccess();
         var schedules = mock(ScheduledRecaps.class);
-        var settings = new ScheduledRecaps.Settings("version", null, false);
+        var settings = new ScheduledRecaps.Settings("version", null, false, java.time.Instant.EPOCH);
         org.springframework.test.util.ReflectionTestUtils.setField(flow, "schedules", schedules);
         when(schedules.claim(eq(OWNER), eq(7L), anyString())).thenReturn(Optional.of(settings));
         when(schedules.instruction(eq(OWNER), eq(7L), eq(settings), anyString())).thenAnswer(call -> call.getArgument(3));
@@ -5847,7 +5868,7 @@ class BotAiFlowTest {
         var luna = (com.tcleaner.ai.OpenAiRecapService)
                 org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
         var schedules = mock(ScheduledRecaps.class);
-        var settings = new ScheduledRecaps.Settings("version", null, false);
+        var settings = new ScheduledRecaps.Settings("version", null, false, java.time.Instant.EPOCH);
         org.springframework.test.util.ReflectionTestUtils.setField(flow, "schedules", schedules);
         when(schedules.claim(eq(OWNER), eq(7L), anyString())).thenReturn(Optional.of(settings));
         when(schedules.instruction(eq(OWNER), eq(7L), eq(settings), anyString())).thenAnswer(call -> call.getArgument(3));

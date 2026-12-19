@@ -26,8 +26,8 @@ DELETE FROM main.recap_job_allocations;
 INSERT INTO main.recap_job_allocations (job_id, order_id, points)
 SELECT job_id, order_id, points FROM finance.recap_job_allocations;
 DELETE FROM main.recap_jobs;
-INSERT INTO main.recap_jobs (owner, order_id, cost, id, export_id, created, stage, question, bonus, ceiling, plan_id, bytes, period, screen, tokens, cached, output)
-SELECT owner, order_id, cost, id, export_id, created, stage, question, bonus, ceiling, plan_id, bytes, period, screen, tokens, cached, output FROM finance.recap_jobs;
+INSERT INTO main.recap_jobs (owner, order_id, cost, id, export_id, created, stage, question, bonus, ceiling, plan_id, bytes, period, screen, tokens, cached, output, schedule_revision, schedule_run)
+SELECT owner, order_id, cost, id, export_id, created, stage, question, bonus, ceiling, plan_id, bytes, period, screen, tokens, cached, output, schedule_revision, schedule_run FROM finance.recap_jobs;
 DELETE FROM main.recap_orders;
 INSERT INTO main.recap_orders (id, owner, price, quota, max_bytes, created, checkout, reserved_until, charge, expires, remaining, reminder, refunded, admin_ref, paid_day, paid_today, compensations, plan_id, plan_price, plan_quota, contract_charge)
 SELECT id, owner, price, quota, max_bytes, created, checkout, reserved_until, charge, expires, remaining, reminder, refunded, admin_ref, paid_day, paid_today, compensations, plan_id, plan_price, plan_quota, contract_charge FROM finance.recap_orders;

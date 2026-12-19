@@ -32,6 +32,8 @@ public class ScheduledRecaps {
         this.producer = producer;
     }
 
+    record Dispatch(String revision, long run) {}
+
     record Settings(String revision, String keyId, boolean custom, Instant run) {
         Settings(String revision, String keyId, boolean custom) {
             this(revision, keyId, custom, null);
@@ -105,6 +107,14 @@ public class ScheduledRecaps {
                 RETURNING revision,key_id,instruction IS NOT NULL
                 """, (rs, i) -> new Settings(rs.getString(1), rs.getString(2), rs.getBoolean(3), run),
                 task, owner, id, run.getEpochSecond(), task, id, owner, run.getEpochSecond()).stream().findFirst();
+    }
+
+    boolean current(long owner, Dispatch dispatch) {
+        return db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM ai_schedules a JOIN chat_subscriptions s ON s.id=a.id
+                  WHERE a.owner=? AND a.revision=? AND s.bot_user_id=a.owner AND s.status='ACTIVE'
+                    AND unixepoch(s.last_run_at)=?)
+                """, Boolean.class, owner, dispatch.revision(), dispatch.run());
     }
 
     String instruction(long owner, long id, Settings settings, String brief) {

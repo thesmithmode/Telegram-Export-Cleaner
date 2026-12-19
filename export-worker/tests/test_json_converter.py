@@ -150,6 +150,45 @@ class TestMediaTypeDetection:
 
 class TestMessageConversion:
 
+    def test_kurigram_video_uses_the_attachment_not_the_media_enum(self):
+        from pyrogram import enums, types
+
+        video = types.Video(file_id="file", file_unique_id="unique", width=320, height=180,
+                            codec="h264", duration=8, file_name="clip.mp4")
+        message = types.Message(id=1, media=enums.MessageMediaType.VIDEO, video=video, caption="Caption")
+        result = MessageConverter.convert_message(message)
+        assert result.text == "Caption"
+        assert (result.media_type, result.video) == ("video", "clip.mp4")
+        assert (result.width, result.height, result.duration) == (320, 180, 8)
+        message.video = None
+        assert MessageConverter.convert_message(message).text == "Caption"
+
+    def test_kurigram_channel_and_forward_attribution(self):
+        from pyrogram import enums, types
+
+        sender = types.Chat(id=-1000000000001, type=enums.ChatType.CHANNEL, title="News")
+        origin = types.Chat(id=-1000000000002, type=enums.ChatType.CHANNEL, title="Source")
+        message = types.Message(id=1, sender_chat=sender, text="Post",
+                                forward_origin=types.MessageOriginChannel(chat=origin, message_id=3))
+        result = MessageConverter.convert_message(message)
+        assert result.from_user == "News"
+        assert result.from_id == {"peer_type": "channel", "peer_id": sender.id}
+        assert result.forward_from == "Source"
+        assert result.text == "Post"
+
+    def test_kurigram_forwarded_user_and_hidden_name(self):
+        from pyrogram import types
+
+        date = datetime(2026, 4, 17, 15, 30)
+        sender = types.User(id=2, first_name="Alice")
+        for origin, expected in (
+            (types.MessageOriginUser(date=date, sender_user=sender), "Alice"),
+            (types.MessageOriginHiddenUser(date=date, sender_user_name="Alias"), "Alias"),
+        ):
+            result = MessageConverter.convert_message(types.Message(id=1, text="Hi", forward_origin=origin))
+            assert result.forward_from == expected
+            assert result.forward_date == date.isoformat()
+
     def test_simple_text_message(self):
         message = Mock()
         message.id = 123

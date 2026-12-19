@@ -42,3 +42,9 @@ CREATE TABLE recap_bonus (
 --rollback DROP TABLE recap_overrides;
 --rollback DROP TABLE recap_free;
 --rollback DROP TABLE recap_plans;
+
+--changeset app:recap-job-schedule
+ALTER TABLE recap_jobs ADD COLUMN schedule_revision TEXT;
+ALTER TABLE recap_jobs ADD COLUMN schedule_run INTEGER;
+--rollback ALTER TABLE recap_jobs DROP COLUMN schedule_run;
+--rollback ALTER TABLE recap_jobs DROP COLUMN schedule_revision;
