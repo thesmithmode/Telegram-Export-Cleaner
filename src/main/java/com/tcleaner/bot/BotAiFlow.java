@@ -317,7 +317,7 @@ public class BotAiFlow {
                     .anyMatch(button -> BotKeyboards.FEEDBACK.equals(button.getCallbackData()))) {
                 stars.resetNavigation(owner, screenId);
             }
-            if (stars != null && screenId > 0 && ("ai:pass".equals(data) || "ai:plans".equals(data))
+            if (stars != null && screenId > 0 && ("ai:pass".equals(data) || "ai:plans".equals(data) || "ai:upgrades".equals(data))
                     && managed() && keyboard != null && keyboard.getKeyboard() != null
                     && keyboard.getKeyboard().stream().flatMap(List::stream)
                     .anyMatch(b -> String.valueOf(b.getCallbackData()).startsWith("ai:export:"))) {
@@ -333,7 +333,7 @@ public class BotAiFlow {
                     if (managed() && vault.useService(owner, validatedId(args[2]))) showKeys(owner, screenId, null);
                     else say(owner, "expired");
                 }
-                case "plans", "plan", "sub" -> {
+                case "plans", "upgrades", "plan", "sub" -> {
                     if (screenId > 0) stars.subscription(owner, data, screenId);
                     else stars.subscription(owner, data);
                 }
@@ -1415,6 +1415,17 @@ public class BotAiFlow {
         return match.isPresent();
     }
 
+    private static boolean subscribed(RecapPasses.Pass pass) {
+        return !pass.buckets().isEmpty() && !pass.id().startsWith("grant:");
+    }
+
+    private void offerPlans(long owner, List<InlineKeyboardRow> rows, boolean paid, String suffix) {
+        if (!paid) rows.add(row(label(owner, "tariffs"), "ai:plans" + suffix));
+        else if (stars != null && stars.hasUpgrade(owner)) {
+            rows.add(row(label(owner, "upgrade_button"), "ai:upgrades" + suffix));
+        }
+    }
+
     private void useAccess(long owner, Flow flow, RecapPasses.Pass pass, int size) {
         flow.access = pass;
         flow.provider = "managed";
@@ -1424,7 +1435,8 @@ public class BotAiFlow {
             var rows = new ArrayList<InlineKeyboardRow>();
             boolean free = managed() && RecapPasses.FREE.equals(pass.id());
             boolean salesOpen = managed() && passes.recurringSalesOpen();
-            if (salesOpen) rows.add(row(label(owner, "tariffs"), "ai:plans"));
+            boolean paid = managed() && subscribed(pass) && pass.remaining() <= 0 && size <= pass.maxBytes();
+            if (salesOpen) offerPlans(owner, rows, paid, "");
             else if (!managed() && pass.expires() == 0) rows.add(row(label(owner, "pass_title"), "ai:pass"));
             else if (managed()) rows.add(row(label(owner, "profile"), "ai:pass"));
             rows.add(row(label(owner, "other_connection"), action(flow, "pickrecap", "")));
@@ -1433,6 +1445,8 @@ public class BotAiFlow {
             String limit = label(owner, !managed() && pass.expires() == 0 ? "pass_tomorrow" : "pass_limit");
             if (free && pass.remaining() <= 0) {
                 limit = freeLimit(owner, pass, salesOpen);
+            } else if (paid) {
+                limit = label(owner, "paid_exhausted");
             }
             screen(owner, flow.screenId, size > pass.maxBytes() ? label(owner, "pass_large", pass.maxBytes()/1024)
                     : limit, rows);
@@ -2237,7 +2251,7 @@ public class BotAiFlow {
                     var result = luna.generateService(flow.instruction, export, tokens -> {
                         checkActive(job);
                         quota.reserve(flow.queued, tokens);
-                        if (pacing != null) pacing.account(now.get().toEpochMilli(), tokens);
+                        if (pacing != null) pacing.account(now.get().toEpochMilli(), tokens, flow.instruction);
                         checkActive(job);
                     });
                     checkActive(job);
@@ -2351,7 +2365,8 @@ public class BotAiFlow {
                 rows.add(row("🤖 " + label(owner, "models"), "ai:recovermodel:" + id));
             }
             rows.add(row(label(owner, "return_export"), "ai:export:" + flow.exportId));
-            if ("too_large".equals(message) && exportSources != null && exportSources.lookup(owner, flow.exportId)
+            if (("too_large".equals(message) || "error_output_limit".equals(message))
+                    && exportSources != null && exportSources.lookup(owner, flow.exportId)
                     .filter(source -> !periods(source).isEmpty()).isPresent()) {
                 rows.add(row(label(owner, "shorter_period"), "ai:smaller:" + id));
             }
@@ -2413,11 +2428,12 @@ public class BotAiFlow {
     private void shorterLimit(long owner, int screenId) {
         BotLanguage lang = language(owner);
         var rows = new ArrayList<InlineKeyboardRow>();
-        if (passes != null && passes.recurringSalesOpen()) rows.add(row(label(owner, "tariffs"), "ai:plans"));
+        boolean recurring = passes != null && passes.recurringSalesOpen();
+        if (recurring) rows.add(row(label(owner, "tariffs"), "ai:plans"));
         else if (passes != null && passes.salesOpen()) rows.add(row(label(owner, "pass_title"), "ai:pass"));
         else rows.add(row(label(owner, "support_button"), "billing:support"));
         rows.add(row(i18n.msg(lang, "bot.button.main_menu"), BotKeyboards.SETTINGS_BACK));
-        screen(owner, screenId, i18n.msg(lang, "bot.export.limit",
+        screen(owner, screenId, i18n.msg(lang, recurring ? "bot.export.subscription_limit" : "bot.export.limit",
                 ExportAccess.firstFreeDate().format(BotInputParser.dateFormat())), rows);
     }
 
@@ -2561,7 +2577,7 @@ public class BotAiFlow {
                 access(owner).ifPresent(pass -> {
                     var rows = new ArrayList<>(keyboard.getKeyboard());
                     if (pass.remaining() == 0 && passes.recurringSalesOpen()) {
-                        rows.add(row(label(owner, "tariffs"), "ai:plans:answer"));
+                        offerPlans(owner, rows, subscribed(pass), ":answer");
                     }
                     messenger.tryEditSensitiveText(owner, messageId,
                             part + "\n" + balance(owner, pass.remaining()), markup(rows));

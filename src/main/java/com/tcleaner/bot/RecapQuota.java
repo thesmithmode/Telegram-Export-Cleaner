@@ -16,7 +16,7 @@ import static com.tcleaner.bot.RecapPasses.FREE;
 @Service
 class RecapQuota {
     static final int MAX_BYTES = AiVault.MAX_BYTES;
-    private static final int UNIT = 24_576;
+    private static final int UNIT = com.tcleaner.ai.OpenAiRecapService.INPUT_PER_CREDIT;
     private final JdbcTemplate db;
     private final AiVault vault;
     private final TransactionTemplate tx;

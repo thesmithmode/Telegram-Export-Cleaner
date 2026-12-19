@@ -165,8 +165,12 @@ public class BotKeyboards {
                 .build();
     }
 
+    boolean recurringSalesOpen() {
+        return passes != null && passes.recurringSalesOpen();
+    }
+
     private InlineKeyboardButton planButton(BotLanguage lang) {
-        if (passes != null && passes.recurringSalesOpen()) return button(lang, "bot.ai.tariffs", "ai:plans");
+        if (recurringSalesOpen()) return button(lang, "bot.ai.tariffs", "ai:plans");
         if (passes != null && passes.salesOpen()) return button(lang, "bot.ai.pass_title", "ai:pass");
         return button(lang, "bot.ai.support_button", "billing:support");
     }
