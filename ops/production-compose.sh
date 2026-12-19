@@ -10,6 +10,18 @@ previous_compose() {
     -f "$DEPLOY_PREVIOUS/docker-compose.prod.yml" --env-file "$DEPLOY_PREVIOUS/.env" "$@"
 }
 
+# Java may have rewrapped the shared vault before the first health check.
+# Compare the generated dotenv lines without evaluating or logging either key.
+deployment_check_rollback_key() {
+  local previous candidate
+  if ! previous=$(grep '^AI_MASTER_KEY=' "$DEPLOY_PREVIOUS/.env") ||
+     ! candidate=$(grep '^AI_MASTER_KEY=' "$DEPLOY_CANDIDATE/.env") ||
+     [[ "$previous" != "$candidate" ]]; then
+    echo "FAIL: cannot prove vault key compatibility; manual recovery required" >&2
+    return 1
+  fi
+}
+
 deployment_preflight() {
   local version
   local minimum=2.39.4

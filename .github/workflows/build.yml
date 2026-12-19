@@ -89,7 +89,7 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository_owner }}/telegram-export-cleaner
           flavor: latest=false
-          tags: type=sha,prefix=,format=long
+          tags: type=sha,prefix=,format=long,suffix=-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Log in to GHCR
         uses: docker/login-action@v3
@@ -115,7 +115,7 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository_owner }}/telegram-export-python-worker
           flavor: latest=false
-          tags: type=sha,prefix=,format=long
+          tags: type=sha,prefix=,format=long,suffix=-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Build Python worker
         uses: docker/build-push-action@v6
@@ -195,7 +195,7 @@ jobs:
           AI_MASTER_KEY: ${{ secrets.AI_MASTER_KEY }}
           AI_PREVIOUS_MASTER_KEY: ${{ secrets.AI_PREVIOUS_MASTER_KEY }}
           DONATE_TON: ${{ secrets.DONATE_TON }}
-          IMAGE_TAG: ${{ github.sha }}
+          IMAGE_TAG: ${{ needs.docker.outputs.image_tag }}
         run: |
           set -euo pipefail
           write_env() {
@@ -420,6 +420,7 @@ jobs:
               # Stop Java before reading the changelog: a running candidate could
               # otherwise migrate between the check and the old image starting.
               if ! candidate_compose stop java-bot ||
+                 ! deployment_check_rollback_key ||
                  ! deployment_check_named_connections "$HOST_DATA_PATH/dashboard/dashboard.db" "$PREV_JAVA_ID"; then
                 echo "FAIL: rollback blocked; preserve the current database for recovery"
                 return 1
@@ -604,6 +605,7 @@ jobs:
 
       - name: Publish latest from the promoted release
         env:
+          IMAGE_TAG: ${{ needs.docker.outputs.image_tag }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
@@ -612,5 +614,5 @@ jobs:
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           for image in telegram-export-cleaner telegram-export-python-worker; do
             ref="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$image"
-            docker buildx imagetools create --prefer-index=false --tag "$ref:latest" "$ref:$GITHUB_SHA"
+            docker buildx imagetools create --prefer-index=false --tag "$ref:latest" "$ref:$IMAGE_TAG"
           done
