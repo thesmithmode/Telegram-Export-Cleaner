@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 
 GUARD = Path(__file__).resolve().with_name("check-public-files.py")
@@ -102,6 +103,25 @@ class PublicFilesTest(unittest.TestCase):
             clean = git("rev-parse", "HEAD")
             verify(base, clean, True)
 
+            # A new branch has an all-zero "before". Its clean tip must not
+            # hide an intermediate commit that added a local file.
+            git("update-ref", "refs/remotes/origin/main", base)
+            workflow = (GUARD.parent.parent / ".github/workflows/ci.yml").read_text()
+            step = workflow.split("name: Check public files", 1)[1].split("run: |", 1)[1]
+            script = textwrap.dedent(step.split("python3 ops/test-public-files.py", 1)[0])
+            script = script.replace("ops/check-public-files.py", '"$GUARD"')
+            def run_step(before, tip):
+                return subprocess.run(["bash", "-ec", script], cwd=repo, capture_output=True,
+                                      env={**ENV, "BEFORE": before, "GITHUB_SHA": tip.decode(),
+                                           "GUARD": str(GUARD)})
+
+            zero_before = "0" * len(base)
+            self.assertEqual(run_step(zero_before, base).returncode, 0)
+            for before in (zero_before, "f" * len(base), base.decode()):
+                result = run_step(before, clean)
+                self.assertIn(b"Blocked a local path", result.stderr)
+                self.assertNotEqual(result.returncode, 0)
+
             def push(tip, previous, blocked=None):
                 args = [sys.executable, GUARD, "--pre-push", "origin"]
                 if blocked:
@@ -119,7 +139,9 @@ class PublicFilesTest(unittest.TestCase):
             git("tag", "-a", "fixture", "-m", "1" * 10 + ":" + "Z" * 35)
             self.assertIn(b"Blocked sensitive tag", push(git("rev-parse", "fixture"), clean).stderr)
             git("commit", "--allow-empty", "-qm", "safe")
-            verify(clean, git("rev-parse", "HEAD"), False)
+            safe_tip = git("rev-parse", "HEAD")
+            verify(clean, safe_tip, False)
+            self.assertEqual(run_step(clean.decode(), safe_tip).returncode, 0)
             git("commit", "--allow-empty", "-qm", "fixture " + "1" * 10 + ":" + "Z" * 35)
             verify(clean, git("rev-parse", "HEAD"), True)
 
