@@ -146,3 +146,11 @@ ALTER TABLE recap_grants ADD COLUMN full_history INTEGER NOT NULL DEFAULT 0 CHEC
 --changeset app:recap-revoked-holds
 ALTER TABLE recap_job_allocations ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked BETWEEN 0 AND points);
 --rollback ALTER TABLE recap_job_allocations DROP COLUMN revoked;
+
+--changeset app:recap-due-work-indexes
+CREATE INDEX recap_checkouts_retry_due ON recap_checkouts(cancel_retry_at,payload)
+    WHERE cancel_retry_at IS NOT NULL;
+CREATE INDEX recap_recurring_invite_due ON recap_recurring(expires,owner)
+    WHERE cancelled=1 AND pending_plan IS NOT NULL;
+--rollback DROP INDEX recap_recurring_invite_due;
+--rollback DROP INDEX recap_checkouts_retry_due;

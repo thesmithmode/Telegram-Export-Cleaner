@@ -563,7 +563,7 @@ class MessageCache:
         self, chat_id_int: int, topic_id: int,
         messages: List[ExportedMessage], now: float,
     ) -> int:
-        # Prepare rows and track approximate size
+        # Match the BLOB lengths used by _CHAT_META_SIZE_SELECT_SQL.
         rows: list = []
         total_bytes = 0
         for msg in messages:
@@ -589,9 +589,21 @@ class MessageCache:
         try:
             # Even a same-ID edit leaves max_id and count unchanged. Retain
             # incremental prefixes only for strictly newer batches.
-            obsolete = await self._invalidate_artifacts_from(
-                chat_id_int, topic_id, min(msg.id for msg in messages)
-            )
+            msg_ids = [msg.id for msg in messages]
+            low, high = min(msg_ids), max(msg_ids)
+            obsolete = await self._invalidate_artifacts_from(chat_id_int, topic_id, low)
+            # Within the write transaction, a single primary-key range probe
+            # covers both newest-first downloads and older history backfills.
+            previous = None
+            if len(set(msg_ids)) == len(msg_ids):
+                async with self._db.execute(
+                    """SELECT msg_count, size_bytes FROM chat_meta
+                       WHERE chat_id=? AND topic_id=? AND NOT EXISTS (
+                           SELECT 1 FROM messages WHERE chat_id=? AND topic_id=? AND msg_id BETWEEN ? AND ?
+                       )""",
+                    (chat_id_int, topic_id, chat_id_int, topic_id, low, high),
+                ) as cur:
+                    previous = await cur.fetchone()
             # INSERT OR REPLACE: newest import always wins
             store_batch = settings.CACHE_STORE_BATCH_SIZE
             for i in range(0, len(rows), store_batch):
@@ -604,19 +616,17 @@ class MessageCache:
                 )
 
             # Merge ID ranges (без commit внутри — см. докстринг helper'ов)
-            msg_ids = sorted(m.id for m in messages)
-            await self._add_range(chat_id_int, topic_id, msg_ids[0], msg_ids[-1])
-            await self._add_coverage_range(chat_id_int, topic_id, msg_ids[0], msg_ids[-1])
+            await self._add_range(chat_id_int, topic_id, low, high)
+            await self._add_coverage_range(chat_id_int, topic_id, low, high)
 
-            # Upsert metadata — size_bytes пересчитывается из реальных данных,
-            # а не аккумулируется (иначе INSERT OR REPLACE раздувает счётчик)
-            async with self._db.execute(
-                _CHAT_META_SIZE_SELECT_SQL,
-                (chat_id_int, topic_id),
-            ) as cur:
-                row = await cur.fetchone()
-                actual_count = row[0] if row else len(messages)
-                actual_bytes = row[1] if row else total_bytes
+            if previous is not None:
+                actual_count = previous[0] + len(rows)
+                actual_bytes = previous[1] + total_bytes
+            else:
+                # Missing metadata, overlapping ranges or repeated IDs: REPLACE
+                # can change both totals, so use the final rows as the authority.
+                async with self._db.execute(_CHAT_META_SIZE_SELECT_SQL, (chat_id_int, topic_id)) as cur:
+                    actual_count, actual_bytes = await cur.fetchone()
 
             await self._db.execute(
                 """
