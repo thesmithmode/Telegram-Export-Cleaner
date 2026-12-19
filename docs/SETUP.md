@@ -1,40 +1,25 @@
-# Setup
+# Установка и настройка
 
-> **Это инструкция для локальной разработки.** Для деплоя на VPS с
-> доменом / TLS / Traefik см. [`SERVER_SETUP.md`](SERVER_SETUP.md).
+Для production-развёртывания см. [инструкцию сервера](SERVER_SETUP.md).
 
-## 1) Требования
+## Требования
 
-- Docker + Docker Compose
-- Telegram API credentials (`api_id`, `api_hash`) с https://my.telegram.org/apps
-- Bot token от @BotFather
+- Docker и Docker Compose
+- Telegram API ID и hash с [my.telegram.org/apps](https://my.telegram.org/apps)
+- Токен бота от [BotFather](https://t.me/BotFather)
 
----
-
-## 2) Подготовка `.env`
+## Настройка
 
 ```bash
 cp .env.example .env
 ```
 
-### Обязательные поля
+Укажите `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, `TELEGRAM_BOT_TOKEN` и
+`JAVA_API_KEY`. Для последнего создайте случайный секрет командой
+`openssl rand -hex 32`. Он используется для связи Java и воркера.
 
-- `TELEGRAM_API_ID`
-- `TELEGRAM_API_HASH`
-- `TELEGRAM_BOT_TOKEN`
-- `JAVA_API_KEY` — секрет между java-bot и export-worker. Сервер не стартует без него. Сгенерировать: `openssl rand -hex 32`
-
-### Рекомендуемые поля
-
-- `TELEGRAM_SESSION_STRING` — для надежной авторизации worker-а в production.
-- `CACHE_DB_PATH`, `CACHE_MAX_DISK_GB` — под размер вашего диска.
-- `REDIS_*` / `JAVA_API_BASE_URL` — если не используете значения по умолчанию.
-
----
-
-## 3) Получение `TELEGRAM_SESSION_STRING` (опционально, но желательно)
-
-Вариант локально:
+Для авторизации воркера рекомендуется `TELEGRAM_SESSION_STRING`. Получить
+строку можно локально:
 
 ```bash
 cd export-worker
@@ -42,91 +27,40 @@ python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 python get_session.py
+cd ..
 ```
 
-`requirements.txt` включает Kurigram 2.2.28. Он сохраняет Python namespace `pyrogram`, поэтому `get_session.py` использует тот же импорт.
-Если нужен минимальный вариант только для генерации сессии, можно поставить вручную:
+Сохраните строку в `.env`. Не публикуйте файл и строку сессии.
+Для первичной настройки администратора задайте `DASHBOARD_ADMIN_TG_ID` и
+`DASHBOARD_ENABLE_BOOTSTRAP=true`. При запуске этот режим удаляет других
+администраторов. После создания учётной записи отключите bootstrap.
+Остальные параметры и значения по умолчанию приведены в [шаблоне](../.env.example).
+
+На Linux при первом запуске подготовьте каталоги с правами контейнеров:
 
 ```bash
-pip install kurigram==2.2.28
+sudo install -d -m 700 -o 100 -g 101 dashboard
+sudo install -d -m 700 -o 999 -g 999 cache export-worker/logs export-worker/session
 ```
 
-Сгенерированную строку сохраните в `.env` как `TELEGRAM_SESSION_STRING`.
-
----
-
-## 4) Запуск
+## Запуск и проверка
 
 ```bash
 docker compose up -d
-```
-
-Проверка API:
-
-```bash
 curl http://localhost:8080/api/health
+docker compose ps
 ```
 
-Логи:
+Ожидаемый ответ API — `{"status":"UP"}`. Для проверки бота отправьте `/start`,
+ссылку на публичный чат и выберите период.
 
-```bash
-docker compose logs -f java-bot
-docker compose logs -f export-worker
-docker compose logs -f redis
-```
+Логи сервисов доступны через `docker compose logs java-bot export-worker redis`.
+При ошибке запуска проверьте наличие обязательных переменных и доступ к
+каталогам. Для ошибок Telegram проверьте API credentials и строку сессии.
 
----
+## AI-анализ
 
-## 5) Smoke-check бота
-
-1. Откройте бота в Telegram.
-2. Отправьте `/start`.
-3. Отправьте `@username` или `https://t.me/...`.
-4. Выберите диапазон дат.
-5. Проверьте, что пришел `output.txt`.
-
----
-
-## Production compose
-
-Для серверного деплоя есть `docker-compose.prod.yml`.
-
-Отличия:
-- Java API доступен через Traefik (порты 80/443), не экспонируется напрямую.
-- Используются prebuilt образы из GHCR.
-- Важно корректно задать `.env` на сервере.
-
----
-
-## Troubleshooting
-
-### `curl /api/health` не отвечает
-- Проверьте контейнер `java-bot`.
-- Проверьте конфликт порта 8080.
-
-### Worker падает при старте
-- Часто причина: пустые/невалидные `TELEGRAM_API_ID` или `TELEGRAM_API_HASH`.
-- Проверьте, что `TELEGRAM_SESSION_STRING` актуальна.
-
-### Экспорт приватного чата не работает
-- Это ожидаемо: экспорт разрешён только для публичных групп, супергрупп и каналов с `@username`. Приватные чаты без публичного username не экспортируются, даже если аккаунт worker-а является участником.
-
-### `/cancel` говорит, что активного экспорта нет
-- Проверьте TTL ключа `active_export:{userId}` и текущий статус job в Redis.
-
----
-
-## Ротация JAVA_API_KEY
-
-`JAVA_API_KEY` — shared secret между java-bot и export-worker. Хранится в
-GitHub Secrets, инжектится в `.env` на сервере при CI deploy. Ротация:
-
-1. Сгенерировать новый: `openssl rand -hex 32`.
-2. Обновить GitHub Secret `JAVA_API_KEY` (Settings → Secrets and variables → Actions).
-3. Дождаться следующего push в `main` ИЛИ вручную retrigger workflow.
-4. Проверить, что оба контейнера (java-bot + python-worker) перезапустились
-   и `docker compose logs java-bot` не содержит `401 Invalid API Key`.
-
-Деплой атомарный (rollback при health-fail), поэтому пауза в окне обновления
-не нужна — старый ключ работает до момента up'а нового image. После — оба
-контейнера читают новый из `.env`.
+Для включения задайте `AI_ANALYSIS_ENABLED=true` и передайте Java-сервису
+`AI_MASTER_KEY` — Base64-представление 32 случайных байт. Ключ шифрует сохранённые
+подключения. Храните его отдельно от резервных копий базы. Параметры провайдеров
+описаны в [AI_PROVIDERS.md](AI_PROVIDERS.md).
