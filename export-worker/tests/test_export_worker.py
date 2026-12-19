@@ -3687,8 +3687,21 @@ async def test_cancel_during_heartbeat_cancels_already_scheduled_count():
     assert pending.cancelled()
 
 
+def _fail_card_check(transient, redis, job, outcome):
+    operation, prefix = ("set", "failure_notice_pending") if outcome == "fence_error" else ("get", "queue_msg")
+    original = getattr(redis, operation)
+
+    async def fail_card_check(key, *args, **kwargs):
+        if key == f"{prefix}:{job.task_id}":
+            raise ConnectionError("Redis connection lost")
+        return await original(key, *args, **kwargs)
+
+    transient.setattr(redis, operation, fail_card_check)
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["cancel", "already_cancelled", "card", "no_card", "restart"])
+@pytest.mark.parametrize("outcome", ["cancel", "already_cancelled", "card", "no_card", "restart",
+                                     "pending_failed", "pending_stored", "fence_error", "lookup_error"])
 async def test_manual_failure_awaits_redis_before_notice(monkeypatch, tmp_path, outcome):
     monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
     worker = ExportWorker()
@@ -3716,6 +3729,20 @@ async def test_manual_failure_awaits_redis_before_notice(monkeypatch, tmp_path, 
         if outcome in ("cancel", "already_cancelled"):
             await redis.set(f"cancel_export:{job.task_id}", "1")
         client = worker.java_client
+        if outcome in ("pending_failed", "pending_stored"):
+            state = f"queue_msg_ref_state:{job.task_id}"
+            await redis.set(state, "pending")
+
+            async def finish_card_during_notice(*args, **kwargs):
+                assert await redis.get(f"failure_notice_pending:{job.task_id}") == "42"
+                if outcome == "pending_stored":
+                    await redis.set(f"queue_msg:{job.task_id}", "42:123")
+                    await redis.set(state, "stored")
+                else:
+                    await redis.set(state, "missing_final")
+                return True
+
+            client.notify_user_failure.side_effect = finish_card_during_notice
         if outcome == "restart":
             worker._pending_deliveries = worker._delivery_journal.pending()
             worker.java_client = None
@@ -3723,6 +3750,13 @@ async def test_manual_failure_awaits_redis_before_notice(monkeypatch, tmp_path, 
         await redis.delete(settings.STATS_STREAM_KEY)
         if outcome == "already_cancelled":
             assert await worker.queue_consumer.mark_job_cancelled(job.task_id, job.user_id)
+        if outcome in ("fence_error", "lookup_error"):
+            with monkeypatch.context() as transient:
+                _fail_card_check(transient, redis, job, outcome)
+                await worker._resume_confirmed_deliveries()
+            client.notify_user_failure.assert_not_awaited()
+            worker._pending_deliveries = worker._delivery_journal.pending()
+            assert job.task_id in worker._pending_deliveries
         await worker._resume_confirmed_deliveries()
         await worker._resume_confirmed_deliveries()
         assert not worker._delivery_journal.pending()
@@ -3733,7 +3767,8 @@ async def test_manual_failure_awaits_redis_before_notice(monkeypatch, tmp_path, 
         assert not await redis.exists(f"staging:meta:{job.task_id}", f"cancel_export:{job.task_id}")
         client.send_response.assert_not_awaited()
         notice = client.notify_user_failure
-        if outcome in ("no_card", "restart"):
+        assert not await redis.exists(f"failure_notice_pending:{job.task_id}")
+        if outcome in ("no_card", "restart", "pending_failed", "pending_stored", "fence_error", "lookup_error"):
             notice.assert_awaited_once()
             assert notice.await_args.kwargs["language"] == "de"
             assert notice.await_args.kwargs["error_code"] == "TIMEOUT"
@@ -3828,15 +3863,17 @@ async def test_failure_notice_without_fence_uses_card_fallback():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("card", [True, False])
+@pytest.mark.parametrize("card", ["stored", "pending", "missing", "fence_error", "lookup_error"])
 async def test_recovery_failure_notice_retry_respects_interactive_card(card, monkeypatch):
     monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
     redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
     worker = ExportWorker()
     worker.control_redis = redis
     job = ExportRequest(task_id="export_1234567890abcdef", user_id=42, user_chat_id=42, chat_id=100)
-    if card:
+    if card == "stored":
         await redis.set(f"queue_msg:{job.task_id}", "42:7")
+    elif card == "pending":
+        await redis.set(f"queue_msg_ref_state:{job.task_id}", "pending")
     await redis.rpush("review", json.dumps({
         "reason": "max_recovery_attempts_exceeded", "payload": job.model_dump_json(),
     }))
@@ -3851,10 +3888,16 @@ async def test_recovery_failure_notice_retry_respects_interactive_card(card, mon
 
     # The review list key is derived from the queue name.
     await redis.rename("review", "recovery:review:meta:telegram_export_recovery_review")
+    if card in ("fence_error", "lookup_error"):
+        with monkeypatch.context() as transient:
+            _fail_card_check(transient, redis, job, card)
+            await worker._notify_recovery_review_failures()
+        worker.java_client.notify_user_failure.assert_not_awaited()
+        assert await redis.get(f"recovery:review:notified:{job.task_id}") == "finalized"
     await worker._notify_recovery_review_failures()
     await worker._notify_recovery_review_failures()
     worker.queue_consumer.mark_job_failed.assert_awaited_once()
-    assert worker.java_client.notify_user_failure.await_count == (1 if card else 2)
+    assert worker.java_client.notify_user_failure.await_count == (1 if card == "stored" else 2)
     assert await redis.get(f"recovery:review:notified:{job.task_id}") == "1"
     await redis.aclose()
 

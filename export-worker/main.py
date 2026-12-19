@@ -1143,29 +1143,36 @@ class ExportWorker:
     async def _resume_confirmed_deliveries(self) -> None:
         for receipt in list(self._pending_deliveries.values()):
             job = ExportRequest.model_validate(receipt["job"])
-            if not await self._commit_confirmed_delivery(job, receipt) or receipt.get("cancelled"):
-                continue
-            if receipt.get("count_failure"):
-                self.jobs_failed += 1
-            if not ("error" in receipt or "failure_code" in receipt) or not job.user_chat_id:
-                continue
-            if job.user_chat_id != job.user_id or not is_interactive_export_task(job.task_id):
-                continue
-            if await self._has_interactive_failure_card(job):
-                continue
-            # The journal is drained before the regular client starts. A queue
-            # card uses the terminal event instead of a separate notification.
-            client = self.java_client or JavaBotClient()
-            client.bot_rate_redis = self.control_redis
-            try:
-                timeout = receipt.get("error") == "Export timed out" or receipt.get("failure_code") == "TIMEOUT"
-                await client.notify_user_failure(
-                    job.user_chat_id, job.task_id, "Export failed",
-                    error_code="TIMEOUT" if timeout else None, language=job.language,
-                )
-            finally:
-                if self.java_client is None:
-                    await client.aclose()
+            notify = (
+                ("error" in receipt or "failure_code" in receipt)
+                and job.user_chat_id and job.user_chat_id == job.user_id and is_interactive_export_task(job.task_id)
+            )
+            # Fence late cards before publishing the event. Keep the receipt on
+            # Redis errors until we know which notification path is available.
+            async with self._failure_notice_guard(job) if notify else nullcontext(True) as fenced:
+                if not fenced:
+                    continue
+                has_card = await self._has_interactive_failure_card(job) if notify else False
+                if has_card is None:
+                    continue
+                if not await self._commit_confirmed_delivery(job, receipt) or receipt.get("cancelled"):
+                    continue
+                if receipt.get("count_failure"):
+                    self.jobs_failed += 1
+                if not notify or has_card:
+                    continue
+                # The journal is drained before the regular client starts.
+                client = self.java_client or JavaBotClient()
+                client.bot_rate_redis = self.control_redis
+                try:
+                    timeout = receipt.get("error") == "Export timed out" or receipt.get("failure_code") == "TIMEOUT"
+                    await client.notify_user_failure(
+                        job.user_chat_id, job.task_id, "Export failed",
+                        error_code="TIMEOUT" if timeout else None, language=job.language,
+                    )
+                finally:
+                    if self.java_client is None:
+                        await client.aclose()
 
     async def _send_completed_result(
         self,
@@ -1334,17 +1341,18 @@ class ExportWorker:
             await asyncio.gather(heartbeat, return_exceptions=True)
             await self._redis_ops.safe_delete(key)
 
-    async def _has_interactive_failure_card(self, job: ExportRequest) -> bool:
+    async def _has_interactive_failure_card(self, job: ExportRequest) -> bool | None:
+        """Return None if Redis cannot confirm whether there is a card."""
         if not job.user_chat_id or not is_interactive_export_task(job.task_id):
             return False
         if self.control_redis is None:
-            return True
+            return None
         try:
-            state = await self.control_redis.get(f"queue_msg_ref_state:{job.task_id}")
-            ref = await self.control_redis.get(f"queue_msg:{job.task_id}")
-            return bool(ref) or state == "pending"
+            # A pending send can still fail without ever publishing a reference.
+            return bool(await self.control_redis.get(f"queue_msg:{job.task_id}"))
         except Exception:
-            return True
+            logger.warning("Cannot check queue card for %s", job.task_id, exc_info=True)
+            return None
 
     async def _record_delivery_failure(
         self, job: ExportRequest, error: str, *, count_failure: bool = True,
@@ -1523,9 +1531,7 @@ class ExportWorker:
                     continue
                 reason = "Export stopped after repeated worker failures. Please submit it again."
                 # A finalized interactive card may already have shown its fallback.
-                has_card = await self._has_interactive_failure_card(job)
                 async with self._failure_notice_guard(job) as fenced:
-                    notify = fenced and not (has_card and state == "finalized")
                     if state != "finalized":
                         try:
                             if not await self.queue_consumer.mark_job_failed(
@@ -1540,6 +1546,12 @@ class ExportWorker:
                         if job.user_chat_id:
                             # Keep retries of the notice separate from job finalization.
                             await redis_client.set(marker, "finalized", ex=RECOVERY_REVIEW_TTL_SECONDS)
+                    if not fenced:
+                        continue
+                    has_card = await self._has_interactive_failure_card(job)
+                    if has_card is None:
+                        continue
+                    notify = not (has_card and state == "finalized")
                     if notify and job.user_chat_id and not await self.java_client.notify_user_failure(
                         job.user_chat_id,
                         job.task_id,
