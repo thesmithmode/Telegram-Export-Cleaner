@@ -1,7 +1,7 @@
 (function () {
     "use strict";
 
-    const { fetchJson, formatNumber, formatBytes, formatDate,
+    const { fetchJson, chatLabel, formatNumber, formatBytes, formatDate,
             setCountBadge, initSortableTable, onReady } = window.Dashboard || {};
     if (!fetchJson) { return; }
 
@@ -43,8 +43,8 @@
     }
 
     function chatCell(e) {
-        if (e.chatTitle) return el("td", { text: e.chatTitle });
-        if (e.canonicalChatId) return el("td", null, el("code", { text: String(e.canonicalChatId) }));
+        if (e.chatTitle) return el("td", { text: chatLabel(e) });
+        if (e.canonicalChatId) return el("td", null, el("code", { text: chatLabel(e) }));
         return el("td", { text: "—" });
     }
 
@@ -69,7 +69,7 @@
 
     function sortValue(e, key) {
         if (key === "user") { return e.username || e.displayName || String(e.botUserId || ""); }
-        if (key === "chat") { return e.chatTitle || String(e.canonicalChatId || ""); }
+        if (key === "chat") { return chatLabel(e); }
         return e[key];
     }
 

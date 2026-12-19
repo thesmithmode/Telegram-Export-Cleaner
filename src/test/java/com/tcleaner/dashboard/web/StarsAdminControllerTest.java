@@ -245,7 +245,9 @@ class StarsAdminControllerTest {
                 ('refund-checkout',42,'resolved',5,1,NULL,0)
                 """);
         mvc.perform(get(API).with(user(DashboardTestUsers.admin())))
-                .andExpect(status().isOk()).andExpect(jsonPath("$.summary.paymentsToReview").value(2));
+                .andExpect(status().isOk()).andExpect(jsonPath("$.summary.paymentsToReview").value(2))
+                .andExpect(jsonPath("$.summary.grossStars").value(530))
+                .andExpect(jsonPath("$.summary.netStars").value(495));
         mvc.perform(get(API + "/payment-review").param("size", "1").with(user(DashboardTestUsers.admin())))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.totalPages").value(2))
                 .andExpect(jsonPath("$.content[0].charge").value("late-upgrade"))
@@ -440,6 +442,13 @@ class StarsAdminControllerTest {
         for (String query : new String[]{"?page=-1", "?size=0", "?size=101"}) {
             mvc.perform(get(API + query).with(user(DashboardTestUsers.admin()))).andExpect(status().isBadRequest());
         }
+    }
+
+    @Test
+    void futurePassAloneDoesNotHideFreeAllowance() throws Exception {
+        db.update("UPDATE recap_orders SET owner=99,expires=unixepoch()+2592500 WHERE admin_ref=?", EXPIRED);
+        mvc.perform(get(API + "/account?owner=99").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.remainingFree").value(10));
     }
 
     @Test
