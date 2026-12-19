@@ -242,6 +242,15 @@ public class ExportJobProducer {
                         return 0
                     end
                     redis.call('DEL', KEYS[1], KEYS[3], KEYS[4])
+                    -- Recovery retains metadata until the matching ready job is reclaimed.
+                    local metaKey = 'staging:meta:' .. ARGV[1]
+                    if kind(metaKey) == 'string' and (kind('staging:jobs') == 'none'
+                            or (kind('staging:jobs') == 'set' and redis.call('SISMEMBER', 'staging:jobs', ARGV[1]) == 0)) then
+                        local ok, meta = pcall(cjson.decode, redis.call('GET', metaKey))
+                        if ok and type(meta) == 'table' and meta.payload == payload then
+                            redis.call('DEL', metaKey, 'staging:recovery-attempts:' .. ARGV[1])
+                        end
+                    end
                     return 1
                     """,
             Long.class);
@@ -264,7 +273,8 @@ public class ExportJobProducer {
     private static final DefaultRedisScript<Long> STORE_QUEUE_MSG = new DefaultRedisScript<>(
             // A retry after a lost reply must not replace a newer Telegram card.
             "redis.call('SET', KEYS[1], ARGV[1], 'NX', 'EX', ARGV[2]); "
-                    + "redis.call('SET', KEYS[2], 'stored', 'EX', ARGV[3]); return 1",
+                    + "redis.call('SET', KEYS[2], 'stored', 'EX', ARGV[3]); "
+                    + "if redis.call('GET', KEYS[1]) == ARGV[1] then return 1 end return 0",
             Long.class);
     private static final DefaultRedisScript<Long> FINALIZE_QUEUE_MSG_REF = new DefaultRedisScript<>(
             "if redis.call('EXISTS', KEYS[1]) == 1 then "

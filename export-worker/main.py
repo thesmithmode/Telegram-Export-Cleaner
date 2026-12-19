@@ -34,6 +34,7 @@ from pyrogram_client import (
     InvalidTelegramSession,
 )
 from queue_consumer import (
+    CancellationRequested,
     QUEUE_MSG_REF_STATE_TTL_SECONDS,
     RECOVERY_REVIEW_TTL_SECONDS,
     QueueConsumer,
@@ -534,13 +535,16 @@ class ExportWorker:
                               topic_name: Optional[str] = None) -> Optional[ProgressTracker]:
         if job.user_chat_id and self.java_client:
             message_id = await self._get_queue_message_id(job)
-            return self.java_client.create_progress_tracker(
+            tracker = self.java_client.create_progress_tracker(
                 job.user_chat_id, job.task_id, topic_name=topic_name,
                 progress_message_id=message_id,
                 cancel_button_text=job.cancel_button_text,
                 **({"language": job.language} if job.language else {}),
                 cancelled_fn=lambda: self.is_cancelled(job.task_id),
             )
+            if tracker is not None:
+                tracker.on_message = lambda current: self._persist_tracker_message(job, current)
+            return tracker
         return None
 
     async def _get_queue_message_id(self, job: ExportRequest) -> Optional[int]:
@@ -565,24 +569,31 @@ class ExportWorker:
                 await asyncio.sleep(0.1)
         return None
 
-    async def _persist_tracker_message(self, job: ExportRequest, tracker: Optional[ProgressTracker]) -> None:
+    async def _persist_tracker_message(self, job: ExportRequest, tracker: Optional[ProgressTracker]) -> bool:
         if not self.control_redis or not job.user_chat_id or not tracker or not tracker.message_id:
-            return
+            return False
         try:
             pipe = self.control_redis.pipeline(transaction=True)
             pipe.set(
                 f"queue_msg:{job.task_id}",
                 f"{job.user_chat_id}:{tracker.message_id}",
-                ex=24 * 60 * 60,
+                ex=24 * 60 * 60, nx=True,
             )
             pipe.set(
                 f"queue_msg_ref_state:{job.task_id}",
                 "stored",
                 ex=QUEUE_MSG_REF_STATE_TTL_SECONDS,
             )
-            await pipe.execute()
+            pipe.get(f"queue_msg:{job.task_id}")
+            results = await pipe.execute()
+            if results and not results[0]:
+                chat, message = results[2].split(":", 1)
+                if int(chat) == job.user_chat_id and int(message) > 0:
+                    await tracker.adopt_message(int(message))
+            return True
         except Exception as exc:
             logger.debug("Не удалось сохранить progress message для task_id=%s: %s", job.task_id, exc)
+            return False
 
     # psutil-снимок имеет TTL: log_memory_usage вызывается 4× за job
     # (START/DONE/FAILED/ERROR), а psutil.virtual_memory() + cpu_percent — sync
@@ -828,18 +839,18 @@ class ExportWorker:
             error = error_messages.get(error_reason, f"No access to chat {job.chat_id}")
             error_code = error_reason or "CHAT_NOT_ACCESSIBLE"
             logger.error(f"❌ {error} (reason: {error_reason})")
-            await self.java_client.send_response(
-                SendResponsePayload(
-                    language=job.language,
-                    task_id=job.task_id,
-                    status="failed",
-                    messages=[],
-                    error=error,
-                    error_code=error_code,
-                    user_chat_id=job.user_chat_id,
+            if await self._record_delivery_failure(job, error, count_failure=False):
+                await self.java_client.send_response(
+                    SendResponsePayload(
+                        language=job.language,
+                        task_id=job.task_id,
+                        status="failed",
+                        messages=[],
+                        error=error,
+                        error_code=error_code,
+                        user_chat_id=job.user_chat_id,
+                    )
                 )
-            )
-            await self._record_delivery_failure(job, error, count_failure=False)
 
             # SESSION_INVALID means the configured MTProto session is no longer valid.
             # Do not recover from Redis: MTProto session strings are bearer credentials
@@ -886,18 +897,18 @@ class ExportWorker:
                     f"⛔ Blocked export of {chat_type!r} chat {job.chat_id} "
                     f"for user {job.user_id}: {error_code}"
                 )
-                await self.java_client.send_response(
-                    SendResponsePayload(
-                        language=job.language,
-                        task_id=job.task_id,
-                        status="failed",
-                        messages=[],
-                        error=error,
-                        error_code=error_code,
-                        user_chat_id=job.user_chat_id,
+                if await self._record_delivery_failure(job, error, count_failure=False):
+                    await self.java_client.send_response(
+                        SendResponsePayload(
+                            language=job.language,
+                            task_id=job.task_id,
+                            status="failed",
+                            messages=[],
+                            error=error,
+                            error_code=error_code,
+                            user_chat_id=job.user_chat_id,
+                        )
                     )
-                )
-                await self._record_delivery_failure(job, error, count_failure=False)
                 return False, job, None, None
 
             # Нормализуем chat_id до канонического числового ID.
@@ -1086,9 +1097,18 @@ class ExportWorker:
                     "DELIVERY_FAILED": "Failed to deliver export",
                     "EMPTY_FAILED": "Telegram did not confirm the empty subscription notification",
                 }.get(receipt.get("failure_code"), "Export failed")
-                finalized = await self.queue_consumer.mark_job_failed(
-                    job.task_id, reason, job.subscription_id, job.user_id, job=job,
-                )
+                try:
+                    finalized = await self.queue_consumer.mark_job_failed(
+                        job.task_id, reason, job.subscription_id, job.user_id, job=job,
+                    )
+                except CancellationRequested:
+                    receipt["cancelled"] = True
+                    # Staging and cancel_export still own the task. Retire the
+                    # superseded failure before a cancellation ACK can be lost.
+                    if self._delivery_journal:
+                        self._delivery_journal.remove(job.task_id)
+                    self._pending_deliveries.pop(job.task_id, None)
+                    return await self._finalize_cancelled_job(job)
             else:
                 finalized = await self.queue_consumer.mark_job_completed(
                     job.task_id, bot_user_id=job.user_id, subscription_id=job.subscription_id,
@@ -1251,21 +1271,26 @@ class ExportWorker:
 
     async def _record_delivery_failure(
         self, job: ExportRequest, error: str, *, count_failure: bool = True,
-    ) -> None:
+    ) -> bool:
         logger.error("Export %s: %s", job.task_id, error)
         receipt = self._remember_terminal_result(job, {"error": error})
+        await self._commit_confirmed_delivery(job, receipt)
+        if receipt.get("cancelled"):
+            return False
         if count_failure:
             self.jobs_failed += 1
             self.log_memory_usage("JOB_FAILED")
-        await self._commit_confirmed_delivery(job, receipt)
+        return True
 
     async def _handle_unexpected_error(self, job: ExportRequest, e: Exception) -> None:
-        """Полный обработчик Exception: send_response → fallback notify_user_failure → mark_failed."""
+        """Persist the outcome before attempting a best-effort notification."""
         logger.error(f"❌ Unexpected error in job {job.task_id}: {e}", exc_info=True)
         # Keep exception details in worker logs, not in Telegram or shared
         # Redis status events.
         error_text = "Export timed out" if isinstance(e, TimeoutError) else "Export failed"
 
+        if not await self._record_delivery_failure(job, error_text):
+            return
         # Preferred path: send_response умеет нотифицировать юзера и cleanup.
         # Fallback к notify_user_failure если send_response сам упал (OOM/сеть/баг).
         notified_via_send_response = False
@@ -1304,7 +1329,6 @@ class ExportWorker:
                     f"{job.task_id}: {fallback_err}"
                 )
 
-        await self._record_delivery_failure(job, error_text)
 
     async def initialize(self) -> bool:
         try:
@@ -1407,13 +1431,19 @@ class ExportWorker:
                 job = ExportRequest.model_validate_json(record["payload"])
                 marker = f"recovery:review:notified:{job.task_id}"
                 state = await redis_client.get(marker)
-                if state == "1":
+                # A newer entry extends the list TTL, not this job's review period.
+                if state == "1" or not await redis_client.exists(f"recovery:review:blocked:{job.task_id}"):
                     continue
                 reason = "Export stopped after repeated worker failures. Please submit it again."
                 if state != "finalized":
-                    if not await self.queue_consumer.mark_job_failed(
-                        job.task_id, reason, job.subscription_id, job.user_id, job=job,
-                    ):
+                    try:
+                        if not await self.queue_consumer.mark_job_failed(
+                            job.task_id, reason, job.subscription_id, job.user_id, job=job,
+                        ):
+                            continue
+                    except CancellationRequested:
+                        if await self._finalize_cancelled_job(job):
+                            await redis_client.set(marker, "1", ex=RECOVERY_REVIEW_TTL_SECONDS)
                         continue
                     await self._cleanup_job(job)
                     if job.user_chat_id:
@@ -1561,7 +1591,6 @@ class ExportWorker:
             tracker = await self._create_tracker(job, topic_name)
             if tracker:
                 await tracker.start(count)
-                await self._persist_tracker_message(job, tracker)
 
             if await self.is_cancelled(job.task_id):
                 logger.info(f"🛑 Export {job.task_id} отменён (перед finalize, date cache HIT)")
@@ -1591,7 +1620,6 @@ class ExportWorker:
         tracker = await self._create_tracker(job, topic_name)
         if tracker:
             await tracker.start()
-            await self._persist_tracker_message(job, tracker)
 
         # Получаем total для прогресса (запрашиваем у Telegram для всего диапазона)
         from_dt = datetime.fromisoformat(from_date_str + "T00:00:00+00:00")
@@ -1731,7 +1759,6 @@ class ExportWorker:
         tracker = await self._create_tracker(job, topic_name)
         if tracker:
             await tracker.start()
-            await self._persist_tracker_message(job, tracker)
 
         # Получаем total для прогресс-репортинга
         if tracker:
@@ -1930,7 +1957,6 @@ class ExportWorker:
         tracker = await self._create_tracker(job, topic_name)
         if tracker:
             await tracker.start()
-            await self._persist_tracker_message(job, tracker)
             await tracker.counting()
 
         if await self._bail_if_cancelled_after_counting(job):
@@ -2307,21 +2333,26 @@ class ExportWorker:
             # Do not mark an interrupted upload as failed: Telegram may have
             # accepted it. Leave staging and its delivery fence intact for
             # recovery on the next poll, without waiting for a restart.
-            async with asyncio.timeout(30):
-                # Once the local send stage has started, schedule recovery
-                # even if Redis is temporarily unreachable at the deadline.
-                if state["stage"] == "send" or (
-                    self.control_redis and await self.control_redis.exists(
-                        f"job:delivery-started:{job.task_id}"
-                    )
-                ):
-                    if self.queue_consumer:
-                        self.queue_consumer.recovery_pending = True
-                    logger.warning("Delivery of %s is unconfirmed; preserving staging", job.task_id)
-                elif await self.is_cancelled(job.task_id):
-                    await self._finalize_cancelled_job(job)
-                else:
-                    await self._handle_unexpected_error(job, TimeoutError("Job deadline exceeded"))
+            try:
+                async with asyncio.timeout(30):
+                    # Once the local send stage has started, schedule recovery
+                    # even if Redis is temporarily unreachable at the deadline.
+                    if state["stage"] == "send" or (
+                        self.control_redis and await self.control_redis.exists(
+                            f"job:delivery-started:{job.task_id}"
+                        )
+                    ):
+                        if self.queue_consumer:
+                            self.queue_consumer.recovery_pending = True
+                        logger.warning("Delivery of %s is unconfirmed; preserving staging", job.task_id)
+                    elif await self.is_cancelled(job.task_id):
+                        await self._finalize_cancelled_job(job)
+                    else:
+                        await self._handle_unexpected_error(job, TimeoutError("Job deadline exceeded"))
+            except (Exception, asyncio.CancelledError):
+                if self.queue_consumer and not state.get("terminal"):
+                    self.queue_consumer.recovery_pending = True
+                raise
         finally:
             watchdog_task.cancel()
             await asyncio.gather(watchdog_task, return_exceptions=True)
@@ -2541,6 +2572,10 @@ class ExportWorker:
         self.running = False
 
 async def main():  # pragma: no cover
+    # Kurigram uses local naive datetimes. The export and cache use UTC days.
+    if hasattr(time, "tzset"):
+        os.environ["TZ"] = "UTC"
+        time.tzset()
     # Fail-fast: без ключа все upload'ы получат 401 от Java, job'ы будут падать
     # тихо. Симметрично с Java ApiKeyFilter, который тоже бросает на старте.
     if not settings.JAVA_API_KEY:

@@ -248,6 +248,10 @@ redis.call('DEL', KEYS[8])
 return 1
 """
 
+class CancellationRequested(Exception):
+    """Redis selected cancellation instead of a worker failure."""
+
+
 class QueueConsumer:
 
     def __init__(self):
@@ -755,8 +759,12 @@ class QueueConsumer:
                 raw or "", meta["payload"],
             )
             if result == 3:
+                if retry_existing:
+                    raise CancellationRequested
                 return await self.mark_job_cancelled(task_id, event["bot_user_id"])
             return result == 1 or (result == 2 and retry_existing)
+        except CancellationRequested:
+            raise
         except Exception as e:
             logger.warning("Could not finalize %s: %s", terminal_key, e)
             return False
