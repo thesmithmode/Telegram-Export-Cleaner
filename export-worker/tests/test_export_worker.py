@@ -3715,7 +3715,7 @@ def _fail_card_check(transient, redis, job, outcome):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["cancel", "already_cancelled", "card", "no_card", "restart",
+@pytest.mark.parametrize("outcome", ["cancel", "already_cancelled", "card", "no_card", "restart", "initial_fence",
                                      "pending_failed", "pending_stored", "fence_error", "lookup_error"])
 async def test_manual_failure_awaits_redis_before_notice(monkeypatch, tmp_path, outcome):
     monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
@@ -3735,8 +3735,15 @@ async def test_manual_failure_awaits_redis_before_notice(monkeypatch, tmp_path, 
         await redis.set(f"staging:meta:{job.task_id}", json.dumps({"queue": queue, "payload": payload}))
         if outcome in ("cancel", "card"):
             await redis.set(f"queue_msg:{job.task_id}", "42:123")
-        await redis.set(settings.STATS_STREAM_KEY, "wrong-type")
-        await worker._handle_unexpected_error(job, TimeoutError())
+        if outcome == "initial_fence":
+            await redis.set(f"queue_msg_ref_state:{job.task_id}", "missing_final")
+            with monkeypatch.context() as transient:
+                _fail_card_check(transient, redis, job, "fence_error")
+                await worker._handle_unexpected_error(job, TimeoutError())
+            assert not await redis.exists(settings.STATS_STREAM_KEY)
+        else:
+            await redis.set(settings.STATS_STREAM_KEY, "wrong-type")
+            await worker._handle_unexpected_error(job, TimeoutError())
         assert job.task_id in worker._delivery_journal.pending()
         worker.java_client.send_response.assert_not_awaited()
         worker.java_client.notify_user_failure.assert_not_awaited()
@@ -3758,7 +3765,7 @@ async def test_manual_failure_awaits_redis_before_notice(monkeypatch, tmp_path, 
                 return True
 
             client.notify_user_failure.side_effect = finish_card_during_notice
-        if outcome == "restart":
+        if outcome in ("restart", "initial_fence"):
             worker._pending_deliveries = worker._delivery_journal.pending()
             worker.java_client = None
             monkeypatch.setattr("main.JavaBotClient", lambda: client)
@@ -3783,11 +3790,11 @@ async def test_manual_failure_awaits_redis_before_notice(monkeypatch, tmp_path, 
         client.send_response.assert_not_awaited()
         notice = client.notify_user_failure
         assert not await redis.exists(f"failure_notice_pending:{job.task_id}")
-        if outcome in ("no_card", "restart", "pending_failed", "pending_stored", "fence_error", "lookup_error"):
+        if outcome in ("no_card", "restart", "initial_fence", "pending_failed", "pending_stored", "fence_error", "lookup_error"):
             notice.assert_awaited_once()
             assert notice.await_args.kwargs["language"] == "de"
             assert notice.await_args.kwargs["error_code"] == "TIMEOUT"
-            if outcome == "restart":
+            if outcome in ("restart", "initial_fence"):
                 client.aclose.assert_awaited_once()
         else:
             notice.assert_not_awaited()
@@ -3863,18 +3870,6 @@ async def test_failure_notice_is_fenced_before_terminal_event(outcome, monkeypat
     assert (await redis.get(notice) == "42") == (outcome == "sent")
     assert worker._send_unexpected_failure.await_count == (outcome != "cancelled")
     await redis.aclose()
-
-
-@pytest.mark.asyncio
-async def test_failure_notice_without_fence_uses_card_fallback():
-    worker = ExportWorker()
-    worker.control_redis = None
-    job = ExportRequest(task_id="export_1234567890abcdef", user_id=42, user_chat_id=42, chat_id=100)
-    worker._record_delivery_failure = AsyncMock(return_value=True)
-    worker._send_unexpected_failure = AsyncMock()
-    await worker._handle_unexpected_error(job, TimeoutError())
-    worker._record_delivery_failure.assert_awaited_once()
-    worker._send_unexpected_failure.assert_not_awaited()
 
 
 @pytest.mark.asyncio

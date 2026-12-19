@@ -112,17 +112,41 @@ class RecapSubscriptions {
         }, owner, owner, owner);
     }
 
+    // A refunded replacement leaves the exhausted, superseded period valid for exports.
+    // Allow a fresh contract only after Telegram cancellations have been acknowledged.
+    static String initialAllowed(String owner) {
+        return """
+                NOT EXISTS(SELECT 1 FROM recap_recurring WHERE owner=%1$s AND expires>unixepoch())
+                AND NOT EXISTS(SELECT 1 FROM recap_orders o WHERE o.owner=%1$s AND o.refunded=0
+                    AND o.expires>unixepoch() AND (
+                        o.remaining<>0 OR o.plan_id IS NULL
+                        OR NOT EXISTS(SELECT 1 FROM recap_checkouts c WHERE c.owner=o.owner
+                            AND c.first_charge=o.contract_charge AND c.stop_after IS NOT NULL)
+                        OR EXISTS(SELECT 1 FROM recap_checkouts pending WHERE pending.owner=o.owner
+                            AND pending.cancel_retry_at IS NOT NULL)
+                        OR NOT (%2$s)))
+                """.formatted(owner, NO_HOLD_FOR.formatted("o.owner"));
+    }
+
+    boolean exhaustedAfterRefund(long owner) {
+        return Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM recap_orders o WHERE o.owner=buyer AND o.refunded=0
+                    AND o.expires>unixepoch() AND o.remaining=0 AND o.plan_id IS NOT NULL)
+                    AND %s FROM (SELECT ? AS buyer)
+                """.formatted(initialAllowed("buyer")), Boolean.class, owner));
+    }
+
     String checkout(long owner, Plan plan) {
         String payload = "rs." + UUID.randomUUID();
         int created = db.update("""
                 INSERT INTO recap_checkouts(payload,owner,plan_id,price,quota,revision,plan_price,quota_delta)
-                SELECT ?,?,id,price,quota,revision,price,? FROM recap_plans
+                SELECT ?,buyer,id,price,quota,revision,price,? FROM recap_plans CROSS JOIN (SELECT ? AS buyer)
                 WHERE id=? AND revision=? AND enabled=1 AND price>0
                     AND (SELECT paused FROM recap_sales WHERE id=1)=0
-                    AND NOT EXISTS(SELECT 1 FROM recap_orders WHERE owner=? AND refunded=0 AND expires>unixepoch())
-                    AND NOT EXISTS(SELECT 1 FROM recap_recurring WHERE owner=? AND expires>unixepoch())
-                    AND NOT EXISTS(SELECT 1 FROM recap_checkouts WHERE owner=? AND reserved_until>unixepoch())
-                """, payload, owner, plan.quotaDelta(), plan.id(), plan.revision(), owner, owner, owner);
+                    AND %s
+                    AND NOT EXISTS(SELECT 1 FROM recap_checkouts WHERE owner=buyer AND reserved_until>unixepoch())
+                """.formatted(initialAllowed("buyer")), payload, plan.quotaDelta(),
+                owner, plan.id(), plan.revision());
         if (created != 1) throw new AiVault.Unavailable();
         return payload;
     }

@@ -226,8 +226,7 @@ class RecapPasses {
                           =recap_checkouts.quota+recap_checkouts.quota_delta)
                   AND NOT EXISTS (SELECT 1 FROM recap_checkouts other WHERE other.owner=recap_checkouts.owner
                       AND other.payload<>recap_checkouts.payload AND other.reserved_until>unixepoch())
-                  AND ((replaces_charge IS NULL AND NOT EXISTS (SELECT 1 FROM recap_orders o
-                        WHERE o.owner=recap_checkouts.owner AND o.refunded=0 AND o.expires>unixepoch()))
+                  AND ((replaces_charge IS NULL AND %s)
                     OR EXISTS (SELECT 1 FROM recap_orders o JOIN recap_recurring r
                         ON r.owner=o.owner AND r.expires=o.expires AND r.plan_id=o.plan_id
                         WHERE o.id=recap_checkouts.order_id AND o.owner=recap_checkouts.owner AND o.refunded=0
@@ -237,7 +236,8 @@ class RecapPasses {
                           AND CASE WHEN recap_checkouts.payload GLOB 'rs.refresh.*' THEN (%s)
                                    ELSE COALESCE(o.plan_price,o.price)<recap_checkouts.price END))
                   AND (pre_checkout IS NULL OR pre_checkout=?) AND EXISTS(SELECT 1 FROM recap_sales WHERE id=1 AND paused=0)
-                """.formatted(RecapSubscriptions.REPLACEMENT_SAFE, RecapSubscriptions.EXHAUSTED),query,payload,user,amount,query)==1;
+                """.formatted(RecapSubscriptions.initialAllowed("recap_checkouts.owner"),
+                        RecapSubscriptions.REPLACEMENT_SAFE, RecapSubscriptions.EXHAUSTED),query,payload,user,amount,query)==1;
     }
 
     enum Settlement { APPLIED, REVIEW, IGNORED }

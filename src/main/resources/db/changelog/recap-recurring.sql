@@ -154,3 +154,11 @@ CREATE INDEX recap_recurring_invite_due ON recap_recurring(expires,owner)
     WHERE cancelled=1 AND pending_plan IS NOT NULL;
 --rollback DROP INDEX recap_recurring_invite_due;
 --rollback DROP INDEX recap_checkouts_retry_due;
+
+--changeset app:recap-freeze-pending-quota
+-- Older releases resolved personal allowances at settlement. Freeze open approvals once.
+UPDATE recap_checkouts AS c SET quota_delta = o.quota - c.quota
+FROM recap_overrides AS o
+WHERE c.owner=o.owner AND c.plan_id=o.plan_id AND c.purpose='subscription'
+  AND c.pre_checkout IS NOT NULL AND c.first_charge IS NULL AND c.quota_delta=0
+  AND o.quota<>c.quota;
