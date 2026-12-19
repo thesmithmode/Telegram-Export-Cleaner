@@ -119,7 +119,8 @@ public class StarsAdminController {
                 SELECT (SELECT paused FROM recap_sales WHERE id=1) AS paused,
                        (SELECT COALESCE(SUM(price),0) FROM recap_orders WHERE charge IS NOT NULL)
                          + (SELECT COALESCE(SUM(price),0) FROM recap_adjustments)
-                         + (SELECT COALESCE(SUM(price),0) FROM recap_refunds) AS gross,
+                         + (SELECT COALESCE(SUM(price),0) FROM recap_refunds)
+                         + (SELECT COALESCE(SUM(p.price),0) %s) AS gross,
                        (SELECT COALESCE(SUM(price),0) FROM recap_orders WHERE charge IS NOT NULL AND refunded=1)
                          + (SELECT COALESCE(SUM(price),0) FROM recap_adjustments WHERE refunded=1)
                          + (SELECT COALESCE(SUM(price),0) FROM recap_refunds) AS returned,
@@ -136,7 +137,7 @@ public class StarsAdminController {
                          AND (kind='bonus' OR (kind IN ('summary','question') AND delta<0))) AS free,
                        (SELECT COUNT(*) %s) AS pending
                 FROM (SELECT 1)
-                """.formatted(PENDING_PAYMENTS), (rs, row) -> new Summary(missing.isEmpty(), rs.getBoolean("paused"),
+                """.formatted(PENDING_PAYMENTS, PENDING_PAYMENTS), (rs, row) -> new Summary(missing.isEmpty(), rs.getBoolean("paused"),
                 rs.getLong("gross"), rs.getLong("returned"), rs.getLong("gross") - rs.getLong("returned"),
                 rs.getLong("subscriptions"), rs.getLong("active"), rs.getLong("refunds"),
                 rs.getLong("paid"), rs.getLong("free"), reserve, credits,
@@ -291,7 +292,7 @@ public class StarsAdminController {
                                  FROM current_pass ORDER BY expires,id LIMIT 1),
                                 COALESCE((SELECT SUM(remaining) FROM current_pass WHERE plan_id IS NOT NULL),0)
                                 + COALESCE((SELECT SUM(remaining) FROM gift),0)),
-                       CASE WHEN p.enabled=0 OR EXISTS(SELECT 1 FROM paid) OR EXISTS(SELECT 1 FROM gift) THEN 0
+                       CASE WHEN p.enabled=0 OR EXISTS(SELECT 1 FROM current_pass) OR EXISTS(SELECT 1 FROM gift) THEN 0
                             WHEN f.expires=0 OR f.expires>unixepoch() THEN f.remaining
                             ELSE COALESCE(o.quota,p.quota) END
                 FROM spend,who JOIN recap_plans p ON p.id='free'

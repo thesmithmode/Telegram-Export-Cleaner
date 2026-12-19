@@ -78,6 +78,11 @@
         return `${n.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
     }
 
+    function chatLabel(chat) {
+        const name = chat.chatTitle || chat.canonicalChatId || "—";
+        return chat.topicId == null ? String(name) : name + " (#" + chat.topicId + ")";
+    }
+
     function formatDate(iso) {
         if (!iso) return "—";
         const d = new Date(iso);
@@ -486,7 +491,7 @@
     }
 
     window.Dashboard = {
-        fetchJson, fetchPost, formatNumber, formatBytes, formatDate,
+        fetchJson, fetchPost, formatNumber, formatBytes, formatDate, chatLabel,
         readPeriodFromUrl, escapeHtml,
         makeCanvas, setKpi, setKpiDelta, setKpiMeta,
         renderSparkline, renderStatsBar, setCountBadge,

@@ -158,7 +158,7 @@ public class StatsQueryService {
         List<AggRow> agg = jdbc.query(aggSql,
                 (rs, n) -> new AggRow(rs.getLong("bot_user_id"), rs.getInt("total_exports"),
                         rs.getLong("total_messages"), rs.getLong("total_bytes"),
-                        rs.getString("last_seen")),
+                        toIso(rs.getString("last_seen"))),
                 aggArgs);
         if (agg.isEmpty()) return List.of();
 
@@ -185,7 +185,7 @@ public class StatsQueryService {
                 rs.getLong("bot_user_id"), rs.getString("username"),
                 rs.getString("display_name"), rs.getInt("total_exports"),
                 rs.getLong("total_messages"), rs.getLong("total_bytes"),
-                rs.getString("last_seen"));
+                toIso(rs.getString("last_seen")));
     }
 
     @Cacheable(value = HISTORICAL, key = "'topChats:' + #period.toString() + ':' + #botUserId + ':' + #limit")
@@ -216,18 +216,21 @@ public class StatsQueryService {
         // Step 2: batch lookup chat meta by PK
         String placeholders = "?,".repeat(agg.size());
         placeholders = placeholders.substring(0, placeholders.length() - 1);
-        Map<Long, String[]> chatMeta = new java.util.HashMap<>();
-        jdbc.query("SELECT id, canonical_chat_id, chat_title FROM chats WHERE id IN (" + placeholders + ")",
+        record ChatMeta(String canonicalId, String title, Integer topicId) {}
+        Map<Long, ChatMeta> chatMeta = new java.util.HashMap<>();
+        jdbc.query("SELECT id, canonical_chat_id, chat_title, topic_id FROM chats WHERE id IN (" + placeholders + ")",
                 (rs, n) -> {
                     chatMeta.put(rs.getLong("id"),
-                            new String[]{rs.getString("canonical_chat_id"), rs.getString("chat_title")});
+                            new ChatMeta(rs.getString("canonical_chat_id"), rs.getString("chat_title"),
+                                    (Integer) rs.getObject("topic_id")));
                     return null;
                 },
                 agg.stream().map(AggRow::chatRefId).toArray());
 
         return agg.stream().map(r -> {
-            String[] meta = chatMeta.getOrDefault(r.chatRefId(), new String[]{null, null});
-            return new ChatStatsRow(r.chatRefId(), meta[0], meta[1], r.exports(), r.messages(), r.bytes());
+            ChatMeta meta = chatMeta.getOrDefault(r.chatRefId(), new ChatMeta(null, null, null));
+            return new ChatStatsRow(r.chatRefId(), meta.canonicalId(), meta.title(), meta.topicId(),
+                    r.exports(), r.messages(), r.bytes());
         }).toList();
     }
 
@@ -295,7 +298,7 @@ public class StatsQueryService {
                                           String status, int limit) {
         StringBuilder sql = new StringBuilder(
                 "SELECT e.task_id, e.bot_user_id, u.username, u.display_name, "
-                + "c.chat_title, c.canonical_chat_id, "
+                + "c.chat_title, c.canonical_chat_id, c.topic_id, "
                 + "e.started_at, e.finished_at, e.status, "
                 + "e.messages_count, e.bytes_count, e.source, "
                 + "CASE WHEN e.status='FAILED' THEN 'Export failed' ELSE NULL END AS error_message "
@@ -329,7 +332,7 @@ public class StatsQueryService {
                         rs.getString("task_id"), rs.getLong("bot_user_id"),
                         rs.getString("username"), rs.getString("display_name"),
                         rs.getString("chat_title"),
-                        rs.getString("canonical_chat_id"),
+                        rs.getString("canonical_chat_id"), (Integer) rs.getObject("topic_id"),
                         toIso(rs.getString("started_at")), toIso(rs.getString("finished_at")),
                         rs.getString("status"),
                         nullableLong(rs.getObject("messages_count")),
@@ -372,7 +375,7 @@ public class StatsQueryService {
                         rs.getLong("bot_user_id"), rs.getString("username"),
                         rs.getString("display_name"), rs.getInt("total_exports"),
                         rs.getLong("total_messages"), rs.getLong("total_bytes"),
-                        rs.getString("first_seen"), rs.getString("last_seen")),
+                        toIso(rs.getString("first_seen")), toIso(rs.getString("last_seen"))),
                 botUserId);
     }
 }

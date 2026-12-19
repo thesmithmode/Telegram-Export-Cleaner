@@ -31,6 +31,15 @@ public class BotUserUpserter {
 
     @Transactional
     public BotUser upsert(long botUserId, String username, String displayName, Instant seenAt) {
+        return upsert(botUserId, username, displayName, seenAt, false);
+    }
+
+    @Transactional
+    public BotUser upsertProfile(long botUserId, String username, String displayName, Instant seenAt) {
+        return upsert(botUserId, username, displayName, seenAt, true);
+    }
+
+    private BotUser upsert(long botUserId, String username, String displayName, Instant seenAt, boolean profile) {
         Instant ts = seenAt != null ? seenAt : Instant.now();
         BotUser user = repository.findById(botUserId).orElseGet(() -> BotUser.builder()
                 .botUserId(botUserId)
@@ -41,7 +50,10 @@ public class BotUserUpserter {
                 .totalBytes(0L)
                 .build());
         boolean current = user.getLastSeen() == null || !ts.isBefore(user.getLastSeen());
-        if (username != null && !username.isBlank() && (current || user.getUsername() == null)) {
+        // Only a full Telegram profile can tell us that a public username was released.
+        if (profile) {
+            if (current) user.setUsername(username == null || username.isBlank() ? null : username);
+        } else if (username != null && !username.isBlank() && (current || user.getUsername() == null)) {
             user.setUsername(username);
         }
         if (displayName != null && !displayName.isBlank() && (current || user.getDisplayName() == null)) {

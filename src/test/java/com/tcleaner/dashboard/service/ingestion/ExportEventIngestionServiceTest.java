@@ -235,11 +235,33 @@ class ExportEventIngestionServiceTest {
     }
 
     @Test
+    void clearedUsernameSurvivesOlderEvents() {
+        handlesBotUserSeen();
+        service.ingest(StatsEventPayload.builder().type(StatsEventType.BOT_USER_SEEN)
+                .botUserId(USER_ID).ts(TS.plusSeconds(5)).build());
+        service.ingest(StatsEventPayload.builder().type(StatsEventType.BOT_USER_SEEN)
+                .botUserId(USER_ID).username("alice").ts(TS).build());
+        assertThat(users.findById(USER_ID).orElseThrow().getUsername()).isNull();
+    }
+
+    @Test
+    void transientMeasurementBeforeTaskCanRetry() {
+        var measure = StatsEventPayload.builder().type(StatsEventType.EXPORT_BYTES_MEASURED)
+                .taskId(TASK).bytesCount(500L).ts(Instant.now()).build();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> service.ingest(measure))
+                .isInstanceOf(org.springframework.dao.TransientDataAccessResourceException.class);
+        service.ingest(StatsEventPayload.builder().type(StatsEventType.EXPORT_FAILED)
+                .taskId(TASK).botUserId(USER_ID).chatIdRaw("@chat").ts(Instant.now()).build());
+        service.ingest(measure);
+        assertThat(events.findByTaskId(TASK).orElseThrow().getBytesCount()).isEqualTo(500L);
+    }
+
+    @Test
     @DisplayName("первое событие без bot_user_id/chat — пропуск")
     void firstEventWithoutKeyFieldsSkipped() {
         service.ingest(StatsEventPayload.builder()
                 .type(StatsEventType.EXPORT_BYTES_MEASURED)
-                .taskId(TASK).bytesCount(10L).ts(TS).build());
+                .taskId(TASK).bytesCount(10L).ts(Instant.EPOCH).build());
 
         assertThat(events.findByTaskId(TASK)).isEmpty();
     }

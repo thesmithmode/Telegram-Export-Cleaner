@@ -80,7 +80,7 @@ public class ExportEventIngestionService {
             log.warn("bot_user.seen без bot_user_id — пропуск");
             return;
         }
-        botUserUpserter.upsert(
+        botUserUpserter.upsertProfile(
                 payload.getBotUserId(),
                 payload.getUsername(),
                 payload.getDisplayName(),
@@ -97,6 +97,14 @@ public class ExportEventIngestionService {
 
         if (existing == null) {
             if (!hasMinimalFieldsForInsert(payload)) {
+                // A failed STARTED can still be pending in the stream. Let its retry or
+                // a terminal event create the row, without retrying an orphan forever.
+                Instant ts = payload.getTs();
+                if (payload.getType() == StatsEventType.EXPORT_BYTES_MEASURED && ts != null
+                        && ts.isAfter(now.minusSeconds(300)) && !ts.isAfter(now.plusSeconds(60))) {
+                    throw new org.springframework.dao.TransientDataAccessResourceException(
+                            "Waiting for export metadata for " + payload.getTaskId());
+                }
                 log.warn("{}(task={}) прилетел первым без bot_user_id/chat — пропуск",
                         payload.getType(), payload.getTaskId());
                 return;

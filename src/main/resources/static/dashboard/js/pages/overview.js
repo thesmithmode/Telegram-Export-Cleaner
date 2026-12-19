@@ -6,7 +6,7 @@
 (function () {
     "use strict";
 
-    const { fetchJson, formatNumber, formatBytes, readPeriodFromUrl,
+    const { fetchJson, chatLabel, formatNumber, formatBytes, readPeriodFromUrl,
             setKpi, setKpiDelta, setKpiMeta, setCountBadge,
             renderKpiSparkline, renderStatsBar, renderStatusDoughnut,
             renderTimeseries, renderBarChart, initSortableTable, onReady } = window.Dashboard || {};
@@ -69,7 +69,7 @@
 
             const totalBytes = Number(overview.totalBytes) || 0;
             renderBarChart("chart-top-chats", overview.topChats || [], {
-                labelFn: r => r.chatTitle || r.canonicalChatId,
+                labelFn: chatLabel,
                 valueFn: r => totalBytes > 0 ? (Number(r.totalBytes) || 0) / totalBytes * 100 : 0,
                 label: "% от общего", color: "#1e50c8", tickFn: v => v.toFixed(1) + "%",
             });
