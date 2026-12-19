@@ -142,6 +142,32 @@ class RecurringTelegramTest {
     }
 
     @Test
+    void staleUpgradeButtonCannotSellWithoutSubscriptionOrWhilePaused() throws Exception {
+        assertThat(bot.subscription(42, "ai:upgrades", 99)).isTrue();
+        verify(messenger).editMessage(eq(42L), eq(99), contains("недоступен"), any());
+        activate();
+        db.update("UPDATE recap_plans SET price=100 WHERE id<>'free'");
+        assertThat(bot.hasUpgrade(42)).isFalse();
+        db.update("UPDATE recap_plans SET price=300 WHERE id='plus'");
+        assertThat(bot.hasUpgrade(42)).isTrue();
+        db.update("UPDATE recap_sales SET paused=1");
+        assertThat(bot.hasUpgrade(42)).isFalse();
+        assertThat(bot.subscription(42, "ai:upgrades", 99)).isTrue();
+        verify(messenger).editMessage(eq(42L), eq(99), contains("скоро появятся"), any());
+        verify(client, never()).execute(any(CreateInvoiceLink.class));
+    }
+
+    @Test
+    void noUpgradeIsOfferedWhenRecurringBillingIsUnavailable() {
+        var billing = mock(RecapPasses.class);
+        var legacy = new BotStars(client, passes, null, null, messenger, gate);
+        var disabled = new BotStars(client, billing, null, null, messenger, gate, subscriptions);
+        assertThat(legacy.hasUpgrade(42)).isFalse();
+        assertThat(disabled.hasUpgrade(42)).isFalse();
+        verify(billing, never()).recurringSalesOpen();
+    }
+
+    @Test
     void upgradesOpenedFromCompletedAnswerKeepFilterOnBack() {
         activate();
         when(messenger.sendWithKeyboardGetId(eq(42L), anyString(), any())).thenReturn(123);

@@ -1138,13 +1138,14 @@ class CoverageRound5Tests {
         }
 
         @Test
-        @DisplayName("BOT_USER_SEEN с botUserId — upsert вызван")
+        @DisplayName("BOT_USER_SEEN передаёт полный профиль и время события")
         void botUserSeenOk() {
+            Instant seenAt = Instant.parse("2026-01-02T03:04:05Z");
             svc.ingest(StatsEventPayload.builder()
                     .type(StatsEventType.BOT_USER_SEEN)
                     .botUserId(5L).username("alice").displayName("Alice")
-                    .ts(Instant.now()).build());
-            verify(userUpserter).upsert(eq(5L), eq("alice"), eq("Alice"), any());
+                    .ts(seenAt).build());
+            verify(userUpserter).upsertProfile(5L, "alice", "Alice", seenAt);
         }
 
         @Test
