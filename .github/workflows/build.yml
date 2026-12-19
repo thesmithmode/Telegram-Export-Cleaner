@@ -32,6 +32,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check public files
+        run: |
+          python3 ops/check-public-files.py
+          python3 ops/test-public-files.py
+
       - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
