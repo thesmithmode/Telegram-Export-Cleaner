@@ -559,6 +559,10 @@ class ExportWorker:
         for attempt in range(10):
             try:
                 raw = await self.control_redis.get(f"queue_msg:{job.task_id}")
+                # Scheduled jobs have no Java queue card. Only a previous worker
+                # attempt can have saved one, so a successful miss is final.
+                if raw is None and job.source == "subscription":
+                    return None
                 if raw:
                     chat_id, message_id = raw.split(":", 1)
                     if int(chat_id) != job.user_chat_id:

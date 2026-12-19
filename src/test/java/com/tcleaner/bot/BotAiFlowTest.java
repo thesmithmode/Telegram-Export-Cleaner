@@ -5646,6 +5646,34 @@ class BotAiFlowTest {
     }
 
     @Test
+    void busyServiceSkipsQueueReadUntilCapacityReturns() throws Exception {
+        var quota = org.mockito.Mockito.spy(queuedServiceRequest());
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "quota", quota);
+        var pool = (java.util.concurrent.ThreadPoolExecutor)
+                org.springframework.test.util.ReflectionTestUtils.getField(flow, "managedRequests");
+        var occupied = new CountDownLatch(2);
+        var resume = new java.util.concurrent.CompletableFuture<Void>();
+        try {
+            for (int i = 0; i < 2; i++) {
+                pool.execute(() -> {
+                    occupied.countDown();
+                    resume.join();
+                });
+            }
+            assertThat(occupied.await(5, TimeUnit.SECONDS)).isTrue();
+            flow.pumpRecaps();
+            verify(quota, never()).pending();
+        } finally {
+            resume.complete(null);
+        }
+        org.awaitility.Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> pool.getActiveCount() == 0);
+        flow.pumpRecaps();
+        verify(quota).pending();
+        awaitWorkers("managedRequests");
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(9);
+    }
+
+    @Test
     void queueRechecksSubscriptionAndHandlesConcurrentCancellation() {
         var quota = org.mockito.Mockito.spy(queuedServiceRequest());
         org.springframework.test.util.ReflectionTestUtils.setField(flow, "quota", quota);

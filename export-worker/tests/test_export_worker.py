@@ -786,6 +786,21 @@ def test_log_memory_usage_cgroup_host_fallback_and_psutil_error(caplog, monkeypa
 
 
 @pytest.mark.asyncio
+async def test_scheduled_export_skips_card_wait_but_recovers_saved_reference():
+    worker = ExportWorker()
+    job = ExportRequest(task_id="sub_123", source="subscription", subscription_id=7,
+                        user_id=42, user_chat_id=42, chat_id=100)
+    worker.control_redis = AsyncMock()
+    worker.control_redis.get.side_effect = [None, "42:73", RuntimeError("offline"), "42:75"]
+    with patch("main.asyncio.sleep", new=AsyncMock()) as sleep:
+        assert await worker._get_queue_message_id(job) is None
+        sleep.assert_not_awaited()
+        assert await worker._get_queue_message_id(job) == 73
+        assert await worker._get_queue_message_id(job) == 75
+        sleep.assert_awaited_once_with(0.1)
+
+
+@pytest.mark.asyncio
 async def test_queue_message_reference_retries_and_fail_closed(monkeypatch):
     worker = ExportWorker()
     job = ExportRequest(task_id="queue-ref", user_id=42, user_chat_id=42, chat_id=100)

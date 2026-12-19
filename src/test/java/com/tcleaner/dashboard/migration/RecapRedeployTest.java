@@ -92,6 +92,15 @@ class RecapRedeployTest {
         migrate(url);
         migrate(url);
         var restored = new JdbcTemplate(new DriverManagerDataSource(url));
+        assertThat(restored.queryForList("""
+                EXPLAIN QUERY PLAN SELECT payload FROM recap_checkouts
+                WHERE cancel_retry_at<=unixepoch() ORDER BY cancel_retry_at,payload LIMIT 5
+                """)).anyMatch(row -> row.get("detail").toString().contains("recap_checkouts_retry_due"));
+        assertThat(restored.queryForList("""
+                EXPLAIN QUERY PLAN SELECT owner FROM recap_recurring
+                WHERE cancelled=1 AND pending_plan IS NOT NULL AND expires<=unixepoch()
+                ORDER BY expires,owner LIMIT 1
+                """)).anyMatch(row -> row.get("detail").toString().contains("recap_recurring_invite_due"));
         assertThat(restored.queryForObject("SELECT revoked FROM recap_job_allocations WHERE job_id='hold'", Integer.class)).isZero();
         assertThat(restored.queryForObject("SELECT price FROM recap_plans WHERE id='start'", Integer.class)).isEqualTo(120);
         assertThat(restored.queryForObject("SELECT quota FROM recap_overrides WHERE owner=42", Integer.class)).isEqualTo(101);

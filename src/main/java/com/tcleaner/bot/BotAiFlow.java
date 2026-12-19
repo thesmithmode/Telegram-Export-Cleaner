@@ -1292,13 +1292,17 @@ public class BotAiFlow {
         }
     }
 
+    private boolean recapWorkersFull() {
+        return managedRequests.getActiveCount() + managedRequests.getQueue().size() >= managedRequests.getMaximumPoolSize();
+    }
+
     // One Java bot per SQLite file. Limit admission to the available worker slots.
     // An interrupted upstream request has an unknown outcome and must never be replayed automatically.
     @Scheduled(fixedDelay = 1000)
     void pumpRecaps() {
-        if (!managed() || managedRequests.isShutdown()) return;
+        if (!managed() || managedRequests.isShutdown() || recapWorkersFull()) return;
         for (var candidate : quota.pending()) {
-            if (managedRequests.getActiveCount() + managedRequests.getQueue().size() >= 2) return;
+            if (recapWorkersFull()) return;
             long owner = candidate.owner();
             if (jobs.containsKey(owner)) continue;
             // Do not block the scheduler or other owners on a slow Telegram conversation.

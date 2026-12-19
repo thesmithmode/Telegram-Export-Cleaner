@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 import aiosqlite
 
 from models import ExportedMessage
-from message_cache import MessageCache
+from message_cache import MessageCache, _CHAT_META_SIZE_SELECT_SQL
 
 def _make_msg(msg_id: int, text: str = "", date: str = "2025-01-01T00:00:00") -> ExportedMessage:
     return ExportedMessage(id=msg_id, type="message", date=date, text=text or f"msg_{msg_id}")
@@ -29,6 +29,34 @@ async def cache(tmp_path):
     await c.close()
 
 class TestStoreAndRetrieve:
+
+    @pytest.mark.asyncio
+    async def test_incremental_size_for_new_batches_and_exact_recount_for_edits(self, cache):
+        async def check_totals():
+            async with cache._db.execute(_CHAT_META_SIZE_SELECT_SQL, (123, 7)) as cur:
+                expected = await cur.fetchone()
+            async with cache._db.execute(
+                "SELECT msg_count, size_bytes FROM chat_meta WHERE chat_id=123 AND topic_id=7"
+            ) as cur:
+                assert await cur.fetchone() == expected
+
+        await cache.store_messages(123, _make_messages([51, 52]), topic_id=8)
+        await cache.store_messages(123, _make_messages([100, 101]), topic_id=7)
+        with patch.object(cache._db, "execute", wraps=cache._db.execute) as execute:
+            for start in range(90, 0, -10):
+                await cache.store_messages(123, [_make_msg(i, "Текст 🌍") for i in range(start, start + 10)],
+                                           topic_id=7)
+            await cache.store_messages(123, _make_messages([103, 102]), topic_id=7)
+            assert all(call.args[0] != _CHAT_META_SIZE_SELECT_SQL for call in execute.call_args_list)
+        await check_totals()
+        await cache.store_messages(123, [_make_msg(52, "edited"), _make_msg(104)], topic_id=7)
+        await check_totals()
+        await cache.store_messages(123, [_make_msg(105), _make_msg(105, "آخر")], topic_id=7)
+        await check_totals()
+        await cache._db.execute("DELETE FROM chat_meta WHERE chat_id=123 AND topic_id=7")
+        await cache._db.commit()
+        await cache.store_messages(123, [_make_msg(106)], topic_id=7)
+        await check_totals()
 
     @pytest.mark.asyncio
     async def test_store_and_retrieve_messages(self, cache):
@@ -1964,6 +1992,11 @@ class TestStoreMessagesAtomicity:
             "в ещё-не-закоммиченной транзакции, что невозможно после фикса."
         )
         assert await cache.get_cached_ranges(CHAT) == [[1, 3]]
+
+        async with cache._db.execute("SELECT msg_count, size_bytes FROM chat_meta WHERE chat_id=?", (CHAT,)) as cur:
+            meta = await cur.fetchone()
+        async with cache._db.execute(_CHAT_META_SIZE_SELECT_SQL, (CHAT, 0)) as cur:
+            assert meta == await cur.fetchone()
 
 class TestMarkDateRangeChecked:
 
