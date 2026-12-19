@@ -86,6 +86,10 @@ session
 **/.claude.json
 **/.claude.json.*
 **/memory_summary.md
+**/memories
+**/rollout_summaries
+**/.envrc
+**/.envrc.*
 **/*.jsonl
 **/*.receipt-*
 **/*.7z

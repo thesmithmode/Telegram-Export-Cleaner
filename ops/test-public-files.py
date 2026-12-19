@@ -33,9 +33,14 @@ class PublicFilesTest(unittest.TestCase):
                 git("add", "-f", name)
             verify(False)
             example = Path(repo, ".env.example")
-            example.write_bytes(b"REDIS_PASSWORD=fixture")
-            git("add", ".env.example")
-            verify(True)
+            for entry in (b"REDIS_PASSWORD=fixture", b"RECAP_OPENAI_API_KEY=fixture",
+                          b"API_KEY=fixture", b"PASSWORD=fixture", b"SECRET=fixture",
+                          b"export OPENROUTER_API_KEY=fixture", b"ZAI_API_KEY=fixture",
+                          b"\xef\xbb\xbfJAVA_API_KEY=fixture", b"'REDIS_PASSWORD'=fixture"):
+                with self.subTest(entry=entry):
+                    example.write_bytes(entry)
+                    git("add", ".env.example")
+                    verify(True)
             example.write_bytes(b"REDIS_PASSWORD=")
             git("add", ".env.example")
             verify(False)
@@ -43,6 +48,7 @@ class PublicFilesTest(unittest.TestCase):
                          "rollout-fixture.jsonl", ".npmrc", ".netrc", "vault.receipt-123.tmp",
                          ".git-credentials", "cache/file", "dashboard/local", "backup.7z",
                          "nested/AGENTS.md", ".claude.json", "memory_summary.md",
+                         "memories/extensions/notes.md", "rollout_summaries/run.md", ".envrc",
                          ".memory/daily/report", ".aws/credentials", ".env.backup",
                          "Контекст теста/a", "state.session-journal", "test.db-wal",
                          "temp.log", "dashboard.db.receipt-123", "ChatExport_2025/output",
@@ -58,6 +64,7 @@ class PublicFilesTest(unittest.TestCase):
                          b'{"type":"session_meta","payload":{"id":"fixture"}}',
                          b'{"type":"response_item","payload":{"role":"user"}}',
                          b'{"type":"user","message":{"role":"user","content":"fixture"}}',
+                         b'[{"role":"user","content":"fixture"}]',
                          b'TELEGRAM_BOT_TOKEN=' + b'1' * 10 + b':' + b'Z' * 35,
                          b'TELEGRAM_API_HASH=' + b'a' * 32,
                          b'TELEGRAM_SESSION_STRING=' + b'Z' * 350,

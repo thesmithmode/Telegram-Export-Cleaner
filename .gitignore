@@ -111,6 +111,8 @@ env/
 .env
 *.env
 .env.*
+.envrc
+.envrc.*
 !/.env.example
 # Pyrogram session files
 export-worker/session/
@@ -136,6 +138,8 @@ export-worker/session/
 
 # Local memory/tooling state
 .memory/
+memories/
+rollout_summaries/
 
 # Local development, agents, research and user data
 .codex/
