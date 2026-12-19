@@ -71,13 +71,13 @@ public class BotExportStatusNotifier {
             BotLanguage lang = userUpserter.resolveLanguage(userId);
             String messageKey = switch (type) {
                 case EXPORT_CANCELLED -> "bot.cancel.ok";
-                case EXPORT_FAILED -> "bot.task.failed";
+                case EXPORT_FAILED -> delivered ? "bot.task.status_sent" : "bot.task.failed";
                 default -> "bot.task.completed";
             };
             String text = i18n.msg(lang, messageKey, payload.getTaskId());
             BotMessenger.EditOutcome outcome;
             String callback = BotKeyboards.RANGE_AGAIN + payload.getTaskId();
-            if (type == StatsEventType.EXPORT_FAILED && payload.getSubscriptionId() == null
+            if (type == StatsEventType.EXPORT_FAILED && !delivered && payload.getSubscriptionId() == null
                     && callback.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= 64) {
                 var choose = InlineKeyboardButton.builder().text(i18n.msg(lang, "bot.button.choose_period"))
                         .callbackData(callback).build();

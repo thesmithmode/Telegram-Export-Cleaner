@@ -4718,6 +4718,16 @@ class BotAiFlowTest {
     }
 
     @Test
+    void backFromKeyPromptReturnsToKeysWithoutReportingAnalysisCancellation() {
+        callback(OWNER, "ai:add", 712);
+        callback(OWNER, lastEditedButton(712, "ai:issuer:"), 712);
+        callback(OWNER, lastEditedButton(712, "ai:cancelkey:"), 712);
+        verify(messenger).tryEditMessageWithOutcome(eq(OWNER), eq(712),
+                eq("🔑 Manage API keys"), any(InlineKeyboardMarkup.class));
+        verify(adapter, never()).listTextCatalog(any());
+    }
+
+    @Test
     void callbacksFromAnotherScreenCannotTakeOverAKeyFlow() {
         callback(OWNER, "ai:add", 712);
         String issuer = lastEditedButton(712, "ai:issuer:");

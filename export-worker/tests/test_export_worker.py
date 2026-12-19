@@ -3759,3 +3759,24 @@ async def test_recovery_failure_notice_retry_respects_interactive_card(card, mon
     assert worker.java_client.notify_user_failure.await_count == (1 if card else 2)
     assert await redis.get(f"recovery:review:notified:{job.task_id}") == "1"
     await redis.aclose()
+
+
+@pytest.mark.asyncio
+async def test_slow_failure_notice_keeps_its_guard_until_telegram_returns():
+    worker = ExportWorker()
+    worker._SEND_HEARTBEAT_INTERVAL_SECONDS = 0.001
+    redis = worker.control_redis = AsyncMock()
+    job = ExportRequest(task_id="export_1234567890abcdef", user_id=42, user_chat_id=42, chat_id=100)
+    pending = f"failure_notice_pending:{job.task_id}"
+    renewed = asyncio.Event()
+
+    async def extend(key, ttl):
+        assert (key, ttl) == (pending, 180)
+        renewed.set()
+
+    redis.expire.side_effect = extend
+    async with worker._failure_notice_guard(job) as notify:
+        assert notify
+        await asyncio.wait_for(renewed.wait(), timeout=1)
+        redis.delete.assert_not_awaited()
+    redis.delete.assert_awaited_once_with(pending)

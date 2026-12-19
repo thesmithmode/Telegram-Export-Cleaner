@@ -87,8 +87,9 @@ class BotStars {
     }
 
     private boolean hasUpgrade(long owner, RecapSubscriptions.State state, List<RecapSubscriptions.Plan> plans) {
-        return state != null && !plans.isEmpty() && (subscriptions.balance(owner).exhausted()
-                || plans.stream().anyMatch(plan -> isUpgrade(state, plan)));
+        if (state == null || plans.isEmpty()) return false;
+        var balance = subscriptions.balance(owner);
+        return balance.canReplace(state) && (balance.exhausted() || plans.stream().anyMatch(plan -> isUpgrade(state, plan)));
     }
 
     private boolean isUpgrade(RecapSubscriptions.State state, RecapSubscriptions.Plan plan) {
@@ -171,6 +172,10 @@ class BotStars {
         else messenger.sendSensitive(owner, text, null);
     }
 
+    private String renewalNotice(long owner) {
+        return text(owner, "sub_renewal_window", RecapSubscriptions.RENEWAL_GUARD_MINUTES);
+    }
+
     private String date(long owner, long seconds) {
         return java.time.format.DateTimeFormatter.ofLocalizedDate(java.time.format.FormatStyle.MEDIUM)
                 .withLocale(users.resolveLanguage(owner).getLocale()).withZone(java.time.ZoneOffset.UTC)
@@ -196,7 +201,9 @@ class BotStars {
                 var rows = new ArrayList<InlineKeyboardRow>();
                 var state = subscriptions.state(owner);
                 var balance = state == null ? null : subscriptions.balance(owner);
-                boolean restart = balance != null && balance.exhausted();
+                boolean renewal = state != null && state.renewalImminent();
+                boolean canReplace = balance != null && balance.canReplace(state);
+                boolean restart = canReplace && balance.exhausted();
                 if (salesOpen) for (var plan : subscriptions.plans(owner)) {
                     if (restart) {
                         String key = plan.id().equals(state.plan()) ? "sub_refresh" : "sub_option";
@@ -205,6 +212,7 @@ class BotStars {
                                 .callbackData(planAction(REPLACE, state, plan)).build()));
                         continue;
                     }
+                    if (!canReplace && isUpgrade(state, plan)) continue;
                     if (upgrades && !isUpgrade(state, plan)) continue;
                     String action;
                     String suffix;
@@ -227,7 +235,8 @@ class BotStars {
                         .callbackData(action).build()));
                 }
                 if (upgrades && rows.isEmpty()) {
-                    notice(owner, screenId, text(owner, salesOpen ? "unavailable" : "sales_soon"));
+                    notice(owner, screenId, salesOpen && renewal ? renewalNotice(owner)
+                            : text(owner, salesOpen ? "unavailable" : "sales_soon"));
                     return true;
                 }
                 visit(owner, screenId, data);
@@ -238,6 +247,13 @@ class BotStars {
                 if (state != null && salesOpen) {
                     heading = text(owner, "sub_overview", displayPlan(state.plan()), date(owner, state.expires()),
                             balance.remaining(), balance.quota());
+                    if (balance.activeUntil() > 0 && balance.activeUntil() != state.expires()) {
+                        heading += " " + text(owner, "sub_until", date(owner, balance.activeUntil()));
+                    }
+                    for (var bucket : balance.previous()) {
+                        heading += "\n" + text(owner, "sub_previous", bucket.remaining(), date(owner, bucket.expires()));
+                    }
+                    if (renewal) heading += "\n" + renewalNotice(owner);
                 }
                 var keyboard = InlineKeyboardMarkup.builder().keyboard(rows).build();
                 if (upgrades && screenId <= 0) {
@@ -326,6 +342,10 @@ class BotStars {
                     notice(owner, screenId, text(owner,"unavailable"));
                     return true;
                 }
+                if (state.renewalImminent()) {
+                    notice(owner, screenId, renewalNotice(owner));
+                    return true;
+                }
                 String payload = restart ? subscriptions.restart(owner, target, state)
                         : subscriptions.upgrade(owner, target, state);
                 var estimate=new RecapSubscriptions.Estimate(target.price(),target.offeredQuota());
@@ -348,6 +368,10 @@ class BotStars {
                 var target=subscriptions.plan(owner, targetId);
                 if(target==null) { notice(owner, screenId, text(owner,"unavailable")); return true; }
                 var state = subscriptions.state(owner);
+                if (state != null && state.renewalImminent()) {
+                    notice(owner, screenId, renewalNotice(owner));
+                    return true;
+                }
                 var estimate = subscriptions.previewUpgrade(owner, state, target);
                 var keyboard=InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
                         InlineKeyboardButton.builder().text(text(owner,"sub_confirm_upgrade",estimate.amount()))

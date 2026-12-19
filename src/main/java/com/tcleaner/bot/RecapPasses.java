@@ -233,11 +233,11 @@ class RecapPasses {
                         WHERE o.id=recap_checkouts.order_id AND o.owner=recap_checkouts.owner AND o.refunded=0
                           AND r.charge=recap_checkouts.replaces_charge AND o.expires>unixepoch()
                           AND (o.contract_charge IS NULL OR o.contract_charge=r.charge)
-                          AND o.charge IS NOT NULL AND (r.cancelled=1 OR r.expires>unixepoch()+900)
+                          AND o.charge IS NOT NULL AND %s
                           AND CASE WHEN recap_checkouts.payload GLOB 'rs.refresh.*' THEN (%s)
                                    ELSE COALESCE(o.plan_price,o.price)<recap_checkouts.price END))
                   AND (pre_checkout IS NULL OR pre_checkout=?) AND EXISTS(SELECT 1 FROM recap_sales WHERE id=1 AND paused=0)
-                """.formatted(RecapSubscriptions.EXHAUSTED),query,payload,user,amount,query)==1;
+                """.formatted(RecapSubscriptions.RENEWAL_SAFE, RecapSubscriptions.EXHAUSTED),query,payload,user,amount,query)==1;
     }
 
     enum Settlement { APPLIED, REVIEW, IGNORED }
