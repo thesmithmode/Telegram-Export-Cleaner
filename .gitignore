@@ -66,10 +66,6 @@ QWEN.md
 # Gemini CLI
 .gemini/
 GEMINI.md
-# Claude Code
-.claude/*
-!.claude/settings.json
-!.claude/autoresearch/
 Index.md
 # Serena MCP
 .serena/
@@ -114,7 +110,7 @@ env/
 .env
 *.env
 .env.*
-!.env.example
+!/.env.example
 # Pyrogram session files
 export-worker/session/
 *.session
@@ -140,5 +136,50 @@ export-worker/session/
 # Local memory/tooling state
 .memory/
 
-# Daily memory logs are local tooling notes, not repo content
-.memory/daily/
+# Local development, agents, research and user data
+.codex/
+.claude/
+.agents/
+.agent/
+.agent-memory/
+agent-memory/
+.autoresearch/
+autoresearch/
+.qwen/
+.cursor/
+.cursorrules
+.windsurf/
+.opencode/
+.continue/
+.roo/
+.aws/
+.ssh/
+CLAUDE.md
+MEMORY.md
+AGENTS.local.md
+export-worker/research/
+design/uploads/
+design/Design-*.zip
+Контекст*/
+ChatExport*/
+Chat_Export*/
+ChatsExport*/
+result.json
+messages*.html
+*.log
+*.log.*
+*.session*
+*.db-*
+*.db.*
+*.sqlite*
+*.bundle
+*.tar
+*.tar.*
+*.zip
+*.gz
+*.p12
+*.pfx
+credentials.json
+secrets.json
+id_rsa
+id_ed25519

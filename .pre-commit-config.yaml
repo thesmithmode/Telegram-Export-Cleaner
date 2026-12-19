@@ -10,6 +10,15 @@
 #   не маскировал реальные изменения.
 
 repos:
+  - repo: local
+    hooks:
+      - id: public-files
+        name: Reject local files and Telegram exports
+        entry: python3 ops/check-public-files.py
+        language: system
+        pass_filenames: false
+        always_run: true
+
   - repo: https://github.com/gitleaks/gitleaks
     rev: v8.21.2
     hooks:
