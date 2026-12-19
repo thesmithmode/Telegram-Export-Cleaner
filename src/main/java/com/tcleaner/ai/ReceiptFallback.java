@@ -17,36 +17,20 @@ import java.util.UUID;
 
 /** A durable fallback for receipts when the main database cannot accept writes. */
 final class ReceiptFallback {
-    private final JdbcTemplate db;
-    private volatile Path database;
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(ReceiptFallback.class);
+    private final Path database;
 
     ReceiptFallback(JdbcTemplate db) {
-        this.db = db;
-    }
-
-    private Path database() {
-        Path result = database;
-        if (result == null) {
-            String file = db.query("PRAGMA database_list", rs -> {
-                while (rs.next()) {
-                    if ("main".equals(rs.getString("name"))) return rs.getString("file");
-                }
-                return null;
-            });
-            if (file == null || file.isBlank()) {
-                throw new DataAccessResourceFailureException("A file-backed database is required for delivery receipts");
-            }
-            result = Path.of(file).toAbsolutePath();
-            database = result;
-        }
-        return result;
+        // Resolve once while SQLite is available, before the first failed write.
+        String file = db.queryForObject("SELECT file FROM pragma_database_list WHERE name='main'", String.class);
+        database = file.isBlank() ? null : Path.of(file).toAbsolutePath();
     }
 
     private Path path(String id) {
         // Receipt ids are generated UUIDs, never paths.
         if (!validId(id)) throw new DataAccessResourceFailureException("Invalid delivery receipt id");
-        Path file = database();
-        return file.resolveSibling(file.getFileName() + ".receipt-" + id);
+        if (database == null) throw new DataAccessResourceFailureException("Delivery receipts require a database file");
+        return database.resolveSibling(database.getFileName() + ".receipt-" + id);
     }
 
     private boolean validId(String id) {
@@ -57,7 +41,7 @@ final class ReceiptFallback {
         }
     }
 
-    void save(AiVault.Receipt receipt) {
+    synchronized void save(AiVault.Receipt receipt) {
         Path target = path(receipt.id());
         Path temp = null;
         try {
@@ -81,10 +65,21 @@ final class ReceiptFallback {
     }
 
     List<AiVault.Receipt> all() {
-        Path file = database();
+        if (database == null) return List.of();
+        String prefix = database.getFileName() + ".receipt-";
         var result = new ArrayList<AiVault.Receipt>();
-        try (var files = Files.newDirectoryStream(file.getParent(), file.getFileName() + ".receipt-????????-????-????-????-????????????")) {
-            for (Path entry : files) result.add(read(entry));
+        try (var files = Files.newDirectoryStream(database.getParent())) {
+            for (Path entry : files) {
+                String name = entry.getFileName().toString();
+                if (!name.startsWith(prefix)) continue;
+                try {
+                    var receipt = get(name.substring(prefix.length()));
+                    if (receipt != null) result.add(receipt);
+                } catch (DataAccessResourceFailureException broken) {
+                    // Direct lookups still fail closed for this delivery.
+                    LOG.warn("Cannot recover delivery receipt {}", name, broken);
+                }
+            }
             return result;
         } catch (IOException ex) {
             throw new DataAccessResourceFailureException("Cannot read delivery receipts", ex);
@@ -92,7 +87,7 @@ final class ReceiptFallback {
     }
 
     AiVault.Receipt get(String id) {
-        if (!validId(id)) return null;
+        if (database == null || !validId(id)) return null;
         try {
             return read(path(id));
         } catch (NoSuchFileException ex) {
@@ -117,15 +112,12 @@ final class ReceiptFallback {
         }
     }
 
-    void clear(AiVault.Receipt receipt) {
+    synchronized void clear(AiVault.Receipt receipt) {
+        if (!receipt.equals(get(receipt.id()))) return;
         Path file = path(receipt.id());
         try {
-            AiVault.Receipt existing;
-            try { existing = read(file); } catch (NoSuchFileException ex) { return; }
-            if (existing.equals(receipt)) {
-                Files.delete(file);
-                syncDirectory(file.getParent());
-            }
+            Files.delete(file);
+            syncDirectory(file.getParent());
         } catch (IOException ex) {
             throw new DataAccessResourceFailureException("Cannot remove delivery receipt", ex);
         }

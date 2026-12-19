@@ -2126,6 +2126,10 @@ class BotAiFlowTest {
                 new BotI18n(new BotI18nConfig().botMessageSource()), users);
         assertThat(vault.hasReceipt(OWNER, id)).isTrue();
         assertThat(vault.unsentAnswer(OWNER, id)).isEmpty();
+        callback(OWNER, "ai:export:" + export);
+        callback(OWNER, "ai:redeliver:" + id);
+        awaitAnalysisWorkers();
+        assertThat(vault.hasReceipt(OWNER, id)).isTrue();
         jdbc.execute("DROP TRIGGER reject_ack");
         flow.retryReceipts();
         assertThat(vault.receipts()).isEmpty();
@@ -4055,6 +4059,7 @@ class BotAiFlowTest {
         flow.shutdown();
         flow = new BotAiFlow(disabled, mock(AiProviders.class), messenger,
                 new BotI18n(new BotI18nConfig().botMessageSource()), mock(BotUserUpserter.class));
+        flow.retryReceipts();
         callback(OWNER, "ai:add");
         verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith("AI analysis is not enabled"),
                 isNull());
