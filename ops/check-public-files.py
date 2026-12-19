@@ -1,7 +1,8 @@
-"""Check the index so unstaged edits cannot hide a local file from the hook."""
+"""Inspect Git objects, never the unstaged contents of the working directory."""
+import argparse
 import fnmatch
 import os
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
@@ -18,65 +19,174 @@ LOCAL_FILES = (
     "*.log", "*.log.*", "*.session*", "*.db", "*.db-*", "*.db.*", "*.sqlite*", "*.pem",
     "*.key", "*.p12", "*.pfx", "*.bundle", "*.zip", "*.tar", "*.tar.*", "*.gz",
     "credentials.json", "secrets.json", "id_rsa", "id_ed25519", "result.json",
+    ".npmrc", ".netrc", ".git-credentials", ".pypirc", ".claude.json", ".claude.json.*",
+    ".coverage", ".coverage.*", "agents.md", "memory_summary.md", "*.jsonl", "*.receipt-*", "*.7z", "*.rar",
     "messages*.html", "tcleaner_output.txt",
 )
 
 
 def local_path(path):
     name = path.casefold()
-    if name == ".env.example":
+    if path in (".env.example", "AGENTS.md"):
         return False
     parts = PurePosixPath(name).parts
     return (any(part in LOCAL_DIRS or part.startswith(
                 ("контекст", "development_context", "chatexport", "chat_export", "chatsexport"))
                 for part in parts)
-            or name.startswith(("docs/superpowers/", "export-worker/research/",
+            or name.startswith(("cache/", "dashboard/", "docs/superpowers/", "export-worker/research/",
                                 "export-worker/session/", "design/uploads/"))
             or any(fnmatch.fnmatchcase(parts[-1], rule) for rule in LOCAL_FILES))
 
 
+CREDENTIAL = re.compile(
+    rb"(?<![0-9])[0-9]{7,12}:[a-zA-Z0-9_-]{35}"
+    rb"|(?:telegram_)?api_hash[\"']?\s*[:=]\s*[\"']?[0-9a-f]{32}"
+    rb"|(?:telegram_)?session_string[\"']?\s*[:=]\s*[\"']?[a-z0-9_=-]{100,}",
+    re.I,
+)
+
+
 def private_data(data):
     data = data.removeprefix(b"\xef\xbb\xbf").lstrip()
-    return (data.startswith((b"SQLite format 3\0", b"PK\x03\x04"))
-            or (data.startswith(b"{") and re.search(rb'"messages"\s*:\s*\[', data)
-                and re.search(rb'"(?:from_id|actor_id|date_unixtime)"\s*:', data))
-            or (data.startswith(b"<") and b'class="page_wrap"' in data and b'class="message ' in data))
+    if data.startswith((b"SQLite format 3\0", b"PK\x03\x04", b"# v2 git bundle", b"# v3 git bundle")):
+        return True
+    if CREDENTIAL.search(data):
+        return True
+    if data.startswith((b"{", b"[")):
+        return ((re.search(rb'"messages"\s*:\s*\[', data)
+                 and re.search(rb'"(?:from_id|actor_id|date_unixtime)"\s*:', data))
+                or (re.search(rb'"type"\s*:\s*"(?:session_meta|response_item|event_msg)"', data)
+                    and b'"payload"' in data)
+                or (b'"message"' in data and re.search(rb'"role"\s*:\s*"(?:user|assistant)"', data)
+                    and b'"content"' in data))
+    return data.startswith(b"<") and b'class="page_wrap"' in data and b'class="message ' in data
 
 
-def check():
-    entries = subprocess.check_output(["git", "ls-files", "-s", "-z"]).split(b"\0")
-    suspects = 0
-    with subprocess.Popen(["git", "cat-file", "--batch"], stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE) as blobs:
-        for entry in filter(None, entries):
+def git(*args):
+    return subprocess.check_output(["git", "--no-replace-objects", *args])
+
+
+def unsafe_example(data):
+    # These fields must stay empty or use the documented example values.
+    for line in data.splitlines():
+        match = re.match(rb"\s*(?:export\s+)?(TELEGRAM_(?:API_ID|API_HASH|PHONE_NUMBER|BOT_TOKEN|SESSION_STRING)"
+                         rb"|AI_(?:PREVIOUS_)?MASTER_KEY|JAVA_API_KEY|REDIS_PASSWORD|DASHBOARD_ADMIN_TG_ID)\s*=(.*)", line)
+        if match and match[2].strip() not in {
+                b"", b"YOUR_API_ID_HERE", b"YOUR_API_HASH_HERE", b"+0000000000", b"your-bot-token-here", b"0"}:
+            return True
+    return False
+
+
+def index_entries():
+    for entry in git("ls-files", "-s", "-z").split(b"\0"):
+        if entry:
             fields, raw = entry.split(b"\t", 1)
-            path = os.fsdecode(raw)
-            if local_path(path):
-                suspects += 1
+            yield raw, fields.split()[1]
+
+
+def outgoing_entries(revisions):
+    # Compare merges to every parent. A rename to a private path must count as
+    # an addition even when its blob already exists in the public history.
+    records = iter(git("log", "--format=", "--raw", "--root", "--no-abbrev", "-m",
+                       "--no-renames", "-z", *revisions, "--").split(b"\0"))
+    for entry in records:
+        if entry:
+            _, _, _, oid, status = entry.split()
+            path = next(records)
+            if status != b"D":
+                yield path, oid
+
+
+def check(entries, blocked_blobs):
+    seen = set()
+    with subprocess.Popen(["git", "--no-replace-objects", "cat-file", "--batch"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as blobs:
+        for raw, oid in entries:
+            if oid in blocked_blobs or local_path(os.fsdecode(raw)):
+                sys.exit("Blocked a local path or previously removed file. Review the changes privately.")
+            if oid in seen and raw != b".env.example":
                 continue
-            if fields.startswith(b"160000 "):
-                continue
-            blobs.stdin.write(fields.split()[1] + b"\n")
+            seen.add(oid)
+            blobs.stdin.write(oid + b"\n")
             blobs.stdin.flush()
             _, kind, size = blobs.stdout.readline().split()
-            if kind != b"blob":
-                raise ValueError("Expected a Git blob")
-            # Telegram Desktop identifies the format in the first few records.
-            block = blobs.stdout.read(min(int(size), 65536))
-            if private_data(block):
-                suspects += 1
-            remaining = int(size) - len(block) + 1
-            while remaining:
-                chunk = blobs.stdout.read(min(remaining, 65536))
-                if not chunk:
-                    raise EOFError("Incomplete Git blob")
-                remaining -= len(chunk)
+            # Bound memory and fail closed for opaque/oversized inputs.
+            if kind != b"blob" or int(size) > 8 * 1024 * 1024:
+                sys.exit("Blocked a non-file or a file larger than 8 MiB.")
+            data = blobs.stdout.read(int(size))
+            if len(data) != int(size) or blobs.stdout.read(1) != b"\n":
+                raise EOFError("Incomplete Git blob")
+            if private_data(data) or (raw == b".env.example" and unsafe_example(data)):
+                sys.exit("Blocked sensitive file content. Review the changes privately.")
         blobs.stdin.close()
         if blobs.wait():
-            raise RuntimeError("Cannot read staged files")
-    if suspects:
-        sys.exit(f"Blocked {suspects} local or sensitive file(s). Review the index privately.")
+            raise RuntimeError("Cannot read Git objects")
+
+
+def commit(oid):
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid):
+        sys.exit("Expected a full Git object ID.")
+    return git("rev-parse", "--verify", oid + "^{commit}").strip().decode()
+
+
+def check_range(revisions, blocked_blobs):
+    for message in git("log", "-z", "--format=%B", *revisions, "--").split(b"\0"):
+        if private_data(message):
+            sys.exit("Blocked sensitive commit metadata.")
+    check(outgoing_entries(revisions), blocked_blobs)
+
+
+def pre_push(remote, blocked_history, blocked_blobs):
+    os.environ["GIT_NO_REPLACE_OBJECTS"] = "1"
+    updates = []
+    for line in sys.stdin:
+        _, tip, _, base = line.split()
+        if not tip.strip("0"):  # deletion
+            continue
+        head = commit(tip)
+        while head != tip:
+            tag = git("cat-file", "tag", tip)
+            if private_data(tag):
+                sys.exit("Blocked sensitive tag metadata.")
+            tip = tag.splitlines()[0].split()[1].decode()
+        revisions = [head]
+        if base.strip("0"):
+            revisions.append("^" + commit(base))
+        elif remote == "origin":
+            # New branch or tag. Only trust existing public branch baselines.
+            revisions.extend("^" + sha for sha in git(
+                "for-each-ref", "--format=%(objectname)", "refs/remotes/origin/dev",
+                "refs/remotes/origin/main").decode().split())
+        updates.append(revisions)
+    if not updates:
+        return
+    if blocked_history:
+        old = set(blocked_history.read_bytes().splitlines())
+        if not old or old.intersection(git("rev-list", *(u[0] for u in updates)).splitlines()):
+            sys.exit("Blocked obsolete history. Start from the cleaned remote branch.")
+    for revisions in updates:
+        check_range(revisions, blocked_blobs)
+        subprocess.run(["gitleaks", "git", "--redact=100", "--no-banner",
+                        "--log-opts=-m " + " ".join(revisions)], check=True)
 
 
 if __name__ == "__main__":
-    check()
+    parser = argparse.ArgumentParser()
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--range", nargs=2, metavar=("BASE", "TIP"))
+    mode.add_argument("--pre-push", metavar="REMOTE")
+    parser.add_argument("--blocked-history", type=Path)
+    parser.add_argument("--blocked-blobs", type=Path)
+    args = parser.parse_args()
+    blocked = set()
+    if args.blocked_blobs:
+        blocked.update(args.blocked_blobs.read_bytes().splitlines())
+        if not blocked:
+            sys.exit("Empty list of blocked files.")
+    if args.pre_push:
+        pre_push(args.pre_push, args.blocked_history, blocked)
+    elif args.range:
+        base, tip = args.range
+        check_range([commit(tip), "^" + commit(base)], blocked)
+    else:
+        check(index_entries(), blocked)

@@ -84,7 +84,8 @@ __pycache__/
 *.so
 .Python
 # Coverage.py data files from local and parallel test runs
-.coverage*
+.coverage
+.coverage.*
 build/
 develop-eggs/
 dist/
@@ -183,3 +184,16 @@ credentials.json
 secrets.json
 id_rsa
 id_ed25519
+.npmrc
+.netrc
+.git-credentials
+.pypirc
+.claude.json
+.claude.json.*
+memory_summary.md
+*.jsonl
+*.receipt-*
+*.7z
+*.rar
+**/AGENTS.md
+!/AGENTS.md

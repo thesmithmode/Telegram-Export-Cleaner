@@ -66,3 +66,14 @@ cache
 dashboard
 design
 benchmarks
+**/.npmrc
+**/.netrc
+**/.git-credentials
+**/.pypirc
+**/.claude.json
+**/.claude.json.*
+**/memory_summary.md
+**/*.jsonl
+**/*.receipt-*
+**/*.7z
+**/*.rar

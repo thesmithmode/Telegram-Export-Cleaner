@@ -79,3 +79,14 @@ logs/*
 **/ChatsExport*
 research
 session
+**/.npmrc
+**/.netrc
+**/.git-credentials
+**/.pypirc
+**/.claude.json
+**/.claude.json.*
+**/memory_summary.md
+**/*.jsonl
+**/*.receipt-*
+**/*.7z
+**/*.rar
