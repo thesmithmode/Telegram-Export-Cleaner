@@ -193,6 +193,13 @@ class RecurringTelegramTest {
     }
 
     @Test
+    void changedQuotaInvalidatesUnpaidInvoice() {
+        String payload = subscriptions.checkout(42, subscriptions.plan("start"));
+        db.update("INSERT INTO recap_overrides VALUES(42,'start',0)");
+        assertThat(passes.approveSubscription(42,payload,"stale","XTR",100)).isFalse();
+    }
+
+    @Test
     void stalePricesAndOverlappingOrUnrelatedCheckoutsAreRejected() {
         var start = subscriptions.plan("start");
         String payload = subscriptions.checkout(42, start);
@@ -201,6 +208,17 @@ class RecurringTelegramTest {
         assertThat(passes.approveSubscription(42, payload, "wrong", "XTR", 99)).isFalse();
         db.update("UPDATE recap_plans SET price=120,revision=revision+1 WHERE id='start'");
         assertThat(passes.approveSubscription(42, payload, "stale", "XTR", 100)).isFalse();
+    }
+
+    @Test
+    void samePriceIsNotAnUpgrade() throws Exception {
+        activate();
+        db.update("UPDATE recap_plans SET price=100 WHERE id='plus'");
+        assertThat(bot.subscription(42, "ai:plans")).isTrue();
+        var markup = ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
+        verify(messenger, atLeastOnce()).trySendWithKeyboardOutcome(eq(42L), anyString(), markup.capture());
+        assertThat(markup.getValue().getKeyboard().stream().flatMap(java.util.Collection::stream)
+                .map(InlineKeyboardButton::getCallbackData)).doesNotContain("ai:plan:upgrade:plus");
     }
 
     private int activate() {

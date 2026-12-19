@@ -66,13 +66,13 @@ class BotStars {
     // Fixed size even for long Telegram charge IDs (62 bytes for a downgrade).
     private static String planAction(String prefix, RecapSubscriptions.State state, RecapSubscriptions.Plan target) {
         String selection = prefix + state.charge() + ":" + state.expires() + ":" + state.updated()
-                + ":" + state.plan() + ":" + target.id() + ":" + target.revision();
+                + ":" + state.plan() + ":" + target.id() + ":" + target.revision() + ":" + target.offeredQuota();
         return prefix + java.util.UUID.nameUUIDFromBytes(selection.getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 
-    private RecapSubscriptions.Plan confirmedPlan(String data, String prefix, RecapSubscriptions.State state) {
+    private RecapSubscriptions.Plan confirmedPlan(long owner, String data, String prefix, RecapSubscriptions.State state) {
         if (state == null) return null;
-        return subscriptions.plans().stream().filter(plan -> planAction(prefix, state, plan).equals(data))
+        return subscriptions.plans(owner).stream().filter(plan -> planAction(prefix, state, plan).equals(data))
                 .findFirst().orElse(null);
     }
 
@@ -158,7 +158,7 @@ class BotStars {
                 visit(owner, screenId, data);
                 var rows = new java.util.ArrayList<InlineKeyboardRow>();
                 var state = subscriptions.state(owner);
-                if (passes.recurringSalesOpen()) for (var plan : subscriptions.plans()) {
+                if (passes.recurringSalesOpen()) for (var plan : subscriptions.plans(owner)) {
                     String action;
                     String suffix;
                     if (state == null) {
@@ -170,12 +170,14 @@ class BotStars {
                     } else if (plan.price() < state.paidPrice()) {
                         action = "ai:plan:downgrade:" + plan.id();
                         suffix = " · " + text(owner,"sub_downgrade_action");
+                    } else if (plan.price() == state.paidPrice()) {
+                        continue;
                     } else {
                         action = "ai:plan:upgrade:" + plan.id();
                         suffix = " · " + text(owner,"sub_upgrade_action");
                     }
                     rows.add(new InlineKeyboardRow(InlineKeyboardButton.builder()
-                        .text(text(owner, "sub_plan_row", plan.id(), plan.price(), plan.quota(), suffix))
+                        .text(text(owner, "sub_plan_row", plan.id(), plan.price(), plan.offeredQuota(), suffix))
                         .callbackData(action).build()));
                 }
                 if (state != null) rows.add(new InlineKeyboardRow(InlineKeyboardButton.builder()
@@ -230,7 +232,7 @@ class BotStars {
             }
             if (data.startsWith(DOWNGRADE)) {
                 var state = subscriptions.state(owner);
-                var target = confirmedPlan(data, DOWNGRADE, state);
+                var target = confirmedPlan(owner, data, DOWNGRADE, state);
                 if (target == null || !subscriptions.scheduleDowngrade(owner, state, target.id(), target.revision())) {
                     notice(owner, screenId, text(owner, "unavailable"));
                     return true;
@@ -245,7 +247,7 @@ class BotStars {
             }
             if (data.startsWith("ai:plan:downgrade:")) {
                 String targetId=data.substring("ai:plan:downgrade:".length());
-                var target=subscriptions.plan(targetId); var state=subscriptions.state(owner);
+                var target=subscriptions.plan(owner, targetId); var state=subscriptions.state(owner);
                 if(target==null||state==null) { notice(owner, screenId, text(owner,"unavailable")); return true; }
                 var keyboard=InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
                         InlineKeyboardButton.builder().text(text(owner,"sub_confirm_downgrade",target.id()))
@@ -256,13 +258,13 @@ class BotStars {
             }
             if (data.startsWith(UPGRADE)) {
                 var state = subscriptions.state(owner);
-                var target = confirmedPlan(data, UPGRADE, state);
+                var target = confirmedPlan(owner, data, UPGRADE, state);
                 if (target == null) {
                     notice(owner, screenId, text(owner,"unavailable"));
                     return true;
                 }
                 String payload=subscriptions.upgrade(owner, target, state);
-                var estimate=new RecapSubscriptions.Estimate(target.price(),target.quota());
+                var estimate=new RecapSubscriptions.Estimate(target.price(),target.offeredQuota());
                 String link=client.execute(CreateInvoiceLink.builder().title(text(owner,"sub_invoice_title"))
                         .description(text(owner,"sub_upgrade_invoice",target.id(),estimate.amount(),estimate.points()))
                         .payload(payload).providerToken("").currency("XTR")
@@ -275,10 +277,10 @@ class BotStars {
             }
             if (data.startsWith("ai:plan:upgrade:")) {
                 String targetId=data.substring("ai:plan:upgrade:".length());
-                var target=subscriptions.plan(targetId);
+                var target=subscriptions.plan(owner, targetId);
                 if(target==null) { notice(owner, screenId, text(owner,"unavailable")); return true; }
                 var state = subscriptions.state(owner);
-                var estimate = subscriptions.previewUpgrade(state, target);
+                var estimate = subscriptions.previewUpgrade(owner, state, target);
                 var keyboard=InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
                         InlineKeyboardButton.builder().text(text(owner,"sub_confirm_upgrade",estimate.amount()))
                                 .callbackData(planAction(UPGRADE, state, target)).build()))
@@ -288,11 +290,11 @@ class BotStars {
                 return true;
             }
             if (data.startsWith("ai:plan:")) {
-                var plan=subscriptions.plan(data.substring("ai:plan:".length()));
+                var plan=subscriptions.plan(owner, data.substring("ai:plan:".length()));
                 if (plan==null) { notice(owner, screenId, text(owner,"unavailable")); return true; }
                 String payload=subscriptions.checkout(owner,plan);
                 String link=client.execute(CreateInvoiceLink.builder().title(text(owner,"sub_invoice_title"))
-                        .description(text(owner,"sub_invoice",plan.id(),plan.quota())).payload(payload)
+                        .description(text(owner,"sub_invoice",plan.id(),plan.offeredQuota())).payload(payload)
                         .providerToken("").currency("XTR").price(new org.telegram.telegrambots.meta.api.objects.payments.LabeledPrice(
                                 plan.id(),plan.price())).subscriptionPeriod(2592000).build());
                 var keyboard=InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
