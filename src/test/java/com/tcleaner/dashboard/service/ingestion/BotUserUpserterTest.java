@@ -86,6 +86,17 @@ class BotUserUpserterTest {
     }
 
     @Test
+    void onlyCurrentProfileCanReleaseUsername() {
+        Instant latest = Instant.parse("2026-04-15T10:00:00Z");
+        upserter.upsertProfile(42L, "alice", "Alice", latest);
+        BotUser stale = upserter.upsertProfile(42L, null, "Old", latest.minusSeconds(1));
+        assertThat(stale.getUsername()).isEqualTo("alice");
+        BotUser current = upserter.upsertProfile(42L, "  ", "Alice", latest.plusSeconds(1));
+        assertThat(current.getUsername()).isNull();
+        assertThat(current.getDisplayName()).isEqualTo("Alice");
+    }
+
+    @Test
     void delayedEventCanFillUnknownDetails() {
         Instant latest = Instant.parse("2026-04-15T10:00:00Z");
         upserter.upsert(42L, null, null, latest);

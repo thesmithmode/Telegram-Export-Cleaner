@@ -29,6 +29,16 @@ class AiAnalysisTest {
     }
 
     @Test
+    void briefFallsBackToWholeWordsWithoutTreatingDecimalPointAsSentenceEnd() {
+        String prompt = AiAnalysis.briefInstruction("Russian");
+        String prefix = "Версия 3.14 готова";
+        String text = prefix + " " + "я".repeat(640);
+        assertThat(AiAnalysis.presentAnswer(prompt, text)).isEqualTo(prefix + "…");
+        assertThat(AiAnalysis.presentAnswer(null, text)).isEqualTo(text);
+        assertThat(AiAnalysis.presentAnswer(prompt, " \n\n")).isEqualTo(" \n\n");
+    }
+
+    @Test
     void briefPresentationPreservesCodeQuotesUrlsAndUnpairedDelimiters() {
         String prompt = AiAnalysis.briefInstruction("Russian");
         String literal = "C# #123 https://example.test/a_b?x=5&y=6\n"
