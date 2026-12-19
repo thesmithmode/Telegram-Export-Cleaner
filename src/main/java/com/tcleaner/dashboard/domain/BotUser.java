@@ -40,6 +40,9 @@ public class BotUser {
     @Column(name = "display_name")
     private String displayName;
 
+    @Column(name = "profile_seen_at")
+    private Instant profileSeenAt;
+
     @Column(name = "first_seen", nullable = false)
     private Instant firstSeen;
 

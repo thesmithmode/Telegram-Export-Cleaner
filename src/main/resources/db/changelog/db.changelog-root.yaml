@@ -35,6 +35,9 @@ databaseChangeLog:
   - include:
       file: export-premium.sql
       relativeToChangelogFile: true
+  - include:
+      file: bot-user-profile.sql
+      relativeToChangelogFile: true
   - changeSet:
       id: independent-recap-sales
       author: app
