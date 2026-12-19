@@ -280,11 +280,11 @@ class RecapPasses {
                         WHERE payload=? AND first_charge IS NULL
                         """, charge,payload) != 1) return false;
             }
-            // The reservation may expire before Telegram delivers the first receipt.
-            // Only the first settled initial purchase may own the recurring contract.
-            if (firstRecurring && contract.previous() == null && db.update("""
+            // Either a delayed first receipt or an old renewal can arrive after a fresh purchase.
+            // Preserve explicit cutoffs for historical periods of an upgraded subscription.
+            if ((!firstRecurring || contract.previous() == null) && db.update("""
                     UPDATE recap_checkouts SET stop_after=0,cancel_retry_at=unixepoch()
-                    WHERE payload=? AND EXISTS(
+                    WHERE payload=? AND stop_after IS NULL AND EXISTS(
                         SELECT 1 FROM recap_recurring r WHERE r.owner=recap_checkouts.owner
                           AND r.expires>unixepoch() AND r.charge<>recap_checkouts.first_charge)
                     """, payload) == 1) return false;
@@ -539,8 +539,11 @@ class RecapPasses {
     String generateFree(long user, String instruction, String export, Runnable check) {
         check.run();
         if (!enabled() || router == null || !router.hasFree()
-                || export.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > Math.min(64, kb) * 1024
-                || db.update("""
+                || export.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > Math.min(64, kb) * 1024) {
+            throw new Exhausted();
+        }
+        RecapRouter.checkSize(instruction, export);
+        if (db.update("""
                 INSERT INTO recap_free_day(owner,day,used)
                 SELECT ?,unixepoch()/86400,1 WHERE NOT EXISTS (
                     SELECT 1 FROM recap_orders WHERE owner=? AND refunded=0 AND expires>unixepoch())

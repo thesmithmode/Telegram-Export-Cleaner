@@ -42,7 +42,10 @@ class RecapRedeployTest {
     @Test
     void redeployPreservesOwnerEditsUsageAndQueuedWork(@TempDir Path temp) throws Exception {
         String url = "jdbc:sqlite:" + temp.resolve("dashboard.db");
-        migrate(url);
+        var prior = previousChangelogs(temp);
+        var quota = prior.resolve("recap-quota.sql");
+        Files.writeString(quota, Files.readString(quota).split("--changeset app:recap-job-schedule")[0]);
+        migrate(url, prior);
         var db = new JdbcTemplate(new DriverManagerDataSource(url));
         db.update("UPDATE recap_plans SET price=120,revision=revision+1 WHERE id='start'");
         db.update("INSERT INTO recap_overrides VALUES(42,'start',101)");
@@ -53,11 +56,15 @@ class RecapRedeployTest {
                 VALUES(42,'daily','job','file',1,0,1,'free',1024,0,0)
                 """);
         migrate(url);
+        migrate(url);
         var restored = new JdbcTemplate(new DriverManagerDataSource(url));
         assertThat(restored.queryForObject("SELECT price FROM recap_plans WHERE id='start'", Integer.class)).isEqualTo(120);
         assertThat(restored.queryForObject("SELECT quota FROM recap_overrides WHERE owner=42", Integer.class)).isEqualTo(101);
         assertThat(restored.queryForObject("SELECT remaining FROM recap_free WHERE owner=42", Integer.class)).isEqualTo(7);
         assertThat(restored.queryForObject("SELECT delta FROM recap_usage WHERE owner=42", Integer.class)).isEqualTo(-1);
+        assertThat(restored.queryForObject("""
+                SELECT count(*) FROM recap_jobs WHERE owner=42 AND schedule_revision IS NULL AND schedule_run IS NULL
+                """, Integer.class)).isOne();
         assertThat(restored.queryForObject("SELECT stage FROM recap_jobs WHERE owner=42", String.class)).isEqualTo("queued");
     }
 
@@ -72,13 +79,7 @@ class RecapRedeployTest {
         var source = new DriverManagerDataSource(url);
         var db = new JdbcTemplate(source);
         // Apply the pre-subscription schema with its original Liquibase file names and checksums.
-        var original = Path.of("src/main/resources/db/changelog");
-        var prior = Files.createDirectory(temp.resolve("previous"));
-        try (var files = Files.list(original)) {
-            for (var file : files.filter(Files::isRegularFile).toList()) {
-                Files.copy(file, prior.resolve(file.getFileName()));
-            }
-        }
+        var prior = previousChangelogs(temp);
         var root = prior.resolve("db.changelog-root.yaml");
         Files.writeString(root, Files.readString(root).split("  - include:\n      file: recap-quota.sql")[0]);
         var ai = prior.resolve("ai-analysis.sql");
@@ -121,6 +122,11 @@ class RecapRedeployTest {
                     INSERT INTO recap_refund_approvals(charge,owner,price,payload,kind,actor)
                     VALUES('paid',43,100,'new','subscription','admin')
                     """);
+            st.executeUpdate("""
+                    INSERT INTO recap_jobs(owner,order_id,id,export_id,question,bonus,ceiling,plan_id,bytes,period,screen,
+                                           schedule_revision,schedule_run)
+                    VALUES(43,'new','job','file',0,0,1,'start',1024,0,0,'rev',123)
+                    """);
             st.executeUpdate("INSERT INTO export_premium(owner,granted_at,actor) VALUES(43,123,'admin')");
             assertThat(Files.size(temp.resolve("dashboard.db-wal"))).isPositive();
             assertThat(backups.snapshot()).isTrue();
@@ -153,6 +159,9 @@ class RecapRedeployTest {
         }
         migrate(restoredUrl);
         var restored = new JdbcTemplate(new DriverManagerDataSource(restoredUrl));
+        assertThat(restored.queryForObject("""
+                SELECT count(*) FROM recap_jobs WHERE id='job' AND schedule_revision='rev' AND schedule_run=123
+                """, Integer.class)).isOne();
         assertThat(restored.queryForObject("SELECT remaining FROM recap_orders WHERE charge='legacy'", Integer.class)).isEqualTo(7);
         assertThat(restored.queryForObject("SELECT remaining FROM recap_orders JOIN recap_recurring USING(charge) WHERE charge='paid'", Integer.class)).isEqualTo(86);
         assertThat(restored.queryForObject("SELECT model_id FROM ai_recap_profiles WHERE effort IS NULL", String.class)).isEqualTo("gpt-4.1");
@@ -193,6 +202,17 @@ class RecapRedeployTest {
             Files.createFile(temp.resolve("release"));
             assertThat(full.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
         }
+    }
+
+    private Path previousChangelogs(Path temp) throws Exception {
+        var original = Path.of("src/main/resources/db/changelog");
+        var prior = Files.createDirectory(temp.resolve("previous"));
+        try (var files = Files.list(original)) {
+            for (var file : files.filter(Files::isRegularFile).toList()) {
+                Files.copy(file, prior.resolve(file.getFileName()));
+            }
+        }
+        return prior;
     }
 
     private void migrate(String url) throws Exception {

@@ -496,6 +496,28 @@ class RecurringTelegramTest {
     }
 
     @Test
+    void renewalAfterExpiryAndNewPurchaseCannotCreateTwoLiveContracts() {
+        activate();
+        String old = db.queryForObject("SELECT payload FROM recap_checkouts WHERE first_charge='initial'", String.class);
+        db.update("UPDATE recap_orders SET expires=unixepoch()-1");
+        db.update("UPDATE recap_recurring SET expires=unixepoch()-1");
+        var fresh = subscriptions.checkout(42, subscriptions.plan("plus"));
+        assertThat(passes.approveSubscription(42, fresh, "new", "XTR", 300)).isTrue();
+        int end = db.queryForObject("SELECT unixepoch()+2592000", Integer.class);
+        assertThat(passes.settle(42, fresh, "XTR", 300, "current", end, true, true))
+                .isEqualTo(RecapPasses.Settlement.APPLIED);
+        assertThat(passes.settle(42, old, "XTR", 100, "delayed", end - 1, true, false))
+                .isEqualTo(RecapPasses.Settlement.REVIEW);
+        assertThat(passes.settle(42, old, "XTR", 100, "delayed", end - 1, true, false))
+                .isEqualTo(RecapPasses.Settlement.IGNORED);
+        assertThat(subscriptions.state(42).charge()).isEqualTo("current");
+        assertThat(subscriptions.balance(42).remaining()).isEqualTo(320);
+        assertThat(subscriptions.claimRenewalCancellations())
+                .containsExactly(new RecapSubscriptions.RenewalCancellation(42, "initial"));
+        approveRefund("delayed");
+    }
+
+    @Test
     void delayedInitialPurchaseCannotLeaveTwoRenewingContracts() throws Exception {
         var start = subscriptions.plan("start");
         String late = subscriptions.checkout(42, start);

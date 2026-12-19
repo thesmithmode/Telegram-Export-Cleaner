@@ -135,6 +135,7 @@ public final class RecapRouter {
         if (!hasFree()) {
             throw new AiProviders.Failure(AiProviders.Error.MODEL);
         }
+        checkSize(instruction, export);
         return generate(instruction, export, checkActive, routes.size() - 1);
     }
 

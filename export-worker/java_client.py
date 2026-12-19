@@ -207,11 +207,11 @@ class JavaBotClient:
     async def send_response(self, payload: SendResponsePayload) -> bool:
         if payload.status == "failed":
             if payload.error and payload.user_chat_id and self.bot_token:
-                await self.notify_user_failure(
+                return await self.notify_user_failure(
                     payload.user_chat_id, payload.task_id, payload.error, payload.error_code,
                     **({"language": payload.language} if payload.language else {}),
                 )
-            return True
+            return not payload.user_chat_id
 
         if payload.user_chat_id and not self.bot_token:
             logger.error("Missing Telegram delivery token for %s", payload.task_id)

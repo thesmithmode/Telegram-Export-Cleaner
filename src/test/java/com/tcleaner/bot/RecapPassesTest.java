@@ -339,6 +339,10 @@ class RecapPassesTest {
         assertThatThrownBy(() -> passes.generateFree(42, "Q", "T", () -> {}))
                 .isInstanceOf(RecapPasses.Exhausted.class);
         var mixed = configure(config);
+        var large = configure(config.replace("\"kb\":1", "\"kb\":64"));
+        assertThatThrownBy(() -> large.generateFree(42, "Q", "\001".repeat(30_000), () -> {}))
+                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                        failure -> assertThat(failure.error()).isEqualTo(AiProviders.Error.CONTEXT));
         var daily = mixed.access(42).orElseThrow();
         assertThat(daily.id()).isEqualTo(RecapPasses.FREE);
         assertThat(daily.remaining()).isEqualTo(3);

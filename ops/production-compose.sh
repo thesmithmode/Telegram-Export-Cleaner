@@ -128,9 +128,11 @@ deployment_check_data_mounts() {
       return 1
     fi
     export REQUIRE_DASHBOARD_DB=1
-  elif [[ -L "${DEPLOY_ROOT:-.}/.production-current" || -d "$base/dashboard/checkpoints" || -d "$base/dashboard/finance" ]] ||
+  elif [[ -f "$base/dashboard/dashboard.db" || -L "${DEPLOY_ROOT:-.}/.production-current" || -d "$base/dashboard/checkpoints" || -d "$base/dashboard/finance" ]] ||
        compgen -G "$base/backups/dashboard-*.db.gz" >/dev/null; then
     export REQUIRE_DASHBOARD_DB=1
+  else
+    export REQUIRE_DASHBOARD_DB="${REQUIRE_DASHBOARD_DB:-0}"
   fi
   while read -r name directory destination; do
     if ! grep -Fxq "$name" <<< "$containers"; then

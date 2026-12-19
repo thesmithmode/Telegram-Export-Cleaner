@@ -1293,7 +1293,7 @@ class ExportWorker:
             return
         # Preferred path: send_response умеет нотифицировать юзера и cleanup.
         # Fallback к notify_user_failure если send_response сам упал (OOM/сеть/баг).
-        notified_via_send_response = False
+        notification_attempted = False
         if self.java_client:
             try:
                 await self.java_client.send_response(
@@ -1307,7 +1307,8 @@ class ExportWorker:
                         user_chat_id=job.user_chat_id,
                     )
                 )
-                notified_via_send_response = True
+                # A False result can mean a lost Telegram acknowledgement. Do not send twice.
+                notification_attempted = True
             except Exception as notify_err:
                 logger.error(
                     f"send_response failed during error handling for "
@@ -1316,7 +1317,7 @@ class ExportWorker:
                     exc_info=True,
                 )
 
-        if not notified_via_send_response and self.java_client and job.user_chat_id:
+        if not notification_attempted and self.java_client and job.user_chat_id:
             try:
                 await self.java_client.notify_user_failure(
                     job.user_chat_id, job.task_id, error_text,

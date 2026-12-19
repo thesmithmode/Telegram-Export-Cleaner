@@ -254,7 +254,13 @@ echo ok
                             esac
                             if [[ $MODE == "$name" ]]; then echo "/other/$name"; else echo "$BASE/$name"; fi
                         }
+                        unset REQUIRE_DASHBOARD_DB
                         deployment_check_data_mounts "$BASE"
+                        if [[ $MODE == first ]]; then
+                            [[ $REQUIRE_DASHBOARD_DB == 0 ]]
+                        else
+                            [[ $REQUIRE_DASHBOARD_DB == 1 ]]
+                        fi
                     """
                     result = subprocess.run(["bash", "-ec", script], capture_output=True, text=True,
                                             env={**os.environ, "LIBRARY": str(LIBRARY),

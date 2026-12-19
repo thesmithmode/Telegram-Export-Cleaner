@@ -46,14 +46,17 @@ class BackupCacheTest(unittest.TestCase):
         executable.chmod(0o700)
 
     def backup(self, keep="1", required=False, script=SCRIPT):
+        env = os.environ.copy()
+        env.pop("REQUIRE_DASHBOARD_DB", None)
+        if required is not None:
+            env["REQUIRE_DASHBOARD_DB"] = "1" if required else "0"
         return subprocess.run(
             ["bash", str(script)], cwd=self.root, timeout=20, text=True, capture_output=True,
-            env=os.environ | {
+            env=env | {
                 "PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
                 "TELEGRAM_CLEANER_BASE": str(self.base),
                 "BACKUP_LOCKFILE": str(self.root / "lock"),
                 "BACKUP_KEEP": keep,
-                "REQUIRE_DASHBOARD_DB": "1" if required else "0",
                 "PREVIOUS": str(self.previous),
             },
         )
@@ -62,11 +65,25 @@ class BackupCacheTest(unittest.TestCase):
         self.assertEqual(list(self.backups.iterdir()), [self.previous])
         self.assertEqual(gzip.decompress(self.previous.read_bytes()), b"previous snapshot")
 
+    def test_standalone_backup_requires_a_ledger_by_default(self):
+        dashboard = self.base / "dashboard/dashboard.db"
+        dashboard.parent.mkdir()
+        previous = self.backups / "dashboard-old.db.gz"
+        previous.write_bytes(b"last known good")
+        for missing in (True, False):
+            if not missing:
+                self.seed(dashboard, "unrelated")
+            result = self.backup(required=None)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertNotIn("backup cycle complete", result.stdout)
+            self.assertEqual(list(self.backups.glob("dashboard-*.db.gz")), [previous])
+            self.assertEqual(previous.read_bytes(), b"last known good")
+
     def test_full_backup_waits_for_active_financial_snapshot(self):
         dashboard = self.base / "dashboard"
         dashboard.mkdir()
         self.seed(dashboard / "dashboard.db", "dashboard")
-        env = os.environ | {"TELEGRAM_CLEANER_BASE": str(self.base),
+        env = os.environ | {"TELEGRAM_CLEANER_BASE": str(self.base), "REQUIRE_DASHBOARD_DB": "0",
                             "BACKUP_LOCKFILE": str(self.root / "lock")}
         with (dashboard / ".backup.lock").open("w+") as lock:
             fcntl.lockf(lock, fcntl.LOCK_SH)

@@ -91,7 +91,7 @@ public class BotAiFlow {
         String expectedRevision;
         int probeRevision;
         String probeAction;
-        boolean scheduled;
+        ScheduledRecaps.Dispatch schedule;
         boolean extendedProbe;
         volatile SnapshotDownload download;
         volatile boolean cancelled;
@@ -1093,7 +1093,7 @@ public class BotAiFlow {
             return;
         }
         var flow = new Flow(Step.RECAP_CHOICE, now.get());
-        flow.scheduled = true;
+        flow.schedule = new ScheduledRecaps.Dispatch(settings.revision(), settings.run().getEpochSecond());
         flow.exportId = id;
         flow.instruction = schedules.instruction(owner, subscription, settings,
                 AiAnalysis.briefInstruction(language(owner).getLocale().getDisplayLanguage(java.util.Locale.ENGLISH)));
@@ -1109,7 +1109,7 @@ public class BotAiFlow {
         if (pass.remaining() <= 0 || size > pass.maxBytes()) throw new AiVault.Unavailable();
         int ceiling = RecapPasses.FREE.equals(pass.id()) || quota.legacy(pass) ? 1 : Math.min(12, pass.remaining());
         quota.enqueue(owner, pass, id, flow.instruction,
-                new AiProviders.Model("managed", pass.maxBytes(), null, null), false, false, ceiling, 0);
+                new AiProviders.Model("managed", pass.maxBytes(), null, null), false, false, ceiling, 0, flow.schedule);
     }
 
     private void requestSnapshot(long owner, String id, Message message) {
@@ -1328,6 +1328,7 @@ public class BotAiFlow {
                 if (pacing != null && !pacing.admit(now.get().toEpochMilli())) return;
                 var flow = new Flow(Step.RECAP_CHOICE, now.get());
                 flow.queued = entry;
+                flow.schedule = entry.schedule();
                 flow.screenId = entry.screen();
                 flow.exportId = entry.export();
                 flow.provider = "managed";
@@ -2048,7 +2049,7 @@ public class BotAiFlow {
             job.timeout = deadlines.schedule(() -> expireAnalysis(owner, job, flow),
                     ANALYSIS_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
             executor(job).execute(job.task);
-            if (flow.queued == null && !flow.scheduled) clear(owner);
+            if (flow.queued == null && flow.schedule == null) clear(owner);
             if (job.cancelled.get()) {
                 removeQueuedAnalysis(job);
             } else {
@@ -2212,6 +2213,13 @@ public class BotAiFlow {
         }
     }
 
+    private void checkSchedule(long owner, Job job, Flow flow) {
+        if (flow.schedule != null && !schedules.current(owner, flow.schedule)) {
+            advanceRecap(owner, job, RecapStage.CANCELLED);
+            throw new CancellationException();
+        }
+    }
+
     private void analyze(long owner, Job job, Flow flow, BotWorkAdmission admission) {
         long startedAt = System.nanoTime();
         try {
@@ -2242,6 +2250,8 @@ public class BotAiFlow {
                 }) == null) {
                     throw new CancellationException();
                 }
+                // Consent may change while waiting for either executor or for the managed queue.
+                checkSchedule(owner, job, flow);
                 advanceRecap(owner, job, RecapStage.PROVIDER);
                 String export = new String(content, StandardCharsets.UTF_8);
                 String answer;
@@ -2250,6 +2260,8 @@ public class BotAiFlow {
                 } else if (flow.queued != null) {
                     var result = luna.generateService(flow.instruction, export, tokens -> {
                         checkActive(job);
+                        // Token counting is a separate network request.
+                        checkSchedule(owner, job, flow);
                         quota.reserve(flow.queued, tokens);
                         if (pacing != null) pacing.account(now.get().toEpochMilli(), tokens, flow.instruction);
                         checkActive(job);

@@ -93,6 +93,10 @@ class RecapRouterTest {
                 {"choices":[{"finish_reason":"length","message":{"content":"partial"}}]}
                 """)), json.createArrayNode().add(zai).add(free).add(paid));
         assertThat(router.hasFree()).isTrue();
+        assertThatThrownBy(() -> router.generateFree("Q", "\001".repeat(30_000), () -> {}))
+                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                        failure -> assertThat(failure.error()).isEqualTo(AiProviders.Error.CONTEXT));
+        assertThat(calls).isEmpty();
         assertThat(router.providerNames(true)).isEqualTo("zai → openrouter");
         var checks = new AtomicInteger();
         assertThatThrownBy(() -> router.generateFree("Q", "T", checks::incrementAndGet))
