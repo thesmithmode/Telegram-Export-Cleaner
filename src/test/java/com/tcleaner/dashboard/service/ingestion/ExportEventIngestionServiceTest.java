@@ -138,6 +138,24 @@ class ExportEventIngestionServiceTest {
     }
 
     @Test
+    void delayedStartRestoresOriginalDayWithoutReopeningCompletedExport() {
+        Instant end = TS.plusSeconds(86400);
+        service.ingest(StatsEventPayload.builder().type(StatsEventType.EXPORT_COMPLETED)
+                .taskId(TASK).botUserId(USER_ID).chatIdRaw("@chat").canonicalChatId("-100777")
+                .messagesCount(50L).bytesCount(1024L).status("completed").ts(end).build());
+        service.ingest(started());
+        service.ingest(StatsEventPayload.builder().type(StatsEventType.EXPORT_STARTED)
+                .taskId(TASK).ts(TS.plusSeconds(60)).build());
+        service.ingest(StatsEventPayload.builder().type(StatsEventType.EXPORT_STARTED).taskId(TASK).build());
+
+        ExportEvent ev = events.findByTaskId(TASK).orElseThrow();
+        assertThat(ev.getStartedAt()).isEqualTo(TS);
+        assertThat(ev.getFinishedAt()).isEqualTo(end);
+        assertThat(ev.getStatus()).isEqualTo(ExportStatus.COMPLETED);
+        assertThat(ev.getBytesCount()).isEqualTo(1024L);
+    }
+
+    @Test
     @DisplayName("completed повторно не инкрементит totalExports второй раз")
     void doubleCompletedDoesNotDoubleBump() {
         service.ingest(started());

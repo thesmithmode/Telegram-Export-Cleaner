@@ -179,6 +179,42 @@ async def test_link_mode_cancellation_removes_direct_temp_file(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_link_mode_keeps_whole_message_with_link_at_part_boundary(tmp_path):
+    client = JavaBotClient.__new__(JavaBotClient)
+    client._mkstemp = lambda suffix, prefix: tempfile.mkstemp(suffix=suffix, prefix=prefix, dir=tmp_path)
+    client._has_free_disk_for_write = lambda *_: True
+    source = tmp_path / "source.txt"
+    link = "😀 [пример](https://example.com)\n".encode()
+    data = b"previous message\n" + link + b"end"
+    source.write_bytes(data)
+    parts = []
+    async for path in client._split_file_by_size(str(source), len(link) + 3, preserve_links=True):
+        parts.append(Path(path).read_bytes())
+        os.unlink(path)
+    assert b"".join(parts) == data
+    assert all(0 < len(part) <= len(link) + 3 for part in parts)
+    assert any(link in part for part in parts)
+
+
+@pytest.mark.asyncio
+async def test_link_mode_does_not_push_a_full_export_past_twenty_parts(tmp_path):
+    client = JavaBotClient.__new__(JavaBotClient)
+    client._mkstemp = lambda suffix, prefix: tempfile.mkstemp(suffix=suffix, prefix=prefix, dir=tmp_path)
+    client._has_free_disk_for_write = lambda *_: True
+    source = tmp_path / "source.txt"
+    data = b"[link](https://example.com)\n" * 30
+    limit = len(data) // 20
+    assert len(data) == limit * 20
+    source.write_bytes(data)
+    parts = []
+    async for path in client._split_file_by_size(str(source), limit, preserve_links=True):
+        parts.append(Path(path).read_bytes())
+        os.unlink(path)
+    assert b"".join(parts) == data
+    assert len(parts) == 20
+
+
+@pytest.mark.asyncio
 async def test_link_mode_split_checks_disk_reserve_and_removes_part(tmp_path):
     client = JavaBotClient.__new__(JavaBotClient)
     client._mkstemp = lambda suffix, prefix: tempfile.mkstemp(suffix=suffix, prefix=prefix, dir=tmp_path)

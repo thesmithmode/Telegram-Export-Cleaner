@@ -136,6 +136,11 @@ public class ExportEventIngestionService {
             return;
         }
 
+        // A terminal event or a measurement may have supplied a provisional start time.
+        if (desiredStatus == ExportStatus.QUEUED && payload.getTs() != null
+                && payload.getTs().isBefore(existing.getStartedAt())) {
+            existing.setStartedAt(payload.getTs());
+        }
         ExportStatus prev = existing.getStatus();
         Long prevSubscriptionId = existing.getSubscriptionId();
         long previousMessages = successfulCount(prev, existing.getMessagesCount());

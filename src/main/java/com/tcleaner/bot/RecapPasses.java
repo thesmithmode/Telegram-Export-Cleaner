@@ -313,7 +313,9 @@ class RecapPasses {
                     INSERT INTO recap_recurring(owner,plan_id,charge,expires,cancelled,pending_plan,revision,notice_after)
                     VALUES(?,?,?,?,0,NULL,?,0) ON CONFLICT(owner) DO UPDATE SET
                     plan_id=excluded.plan_id,charge=excluded.charge,expires=excluded.expires,
-                    cancelled=0,pending_plan=CASE WHEN excluded.charge=recap_recurring.charge
+                    cancelled=CASE WHEN excluded.charge=recap_recurring.charge
+                        THEN recap_recurring.cancelled ELSE 0 END,
+                    pending_plan=CASE WHEN excluded.charge=recap_recurring.charge
                         THEN recap_recurring.pending_plan END,
                     revision=excluded.revision,notice_after=0,
                     updated=MAX(updated+1,unixepoch())

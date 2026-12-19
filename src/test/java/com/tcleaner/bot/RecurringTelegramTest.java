@@ -1012,6 +1012,21 @@ class RecurringTelegramTest {
     }
 
     @Test
+    void delayedRenewalDoesNotUndoConfirmedCancellation() throws Exception {
+        int end = activatePlus();
+        bot.subscription(42, confirmation("downgrade:start"));
+        assertThat(subscriptions.state(42).cancelled()).isTrue();
+        changeSubscription("period", end);
+        var renewed = subscriptions.state(42);
+        assertThat(renewed.expires()).isEqualTo(end + 2592000L);
+        assertThat(renewed.pending()).isEqualTo("start");
+        assertThat(renewed.cancelled()).isTrue();
+        bot.subscription(42, BotStars.renewalAction(renewed, false));
+        assertThat(subscriptions.state(42).cancelled()).isFalse();
+        assertThat(subscriptions.state(42).pending()).isNull();
+    }
+
+    @Test
     void renewalDuringDowngrade() throws Exception {
         int end = activatePlus();
         String action = confirmation("downgrade:start");

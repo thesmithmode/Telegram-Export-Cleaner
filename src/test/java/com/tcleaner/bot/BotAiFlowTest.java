@@ -5668,10 +5668,10 @@ class BotAiFlowTest {
     @Test
     void automaticRecapBindsOnceAndDoesNotWaitForPersonalRequests() throws Exception {
         var quota = serviceAccess();
-        jdbc.execute("CREATE TABLE chat_subscriptions(id INTEGER PRIMARY KEY,bot_user_id INTEGER,status TEXT)");
-        jdbc.update("INSERT INTO chat_subscriptions VALUES (7,42,'ACTIVE')");
+        jdbc.execute("CREATE TABLE chat_subscriptions(id INTEGER PRIMARY KEY,bot_user_id INTEGER,status TEXT,last_run_at TEXT)");
         var service = mock(com.tcleaner.dashboard.service.subscription.SubscriptionService.class);
         var run = java.time.Instant.parse("2026-03-01T04:30:00Z");
+        jdbc.update("INSERT INTO chat_subscriptions VALUES (7,42,'ACTIVE',datetime(?,'unixepoch'))", run.getEpochSecond());
         var row = com.tcleaner.dashboard.domain.ChatSubscription.builder().id(7L).botUserId(OWNER)
                 .status(com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE).lastRunAt(run).build();
         when(service.findOwned(OWNER, 7L)).thenReturn(Optional.of(row));

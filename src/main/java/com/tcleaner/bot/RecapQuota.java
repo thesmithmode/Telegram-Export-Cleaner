@@ -160,7 +160,8 @@ class RecapQuota {
                 if (!freeEnabled()) throw new RecapPasses.Exhausted();
                 if (Boolean.TRUE.equals(db.queryForObject("""
                     SELECT EXISTS(SELECT 1 FROM recap_orders WHERE owner=? AND charge IS NOT NULL AND refunded=0
-                       AND expires>unixepoch()) OR EXISTS(SELECT 1 FROM recap_grants WHERE owner=? AND revoked=0
+                       AND expires>unixepoch() AND expires<=unixepoch()+2592000)
+                    OR EXISTS(SELECT 1 FROM recap_grants WHERE owner=? AND revoked=0
                        AND expires>unixepoch())
                     """, Boolean.class, job.owner, job.owner))) throw new RecapPasses.Exhausted();
                 if (job.bonus) {
