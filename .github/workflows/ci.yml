@@ -42,9 +42,12 @@ jobs:
           BEFORE: ${{ github.event.before }}
         run: |
           python3 ops/check-public-files.py
-          if [[ "$BEFORE" =~ ^[0-9a-f]{40}$ && ! "$BEFORE" =~ ^0+$ ]] && git cat-file -e "$BEFORE^{commit}"; then
-            python3 ops/check-public-files.py --range "$BEFORE" "$GITHUB_SHA"
+          # A branch creation has no previous tip. A force push can also
+          # leave the old tip unreachable in the fresh checkout.
+          if [[ ! "$BEFORE" =~ ^[0-9a-f]{40}$ || "$BEFORE" =~ ^0+$ ]] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            BEFORE=$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')
           fi
+          python3 ops/check-public-files.py --range "$BEFORE" "$GITHUB_SHA"
           python3 ops/test-public-files.py
 
       - name: Set up JDK 21
