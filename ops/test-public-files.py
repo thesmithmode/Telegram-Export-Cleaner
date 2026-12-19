@@ -1,21 +1,24 @@
 """Offline publication guard regression tests, with synthetic fixtures only."""
 from pathlib import Path
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 
-GUARD = Path(__file__).with_name("check-public-files.py")
+GUARD = Path(__file__).resolve().with_name("check-public-files.py")
+# A test launched by a hook must never use the caller's index or object store.
+ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 
 
 class PublicFilesTest(unittest.TestCase):
     def test_index(self):
         with tempfile.TemporaryDirectory() as repo:
             def git(*args):
-                subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+                subprocess.run(["git", *args], cwd=repo, env=ENV, check=True, capture_output=True)
 
             def verify(block):
-                result = subprocess.run([sys.executable, GUARD], cwd=repo, capture_output=True)
+                result = subprocess.run([sys.executable, GUARD], cwd=repo, env=ENV, capture_output=True)
                 self.assertEqual(result.returncode, int(block), result.stderr)
                 if block:
                     self.assertIn(b"Blocked", result.stderr)
@@ -28,7 +31,17 @@ class PublicFilesTest(unittest.TestCase):
                 path.write_bytes(b"fixture")
                 git("add", "-f", name)
             verify(False)
+            example = Path(repo, ".env.example")
+            example.write_bytes(b"REDIS_PASSWORD=fixture")
+            git("add", ".env.example")
+            verify(True)
+            example.write_bytes(b"REDIS_PASSWORD=")
+            git("add", ".env.example")
+            verify(False)
             for name in (".codex/hooks.json", "nested/.claude/data", ".serena/x",
+                         "rollout-fixture.jsonl", ".npmrc", ".netrc", "vault.receipt-123.tmp",
+                         ".git-credentials", "cache/file", "dashboard/local", "backup.7z",
+                         "nested/AGENTS.md", ".claude.json", "memory_summary.md",
                          ".memory/daily/report", ".aws/credentials", ".env.backup",
                          "Контекст теста/a", "state.session-journal", "test.db-wal",
                          "temp.log", "dashboard.db.receipt-123", "ChatExport_2025/output",
@@ -40,6 +53,13 @@ class PublicFilesTest(unittest.TestCase):
                 verify(True)
                 git("rm", "--cached", "-q", "--", name)
             for data in (b'SQLite format 3\0', b'{"messages":[{"from_id":"fixture"}]}',
+                         b'{"messages":[' + b' ' * 70000 + b'{"from_id":"fixture"}]}',
+                         b'{"type":"session_meta","payload":{"id":"fixture"}}',
+                         b'{"type":"response_item","payload":{"role":"user"}}',
+                         b'{"type":"user","message":{"role":"user","content":"fixture"}}',
+                         b'TELEGRAM_BOT_TOKEN=' + b'1' * 10 + b':' + b'Z' * 35,
+                         b'TELEGRAM_API_HASH=' + b'a' * 32,
+                         b'TELEGRAM_SESSION_STRING=' + b'Z' * 350,
                          b'<div class="page_wrap"><div class="message default"></div></div>'):
                 path = Path(repo, "fixture")
                 path.write_bytes(data)
@@ -48,6 +68,60 @@ class PublicFilesTest(unittest.TestCase):
                 verify(True)
             git("add", "fixture")
             verify(False)
+
+    def test_outgoing_history(self):
+        with tempfile.TemporaryDirectory() as repo:
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=repo, env=ENV).strip()
+
+            def verify(base, tip, block):
+                result = subprocess.run([sys.executable, GUARD, "--range", base, tip],
+                                        cwd=repo, env=ENV, capture_output=True)
+                self.assertEqual(result.returncode, int(block), result.stderr)
+                if block:
+                    self.assertIn(b"Blocked", result.stderr)
+                    self.assertNotIn(b"fixture", result.stderr)
+
+            git("init", "-q")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.invalid")
+            git("config", "commit.gpgsign", "false")
+            Path(repo, "safe").write_bytes(b"fixture")
+            git("add", "safe")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            retired = Path(repo, "retired")
+            retired.write_bytes(git("rev-parse", "HEAD:safe") + b"\n")
+            result = subprocess.run([sys.executable, GUARD, "--blocked-blobs", retired],
+                                    cwd=repo, env=ENV, capture_output=True)
+            self.assertIn(b"previously removed", result.stderr)
+            git("mv", "safe", ".env")
+            git("commit", "-qm", "intermediate")
+            git("mv", ".env", "safe")
+            git("commit", "-qm", "clean tip")
+            clean = git("rev-parse", "HEAD")
+            verify(base, clean, True)
+
+            def push(tip, previous, blocked=None):
+                args = [sys.executable, GUARD, "--pre-push", "origin"]
+                if blocked:
+                    args.extend(["--blocked-history", blocked])
+                return subprocess.run(args, cwd=repo, env=ENV, capture_output=True,
+                                      input=b"HEAD " + tip + b" refs/heads/dev " + previous + b"\n")
+
+            zero = b"0" * len(base)
+            self.assertIn(b"Blocked a local path", push(clean, base).stderr)
+            self.assertIn(b"Blocked a local path", push(clean, zero).stderr)
+            self.assertEqual(push(zero, clean).returncode, 0)
+            blocked = Path(repo, "blocked")
+            blocked.write_bytes(base + b"\n")
+            self.assertIn(b"Blocked obsolete", push(clean, clean, blocked).stderr)
+            git("tag", "-a", "fixture", "-m", "1" * 10 + ":" + "Z" * 35)
+            self.assertIn(b"Blocked sensitive tag", push(git("rev-parse", "fixture"), clean).stderr)
+            git("commit", "--allow-empty", "-qm", "safe")
+            verify(clean, git("rev-parse", "HEAD"), False)
+            git("commit", "--allow-empty", "-qm", "fixture " + "1" * 10 + ":" + "Z" * 35)
+            verify(clean, git("rev-parse", "HEAD"), True)
 
 
 if __name__ == "__main__":
