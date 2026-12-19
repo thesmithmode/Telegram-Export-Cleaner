@@ -538,10 +538,11 @@ public class ExportBotCommandHandler {
         session.setFromDate(null);
         session.setToDate(null);
         session.setState(UserSession.State.AWAITING_DATE_CHOICE);
+        boolean recurring = keyboards.recurringSalesOpen();
         showPanel(owner, session, panel > 0 ? panel : session.panelId(),
-                i18n.msg(lang, keyboards.recurringSalesOpen() ? "bot.export.subscription_limit" : "bot.export.limit",
+                i18n.msg(lang, recurring ? "bot.export.subscription_limit" : "bot.export.limit",
                         ExportAccess.firstFreeDate().format(BotInputParser.dateFormat())),
-                keyboards.premiumKeyboard(lang, session));
+                keyboards.premiumKeyboard(lang, session, recurring));
     }
 
     private void showRangePanel(long chatId, UserSession session, BotLanguage lang, String text) {

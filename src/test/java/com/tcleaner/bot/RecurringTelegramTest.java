@@ -411,6 +411,22 @@ class RecurringTelegramTest {
     }
 
     @Test
+    void futureCreditBlocksRestartOnlyForItsOwnerWithoutInflatingDisplayedBalance() {
+        activate();
+        db.update("UPDATE recap_orders SET remaining=0");
+        db.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
+                VALUES ('future',42,100,100,1024,unixepoch(),100,'next',unixepoch()+3000000,'start')
+                """);
+        var balance = subscriptions.balance(42);
+        assertThat(balance.exhausted()).isFalse();
+        assertThat(balance.remaining()).isZero();
+        assertThat(balance.previous()).isEmpty();
+        db.update("UPDATE recap_orders SET owner=43 WHERE id='future'");
+        assertThat(subscriptions.balance(42).exhausted()).isTrue();
+    }
+
+    @Test
     void missingOrFutureOrderCannotBeMistakenForZeroPersonalQuota() {
         activate();
         db.update("UPDATE recap_orders SET remaining=0,expires=unixepoch()+2600000");
@@ -1499,7 +1515,8 @@ class RecurringTelegramTest {
         var keyboard = new BotKeyboards(new BotI18n(new BotI18nConfig().botMessageSource()));
         org.springframework.test.util.ReflectionTestUtils.setField(keyboard, "passes", passes);
         var session = new BotSessionRegistry().get(42);
-        java.util.function.Supplier<String> action = () -> keyboard.premiumKeyboard(BotLanguage.RU, session)
+        java.util.function.Supplier<String> action = () -> keyboard
+                .premiumKeyboard(BotLanguage.RU, session, keyboard.recurringSalesOpen())
                 .getKeyboard().getFirst().getFirst().getCallbackData();
         assertThat(action.get()).isEqualTo("ai:plans");
         db.update("UPDATE recap_sales SET paused=1");
@@ -1520,7 +1537,8 @@ class RecurringTelegramTest {
         java.util.function.Supplier<java.util.List<String>> menu = () -> k.mainMenuKeyboard(lang)
                 .getKeyboard().stream().flatMap(java.util.Collection::stream)
                 .map(InlineKeyboardButton::getCallbackData).toList();
-        java.util.function.Supplier<String> premium = () -> k.premiumKeyboard(lang, session)
+        java.util.function.Supplier<String> premium = () -> k
+                .premiumKeyboard(lang, session, k.recurringSalesOpen())
                 .getKeyboard().getFirst().getFirst().getCallbackData();
         assertThat(menu.get()).doesNotContain("ai:plans", "ai:pass");
         assertThat(premium.get()).isEqualTo("billing:support");

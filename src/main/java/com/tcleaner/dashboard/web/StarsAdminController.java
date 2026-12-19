@@ -120,7 +120,7 @@ public class StarsAdminController {
                        (SELECT COALESCE(SUM(price),0) FROM recap_orders WHERE charge IS NOT NULL)
                          + (SELECT COALESCE(SUM(price),0) FROM recap_adjustments)
                          + (SELECT COALESCE(SUM(price),0) FROM recap_refunds)
-                         + (SELECT COALESCE(SUM(p.price),0) %s) AS gross,
+                         + COALESCE(SUM(p.price),0) AS gross,
                        (SELECT COALESCE(SUM(price),0) FROM recap_orders WHERE charge IS NOT NULL AND refunded=1)
                          + (SELECT COALESCE(SUM(price),0) FROM recap_adjustments WHERE refunded=1)
                          + (SELECT COALESCE(SUM(price),0) FROM recap_refunds) AS returned,
@@ -135,9 +135,8 @@ public class StarsAdminController {
                        (SELECT COUNT(*) FROM recap_usage WHERE created>=unixepoch()/86400*86400
                          AND plan_id IN ('free','gift')
                          AND (kind='bonus' OR (kind IN ('summary','question') AND delta<0))) AS free,
-                       (SELECT COUNT(*) %s) AS pending
-                FROM (SELECT 1)
-                """.formatted(PENDING_PAYMENTS, PENDING_PAYMENTS), (rs, row) -> new Summary(missing.isEmpty(), rs.getBoolean("paused"),
+                       COUNT(*) AS pending
+                """ + PENDING_PAYMENTS, (rs, row) -> new Summary(missing.isEmpty(), rs.getBoolean("paused"),
                 rs.getLong("gross"), rs.getLong("returned"), rs.getLong("gross") - rs.getLong("returned"),
                 rs.getLong("subscriptions"), rs.getLong("active"), rs.getLong("refunds"),
                 rs.getLong("paid"), rs.getLong("free"), reserve, credits,

@@ -25,12 +25,19 @@ class RecapSubscriptions {
 
     static final int RENEWAL_GUARD_MINUTES = 15;
     // Both generation and outstanding delivery can still return held credits.
-    private static final String NO_HOLD = """
-            NOT EXISTS(SELECT 1 FROM recap_jobs j WHERE j.owner=r.owner
+    private static final String NO_HOLD_FOR = """
+            NOT EXISTS(SELECT 1 FROM recap_jobs j WHERE j.owner=%s
                        AND j.stage IN ('running','delivery') AND j.bonus=0)
             """;
     static final String REPLACEMENT_SAFE = "(r.cancelled=1 OR r.expires>unixepoch()+"
-            + RENEWAL_GUARD_MINUTES * 60 + ") AND " + NO_HOLD;
+            + RENEWAL_GUARD_MINUTES * 60 + ") AND " + NO_HOLD_FOR.formatted("r.owner");
+    // Include prepaid periods even when they are not yet visible in the balance.
+    private static final String NO_CREDIT_FOR = """
+            NOT EXISTS(SELECT 1 FROM recap_orders b WHERE b.owner=%s
+                AND b.refunded=0 AND b.charge IS NOT NULL AND b.plan_id IS NOT NULL
+                AND b.expires>unixepoch() AND b.remaining>0)
+            """;
+    static final String EXHAUSTED = "o.remaining=0 AND " + NO_CREDIT_FOR.formatted("r.owner");
     record Estimate(int amount,int points) { }
     private final JdbcTemplate db;
     RecapSubscriptions(JdbcTemplate db) { this.db = db; }
@@ -70,20 +77,23 @@ class RecapSubscriptions {
         }
     }
 
-    // Only the current order defines the plan quota. Earlier purchases retain their own expiry.
-    Balance balance(long owner) {
-        return db.query("""
+    // Bind the owner directly so SQLite evaluates both subqueries once per statement.
+    private static final String BALANCE = """
                 SELECT o.remaining,o.quota,o.expires,
                        o.plan_id=r.plan_id AND (
                            (o.expires=r.expires AND (o.contract_charge IS NULL OR o.contract_charge=r.charge))
                            OR (r.expires>unixepoch()+2592000 AND o.contract_charge=r.charge)
                        ) AS current_order,
-                       o.expires=r.expires AND (%s) AS exhausted, NOT (%s) AS held
+                       o.expires=r.expires AND o.remaining=0 AND (%s) AS exhausted, NOT (%s) AS held
                 FROM recap_orders o JOIN recap_recurring r ON r.owner=o.owner
                 WHERE o.owner=? AND o.refunded=0 AND o.charge IS NOT NULL AND o.plan_id IS NOT NULL
                   AND o.expires>unixepoch() AND o.expires<=unixepoch()+2592000
                 ORDER BY o.expires,o.id
-                """.formatted(EXHAUSTED, NO_HOLD), rs -> {
+                """.formatted(NO_CREDIT_FOR.formatted("?"), NO_HOLD_FOR.formatted("?"));
+
+    // Only the current order defines the plan quota. Earlier purchases retain their own expiry.
+    Balance balance(long owner) {
+        return db.query(BALANCE, rs -> {
             long remaining = 0, quota = 0, activeUntil = 0;
             boolean exhausted = false, held = false;
             var previous = new ArrayList<RecapPasses.Bucket>();
@@ -99,15 +109,8 @@ class RecapSubscriptions {
                 }
             }
             return new Balance(remaining, quota, activeUntil, exhausted && !held, held, List.copyOf(previous));
-        }, owner);
+        }, owner, owner, owner);
     }
-
-    // Both the draft and Telegram authorization must see a genuinely spent balance.
-    static final String EXHAUSTED = """
-            o.remaining=0 AND NOT EXISTS(SELECT 1 FROM recap_orders b WHERE b.owner=r.owner
-                AND b.refunded=0 AND b.charge IS NOT NULL AND b.plan_id IS NOT NULL
-                AND b.expires>unixepoch() AND b.remaining>0)
-            """;
 
     String checkout(long owner, Plan plan) {
         String payload = "rs." + UUID.randomUUID();
