@@ -26,6 +26,25 @@ import static org.mockito.Mockito.when;
 class BotExportStatusNotifierTest {
 
     @Test
+    void failureWaitsForWorkerNoticeDecision() {
+        var redis = mock(org.springframework.data.redis.core.StringRedisTemplate.class);
+        org.springframework.data.redis.core.ValueOperations<String,String> values =
+                mock(org.springframework.data.redis.core.ValueOperations.class);
+        when(redis.opsForValue()).thenReturn(values);
+        String task = "export_1234567890abcdef";
+        when(values.get("queue_msg:" + task)).thenReturn("42:7");
+        when(values.get("failure_notice_pending:" + task)).thenReturn("42");
+        var producer = new ExportJobProducer(redis, null, "queue", null, null, mock(ExportAccess.class));
+        var messenger = mock(BotMessenger.class);
+        runTaskMessageActions(messenger);
+        var notifier = new BotExportStatusNotifier(producer, messenger, new BotI18n(messageSource()),
+                mock(BotUserUpserter.class));
+        assertThrows(IllegalStateException.class, () -> notifier.handle(StatsEventPayload.builder()
+                .type(StatsEventType.EXPORT_FAILED).taskId(task).botUserId(42L).source("bot").build()));
+        verify(messenger, never()).tryEditMessageWithOutcome(anyLong(), anyInt(), anyString(), any());
+    }
+
+    @Test
     void confirmedWorkerFailureKeepsItsOwnRecoveryButtonInsteadOfRepeatingTheError() {
         var redis = mock(org.springframework.data.redis.core.StringRedisTemplate.class);
         org.springframework.data.redis.core.ValueOperations<String,String> values =

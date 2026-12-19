@@ -541,6 +541,10 @@ public class ExportJobProducer {
         return Long.toString(chatId).equals(redis.opsForValue().get("failure_notice:" + taskId));
     }
 
+    boolean isFailureNoticePending(String taskId, long chatId) {
+        return Long.toString(chatId).equals(redis.opsForValue().get("failure_notice_pending:" + taskId));
+    }
+
     public QueueMessageRef getQueueMessageRef(String taskId) {
         String raw = redis.opsForValue().get("queue_msg:" + taskId);
         if (raw == null || raw.isBlank()) {

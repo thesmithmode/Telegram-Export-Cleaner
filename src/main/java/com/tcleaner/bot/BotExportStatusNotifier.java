@@ -53,6 +53,10 @@ public class BotExportStatusNotifier {
                 return;
             }
             long userId = payload.getBotUserId() == null ? message.chatId() : payload.getBotUserId();
+            if (type == StatsEventType.EXPORT_FAILED
+                    && jobProducer.isFailureNoticePending(payload.getTaskId(), message.chatId())) {
+                throw new IllegalStateException("Waiting for worker failure notice");
+            }
             // The delivered file already has a localized caption and the recap button.
             // Only retire the bot's own progress card. Keep the edit fallback on failure.
             boolean delivered = switch (type) {
