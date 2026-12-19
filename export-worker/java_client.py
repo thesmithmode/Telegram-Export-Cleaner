@@ -42,6 +42,11 @@ _BOT_TOKEN_RE = re.compile(r'/bot[^/]+/')
 _HTTP_LOG_RECORD_FACTORY_INSTALLED = False
 _ORIGINAL_LOG_RECORD_FACTORY = logging.getLogRecordFactory()
 
+def is_interactive_export_task(task_id: str) -> bool:
+    """Whether the bot can attach a period-selection button to this task."""
+    return re.fullmatch(r"export_[0-9a-f]{16}", str(task_id)) is not None
+
+
 def _safe_err(e: Exception) -> str:
     return _BOT_TOKEN_RE.sub('/bot<REDACTED>/', str(e))
 
@@ -1413,7 +1418,7 @@ class JavaBotClient:
             "CHAT_NOT_ACCESSIBLE": "forbidden",
         }.get(error_code, "failure")
         text = msg(language, key, task_id)
-        manual = bool(re.fullmatch(r"export_[0-9a-f]{16}", str(task_id)))
+        manual = is_interactive_export_task(task_id)
         data = {"chat_id": chat_id, "text": text}
         if manual:
             data["reply_markup"] = json.dumps({"inline_keyboard": [[{

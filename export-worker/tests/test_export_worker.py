@@ -3685,3 +3685,77 @@ async def test_cancel_during_heartbeat_cancels_already_scheduled_count():
     with pytest.raises(asyncio.CancelledError):
         await worker._await_count_with_cancellation(job, pending)
     assert pending.cancelled()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["sent", "failed", "cancelled"])
+async def test_failure_notice_is_fenced_before_terminal_event(outcome, monkeypatch):
+    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
+    worker = ExportWorker()
+    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+    worker.control_redis = redis
+    job = ExportRequest(task_id="export_1234567890abcdef", user_id=42, user_chat_id=42, chat_id=100)
+    pending = f"failure_notice_pending:{job.task_id}"
+    notice = f"failure_notice:{job.task_id}"
+
+    async def finalize(*args, **kwargs):
+        assert await redis.get(pending) == "42"
+        return outcome != "cancelled"
+
+    async def send(*args, **kwargs):
+        assert await redis.get(pending) == "42"
+        if outcome == "sent":
+            await redis.set(notice, "42", ex=86400)
+        return outcome == "sent"
+
+    worker._record_delivery_failure = AsyncMock(side_effect=finalize)
+    worker._send_unexpected_failure = AsyncMock(side_effect=send)
+    await worker._handle_unexpected_error(job, TimeoutError())
+    assert await redis.get(pending) is None
+    assert (await redis.get(notice) == "42") == (outcome == "sent")
+    assert worker._send_unexpected_failure.await_count == (outcome != "cancelled")
+    await redis.aclose()
+
+
+@pytest.mark.asyncio
+async def test_failure_notice_without_fence_uses_card_fallback():
+    worker = ExportWorker()
+    worker.control_redis = None
+    job = ExportRequest(task_id="export_1234567890abcdef", user_id=42, user_chat_id=42, chat_id=100)
+    worker._record_delivery_failure = AsyncMock(return_value=True)
+    worker._send_unexpected_failure = AsyncMock()
+    await worker._handle_unexpected_error(job, TimeoutError())
+    worker._record_delivery_failure.assert_awaited_once()
+    worker._send_unexpected_failure.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("card", [True, False])
+async def test_recovery_failure_notice_retry_respects_interactive_card(card, monkeypatch):
+    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
+    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+    worker = ExportWorker()
+    worker.control_redis = redis
+    job = ExportRequest(task_id="export_1234567890abcdef", user_id=42, user_chat_id=42, chat_id=100)
+    if card:
+        await redis.set(f"queue_msg:{job.task_id}", "42:7")
+    await redis.rpush("review", json.dumps({
+        "reason": "max_recovery_attempts_exceeded", "payload": job.model_dump_json(),
+    }))
+    await redis.set(f"recovery:review:blocked:{job.task_id}", "1")
+    worker.queue_consumer = AsyncMock()
+    worker.queue_consumer.redis_client = redis
+    worker.queue_consumer.queue_name = "telegram_export"
+    worker.queue_consumer.mark_job_failed.return_value = True
+    worker._cleanup_job = AsyncMock()
+    worker.java_client = AsyncMock()
+    worker.java_client.notify_user_failure.side_effect = [False, True]
+
+    # The review list key is derived from the queue name.
+    await redis.rename("review", "recovery:review:meta:telegram_export_recovery_review")
+    await worker._notify_recovery_review_failures()
+    await worker._notify_recovery_review_failures()
+    worker.queue_consumer.mark_job_failed.assert_awaited_once()
+    assert worker.java_client.notify_user_failure.await_count == (1 if card else 2)
+    assert await redis.get(f"recovery:review:notified:{job.task_id}") == "1"
+    await redis.aclose()
