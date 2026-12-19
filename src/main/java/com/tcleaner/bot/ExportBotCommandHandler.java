@@ -539,7 +539,8 @@ public class ExportBotCommandHandler {
         session.setToDate(null);
         session.setState(UserSession.State.AWAITING_DATE_CHOICE);
         showPanel(owner, session, panel > 0 ? panel : session.panelId(),
-                i18n.msg(lang, "bot.export.limit", ExportAccess.firstFreeDate().format(BotInputParser.dateFormat())),
+                i18n.msg(lang, keyboards.recurringSalesOpen() ? "bot.export.subscription_limit" : "bot.export.limit",
+                        ExportAccess.firstFreeDate().format(BotInputParser.dateFormat())),
                 keyboards.premiumKeyboard(lang, session));
     }
 

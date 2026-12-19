@@ -80,6 +80,19 @@ class BotStars {
         return subscriptions.state(owner);
     }
 
+    boolean hasUpgrade(long owner) {
+        return subscriptions != null && passes.recurringEnabled() && passes.recurringSalesOpen()
+                && hasUpgrade(subscriptions.state(owner), subscriptions.plans(owner));
+    }
+
+    private boolean hasUpgrade(RecapSubscriptions.State state, List<RecapSubscriptions.Plan> plans) {
+        return state != null && plans.stream().anyMatch(plan -> isUpgrade(state, plan));
+    }
+
+    private boolean isUpgrade(RecapSubscriptions.State state, RecapSubscriptions.Plan plan) {
+        return state != null && !state.plan().equals(plan.id()) && plan.price() > state.paidPrice();
+    }
+
     boolean subscription(long owner, String data) {
         return subscription(owner, data, 0);
     }
@@ -100,7 +113,7 @@ class BotStars {
     }
 
     void visit(long owner, int screenId, String page) {
-        if (screenId <= 0 || !List.of("ai:plans", "ai:pass", "ai:keys", "ai:sub:manage",
+        if (screenId <= 0 || !List.of("ai:plans", "ai:upgrades", "ai:pass", "ai:keys", "ai:sub:manage",
                 "billing:terms", "billing:support").contains(page)) return;
         navigation.asMap().compute(new Card(owner, screenId), (key, previous) -> {
             var path = previous == null ? new ArrayList<String>() : new ArrayList<>(previous.pages());
@@ -132,6 +145,11 @@ class BotStars {
         return fallback;
     }
 
+    private String upgradeBack(long owner, int screenId) {
+        var trail = navigation.getIfPresent(new Card(owner, screenId));
+        return trail != null && trail.pages().contains("ai:upgrades") ? "ai:upgrades" : "ai:plans";
+    }
+
     private void panel(long owner, int screenId, String text, InlineKeyboardMarkup keyboard) {
         if (screenId <= 0) {
             messenger.trySendWithKeyboardOutcome(owner, text, keyboard);
@@ -154,11 +172,13 @@ class BotStars {
     boolean subscription(long owner, String data, int screenId) {
         if (subscriptions == null || !passes.recurringEnabled() || data == null || !data.startsWith("ai:")) return false;
         try {
-            if (data.equals("ai:plans")) {
-                visit(owner, screenId, data);
-                var rows = new java.util.ArrayList<InlineKeyboardRow>();
+            boolean upgrades = data.equals("ai:upgrades");
+            if (upgrades || data.equals("ai:plans")) {
+                boolean salesOpen = passes.recurringSalesOpen();
+                var rows = new ArrayList<InlineKeyboardRow>();
                 var state = subscriptions.state(owner);
-                if (passes.recurringSalesOpen()) for (var plan : subscriptions.plans(owner)) {
+                if (salesOpen) for (var plan : subscriptions.plans(owner)) {
+                    if (upgrades && !isUpgrade(state, plan)) continue;
                     String action;
                     String suffix;
                     if (state == null) {
@@ -180,12 +200,23 @@ class BotStars {
                         .text(text(owner, "sub_plan_row", plan.id(), plan.price(), plan.offeredQuota(), suffix))
                         .callbackData(action).build()));
                 }
-                if (state != null) rows.add(new InlineKeyboardRow(InlineKeyboardButton.builder()
+                if (upgrades && rows.isEmpty()) {
+                    notice(owner, screenId, text(owner, salesOpen ? "unavailable" : "sales_soon"));
+                    return true;
+                }
+                visit(owner, screenId, data);
+                if (!upgrades && state != null) rows.add(new InlineKeyboardRow(InlineKeyboardButton.builder()
                         .text(text(owner,"sub_manage")).callbackData("ai:sub:manage").build()));
                 rows.add(helpRow(owner));
                 rows.add(back(owner, backAction(owner, screenId, BotKeyboards.SETTINGS_BACK)));
-                String heading = passes.recurringSalesOpen() ? text(owner, "sub_title") : text(owner, "sales_soon");
-                panel(owner, screenId, heading, InlineKeyboardMarkup.builder().keyboard(rows).build());
+                String heading = salesOpen ? text(owner, "sub_title") : text(owner, "sales_soon");
+                var keyboard = InlineKeyboardMarkup.builder().keyboard(rows).build();
+                if (upgrades && screenId <= 0) {
+                    // A completed answer stays intact. Bind the filter to the new menu message.
+                    visit(owner, messenger.sendWithKeyboardGetId(owner, heading, keyboard), data);
+                } else {
+                    panel(owner, screenId, heading, keyboard);
+                }
                 return true;
             }
             if (data.equals("ai:sub:manage")) {
@@ -271,7 +302,7 @@ class BotStars {
                         .price(new org.telegram.telegrambots.meta.api.objects.payments.LabeledPrice(target.id(),estimate.amount())).subscriptionPeriod(2592000).build());
                 var keyboard=InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
                         InlineKeyboardButton.builder().text(text(owner,"pass_accept",estimate.amount())).url(link).build())).keyboardRow(helpRow(owner))
-                        .keyboardRow(back(owner, "ai:plans")).build();
+                        .keyboardRow(back(owner, upgradeBack(owner, screenId))).build();
                 panel(owner, screenId,text(owner,"sub_upgrade_consent",target.id(),estimate.amount(),estimate.points(),"/terms","/paysupport"),keyboard);
                 return true;
             }
@@ -285,7 +316,7 @@ class BotStars {
                         InlineKeyboardButton.builder().text(text(owner,"sub_confirm_upgrade",estimate.amount()))
                                 .callbackData(planAction(UPGRADE, state, target)).build()))
                         .keyboardRow(helpRow(owner))
-                        .keyboardRow(back(owner, "ai:plans")).build();
+                        .keyboardRow(back(owner, upgradeBack(owner, screenId))).build();
                 panel(owner, screenId,text(owner,"sub_upgrade_confirm",target.id(),estimate.amount(),estimate.points(),"/terms"),keyboard);
                 return true;
             }
@@ -300,7 +331,7 @@ class BotStars {
                 var keyboard=InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
                         InlineKeyboardButton.builder().text(text(owner,"pass_accept",plan.price())).url(link).build())).keyboardRow(helpRow(owner))
                         .keyboardRow(back(owner, "ai:plans")).build();
-                panel(owner, screenId,text(owner,"sub_consent",plan.id(),plan.price(),"/terms","/paysupport"),keyboard);
+                panel(owner, screenId,text(owner,"sub_consent",plan.id(),plan.offeredQuota()),keyboard);
                 return true;
             }
             return false;

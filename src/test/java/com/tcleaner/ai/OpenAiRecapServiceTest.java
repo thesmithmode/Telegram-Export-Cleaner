@@ -26,12 +26,13 @@ class OpenAiRecapServiceTest {
     private static final String EXPORT = "2026-01-01 Alice: decision one";
 
     @Test
-    void briefSummaryCarriesExplicitBoundInDeveloperMessageWithoutChangingBudget() throws Exception {
+    void briefBoundIsInUserRequestOnlyAndDoesNotChangeBudget() throws Exception {
         var json = new ObjectMapper();
         var service = service(json, request -> {
             var body = json.readTree(body(request));
             String developer = body.at("/input/0/content/0/text").asText();
-            assertThat(developer).contains("1–2 short paragraphs", "900 characters",
+            assertThat(developer).doesNotContain("630 characters");
+            assertThat(body.at("/input/1/content/1/text").asText()).contains("1–2 short paragraphs", "630 characters",
                     "main takeaway across the whole export", "without inventing a connection",
                     "Do not list posts or headlines");
             assertThat(body.at("/reasoning/effort").asText()).isEqualTo("low");
@@ -43,12 +44,20 @@ class OpenAiRecapServiceTest {
     }
 
     @Test
+    void customBudgetUsesOnlyUnspentInputReserve() {
+        assertThat(OpenAiRecapService.outputLimit(INSTRUCTION, 6_144)).isEqualTo(6_144);
+        assertThat(OpenAiRecapService.outputLimit(INSTRUCTION, 20_480)).isEqualTo(2_560);
+        assertThat(OpenAiRecapService.outputLimit(INSTRUCTION, 24_576)).isEqualTo(1_536);
+        assertThat(OpenAiRecapService.outputLimit(INSTRUCTION, 272_000)).isEqualTo(1_536);
+    }
+
+    @Test
     void customRequestKeepsItsFormatAndIncompleteReasoningUsageIsRecorded() {
         var meters = new SimpleMeterRegistry();
         var service = service(new ObjectMapper(), request -> {
             if (request.uri().getPath().endsWith("/input_tokens")) return reply(200, "{\"input_tokens\":321}");
             var body = new ObjectMapper().readTree(body(request));
-            assertThat(body.at("/input/1/content/1/text").asText()).doesNotContain("900 characters");
+            assertThat(body.at("/input/1/content/1/text").asText()).doesNotContain("630 characters");
             return reply(200, """
                     {"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},
                      "usage":{"input_tokens":321,"output_tokens":1536,
@@ -105,7 +114,9 @@ class OpenAiRecapServiceTest {
                 .isEqualTo("explicit");
         assertThat(countBody.at("/input/1/content/0/prompt_cache_breakpoint/mode").asText())
                 .isEqualTo("explicit");
-        assertThat(generationBody.path("max_output_tokens").asInt()).isEqualTo(1536);
+        assertThat(generationBody.path("max_output_tokens").asInt()).isEqualTo(6144);
+        assertThat(generationBody.at("/input/0/content/0/text").asText())
+                .contains("every matching item").doesNotContain("630 characters", "short paragraphs");
         assertThat(generationBody.at("/reasoning/effort").asText()).isEqualTo("low");
         assertThat(generationBody.path("store").asBoolean()).isFalse();
         assertThat(generationBody.at("/input/0/role").asText()).isEqualTo("developer");

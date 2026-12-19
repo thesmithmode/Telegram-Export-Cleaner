@@ -15,6 +15,20 @@ class AiAnalysisTest {
             BigDecimal.ONE, BigDecimal.valueOf(2));
 
     @Test
+    void onlyBuiltInSummaryIsLimitedAndNeverSplitsSurrogates() {
+        String prompt = AiAnalysis.briefInstruction("Russian");
+        String text = "Задача выполнена. " + "🌿".repeat(650);
+        assertThat(AiAnalysis.presentAnswer(prompt, text)).isEqualTo("Задача выполнена.");
+        assertThat(AiAnalysis.presentAnswer(prompt, "🌿".repeat(630))).isEqualTo("🌿".repeat(630));
+        assertThat(AiAnalysis.presentAnswer(prompt, "🌿".repeat(631))).isEqualTo("🌿".repeat(629) + "…");
+        assertThat(AiAnalysis.presentAnswer(prompt, "成交。" + "甲".repeat(640))).isEqualTo("成交。");
+        assertThat(AiAnalysis.presentAnswer("Summarize the main points briefly in natural English. List everyone.", text))
+                .isEqualTo(text);
+        String list = "**Alice**\n".repeat(900) + "Bob";
+        assertThat(AiAnalysis.presentAnswer("List every customer", list)).isEqualTo(list);
+    }
+
+    @Test
     void briefPresentationPreservesCodeQuotesUrlsAndUnpairedDelimiters() {
         String prompt = AiAnalysis.briefInstruction("Russian");
         String literal = "C# #123 https://example.test/a_b?x=5&y=6\n"

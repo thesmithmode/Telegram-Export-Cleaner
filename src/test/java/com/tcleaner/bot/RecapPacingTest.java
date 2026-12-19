@@ -8,12 +8,20 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class RecapPacingTest {
     @Test
+    void customOutputIsIncludedInTokenPacing() {
+        var gate = new RecapPacing(60, 60_000);
+        gate.account(0, 1000, "List names");
+        assertThat(gate.admit(7143)).isFalse();
+        assertThat(gate.admit(7144)).isTrue();
+    }
+
+    @Test
     void pacingAccountsForCountsOutputAndSharedProviderCooldown() {
         var gate = new RecapPacing(60, 600_000);
         assertThat(gate.admit(0)).isTrue();
         assertThat(gate.admit(1999)).isFalse();
         assertThat(gate.admit(2000)).isTrue();
-        gate.account(2000, 98_464);
+        gate.account(2000, 98_464, "List names");
         assertThat(gate.admit(11999)).isFalse();
         assertThat(gate.admit(12000)).isTrue();
         gate.failed(13000, AiProviders.Error.OVERLOAD);

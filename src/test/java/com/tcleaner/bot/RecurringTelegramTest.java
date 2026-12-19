@@ -113,9 +113,43 @@ class RecurringTelegramTest {
                 .containsExactly(session.bind(ExportBot.CB_BACK_TO_DATE_CHOICE), "ai:plans", "billing:terms");
         org.mockito.Mockito.clearInvocations(messenger);
         assertThat(bot.subscription(42, "ai:plan:start", 99)).isTrue();
-        verify(messenger).editMessage(eq(42L), eq(99), contains("всей доступной истории"), any());
+        verify(messenger).editMessage(eq(42L), eq(99), contains("100 токенов на 30 дней"), any());
         verify(messenger, never()).sendSensitive(anyLong(), anyString(), any());
         verify(messenger, never()).trySendWithKeyboardOutcome(anyLong(), anyString(), any());
+    }
+
+    @Test
+    void exhaustedSubscriptionOffersOnlyHigherPlans() {
+        assertThat(bot.hasUpgrade(42)).isFalse();
+        activate();
+        assertThat(bot.hasUpgrade(42)).isTrue();
+        bot.startFromRecap(42, 99, new BotAiFlow.ResultCard("❗", java.util.List.of()));
+        assertThat(bot.subscription(42, "ai:upgrades", 99)).isTrue();
+        var markup = ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
+        verify(messenger).editMessage(eq(42L), eq(99), anyString(), markup.capture());
+        var actions = markup.getValue().getKeyboard().stream().flatMap(java.util.Collection::stream)
+                .map(InlineKeyboardButton::getCallbackData).toList();
+        assertThat(actions).contains("ai:plan:upgrade:plus", "ai:plan:upgrade:pro", "ai:plan:upgrade:max")
+                .doesNotContain("ai:plan:start", "ai:sub:manage", "ai:plan:downgrade:start");
+        assertThat(actions).contains("ai:backrecap");
+        assertThat(bot.subscription(42, "ai:plan:upgrade:plus", 99)).isTrue();
+        verify(messenger, times(2)).editMessage(eq(42L), eq(99), anyString(), markup.capture());
+        assertThat(markup.getValue().getKeyboard().getLast().getFirst().getCallbackData()).isEqualTo("ai:upgrades");
+        db.update("UPDATE recap_plans SET enabled=0 WHERE id<>'start'");
+        assertThat(bot.hasUpgrade(42)).isFalse();
+        assertThat(bot.subscription(42, "ai:upgrades")).isTrue();
+        verify(messenger).sendSensitive(eq(42L), anyString(), isNull());
+    }
+
+    @Test
+    void upgradesOpenedFromCompletedAnswerKeepFilterOnBack() {
+        activate();
+        when(messenger.sendWithKeyboardGetId(eq(42L), anyString(), any())).thenReturn(123);
+        assertThat(bot.subscription(42, "ai:upgrades")).isTrue();
+        assertThat(bot.subscription(42, "ai:plan:upgrade:plus", 123)).isTrue();
+        var markup = ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
+        verify(messenger).editMessage(eq(42L), eq(123), anyString(), markup.capture());
+        assertThat(markup.getValue().getKeyboard().getLast().getFirst().getCallbackData()).isEqualTo("ai:upgrades");
     }
 
     @Test
