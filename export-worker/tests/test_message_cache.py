@@ -130,35 +130,39 @@ class TestStoreAndRetrieve:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("version,keep", [("1", False), ("2", True), ("3", True)])
     async def test_version_migration_handles_artifact_only_partial_state(self, tmp_path, version, keep):
-        db_path = str(tmp_path / "partial_content.db")
-        artifact_dir = tmp_path / "artifacts"
-        artifact_dir.mkdir()
-        artifact_path = artifact_dir / "stale.txt"
-        artifact_path.write_text("stale", encoding="utf-8")
+        from pathlib import Path
 
-        first = MessageCache(db_path=db_path, artifact_dir=str(artifact_dir))
+        options = dict(
+            db_path=str(tmp_path / "partial_content.db"),
+            artifact_dir=str(tmp_path / "artifacts"),
+            artifact_enabled=True,
+            artifact_min_bytes=1,
+        )
+        source = tmp_path / "export.txt"
+        source.write_bytes(b"cached")
+        first = MessageCache(**options)
         await first.initialize()
-        await first._db.execute(
-            """
-            INSERT INTO export_artifacts(
-                chat_id, topic_id, scope, format_version, coverage_max_id,
-                message_count, file_size, file_path, last_accessed, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (123, 0, "full", 1, 1, 1, 5, str(artifact_path), time.time(), time.time()),
-        )
-        await first._db.execute(
-            "UPDATE cache_metadata SET value=? WHERE key='canonical_content_version'", (version,)
-        )
-        await first._db.commit()
-        await first.close()
+        try:
+            saved = await first.save_full_export_artifact(123, 0, 1, 1, str(source))
+            assert saved is not None
+            artifact_path = Path(saved[0])
+            assert artifact_path.read_bytes() == b"cached"
+            await first._db.execute(
+                "UPDATE cache_metadata SET value=? WHERE key='canonical_content_version'", (version,)
+            )
+            await first._db.commit()
+        finally:
+            await first.close()
 
-        migrated = MessageCache(db_path=db_path, artifact_dir=str(artifact_dir))
+        migrated = MessageCache(**options)
         await migrated.initialize()
         try:
             async with migrated._db.execute("SELECT COUNT(*) FROM export_artifacts") as cur:
                 assert (await cur.fetchone())[0] == int(keep)
             assert artifact_path.exists() == keep
+            assert await migrated.get_full_export_artifact(123, 0, 1, 1) == (saved if keep else None)
+            if keep:
+                assert artifact_path.read_bytes() == b"cached"
         finally:
             await migrated.close()
 
