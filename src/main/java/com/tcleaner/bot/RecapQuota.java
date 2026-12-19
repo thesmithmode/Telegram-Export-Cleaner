@@ -226,12 +226,13 @@ class RecapQuota {
 
     // Undo the latest-expiring holds first, leaving the earliest credits spent.
     private void returnPaid(Entry job, int amount) {
+        record Hold(String order, int points, int revoked) {}
         var allocations = db.query("""
-                SELECT a.order_id,a.points FROM recap_job_allocations a
+                SELECT a.order_id,a.points,a.revoked FROM recap_job_allocations a
                 LEFT JOIN recap_orders o ON o.id=a.order_id
                 LEFT JOIN recap_grants g ON g.id=substr(a.order_id,7) AND a.order_id LIKE 'grant:%'
                 WHERE a.job_id=? ORDER BY COALESCE(o.expires,g.expires) DESC,a.order_id DESC
-                """, (r,i) -> new Allocation(r.getString(1),r.getInt(2)), job.id);
+                """, (r,i) -> new Hold(r.getString(1),r.getInt(2),r.getInt(3)), job.id);
         if (allocations.isEmpty()) {
             changePaid(job.owner, job.order, amount); // gifts, legacy passes and holds created before migration
             return;
@@ -239,7 +240,8 @@ class RecapQuota {
         int left = amount;
         for (var allocation : allocations) {
             int refund = Math.min(left, allocation.points());
-            changePaid(job.owner, allocation.order(), refund);
+            int credit = refund - allocation.revoked();
+            if (credit > 0) changePaid(job.owner, allocation.order(), credit);
             left -= refund;
             if (left == 0) return;
         }

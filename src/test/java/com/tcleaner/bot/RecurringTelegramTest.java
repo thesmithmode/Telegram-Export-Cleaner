@@ -9,6 +9,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.core.io.ClassPathResource;
@@ -932,6 +933,33 @@ class RecurringTelegramTest {
         return payload;
     }
 
+    @ParameterizedTest
+    @CsvSource({"0,false,0", "1,false,1", "2,false,2", "0,true,0", "1,true,0", "2,true,1"})
+    void refundOfLegacyUpgradeCannotReissueHeldCredits(int baseLeft, boolean delivered, int expected) {
+        activate();
+        var upgrade = legacyUpgrade("plus");
+        assertThat(passes.recordUpgrade(42, upgrade, "XTR", 100, "upgrade")).isTrue();
+        db.update("UPDATE recap_orders SET remaining=?+(SELECT quota_delta FROM recap_adjustments)", baseLeft);
+        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/ai-analysis.sql")).execute(db.getDataSource());
+        var vault = RecapPassesTest.vault(db);
+        var quota = new RecapQuota(db, vault);
+        var export = vault.register(42, "fixture".getBytes());
+        var model = new AiProviders.Model("managed", 1024, null, null);
+        var pass = passes.active(42).orElseThrow();
+        quota.enqueue(42, pass, export, "summary", model, false, false, 2, 1);
+        var job = quota.pending().getFirst();
+        quota.reserve(job, 30000);
+        String delivery = delivered ? quota.checkpoint(job, 100, 0, 10, () ->
+                vault.rememberRecap(42, export, new AiVault.Credential("managed", pass.id(), true),
+                        "summary", false, model, "answer")) : null;
+        assertThat(passes.refundSubscription(42, upgrade, "XTR", 100, "upgrade")).isTrue();
+        assertThat(passes.refundSubscription(42, upgrade, "XTR", 100, "upgrade")).isFalse();
+        quota = new RecapQuota(db, vault);
+        if (delivered) assertThat(quota.delivered(42, export, delivery)).isTrue();
+        else quota.release(job);
+        assertThat(passes.active(42).orElseThrow().remaining()).isEqualTo(expected);
+    }
+
     @Test
     void legacyProratedUpgradeCannotChangeRenewalFromTheManagementScreen() throws Exception {
         activate();
@@ -1039,6 +1067,53 @@ class RecurringTelegramTest {
         assertThat(passes.active(42)).isEmpty();
         assertThat(bot.handle(refund(payload,"initial",100))).isTrue();
         assertThat(db.queryForObject("SELECT refunded FROM recap_orders WHERE charge='initial'",Integer.class)).isEqualTo(1);
+        assertThat(subscriptions.claimRenewalCancellations())
+                .containsExactly(new RecapSubscriptions.RenewalCancellation(42, "initial"));
+        subscriptions.renewalCancelled(new RecapSubscriptions.RenewalCancellation(42, "initial"));
+        assertThat(db.queryForObject("SELECT count(*) FROM recap_checkouts WHERE cancel_retry_at IS NOT NULL", Integer.class))
+                .isZero();
+        assertThat(passes.settle(42, payload, "XTR", 100, "late", end+2592000, true, false))
+                .isEqualTo(RecapPasses.Settlement.REVIEW);
+        assertThat(subscriptions.state(42)).isNull();
+    }
+
+    @Test
+    void refundAfterManualCancellationDoesNotRetryCancellation() {
+        int end = activate();
+        var payload = db.queryForObject("SELECT payload FROM recap_checkouts WHERE first_charge='initial'", String.class);
+        assertThat(subscriptions.setCancelled(42, "initial", true)).isTrue();
+        assertThat(passes.refundSubscription(42, payload, "XTR", 100, "initial")).isTrue();
+        assertThat(subscriptions.claimRenewalCancellations()).isEmpty();
+        assertThat(passes.settle(42, payload, "XTR", 100, "late", end+2592000, true, false))
+                .isEqualTo(RecapPasses.Settlement.REVIEW);
+        assertThat(subscriptions.state(42)).isNull();
+    }
+
+    @Test
+    void refundOfExpiredPeriodDoesNotRejectRenewalStillInTransit() {
+        activate();
+        var payload = db.queryForObject("SELECT payload FROM recap_checkouts WHERE first_charge='initial'", String.class);
+        int expired = db.queryForObject("SELECT unixepoch()-60", Integer.class);
+        db.update("UPDATE recap_orders SET expires=? WHERE charge='initial'", expired);
+        db.update("UPDATE recap_recurring SET expires=? WHERE charge='initial'", expired);
+        assertThat(passes.refundSubscription(42, payload, "XTR", 100, "initial")).isTrue();
+        assertThat(subscriptions.claimRenewalCancellations()).isEmpty();
+        assertThat(passes.settle(42, payload, "XTR", 100, "next", expired+2592000, true, false))
+                .isEqualTo(RecapPasses.Settlement.APPLIED);
+        assertThat(subscriptions.state(42).expires()).isEqualTo(expired+2592000);
+    }
+
+    @Test
+    void refundOfEarlierPeriodDoesNotStopANewerRenewal() {
+        int end = activate();
+        var payload = db.queryForObject("SELECT payload FROM recap_checkouts WHERE first_charge='initial'", String.class);
+        assertThat(passes.recordSubscription(42, payload, "XTR", 100, "next", end+2592000, true, false)).isTrue();
+        assertThat(passes.refundSubscription(42, payload, "XTR", 100, "initial")).isTrue();
+        assertThat(subscriptions.claimRenewalCancellations()).isEmpty();
+        assertThat(subscriptions.state(42).expires()).isEqualTo(end+2592000);
+        assertThat(passes.refundSubscription(42, payload, "XTR", 100, "next")).isTrue();
+        assertThat(subscriptions.claimRenewalCancellations())
+                .containsExactly(new RecapSubscriptions.RenewalCancellation(42, "initial"));
     }
 
     @Test

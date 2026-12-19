@@ -20,17 +20,19 @@ DELETE FROM main.recap_free_day;
 INSERT INTO main.recap_free_day (owner, day, used)
 SELECT owner, day, used FROM finance.recap_free_day;
 DELETE FROM main.recap_grants;
-INSERT INTO main.recap_grants (id, owner, expires, quota, remaining, plan_id, revoked)
-SELECT id, owner, expires, quota, remaining, plan_id, revoked FROM finance.recap_grants;
+-- Supply missing columns in older snapshots. A shared column in a
+-- NATURAL LEFT JOIN keeps the value from the snapshot, including NULL.
+INSERT INTO main.recap_grants (id, owner, expires, quota, remaining, plan_id, revoked, full_history)
+SELECT id, owner, expires, quota, remaining, plan_id, revoked, full_history FROM finance.recap_grants
+NATURAL LEFT JOIN (SELECT 0 AS full_history);
 DELETE FROM main.recap_job_allocations;
-INSERT INTO main.recap_job_allocations (job_id, order_id, points)
-SELECT job_id, order_id, points FROM finance.recap_job_allocations;
+INSERT INTO main.recap_job_allocations (job_id, order_id, points, revoked)
+SELECT job_id, order_id, points, revoked FROM finance.recap_job_allocations
+NATURAL LEFT JOIN (SELECT 0 AS revoked);
 DELETE FROM main.recap_jobs;
 INSERT INTO main.recap_jobs (owner, order_id, cost, id, export_id, created, stage, question, bonus, ceiling, plan_id, bytes, period, screen, tokens, cached, output, schedule_revision, schedule_run)
 SELECT owner, order_id, cost, id, export_id, created, stage, question, bonus, ceiling, plan_id, bytes, period, screen, tokens, cached, output, schedule_revision, schedule_run
 FROM finance.recap_jobs
--- Supply only missing columns in older snapshots. A shared column in a
--- NATURAL LEFT JOIN keeps the value from the snapshot, including NULL.
 NATURAL LEFT JOIN (SELECT NULL AS schedule_revision, NULL AS schedule_run);
 DELETE FROM main.recap_orders;
 INSERT INTO main.recap_orders (id, owner, price, quota, max_bytes, created, checkout, reserved_until, charge, expires, remaining, reminder, refunded, admin_ref, paid_day, paid_today, compensations, plan_id, plan_price, plan_quota, contract_charge)

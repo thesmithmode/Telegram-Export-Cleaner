@@ -403,10 +403,13 @@ class StarsAdminControllerTest {
     @Test
     void overlappingPeriodsCountOnceAndHoldsFollowTheirOriginalOrders() throws Exception {
         db.update("UPDATE recap_orders SET owner=42,expires=unixepoch()+600 WHERE id='invoice-beta'");
-        db.update("INSERT INTO recap_job_allocations VALUES('job-a','invoice-alpha',4),('job-a','invoice-beta',8)");
+        db.update("INSERT INTO recap_job_allocations(job_id,order_id,points) VALUES('job-a','invoice-alpha',4),('job-a','invoice-beta',8)");
         mvc.perform(get(API).with(user(DashboardTestUsers.admin())))
                 .andExpect(jsonPath("$.summary.activeSubscriptions").value(1))
                 .andExpect(jsonPath("$.summary.prepaidCredits").value(16));
+        db.update("UPDATE recap_job_allocations SET revoked=2 WHERE order_id='invoice-alpha'");
+        mvc.perform(get(API).with(user(DashboardTestUsers.admin())))
+                .andExpect(jsonPath("$.summary.prepaidCredits").value(14));
         db.update("UPDATE recap_orders SET refunded=1 WHERE id='invoice-alpha'");
         mvc.perform(get(API).with(user(DashboardTestUsers.admin())))
                 .andExpect(jsonPath("$.summary.prepaidCredits").value(11));

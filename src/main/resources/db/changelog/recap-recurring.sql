@@ -142,3 +142,7 @@ WHERE NOT EXISTS (SELECT 1 FROM recap_refunds r WHERE r.charge=p.charge)
 -- Existing token-only grants keep their original scope.
 ALTER TABLE recap_grants ADD COLUMN full_history INTEGER NOT NULL DEFAULT 0 CHECK(full_history IN (0,1));
 --rollback ALTER TABLE recap_grants DROP COLUMN full_history;
+
+--changeset app:recap-revoked-holds
+ALTER TABLE recap_job_allocations ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked BETWEEN 0 AND points);
+--rollback ALTER TABLE recap_job_allocations DROP COLUMN revoked;
