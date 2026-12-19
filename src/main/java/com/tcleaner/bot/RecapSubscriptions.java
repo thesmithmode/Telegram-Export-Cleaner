@@ -4,6 +4,8 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import com.tcleaner.ai.AiVault;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 
 /** Persistence for Telegram Stars recurring billing and the owner's selected plan. */
@@ -15,7 +17,14 @@ class RecapSubscriptions {
         }
         int offeredQuota() { return quota + quotaDelta; }
     }
-    record State(String plan, String charge, long expires, boolean cancelled, String pending, boolean changedPlan, int paidPrice, long updated) { }
+    record State(String plan, String charge, long expires, boolean cancelled, String pending, boolean changedPlan, int paidPrice, long updated) {
+        boolean renewalImminent() {
+            return !cancelled && expires <= java.time.Instant.now().getEpochSecond() + RENEWAL_GUARD_MINUTES * 60;
+        }
+    }
+
+    static final int RENEWAL_GUARD_MINUTES = 15;
+    static final String RENEWAL_SAFE = "(r.cancelled=1 OR r.expires>unixepoch()+" + RENEWAL_GUARD_MINUTES * 60 + ")";
     record Estimate(int amount,int points) { }
     private final JdbcTemplate db;
     RecapSubscriptions(JdbcTemplate db) { this.db = db; }
@@ -48,18 +57,41 @@ class RecapSubscriptions {
                 (rs,n)->new State(rs.getString(1),rs.getString(2),rs.getLong(3),rs.getInt(4)!=0,rs.getString(5),rs.getBoolean(6),rs.getInt(7),rs.getLong(8)),owner)
                 .stream().findFirst().orElse(null);
     }
-    record Balance(long remaining, long quota) {
-        boolean exhausted() { return quota > 0 && remaining == 0; }
+    record Balance(long remaining, long quota, long activeUntil, boolean exhausted, List<RecapPasses.Bucket> previous) {
+        boolean canReplace(State state) {
+            return activeUntil == state.expires() && !state.renewalImminent();
+        }
     }
 
+    // Only the current order defines the plan quota. Earlier purchases retain their own expiry.
     Balance balance(long owner) {
-        return db.queryForObject("""
-                SELECT SUM(o.remaining),SUM(o.quota) FROM recap_orders o JOIN recap_recurring r ON r.owner=o.owner
+        return db.query("""
+                SELECT o.remaining,o.quota,o.expires,
+                       o.plan_id=r.plan_id AND (
+                           (o.expires=r.expires AND (o.contract_charge IS NULL OR o.contract_charge=r.charge))
+                           OR (r.expires>unixepoch()+2592000 AND o.contract_charge=r.charge)
+                       ) AS current_order,
+                       o.expires=r.expires AND (%s) AS exhausted
+                FROM recap_orders o JOIN recap_recurring r ON r.owner=o.owner
                 WHERE o.owner=? AND o.refunded=0 AND o.charge IS NOT NULL AND o.plan_id IS NOT NULL
                   AND o.expires>unixepoch() AND o.expires<=unixepoch()+2592000
-                  AND (o.remaining>0 OR (o.expires=r.expires AND o.plan_id=r.plan_id
-                       AND (o.contract_charge IS NULL OR o.contract_charge=r.charge)))
-                """, (rs,n) -> new Balance(rs.getLong(1), rs.getLong(2)), owner);
+                ORDER BY o.expires,o.id
+                """.formatted(EXHAUSTED), rs -> {
+            long remaining = 0, quota = 0, activeUntil = 0;
+            boolean exhausted = false;
+            var previous = new ArrayList<RecapPasses.Bucket>();
+            while (rs.next()) {
+                if (rs.getBoolean("current_order")) {
+                    remaining += rs.getLong("remaining");
+                    quota += rs.getLong("quota");
+                    activeUntil = rs.getLong("expires");
+                    exhausted = rs.getBoolean("exhausted");
+                } else if (rs.getInt("remaining") > 0) {
+                    previous.add(new RecapPasses.Bucket(rs.getLong("expires"), rs.getInt("remaining")));
+                }
+            }
+            return new Balance(remaining, quota, activeUntil, exhausted, List.copyOf(previous));
+        }, owner);
     }
 
     // Both the draft and Telegram authorization must see a genuinely spent balance.
@@ -120,13 +152,13 @@ class RecapSubscriptions {
                   AND o.plan_id=r.plan_id AND o.refunded=0 AND o.charge IS NOT NULL
                   AND (o.contract_charge IS NULL OR o.contract_charge=r.charge)
                 WHERE r.owner=? AND r.expires>unixepoch() AND r.expires<=unixepoch()+2592000
-                  AND r.charge=? AND r.expires=? AND r.updated=?
+                  AND r.charge=? AND r.expires=? AND r.updated=? AND %s
                   AND EXISTS(SELECT 1 FROM recap_plans WHERE id=? AND enabled=1 AND revision=?)
                   AND CASE WHEN ? THEN (%s) ELSE r.plan_id<>? AND COALESCE(o.plan_price,o.price)<? END
                   AND (SELECT paused FROM recap_sales WHERE id=1)=0 AND NOT EXISTS(
                     SELECT 1 FROM recap_checkouts WHERE owner=r.owner AND reserved_until>unixepoch())
                 LIMIT 1
-                """.formatted(EXHAUSTED), payload, target.id(), target.price(), target.quota(), target.revision(), target.price(), target.quotaDelta(),
+                """.formatted(RENEWAL_SAFE, EXHAUSTED), payload, target.id(), target.price(), target.quota(), target.revision(), target.price(), target.quotaDelta(),
                 owner, active.charge(), active.expires(), active.updated(), target.id(), target.revision(),
                 restart, target.id(), target.price());
         if (created != 1) throw new AiVault.Unavailable();

@@ -374,7 +374,7 @@ public class BotAiFlow {
                     if (flow != null && flow.exportId == null && flow.nonce.equals(args[2])
                             && flow.screenId == screenId) {
                         clear(owner);
-                        finishKeyScreen(owner, flow, "cancelled");
+                        finishKeyScreen(owner, flow, null);
                     } else {
                         say(owner, "expired");
                     }
@@ -2930,8 +2930,8 @@ public class BotAiFlow {
             Flow parent = flow.setupParent;
             parent.screenId = flow.screenId;
             replace(owner, parent);
-            pickRecapProfile(owner, parent, "cancelled".equals(result) ? null : result);
-        } else if (flow.screenId > 0) {
+            pickRecapProfile(owner, parent, result);
+        } else if (flow.screenId > 0 || result == null) {
             showKeys(owner, flow.screenId, result);
         } else {
             say(owner, result);

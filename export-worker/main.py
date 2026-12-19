@@ -109,6 +109,7 @@ class ExportWorker:
     _SEND_MARKER_TTL_SECONDS = 60 * 60
     _DELIVERY_STARTED_TTL_SECONDS = 7 * 24 * 60 * 60
     _SEND_HEARTBEAT_INTERVAL_SECONDS = 30.0
+    _FAILURE_NOTICE_TTL_SECONDS = 180
     _CANCEL_FINALIZATION_RETRY_INTERVAL_SECONDS = 1.0
     _CLAIM_SEND_STAGE_SCRIPT = (
         "if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end; "
@@ -1285,19 +1286,26 @@ class ExportWorker:
         try:
             if redis is None:
                 raise RuntimeError("Redis unavailable")
-            await redis.set(key, str(job.user_chat_id), ex=180)
+            await redis.set(key, str(job.user_chat_id), ex=self._FAILURE_NOTICE_TTL_SECONDS)
         except Exception:
             # The terminal event can still update the original card safely.
             logger.warning("Cannot fence failure notice for %s", job.task_id, exc_info=True)
             yield False
             return
+
+        # A slow Telegram request or its 429 retry can outlast the crash timeout.
+        async def renew_pending():
+            while True:
+                await asyncio.sleep(self._SEND_HEARTBEAT_INTERVAL_SECONDS)
+                await self._redis_ops.safe_expire(key, self._FAILURE_NOTICE_TTL_SECONDS)
+
+        heartbeat = asyncio.create_task(renew_pending())
         try:
             yield True
         finally:
-            try:
-                await redis.delete(key)
-            except Exception:
-                logger.warning("Could not release failure notice for %s", job.task_id, exc_info=True)
+            heartbeat.cancel()
+            await asyncio.gather(heartbeat, return_exceptions=True)
+            await self._redis_ops.safe_delete(key)
 
     async def _has_interactive_failure_card(self, job: ExportRequest) -> bool:
         if not job.user_chat_id or not is_interactive_export_task(job.task_id):

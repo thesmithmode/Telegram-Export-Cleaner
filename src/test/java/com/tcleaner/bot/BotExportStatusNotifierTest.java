@@ -66,6 +66,23 @@ class BotExportStatusNotifierTest {
     }
 
     @Test
+    void undeletableCardDoesNotRepeatConfirmedFailureOrOfferASecondButton() {
+        var producer = mock(ExportJobProducer.class);
+        var messenger = mock(BotMessenger.class);
+        runTaskMessageActions(messenger);
+        var users = mock(BotUserUpserter.class);
+        when(users.resolveLanguage(42L)).thenReturn(BotLanguage.RU);
+        when(producer.getQueueMessageRef("task")).thenReturn(new ExportJobProducer.QueueMessageRef(42L, 7));
+        when(producer.hasFailureNotice("task", 42L)).thenReturn(true);
+        when(messenger.deleteSensitiveMessage(42L, 7)).thenReturn(false);
+        var notifier = new BotExportStatusNotifier(producer, messenger, new BotI18n(messageSource()), users);
+        notifier.handle(StatsEventPayload.builder().type(StatsEventType.EXPORT_FAILED)
+                .taskId("task").botUserId(42L).source("bot").build());
+        verify(messenger).tryEditMessageWithoutKeyboardWithOutcome(42L, 7, "Статус экспорта task в отдельном сообщении.");
+        verify(messenger, never()).tryEditMessageWithOutcome(anyLong(), anyInt(), anyString(), any());
+    }
+
+    @Test
     void deliveredDocumentReplacesProgressWithoutAnotherCompletionBubble() {
         var producer = mock(ExportJobProducer.class);
         var messenger = mock(BotMessenger.class);
