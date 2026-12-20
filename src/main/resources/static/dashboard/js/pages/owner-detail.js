@@ -17,11 +17,12 @@
         const status = document.getElementById("owner-detail-status");
         const content = document.getElementById("owner-detail-content");
         try {
-            const [detail, rights, usage, plans] = await Promise.all([
+            const [detail, rights, usage, plans, overrides] = await Promise.all([
                 fetchJson(`/dashboard/api/stars/users/${encodeURIComponent(owner)}`),
                 fetchJson("/dashboard/api/stars/rights", { owner, size: 100 }),
                 fetchJson("/dashboard/api/stars/usage", { owner, size: 100 }),
-                fetchJson("/dashboard/api/stars/plans")
+                fetchJson("/dashboard/api/stars/plans"),
+                fetchJson("/dashboard/api/stars/overrides", { owner })
             ]);
             const identity = document.getElementById("user-identity");
             if (identity) {
@@ -73,11 +74,88 @@
                     await load();
                 } catch (error) { status.textContent = `Ошибка: ${error.message}`; submit.disabled = false; }
             };
-            const children = [controls, form, el("p", { text: `Первая покупка: ${c.firstPurchases} · Повторные: ${c.repeatPurchases} · Автопродления: ${c.renewals} · Подарки: ${c.gifts}` })];
+            const personal = el("form");
+            const personalPlan = el("select", { "aria-label": "Тариф для персонального лимита" });
+            for (const plan of plans) personalPlan.append(el("option", { value: plan.id, text: plan.id }));
+            const personalQuota = el("input", { type: "number", min: 0, max: 10000, required: true, placeholder: "Лимит", "aria-label": "Персональный лимит" });
+            const personalReason = el("input", { type: "text", maxLength: 500, required: true, placeholder: "Причина" });
+            const personalSave = el("button", { type: "submit", class: "btn", text: "Сохранить лимит" });
+            const personalReset = el("button", { type: "button", class: "btn", text: "Сбросить лимит" });
+            function selectPersonal() {
+                const current = overrides.find(item => item.planId === personalPlan.value);
+                personalQuota.value = current ? current.quota : "";
+                personalReset.disabled = !current;
+            }
+            personalPlan.onchange = selectPersonal;
+            selectPersonal();
+            async function changePersonal(reset) {
+                if (!personalReason.value.trim() || (!reset && !personal.reportValidity())) return;
+                if (!window.confirm(`${reset ? "Сбросить" : "Сохранить"} персональный лимит?`)) return;
+                personalSave.disabled = personalReset.disabled = true;
+                try {
+                    const response = await fetchPost("/dashboard/api/stars/override", { owner: Number(owner),
+                        planId: personalPlan.value, quota: reset ? null : Number(personalQuota.value),
+                        reset, reason: personalReason.value.trim() });
+                    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                    await load();
+                } catch (error) { status.textContent = `Ошибка: ${error.message}`; personalSave.disabled = false; selectPersonal(); }
+            }
+            personal.onsubmit = event => { event.preventDefault(); changePersonal(false); };
+            personalReset.onclick = () => changePersonal(true);
+            personal.append(personalPlan, personalQuota, personalReason, personalSave, personalReset);
+            const children = [controls, form, el("h3", { text: "Персональный лимит" }), personal,
+                el("p", { text: `Первая покупка: ${c.firstPurchases} · Повторные: ${c.repeatPurchases} · Автопродления: ${c.renewals} · Подарки: ${c.gifts}` })];
             if (c.unknownPayments) children.push(el("p", { text: `Платежи без данных о договоре: ${c.unknownPayments}` }));
             if (!god) {
-                children.push(list("Действующие права и остатки", rights.content.map(r =>
-                    `${r.source} · ${r.planId} · ${r.remaining} / ${r.quota} · до ${date(r.expires)}`)));
+                const balances = el("div", null, el("h3", { text: "Действующие права и остатки" }));
+                for (const r of rights.content) {
+                    const entry = el("div", null, el("p", { text:
+                        `${r.source} · ${r.planId} · ${r.remaining} / ${r.quota} · до ${date(r.expires)}` }));
+                    if (["free", "paid", "gift"].includes(r.source)) {
+                        const edit = el("form");
+                        const operation = el("select", { "aria-label": "Изменение остатка" },
+                            el("option", { value: "add", text: "Добавить" }),
+                            el("option", { value: "subtract", text: "Списать" }),
+                            el("option", { value: "set", text: "Установить" }));
+                        const amount = el("input", { type: "number", min: 0, max: 10000, required: true, "aria-label": "Количество" });
+                        const why = el("input", { type: "text", maxLength: 500, required: true, placeholder: "Причина" });
+                        const save = el("button", { type: "submit", class: "btn", text: "Изменить остаток" });
+                        edit.append(operation, amount, why, save);
+                        edit.onsubmit = async event => {
+                            event.preventDefault();
+                            if (!window.confirm(`Изменить остаток пользователя ${owner}?`)) return;
+                            save.disabled = true;
+                            try {
+                                const response = await fetchPost("/dashboard/api/stars/balance", {
+                                    owner: Number(owner), source: r.source, planId: r.planId, expires: r.expires,
+                                    grantId: r.grantId, operation: operation.value, amount: Number(amount.value),
+                                    expectedRemaining: r.remaining, reason: why.value.trim()
+                                });
+                                if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                                await load();
+                            } catch (error) { status.textContent = `Ошибка: ${error.message}`; save.disabled = false; }
+                        };
+                        entry.append(edit);
+                        if (r.source === "gift" && r.grantId) {
+                            const revoke = el("button", { type: "button", class: "btn", text: "Отозвать подарок" });
+                            revoke.onclick = async () => {
+                                const reason = window.prompt("Причина отзыва подарка:");
+                                if (!reason || !reason.trim() || !window.confirm("Отозвать подарок?")) return;
+                                revoke.disabled = true;
+                                try {
+                                    const response = await fetchPost("/dashboard/api/stars/gift/revoke", {
+                                        owner: Number(owner), grantId: r.grantId, reason: reason.trim()
+                                    });
+                                    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                                    await load();
+                                } catch (error) { status.textContent = `Ошибка: ${error.message}`; revoke.disabled = false; }
+                            };
+                            entry.append(revoke);
+                        }
+                    }
+                    balances.append(entry);
+                }
+                children.push(balances);
                 children.push(el("p", { text: `Потрачено: ${c.spent} · Бесплатно: ${c.freeSpent}` }));
             }
             children.push(el("p", { text: "Дата старого заказа может быть датой создания счёта, а не оплаты." }));
