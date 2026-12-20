@@ -93,17 +93,22 @@ public class StarsAdminController {
                           String prepaidReserveUsd, long prepaidCredits, String usdPerCredit, long paymentsToReview,
                           boolean hasPaidPlans, String missing) { }
     public record Order(String id, long owner, int remaining, int quota, long expires, String status,
-                        int version, int compensations) { }
+                        int version, int compensations, String username) { }
     public record Page<T>(List<T> content, int number, int size, long totalPages, long totalElements) { }
     public record Overview(Summary summary, Page<Order> orders) { }
-    public record PaymentReview(String charge, String owner, int price, Long created, Long retryAfter, String kind) { }
+    public record PaymentReview(String charge, String owner, int price, Long created, Long retryAfter, String kind, String username) { }
     public record Balance(long owner, String source, String planId, long expires, int remaining, int quota,
                           String status, String grantId, boolean lifetimePremium, boolean temporaryPremium, String username) { }
     public record Usage(long id, long owner, long created, String kind, String planId, int delta,
-                        int bytes, int tokens, int cached, int output, String actor, String reason) { }
+                        int bytes, int tokens, int cached, int output, String actor, String reason, String username) { }
     public record Plan(String id, int price, int quota, boolean enabled, int revision,
                        String reserveUsd, String revenueUsd) { }
     public record Override(long owner, String planId, int quota) { }
+
+    private String usernameExpression(String owner) {
+        boolean exists = Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name='bot_users')", Boolean.class));
+        return exists ? "(SELECT username FROM bot_users u WHERE u.bot_user_id=" + owner + ")" : "NULL";
+    }
 
     @GetMapping("/api/stars")
     @ResponseBody
@@ -143,12 +148,13 @@ public class StarsAdminController {
                 USD_PER_CREDIT.toPlainString(), rs.getLong("pending"), hasPaidPlans(), missing));
         var entries = db.query("""
                 SELECT admin_ref, owner, remaining, quota, expires, compensations,
+                       %s username,
                        CASE WHEN refunded=1 THEN 'REFUNDED' WHEN expires>unixepoch()+2592000 THEN 'QUEUED'
                             WHEN expires>unixepoch() THEN 'ACTIVE' ELSE 'EXPIRED' END AS status
                 FROM recap_orders WHERE charge IS NOT NULL
                 ORDER BY expires DESC, admin_ref LIMIT ? OFFSET ?
-                """, (rs, row) -> new Order(rs.getString(1), rs.getLong(2), rs.getInt(3), rs.getInt(4),
-                rs.getLong(5), rs.getString(7), rs.getInt(6), rs.getInt(6)), size, (long) page * size);
+                """.formatted(usernameExpression("recap_orders.owner")), (rs, row) -> new Order(rs.getString(1), rs.getLong(2), rs.getInt(3), rs.getInt(4),
+                rs.getLong(5), rs.getString("status"), rs.getInt(6), rs.getInt(6), rs.getString("username")), size, (long) page * size);
         long total = summary.subscriptions();
         return new Overview(summary, new Page<>(entries, page, size, (total + size - 1) / size, total));
     }
@@ -169,12 +175,13 @@ public class StarsAdminController {
                 """;
         long total = db.queryForObject("SELECT COUNT(*) " + payments, Long.class, filter, filter);
         var entries = db.query("""
-                SELECT p.charge,p.owner,p.price,p.created,q.retry_after,p.kind
+                SELECT p.charge,p.owner,p.price,p.created,q.retry_after,p.kind,
+                       %s username
                 %s
                 ORDER BY p.created DESC,p.charge LIMIT ? OFFSET ?
-                """.formatted(payments), (rs, row) -> new PaymentReview(rs.getString(1), rs.getString(2),
+                """.formatted(usernameExpression("p.owner"), payments), (rs, row) -> new PaymentReview(rs.getString(1), rs.getString(2),
                 rs.getInt(3), rs.getString(4) == null ? null : rs.getLong(4),
-                rs.getString(5) == null ? null : rs.getLong(5), rs.getString(6)),
+                rs.getString(5) == null ? null : rs.getLong(5), rs.getString(6), rs.getString(7)),
                 filter, filter, size, (long) page * size);
         return new Page<>(entries, page, size, (total + size - 1) / size, total);
     }
@@ -316,11 +323,12 @@ public class StarsAdminController {
         long offset = (long) page * size;
         Object[] args = owner == null ? new Object[] { size, offset } : new Object[] { owner, size, offset };
         List<Usage> rows = db.query("""
-                SELECT id,owner,created,kind,plan_id,delta,bytes,tokens,cached,output,actor,reason
-                FROM recap_usage""" + where + " ORDER BY created DESC,id DESC LIMIT ? OFFSET ?",
+                SELECT id,owner,created,kind,plan_id,delta,bytes,tokens,cached,output,actor,reason,
+                       %s username
+                FROM recap_usage""".formatted(usernameExpression("recap_usage.owner")) + where + " ORDER BY created DESC,id DESC LIMIT ? OFFSET ?",
                 (rs, row) -> new Usage(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getString(4),
                 rs.getString(5), rs.getInt(6), rs.getInt(7), rs.getInt(8), rs.getInt(9), rs.getInt(10),
-                rs.getString(11), rs.getString(12)), args);
+                rs.getString(11), rs.getString(12), rs.getString(13)), args);
         long count = total == null ? 0 : total;
         return new Page<>(rows, page, size, (count + size - 1) / size, count);
     }

@@ -81,6 +81,20 @@ class StarsAdminControllerTest {
     }
 
     @Test
+    void starRowsExposeUsernameAndKeepOwnerId() throws Exception {
+        db.update("INSERT INTO bot_users(bot_user_id,username,first_seen,last_seen) VALUES(42,'alice','2020','2020')");
+        db.update("INSERT INTO recap_payment_review(charge,owner,payload,price,created) VALUES('review-user',42,'p',1,3)");
+        mvc.perform(get(API).with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.orders.content[?(@.owner == 42)].username").value("alice"));
+        mvc.perform(get(API + "/usage").param("owner", "42").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.content[0].owner").value(42))
+                .andExpect(jsonPath("$.content[0].username").value("alice"));
+        mvc.perform(get(API + "/payment-review").param("owner", "42").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.content[0].owner").value("42"))
+                .andExpect(jsonPath("$.content[0].username").value("alice"));
+    }
+
+    @Test
     void giftCanExcludeHistoryWhileOldRequestsKeepIt() throws Exception {
         postJson(API + "/gift", "{\"owner\":88,\"planId\":\"plus\",\"quota\":5,\"days\":7,\"reason\":\"gift\",\"fullHistory\":false}")
                 .andExpect(status().isNoContent());
@@ -332,11 +346,11 @@ class StarsAdminControllerTest {
     void userCardLinksToTheMatchingAccessFilter() throws Exception {
         mvc.perform(get("/dashboard/user/42").with(user(DashboardTestUsers.admin())))
                 .andExpect(status().isOk())
-                .andExpect(content().string(org.hamcrest.Matchers.containsString("/dashboard/stars?owner=42")));
+                .andExpect(content().string(org.hamcrest.Matchers.containsString("#owner-detail")));
         mvc.perform(get("/dashboard/stars").param("owner", "42").with(user(DashboardTestUsers.admin())))
                 .andExpect(status().isOk())
                 .andExpect(content().string(org.hamcrest.Matchers.matchesPattern(
-                        "(?s).*<input[^>]*id=\"stars-owner-filter\"[^>]*value=\"42\"[^>]*>.*")));
+                        "(?s).*<input[^>]*id=\"stars-payment-owner\"[^>]*value=\"42\"[^>]*>.*")));
     }
 
     @Test

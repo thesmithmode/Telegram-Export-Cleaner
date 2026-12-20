@@ -11,13 +11,11 @@
         dateStyle: "medium", timeStyle: "short", timeZone: "Europe/Moscow"
     });
     const actionDialog = get("dialog");
-    const giftDialog = get("gift-dialog");
-    const tabs = ["rights", "payments", "history", "plans", "compensations", "orders-tab", "summary-tab"];
+    const tabs = ["payments", "history", "plans", "compensations", "orders-tab", "summary-tab"];
     const pages = { rights: 0, usage: 0, orders: 0, payments: 0 };
     const pageData = {};
     let activeTab = "payments";
-    let rightsRequest = 0;
-    let activeAction = null;
+        let activeAction = null;
     let busy = false;
     let lastSummary = null;
 
@@ -31,10 +29,8 @@
         busy = value;
         root.setAttribute("aria-busy", String(value));
         get("refresh").disabled = value;
-        get("gift-open").disabled = value || !pageData.plans?.some(plan => plan.id !== "free");
-        updatePremiumButton();
         switches();
-        for (const [prefix, key] of [["rights-", "rights"], ["usage-", "usage"], ["", "orders"], ["payments-", "payments"]]) {
+        for (const [prefix, key] of [["usage-", "usage"], ["", "orders"], ["payments-", "payments"]]) {
             const data = pageData[key];
             if (!data) continue;
             get(prefix + "prev").disabled = value || data.number <= 0;
@@ -114,58 +110,15 @@
         row.append(td);
         return td;
     }
-    function ownerCell(row, owner) {
+    function ownerCell(row, owner, username) {
         const link = document.createElement("a");
         link.href = "/dashboard/user/" + encodeURIComponent(owner);
-        text(link, owner);
+        text(link, (username ? "@" + username.replace(/^@+/, "") + " · " : "") + owner);
         cell(row, "").append(link);
     }
-    function premium(owner, enabled) {
-        if (!validOwner(owner) || Number(owner) >= 2 ** 52) {
-            notice(labels.owner, true);
-            get("owner-filter").focus();
-            return;
-        }
-        ask(enabled ? labels.give : labels.revoke, 'Telegram ID ' + owner + ' · ' + labels.benefit,
-            api + "/premium", { owner: Number(owner), enabled }, "post");
-    }
-
-    function hasPremium(owner) {
-        return pageData.rights?.content.some(item => item.lifetimePremium && item.owner === Number(owner));
-    }
-
-    function updatePremiumButton() {
-        get("premium").disabled = busy || Boolean(hasPremium(get("owner-filter").value.trim()));
-    }
-
-    function rightRow(item) {
-        const row = document.createElement("tr");
-        const lifetime = item.source === "premium";
-        const link = document.createElement("a");
-        link.href = "/dashboard/user/" + encodeURIComponent(item.owner);
-        text(link, (item.username ? "@" + item.username + " · " : "") + item.owner);
-        cell(row, "").append(link);
-        cell(row, item.temporaryPremium ? "🎁 Premium" : labels[item.source] || item.source);
-        cell(row, lifetime ? "—" : planName(item.planId));
-        cell(row, lifetime ? labels.unlimited : date(item.expires));
-        cell(row, lifetime ? "—" : number.format(item.remaining) + " / " + number.format(item.quota));
-        const actions = cell(row, "");
-        function action(title, onClick) {
-            const button = document.createElement("button");
-            button.type = "button";
-            button.className = "btn btn--sm";
-            button.textContent = title;
-            button.addEventListener("click", onClick);
-            actions.append(button);
-        }
-        if (!lifetime && item.source !== "compensation") action(labels.edit, () => openBalance(item));
-        if (lifetime) action(labels.revoke, () => premium(item.owner, false));
-        return row;
-    }
-
     function orderRow(order) {
         const row = document.createElement("tr");
-        ownerCell(row, order.owner);
+        ownerCell(row, order.owner, order.username);
         cell(row, labels[order.status.toLowerCase()] || order.status);
         cell(row, date(order.expires));
         const remaining = document.createElement("bdi");
@@ -199,7 +152,7 @@
     function usageRow(item) {
         const row = document.createElement("tr");
         cell(row, expiry.format(new Date(Number(item.created) * 1000)));
-        ownerCell(row, item.owner);
+        ownerCell(row, item.owner, item.username);
         cell(row, labels[item.kind] || item.kind);
         cell(row, planName(item.planId));
         cell(row, `${item.delta > 0 ? "+" : ""}${number.format(item.delta)}`);
@@ -233,37 +186,12 @@
         pageControls(prefix, result, key, load);
     }
 
-    async function loadRights(page = pages.rights) {
-        const value = get("owner-filter").value.trim();
-        if (value && !validOwner(value)) throw new Error("owner");
-        const request = ++rightsRequest;
-        const [data, account] = await Promise.all([
-            fetchJson(api + "/rights?" + query(value, page)),
-            value ? fetchJson(api + "/account?owner=" + value) : null
-        ]);
-        if (request !== rightsRequest || value !== get("owner-filter").value.trim()) return;
-        for (const field of ["history-owner", "payment-owner"]) get(field).value = value;
-        get("usage-ledger").hidden = get("orders").hidden = get("payments-ledger").hidden = true;
-        pages.usage = pages.payments = 0;
-        get("account").hidden = get("personal").hidden = !account;
-        if (account) {
-            const totals = (credits, free) => labels.points + " · " + number.format(credits)
-                + " / " + labels.calls + " · " + number.format(free);
-            text(get("account-title"), "Telegram ID " + value);
-            text(get("balance"), totals(account.remainingCredits, account.remainingFree));
-            text(get("spent"), totals(account.spentCredits, account.spentFree));
-        }
-
-        renderPage("rights-", data, rightRow, "rights", loadRights);
-        updatePremiumButton();
-        if (account && get("personal").open) await loadOverrides();
-    }
     async function loadUsage(page = pages.usage) {
         const value = get("history-owner").value.trim();
         if (value && !validOwner(value)) throw new Error("owner");
         const data = await fetchJson(api + "/usage?" + query(value, page));
         if (value !== get("history-owner").value.trim()) return;
-        get("orders").hidden = Boolean(value);
+
         renderPage("usage-", data, usageRow, "usage", loadUsage);
     }
     async function loadPayments(page = pages.payments) {
@@ -273,7 +201,7 @@
         if (value !== get("payment-owner").value.trim()) return;
         renderPage("payments-", data, item => {
             const row = document.createElement("tr");
-            ownerCell(row, item.owner);
+            ownerCell(row, item.owner, item.username);
             cell(row, item.charge);
             cell(row, number.format(item.price));
             cell(row, item.created ? date(item.created) : "—");
@@ -310,17 +238,6 @@
         pageData.plans = plans;
         const body = get("plans-body");
         fillRows(body, plans.map(planRow));
-        for (const selectId of ["gift-plan", "override-plan"]) {
-            const select = get(selectId);
-            const old = select.value;
-            select.replaceChildren(...plans.filter(plan => selectId !== "gift-plan" || plan.id !== "free").map(plan => {
-                const option = document.createElement("option");
-                option.value = plan.id;
-                option.textContent = `${planName(plan.id)} · ${plan.quota}`;
-                return option;
-            }));
-            if (old && !(selectId === "gift-plan" && old === "free") && plans.some(plan => plan.id === old)) select.value = old;
-        }
         get("plans-ledger").hidden = false;
         switches();
     }
@@ -369,19 +286,6 @@
         return row;
     }
 
-    function openBalance(item) {
-        activeAction = item;
-        text(get("question"), labels.edit + " · " + item.owner);
-        text(get("detail"), `${labels[item.source] || item.source} · ${item.planId} · ${number.format(item.remaining)} / ${number.format(item.quota)}`);
-        get("operation").value = "add";
-        get("amount").value = "1";
-        get("action-reason").value = "";
-        get("balance-fields").hidden = false;
-        get("amount").disabled = false;
-        get("action-reason").required = true;
-        get("confirm").textContent = labels.save;
-        actionDialog.showModal();
-    }
     function ask(title, details, path, body, method) {
         activeAction = { path, body, method, confirmOnly: true };
         text(get("question"), title);
@@ -426,58 +330,6 @@
         }
     }
 
-    async function submitGift(event) {
-        event.preventDefault();
-        if (busy) return;
-        const target = get("gift-owner");
-        if (!validOwner(target.value.trim())) {
-            target.setCustomValidity(labels.owner);
-            target.reportValidity();
-            return;
-        }
-        setBusy(true);
-        try {
-            const status = await post(api + "/gift", {
-                owner: Number(get("gift-owner").value), planId: get("gift-plan").value,
-                quota: Number(get("gift-quota").value), days: Number(get("gift-days").value),
-                reason: get("gift-reason").value.trim()
-            });
-            giftDialog.close();
-            notice(status === 204 ? labels.done : labels.error, status !== 204);
-            if (status === 204) {
-                get("owner-filter").value = get("gift-owner").value.trim();
-                get("gift-reason").value = "";
-                pages.rights = 0;
-                await activateTab("rights");
-            }
-        } catch {
-            notice(labels.unknown, true);
-            await loadRights();
-        } finally { setBusy(false); }
-    }
-    async function submitOverride(event, reset = false) {
-        event?.preventDefault();
-        const ownerValue = get("owner-filter").value.trim();
-        const reason = get("override-reason").value.trim();
-        if (!validOwner(ownerValue) || !reason) {
-            notice(labels.owner + " / " + labels.reason, true);
-            return;
-        }
-        setBusy(true);
-        try {
-            const status = await post(api + "/override", {
-                owner: Number(ownerValue), planId: get("override-plan").value,
-                quota: reset ? null : Number(get("override-quota").value), reset, reason
-            });
-            notice(status === 204 ? labels.done : labels.conflict, status !== 204);
-            get("override-reason").value = "";
-            await loadRights();
-        } catch {
-            notice(labels.unknown, true);
-            await loadRights();
-        } finally { setBusy(false); }
-    }
-
     async function reloadActive() {
         setBusy(true);
         try {
@@ -490,7 +342,7 @@
     }
 
     function loadTab(name) {
-        return { rights: loadRights, history: loadUsage, plans: loadPlans, payments: loadPayments, compensations: () => Promise.resolve(), "orders-tab": loadOrders, "summary-tab": loadOrders }[name]();
+        return { history: loadUsage, plans: loadPlans, payments: loadPayments, compensations: () => Promise.resolve(), "orders-tab": loadOrders, "summary-tab": loadOrders }[name]();
     }
 
     function activateTab(name) {
@@ -529,65 +381,22 @@
 
     onReady(() => {
         bindHints();
-        for (const [field, search] of [["owner-filter", "rights"], ["history-owner", "history"], ["payment-owner", "payments"]]) {
+        for (const [field, search] of [["history-owner", "history"], ["payment-owner", "payments"]]) {
             get(field).addEventListener("keydown", event => {
                 if (event.key === "Enter") get("search-" + search).click();
             });
         }
         get("history-owner").addEventListener("input", () => {
-            get("usage-ledger").hidden = get("orders").hidden = true;
+            get("usage-ledger").hidden = true;
         });
         get("payment-owner").addEventListener("input", () => { get("payments-ledger").hidden = true; });
         for (const tab of tabs) get("tab-" + tab).addEventListener("click", () => activateTab(tab));
         get("refresh").addEventListener("click", reloadActive);
-        get("premium").addEventListener("click", () => premium(get("owner-filter").value.trim(), true));
         get("search-payments").addEventListener("click", () => safeLoad(() => loadPayments(0)));
-        get("search-rights").addEventListener("click", () => safeLoad(() => loadRights(0)));
         get("search-history").addEventListener("click", () => safeLoad(() => loadUsage(0)));
-        get("owner-filter").addEventListener("input", () => {
-            rightsRequest++;
-            get("account").hidden = get("personal").hidden = get("rights-ledger").hidden = true;
-            get("personal").open = false;
-            get("override-reason").value = "";
-            updatePremiumButton();
-        });
-        get("personal").addEventListener("toggle", () => {
-            if (get("personal").open) loadOverrides();
-        });
-        get("override-plan").addEventListener("change", () => loadOverrides());
-        get("override-form").addEventListener("submit", event => submitOverride(event));
-        get("override-reset").addEventListener("click", () => submitOverride(null, true));
         get("cancel").addEventListener("click", () => actionDialog.close());
         get("action-form").addEventListener("submit", submitAction);
-        get("gift-owner").addEventListener("input", event => event.target.setCustomValidity(""));
-        get("gift-open").addEventListener("click", () => {
-            get("gift-owner").setCustomValidity?.("");
-            get("gift-owner").value = get("owner-filter").value.trim();
-            get("gift-days").value = "30";
-            const plan = pageData.plans?.find(item => item.id === get("gift-plan").value);
-            if (plan) get("gift-quota").value = plan.quota;
-            giftDialog.showModal();
-        });
-        get("gift-cancel").addEventListener("click", () => giftDialog.close());
-        get("gift-form").addEventListener("submit", submitGift);
-        get("gift-plan").addEventListener("change", () => {
-            const plan = pageData.plans?.find(item => item.id === get("gift-plan").value);
-            if (plan) get("gift-quota").value = plan.quota;
-        });
         return reloadActive();
     });
 
-    async function loadOverrides() {
-        const user = get("owner-filter").value.trim();
-        if (!validOwner(user)) return;
-        get("override-quota").value = "";
-        get("override-reset").disabled = true;
-        try {
-            const items = await fetchJson(api + "/overrides?owner=" + encodeURIComponent(user));
-            if (user !== get("owner-filter").value.trim()) return;
-            const row = items.find(item => item.planId === get("override-plan").value);
-            get("override-reset").disabled = !row;
-            get("override-quota").value = row ? row.quota : "";
-        } catch { notice(labels.error, true); }
-    }
 })();

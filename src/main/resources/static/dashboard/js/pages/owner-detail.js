@@ -159,8 +159,26 @@
                 children.push(el("p", { text: `Потрачено: ${c.spent} · Бесплатно: ${c.freeSpent}` }));
             }
             children.push(el("p", { text: "Дата старого заказа может быть датой создания счёта, а не оплаты." }));
-            children.push(list("Покупки", detail.purchases.map(p =>
-                `${date(p.created)} · ${{ purchase: "покупка", renewal: "автопродление", unknown: "тип неизвестен" }[p.kind]} · ${p.plan || "—"} · ${p.price} ⭐ · ${p.refunded ? "возврат" : "оплачено"}${god ? "" : ` · ${p.remaining} / ${p.quota} · до ${date(p.expires)}`}`)));
+            const purchases = el("div", null, el("h3", { text: "Покупки" }));
+            for (const p of detail.purchases) {
+                const row = el("div", null, el("p", { text: `${date(p.created)} · ${{ purchase: "покупка", renewal: "автопродление", unknown: "тип неизвестен" }[p.kind]} · ${p.plan || "—"} · ${p.price} ⭐ · ${p.refunded ? "возврат" : "оплачено"}${god ? "" : ` · ${p.remaining} / ${p.quota} · до ${date(p.expires)}`}` }));
+                if (!god && !p.refunded && p.expires > Date.now() / 1000 && p.expires <= Date.now() / 1000 + 2592000 && p.remaining < p.quota && p.compensations < 5 && /^[0-9a-f]{32}$/.test(p.id)) {
+                    const credit = el("button", { type: "button", class: "btn", text: "Компенсация +1" });
+                    credit.onclick = async () => {
+                        if (!window.confirm(`Начислить +1 пользователю ${owner}?`)) return;
+                        credit.disabled = true;
+                        try {
+                            const response = await fetchPost(`/dashboard/api/stars/${p.id}/compensate`, { remaining: p.remaining, version: p.compensations });
+                            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                            await load();
+                        } catch (error) { status.textContent = `Ошибка: ${error.message}`; credit.disabled = false; }
+                    };
+                    row.append(credit);
+                }
+                purchases.append(row);
+            }
+            if (!detail.purchases.length) purchases.append(el("p", { text: "Нет записей" }));
+            children.push(purchases);
             children.push(list("Подарки", detail.gifts.map(g =>
                 `${g.plan} · до ${date(g.expires)} · ${g.revoked ? "отозван" : "выдан"}${god ? "" : ` · ${g.remaining} / ${g.quota}`}`)));
             if (!god) children.push(list("Компенсации", detail.compensations.map(g =>
