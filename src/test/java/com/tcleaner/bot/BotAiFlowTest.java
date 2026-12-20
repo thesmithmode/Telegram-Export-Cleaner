@@ -5811,6 +5811,31 @@ class BotAiFlowTest {
     }
 
     @Test
+    void scheduledResultIsKeptForWorkerWithoutChatMessages() throws Exception {
+        serviceAccess();
+        vault.saveConnection(OWNER, "openai", null, bytes(FAKE), MODEL);
+        var chosen = vault.connections(OWNER).getFirst();
+        var schedules = mock(ScheduledRecaps.class);
+        var results = mock(ScheduledResultStore.class);
+        var settings = new ScheduledRecaps.Settings("rev", chosen.id(), false, java.time.Instant.EPOCH);
+        when(schedules.current(OWNER, new ScheduledRecaps.Dispatch("rev", 0))).thenReturn(true);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "schedules", schedules);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "scheduledResults", results);
+        when(schedules.instruction(eq(OWNER), eq(7L), eq(settings), anyString())).thenAnswer(call -> call.getArgument(3));
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn("Scheduled answer");
+        String id = vault.register(OWNER, bytes(EXPORT));
+        when(results.contains(OWNER, id)).thenReturn(true);
+        when(results.readyByExport(eq(OWNER), eq(id), anyString())).thenReturn(true);
+        flow.start(OWNER, 7L, "scheduled", id, bytes(EXPORT).length, settings);
+        awaitAnalysisWorkers();
+        String delivery = vault.pendingDelivery(OWNER, id).orElseThrow();
+        verify(results).readyByExport(OWNER, id, delivery);
+        assertThat(vault.unsentAnswer(OWNER, delivery)).contains("Scheduled answer");
+        verify(messenger, never()).sendSensitive(anyLong(), anyString(), any());
+        verify(messenger, never()).sendAiStatusGetId(anyLong(), anyString(), any());
+    }
+
+    @Test
     void scheduledPersonalKeyIsPinnedWithoutChangingTheGlobalDefaultOrFallingBack() throws Exception {
         var quota = serviceAccess();
         vault.saveConnection(OWNER, "openai", null, bytes(FAKE), MODEL);
