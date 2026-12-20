@@ -471,6 +471,7 @@ class BotAiFlowTest {
     @Test
     void paidQuoteRequiresOneConfirmationAndNeverTouchesFreeBalance() throws Exception {
         var quota = serviceAccess();
+        jdbc.update("INSERT INTO recap_free VALUES(?,unixepoch()+500,10,0)", OWNER);
         var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
         jdbc.update("""
                 INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
@@ -488,7 +489,7 @@ class BotAiFlowTest {
         flow.pumpRecaps();
         awaitAnalysisWorkers();
         assertThat(jdbc.queryForObject("SELECT remaining FROM recap_orders", Integer.class)).isEqualTo(99);
-        assertThat(jdbc.queryForObject("SELECT count(*) FROM recap_free", Integer.class)).isZero();
+        assertThat(quota.free(OWNER).remaining()).isZero();
         assertThat(jdbc.queryForObject("SELECT cached FROM recap_usage", Integer.class)).isEqualTo(30000);
     }
 
@@ -499,7 +500,7 @@ class BotAiFlowTest {
         when(passes.active(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("new",2000000000,360,1048575,
                 List.of(new RecapPasses.Bucket(1999000000,40),new RecapPasses.Bucket(2000000000,320)))));
         callback(OWNER,"ai:pass");
-        verify(messenger).sendSensitive(eq(OWNER),org.mockito.ArgumentMatchers.argThat(t -> t.startsWith("Balance: 360 tokens\nAccess until: ") && t.split("MSK", -1).length == 2),any());
+        verify(messenger).sendSensitive(eq(OWNER),org.mockito.ArgumentMatchers.argThat(t -> t.startsWith("Balance: 10 tokens\n\nBalance: 360 tokens\nAccess until: ") && t.split("MSK", -1).length == 2),any());
     }
 
     @Test
@@ -528,6 +529,7 @@ class BotAiFlowTest {
     @Test
     void servicePaidFollowupQuestionUsesOneConfirmationAndSettlesCachedPrice() throws Exception {
         var quota = serviceAccess();
+        jdbc.update("INSERT INTO recap_free VALUES(?,unixepoch()+500,10,0)", OWNER);
         var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
         jdbc.update("""
                 INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
@@ -557,7 +559,7 @@ class BotAiFlowTest {
                 .isEqualTo(98);
         assertThat(jdbc.queryForObject("SELECT count(*) FROM recap_usage WHERE kind='question' AND delta=-1",
                 Integer.class)).isOne();
-        assertThat(jdbc.queryForObject("SELECT count(*) FROM recap_free", Integer.class)).isZero();
+        assertThat(quota.free(OWNER).remaining()).isZero();
         assertThat(quota.pending()).isEmpty();
     }
 
@@ -5193,6 +5195,7 @@ class BotAiFlowTest {
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void exhaustedPaidSubscriptionOffersUpgradeOnlyWhenAvailable(boolean upgrade) {
         serviceAccess();
+        jdbc.update("INSERT INTO recap_free VALUES(?,unixepoch()+500,10,0)", OWNER);
         var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
         var stars = mock(BotStars.class);
         org.springframework.test.util.ReflectionTestUtils.setField(flow, "stars", stars);

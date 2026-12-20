@@ -18,6 +18,10 @@ java-bot (:8080)
 Ingestion: Redis Stream stats:events → StatsStreamConsumer → SQLite
 ```
 
+## Права на историю и пересказы
+
+Владелец управляет бессрочной историей через `POST /dashboard/api/stars/premium` и God mode через `POST /dashboard/api/stars/god-mode`: оба запроса принимают `{ "owner": 123, "enabled": true }`. God mode включает всю историю и неограниченные пересказы. Обычная выдача истории не даёт God mode. Подарок `POST /dashboard/api/stars/gift` принимает необязательное `fullHistory`; при отсутствии сохраняется прежнее значение `true`.
+
 ## Security
 
 Веб-панель статистики доступна только Telegram-аккаунту, заданному в `DASHBOARD_ADMIN_TG_ID`. Общую кнопку панели бот заменяет меню команд, а администраторскую Mini App оставляет в меню личного чата. Персональные AI-ключи настраиваются только в личном чате бота.

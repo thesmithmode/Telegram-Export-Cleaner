@@ -250,12 +250,12 @@ public class StarsAdminController {
                 FROM recap_grants WHERE revoked=0 AND expires>unixepoch() AND (?=0 OR owner=?)
                 UNION ALL
                 SELECT owner,'premium','premium',0,0,0,'ACTIVE',NULL
-                FROM export_premium WHERE (?=0 OR owner=?)
+                FROM export_premium WHERE history_access=1 AND (?=0 OR owner=?)
                 """;
         Long total = db.queryForObject("SELECT COUNT(*) FROM (" + union + ")", Long.class,
                 filter, filter, filter, filter, filter, filter, filter, filter);
         List<Balance> rows = db.query("""
-                SELECT rights.*, EXISTS(SELECT 1 FROM export_premium p WHERE p.owner=rights.owner) lifetime_premium,
+                SELECT rights.*, EXISTS(SELECT 1 FROM export_premium p WHERE p.owner=rights.owner AND p.history_access=1) lifetime_premium,
                        EXISTS(SELECT 1 FROM recap_grants g WHERE g.id=rights.grant_id AND g.full_history=1) temporary_premium
                 FROM (%s) rights ORDER BY owner,source,expires LIMIT ? OFFSET ?
                 """.formatted(union),
@@ -473,15 +473,38 @@ public class StarsAdminController {
             throw new IllegalArgumentException("Invalid Telegram ID or premium state");
         }
         int changed = request.enabled()
-                ? db.update("INSERT INTO export_premium(owner,actor) VALUES (?,?) ON CONFLICT(owner) DO NOTHING",
+                ? db.update("INSERT INTO export_premium(owner,actor) VALUES (?,?) ON CONFLICT(owner) DO UPDATE SET history_access=1 WHERE history_access=0",
                         user, actor(principal))
-                : db.update("DELETE FROM export_premium WHERE owner=?", user);
+                : db.update("UPDATE export_premium SET history_access=0 WHERE owner=? AND history_access=1", user);
         if (changed != 1) return ResponseEntity.status(HttpStatus.CONFLICT).build();
         audit(user, request.enabled() ? "premium_grant" : "premium_revoke", "premium", 0, actor(principal), "");
         return ResponseEntity.noContent().build();
     }
 
-    public record Gift(long owner, String planId, int quota, int days, String reason) { }
+    @PostMapping("/api/stars/god-mode")
+    @ResponseBody
+    @Transactional
+    public ResponseEntity<Void> godMode(@AuthenticationPrincipal DashboardUserDetails principal,
+                                       @RequestBody PremiumChange request) {
+        requireOwner(principal);
+        long user = owner(request.owner());
+        if (user > (1L << 52) - 1 || request.enabled() == null) {
+            throw new IllegalArgumentException("Invalid Telegram ID or god mode state");
+        }
+        int changed = request.enabled()
+                ? db.update("INSERT INTO export_premium(owner,actor,god_mode,history_access) VALUES (?,?,1,0) ON CONFLICT(owner) DO UPDATE SET god_mode=1 WHERE god_mode=0",
+                        user, actor(principal))
+                : db.update("UPDATE export_premium SET god_mode=0 WHERE owner=? AND god_mode=1", user);
+        if (changed != 1) return ResponseEntity.status(HttpStatus.CONFLICT).build();
+        audit(user, request.enabled() ? "god_grant" : "god_revoke", "god", 0, actor(principal), "");
+        return ResponseEntity.noContent().build();
+    }
+
+    public record Gift(long owner, String planId, int quota, int days, String reason, Boolean fullHistory) {
+        public Gift(long owner, String planId, int quota, int days, String reason) {
+            this(owner, planId, quota, days, reason, null);
+        }
+    }
 
     @PostMapping("/api/stars/gift")
     @ResponseBody
@@ -498,8 +521,9 @@ public class StarsAdminController {
         String id = UUID.randomUUID().toString();
         int changed = db.update("""
                 INSERT INTO recap_grants(id,owner,expires,quota,remaining,plan_id,revoked,full_history)
-                VALUES(?,?,unixepoch()+?*86400,?,?,?,0,1)
-                """, id, user, request.days(), request.quota(), request.quota(), planId);
+                VALUES(?,?,unixepoch()+?*86400,?,?,?,0,?)
+                """, id, user, request.days(), request.quota(), request.quota(), planId,
+                !Boolean.FALSE.equals(request.fullHistory()));
         if (changed != 1) return ResponseEntity.status(HttpStatus.CONFLICT).build();
         audit(user, "gift", planId, request.quota(), actor(principal), why);
         return ResponseEntity.noContent().build();
