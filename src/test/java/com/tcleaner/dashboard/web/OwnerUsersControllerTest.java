@@ -80,4 +80,46 @@ class OwnerUsersControllerTest {
                 .andExpect(status().isOk()).andExpect(jsonPath("$.user.status").value("god"));
     }
 
+    @Test
+    void validatesOwnerAndPageBeforeReadingFinancialData() {
+        var controller = new OwnerUsersController(db, null);
+        var admin = DashboardTestUsers.admin();
+        for (var principal : new com.tcleaner.dashboard.auth.DashboardUserDetails[]{
+                null, DashboardTestUsers.user("other", 9120)}) {
+            org.junit.jupiter.api.Assertions.assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                    () -> controller.detail(principal, 9120));
+        }
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> controller.detail(admin, 0));
+        for (int[] values : new int[][]{{-1, 20}, {0, 0}, {0, 101}}) {
+            org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> controller.users(admin, values[0], values[1], "status", "asc", "all", null, null));
+        }
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                () -> controller.users(admin, 0, 1, "name", "unknown", "all", null, null));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                () -> controller.users(admin, 0, 1, "unlisted", "asc", "all", null, null));
+        var empty = controller.detail(admin, 9120);
+        org.junit.jupiter.api.Assertions.assertEquals(9120, empty.user().owner());
+        org.junit.jupiter.api.Assertions.assertTrue(empty.purchases().isEmpty());
+    }
+
+    @Test
+    void allSortOptionsUseFilteredExportStatsWithoutLosingSubscriptionStatus() throws Exception {
+        db.update("""
+                INSERT INTO bot_users(bot_user_id,username,first_seen,last_seen,total_exports)
+                VALUES (9110,'aaa','2020-01-01','2020-01-01',99),(9111,'bbb','2020-01-01','2020-01-02',1)
+                """);
+        db.update("INSERT INTO export_premium(owner,actor,god_mode,history_access) VALUES(9111,'test',0,1)");
+        for (String sort : new String[]{"status","name","owner","start","renewals","exports","messages","bytes","lastSeen"}) {
+            boolean historyFirst = java.util.Set.of("status", "name", "owner").contains(sort);
+            mvc.perform(get("/dashboard/api/stars/users").param("sort", sort).param("period","day")
+                    .param("direction","desc").param("size","1").with(user(DashboardTestUsers.admin())))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.content[0].owner").value(historyFirst ? 9111 : 9110))
+                    .andExpect(jsonPath("$.content[0].status").value(historyFirst ? "history" : "free"))
+                    .andExpect(jsonPath("$.content[0].totalExports").value(0));
+        }
+        mvc.perform(get("/dashboard/api/stars/users").param("sort","exports").param("direction","desc")
+                .with(user(DashboardTestUsers.admin()))).andExpect(status().isOk())
+                .andExpect(jsonPath("$.content[0].totalExports").value(99));
+    }
 }
