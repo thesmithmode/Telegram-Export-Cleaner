@@ -2280,6 +2280,7 @@ class BotAiFlowTest {
         String follow = lastButton("ai:another:");
         callback(OWNER, "ai:keys");
         callback(OWNER, follow, 901);
+        verify(messenger).askSensitiveReply(eq(OWNER), org.mockito.ArgumentMatchers.contains("question about the recap"));
         verify(messenger, never()).removeInlineKeyboard(OWNER, 901);
         assertThat(flow.message(message(OWNER, "Second fixture question"))).isTrue();
         awaitAnalysisWorkers();

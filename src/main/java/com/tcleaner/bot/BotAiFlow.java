@@ -1506,7 +1506,7 @@ public class BotAiFlow {
     }
 
     private void askRecapInstruction(long owner, Flow flow) {
-        flow.replyPromptId = messenger.askSensitiveReply(owner, label(owner, "reply_instruction"));
+        flow.replyPromptId = messenger.askSensitiveReply(owner, label(owner, flow.newQuestion ? "reply_question" : "reply_instruction"));
         if (flow.replyPromptId <= 0) {
             say(owner, "unavailable");
             return;
