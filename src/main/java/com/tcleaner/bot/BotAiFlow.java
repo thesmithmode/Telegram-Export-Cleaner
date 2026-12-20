@@ -147,6 +147,7 @@ public class BotAiFlow {
         final Instant deadline;
         final String redeliveryId;
         RecapQuota.Entry entry;
+        volatile OwnerAlerts.Fault failure;
         volatile boolean deliveryExpired;
         volatile boolean started;
         FutureTask<Void> task;
@@ -188,6 +189,7 @@ public class BotAiFlow {
             new ArrayBlockingQueue<>(16));
     private final ThreadPoolExecutor notices = new ThreadPoolExecutor(2, 2, 0, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(16), new ThreadPoolExecutor.DiscardPolicy());
+    @Autowired private OwnerAlerts ownerAlerts;
     @Autowired private ScheduledRecaps schedules;
     private final ThreadPoolExecutor scheduledDownloads = new ThreadPoolExecutor(2, 2, 0, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(100));
@@ -2197,6 +2199,8 @@ public class BotAiFlow {
             job.stage.set(RecapStage.FAILED);
         }
         if (job.entry != null) quota.release(job.entry);
+        if (ownerAlerts != null) ownerAlerts.failed(owner, job.redeliveryId == null
+                ? OwnerAlerts.Fault.TIMEOUT : OwnerAlerts.Fault.DELIVERY);
         executor(job).remove(job.task);
         job.task.cancel(true);
         requestRecapStatus(owner, job);
@@ -2323,14 +2327,19 @@ public class BotAiFlow {
                         : "error_" + ex.error().name().toLowerCase(java.util.Locale.ROOT));
             }
         } catch (RuntimeException ex) {
+            job.failure = job.redeliveryId == null && flow.unsent == null && flow.checkpoint == null ? OwnerAlerts.Fault.GENERATION : OwnerAlerts.Fault.DELIVERY;
             reportJob(owner, job, "unavailable");
         } finally {
             if (flow.queued != null && flow.checkpoint == null) {
                 try {
                     quota.release(flow.queued);
                 } catch (org.springframework.dao.DataAccessException unavailable) {
+                    job.failure = OwnerAlerts.Fault.RESERVE;
                     LOG.warn("Recap hold will be recovered by the queue");
                 }
+            }
+            if (job.failure != null && ownerAlerts != null && !job.cancelled.get()) {
+                ownerAlerts.failed(owner, job.failure);
             }
             advanceRecap(owner, job, job.cancelled.get() ? RecapStage.CANCELLED : RecapStage.FAILED);
             stopTimeout(job);
@@ -2353,6 +2362,14 @@ public class BotAiFlow {
                     return;
                 }
             }
+            job.failure = switch (message) {
+                case "analysis_timeout", "error_timeout" -> OwnerAlerts.Fault.TIMEOUT;
+                case "error_overload" -> OwnerAlerts.Fault.OVERLOAD;
+                case "error_network" -> OwnerAlerts.Fault.NETWORK;
+                case "delivery_failed" -> OwnerAlerts.Fault.DELIVERY;
+                case "error_response", "unavailable", "error_model" -> OwnerAlerts.Fault.GENERATION;
+                default -> null;
+            };
             sendRecovery(owner, job, failed, message, "error_network".equals(message)
                     || "error_response".equals(message) || "analysis_timeout".equals(message)
                     || "error_timeout".equals(message) || "error_overload".equals(message)
@@ -2568,6 +2585,7 @@ public class BotAiFlow {
                 try {
                     settled = acknowledge(receipt, flow.exportId, flow.credential.provider(), flow.unsent);
                 } catch (org.springframework.dao.DataAccessException unavailable) {
+                    job.failure = OwnerAlerts.Fault.DELIVERY;
                     LOG.warn("Recap acknowledgement deferred");
                     return;
                 }

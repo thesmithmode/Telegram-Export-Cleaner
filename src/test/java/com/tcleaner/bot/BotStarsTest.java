@@ -186,6 +186,8 @@ class BotStarsTest {
         noChat.getMessage().setChat(null);
         assertThat(stars.handle(noChat)).isTrue();
         verify(messenger, never()).sendSensitive(anyLong(), anyString(), any());
+        var alerts = org.mockito.Mockito.mock(OwnerAlerts.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(stars, "ownerAlerts", alerts);
         var payment = receipt(42, "private", id, false);
         assertThat(stars.handle(payment)).isTrue();
         assertThat(stars.handle(payment)).isTrue();
@@ -197,6 +199,7 @@ class BotStarsTest {
         assertThat(stars.handle(payment)).isTrue();
         assertThat(passes.active(42)).isEmpty();
         verify(messenger).sendSensitive(42, i18n.msg(BotLanguage.EN, "bot.ai.pass_refund"), null);
+        verify(alerts).paid(42, "charge");
         verify(messenger, times(2)).sendSensitive(eq(42L), anyString(), isNull());
     }
 

@@ -492,7 +492,22 @@ class BotStars {
 
     // Synchronous persistence before advancing the Telegram offset. Never drop a paid
     // receipt because the ordinary chat queue is full or the buyer is throttled.
+    @Autowired private OwnerAlerts ownerAlerts;
+
     boolean handle(Update update) {
+        try {
+            return processPayment(update);
+        } catch (RuntimeException failure) {
+            var message = update.getMessage();
+            if (ownerAlerts != null && message != null && message.getSuccessfulPayment() != null
+                    && message.getChat() != null && "private".equals(message.getChat().getType())) {
+                ownerAlerts.failed(message.getChatId(), OwnerAlerts.Fault.PAYMENT);
+            }
+            throw failure;
+        }
+    }
+
+    private boolean processPayment(Update update) {
         var query = update.getPreCheckoutQuery();
         if (query != null) {
             long owner = query.getFrom().getId();
@@ -523,6 +538,7 @@ class BotStars {
                     Boolean.TRUE.equals(payment.getIsFirstRecurring()));
             changed = result == RecapPasses.Settlement.APPLIED;
             if (result == RecapPasses.Settlement.REVIEW) {
+                if (ownerAlerts != null) ownerAlerts.failed(user, OwnerAlerts.Fault.PAYMENT);
                 messenger.sendSensitive(user, text(user, "sub_payment_review", "/paysupport"), null);
             }
         } else {
@@ -535,6 +551,9 @@ class BotStars {
                         refund.getTelegramPaymentChargeId(), true));
         }
         if (changed) {
+            if (payment != null && ownerAlerts != null) {
+                ownerAlerts.paid(user, payment.getTelegramPaymentChargeId());
+            }
             String notice = payment == null ? text(user, "pass_refund")
                     : passes.queuedUntil(user).map(end -> text(user, "pass_queued", end))
                             .orElseGet(() -> text(user, "pass_paid"));
