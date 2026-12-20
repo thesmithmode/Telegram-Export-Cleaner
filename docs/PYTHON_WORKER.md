@@ -19,3 +19,9 @@ Worker проверяет доступ к чату, разрешает его и
 ## Конфигурация
 
 Настройки определены в `config.py`. Основные группы включают подключение Redis, Telegram, адрес Java API, таймаут задания, SQLite-кэш и ограничения его размера. Для доставки через бота нужен `TELEGRAM_BOT_TOKEN`.
+
+### Scheduled delivery primitive
+
+`scheduled_delivery.deliver` is an integration primitive, not yet wired into the worker. It accepts ordered `(path, filename)` pairs, optional **plain** recap text, and a run-specific key. It sends a single document or groups of 2–10, then text messages when the caption exceeds 1024 UTF-16 units. The conservative UTF-16 limit can place some Unicode text in separate messages even when Telegram might accept it as a caption. Results are `confirmed` or `unknown`.
+
+The caller must serialize each run, verify cancellation and schedule version before every stage, and provide a durable shared journal. `claim(key)` atomically records an in-flight attempt before any network request and returns `new`, `confirmed`, or `unknown`; interrupted attempts remain `unknown` across restarts. `confirm(key, message_ids)` durably stores the IDs in file order. A lost or malformed Telegram response, including an unconfirmed rejection, stays `unknown` and must be reconciled without resending. Journal failures propagate. Run keys must uniquely bind the schedule version and immutable payload; a confirmed key cannot be reused for different content. This primitive does not generate recaps, manage token reservations, provide retry buttons, or reconcile ambiguous deliveries.
