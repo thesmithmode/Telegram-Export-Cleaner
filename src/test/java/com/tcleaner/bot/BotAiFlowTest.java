@@ -2812,10 +2812,12 @@ class BotAiFlowTest {
             var card = org.mockito.ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
             verify(messenger).sendAiStatusGetId(eq(OWNER), anyString(), card.capture());
             String stop = card.getValue().getKeyboard().getFirst().getFirst().getCallbackData();
+            callback(OWNER, "ai:stopload:obsolete", 717);
+            verify(messenger, never()).tryEditMessageWithoutKeyboardWithOutcome(eq(OWNER), eq(717), anyString());
             callback(OWNER, stop, 717);
             callback(OWNER, stop, 717);
             verify(messenger).tryEditMessageWithoutKeyboardWithOutcome(eq(OWNER), eq(717), anyString());
-            verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith("This action expired"), isNull());
+            verify(messenger, org.mockito.Mockito.times(2)).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith("This action expired"), isNull());
             assertThat(flow.isInteractive(OWNER)).isFalse();
         } finally {
             release.countDown();
@@ -5646,6 +5648,21 @@ class BotAiFlowTest {
         verify(stars, org.mockito.Mockito.times(1)).startFromRecap(eq(OWNER), anyInt(), any());
         verify(stars).subscription(OWNER, "ai:upgrades", 10);
         verify(stars, org.mockito.Mockito.times(2)).subscription(OWNER, "ai:plans");
+    }
+
+    @Test
+    void obsoleteActionsCannotCancelCurrentExportChoice() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        callback(OWNER, "ai:export:" + register(EXPORT), 712);
+        String current = lastEditedButton(712, "ai:summary:");
+        callback(OWNER, "ai:stopload:old", 712);
+        callback(OWNER, "ai:cancelkey:old", 712);
+        callback(OWNER, "ai:summary:old", 713);
+        callback(OWNER, "ai:summary:old", 712);
+        verify(messenger, org.mockito.Mockito.times(4)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.contains("expired"), isNull());
+        assertThat(lastEditedButton(712, "ai:summary:")).isEqualTo(current);
+        verify(adapter, never()).generateRecap(any(), any(), anyString(), anyString());
     }
 
     @Test
