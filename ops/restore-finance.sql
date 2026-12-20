@@ -2,8 +2,10 @@
 -- copy of a migrated dashboard database. Run with sqlite3 -bail.
 BEGIN IMMEDIATE;
 DELETE FROM main.export_premium;
-INSERT INTO main.export_premium (owner, granted_at, actor)
-SELECT owner, granted_at, actor FROM finance.export_premium;
+-- Before god_mode existed, every lifetime premium implied God mode.
+INSERT INTO main.export_premium (owner, granted_at, actor, god_mode, history_access)
+SELECT owner, granted_at, actor, god_mode, history_access FROM finance.export_premium
+NATURAL LEFT JOIN (SELECT 1 AS god_mode, 1 AS history_access);
 DELETE FROM main.recap_adjustments;
 INSERT INTO main.recap_adjustments (charge, payload, owner, order_id, price, quota_delta, remaining_delta, old_plan_id, old_plan_price, old_plan_quota, plan_id, expires, refunded)
 SELECT charge, payload, owner, order_id, price, quota_delta, remaining_delta, old_plan_id, old_plan_price, old_plan_quota, plan_id, expires, refunded FROM finance.recap_adjustments;
@@ -36,10 +38,11 @@ INSERT INTO main.recap_job_allocations (job_id, order_id, points, revoked)
 SELECT job_id, order_id, points, revoked FROM finance.recap_job_allocations
 NATURAL LEFT JOIN (SELECT 0 AS revoked);
 DELETE FROM main.recap_jobs;
-INSERT INTO main.recap_jobs (owner, order_id, cost, id, export_id, created, stage, question, bonus, ceiling, plan_id, bytes, period, screen, tokens, cached, output, schedule_revision, schedule_run)
-SELECT owner, order_id, cost, id, export_id, created, stage, question, bonus, ceiling, plan_id, bytes, period, screen, tokens, cached, output, schedule_revision, schedule_run
+INSERT INTO main.recap_jobs (owner, order_id, cost, id, export_id, created, stage, question, bonus, ceiling, plan_id, bytes, period, screen, tokens, cached, output, schedule_revision, schedule_run, followup)
+SELECT owner, order_id, cost, id, export_id, created, stage, question, bonus, ceiling, plan_id, bytes, period, screen, tokens, cached, output, schedule_revision, schedule_run, followup
 FROM finance.recap_jobs
-NATURAL LEFT JOIN (SELECT NULL AS schedule_revision, NULL AS schedule_run);
+NATURAL LEFT JOIN (SELECT NULL AS schedule_revision, NULL AS schedule_run)
+NATURAL LEFT JOIN (SELECT 0 AS followup);
 DELETE FROM main.recap_orders;
 INSERT INTO main.recap_orders (id, owner, price, quota, max_bytes, created, checkout, reserved_until, charge, expires, remaining, reminder, refunded, admin_ref, paid_day, paid_today, compensations, plan_id, plan_price, plan_quota, contract_charge)
 SELECT id, owner, price, quota, max_bytes, created, checkout, reserved_until, charge, expires, remaining, reminder, refunded, admin_ref, paid_day, paid_today, compensations, plan_id, plan_price, plan_quota, contract_charge FROM finance.recap_orders;

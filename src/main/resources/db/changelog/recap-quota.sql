@@ -48,3 +48,7 @@ ALTER TABLE recap_jobs ADD COLUMN schedule_revision TEXT;
 ALTER TABLE recap_jobs ADD COLUMN schedule_run INTEGER;
 --rollback ALTER TABLE recap_jobs DROP COLUMN schedule_run;
 --rollback ALTER TABLE recap_jobs DROP COLUMN schedule_revision;
+
+--changeset app:recap-job-followup
+ALTER TABLE recap_jobs ADD COLUMN followup INTEGER NOT NULL DEFAULT 0;
+--rollback ALTER TABLE recap_jobs DROP COLUMN followup;
