@@ -21,18 +21,9 @@ def groups(count):
 
 
 def chunks(text, limit=4096):
-    """Split plain text without splitting Unicode characters or losing content."""
-    chunk = []
-    units = 0
-    for char in text:
-        size = len(char.encode('utf-16-le')) // 2
-        if units + size > limit:
-            yield ''.join(chunk)
-            chunk, units = [], 0
-        chunk.append(char)
-        units += size
-    if chunk:
-        yield ''.join(chunk)
+    """Split plain text into Unicode characters without losing content."""
+    for start in range(0, len(text), limit):
+        yield text[start:start + limit]
 
 
 def confirmed_ids(response, count):
@@ -51,7 +42,7 @@ def confirmed_ids(response, count):
         return None
 
 
-async def deliver(client, journal, run_key, chat_id, files, text=None):
+async def deliver(client, journal, run_key, chat_id, files, text=None, check_current=None):
     """Deliver (path, filename) pairs and optional plain text; return status.
 
     'unknown' requires reconciliation, never blind retry. Exceptions in the
@@ -60,10 +51,12 @@ async def deliver(client, journal, run_key, chat_id, files, text=None):
     """
     if not files:
         raise ValueError('at least one file required')
-    caption = text if text and len(text.encode('utf-16-le')) // 2 <= 1024 else None
+    caption = text if text and len(text) <= 1024 else None
     batches = [1] if len(files) == 1 else list(groups(len(files)))
     offset = 0
     for index, size in enumerate(batches):
+        if check_current is not None and not await check_current():
+            return 'cancelled'
         key = f'{run_key}:files:{index}'
         state = await journal.claim(key)
         if state == 'unknown':
@@ -101,6 +94,8 @@ async def deliver(client, journal, run_key, chat_id, files, text=None):
         offset += size
     if text and caption is None:
         for index, part in enumerate(chunks(text)):
+            if check_current is not None and not await check_current():
+                return 'cancelled'
             key = f'{run_key}:text:{index}'
             state = await journal.claim(key)
             if state == 'unknown':

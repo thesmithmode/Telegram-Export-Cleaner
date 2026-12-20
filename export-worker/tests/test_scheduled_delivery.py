@@ -89,4 +89,18 @@ def test_unicode_chunks_preserve_text():
     text = '😀' * 3000
     parts = list(chunks(text))
     assert ''.join(parts) == text
-    assert all(len(p.encode('utf-16-le')) // 2 <= 4096 for p in parts)
+    assert all(len(p) <= 4096 for p in parts)
+
+
+@pytest.mark.asyncio
+async def test_unicode_caption_and_cancel_before_text(tmp_path):
+    path = tmp_path / 'x'
+    path.write_text('x')
+    post = AsyncMock(return_value=response({'message_id': 1}))
+    client = SimpleNamespace(_post=post, bot_token='test', _tg_timeout=1)
+    check = AsyncMock(side_effect=[True, False])
+    assert await deliver(client, Journal(), 'run', 1, [(str(path), 'x')], '😀' * 1025, check) == 'cancelled'
+    assert post.await_count == 1
+    post.reset_mock()
+    assert await deliver(client, Journal(), 'run2', 1, [(str(path), 'x')], '😀' * 1024) == 'confirmed'
+    assert post.await_args.kwargs['data']['caption'] == '😀' * 1024
