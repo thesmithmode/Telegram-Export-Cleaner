@@ -537,6 +537,8 @@ class ExportWorker:
 
     async def _create_tracker(self, job: ExportRequest,
                               topic_name: Optional[str] = None) -> Optional[ProgressTracker]:
+        if job.source == "subscription":
+            return None
         if job.user_chat_id and self.java_client:
             message_id = await self._get_queue_message_id(job)
             tracker = self.java_client.create_progress_tracker(
@@ -1485,6 +1487,8 @@ class ExportWorker:
             self.java_client.delivery_receipt = self._record_delivery_receipt
             self.java_client.delivery_receipt_lookup = self._find_delivery_receipt
             self.java_client.bot_rate_redis = self.control_redis
+            self.java_client.scheduled_ack_journal = self._delivery_journal
+            await self.java_client.retry_scheduled_acks()
             self.telegram_client.redis_client = self.control_redis
 
             logger.info("4️⃣  Initializing message cache (SQLite)...")
@@ -2529,6 +2533,7 @@ class ExportWorker:
         liveness = asyncio.create_task(self._publish_liveness(), name="worker-liveness")
         waiting_leases = asyncio.create_task(self._renew_waiting_leases(), name="queued-export-leases")
         review_queue = asyncio.create_task(self._review_recovery_queue(), name="recovery-review")
+        scheduled_acks = asyncio.create_task(self._retry_scheduled_acks(), name="scheduled-ack-retry")
         idle_delay = 0.25
 
         try:
@@ -2596,12 +2601,22 @@ class ExportWorker:
             liveness.cancel()
             waiting_leases.cancel()
             review_queue.cancel()
-            await asyncio.gather(liveness, waiting_leases, review_queue, return_exceptions=True)
+            scheduled_acks.cancel()
+            await asyncio.gather(liveness, waiting_leases, review_queue, scheduled_acks, return_exceptions=True)
             self._LIVENESS_FILE.unlink(missing_ok=True)
             if queue_update:
                 queue_update.cancel()
                 await asyncio.gather(queue_update, return_exceptions=True)
             await self.cleanup()
+
+    async def _retry_scheduled_acks(self) -> None:
+        while self.running:
+            try:
+                if self.java_client is not None:
+                    await self.java_client.retry_scheduled_acks()
+            except Exception:
+                logger.exception("Scheduled acknowledgement retry failed")
+            await asyncio.sleep(5)
 
     async def _cache_stats_loop(self) -> None:
         """Периодическая публикация снапшота кэша для админ-дашборда."""
