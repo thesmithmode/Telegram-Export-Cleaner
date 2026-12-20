@@ -47,6 +47,24 @@ public class ScheduledRecapController {
         return ResponseEntity.ok(Map.of("status", prepared.status()));
     }
 
+    @GetMapping("/{taskId}/current")
+    public Map<String, Boolean> current(@PathVariable String taskId, @RequestParam long owner,
+                                        @RequestParam long subscriptionId) {
+        return Map.of("current", schedules.validTask(owner, subscriptionId, taskId));
+    }
+
+    // Only the worker still waiting for the first result may time out. A committed
+    // checkpoint wins the race and follows the normal delivery/ack protocol.
+    @PostMapping("/{taskId}/timeout")
+    @org.springframework.transaction.annotation.Transactional
+    public synchronized ResponseEntity<Map<String, String>> timeout(@PathVariable String taskId, @RequestParam long owner) {
+        store.find(owner, taskId).filter(row -> row.status().equals("preparing"))
+                .filter(row -> vault.pendingDelivery(owner, row.exportId()).isEmpty())
+                .filter(row -> store.failed(owner, taskId, "analysis_timeout"))
+                .ifPresent(row -> quota.releaseUnsent(owner, row.exportId()));
+        return get(taskId, owner);
+    }
+
     @GetMapping("/{taskId}")
     @org.springframework.transaction.annotation.Transactional
     public synchronized ResponseEntity<Map<String, String>> get(@PathVariable String taskId, @RequestParam long owner) {

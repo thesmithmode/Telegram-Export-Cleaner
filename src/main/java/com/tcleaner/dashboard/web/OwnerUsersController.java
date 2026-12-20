@@ -35,7 +35,7 @@ public class OwnerUsersController {
     public record Counts(long firstPurchases, long repeatPurchases, long renewals, long unknownPayments,
                          long gifts, long spent, long freeSpent) { }
     public record Purchase(String id, long created, Long expires, String plan, int quota, int remaining,
-                           int price, boolean refunded, String kind, int compensations) { }
+                           int price, boolean refunded, String kind, int compensations, boolean hasSpend) { }
     public record Gift(String id, long expires, String plan, int quota, int remaining, boolean revoked,
                        boolean fullHistory) { }
     public record Detail(User user, Counts counts, List<Purchase> purchases, List<Gift> gifts, List<Gift> compensations, boolean modernRights, boolean historyAccess) { }
@@ -146,11 +146,11 @@ public class OwnerUsersController {
         List<Purchase> purchases = db.query("""
                 SELECT admin_ref,created,expires,plan_id,quota,remaining,price,refunded,
                   CASE WHEN contract_charge IS NULL THEN 'unknown' WHEN contract_charge=charge THEN 'purchase'
-                       ELSE 'renewal' END kind, compensations
+                       ELSE 'renewal' END kind, compensations, %s
                 FROM recap_orders WHERE owner=? AND charge IS NOT NULL ORDER BY created DESC,id DESC
-                """, (rs, i) -> new Purchase(rs.getString(1), rs.getLong(2), rs.getObject(3, Long.class),
+                """.formatted(StarsAdminController.HAS_SPEND), (rs, i) -> new Purchase(rs.getString(1), rs.getLong(2), rs.getObject(3, Long.class),
                         rs.getString(4), rs.getInt(5), rs.getInt(6), rs.getInt(7), rs.getBoolean(8),
-                        rs.getString(9), rs.getInt(10)), owner);
+                        rs.getString(9), rs.getInt(10), rs.getBoolean(11)), owner);
         List<Gift> gifts = db.query("""
                 SELECT id,expires,plan_id,quota,remaining,revoked,full_history FROM recap_grants
                 WHERE owner=? AND plan_id<>'compensation' ORDER BY expires DESC,id DESC

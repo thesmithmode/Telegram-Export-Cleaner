@@ -29,15 +29,22 @@ class ScheduledRecapControllerTest {
         assertThat(controller.prepare(new ScheduledRecapController.Prepare(1, 2, "task", "text", false)).getBody()).containsEntry("status", "pending");
         verifyNoInteractions(generators);
     }
-    @Test void pendingCheckpointIsRecovered() {
-        when(store.find(1, "task")).thenReturn(Optional.of(row("preparing", null, null, null)), Optional.of(row("ready", "delivery", null, null)));
+    @Test void scheduleProbeChecksTheExactRun() {
+        when(schedules.validTask(1, 2, "task")).thenReturn(true);
+        assertThat(controller.current("task", 1, 2)).containsEntry("current", true);
+        assertThat(controller.current("old", 1, 2)).containsEntry("current", false);
+    }
+    @Test void pendingCheckpointIsRecoveredAtTimeout() {
+        when(store.find(1, "task")).thenReturn(Optional.of(row("preparing", null, null, null)),
+                Optional.of(row("preparing", null, null, null)), Optional.of(row("ready", "delivery", null, null)));
         when(schedules.current(eq(1L), any())).thenReturn(true);
         when(vault.pendingDelivery(1, "export")).thenReturn(Optional.of("delivery"));
         when(store.ready(1, "task", "delivery")).thenReturn(true);
         when(vault.unsentAnswer(1, "delivery")).thenReturn(Optional.of("answer"));
         when(users.getLanguage(1)).thenReturn(Optional.empty());
         when(i18n.msg(BotLanguage.EN, "bot.ai.another_question")).thenReturn("Ask another");
-        assertThat(controller.get("task", 1).getBody()).containsEntry("status", "ready").containsEntry("text", "answer").containsEntry("deliveryId", "delivery");
+        assertThat(controller.timeout("task", 1).getBody()).containsEntry("status", "ready").containsEntry("text", "answer").containsEntry("deliveryId", "delivery");
+        verify(quota, never()).releaseUnsent(anyLong(), anyString());
     }
     @Test void cancelledScheduleCannotDeliver() {
         when(store.find(1, "task")).thenReturn(Optional.of(row("ready", "delivery", null, null)));

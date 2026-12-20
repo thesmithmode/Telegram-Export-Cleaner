@@ -15,6 +15,38 @@ import static org.mockito.Mockito.*;
 class ScheduledRecapTransactionTest {
     @TempDir Path temp;
 
+    @Test void timeoutReleasesOnlyUnsentWorkAndRejectsLateCompletion() {
+        var db = RecapPassesTest.database(temp);
+        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/ai-analysis.sql"),
+                new ClassPathResource("db/changelog/scheduled-result.sql"),
+                new ClassPathResource("db/changelog/scheduled-result-retry.sql"),
+                new ClassPathResource("db/changelog/scheduled-result-offered.sql")).execute(db.getDataSource());
+        var vault = RecapPassesTest.vault(db);
+        var store = new ScheduledResultStore(db);
+        var quota = new RecapQuota(db, vault);
+        var schedules = mock(ScheduledRecaps.class);
+        when(schedules.current(eq(1L), any())).thenReturn(true);
+        var messages = mock(BotI18n.class);
+        when(messages.msg(any(com.tcleaner.core.BotLanguage.class), anyString())).thenReturn("timeout");
+        var controller = new ScheduledRecapController(store, schedules, vault, quota,
+                mock(org.springframework.beans.factory.ObjectProvider.class), mock(ScheduledRecapService.class),
+                messages, mock(com.tcleaner.dashboard.service.ingestion.BotUserUpserter.class));
+        db.update("INSERT INTO recap_free(owner,quota,remaining) VALUES(1,10,9)");
+        for (String stage : java.util.List.of("queued", "running")) {
+            String export = vault.register(1, stage.getBytes());
+            store.create(1, stage, 2, "rev", 3, export);
+            db.update("""
+                    INSERT INTO recap_jobs(owner,order_id,cost,id,export_id,stage,question,bonus,ceiling,plan_id,bytes,period,screen)
+                    VALUES(1,'daily',1,'job',?,?,0,0,1,'free',4,0,0)
+                    """, export, stage);
+            assertThat(controller.timeout(stage, 1).getBody()).containsEntry("status", "failed");
+            assertThat(controller.timeout(stage, 1).getBody()).containsEntry("status", "failed");
+            assertThat(store.ready(1, stage, "late")).isFalse();
+            assertThat(db.queryForObject("SELECT count(*) FROM recap_jobs", Integer.class)).isZero();
+        }
+        assertThat(db.queryForObject("SELECT remaining FROM recap_free", Integer.class)).isEqualTo(10);
+    }
+
     @Test void ackRollsBackQuotaAndAnswerWhenResultUpdateFails() {
         var db = RecapPassesTest.database(temp);
         new ResourceDatabasePopulator(new ClassPathResource("db/changelog/ai-analysis.sql"),

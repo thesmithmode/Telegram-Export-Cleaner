@@ -53,7 +53,13 @@ public class MassCompensationService {
         for (Order row : rows) byOwner.computeIfAbsent(row.owner(), k -> new ArrayList<>()).add(row);
         List<Award> awards = new ArrayList<>();
         List<Warning> warnings = new ArrayList<>();
+        var issued = new java.util.HashSet<>(db.queryForList(
+                "SELECT owner FROM recap_compensation_awards WHERE incident_id=?", Long.class, request.incident()));
         for (var entry : byOwner.entrySet()) {
+            if (issued.contains(entry.getKey())) {
+                warnings.add(new Warning(entry.getKey(), entry.getValue().get(0).username(), "Уже начислено"));
+                continue;
+            }
             List<Order> orders = entry.getValue();
             if (orders.stream().anyMatch(Order::adjusted)) {
                 warnings.add(new Warning(entry.getKey(), orders.get(0).username(), "Неоднозначная старая смена тарифа"));

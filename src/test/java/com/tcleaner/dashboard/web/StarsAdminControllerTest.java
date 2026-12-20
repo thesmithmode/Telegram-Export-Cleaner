@@ -697,6 +697,10 @@ class StarsAdminControllerTest {
         compensate(ACTIVE, -1, 0, 400);
         compensate(ACTIVE, 1, -1, 400);
         compensate(ACTIVE, 2, 0, 409);
+        compensate(ACTIVE, 1, 0, 409);
+        db.update("INSERT INTO recap_job_allocations(job_id,order_id,points) VALUES('job-a','invoice-alpha',5)");
+        compensate(ACTIVE, 1, 0, 409);
+        db.update("UPDATE recap_job_allocations SET revoked=1 WHERE job_id='job-a'");
         db.update("UPDATE recap_orders SET remaining=quota WHERE admin_ref=?", ACTIVE);
         compensate(ACTIVE, 6, 0, 409);
         db.update("UPDATE recap_orders SET remaining=1 WHERE admin_ref=?", ACTIVE);
@@ -713,6 +717,14 @@ class StarsAdminControllerTest {
                 .andExpect(jsonPath("$.orders.content[0].version").value(5))
                 .andExpect(jsonPath("$.orders.content[0].compensations").value(5))
                 .andExpect(jsonPath("$.summary.paidToday").value(5));
+    }
+
+    @Test
+    void addingBalanceDoesNotRepricePaidPeriod() {
+        long expires = db.queryForObject("SELECT expires FROM recap_orders WHERE admin_ref=?", Long.class, ACTIVE);
+        var change = new StarsAdminController.BalanceChange(42, "paid", "legacy", expires, null, "add", 100, 1, "extra");
+        assertThat(controller.balance(DashboardTestUsers.admin(), change).getStatusCode().value()).isEqualTo(204);
+        assertThat(db.queryForObject("SELECT quota FROM recap_orders WHERE admin_ref=?", Integer.class, ACTIVE)).isEqualTo(6);
     }
 
     private void compensate(String id, int remaining, int version, int expected) throws Exception {

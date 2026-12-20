@@ -122,6 +122,10 @@ def _remove_temporary_file(path: str) -> None:
         logger.warning("Temporary export cleanup failed: %s", _safe_err(exc))
 
 
+class ScheduleCancelled(Exception):
+    """The owner paused, removed or superseded the scheduled run."""
+
+
 class JavaBotClient:
     # Configured by the worker, optional for standalone API clients.
     bot_rate_redis = None
@@ -240,6 +244,7 @@ class JavaBotClient:
                     logger.debug(f"aclose() on empty messages iterator raised: {e}")
             if payload.user_chat_id and self.bot_token:
                 await payload.begin_delivery()
+                await self.check_schedule(payload)
                 return await self.notify_empty_export(
                     payload.user_chat_id,
                     payload.task_id,
@@ -286,6 +291,7 @@ class JavaBotClient:
             if payload.user_chat_id and self.bot_token:
                 # Cancellation may have been accepted while Java was converting.
                 await payload.begin_delivery()
+                await self.check_schedule(payload)
                 await self.notify_user_failure(
                     payload.user_chat_id, payload.task_id, "Processing service unavailable", "UNAVAILABLE",
                     **({"language": payload.language} if payload.language else {}),
@@ -305,6 +311,7 @@ class JavaBotClient:
                 )
                 if payload.user_chat_id and self.bot_token:
                     await payload.begin_delivery()
+                    await self.check_schedule(payload)
                     return await self.notify_empty_export(
                         payload.user_chat_id,
                         payload.task_id,
@@ -424,6 +431,7 @@ class JavaBotClient:
             )
             if payload.user_chat_id and self.bot_token:
                 await payload.begin_delivery()
+                await self.check_schedule(payload)
                 delivered = await self.notify_empty_export(
                     payload.user_chat_id,
                     payload.task_id,
@@ -452,6 +460,7 @@ class JavaBotClient:
                 )
                 if payload.user_chat_id and self.bot_token:
                     await payload.begin_delivery()
+                    await self.check_schedule(payload)
                     delivered = await self.notify_empty_export(
                         payload.user_chat_id,
                         payload.task_id,
@@ -1054,6 +1063,21 @@ class JavaBotClient:
             except Exception as exc:
                 logger.warning("Scheduled acknowledgement pending for %s: %s", task_id, _safe_err(exc))
 
+    async def check_schedule(self, payload):
+        from urllib.parse import quote
+
+        if getattr(payload, 'source', None) != 'subscription':
+            return
+        if not payload.subscription_id or not payload.user_id or payload.user_id != payload.user_chat_id:
+            raise ScheduleCancelled()
+        url = f"{self.base_url}/api/internal/scheduled-recaps/{quote(payload.task_id, safe='')}/current"
+        response = await self._http_client.get(url, params={"owner": payload.user_id,
+                                               "subscriptionId": payload.subscription_id},
+                                               headers=self._java_api_headers())
+        response.raise_for_status()
+        if response.json()["current"] is not True:
+            raise ScheduleCancelled()
+
     async def _scheduled_export(self, payload, path, filename, enabled):
         from delivery_journal import ScheduledDeliveryJournal
         from scheduled_delivery import deliver, groups
@@ -1079,12 +1103,19 @@ class JavaBotClient:
             response.raise_for_status()
             result = response.json()
             if result["status"] in ("pending", "ready", "failed"):
-                async with asyncio.timeout(480):
-                    while True:
-                        result = await status()
-                        if result["status"] != "pending":
-                            break
-                        await asyncio.sleep(1)
+                try:
+                    async with asyncio.timeout(480):
+                        while True:
+                            result = await status()
+                            if result["status"] != "pending":
+                                break
+                            await asyncio.sleep(1)
+                except TimeoutError:
+                    response = await self._post(url + "/timeout", params={"owner": owner}, headers=headers)
+                    response.raise_for_status()
+                    result = response.json()
+        if result["status"] == "cancelled":
+            raise ScheduleCancelled()
         state = result["status"]
         if state == "delivered":
             return True
@@ -1095,8 +1126,11 @@ class JavaBotClient:
 
         async def current():
             if not enabled:
+                await self.check_schedule(payload)
                 return True
             live = await status()
+            if live["status"] == "cancelled":
+                raise ScheduleCancelled()
             return live["status"] == state and live.get("deliveryId") == result.get("deliveryId")
 
         journal = ScheduledDeliveryJournal(Path(settings.CACHE_DB_PATH).with_name("scheduled-delivery.db"))

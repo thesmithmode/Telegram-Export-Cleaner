@@ -42,7 +42,7 @@ from queue_consumer import (
 )
 from redis_ops import RedisKeys, RedisOps
 from java_client import (
-    JavaBotClient, ProgressTracker, _safe_err, create_java_client,
+    JavaBotClient, ScheduleCancelled, ProgressTracker, _safe_err, create_java_client,
     is_interactive_export_task, on_document_confirmed,
 )
 from message_cache import MessageCache
@@ -1276,6 +1276,7 @@ class ExportWorker:
                 if empty_subscription:
                     if job.user_chat_id:
                         await payload.begin_delivery()
+                        await self.java_client.check_schedule(payload)
                     success = bool(job.user_chat_id) and await self.java_client.notify_subscription_empty(
                         job.user_chat_id, chat_title or chat_username or str(job.chat_id),
                         job.from_date, job.to_date,
@@ -1295,6 +1296,13 @@ class ExportWorker:
                         job, msg_count,
                         direct_bytes_count if direct_cache_export else payload.converted_bytes,
                     )
+        except ScheduleCancelled:
+            # The cancellation finalizer requires a durable request, even for
+            # a schedule stopped through the dashboard rather than /cancel.
+            await self.control_redis.set(f"cancel_export:{job.task_id}", "1",
+                                         ex=self._DELIVERY_STARTED_TTL_SECONDS)
+            await self._finalize_cancelled_job(job)
+            return False
         except ExportCancelled:
             await self._finalize_cancelled_job(job)
             return False

@@ -59,11 +59,13 @@ async def test_scheduled_split_sends_group_and_cleans_parts(tmp_path, monkeypatc
     monkeypatch.setattr(java_client, 'TELEGRAM_MAX_FILE_SIZE_BYTES', 4)
     path = tmp_path / 'export.txt'
     path.write_text('abcdefghijkl')
-    payload = SimpleNamespace(task_id='run-2', user_id=42, subscription_id=7, preserve_links=False)
+    payload = SimpleNamespace(task_id='run-2', source='subscription', user_chat_id=42, user_id=42, subscription_id=7, preserve_links=False)
     calls = []
     async def transport(request):
         route = request.url.path.rsplit('/', 1)[-1]
         calls.append(route)
+        if route == 'current':
+            return httpx.Response(200, json={'current': True})
         if route == 'sendMediaGroup':
             body = await request.aread()
             assert all(bytes(f'part{i}_export.txt', 'ascii') in body for i in range(1, 4))
@@ -74,7 +76,7 @@ async def test_scheduled_split_sends_group_and_cleans_parts(tmp_path, monkeypatc
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
         client._http_client = http
         assert await client._scheduled_export(payload, str(path), 'export.txt', False)
-    assert calls == ['sendMediaGroup']
+    assert calls == ['current', 'sendMediaGroup']
 
 
 @pytest.mark.asyncio
@@ -123,7 +125,8 @@ async def test_file_only_checks_cancellation_between_groups(tmp_path, monkeypatc
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
         client._http_client = http
         with on_document_confirmed(confirmed.append):
-            assert not await client._scheduled_export(payload, str(path), 'export.txt', True)
+            with pytest.raises(java_client.ScheduleCancelled):
+                await client._scheduled_export(payload, str(path), 'export.txt', True)
     assert calls == ['prepare', 'run-3', 'sendMediaGroup', 'run-3']
     assert confirmed == []
 
@@ -134,7 +137,7 @@ async def test_previous_delivery_cancellation_or_missing_text_prevents_sending(t
     from unittest.mock import AsyncMock
     path = tmp_path / 'export.txt'
     path.write_text('synthetic')
-    payload = SimpleNamespace(task_id='task', user_id=42, subscription_id=7)
+    payload = SimpleNamespace(task_id='task', source='subscription', user_chat_id=42, user_id=42, subscription_id=7)
     statuses = iter(['pending', 'pending', end])
     routes = []
 
@@ -147,7 +150,11 @@ async def test_previous_delivery_cancellation_or_missing_text_prevents_sending(t
     monkeypatch.setattr(java_client.asyncio, 'sleep', AsyncMock())
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
         client._http_client = http
-        assert await client._scheduled_export(payload, str(path), 'export.txt', True) is success
+        if end == 'cancelled':
+            with pytest.raises(java_client.ScheduleCancelled):
+                await client._scheduled_export(payload, str(path), 'export.txt', True)
+        else:
+            assert await client._scheduled_export(payload, str(path), 'export.txt', True) is success
     assert routes == ['prepare', 'task', 'task']
 
 
@@ -166,6 +173,8 @@ async def test_group_receipts_keep_filename_order_and_do_not_trigger_resend(tmp_
 
     async def transport(request):
         routes.append(request.url.path.split('/')[-1])
+        if routes[-1] == 'current':
+            return httpx.Response(200, json={'current': True})
         return httpx.Response(200, json={'ok': True, 'result': [{'message_id': 21}, {'message_id': 23}]})
 
     async def receipt(*args):
@@ -184,6 +193,38 @@ async def test_group_receipts_keep_filename_order_and_do_not_trigger_resend(tmp_
         monkeypatch.setattr(java_client, '_MAX_EXPORT_PARTS', 2)
         assert await client._deliver_export(payload, str(path), 'export.txt')
         assert await client._deliver_export(payload, str(path), 'export.txt')
-    assert routes == ['sendMediaGroup']
+    assert routes == ['current', 'sendMediaGroup', 'current']
     expected = [('group', 'part1_export.txt', 21), ('group', 'part2_export.txt', 23)]
     assert receipts == (expected[:1] if lost else expected) * 2
+
+
+@pytest.mark.asyncio
+async def test_deadline_sends_file_once_and_disabled_ai_checks_pause(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr(java_client.settings, 'CACHE_DB_PATH', str(tmp_path / 'cache.db'))
+    path = tmp_path / 'export.txt'
+    path.write_text('synthetic')
+    payload = SimpleNamespace(task_id='task', source='subscription', user_chat_id=42, user_id=42, subscription_id=7)
+    routes = []
+
+    async def transport(request):
+        route = request.url.path.split('/')[-1]
+        routes.append(route)
+        if route == 'current':
+            return httpx.Response(200, json={'current': False})
+        if route == 'sendDocument':
+            return httpx.Response(200, json={'ok': True, 'result': {'message_id': 12}})
+        if 'timeout' in routes:
+            return httpx.Response(200, json={'status': 'failed', 'text': 'timeout'})
+        return httpx.Response(200, json={'status': 'pending'})
+
+    client = JavaBotClient(max_retries=0)
+    await client.aclose()
+    monkeypatch.setattr(java_client.asyncio, 'sleep', AsyncMock(side_effect=TimeoutError))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+        client._http_client = http
+        with pytest.raises(java_client.ScheduleCancelled):
+            await client._scheduled_export(payload, str(path), 'export.txt', False)
+        assert routes == ['current']
+        assert await client._scheduled_export(payload, str(path), 'export.txt', True)
+        assert routes == ['current', 'prepare', 'task', 'timeout', 'task', 'sendDocument']

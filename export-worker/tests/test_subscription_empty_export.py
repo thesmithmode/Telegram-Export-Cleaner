@@ -4,7 +4,7 @@ import pytest
 import pytest_asyncio
 from unittest.mock import AsyncMock, MagicMock
 
-from java_client import JavaBotClient
+from java_client import JavaBotClient, ScheduleCancelled
 from main import ExportWorker
 from message_cache import MessageCache
 from delivery_journal import DeliveryJournal
@@ -181,6 +181,8 @@ async def test_empty_subscription_records_actual_telegram_outcome(
         body = {"ok": True, "result": {"message_id": 42}} if outcome == 200 else {"ok": False}
         post.return_value = httpx.Response(outcome, json=body)
     monkeypatch.setattr(subscription_client._http_client, "post", post)
+    current = httpx.Response(200, json={"current": True}, request=httpx.Request("GET", "http://java/current"))
+    monkeypatch.setattr(subscription_client._http_client, "get", AsyncMock(return_value=current))
     worker._run_cache_aware_export = AsyncMock(return_value=(0, []))
 
     await worker.process_job(job)
@@ -261,3 +263,16 @@ async def test_manual_empty_export_records_actual_telegram_outcome(
         worker.queue_consumer.mark_job_failed.assert_awaited_once()
     assert worker._pending_deliveries == {}
     assert worker._delivery_journal.pending() == {}
+
+
+@pytest.mark.asyncio
+async def test_paused_empty_schedule_is_finalized_without_notification():
+    worker = _make_worker()
+    job = _make_subscription_job()
+    worker.java_client.check_schedule.side_effect = ScheduleCancelled()
+
+    await worker._send_completed_result(job, 0, [], {})
+
+    worker.java_client.notify_subscription_empty.assert_not_awaited()
+    worker.queue_consumer.mark_job_cancelled.assert_awaited_once_with(job.task_id, job.user_id)
+    worker.queue_consumer.mark_job_failed.assert_not_awaited()

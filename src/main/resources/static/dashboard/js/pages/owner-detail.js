@@ -162,7 +162,7 @@
             const purchases = el("div", null, el("h3", { text: "Покупки" }));
             for (const p of detail.purchases) {
                 const row = el("div", null, el("p", { text: `${date(p.created)} · ${{ purchase: "покупка", renewal: "автопродление", unknown: "тип неизвестен" }[p.kind]} · ${p.plan || "—"} · ${p.price} ⭐ · ${p.refunded ? "возврат" : "оплачено"}${god ? "" : ` · ${p.remaining} / ${p.quota} · до ${date(p.expires)}`}` }));
-                if (!god && !p.refunded && p.expires > Date.now() / 1000 && p.expires <= Date.now() / 1000 + 2592000 && p.remaining < p.quota && p.compensations < 5 && /^[0-9a-f]{32}$/.test(p.id)) {
+                if (!god && !p.refunded && p.expires > Date.now() / 1000 && p.expires <= Date.now() / 1000 + 2592000 && p.hasSpend !== false && p.remaining < p.quota && p.compensations < 5 && /^[0-9a-f]{32}$/.test(p.id)) {
                     const credit = el("button", { type: "button", class: "btn", text: "Компенсация +1" });
                     credit.onclick = () => change("Компенсация +1",
                         `${p.plan || "—"} · ${date(p.created)} · ${p.price} ⭐\nОстаток: ${p.remaining} → ${p.remaining + 1}\nБаланс Stars не изменится.`,
