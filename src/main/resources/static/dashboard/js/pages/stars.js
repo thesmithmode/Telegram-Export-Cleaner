@@ -141,7 +141,10 @@
     function rightRow(item) {
         const row = document.createElement("tr");
         const lifetime = item.source === "premium";
-        ownerCell(row, item.owner);
+        const link = document.createElement("a");
+        link.href = "/dashboard/user/" + encodeURIComponent(item.owner);
+        text(link, (item.username ? "@" + item.username + " · " : "") + item.owner);
+        cell(row, "").append(link);
         cell(row, item.temporaryPremium ? "🎁 Premium" : labels[item.source] || item.source);
         cell(row, lifetime ? "—" : planName(item.planId));
         cell(row, lifetime ? labels.unlimited : date(item.expires));
@@ -155,7 +158,7 @@
             button.addEventListener("click", onClick);
             actions.append(button);
         }
-        if (!lifetime) action(labels.edit, () => openBalance(item));
+        if (!lifetime && item.source !== "compensation") action(labels.edit, () => openBalance(item));
         if (lifetime) action(labels.revoke, () => premium(item.owner, false));
         return row;
     }
