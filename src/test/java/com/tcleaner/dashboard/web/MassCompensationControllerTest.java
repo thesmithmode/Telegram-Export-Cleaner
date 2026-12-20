@@ -21,4 +21,21 @@ class MassCompensationControllerTest {
         assertThrows(AccessDeniedException.class, () -> controller.issue(user, issue));
         verifyNoInteractions(service);
     }
+    @Test void adminCanReviewIssueAndReadHistory() {
+        var service = mock(MassCompensationService.class);
+        var controller = new MassCompensationController(service);
+        var admin = new DashboardUserDetails("admin", "password", List.of(), DashboardRole.ADMIN, 1L);
+        var request = new MassCompensationService.Request("incident", 1, 2);
+        var preview = new MassCompensationService.Preview(List.of(), List.of());
+        when(service.preview(request)).thenReturn(preview);
+        when(service.issue(request, preview, "admin")).thenReturn(preview);
+        assertSame(preview, controller.preview(admin, request));
+        assertSame(preview, controller.issue(admin, new MassCompensationController.Issue(request, preview)));
+        controller.history(admin);
+        verify(service).history();
+        assertEquals(400, controller.invalid(new IllegalArgumentException("bad")).getStatusCode().value());
+        assertEquals(409, controller.conflict(new IllegalStateException("changed")).getStatusCode().value());
+        assertThrows(AccessDeniedException.class, () -> controller.history(null));
+    }
+
 }
