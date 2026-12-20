@@ -114,6 +114,12 @@
         row.append(td);
         return td;
     }
+    function ownerCell(row, owner) {
+        const link = document.createElement("a");
+        link.href = "/dashboard/user/" + encodeURIComponent(owner);
+        text(link, owner);
+        cell(row, "").append(link);
+    }
     function premium(owner, enabled) {
         if (!validOwner(owner) || Number(owner) >= 2 ** 52) {
             notice(labels.owner, true);
@@ -135,10 +141,7 @@
     function rightRow(item) {
         const row = document.createElement("tr");
         const lifetime = item.source === "premium";
-        const link = document.createElement("a");
-        link.href = "/dashboard/stars?owner=" + item.owner;
-        text(link, item.owner);
-        cell(row, "").append(link);
+        ownerCell(row, item.owner);
         cell(row, item.temporaryPremium ? "🎁 Premium" : labels[item.source] || item.source);
         cell(row, lifetime ? "—" : planName(item.planId));
         cell(row, lifetime ? labels.unlimited : date(item.expires));
@@ -159,7 +162,7 @@
 
     function orderRow(order) {
         const row = document.createElement("tr");
-        cell(row, order.owner);
+        ownerCell(row, order.owner);
         cell(row, labels[order.status.toLowerCase()] || order.status);
         cell(row, date(order.expires));
         const remaining = document.createElement("bdi");
@@ -193,7 +196,7 @@
     function usageRow(item) {
         const row = document.createElement("tr");
         cell(row, expiry.format(new Date(Number(item.created) * 1000)));
-        cell(row, item.owner);
+        ownerCell(row, item.owner);
         cell(row, labels[item.kind] || item.kind);
         cell(row, planName(item.planId));
         cell(row, `${item.delta > 0 ? "+" : ""}${number.format(item.delta)}`);
@@ -267,7 +270,7 @@
         if (value !== get("payment-owner").value.trim()) return;
         renderPage("payments-", data, item => {
             const row = document.createElement("tr");
-            cell(row, item.owner);
+            ownerCell(row, item.owner);
             cell(row, item.charge);
             cell(row, number.format(item.price));
             cell(row, item.created ? date(item.created) : "—");
