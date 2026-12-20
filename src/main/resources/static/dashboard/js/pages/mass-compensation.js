@@ -15,7 +15,10 @@
         results.replaceChildren();
         for (const line of lines) {
             const item = document.createElement("li");
-            item.textContent = line;
+            const link = document.createElement("a");
+            link.href = "/dashboard/user/" + encodeURIComponent(line.owner);
+            link.textContent = (line.username ? "@" + line.username + " · " : "") + line.owner;
+            item.append(link, document.createTextNode(": " + (line.reason || line.amount)));
             results.appendChild(item);
         }
     }
@@ -50,7 +53,7 @@
             if (current !== revision) return;
             const total = expected.awards.reduce((sum, item) => sum + item.amount, 0);
             render(`Получателей: ${expected.awards.length}. Токенов: ${total}.`,
-                [...expected.warnings, ...expected.awards.map(item => `${item.owner}: ${item.amount}`)]);
+                [...expected.warnings, ...expected.awards]);
             reviewed = { request, expected };
             issue.disabled = expected.awards.length === 0;
         } catch (error) { render(error.message, []); }

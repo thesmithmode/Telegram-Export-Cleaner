@@ -17,8 +17,9 @@ public class MassCompensationService {
     private final JdbcTemplate db;
     public MassCompensationService(JdbcTemplate db) { this.db = db; }
     public record Request(String incident, long start, long end) { }
-    public record Award(long owner, long amount) { }
-    public record Preview(List<Award> awards, List<String> warnings) { }
+    public record Award(long owner, String username, long amount) { }
+    public record Warning(long owner, String username, String reason) { }
+    public record Preview(List<Award> awards, List<Warning> warnings) { }
     public record Incident(String id, long start, long end, String actor, long created, long recipients, long amount) { }
     public List<Incident> history() {
         return db.query("""
@@ -29,29 +30,33 @@ public class MassCompensationService {
                 rs.getString(4), rs.getLong(5), rs.getLong(6), rs.getLong(7)));
     }
     private record Order(String id, long owner, long start, long end, int quota, String contract,
-                         String charge, String replaces, boolean adjusted) { }
+                         String charge, String replaces, boolean adjusted, String username) { }
 
     public Preview preview(Request request) {
         validate(request);
+        boolean hasGodFlag = db.queryForList("PRAGMA table_info(export_premium)").stream()
+                .anyMatch(column -> "god_mode".equals(column.get("name")));
+        String godFilter = hasGodFlag ? " AND g.god_mode=1" : "";
         var rows = db.query("""
                 SELECT o.id,o.owner,MAX(o.created,o.expires-2592000),o.expires,o.quota,
                        o.contract_charge,o.charge,c.replaces_charge,
-                       EXISTS(SELECT 1 FROM recap_adjustments a WHERE a.order_id=o.id)
+                       EXISTS(SELECT 1 FROM recap_adjustments a WHERE a.order_id=o.id),
+                       (SELECT username FROM bot_users u WHERE u.bot_user_id=o.owner)
                 FROM recap_orders o LEFT JOIN recap_checkouts c ON c.first_charge=o.charge
                 WHERE o.charge IS NOT NULL AND o.refunded=0 AND o.expires>? AND o.created<?
-                  AND NOT EXISTS(SELECT 1 FROM god_mode g WHERE g.owner=o.owner)
+                  AND NOT EXISTS(SELECT 1 FROM export_premium g WHERE g.owner=o.owner%s)
                 ORDER BY o.owner,o.expires,o.id
-                """, (rs, n) -> new Order(rs.getString(1), rs.getLong(2), rs.getLong(3), rs.getLong(4),
-                rs.getInt(5), rs.getString(6), rs.getString(7), rs.getString(8), rs.getBoolean(9)),
+                """.formatted(godFilter), (rs, n) -> new Order(rs.getString(1), rs.getLong(2), rs.getLong(3), rs.getLong(4),
+                rs.getInt(5), rs.getString(6), rs.getString(7), rs.getString(8), rs.getBoolean(9), rs.getString(10)),
                 request.start(), request.end());
         Map<Long, List<Order>> byOwner = new LinkedHashMap<>();
         for (Order row : rows) byOwner.computeIfAbsent(row.owner(), k -> new ArrayList<>()).add(row);
         List<Award> awards = new ArrayList<>();
-        List<String> warnings = new ArrayList<>();
+        List<Warning> warnings = new ArrayList<>();
         for (var entry : byOwner.entrySet()) {
             List<Order> orders = entry.getValue();
             if (orders.stream().anyMatch(Order::adjusted)) {
-                warnings.add("Неоднозначная старая смена тарифа: " + entry.getKey());
+                warnings.add(new Warning(entry.getKey(), orders.get(0).username(), "Неоднозначная старая смена тарифа"));
                 continue;
             }
             record Replacement(String previous, long timestamp) { }
@@ -82,11 +87,11 @@ public class MassCompensationService {
                 previousEnd = Math.max(previousEnd, right);
             }
             if (overlap) {
-                warnings.add("Пересекающиеся оплаченные периоды: " + entry.getKey());
+                warnings.add(new Warning(entry.getKey(), orders.get(0).username(), "Пересекающиеся оплаченные периоды"));
                 continue;
             }
             long amount = CompensationCalculator.calculate(request.start(), request.end(), intervals);
-            if (amount > 0) awards.add(new Award(entry.getKey(), amount));
+            if (amount > 0) awards.add(new Award(entry.getKey(), orders.get(0).username(), amount));
         }
         return new Preview(List.copyOf(awards), List.copyOf(warnings));
     }
