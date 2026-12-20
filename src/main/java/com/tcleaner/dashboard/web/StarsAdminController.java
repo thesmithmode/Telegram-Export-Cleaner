@@ -98,7 +98,7 @@ public class StarsAdminController {
     public record Overview(Summary summary, Page<Order> orders) { }
     public record PaymentReview(String charge, String owner, int price, Long created, Long retryAfter, String kind) { }
     public record Balance(long owner, String source, String planId, long expires, int remaining, int quota,
-                          String status, String grantId, boolean lifetimePremium, boolean temporaryPremium) { }
+                          String status, String grantId, boolean lifetimePremium, boolean temporaryPremium, String username) { }
     public record Usage(long id, long owner, long created, String kind, String planId, int delta,
                         int bytes, int tokens, int cached, int output, String actor, String reason) { }
     public record Plan(String id, int price, int quota, boolean enabled, int revision,
@@ -245,7 +245,7 @@ public class StarsAdminController {
                 FROM recap_orders WHERE charge IS NOT NULL AND refunded=0 AND expires>unixepoch()
                   AND (?=0 OR owner=?)
                 UNION ALL
-                SELECT owner,'gift',plan_id,expires,remaining,quota,
+                SELECT owner,CASE WHEN EXISTS(SELECT 1 FROM recap_compensation_awards a WHERE a.grant_id=recap_grants.id) THEN 'compensation' ELSE 'gift' END,plan_id,expires,remaining,quota,
                        CASE WHEN expires>unixepoch() THEN 'ACTIVE' ELSE 'EXPIRED' END,id
                 FROM recap_grants WHERE revoked=0 AND expires>unixepoch() AND (?=0 OR owner=?)
                 UNION ALL
@@ -255,13 +255,14 @@ public class StarsAdminController {
         Long total = db.queryForObject("SELECT COUNT(*) FROM (" + union + ")", Long.class,
                 filter, filter, filter, filter, filter, filter, filter, filter);
         List<Balance> rows = db.query("""
-                SELECT rights.*, EXISTS(SELECT 1 FROM export_premium p WHERE p.owner=rights.owner AND p.history_access=1) lifetime_premium,
+                SELECT rights.*, (SELECT username FROM bot_users u WHERE u.bot_user_id=rights.owner) username,
+                       EXISTS(SELECT 1 FROM export_premium p WHERE p.owner=rights.owner AND p.history_access=1) lifetime_premium,
                        EXISTS(SELECT 1 FROM recap_grants g WHERE g.id=rights.grant_id AND g.full_history=1) temporary_premium
                 FROM (%s) rights ORDER BY owner,source,expires LIMIT ? OFFSET ?
                 """.formatted(union),
                 (rs, row) -> new Balance(rs.getLong("owner"), rs.getString("source"), rs.getString("plan_id"),
                         rs.getLong("expires"), rs.getInt("remaining"), rs.getInt("quota"), rs.getString("status"),
-                        rs.getString("grant_id"), rs.getBoolean("lifetime_premium"), rs.getBoolean("temporary_premium")),
+                        rs.getString("grant_id"), rs.getBoolean("lifetime_premium"), rs.getBoolean("temporary_premium"), rs.getString("username")),
                 filter, filter, filter, filter, filter, filter, filter, filter, size,
                 (long) page * size);
         long count = total == null ? 0 : total;
@@ -381,7 +382,7 @@ public class StarsAdminController {
                   AND charge IS NOT NULL AND refunded=0 AND expires>unixepoch() LIMIT 1
                 """, (rs, row) -> rs.getInt(1), user, planId, request.expires()).stream().findFirst().orElse(null);
         } else {
-            quota = db.query("SELECT quota FROM recap_grants WHERE id=? AND owner=? AND revoked=0",
+            quota = db.query("SELECT quota FROM recap_grants WHERE id=? AND owner=? AND revoked=0 AND NOT EXISTS (SELECT 1 FROM recap_compensation_awards a WHERE a.grant_id=recap_grants.id)",
                     (rs, row) -> rs.getInt(1), request.grantId(), user).stream().findFirst().orElse(null);
         }
         if (quota == null) return ResponseEntity.status(HttpStatus.CONFLICT).build();
@@ -421,6 +422,7 @@ public class StarsAdminController {
             case "gift" -> db.update("""
                     UPDATE recap_grants SET remaining=?,quota=MAX(quota,?) WHERE id=? AND owner=? AND remaining=?
                       AND revoked=0 AND expires>unixepoch()
+                      AND NOT EXISTS (SELECT 1 FROM recap_compensation_awards a WHERE a.grant_id=recap_grants.id)
                     """, next, next, request.grantId(), user, old);
             default -> 0;
         };
