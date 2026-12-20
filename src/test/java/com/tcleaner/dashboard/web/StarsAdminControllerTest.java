@@ -540,12 +540,34 @@ class StarsAdminControllerTest {
         mvc.perform(get(API + "/account?owner=42").with(user(DashboardTestUsers.admin())))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.spentCredits").value(12))
                 .andExpect(jsonPath("$.spentFree").value(1)).andExpect(jsonPath("$.remainingCredits").value(1))
-                .andExpect(jsonPath("$.remainingFree").value(0));
+                .andExpect(jsonPath("$.remainingFree").value(9));
         mvc.perform(get(API + "/account?owner=99").with(user(DashboardTestUsers.admin())))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.remainingFree").value(10))
                 .andExpect(jsonPath("$.spentFree").value(0)).andExpect(jsonPath("$.remainingCredits").value(0));
         mvc.perform(get(API + "/account?owner=0").with(user(DashboardTestUsers.admin())))
                 .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void accountKeepsFreeAllowanceWithPaidAndGiftAndSeparatesLegacyBuckets() throws Exception {
+        db.update("INSERT INTO recap_grants(id,owner,expires,quota,remaining,plan_id) "
+                + "VALUES('gift-account',42,unixepoch()+500,5,4,'plus')");
+        db.update("INSERT INTO recap_overrides VALUES(42,'free',15)");
+        mvc.perform(get(API + "/account?owner=42").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.remainingFree").value(15))
+                .andExpect(jsonPath("$.remainingCredits").value(1))
+                .andExpect(jsonPath("$.legacyBlocksOtherCredits").value(true));
+        db.update("UPDATE recap_orders SET plan_id='plus' WHERE owner=42");
+        mvc.perform(get(API + "/account?owner=42").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.remainingFree").value(15))
+                .andExpect(jsonPath("$.remainingCredits").value(5))
+                .andExpect(jsonPath("$.legacyBlocksOtherCredits").value(false));
+        db.update("INSERT INTO recap_free(owner,quota,remaining,expires) VALUES(42,10,3,unixepoch()+500)");
+        mvc.perform(get(API + "/account?owner=42").with(user(DashboardTestUsers.admin())))
+                .andExpect(jsonPath("$.remainingFree").value(3));
+        db.update("UPDATE recap_free SET expires=unixepoch()-1 WHERE owner=42");
+        mvc.perform(get(API + "/account?owner=42").with(user(DashboardTestUsers.admin())))
+                .andExpect(jsonPath("$.remainingFree").value(15));
     }
 
     @Test

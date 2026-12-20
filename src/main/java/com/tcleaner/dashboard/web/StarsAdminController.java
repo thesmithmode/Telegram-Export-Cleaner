@@ -276,7 +276,8 @@ public class StarsAdminController {
         return new Page<>(rows, page, size, (count + size - 1) / size, count);
     }
 
-    public record Account(long spentCredits, long spentFree, long remainingCredits, long remainingFree) { }
+    public record Account(long spentCredits, long spentFree, long remainingCredits, long remainingFree,
+                          boolean legacyBlocksOtherCredits) { }
 
     @GetMapping("/api/stars/account")
     @ResponseBody
@@ -299,13 +300,14 @@ public class StarsAdminController {
                                  FROM current_pass ORDER BY expires,id LIMIT 1),
                                 COALESCE((SELECT SUM(remaining) FROM current_pass WHERE plan_id IS NOT NULL),0)
                                 + COALESCE((SELECT SUM(remaining) FROM gift),0)),
-                       CASE WHEN p.enabled=0 OR EXISTS(SELECT 1 FROM current_pass) OR EXISTS(SELECT 1 FROM gift) THEN 0
+                       CASE WHEN p.enabled=0 THEN 0
                             WHEN f.expires=0 OR f.expires>unixepoch() THEN f.remaining
-                            ELSE COALESCE(o.quota,p.quota) END
+                            ELSE COALESCE(o.quota,p.quota) END,
+                       COALESCE((SELECT plan_id IS NULL FROM current_pass ORDER BY expires,id LIMIT 1),0)
                 FROM spend,who JOIN recap_plans p ON p.id='free'
                 LEFT JOIN recap_free f ON f.owner=uid
                 LEFT JOIN recap_overrides o ON o.owner=uid AND o.plan_id=p.id
-                """, (rs, i) -> new Account(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getLong(4)), owner(owner));
+                """, (rs, i) -> new Account(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getLong(4), rs.getBoolean(5)), owner(owner));
     }
 
     @GetMapping("/api/stars/usage")
