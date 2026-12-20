@@ -175,11 +175,15 @@ class OwnerAlerts {
             String text = body.get();
             if (text == null) return;
             var message = SendMessage.builder().chatId(Long.toString(admin)).text(text).parseMode("HTML");
-            if (user != null && url.startsWith("https://")) {
-                var target = URI.create(url).resolve("/dashboard/user/" + user);
-                if (target.getHost() != null && !"localhost".equals(target.getHost())) {
-                    var button = InlineKeyboardButton.builder().text("Открыть пользователя").url(target.toString()).build();
-                    message.replyMarkup(InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(button)).build());
+            if (user != null && url != null && url.startsWith("https://")) {
+                try {
+                    var target = URI.create(url).resolve("/dashboard/user/" + user);
+                    if (target.getHost() != null && !"localhost".equals(target.getHost())) {
+                        var button = InlineKeyboardButton.builder().text("Открыть пользователя").url(target.toString()).build();
+                        message.replyMarkup(InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(button)).build());
+                    }
+                } catch (IllegalArgumentException ignored) {
+                    // A broken dashboard URL must not suppress the alert itself.
                 }
             }
             client.execute(message.build());
