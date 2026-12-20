@@ -93,17 +93,22 @@ public class StarsAdminController {
                           String prepaidReserveUsd, long prepaidCredits, String usdPerCredit, long paymentsToReview,
                           boolean hasPaidPlans, String missing) { }
     public record Order(String id, long owner, int remaining, int quota, long expires, String status,
-                        int version, int compensations) { }
+                        int version, int compensations, String username) { }
     public record Page<T>(List<T> content, int number, int size, long totalPages, long totalElements) { }
     public record Overview(Summary summary, Page<Order> orders) { }
-    public record PaymentReview(String charge, String owner, int price, Long created, Long retryAfter, String kind) { }
+    public record PaymentReview(String charge, String owner, int price, Long created, Long retryAfter, String kind, String username) { }
     public record Balance(long owner, String source, String planId, long expires, int remaining, int quota,
                           String status, String grantId, boolean lifetimePremium, boolean temporaryPremium, String username) { }
     public record Usage(long id, long owner, long created, String kind, String planId, int delta,
-                        int bytes, int tokens, int cached, int output, String actor, String reason) { }
+                        int bytes, int tokens, int cached, int output, String actor, String reason, String username) { }
     public record Plan(String id, int price, int quota, boolean enabled, int revision,
                        String reserveUsd, String revenueUsd) { }
     public record Override(long owner, String planId, int quota) { }
+
+    private String usernameExpression(String owner) {
+        boolean exists = Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name='bot_users')", Boolean.class));
+        return exists ? "(SELECT username FROM bot_users u WHERE u.bot_user_id=" + owner + ")" : "NULL";
+    }
 
     @GetMapping("/api/stars")
     @ResponseBody
@@ -143,12 +148,13 @@ public class StarsAdminController {
                 USD_PER_CREDIT.toPlainString(), rs.getLong("pending"), hasPaidPlans(), missing));
         var entries = db.query("""
                 SELECT admin_ref, owner, remaining, quota, expires, compensations,
+                       %s username,
                        CASE WHEN refunded=1 THEN 'REFUNDED' WHEN expires>unixepoch()+2592000 THEN 'QUEUED'
                             WHEN expires>unixepoch() THEN 'ACTIVE' ELSE 'EXPIRED' END AS status
                 FROM recap_orders WHERE charge IS NOT NULL
                 ORDER BY expires DESC, admin_ref LIMIT ? OFFSET ?
-                """, (rs, row) -> new Order(rs.getString(1), rs.getLong(2), rs.getInt(3), rs.getInt(4),
-                rs.getLong(5), rs.getString(7), rs.getInt(6), rs.getInt(6)), size, (long) page * size);
+                """.formatted(usernameExpression("recap_orders.owner")), (rs, row) -> new Order(rs.getString(1), rs.getLong(2), rs.getInt(3), rs.getInt(4),
+                rs.getLong(5), rs.getString("status"), rs.getInt(6), rs.getInt(6), rs.getString("username")), size, (long) page * size);
         long total = summary.subscriptions();
         return new Overview(summary, new Page<>(entries, page, size, (total + size - 1) / size, total));
     }
@@ -169,12 +175,13 @@ public class StarsAdminController {
                 """;
         long total = db.queryForObject("SELECT COUNT(*) " + payments, Long.class, filter, filter);
         var entries = db.query("""
-                SELECT p.charge,p.owner,p.price,p.created,q.retry_after,p.kind
+                SELECT p.charge,p.owner,p.price,p.created,q.retry_after,p.kind,
+                       %s username
                 %s
                 ORDER BY p.created DESC,p.charge LIMIT ? OFFSET ?
-                """.formatted(payments), (rs, row) -> new PaymentReview(rs.getString(1), rs.getString(2),
+                """.formatted(usernameExpression("p.owner"), payments), (rs, row) -> new PaymentReview(rs.getString(1), rs.getString(2),
                 rs.getInt(3), rs.getString(4) == null ? null : rs.getLong(4),
-                rs.getString(5) == null ? null : rs.getLong(5), rs.getString(6)),
+                rs.getString(5) == null ? null : rs.getLong(5), rs.getString(6), rs.getString(7)),
                 filter, filter, size, (long) page * size);
         return new Page<>(entries, page, size, (total + size - 1) / size, total);
     }
@@ -245,7 +252,7 @@ public class StarsAdminController {
                 FROM recap_orders WHERE charge IS NOT NULL AND refunded=0 AND expires>unixepoch()
                   AND (?=0 OR owner=?)
                 UNION ALL
-                SELECT owner,CASE WHEN EXISTS(SELECT 1 FROM recap_compensation_awards a WHERE a.grant_id=recap_grants.id) THEN 'compensation' ELSE 'gift' END,plan_id,expires,remaining,quota,
+                SELECT owner,CASE WHEN plan_id='compensation' OR EXISTS(SELECT 1 FROM recap_compensation_awards a WHERE a.grant_id=recap_grants.id) THEN 'compensation' ELSE 'gift' END,plan_id,expires,remaining,quota,
                        CASE WHEN expires>unixepoch() THEN 'ACTIVE' ELSE 'EXPIRED' END,id
                 FROM recap_grants WHERE revoked=0 AND expires>unixepoch() AND (?=0 OR owner=?)
                 UNION ALL
@@ -269,7 +276,8 @@ public class StarsAdminController {
         return new Page<>(rows, page, size, (count + size - 1) / size, count);
     }
 
-    public record Account(long spentCredits, long spentFree, long remainingCredits, long remainingFree) { }
+    public record Account(long spentCredits, long spentFree, long remainingCredits, long remainingFree,
+                          boolean legacyBlocksOtherCredits) { }
 
     @GetMapping("/api/stars/account")
     @ResponseBody
@@ -292,13 +300,14 @@ public class StarsAdminController {
                                  FROM current_pass ORDER BY expires,id LIMIT 1),
                                 COALESCE((SELECT SUM(remaining) FROM current_pass WHERE plan_id IS NOT NULL),0)
                                 + COALESCE((SELECT SUM(remaining) FROM gift),0)),
-                       CASE WHEN p.enabled=0 OR EXISTS(SELECT 1 FROM current_pass) OR EXISTS(SELECT 1 FROM gift) THEN 0
+                       CASE WHEN p.enabled=0 THEN 0
                             WHEN f.expires=0 OR f.expires>unixepoch() THEN f.remaining
-                            ELSE COALESCE(o.quota,p.quota) END
+                            ELSE COALESCE(o.quota,p.quota) END,
+                       COALESCE((SELECT plan_id IS NULL FROM current_pass ORDER BY expires,id LIMIT 1),0)
                 FROM spend,who JOIN recap_plans p ON p.id='free'
                 LEFT JOIN recap_free f ON f.owner=uid
                 LEFT JOIN recap_overrides o ON o.owner=uid AND o.plan_id=p.id
-                """, (rs, i) -> new Account(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getLong(4)), owner(owner));
+                """, (rs, i) -> new Account(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getLong(4), rs.getBoolean(5)), owner(owner));
     }
 
     @GetMapping("/api/stars/usage")
@@ -316,11 +325,12 @@ public class StarsAdminController {
         long offset = (long) page * size;
         Object[] args = owner == null ? new Object[] { size, offset } : new Object[] { owner, size, offset };
         List<Usage> rows = db.query("""
-                SELECT id,owner,created,kind,plan_id,delta,bytes,tokens,cached,output,actor,reason
-                FROM recap_usage""" + where + " ORDER BY created DESC,id DESC LIMIT ? OFFSET ?",
+                SELECT id,owner,created,kind,plan_id,delta,bytes,tokens,cached,output,actor,reason,
+                       %s username
+                FROM recap_usage""".formatted(usernameExpression("recap_usage.owner")) + where + " ORDER BY created DESC,id DESC LIMIT ? OFFSET ?",
                 (rs, row) -> new Usage(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getString(4),
                 rs.getString(5), rs.getInt(6), rs.getInt(7), rs.getInt(8), rs.getInt(9), rs.getInt(10),
-                rs.getString(11), rs.getString(12)), args);
+                rs.getString(11), rs.getString(12), rs.getString(13)), args);
         long count = total == null ? 0 : total;
         return new Page<>(rows, page, size, (count + size - 1) / size, count);
     }
@@ -382,7 +392,7 @@ public class StarsAdminController {
                   AND charge IS NOT NULL AND refunded=0 AND expires>unixepoch() LIMIT 1
                 """, (rs, row) -> rs.getInt(1), user, planId, request.expires()).stream().findFirst().orElse(null);
         } else {
-            quota = db.query("SELECT quota FROM recap_grants WHERE id=? AND owner=? AND revoked=0 AND NOT EXISTS (SELECT 1 FROM recap_compensation_awards a WHERE a.grant_id=recap_grants.id)",
+            quota = db.query("SELECT quota FROM recap_grants WHERE id=? AND owner=? AND revoked=0 AND plan_id<>'compensation' AND NOT EXISTS (SELECT 1 FROM recap_compensation_awards a WHERE a.grant_id=recap_grants.id)",
                     (rs, row) -> rs.getInt(1), request.grantId(), user).stream().findFirst().orElse(null);
         }
         if (quota == null) return ResponseEntity.status(HttpStatus.CONFLICT).build();
@@ -421,7 +431,7 @@ public class StarsAdminController {
                     """, next, next, user, planId, request.expires(), old);
             case "gift" -> db.update("""
                     UPDATE recap_grants SET remaining=?,quota=MAX(quota,?) WHERE id=? AND owner=? AND remaining=?
-                      AND revoked=0 AND expires>unixepoch()
+                      AND revoked=0 AND expires>unixepoch() AND plan_id<>'compensation'
                       AND NOT EXISTS (SELECT 1 FROM recap_compensation_awards a WHERE a.grant_id=recap_grants.id)
                     """, next, next, request.grantId(), user, old);
             default -> 0;
@@ -528,6 +538,31 @@ public class StarsAdminController {
                 !Boolean.FALSE.equals(request.fullHistory()));
         if (changed != 1) return ResponseEntity.status(HttpStatus.CONFLICT).build();
         audit(user, "gift", planId, request.quota(), actor(principal), why);
+        return ResponseEntity.noContent().build();
+    }
+
+    public record GiftRevoke(long owner, String grantId, String reason) { }
+
+    @PostMapping("/api/stars/gift/revoke")
+    @ResponseBody
+    @Transactional
+    public ResponseEntity<Void> revokeGift(@AuthenticationPrincipal DashboardUserDetails principal,
+                                            @RequestBody GiftRevoke request) {
+        requireOwner(principal);
+        long user = owner(request.owner());
+        String why = reason(request.reason());
+        if (request.grantId() == null || request.grantId().isBlank() || request.grantId().length() > 100) {
+            throw new IllegalArgumentException("Invalid grant");
+        }
+        List<String> plans = db.query("SELECT plan_id FROM recap_grants WHERE id=? AND owner=?",
+                (rs, row) -> rs.getString(1), request.grantId(), user);
+        int changed = db.update("""
+                UPDATE recap_grants SET revoked=1 WHERE id=? AND owner=? AND revoked=0
+                  AND plan_id<>'compensation'
+                  AND NOT EXISTS (SELECT 1 FROM recap_compensation_awards a WHERE a.grant_id=recap_grants.id)
+                """, request.grantId(), user);
+        if (changed != 1) return ResponseEntity.status(HttpStatus.CONFLICT).build();
+        audit(user, "gift_revoke", plans.getFirst(), 0, actor(principal), why);
         return ResponseEntity.noContent().build();
     }
 
