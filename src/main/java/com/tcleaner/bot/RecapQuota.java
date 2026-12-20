@@ -133,6 +133,11 @@ class RecapQuota {
         db.update("DELETE FROM recap_usage WHERE created<unixepoch('now','-12 months')");
     }
 
+    boolean queuedExport(long owner, String exportId) {
+        return Boolean.TRUE.equals(db.queryForObject(
+                "SELECT EXISTS(SELECT 1 FROM recap_jobs WHERE owner=? AND export_id=?)", Boolean.class, owner, exportId));
+    }
+
     boolean queued(long owner) {
         return Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM recap_jobs WHERE owner=?)",
                 Boolean.class, owner));

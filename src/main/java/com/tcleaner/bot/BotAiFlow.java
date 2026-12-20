@@ -146,6 +146,7 @@ public class BotAiFlow implements ScheduledRecapGenerator {
         final String id = UUID.randomUUID().toString();
         final Instant deadline;
         final String redeliveryId;
+        String scheduledExport;
         boolean silent;
         String scheduledFailure;
         RecapQuota.Entry entry;
@@ -1096,6 +1097,18 @@ public class BotAiFlow implements ScheduledRecapGenerator {
         OwnerLock lock = lockOwner(owner);
         try {
             startScheduled(owner, subscriptionId, exportId, size, settings);
+        } finally {
+            unlockOwner(owner, lock);
+        }
+    }
+
+    @Override
+    public boolean active(long owner, String exportId) {
+        OwnerLock lock = lockOwner(owner);
+        try {
+            Job current = jobs.get(owner);
+            return (current != null && exportId.equals(current.scheduledExport))
+                    || quota.queuedExport(owner, exportId);
         } finally {
             unlockOwner(owner, lock);
         }
@@ -2068,6 +2081,7 @@ public class BotAiFlow implements ScheduledRecapGenerator {
         }
         Job job = new Job(now.get().plus(ANALYSIS_TIMEOUT), flow.unsent == null ? null : flow.recoveryId);
         job.silent = flow.schedule != null && silentRun(owner, flow.exportId);
+        job.scheduledExport = job.silent ? flow.exportId : null;
         job.entry = flow.queued;
         job.task = new FutureTask<>(() -> analyze(owner, job, flow, admission), null);
         Boolean registered = admission.start(() -> jobs.putIfAbsent(owner, job) == null);
