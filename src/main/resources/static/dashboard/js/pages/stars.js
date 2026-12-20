@@ -10,12 +10,10 @@
     const expiry = new Intl.DateTimeFormat(document.documentElement.lang, {
         dateStyle: "medium", timeStyle: "short", timeZone: "Europe/Moscow"
     });
-    const actionDialog = get("dialog");
     const tabs = ["payments", "history", "plans", "compensations", "orders-tab", "summary-tab"];
     const pages = { usage: 0, orders: 0, payments: 0 };
     const pageData = {};
     let activeTab = "payments";
-    let activeAction = null;
     let busy = false;
     let lastSummary = null;
 
@@ -72,7 +70,7 @@
         toggle.setAttribute("aria-checked", String(!s.salesPaused));
         toggle.disabled = busy || (s.salesPaused && !available);
         toggle.onclick = () => ask(s.salesPaused ? labels.resume : labels.pause,
-            s.salesPaused ? labels.start : labels.stop, api + "/sales", { paused: !s.salesPaused }, "post");
+            s.salesPaused ? labels.start : labels.stop, api + "/sales", { paused: !s.salesPaused });
 
         const plan = pageData.plans?.find(item => item.id === "free");
         if (!plan) return;
@@ -86,7 +84,7 @@
         free.onclick = () => ask(labels.freetitle + " · " + (plan.enabled ? labels.disabled : labels.enabled),
             labels.freehelp, api + "/plans/free", {
                 price: 0, quota: plan.quota, enabled: !plan.enabled, revision: plan.revision
-            }, "post");
+            });
     }
 
     function pageControls(prefix, data, key, load) {
@@ -197,16 +195,16 @@
             if (item.status === "ACTIVE" && item.remaining < item.quota && item.compensations < 5
                     && /^[0-9a-f]{32}$/.test(item.id)) {
                 action(labels.credit, () => ask(labels.credit,
-                    labels.owner + ": " + item.owner + "\n" + labels.remaining + ": " + item.remaining + " → " + (item.remaining + 1) + "\n" + labels.grant,
-                    api + "/" + item.id + "/compensate", { remaining: item.remaining, version: item.version }, "post"));
+                    recipient(item) + "\n" + planName(item.planId || "legacy") + " · " + date(item.created) + "\n" + labels.remaining + ": " + item.remaining + " → " + (item.remaining + 1) + "\n" + labels.grant,
+                    api + "/" + item.id + "/compensate", { remaining: item.remaining, version: item.version }));
             }
             action(labels.payments, () => showOwner("payments", item.owner));
         } else {
             field(labels.charge, item.charge);
             if (item.retryAfter == null) {
                 action(labels.refund, () => ask(labels.refund,
-                    "Telegram ID " + item.owner + " · " + item.price + " ⭐ · " + item.charge + " · " + labels.warning,
-                    api + "/refund", {owner: item.owner, charge: item.charge, price: item.price}, "post"));
+                    recipient(item) + " · " + item.price + " ⭐\n" + labels.warning + "\n" + date(item.created) + " · " + item.charge,
+                    api + "/refund", {owner: item.owner, charge: item.charge, price: item.price}));
             } else {
                 field(labels.status, labels.approved);
                 if (item.retryAfter) field(labels.retry, date(item.retryAfter));
@@ -366,52 +364,28 @@
                 api + "/plans/" + encodeURIComponent(plan.id), {
                     price: Number(price.value), quota: Number(quota.value), enabled: enabled.checked,
                     revision: plan.revision
-                }, "post");
+                });
         });
         cell(row, "").append(save);
         return row;
     }
 
-    function ask(title, details, path, body, method) {
-        activeAction = { path, body, method, confirmOnly: true };
-        text(get("question"), title);
-        text(get("detail"), details);
-        get("balance-fields").hidden = true;
-        get("amount").disabled = true;
-        get("action-reason").required = false;
-        get("confirm").textContent = title;
-        actionDialog.showModal();
+    function recipient(item) {
+        return (item.username ? identity(item) + " · " : "") + labels.owner + " " + item.owner;
     }
-    async function post(path, body) {
-        const res = await fetchPost(path, body);
-        return res.status;
-    }
-    async function submitAction(event) {
-        event.preventDefault();
-        if (busy) return;
+
+    async function ask(title, details, path, body) {
+        if (busy || !await window.confirmStarsAction(title, details)) return;
         setBusy(true);
-        const reason = get("action-reason").value.trim();
-        let status;
         try {
-            if (activeAction?.confirmOnly) status = await post(activeAction.path, activeAction.body);
-            else if (activeAction) {
-                const item = activeAction;
-                status = await post(api + "/balance", {
-                    owner: item.owner, source: item.source, planId: item.planId, expires: item.expires,
-                    grantId: item.grantId, operation: get("operation").value,
-                    amount: Number(get("amount").value), expectedRemaining: item.remaining, reason
-                });
-            }
-            actionDialog.close();
-            const success = activeAction?.path === api + "/refund" ? labels.approved : labels.done;
+            const { status } = await fetchPost(path, body);
+            const success = path === api + "/refund" ? labels.approved : labels.done;
             notice(status === 204 ? success : status === 409 ? labels.conflict : labels.error, status !== 204);
             await reloadActive();
         } catch {
-            actionDialog.close();
             notice(labels.unknown, true);
             await reloadActive();
         } finally {
-            activeAction = null;
             setBusy(false);
         }
     }
@@ -509,8 +483,6 @@
             get("filter-" + key).addEventListener("click", () => openFilters(key));
         }
         get("refresh").addEventListener("click", reloadActive);
-        get("cancel").addEventListener("click", () => actionDialog.close());
-        get("action-form").addEventListener("submit", submitAction);
         return reloadActive();
     });
 
