@@ -36,10 +36,11 @@ INSERT INTO main.recap_job_allocations (job_id, order_id, points, revoked)
 SELECT job_id, order_id, points, revoked FROM finance.recap_job_allocations
 NATURAL LEFT JOIN (SELECT 0 AS revoked);
 DELETE FROM main.recap_jobs;
-INSERT INTO main.recap_jobs (owner, order_id, cost, id, export_id, created, stage, question, bonus, ceiling, plan_id, bytes, period, screen, tokens, cached, output, schedule_revision, schedule_run)
-SELECT owner, order_id, cost, id, export_id, created, stage, question, bonus, ceiling, plan_id, bytes, period, screen, tokens, cached, output, schedule_revision, schedule_run
+INSERT INTO main.recap_jobs (owner, order_id, cost, id, export_id, created, stage, question, bonus, ceiling, plan_id, bytes, period, screen, tokens, cached, output, schedule_revision, schedule_run, followup)
+SELECT owner, order_id, cost, id, export_id, created, stage, question, bonus, ceiling, plan_id, bytes, period, screen, tokens, cached, output, schedule_revision, schedule_run, followup
 FROM finance.recap_jobs
-NATURAL LEFT JOIN (SELECT NULL AS schedule_revision, NULL AS schedule_run);
+NATURAL LEFT JOIN (SELECT NULL AS schedule_revision, NULL AS schedule_run)
+NATURAL LEFT JOIN (SELECT 0 AS followup);
 DELETE FROM main.recap_orders;
 INSERT INTO main.recap_orders (id, owner, price, quota, max_bytes, created, checkout, reserved_until, charge, expires, remaining, reminder, refunded, admin_ref, paid_day, paid_today, compensations, plan_id, plan_price, plan_quota, contract_charge)
 SELECT id, owner, price, quota, max_bytes, created, checkout, reserved_until, charge, expires, remaining, reminder, refunded, admin_ref, paid_day, paid_today, compensations, plan_id, plan_price, plan_quota, contract_charge FROM finance.recap_orders;
