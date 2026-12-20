@@ -184,6 +184,8 @@ class RecapRedeployTest {
                     VALUES('temporary',43,unixepoch()+5000,10,7,'gift',1),
                           ('credits',44,unixepoch()+5000,10,6,'gift',0)
                     """);
+            st.executeUpdate("INSERT INTO recap_compensation_incidents(id,starts,ends,actor,created) VALUES('outage',1,2,'admin',3)");
+            st.executeUpdate("INSERT INTO recap_compensation_awards(incident_id,owner,grant_id,amount,created) VALUES('outage',44,'credits',6,3)");
             assertThat(Files.size(temp.resolve("dashboard.db-wal"))).isPositive();
             assertThat(backups.snapshot()).isTrue();
             st.executeUpdate("UPDATE ai_recap_profiles SET model_id='private-model'");
@@ -201,7 +203,7 @@ class RecapRedeployTest {
         }
         var snapshot = new JdbcTemplate(new DriverManagerDataSource("jdbc:sqlite:" + latest));
         assertThat(snapshot.queryForList("SELECT name FROM sqlite_master WHERE type='table'", String.class))
-                .hasSize(18).contains("export_premium", "recap_refund_approvals")
+                .hasSize(20).contains("export_premium", "recap_refund_approvals", "recap_compensation_awards")
                 .allMatch(name -> name.startsWith("recap_") || name.equals("export_premium"));
         String restoredUrl = "jdbc:sqlite:" + temp.resolve("restored.db");
         migrate(restoredUrl);
@@ -228,19 +230,27 @@ class RecapRedeployTest {
         assertThat(restored.queryForList("SELECT full_history FROM recap_grants ORDER BY owner", Integer.class))
                 .containsExactly(1, 0);
         assertThat(restored.queryForObject("SELECT revoked FROM recap_job_allocations", Integer.class)).isOne();
+        assertThat(restored.queryForObject("SELECT amount FROM recap_compensation_awards", Integer.class)).isEqualTo(6);
         assertThat(restored.queryForObject("PRAGMA integrity_check", String.class)).isEqualTo("ok");
 
         // Old snapshots predate scheduled jobs and temporary full-history grants.
+        snapshot.execute("DROP TABLE recap_compensation_awards");
+        snapshot.execute("DROP TABLE recap_compensation_incidents");
         snapshot.execute("ALTER TABLE recap_grants DROP COLUMN full_history");
         snapshot.execute("ALTER TABLE recap_job_allocations DROP COLUMN revoked");
         snapshot.execute("ALTER TABLE recap_jobs DROP COLUMN followup");
         snapshot.execute("ALTER TABLE recap_jobs DROP COLUMN schedule_run");
         snapshot.execute("ALTER TABLE recap_jobs DROP COLUMN schedule_revision");
+        Path normalized = temp.resolve("normalized.db");
+        var normalization = new ProcessBuilder("python3", "ops/normalize-finance-snapshot.py", latest.toString(), normalized.toString())
+                .inheritIO().start();
+        assertThat(normalization.waitFor()).isZero();
         try (var connection = DriverManager.getConnection(restoredUrl); var statement = connection.createStatement()) {
-            statement.execute("ATTACH DATABASE '" + latest + "' AS finance");
+            statement.execute("ATTACH DATABASE '" + normalized + "' AS finance");
             org.springframework.jdbc.datasource.init.ScriptUtils.executeSqlScript(connection,
                     new org.springframework.core.io.FileSystemResource("ops/restore-finance.sql"));
         }
+        assertThat(restored.queryForObject("SELECT COUNT(*) FROM recap_compensation_awards", Integer.class)).isZero();
         assertThat(restored.queryForObject("""
                 SELECT count(*) FROM recap_jobs WHERE id='job' AND schedule_revision IS NULL AND schedule_run IS NULL AND followup=0
                 """, Integer.class)).isOne();

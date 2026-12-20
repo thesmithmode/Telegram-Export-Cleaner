@@ -39,8 +39,11 @@ class BotExportStatusNotifierTest {
         runTaskMessageActions(messenger);
         var notifier = new BotExportStatusNotifier(producer, messenger, new BotI18n(messageSource()),
                 mock(BotUserUpserter.class));
+        var ownerAlerts = mock(OwnerAlerts.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(notifier, "ownerAlerts", ownerAlerts);
         assertThrows(IllegalStateException.class, () -> notifier.handle(StatsEventPayload.builder()
                 .type(StatsEventType.EXPORT_FAILED).taskId(task).botUserId(42L).source("bot").build()));
+        verify(ownerAlerts).exportFailed(42L, null);
         verify(messenger, never()).tryEditMessageWithOutcome(anyLong(), anyInt(), anyString(), any());
     }
 

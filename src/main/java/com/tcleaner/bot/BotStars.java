@@ -492,6 +492,8 @@ class BotStars {
 
     // Synchronous persistence before advancing the Telegram offset. Never drop a paid
     // receipt because the ordinary chat queue is full or the buyer is throttled.
+    @Autowired private OwnerAlerts ownerAlerts;
+
     boolean handle(Update update) {
         var query = update.getPreCheckoutQuery();
         if (query != null) {
@@ -516,25 +518,36 @@ class BotStars {
         if (message.getChat() == null || !"private".equals(message.getChat().getType())) return true;
         long user = message.getChatId();
         boolean changed;
-        if (payment != null && payment.getInvoicePayload() != null && payment.getInvoicePayload().startsWith("rs.")) {
-            var result = passes.settle(user, payment.getInvoicePayload(), payment.getCurrency(),
-                    payment.getTotalAmount(), payment.getTelegramPaymentChargeId(),
-                    payment.getSubscriptionExpirationDate(), Boolean.TRUE.equals(payment.getIsRecurring()),
-                    Boolean.TRUE.equals(payment.getIsFirstRecurring()));
-            changed = result == RecapPasses.Settlement.APPLIED;
-            if (result == RecapPasses.Settlement.REVIEW) {
-                messenger.sendSensitive(user, text(user, "sub_payment_review", "/paysupport"), null);
+        boolean review = false;
+        try {
+            if (payment != null && payment.getInvoicePayload() != null && payment.getInvoicePayload().startsWith("rs.")) {
+                var result = passes.settle(user, payment.getInvoicePayload(), payment.getCurrency(),
+                        payment.getTotalAmount(), payment.getTelegramPaymentChargeId(),
+                        payment.getSubscriptionExpirationDate(), Boolean.TRUE.equals(payment.getIsRecurring()),
+                        Boolean.TRUE.equals(payment.getIsFirstRecurring()));
+                changed = result == RecapPasses.Settlement.APPLIED;
+                review = result == RecapPasses.Settlement.REVIEW;
+            } else {
+                changed = payment != null
+                    ? passes.record(user, payment.getInvoicePayload(), payment.getCurrency(), payment.getTotalAmount(),
+                            payment.getTelegramPaymentChargeId(), false)
+                    : (refund.getInvoicePayload()!=null && refund.getInvoicePayload().startsWith("rs.")
+                        ? passes.refundSubscription(user,refund.getInvoicePayload(),refund.getCurrency(),refund.getTotalAmount(),refund.getTelegramPaymentChargeId())
+                        : passes.record(user, refund.getInvoicePayload(), refund.getCurrency(), refund.getTotalAmount(),
+                            refund.getTelegramPaymentChargeId(), true));
             }
-        } else {
-            changed = payment != null
-                ? passes.record(user, payment.getInvoicePayload(), payment.getCurrency(), payment.getTotalAmount(),
-                        payment.getTelegramPaymentChargeId(), false)
-                : (refund.getInvoicePayload()!=null && refund.getInvoicePayload().startsWith("rs.")
-                    ? passes.refundSubscription(user,refund.getInvoicePayload(),refund.getCurrency(),refund.getTotalAmount(),refund.getTelegramPaymentChargeId())
-                    : passes.record(user, refund.getInvoicePayload(), refund.getCurrency(), refund.getTotalAmount(),
-                        refund.getTelegramPaymentChargeId(), true));
+        } catch (RuntimeException failure) {
+            if (payment != null && ownerAlerts != null) ownerAlerts.failed(user, OwnerAlerts.Fault.PAYMENT);
+            throw failure;
+        }
+        if (review) {
+            if (ownerAlerts != null) ownerAlerts.failed(user, OwnerAlerts.Fault.PAYMENT);
+            messenger.sendSensitive(user, text(user, "sub_payment_review", "/paysupport"), null);
         }
         if (changed) {
+            if (payment != null && ownerAlerts != null) {
+                ownerAlerts.paid(user, payment.getTelegramPaymentChargeId());
+            }
             String notice = payment == null ? text(user, "pass_refund")
                     : passes.queuedUntil(user).map(end -> text(user, "pass_queued", end))
                             .orElseGet(() -> text(user, "pass_paid"));

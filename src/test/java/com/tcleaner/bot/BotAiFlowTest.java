@@ -919,6 +919,8 @@ class BotAiFlowTest {
     @org.junit.jupiter.params.provider.EnumSource(value = AiProviders.Error.class,
             names = {"AUTH", "OVERLOAD", "TIMEOUT", "NETWORK", "RESPONSE"})
     void managedFailuresRequireNewConsentAndKeepPersonalKeyVerified(AiProviders.Error error) throws Exception {
+        var ownerAlerts = mock(OwnerAlerts.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "ownerAlerts", ownerAlerts);
         var passes = paidAccess();
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         var original = vault.activeProfile(OWNER);
@@ -927,6 +929,8 @@ class BotAiFlowTest {
         callback(OWNER, "ai:retry:" + managedRecovery(null));
         callback(OWNER, lastButton("ai:resume:"));
         awaitAnalysisWorkers();
+        if (error == AiProviders.Error.OVERLOAD || error == AiProviders.Error.TIMEOUT || error == AiProviders.Error.NETWORK || error == AiProviders.Error.RESPONSE)
+            verify(ownerAlerts, timeout(3000)).failed(eq(OWNER), any(OwnerAlerts.Fault.class));
         assertThat(vault.activeProfile(OWNER)).isEqualTo(original);
         assertThat(currentActions()).contains("ai:pass").noneMatch(a -> a.startsWith("ai:recovermodel:"));
         when(passes.access(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("daily", 0, 1, 1024)));
@@ -1053,6 +1057,8 @@ class BotAiFlowTest {
 
     @Test
     void deadlineInDeliveryQueueOffersSameSavedAnswerWithoutRegeneration() throws Exception {
+        var ownerAlerts = mock(OwnerAlerts.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "ownerAlerts", ownerAlerts);
         String id = managedRecovery("Waiting for delivery");
         var requests = (java.util.concurrent.ThreadPoolExecutor)
                 org.springframework.test.util.ReflectionTestUtils.getField(flow, "requests");
@@ -1072,6 +1078,7 @@ class BotAiFlowTest {
             java.util.Objects.requireNonNull(deadlines.getQueue().peek()).run();
             verify(messenger, timeout(3000)).sendSensitive(eq(OWNER),
                     org.mockito.ArgumentMatchers.contains("Telegram didn’t confirm delivery"), any());
+            verify(ownerAlerts, timeout(3000)).failed(OWNER, OwnerAlerts.Fault.DELIVERY);
             assertThat(currentActions()).containsExactly("ai:redeliver:" + id);
             assertThat(vault.unsentAnswer(OWNER, id)).contains("Waiting for delivery");
         } finally {
@@ -1784,6 +1791,8 @@ class BotAiFlowTest {
 
     @Test
     void deadlineCancelsTheProviderCallAndKeepsTheQuestionForRetry() throws Exception {
+        var ownerAlerts = mock(OwnerAlerts.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "ownerAlerts", ownerAlerts);
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         var started = new CountDownLatch(1);
         var release = new CountDownLatch(1);
@@ -1805,6 +1814,7 @@ class BotAiFlowTest {
 
             verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
                     org.mockito.ArgumentMatchers.startsWith("The two-minute analysis limit"), any(InlineKeyboardMarkup.class));
+            verify(ownerAlerts, timeout(3000)).failed(OWNER, OwnerAlerts.Fault.TIMEOUT);
             callback(OWNER, lastButton("ai:retry:"));
             verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq("Recap after timeout"), any(InlineKeyboardMarkup.class));
             verify(adapter, org.mockito.Mockito.times(2)).generateRecap(any(), eq(MODEL),
