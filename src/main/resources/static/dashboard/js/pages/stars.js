@@ -192,7 +192,7 @@
             field(labels.grants, number.format(item.compensations) + " / 5");
             field("ID", item.id);
             fields.append(node("p", labels.limit));
-            if (item.status === "ACTIVE" && item.remaining < item.quota && item.compensations < 5
+            if (item.status === "ACTIVE" && item.hasSpend !== false && item.remaining < item.quota && item.compensations < 5
                     && /^[0-9a-f]{32}$/.test(item.id)) {
                 action(labels.credit, () => ask(labels.credit,
                     recipient(item) + "\n" + planName(item.planId || "legacy") + " · " + date(item.created) + "\n" + labels.remaining + ": " + item.remaining + " → " + (item.remaining + 1) + "\n" + labels.grant,

@@ -42,6 +42,7 @@ class MassCompensationServiceTest {
         assertEquals(263, service.preview(request).awards().get(0).amount());
         tx.executeWithoutResult(status -> service.issue(request, service.preview(request), "admin"));
         tx.executeWithoutResult(status -> service.issue(request, service.preview(request), "admin"));
+        assertTrue(service.preview(request).awards().isEmpty());
         assertEquals(1, db.queryForObject("SELECT COUNT(*) FROM recap_grants",Integer.class));
         assertEquals(263, db.queryForObject("SELECT remaining FROM recap_grants",Integer.class));
         assertEquals(2_592_000, db.queryForObject("SELECT g.expires-a.created FROM recap_grants g JOIN recap_compensation_awards a ON a.grant_id=g.id",Integer.class));

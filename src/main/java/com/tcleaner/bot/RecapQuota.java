@@ -297,6 +297,12 @@ class RecapQuota {
                 (rs, i) -> rs.getString(1), owner).stream().findFirst();
     }
 
+    void releaseUnsent(long owner, String export) {
+        for (var job : entries("WHERE owner=? AND export_id=? AND stage IN ('queued','running')", owner, export)) {
+            release(job);
+        }
+    }
+
     boolean discardScheduledDelivery(long owner, String export, String delivery) {
         return Boolean.TRUE.equals(tx.execute(status -> {
             int cancelled = db.update("""

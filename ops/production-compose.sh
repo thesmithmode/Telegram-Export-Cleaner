@@ -174,6 +174,9 @@ try:
         db.execute("BEGIN")
         if db.execute("SELECT 1 FROM DATABASECHANGELOG WHERE ID='named-connections' AND AUTHOR='app'").fetchone():
             print("ai-analysis.sql:named-connections")
+        if any(c[1] == "god_mode" for c in db.execute("PRAGMA table_info(export_premium)")):
+            if db.execute("SELECT 1 FROM export_premium WHERE god_mode=0 AND history_access=0 LIMIT 1").fetchone():
+                print("god-mode.sql:god-mode-from-lifetime-premium")
         if any(c[1] == "revoked" for c in db.execute("PRAGMA table_info(recap_job_allocations)")):
             if db.execute("SELECT 1 FROM recap_job_allocations WHERE revoked>0 LIMIT 1").fetchone():
                 print("recap-recurring.sql:recap-revoked-holds")

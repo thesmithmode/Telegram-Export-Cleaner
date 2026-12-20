@@ -93,9 +93,17 @@ public class StarsAdminController {
                           long subscriptions, long activeSubscriptions, long refunds, long paidToday, long freeToday,
                           String prepaidReserveUsd, long prepaidCredits, String usdPerCredit, long paymentsToReview,
                           boolean hasPaidPlans, String missing) { }
+    // A hold lowers remaining before delivery. Only settled spend can be compensated.
+    static final String HAS_SPEND = """
+            remaining + (SELECT COALESCE(SUM(COALESCE(a.points-a.revoked,j.cost)),0)
+                FROM recap_jobs j LEFT JOIN recap_job_allocations a ON a.job_id=j.id
+                WHERE j.owner=recap_orders.owner AND COALESCE(a.order_id,j.order_id)=recap_orders.id
+                  AND j.stage IN ('running','delivery') AND j.bonus=0) < quota
+            """;
+
     public record Order(String id, long owner, int remaining, int quota, long expires, String status,
                         int version, int compensations, String username, long created, int price,
-                        String planId, boolean renewal) { }
+                        String planId, boolean renewal, boolean hasSpend) { }
     public record Page<T>(List<T> content, int number, int size, long totalPages, long totalElements) { }
     public record Overview(Summary summary, Page<Order> orders) { }
     public record PaymentReview(String charge, String owner, int price, Long created, Long retryAfter, String kind, String username) { }
@@ -188,11 +196,11 @@ public class StarsAdminController {
         String where = conditions(filter, "username", true, args);
         String source = """
                 FROM (SELECT admin_ref, owner, remaining, quota, expires, compensations, created, price, plan_id,
-                       COALESCE(charge<>contract_charge,0) renewal, %s username,
+                       COALESCE(charge<>contract_charge,0) renewal, %s username, %s has_spend,
                        CASE WHEN refunded=1 THEN 'REFUNDED' WHEN expires>unixepoch()+2592000 THEN 'QUEUED'
                             WHEN expires>unixepoch() THEN 'ACTIVE' ELSE 'EXPIRED' END AS status
                       FROM recap_orders WHERE charge IS NOT NULL) WHERE 1=1
-                """.formatted(username) + where;
+                """.formatted(username, HAS_SPEND) + where;
         long total = where.isEmpty() ? summary.subscriptions()
                 : db.queryForObject("SELECT COUNT(*) " + source, Long.class, args.toArray());
         args.add(size);
@@ -201,7 +209,7 @@ public class StarsAdminController {
                 (rs, row) -> new Order(rs.getString("admin_ref"), rs.getLong("owner"), rs.getInt("remaining"),
                         rs.getInt("quota"), rs.getLong("expires"), rs.getString("status"), rs.getInt("compensations"),
                         rs.getInt("compensations"), rs.getString("username"), rs.getLong("created"), rs.getInt("price"),
-                        rs.getString("plan_id"), rs.getBoolean("renewal")), args.toArray());
+                        rs.getString("plan_id"), rs.getBoolean("renewal"), rs.getBoolean("has_spend")), args.toArray());
         return new Overview(summary, new Page<>(entries, page, size, (total + size - 1) / size, total));
     }
 
@@ -476,9 +484,9 @@ public class StarsAdminController {
                          WHERE p.id='free') END=?
                     """, next, next, old, user, request.expires(), old);
             case "paid" -> db.update("""
-                    UPDATE recap_orders SET remaining=?,quota=MAX(quota,?) WHERE owner=? AND COALESCE(plan_id,'legacy')=? AND expires=?
+                    UPDATE recap_orders SET remaining=? WHERE owner=? AND COALESCE(plan_id,'legacy')=? AND expires=?
                       AND remaining=? AND charge IS NOT NULL AND refunded=0 AND expires>unixepoch()
-                    """, next, next, user, planId, request.expires(), old);
+                    """, next, user, planId, request.expires(), old);
             case "gift" -> db.update("""
                     UPDATE recap_grants SET remaining=?,quota=MAX(quota,?) WHERE id=? AND owner=? AND remaining=?
                       AND revoked=0 AND expires>unixepoch() AND plan_id<>'compensation'
@@ -708,10 +716,10 @@ public class StarsAdminController {
         }
         int changed = db.update("""
                 UPDATE recap_orders SET remaining=remaining+1, compensations=compensations+1
-                WHERE admin_ref=? AND remaining=? AND remaining<quota
+                WHERE admin_ref=? AND remaining=? AND %s
                     AND compensations=? AND compensations<5
                     AND charge IS NOT NULL AND refunded=0 AND expires>unixepoch() AND expires<=unixepoch()+2592000
-                """, id, remaining, version);
+                """.formatted(HAS_SPEND), id, remaining, version);
         if (changed == 1) {
             var details = db.query("SELECT owner,COALESCE(plan_id,'legacy') FROM recap_orders WHERE admin_ref=?",
                     (rs, row) -> Map.entry(rs.getLong(1), rs.getString(2)), id).getFirst();
