@@ -38,7 +38,7 @@ public class OwnerUsersController {
                            int price, boolean refunded, String kind) { }
     public record Gift(String id, long expires, String plan, int quota, int remaining, boolean revoked,
                        boolean fullHistory) { }
-    public record Detail(User user, Counts counts, List<Purchase> purchases, List<Gift> gifts, boolean modernRights) { }
+    public record Detail(User user, Counts counts, List<Purchase> purchases, List<Gift> gifts, List<Gift> compensations, boolean modernRights) { }
     private static final String OWNERS = """
             SELECT bot_user_id owner FROM bot_users UNION SELECT owner FROM recap_orders WHERE charge IS NOT NULL
             UNION SELECT owner FROM recap_grants UNION SELECT owner FROM export_premium
@@ -52,7 +52,7 @@ public class OwnerUsersController {
                                   AND o.refunded=0 AND o.expires>unixepoch() AND o.expires<=unixepoch()+2592000)
                        THEN 'paid'
                      WHEN EXISTS (SELECT 1 FROM recap_grants g WHERE g.owner=owners.owner AND g.revoked=0
-                                  AND g.expires>unixepoch()) THEN 'gift'
+                                  AND g.expires>unixepoch() AND g.plan_id<>'compensation') THEN 'gift'
                      WHEN EXISTS (SELECT 1 FROM export_premium p WHERE p.owner=owners.owner %s) THEN 'history'
                      ELSE 'free' END status,
                 (SELECT CASE WHEN o.contract_charge IS NOT NULL THEN o.created END FROM recap_orders o
@@ -61,7 +61,7 @@ public class OwnerUsersController {
                      AND o.contract_charge IS NOT NULL AND o.contract_charge<>o.charge) renewals,
                 (SELECT COUNT(*) FROM recap_orders o WHERE o.owner=owners.owner AND o.charge IS NOT NULL
                      AND o.contract_charge=o.charge) purchases,
-                (SELECT COUNT(*) FROM recap_grants g WHERE g.owner=owners.owner) gifts
+                (SELECT COUNT(*) FROM recap_grants g WHERE g.owner=owners.owner AND g.plan_id<>'compensation') gifts
               FROM owners LEFT JOIN bot_users b ON b.bot_user_id=owners.owner %s
             )
             """;
@@ -136,7 +136,7 @@ public class OwnerUsersController {
                     WHERE first.owner=? AND first.charge IS NOT NULL ORDER BY first.created,first.id LIMIT 1),0),
                   COUNT(*) FILTER (WHERE contract_charge IS NOT NULL AND contract_charge<>charge),
                   COUNT(*) FILTER (WHERE contract_charge IS NULL),
-                  (SELECT COUNT(*) FROM recap_grants WHERE owner=?),
+                  (SELECT COUNT(*) FROM recap_grants WHERE owner=? AND plan_id<>'compensation'),
                   (SELECT COALESCE(SUM(-delta),0) FROM recap_usage WHERE owner=? AND delta<0 AND kind IN ('summary','question') AND plan_id<>'free'),
                   (SELECT COALESCE(SUM(-delta),0) FROM recap_usage WHERE owner=? AND delta<0 AND kind IN ('summary','question') AND plan_id='free')
                 FROM recap_orders WHERE owner=? AND charge IS NOT NULL
@@ -152,9 +152,14 @@ public class OwnerUsersController {
                         rs.getString(9)), owner);
         List<Gift> gifts = db.query("""
                 SELECT id,expires,plan_id,quota,remaining,revoked,full_history FROM recap_grants
-                WHERE owner=? ORDER BY expires DESC,id DESC
+                WHERE owner=? AND plan_id<>'compensation' ORDER BY expires DESC,id DESC
                 """, (rs, i) -> new Gift(rs.getString(1), rs.getLong(2), rs.getString(3), rs.getInt(4),
                         rs.getInt(5), rs.getBoolean(6), rs.getBoolean(7)), owner);
-        return new Detail(user, counts, purchases, gifts, modernRights);
+        List<Gift> compensations = db.query("""
+                SELECT id,expires,plan_id,quota,remaining,revoked,full_history FROM recap_grants
+                WHERE owner=? AND plan_id='compensation' ORDER BY expires DESC,id DESC
+                """, (rs, i) -> new Gift(rs.getString(1), rs.getLong(2), rs.getString(3), rs.getInt(4),
+                        rs.getInt(5), rs.getBoolean(6), rs.getBoolean(7)), owner);
+        return new Detail(user, counts, purchases, gifts, compensations, modernRights);
     }
 }

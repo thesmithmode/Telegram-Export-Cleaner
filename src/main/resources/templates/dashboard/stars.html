@@ -45,6 +45,7 @@
         <button type="button" role="tab" id="stars-tab-rights" aria-controls="stars-rights" aria-selected="true" th:text="#{stars.rights}">Rights</button>
         <button type="button" role="tab" id="stars-tab-payments" aria-controls="stars-payments" aria-selected="false"><span th:text="#{stars.payments}">Payments and refunds</span> <bdi id="stars-review" th:title="#{stars.paymentsToReview}"></bdi></button>
         <button type="button" role="tab" id="stars-tab-history" aria-controls="stars-history" aria-selected="false" th:text="#{stars.history}">History</button>
+        <button type="button" role="tab" id="stars-tab-compensations" aria-controls="stars-compensations" aria-selected="false">Компенсации</button>
         <button type="button" role="tab" id="stars-tab-plans" aria-controls="stars-plans" aria-selected="false" th:text="#{stars.plans}">Plans</button>
     </nav>
 
@@ -201,7 +202,9 @@
         </section>
     </details>
 
-    <th:block th:replace="~{dashboard/fragments/mass-compensation :: mass-compensation}"></th:block>
+    <section class="stars-panel" id="stars-compensations" role="tabpanel" aria-labelledby="stars-tab-compensations" hidden>
+        <th:block th:replace="~{dashboard/fragments/mass-compensation :: mass-compensation}"></th:block>
+    </section>
 
     <dialog id="stars-dialog" aria-labelledby="stars-question" aria-describedby="stars-detail">
         <form method="dialog" id="stars-action-form">
