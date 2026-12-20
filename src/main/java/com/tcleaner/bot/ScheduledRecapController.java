@@ -81,12 +81,12 @@ public class ScheduledRecapController {
             BotLanguage language = users.getLanguage(owner).flatMap(BotLanguage::fromCode).orElse(BotLanguage.EN);
             String code = row.errorCode();
             String key = switch (code) {
-                case "analysis_timeout", "error_timeout" -> "timeout";
-                case "error_overload" -> "overload";
-                case "too_large" -> "context";
-                default -> "unknown";
+                case "analysis_timeout", "error_timeout" -> "bot.ai.scheduled_error_timeout";
+                case "error_overload" -> "bot.ai.scheduled_error_overload";
+                case "too_large" -> "bot.ai.scheduled_error_context";
+                default -> "bot.ai.scheduled_error_unknown";
             };
-            String message = i18n.msg(language, "bot.ai.scheduled_error_" + key);
+            String message = i18n.msg(language, key);
             if (ScheduledRecapErrors.retryable(code) && row.retryId() != null && vault.recovery(owner, row.retryId()).isPresent())
                 return ResponseEntity.ok(Map.of("status", "failed", "text", message, "retryData", "ai:retry:" + row.retryId()));
             return ResponseEntity.ok(Map.of("status", "failed", "text", message));
