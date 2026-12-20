@@ -81,6 +81,20 @@ class StarsAdminControllerTest {
     }
 
     @Test
+    void starRowsExposeUsernameAndKeepOwnerId() throws Exception {
+        db.update("INSERT INTO bot_users(bot_user_id,username,first_seen,last_seen) VALUES(42,'alice','2020','2020')");
+        db.update("INSERT INTO recap_payment_review(charge,owner,payload,price,created) VALUES('review-user',42,'p',1,3)");
+        mvc.perform(get(API).with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.orders.content[?(@.owner == 42)].username").value("alice"));
+        mvc.perform(get(API + "/usage").param("owner", "42").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.content[0].owner").value(42))
+                .andExpect(jsonPath("$.content[0].username").value("alice"));
+        mvc.perform(get(API + "/payment-review").param("owner", "42").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.content[0].owner").value("42"))
+                .andExpect(jsonPath("$.content[0].username").value("alice"));
+    }
+
+    @Test
     void giftCanExcludeHistoryWhileOldRequestsKeepIt() throws Exception {
         postJson(API + "/gift", "{\"owner\":88,\"planId\":\"plus\",\"quota\":5,\"days\":7,\"reason\":\"gift\",\"fullHistory\":false}")
                 .andExpect(status().isNoContent());
@@ -115,7 +129,19 @@ class StarsAdminControllerTest {
         postJson(API + "/balance", "{\"owner\":90001,\"source\":\"gift\",\"planId\":\"compensation\",\"expires\":0,\"grantId\":\"comp.test\",\"operation\":\"subtract\",\"amount\":1,\"expectedRemaining\":5,\"reason\":\"test\"}")
                 .andExpect(status().isConflict());
         assertThat(db.queryForObject("SELECT remaining FROM recap_grants WHERE id='comp.test'", Integer.class)).isEqualTo(5);
+        postJson(API + "/gift/revoke", "{\"owner\":90001,\"grantId\":\"comp.test\",\"reason\":\"test\"}")
+                .andExpect(status().isConflict());
+    }
 
+    @Test
+    void revokesOnlyTheRequestedGift() throws Exception {
+        db.update("INSERT INTO recap_grants(id,owner,expires,quota,remaining,plan_id) "
+                + "VALUES('gift.revoke',42,unixepoch()+500,5,5,'plus')");
+        postJson(API + "/gift/revoke", "{\"owner\":42,\"grantId\":\"gift.revoke\",\"reason\":\"test\"}")
+                .andExpect(status().isNoContent());
+        assertThat(db.queryForObject("SELECT revoked FROM recap_grants WHERE id='gift.revoke'", Integer.class)).isEqualTo(1);
+        postJson(API + "/gift/revoke", "{\"owner\":42,\"grantId\":\"gift.revoke\",\"reason\":\"test\"}")
+                .andExpect(status().isConflict());
     }
 
     @Test
@@ -320,11 +346,11 @@ class StarsAdminControllerTest {
     void userCardLinksToTheMatchingAccessFilter() throws Exception {
         mvc.perform(get("/dashboard/user/42").with(user(DashboardTestUsers.admin())))
                 .andExpect(status().isOk())
-                .andExpect(content().string(org.hamcrest.Matchers.containsString("/dashboard/stars?owner=42")));
+                .andExpect(content().string(org.hamcrest.Matchers.containsString("#owner-detail")));
         mvc.perform(get("/dashboard/stars").param("owner", "42").with(user(DashboardTestUsers.admin())))
                 .andExpect(status().isOk())
                 .andExpect(content().string(org.hamcrest.Matchers.matchesPattern(
-                        "(?s).*<input[^>]*id=\"stars-owner-filter\"[^>]*value=\"42\"[^>]*>.*")));
+                        "(?s).*<input[^>]*id=\"stars-payment-owner\"[^>]*value=\"42\"[^>]*>.*")));
     }
 
     @Test
@@ -514,12 +540,34 @@ class StarsAdminControllerTest {
         mvc.perform(get(API + "/account?owner=42").with(user(DashboardTestUsers.admin())))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.spentCredits").value(12))
                 .andExpect(jsonPath("$.spentFree").value(1)).andExpect(jsonPath("$.remainingCredits").value(1))
-                .andExpect(jsonPath("$.remainingFree").value(0));
+                .andExpect(jsonPath("$.remainingFree").value(9));
         mvc.perform(get(API + "/account?owner=99").with(user(DashboardTestUsers.admin())))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.remainingFree").value(10))
                 .andExpect(jsonPath("$.spentFree").value(0)).andExpect(jsonPath("$.remainingCredits").value(0));
         mvc.perform(get(API + "/account?owner=0").with(user(DashboardTestUsers.admin())))
                 .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void accountKeepsFreeAllowanceWithPaidAndGiftAndSeparatesLegacyBuckets() throws Exception {
+        db.update("INSERT INTO recap_grants(id,owner,expires,quota,remaining,plan_id) "
+                + "VALUES('gift-account',42,unixepoch()+500,5,4,'plus')");
+        db.update("INSERT INTO recap_overrides VALUES(42,'free',15)");
+        mvc.perform(get(API + "/account?owner=42").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.remainingFree").value(15))
+                .andExpect(jsonPath("$.remainingCredits").value(1))
+                .andExpect(jsonPath("$.legacyBlocksOtherCredits").value(true));
+        db.update("UPDATE recap_orders SET plan_id='plus' WHERE owner=42");
+        mvc.perform(get(API + "/account?owner=42").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.remainingFree").value(15))
+                .andExpect(jsonPath("$.remainingCredits").value(5))
+                .andExpect(jsonPath("$.legacyBlocksOtherCredits").value(false));
+        db.update("INSERT INTO recap_free(owner,quota,remaining,expires) VALUES(42,10,3,unixepoch()+500)");
+        mvc.perform(get(API + "/account?owner=42").with(user(DashboardTestUsers.admin())))
+                .andExpect(jsonPath("$.remainingFree").value(3));
+        db.update("UPDATE recap_free SET expires=unixepoch()-1 WHERE owner=42");
+        mvc.perform(get(API + "/account?owner=42").with(user(DashboardTestUsers.admin())))
+                .andExpect(jsonPath("$.remainingFree").value(15));
     }
 
     @Test
