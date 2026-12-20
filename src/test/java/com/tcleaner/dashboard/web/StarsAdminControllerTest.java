@@ -81,6 +81,29 @@ class StarsAdminControllerTest {
     }
 
     @Test
+    void giftCanExcludeHistoryWhileOldRequestsKeepIt() throws Exception {
+        postJson(API + "/gift", "{\"owner\":88,\"planId\":\"plus\",\"quota\":5,\"days\":7,\"reason\":\"gift\",\"fullHistory\":false}")
+                .andExpect(status().isNoContent());
+        assertThat(new com.tcleaner.bot.ExportAccess(db).historyLocked(88)).isTrue();
+        postJson(API + "/gift", "{\"owner\":89,\"planId\":\"plus\",\"quota\":5,\"days\":7,\"reason\":\"gift\"}")
+                .andExpect(status().isNoContent());
+        assertThat(new com.tcleaner.bot.ExportAccess(db).historyLocked(89)).isFalse();
+    }
+
+    @Test
+    void godModeIsOwnerControlledAndIndependentOfHistoryGrant() throws Exception {
+        String grant = "{\"owner\":88,\"enabled\":true}";
+        String revoke = "{\"owner\":88,\"enabled\":false}";
+        mvc.perform(post(API + "/god-mode").with(user(DashboardTestUsers.admin())).with(csrf())
+                .contentType(MediaType.APPLICATION_JSON).content(grant)).andExpect(status().isNoContent());
+        assertThat(db.queryForObject("SELECT count(*) FROM god_mode WHERE owner=88", Integer.class)).isOne();
+        mvc.perform(post(API + "/god-mode").with(user(DashboardTestUsers.admin())).with(csrf())
+                .contentType(MediaType.APPLICATION_JSON).content(revoke)).andExpect(status().isNoContent());
+        assertThat(db.queryForObject("SELECT count(*) FROM god_mode WHERE owner=88", Integer.class)).isZero();
+        assertThat(new com.tcleaner.bot.ExportAccess(db).historyLocked(88)).isTrue();
+    }
+
+    @Test
     void compensationIsDistinctFromGiftAndCannotBeAdjustedAsGift() throws Exception {
         db.update("INSERT INTO bot_users(bot_user_id,username,first_seen,last_seen) VALUES(90001,'alice','2020','2020')");
         db.update("INSERT INTO recap_grants(id,owner,expires,quota,remaining,plan_id,revoked,full_history) VALUES('comp.test',90001,unixepoch()+500,5,5,'compensation',0,0)");

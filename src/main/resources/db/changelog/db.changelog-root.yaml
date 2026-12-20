@@ -62,5 +62,8 @@ databaseChangeLog:
         - sql:
             sql: UPDATE recap_plans SET enabled=1, revision=revision+1 WHERE id='free' AND enabled=0
   - include:
+      file: god-mode.sql
+      relativeToChangelogFile: true
+  - include:
       file: recap-compensation.sql
       relativeToChangelogFile: true

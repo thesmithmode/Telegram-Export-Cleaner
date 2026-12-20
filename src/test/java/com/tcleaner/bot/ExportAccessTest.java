@@ -33,5 +33,9 @@ class ExportAccessTest {
         assertThat(queue.requiresPremium(42, null)).isFalse();
         assertThat(queue.requiresPremium(42, old)).isFalse();
         assertThat(queue.requiresPremium(43, old)).isTrue();
+        db.update("INSERT INTO export_premium(owner,actor,god_mode,history_access) VALUES(43,'fixture',1,0)");
+        assertThat(queue.requiresPremium(43, old)).isFalse();
+        db.update("UPDATE export_premium SET god_mode=0 WHERE owner=43");
+        assertThat(queue.requiresPremium(43, old)).isTrue();
     }
 }
