@@ -48,13 +48,18 @@ public class ScheduledRecapController {
     }
 
     @GetMapping("/{taskId}")
+    @org.springframework.transaction.annotation.Transactional
     public synchronized ResponseEntity<Map<String, String>> get(@PathVariable String taskId, @RequestParam long owner) {
         var result = store.find(owner, taskId);
         if (result.isEmpty()) return store.terminal(owner, taskId).map(value -> ResponseEntity.ok(Map.of("status", value.status().equals("file_only") && !schedules.validTask(owner, value.scheduleId(), taskId) ? "cancelled" : value.status()))).orElseGet(() -> ResponseEntity.notFound().build());
         var row = result.get();
         if ((!row.status().equals("delivered"))
-                && !schedules.current(owner, new ScheduledRecaps.Dispatch(row.revision(), row.run())))
+                && !schedules.current(owner, new ScheduledRecaps.Dispatch(row.revision(), row.run()))) {
+            String delivery = row.status().equals("ready") ? row.deliveryId()
+                    : row.status().equals("preparing") ? vault.pendingDelivery(owner, row.exportId()).orElse(null) : null;
+            if (delivery != null) quota.discardScheduledDelivery(owner, row.exportId(), delivery);
             return ResponseEntity.ok(Map.of("status", "cancelled"));
+        }
         if (row.status().equals("preparing")) {
             var pending = vault.pendingDelivery(owner, row.exportId());
             if (pending.isPresent() && store.ready(owner, taskId, pending.get())) row = store.find(owner, taskId).orElseThrow();
@@ -67,6 +72,7 @@ public class ScheduledRecapController {
         if (row.status().equals("ready")) {
             var text = vault.unsentAnswer(owner, row.deliveryId());
             if (text.isEmpty()) return ResponseEntity.status(503).build();
+            if (!store.offered(owner, taskId, row.deliveryId())) return ResponseEntity.status(409).build();
             BotLanguage language = users.getLanguage(owner).flatMap(BotLanguage::fromCode).orElse(BotLanguage.EN);
             return ResponseEntity.ok(Map.of("status", "ready", "text", text.get(), "deliveryId", row.deliveryId(),
                     "anotherData", "ai:another:" + row.deliveryId(), "anotherLabel", i18n.msg(language, "bot.ai.another_question")));
@@ -81,7 +87,7 @@ public class ScheduledRecapController {
                 default -> "unknown";
             };
             String message = i18n.msg(language, "bot.ai.scheduled_error_" + key);
-            if (row.retryId() != null && vault.recovery(owner, row.retryId()).isPresent())
+            if (ScheduledRecapErrors.retryable(code) && row.retryId() != null && vault.recovery(owner, row.retryId()).isPresent())
                 return ResponseEntity.ok(Map.of("status", "failed", "text", message, "retryData", "ai:retry:" + row.retryId()));
             return ResponseEntity.ok(Map.of("status", "failed", "text", message));
         }

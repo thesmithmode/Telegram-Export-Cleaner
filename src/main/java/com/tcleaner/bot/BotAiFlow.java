@@ -1508,6 +1508,10 @@ public class BotAiFlow implements ScheduledRecapGenerator {
     private boolean offerPendingDelivery(long owner, String exportId, int screenId) {
         var pending = vault.pendingDelivery(owner, exportId);
         if (pending.isEmpty()) return false;
+        if (scheduledResults != null && scheduledResults.ownsPendingDelivery(owner, exportId, pending.get())) {
+            say(owner, "busy");
+            return true;
+        }
         if (jobs.containsKey(owner) || vault.hasReceipt(owner, pending.get())) {
             say(owner, "busy");
             return true;
@@ -1983,6 +1987,10 @@ public class BotAiFlow implements ScheduledRecapGenerator {
             flow.screenId = 0;
         }
         if ("redeliver".equals(action)) {
+            if (scheduledResults != null && scheduledResults.ownsPendingDelivery(owner, recovery.exportId(), recovery.id())) {
+                say(owner, "expired");
+                return;
+            }
             flow.unsent = vault.unsentAnswer(owner, recovery.id()).orElse(null);
             if (flow.unsent == null) {
                 say(owner, "expired");
@@ -2397,7 +2405,7 @@ public class BotAiFlow implements ScheduledRecapGenerator {
     }
 
     private void scheduledFailure(long owner, Flow flow, String reason) {
-        if (java.util.Set.of("analysis_timeout", "error_timeout", "error_network", "error_overload").contains(reason)) {
+        if (ScheduledRecapErrors.retryable(reason)) {
             try {
                 String recovery = vault.rememberRecap(owner, flow.exportId, flow.credential,
                         flow.instruction, true, flow.model, null);
@@ -2617,7 +2625,12 @@ public class BotAiFlow implements ScheduledRecapGenerator {
         }
         requestRecapStatus(owner, job);
         if (job.silent) {
-            checkSchedule(owner, job, flow);
+            try {
+                checkSchedule(owner, job, flow);
+            } catch (CancellationException cancelled) {
+                if (deliveryId != null) quota.discardScheduledDelivery(owner, flow.exportId, deliveryId);
+                throw cancelled;
+            }
             if (deliveryId == null || !scheduledResults.readyByExport(owner, flow.exportId, deliveryId)) {
                 throw new AiVault.Unavailable();
             }

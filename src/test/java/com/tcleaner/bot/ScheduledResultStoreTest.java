@@ -13,7 +13,7 @@ class ScheduledResultStoreTest {
     @TempDir Path temp;
     @Test void transitionsAndReplay() {
         var source = new DriverManagerDataSource("jdbc:sqlite:" + temp.resolve("results.db"));
-        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/scheduled-result.sql"), new ClassPathResource("db/changelog/scheduled-result-retry.sql")).execute(source);
+        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/scheduled-result.sql"), new ClassPathResource("db/changelog/scheduled-result-retry.sql"), new ClassPathResource("db/changelog/scheduled-result-offered.sql")).execute(source);
         var store = new ScheduledResultStore(new JdbcTemplate(source));
         var created = store.create(1, "task", 2, "rev", 3, "export");
         assertThat(store.create(1, "task", 2, "rev", 3, "export")).isEqualTo(created);
@@ -37,7 +37,7 @@ class ScheduledResultStoreTest {
     }
     @Test void orphanExpiresOnlyWithoutJobOrCheckpoint() {
         var source = new DriverManagerDataSource("jdbc:sqlite:" + temp.resolve("orphan.db"));
-        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/scheduled-result.sql"), new ClassPathResource("db/changelog/scheduled-result-retry.sql")).execute(source);
+        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/scheduled-result.sql"), new ClassPathResource("db/changelog/scheduled-result-retry.sql"), new ClassPathResource("db/changelog/scheduled-result-offered.sql")).execute(source);
         var db = new JdbcTemplate(source);
         db.execute("CREATE TABLE recap_jobs(owner INTEGER, export_id TEXT)");
         db.execute("CREATE TABLE ai_recap_recovery(owner INTEGER, export_id TEXT, unsent BLOB, expires_at INTEGER)");
