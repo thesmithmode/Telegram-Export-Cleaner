@@ -21,12 +21,18 @@ SELECT owner, expires, quota, remaining FROM finance.recap_free;
 DELETE FROM main.recap_free_day;
 INSERT INTO main.recap_free_day (owner, day, used)
 SELECT owner, day, used FROM finance.recap_free_day;
+DELETE FROM main.recap_compensation_awards;
+DELETE FROM main.recap_compensation_incidents;
 DELETE FROM main.recap_grants;
 -- Supply missing columns in older snapshots. A shared column in a
 -- NATURAL LEFT JOIN keeps the value from the snapshot, including NULL.
 INSERT INTO main.recap_grants (id, owner, expires, quota, remaining, plan_id, revoked, full_history)
 SELECT id, owner, expires, quota, remaining, plan_id, revoked, full_history FROM finance.recap_grants
 NATURAL LEFT JOIN (SELECT 0 AS full_history);
+INSERT INTO main.recap_compensation_incidents (id, starts, ends, actor, created)
+SELECT id, starts, ends, actor, created FROM finance.recap_compensation_incidents;
+INSERT INTO main.recap_compensation_awards (incident_id, owner, grant_id, amount, created)
+SELECT incident_id, owner, grant_id, amount, created FROM finance.recap_compensation_awards;
 DELETE FROM main.recap_job_allocations;
 INSERT INTO main.recap_job_allocations (job_id, order_id, points, revoked)
 SELECT job_id, order_id, points, revoked FROM finance.recap_job_allocations

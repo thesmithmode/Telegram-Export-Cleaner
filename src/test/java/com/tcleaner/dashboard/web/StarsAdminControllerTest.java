@@ -104,6 +104,21 @@ class StarsAdminControllerTest {
     }
 
     @Test
+    void compensationIsDistinctFromGiftAndCannotBeAdjustedAsGift() throws Exception {
+        db.update("INSERT INTO bot_users(bot_user_id,username,first_seen,last_seen) VALUES(90001,'alice','2020','2020')");
+        db.update("INSERT INTO recap_grants(id,owner,expires,quota,remaining,plan_id,revoked,full_history) VALUES('comp.test',90001,unixepoch()+500,5,5,'compensation',0,0)");
+        db.update("INSERT INTO recap_compensation_incidents(id,starts,ends,actor) VALUES('outage',1,2,'admin')");
+        db.update("INSERT INTO recap_compensation_awards(incident_id,owner,grant_id,amount,created) VALUES('outage',90001,'comp.test',5,1)");
+        mvc.perform(get(API + "/rights").param("owner", "90001").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.content[0].source").value("compensation"))
+                .andExpect(jsonPath("$.content[0].username").value("alice"));
+        postJson(API + "/balance", "{\"owner\":90001,\"source\":\"gift\",\"planId\":\"compensation\",\"expires\":0,\"grantId\":\"comp.test\",\"operation\":\"subtract\",\"amount\":1,\"expectedRemaining\":5,\"reason\":\"test\"}")
+                .andExpect(status().isConflict());
+        assertThat(db.queryForObject("SELECT remaining FROM recap_grants WHERE id='comp.test'", Integer.class)).isEqualTo(5);
+
+    }
+
+    @Test
     void lifetimePremiumIsAuditedAndIndependentOfPaymentsAndPoints() throws Exception {
         var access = new com.tcleaner.bot.ExportAccess(db);
         db.update("UPDATE recap_orders SET remaining=0 WHERE owner=42");
