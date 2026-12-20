@@ -1094,7 +1094,7 @@ class JavaBotClient:
             return False
 
         async def current():
-            if state == "file_only":
+            if not enabled:
                 return True
             live = await status()
             return live["status"] == state and live.get("deliveryId") == result.get("deliveryId")
