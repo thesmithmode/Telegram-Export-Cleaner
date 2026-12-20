@@ -98,4 +98,49 @@ class MassCompensationServiceTest {
         assertThrows(IllegalArgumentException.class, () -> tx.executeWithoutResult(status ->
                 service.issue(new MassCompensationService.Request("outage",start,start+3*DAY), service.preview(new MassCompensationService.Request("outage",start,start+3*DAY)), "admin")));
     }
+    @Test void rejectsInvalidIncidentsAndActors() {
+        long now = System.currentTimeMillis() / 1000;
+        for (var request : java.util.Arrays.asList(null,
+                new MassCompensationService.Request(null, 1, 2),
+                new MassCompensationService.Request(" ", 1, 2),
+                new MassCompensationService.Request("x".repeat(101), 1, 2),
+                new MassCompensationService.Request("x", -1, 2),
+                new MassCompensationService.Request("x", 2, 2),
+                new MassCompensationService.Request("x", 1, now + 100))) {
+            assertThrows(IllegalArgumentException.class, () -> service.preview(request));
+        }
+        var valid = new MassCompensationService.Request("x", 1, 2);
+        var preview = service.preview(valid);
+        assertThrows(IllegalArgumentException.class, () -> service.issue(valid, preview, null));
+        assertThrows(IllegalArgumentException.class, () -> service.issue(valid, preview, "  "));
+    }
+    @Test void overlappingPaidPeriodsAreWarnings() {
+        long start = 1_600_000_000L;
+        order("first", 1, start, start + 30 * DAY, 320, "first");
+        order("second", 1, start + DAY, start + 31 * DAY, 320, "second");
+        var preview = service.preview(new MassCompensationService.Request("overlap", start, start + 2 * DAY));
+        assertTrue(preview.awards().isEmpty());
+        assertEquals(1, preview.warnings().size());
+        assertEquals(1, preview.warnings().get(0).owner());
+    }
+    @Test void replacementOutsidePeriodDoesNotCutPaidInterval() {
+        long start = 1_600_000_000L;
+        order("old", 1, start, start + 30 * DAY, 320, "old");
+        order("before", 1, start - 2 * DAY, start - DAY, 320, "before");
+        order("after", 1, start + 31 * DAY, start + 32 * DAY, 320, "after");
+        db.update("INSERT INTO recap_checkouts VALUES('before','old',1),('after','old',1)");
+        assertEquals(43, service.preview(new MassCompensationService.Request("incident", start, start + 2 * DAY)).awards().get(0).amount());
+    }
+    @Test void historyReportsIssuedTotals() {
+        db.execute("ALTER TABLE recap_compensation_incidents ADD COLUMN created INTEGER DEFAULT 100");
+        long start = 1_600_000_000L;
+        order("paid", 1, start, start + 30 * DAY, 320, "paid");
+        var request = new MassCompensationService.Request("incident", start, start + 2 * DAY);
+        service.issue(request, service.preview(request), "admin");
+        var incident = service.history().get(0);
+        assertEquals("incident", incident.id());
+        assertEquals(1, incident.recipients());
+        assertEquals(43, incident.amount());
+    }
+
 }

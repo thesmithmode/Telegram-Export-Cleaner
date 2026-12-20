@@ -32,5 +32,6 @@ class CompensationCalculatorTest {
                 List.of(new CompensationCalculator.Interval(DAY, 2 * DAY, 320))));
         assertThrows(IllegalArgumentException.class, () -> CompensationCalculator.calculate(1, 1, List.of()));
         assertThrows(IllegalArgumentException.class, () -> new CompensationCalculator.Interval(0, 1, -1));
+        assertThrows(IllegalArgumentException.class, () -> new CompensationCalculator.Interval(1, 1, 0));
     }
 }
