@@ -33,3 +33,71 @@ class DeliveryJournal:
     def remove(self, task_id: str) -> None:
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("DELETE FROM confirmed_deliveries WHERE task_id = ?", (task_id,))
+
+
+class ScheduledDeliveryJournal:
+    """Durable, fail-closed Telegram part journal in the worker's local SQLite DB.
+
+    Keys are opaque run/part identifiers, never message text or filenames.
+    An unconfirmed claim is permanently unknown until external reconciliation.
+    """
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS scheduled_delivery_parts (
+                    part_key TEXT PRIMARY KEY,
+                    message_ids TEXT
+                )
+            """)
+
+    @staticmethod
+    def _validate_key(key):
+        import re
+        if not isinstance(key, str) or not re.fullmatch(r'[A-Za-z0-9_:\-]{1,256}', key):
+            raise ValueError('invalid delivery part key')
+
+    def _claim(self, key):
+        self._validate_key(key)
+        with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
+            inserted = db.execute(
+                'INSERT OR IGNORE INTO scheduled_delivery_parts(part_key) VALUES (?)', (key,)
+            ).rowcount
+            if inserted:
+                return 'new'
+            row = db.execute('SELECT message_ids FROM scheduled_delivery_parts WHERE part_key=?', (key,)).fetchone()
+            if row is None:
+                raise RuntimeError('delivery claim disappeared')
+            return 'confirmed' if row[0] is not None else 'unknown'
+
+    async def claim(self, key):
+        import asyncio
+        return await asyncio.to_thread(self._claim, key)
+
+    def _confirm(self, key, ids):
+        self._validate_key(key)
+        if (not isinstance(ids, list) or not 1 <= len(ids) <= 10
+                or any(type(value) is not int or value <= 0 for value in ids)
+                or len(set(ids)) != len(ids)):
+            raise ValueError('invalid Telegram message IDs')
+        encoded = json.dumps(ids, separators=(',', ':'))
+        with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
+            updated = db.execute('UPDATE scheduled_delivery_parts SET message_ids=? '
+                                 'WHERE part_key=? AND message_ids IS NULL', (encoded, key)).rowcount
+            if not updated:
+                row = db.execute('SELECT message_ids FROM scheduled_delivery_parts WHERE part_key=?', (key,)).fetchone()
+                if row is None or row[0] != encoded:
+                    raise RuntimeError('delivery confirmation conflicts with journal')
+
+    async def confirm(self, key, ids):
+        import asyncio
+        await asyncio.to_thread(self._confirm, key, ids)
+
+    def message_ids(self, key):
+        """Read confirmed IDs in file order; return None for absent/unknown."""
+        self._validate_key(key)
+        with closing(sqlite3.connect(self.path, timeout=30)) as db:
+            row = db.execute('SELECT message_ids FROM scheduled_delivery_parts WHERE part_key=?', (key,)).fetchone()
+            return json.loads(row[0]) if row and row[0] is not None else None
