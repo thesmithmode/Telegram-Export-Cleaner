@@ -15,6 +15,12 @@
     <a sec:authorize="hasRole('ADMIN')" class="btn"
        th:href="@{/dashboard/stars(owner=${botUserId})}" th:text="#{stars.rights}">Access and tokens</a>
 
+    <section sec:authorize="hasRole('ADMIN')" id="owner-detail" aria-label="Права и покупки">
+        <h2>Права и покупки</h2>
+        <p id="owner-detail-status">Загрузка…</p>
+        <div id="owner-detail-content"></div>
+    </section>
+    <script sec:authorize="hasRole('ADMIN')" th:src="@{/dashboard/js/pages/owner-detail.js}" defer></script>
     <div th:replace="~{dashboard/fragments/period-filter :: period-filter}"></div>
     <p class="tec-caption" th:text="#{stats.delivered}"></p>
 

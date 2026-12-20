@@ -1,0 +1,136 @@
+package com.tcleaner.dashboard.web;
+
+import com.tcleaner.dashboard.auth.DashboardUserDetails;
+import com.tcleaner.dashboard.domain.DashboardRole;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.List;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+
+/** Owner-only user and payment summaries. */
+@RestController
+@RequestMapping("/dashboard/api/stars/users")
+public class OwnerUsersController {
+    private final JdbcTemplate db;
+    public OwnerUsersController(JdbcTemplate db) { this.db = db; }
+    private static void requireOwner(DashboardUserDetails p) {
+        if (p == null || p.getDashboardRole() != DashboardRole.ADMIN) throw new AccessDeniedException("Доступ запрещён");
+    }
+    public record User(long owner, String username, String displayName, String status, Long firstPurchase,
+                       long renewals, long purchases, long gifts) { }
+    public record Page(List<User> content, int number, int size, long totalElements, long totalPages) { }
+    public record Counts(long firstPurchases, long repeatPurchases, long renewals, long unknownPayments,
+                         long gifts, long spent, long freeSpent) { }
+    public record Purchase(String id, long created, Long expires, String plan, int quota, int remaining,
+                           int price, boolean refunded, String kind) { }
+    public record Gift(String id, long expires, String plan, int quota, int remaining, boolean revoked,
+                       boolean fullHistory) { }
+    public record Detail(User user, Counts counts, List<Purchase> purchases, List<Gift> gifts, boolean modernRights) { }
+    private static final String OWNERS = """
+            SELECT bot_user_id owner FROM bot_users UNION SELECT owner FROM recap_orders WHERE charge IS NOT NULL
+            UNION SELECT owner FROM recap_grants UNION SELECT owner FROM export_premium
+            UNION SELECT owner FROM recap_free UNION SELECT owner FROM recap_payment_review
+            """;
+    private static final String BASE = """
+            WITH owners AS (%s), summary AS (
+              SELECT owners.owner, b.username, b.display_name,
+                CASE WHEN %s THEN 'god'
+                     WHEN EXISTS (SELECT 1 FROM recap_orders o WHERE o.owner=owners.owner AND o.charge IS NOT NULL
+                                  AND o.refunded=0 AND o.expires>unixepoch() AND o.expires<=unixepoch()+2592000)
+                       THEN 'paid'
+                     WHEN EXISTS (SELECT 1 FROM recap_grants g WHERE g.owner=owners.owner AND g.revoked=0
+                                  AND g.expires>unixepoch()) THEN 'gift'
+                     WHEN EXISTS (SELECT 1 FROM export_premium p WHERE p.owner=owners.owner %s) THEN 'history'
+                     ELSE 'free' END status,
+                (SELECT MIN(created) FROM recap_orders o WHERE o.owner=owners.owner AND o.charge IS NOT NULL) first_purchase,
+                (SELECT COUNT(*) FROM recap_orders o WHERE o.owner=owners.owner AND o.charge IS NOT NULL
+                     AND o.contract_charge IS NOT NULL AND o.contract_charge<>o.charge) renewals,
+                (SELECT COUNT(*) FROM recap_orders o WHERE o.owner=owners.owner AND o.charge IS NOT NULL
+                     AND o.contract_charge=o.charge) purchases,
+                (SELECT COUNT(*) FROM recap_grants g WHERE g.owner=owners.owner) gifts
+              FROM owners LEFT JOIN bot_users b ON b.bot_user_id=owners.owner
+            )
+            """;
+    private boolean hasGodMode() {
+        return Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name='god_mode')", Boolean.class));
+    }
+    private String owners(boolean god) { return OWNERS + (god ? " UNION SELECT owner FROM god_mode" : ""); }
+    private String base(boolean god) {
+        return BASE.formatted(owners(god), god ? "EXISTS (SELECT 1 FROM god_mode gm WHERE gm.owner=owners.owner)" : "0",
+                god ? "AND p.history_access=1" : "");
+    }
+    private static User user(ResultSet rs, int index) throws SQLException {
+        long first = rs.getLong("first_purchase");
+        Long firstPurchase = rs.wasNull() ? null : first;
+        return new User(rs.getLong("owner"), rs.getString("username"), rs.getString("display_name"),
+                rs.getString("status"), firstPurchase, rs.getLong("renewals"), rs.getLong("purchases"), rs.getLong("gifts"));
+    }
+    @GetMapping
+    @Transactional(readOnly = true)
+    public Page users(@AuthenticationPrincipal DashboardUserDetails principal,
+                      @RequestParam(defaultValue = "0") int page, @RequestParam(defaultValue = "50") int size,
+                      @RequestParam(defaultValue = "status") String sort,
+                      @RequestParam(defaultValue = "asc") String direction) {
+        requireOwner(principal);
+        if (page < 0 || size < 1 || size > 100 || !(direction.equals("asc") || direction.equals("desc"))) {
+            throw new IllegalArgumentException("Invalid pagination or direction");
+        }
+        String column = switch (sort) {
+            case "status" -> "status";
+            case "name" -> "COALESCE(username,display_name,'') COLLATE NOCASE";
+            case "start" -> "first_purchase";
+            case "renewals" -> "renewals";
+            case "owner" -> "owner";
+            default -> throw new IllegalArgumentException("Invalid sort");
+        };
+        boolean god = hasGodMode();
+        long count = db.queryForObject("SELECT COUNT(*) FROM (" + owners(god) + ")", Long.class);
+        List<User> rows = db.query(base(god) + " SELECT * FROM summary ORDER BY " + column + " "
+                + direction + ", owner ASC LIMIT ? OFFSET ?", OwnerUsersController::user, size, (long) page * size);
+        return new Page(rows, page, size, count, (count + size - 1) / size);
+    }
+    @GetMapping("/{owner}")
+    @Transactional(readOnly = true)
+    public Detail detail(@AuthenticationPrincipal DashboardUserDetails principal, @PathVariable long owner) {
+        requireOwner(principal);
+        if (owner <= 0) throw new IllegalArgumentException("Invalid Telegram ID");
+        boolean modernRights = hasGodMode();
+        List<User> users = db.query(base(modernRights) + " SELECT * FROM summary WHERE owner=?", OwnerUsersController::user, owner);
+        User user = users.isEmpty() ? new User(owner, null, null, "free", null, 0, 0, 0) : users.get(0);
+        Counts counts = db.queryForObject("""
+                SELECT CASE WHEN COUNT(*)>0 THEN 1 ELSE 0 END,
+                  COUNT(*) FILTER (WHERE contract_charge=charge) - COALESCE((
+                    SELECT CASE WHEN first.contract_charge=first.charge THEN 1 ELSE 0 END FROM recap_orders first
+                    WHERE first.owner=? AND first.charge IS NOT NULL ORDER BY first.created,first.id LIMIT 1),0),
+                  COUNT(*) FILTER (WHERE contract_charge IS NOT NULL AND contract_charge<>charge),
+                  COUNT(*) FILTER (WHERE contract_charge IS NULL),
+                  (SELECT COUNT(*) FROM recap_grants WHERE owner=?),
+                  (SELECT COALESCE(SUM(-delta),0) FROM recap_usage WHERE owner=? AND delta<0 AND kind IN ('summary','question') AND plan_id<>'free'),
+                  (SELECT COALESCE(SUM(-delta),0) FROM recap_usage WHERE owner=? AND delta<0 AND kind IN ('summary','question') AND plan_id='free')
+                FROM recap_orders WHERE owner=? AND charge IS NOT NULL
+                """, (rs, i) -> new Counts(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getLong(4),
+                        rs.getLong(5), rs.getLong(6), rs.getLong(7)), owner, owner, owner, owner, owner);
+        List<Purchase> purchases = db.query("""
+                SELECT admin_ref,created,expires,plan_id,quota,remaining,price,refunded,
+                  CASE WHEN contract_charge IS NULL THEN 'unknown' WHEN contract_charge=charge THEN 'purchase'
+                       ELSE 'renewal' END kind
+                FROM recap_orders WHERE owner=? AND charge IS NOT NULL ORDER BY created DESC,id DESC
+                """, (rs, i) -> new Purchase(rs.getString(1), rs.getLong(2), rs.getObject(3, Long.class),
+                        rs.getString(4), rs.getInt(5), rs.getInt(6), rs.getInt(7), rs.getBoolean(8),
+                        rs.getString(9)), owner);
+        List<Gift> gifts = db.query("""
+                SELECT id,expires,plan_id,quota,remaining,revoked,full_history FROM recap_grants
+                WHERE owner=? ORDER BY expires DESC,id DESC
+                """, (rs, i) -> new Gift(rs.getString(1), rs.getLong(2), rs.getString(3), rs.getInt(4),
+                        rs.getInt(5), rs.getBoolean(6), rs.getBoolean(7)), owner);
+        return new Detail(user, counts, purchases, gifts, modernRights);
+    }
+}
