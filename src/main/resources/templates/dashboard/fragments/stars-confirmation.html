@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org">
+<body>
+<th:block th:fragment="confirmation">
+    <dialog id="stars-dialog" aria-labelledby="stars-question" aria-describedby="stars-detail">
+        <h2 id="stars-question"></h2>
+        <p id="stars-detail"></p>
+        <div class="stars-buttons">
+            <button type="button" id="stars-cancel" class="btn" autofocus th:text="#{stars.cancel}">Cancel</button>
+            <button type="button" id="stars-confirm" class="btn btn--primary" disabled></button>
+        </div>
+    </dialog>
+    <script th:src="@{/dashboard/js/pages/stars-confirmation.js}" defer></script>
+</th:block>
+</body>
+</html>

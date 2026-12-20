@@ -181,21 +181,7 @@
         <th:block th:replace="~{dashboard/fragments/mass-compensation :: mass-compensation}"></th:block>
     </section>
 
-    <dialog id="stars-dialog" aria-labelledby="stars-question" aria-describedby="stars-detail">
-        <form method="dialog" id="stars-action-form">
-            <h2 id="stars-question"></h2><p id="stars-detail"></p>
-            <div id="stars-balance-fields">
-                <label for="stars-operation" th:text="#{stars.operation}">Operation</label>
-                <select id="stars-operation"><option value="add" th:text="#{stars.add}">Add</option>
-                    <option value="subtract" th:text="#{stars.subtract}">Subtract</option><option value="set" th:text="#{stars.set}">Set remaining</option></select>
-                <label for="stars-amount" th:text="#{stars.amount}">Amount</label><input id="stars-amount" type="number" min="0" max="10000" required>
-                <div><label for="stars-action-reason" th:text="#{stars.reason}">Reason</label> <button class="stars-hint" type="button" aria-expanded="false" th:attr="aria-label=#{stars.reasonHelp}">?</button><span class="stars-tip" role="tooltip" hidden th:text="#{stars.reasonHelp}"></span></div><input id="stars-action-reason" type="text" maxlength="500" required>
-            </div>
-            <div class="stars-buttons"><button type="button" id="stars-cancel" class="btn" th:text="#{stars.cancel}">Cancel</button>
-                <button type="submit" id="stars-confirm" class="btn btn--primary" th:text="#{stars.save}">Save</button></div>
-        </form>
-    </dialog>
-
+    <div th:replace="~{dashboard/fragments/stars-confirmation :: confirmation}"></div>
     <link rel="stylesheet" th:href="@{/dashboard/css/stars-mobile.css}" href="/dashboard/css/stars-mobile.css">
     <script th:src="@{/dashboard/js/pages/stars.js}" defer></script>
 </div>
