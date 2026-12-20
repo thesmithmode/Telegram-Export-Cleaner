@@ -45,6 +45,9 @@ class StarsAdminControllerTest {
     @Autowired StarsAdminController controller;
     @MockitoBean TelegramExporter exporter;
 
+    private static final StarsAdminController.LedgerFilter ALL =
+            new StarsAdminController.LedgerFilter(null, null, null, null, null, null, null);
+
     @BeforeEach
     void seed() {
         db.update("DELETE FROM recap_orders");
@@ -78,6 +81,68 @@ class StarsAdminControllerTest {
                 INSERT INTO recap_jobs(owner,order_id,cost,id,export_id,stage,question,bonus,ceiling,plan_id,bytes,period,screen)
                 VALUES(42,'invoice-alpha',12,'job-a','export-a','delivery',0,0,10,'plus',100,1,1)
                 """);
+    }
+
+    @Test
+    void filterPurchasesBeforePagingWithoutChangingTotalsOrRevealingCharges() throws Exception {
+        db.update("INSERT INTO bot_users(bot_user_id,username,first_seen,last_seen) VALUES(51,'a_bob','2020','2020')");
+        db.update("UPDATE recap_orders SET created=70,plan_id='plus',contract_charge='original' WHERE owner=51");
+        mvc.perform(get(API).param("size","1").with(user(DashboardTestUsers.admin())))
+                .andExpect(jsonPath("$.orders.content[0].owner").value(51));
+        mvc.perform(get(API).param("username","@_BO").param("status","EXPIRED").param("from","70")
+                .param("until","71").param("plan","plus").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.orders.totalElements").value(1))
+                .andExpect(jsonPath("$.summary.subscriptions").value(3))
+                .andExpect(jsonPath("$.orders.content[0].price").value(30))
+                .andExpect(jsonPath("$.orders.content[0].created").value(70))
+                .andExpect(jsonPath("$.orders.content[0].renewal").value(true))
+                .andExpect(jsonPath("$.orders.content[0].charge").doesNotExist());
+        mvc.perform(get(API).param("owner","51").param("until","70").with(user(DashboardTestUsers.admin())))
+                .andExpect(jsonPath("$.orders.totalElements").value(0));
+        mvc.perform(get(API).param("status","REFUNDED").param("owner","61").with(user(DashboardTestUsers.admin())))
+                .andExpect(jsonPath("$.orders.content[0].owner").value(61));
+    }
+
+    @Test
+    void filterUsageAcrossPagesWithLiteralUsernameAndExclusiveEnd() throws Exception {
+        db.update("INSERT INTO bot_users(bot_user_id,username,first_seen,last_seen) VALUES(51,'a_bob','2020','2020'),(61,'axbOB','2020','2020')");
+        db.update("UPDATE recap_usage SET created=80 WHERE owner=51");
+        mvc.perform(get(API+"/usage").param("username","A_b").param("kind","summary")
+                .param("from","80").param("until","81").param("size","1").param("page","1")
+                .with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.totalElements").value(2))
+                .andExpect(jsonPath("$.totalPages").value(2)).andExpect(jsonPath("$.content[0].owner").value(51));
+        mvc.perform(get(API+"/usage").param("kind","question").param("plan","plus").with(user(DashboardTestUsers.admin())))
+                .andExpect(jsonPath("$.totalElements").value(1)).andExpect(jsonPath("$.content[0].owner").value(42));
+        mvc.perform(get(API+"/usage").param("until","80").with(user(DashboardTestUsers.admin())))
+                .andExpect(jsonPath("$.totalElements").value(0));
+    }
+
+    @Test
+    void emptyFiltersPreserveTotalsAndNeverExpandTheReviewQueue() throws Exception {
+        mvc.perform(get(API).param("username", " ").param("status", " ").param("plan", " ")
+                .with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.orders.totalElements").value(3));
+        mvc.perform(get(API+"/payment-review").param("username", " ").param("kind", " ")
+                .with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.totalElements").value(0));
+        mvc.perform(get(API+"/payment-review").param("plan", "plus").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void paymentQueueStaysScopedUnlessAnOwnerIsSearched() throws Exception {
+        db.update("INSERT INTO bot_users(bot_user_id,username,first_seen,last_seen) VALUES(42,'alice','2020','2020')");
+        mvc.perform(get(API+"/payment-review").param("kind","legacy").with(user(DashboardTestUsers.admin())))
+                .andExpect(jsonPath("$.totalElements").value(0));
+        mvc.perform(get(API+"/payment-review").param("username","@ALI").param("kind","legacy")
+                .param("from","1").param("until","2").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.totalElements").value(1))
+                .andExpect(jsonPath("$.content[0].charge").value("charge-alpha"));
+        mvc.perform(get(API+"/payment-review").param("username","@").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isBadRequest());
+        mvc.perform(get(API).param("owner","0").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isBadRequest());
     }
 
     @Test
@@ -668,7 +733,7 @@ class StarsAdminControllerTest {
                 new ClassPathResource("db/changelog/export-premium.sql")).execute(source);
         var vault = new AiVault(prior, Base64.getEncoder().encodeToString(new byte[32]), "");
         var admin = new StarsAdminController(prior, vault, "configured", 999L);
-        var page = admin.overview(DashboardTestUsers.admin(), 0, 20);
+        var page = admin.overview(DashboardTestUsers.admin(), ALL, 0, 20);
         assertThat(page.summary().enabled()).isTrue();
         assertThat(page.summary().salesPaused()).isFalse();
         var entry = page.orders().content().getFirst();
@@ -706,10 +771,10 @@ class StarsAdminControllerTest {
         var configured = new StarsAdminController(db, controllerVault(key), "configured", 999L);
         var noSupport = new StarsAdminController(db, controllerVault(key), "configured", 0);
         var vaultOff = new StarsAdminController(db, disabledVault, "configured", 999L);
-        assertThat(noKey.overview(DashboardTestUsers.admin(), 0, 20).summary().enabled()).isFalse();
-        assertThat(configured.overview(DashboardTestUsers.admin(), 0, 20).summary().enabled()).isTrue();
-        assertThat(noSupport.overview(DashboardTestUsers.admin(), 0, 20).summary().enabled()).isFalse();
-        assertThat(vaultOff.overview(DashboardTestUsers.admin(), 0, 20).summary().enabled()).isFalse();
+        assertThat(noKey.overview(DashboardTestUsers.admin(), ALL, 0, 20).summary().enabled()).isFalse();
+        assertThat(configured.overview(DashboardTestUsers.admin(), ALL, 0, 20).summary().enabled()).isTrue();
+        assertThat(noSupport.overview(DashboardTestUsers.admin(), ALL, 0, 20).summary().enabled()).isFalse();
+        assertThat(vaultOff.overview(DashboardTestUsers.admin(), ALL, 0, 20).summary().enabled()).isFalse();
     }
 
     private AiVault controllerVault(String key) {

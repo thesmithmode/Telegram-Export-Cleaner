@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const path = "src/main/resources/";
 const html = fs.readFileSync(path + "templates/dashboard/stars.html", "utf8");
 class Element {
-    constructor(tag) { this.tag = tag; this.dataset = {}; this.children = []; this.listeners = {}; this.value = ""; this.hidden = false; }
+    constructor(tag) { this.tag = tag; this.textContent = ""; this.dataset = {}; this.children = []; this.listeners = {}; this.value = ""; this.hidden = false; }
     append(...items) { this.children.push(...items); }
     replaceChildren(...items) { this.children = items; }
     addEventListener(type, cb) { this.listeners[type] = cb; }
@@ -34,7 +34,9 @@ global.window = {Dashboard: {
     onReady(cb) { ready = cb(); },
     async fetchJson(url) {
         calls.push(url);
-        if (url.startsWith("/dashboard/api/stars?")) return {summary, orders: {content: [], number: 0, size: 20, totalPages: 0, totalElements: 0}};
+        if (url.startsWith("/dashboard/api/stars?")) return {summary, orders: {content: [
+            {...balance, username: "test", created: 1, id: "a".repeat(32), price: 99, compensations: 2, version: 2}
+        ], number: 0, size: 20, totalPages: 1, totalElements: 1}};
         if (url.includes("/payment-review?")) return {content: url.includes("owner=42") ?
             [{owner: "42", username: "@test", price: 100, charge: "receipt", created: 1, kind: "subscription",
                 retryAfter: posts.some(([path]) => path.endsWith("/refund")) ? 0 : null}] : [],
@@ -61,7 +63,46 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
     byId("stars-history-owner").value = "42";
     await byId("stars-search-history").click();
     assert.match(calls.at(-1), /owner=42/);
+    const entry = byId("stars-entry");
+    const actions = byId("stars-entry-actions");
+    byId("stars-usage-body").children[0].click();
+    assert.equal(entry.open, true);
+    assert.ok(byId("stars-entry-fields").all("dd").some(field => field.textContent === "grant"));
+    assert.equal(byId("stars-entry-identity").all("a")[0].href, "/dashboard/user/42");
+    byId("stars-entry-close").click();
+    assert.equal(entry.open, false);
+    assert.equal(byId("stars-history-owner").value, "42");
+    byId("stars-history-owner").value = "@test";
+    byId("stars-filter-usage").click();
+    byId("stars-category").value = "question";
+    byId("stars-through").value = "2026-01-01";
+    byId("stars-plan-filter").value = "plus";
+    await byId("stars-filter-form").listeners.submit({preventDefault() {}});
+    const params = new URL(calls.at(-1), "https://example.org").searchParams;
+    assert.equal(params.get("username"), "@test");
+    assert.equal(params.get("kind"), "question");
+    assert.equal(params.get("plan"), "plus");
+    assert.equal(params.get("until"), String(Date.parse("2026-01-01T21:00:00Z") / 1000));
+    byId("stars-filter-usage").click();
+    await byId("stars-clear").click();
+    assert.doesNotMatch(calls.at(-1), /kind=|until=|plan=/);
+    await byId("stars-tab-orders-tab").click();
+    const order = byId("stars-body").children[0];
+    assert.equal(order.all("strong")[0].textContent, "@test");
+    order.click();
+    actions.children[0].click();
+    assert.equal(entry.open, false);
+    assert.match(byId("stars-detail").textContent, /3 → 4/);
+    byId("stars-cancel").click();
+    order.click();
+    await actions.children[1].click();
+    assert.match(calls.at(-1), /payment-review.*owner=42/);
+    assert.equal(posts.length, 0);
 
+    byId("stars-orders-owner").value = "@";
+    await byId("stars-tab-summary-tab").click();
+    assert.match(calls.at(-1), /stars[?]page=0&size=1$/);
+    assert.equal(byId("stars-net").textContent, "70");
     await byId("stars-tab-plans").click();
     await Promise.resolve();
     assert.equal(byId("stars-plans-body").children.length, 2);
@@ -78,16 +119,21 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
     byId("stars-payment-owner").value = "42";
     await byId("stars-search-payments").click();
     const payments = byId("stars-payments-body");
-    assert.equal(payments.all("a")[0].href, "/dashboard/user/42");
-    assert.equal(payments.all("a")[0].textContent, "@test · 42");
-    payments.all("button")[0].click();
+    payments.children[0].click();
+    assert.equal(byId("stars-entry-identity").all("a")[0].href, "/dashboard/user/42");
+    assert.equal(byId("stars-entry-identity").all("a")[0].textContent, "@test · 42");
+    actions.children[0].click();
     assert.match(byId("stars-detail").textContent, /42.*100.*receipt/);
     byId("stars-cancel").click();
     assert.equal(posts.length, 0);
-    payments.all("button")[0].click();
+    payments.children[0].click();
+    actions.children[0].click();
     await byId("stars-action-form").listeners.submit({preventDefault() {}});
     assert.deepEqual(posts[0], ["/dashboard/api/stars/refund", {owner: "42", charge: "receipt", price: 100}]);
-    assert.equal(payments.all("button").length, 0);
+    payments.children[0].click();
+    assert.equal(actions.children.length, 1);
+    assert.equal(actions.children[0].textContent, "history");
+    byId("stars-entry-close").click();
     assert.equal(byId("stars-free-toggle")["aria-checked"], "true");
     byId("stars-free-toggle").click();
     await byId("stars-action-form").listeners.submit({preventDefault() {}});
