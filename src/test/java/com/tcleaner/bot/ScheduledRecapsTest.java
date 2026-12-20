@@ -118,4 +118,16 @@ class ScheduledRecapsTest {
                 .isInstanceOf(java.util.NoSuchElementException.class);
         assertThat(recaps.settings(42, 7)).isEmpty();
     }
+
+    @Test
+    void fileOnlyDeliveryRequiresTheCurrentActiveRunOfItsOwner() {
+        assertThat(recaps.validTask(42, 7, task)).isTrue();
+        assertThat(recaps.validTask(43, 7, task)).isFalse();
+        assertThat(recaps.validTask(42, 7, "other")).isFalse();
+        row.setLastRunAt(null);
+        assertThat(recaps.validTask(42, 7, task)).isFalse();
+        row.setLastRunAt(run);
+        row.setStatus(SubscriptionStatus.PAUSED);
+        assertThat(recaps.validTask(42, 7, task)).isFalse();
+    }
 }

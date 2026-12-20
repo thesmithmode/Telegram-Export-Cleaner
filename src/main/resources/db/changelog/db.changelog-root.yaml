@@ -67,3 +67,12 @@ databaseChangeLog:
   - include:
       file: recap-compensation.sql
       relativeToChangelogFile: true
+  - include:
+      file: scheduled-result.sql
+      relativeToChangelogFile: true
+  - include:
+      file: scheduled-result-retry.sql
+      relativeToChangelogFile: true
+  - include:
+      file: scheduled-result-offered.sql
+      relativeToChangelogFile: true

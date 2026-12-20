@@ -139,6 +139,11 @@ class RecapQuota {
         db.update("DELETE FROM recap_usage WHERE created<unixepoch('now','-12 months')");
     }
 
+    boolean queuedExport(long owner, String exportId) {
+        return Boolean.TRUE.equals(db.queryForObject(
+                "SELECT EXISTS(SELECT 1 FROM recap_jobs WHERE owner=? AND export_id=?)", Boolean.class, owner, exportId));
+    }
+
     boolean queued(long owner) {
         return Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM recap_jobs WHERE owner=?)",
                 Boolean.class, owner));
@@ -170,9 +175,12 @@ class RecapQuota {
         if (cost > job.ceiling) throw new RecapPasses.Exhausted();
         tx.executeWithoutResult(status -> {
             require(db.update("UPDATE recap_jobs SET cost=?,stage='running' WHERE id=? AND stage='queued'", cost, job.id));
-            if (RecapPasses.GOD.equals(job.order)) {
-                if (!Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM god_mode WHERE owner=?)", Boolean.class, job.owner))) throw new RecapPasses.Exhausted();
-            } else if (FREE.equals(job.order)) {
+            // The grant may have changed since enqueue. Never debit a newly unlimited account.
+            boolean unlimited = Boolean.TRUE.equals(db.queryForObject(
+                    "SELECT EXISTS(SELECT 1 FROM god_mode WHERE owner=?)", Boolean.class, job.owner));
+            if (unlimited != RecapPasses.GOD.equals(job.order)) throw new RecapPasses.Exhausted();
+            if (unlimited) return;
+            if (FREE.equals(job.order)) {
                 if (!freeEnabled()) throw new RecapPasses.Exhausted();
                 if (job.bonus) {
                     require(db.update("""
@@ -287,6 +295,22 @@ class RecapQuota {
     Optional<String> pendingExport(long owner) {
         return db.query("SELECT export_id FROM recap_jobs WHERE owner=? AND stage='delivery'",
                 (rs, i) -> rs.getString(1), owner).stream().findFirst();
+    }
+
+    boolean discardScheduledDelivery(long owner, String export, String delivery) {
+        return Boolean.TRUE.equals(tx.execute(status -> {
+            int cancelled = db.update("""
+                    UPDATE scheduled_results SET status='failed',delivery_id=NULL,error_code='cancelled'
+                    WHERE owner=? AND export_id=? AND offered=0
+                      AND (status='preparing' OR (status='ready' AND delivery_id=?))
+                    """, owner, export, delivery);
+            if (cancelled == 0) return false;
+            for (Entry job : entries("WHERE owner=? AND export_id=? AND stage='delivery'", owner, export)) {
+                if (db.update("UPDATE recap_jobs SET stage='running' WHERE owner=? AND id=? AND stage='delivery'", owner, job.id) == 1) release(job);
+            }
+            vault.forgetRecap(owner, delivery);
+            return true;
+        }));
     }
 
     // Until the last Telegram fragment is acknowledged, retain both the encrypted answer and its hold.

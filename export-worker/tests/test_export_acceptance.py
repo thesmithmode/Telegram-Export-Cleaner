@@ -49,6 +49,10 @@ async def test_delivery_outcome_survives_next_queue_poll(client, tmp_path, monke
         queue.redis_client = redis
         job = ExportRequest(task_id="boundary", user_id=41, user_chat_id=41, chat_id=100, limit=1)
         if interrupt == "last_receipt":
+            monkeypatch.setattr(settings, "CACHE_DB_PATH", str(tmp_path / "cache.db"))
+            client._post.return_value = httpx.Response(
+                200, json={"ok": True, "result": [{"message_id": 71}, {"message_id": 72}]},
+            )
             job = ExportRequest(
                 task_id="boundary", user_id=41, user_chat_id=41, chat_id=100,
                 source="subscription", subscription_id=81, from_date="2026-03-01T04:30:00",
@@ -152,7 +156,11 @@ async def test_delivery_outcome_survives_next_queue_poll(client, tmp_path, monke
             await worker._resume_confirmed_deliveries()
         assert await queue.get_job() is None
         if interrupt in ("partial", "last_receipt"):
-            assert client._post.await_count == 2
+            if job.subscription_id:
+                client._post.assert_awaited_once()
+                assert client._post.await_args.args[0].endswith("/sendMediaGroup")
+            else:
+                assert client._post.await_count == 2
             name = "export_2026-03-01_2026-03-02.txt" if job.subscription_id else "export_history.txt"
             assert await redis.hgetall("job:delivery-receipts:boundary") == {f"part1_{name}": "71"}
         elif interrupt == "optional_offer":
