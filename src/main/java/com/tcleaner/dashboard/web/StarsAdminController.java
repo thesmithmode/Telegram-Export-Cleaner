@@ -23,6 +23,7 @@ import org.springframework.web.bind.annotation.ResponseBody;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -93,7 +94,8 @@ public class StarsAdminController {
                           String prepaidReserveUsd, long prepaidCredits, String usdPerCredit, long paymentsToReview,
                           boolean hasPaidPlans, String missing) { }
     public record Order(String id, long owner, int remaining, int quota, long expires, String status,
-                        int version, int compensations, String username) { }
+                        int version, int compensations, String username, long created, int price,
+                        String planId, boolean renewal) { }
     public record Page<T>(List<T> content, int number, int size, long totalPages, long totalElements) { }
     public record Overview(Summary summary, Page<Order> orders) { }
     public record PaymentReview(String charge, String owner, int price, Long created, Long retryAfter, String kind, String username) { }
@@ -110,10 +112,45 @@ public class StarsAdminController {
         return exists ? "(SELECT username FROM bot_users u WHERE u.bot_user_id=" + owner + ")" : "NULL";
     }
 
+    public record LedgerFilter(Long owner, String username, Long from, Long until, String plan, String kind, String status) { }
+
+    // Only fixed column names enter SQL. Search treats underscores in Telegram names literally.
+    private static String conditions(LedgerFilter filter, String username, boolean orders, List<Object> args) {
+        StringBuilder sql = new StringBuilder();
+        if (filter.owner() != null) {
+            sql.append(" AND owner=?");
+            args.add(owner(filter.owner()));
+        }
+        if (filter.username() != null && !filter.username().isBlank()) {
+            sql.append(" AND instr(lower(ltrim(").append(username).append(", '@')), lower(?))>0");
+            String name = filter.username().strip().replaceFirst("^@+", "");
+            if (name.isBlank()) throw new IllegalArgumentException("Invalid Telegram username");
+            args.add(name);
+        }
+        if (filter.from() != null) {
+            sql.append(" AND created>=?");
+            args.add(filter.from());
+        }
+        if (filter.until() != null) {
+            sql.append(" AND created<?");
+            args.add(filter.until());
+        }
+        if (filter.plan() != null && !filter.plan().isBlank()) {
+            sql.append(" AND COALESCE(plan_id,'legacy')=?");
+            args.add(filter.plan());
+        }
+        String category = orders ? filter.status() : filter.kind();
+        if (category != null && !category.isBlank()) {
+            sql.append(orders ? " AND status=?" : " AND kind=?");
+            args.add(category);
+        }
+        return sql.toString();
+    }
+
     @GetMapping("/api/stars")
     @ResponseBody
     @Transactional(readOnly = true)
-    public Overview overview(@AuthenticationPrincipal DashboardUserDetails principal,
+    public Overview overview(@AuthenticationPrincipal DashboardUserDetails principal, LedgerFilter filter,
                              @RequestParam(defaultValue = "0") int page,
                              @RequestParam(defaultValue = "20") int size) {
         requireOwner(principal);
@@ -146,16 +183,25 @@ public class StarsAdminController {
                 rs.getLong("subscriptions"), rs.getLong("active"), rs.getLong("refunds"),
                 rs.getLong("paid"), rs.getLong("free"), reserve, credits,
                 USD_PER_CREDIT.toPlainString(), rs.getLong("pending"), hasPaidPlans(), missing));
-        var entries = db.query("""
-                SELECT admin_ref, owner, remaining, quota, expires, compensations,
-                       %s username,
+        String username = usernameExpression("recap_orders.owner");
+        var args = new ArrayList<Object>();
+        String where = conditions(filter, "username", true, args);
+        String source = """
+                FROM (SELECT admin_ref, owner, remaining, quota, expires, compensations, created, price, plan_id,
+                       COALESCE(charge<>contract_charge,0) renewal, %s username,
                        CASE WHEN refunded=1 THEN 'REFUNDED' WHEN expires>unixepoch()+2592000 THEN 'QUEUED'
                             WHEN expires>unixepoch() THEN 'ACTIVE' ELSE 'EXPIRED' END AS status
-                FROM recap_orders WHERE charge IS NOT NULL
-                ORDER BY expires DESC, admin_ref LIMIT ? OFFSET ?
-                """.formatted(usernameExpression("recap_orders.owner")), (rs, row) -> new Order(rs.getString(1), rs.getLong(2), rs.getInt(3), rs.getInt(4),
-                rs.getLong(5), rs.getString("status"), rs.getInt(6), rs.getInt(6), rs.getString("username")), size, (long) page * size);
-        long total = summary.subscriptions();
+                      FROM recap_orders WHERE charge IS NOT NULL) WHERE 1=1
+                """.formatted(username) + where;
+        long total = where.isEmpty() ? summary.subscriptions()
+                : db.queryForObject("SELECT COUNT(*) " + source, Long.class, args.toArray());
+        args.add(size);
+        args.add((long) page * size);
+        var entries = db.query("SELECT * " + source + " ORDER BY created DESC, expires DESC, admin_ref LIMIT ? OFFSET ?",
+                (rs, row) -> new Order(rs.getString("admin_ref"), rs.getLong("owner"), rs.getInt("remaining"),
+                        rs.getInt("quota"), rs.getLong("expires"), rs.getString("status"), rs.getInt("compensations"),
+                        rs.getInt("compensations"), rs.getString("username"), rs.getLong("created"), rs.getInt("price"),
+                        rs.getString("plan_id"), rs.getBoolean("renewal")), args.toArray());
         return new Overview(summary, new Page<>(entries, page, size, (total + size - 1) / size, total));
     }
 
@@ -163,26 +209,31 @@ public class StarsAdminController {
     @ResponseBody
     @Transactional(readOnly = true)
     public Page<PaymentReview> paymentReview(@AuthenticationPrincipal DashboardUserDetails principal,
-                                             @RequestParam(required = false) Long owner,
+                                             LedgerFilter filter,
                                              @RequestParam(defaultValue = "0") int page,
                                              @RequestParam(defaultValue = "20") int size) {
         requireOwner(principal);
         pageArgs(page, size);
-        long filter = owner == null ? 0 : owner(owner);
+        var args = new ArrayList<Object>();
         String payments = """
-                FROM recap_refundable p LEFT JOIN recap_refund_approvals q ON q.charge=p.charge
-                WHERE (?=0 AND (p.kind='review' OR q.charge IS NOT NULL)) OR p.owner=?
-                """;
-        long total = db.queryForObject("SELECT COUNT(*) " + payments, Long.class, filter, filter);
-        var entries = db.query("""
-                SELECT p.charge,p.owner,p.price,p.created,q.retry_after,p.kind,
-                       %s username
-                %s
-                ORDER BY p.created DESC,p.charge LIMIT ? OFFSET ?
-                """.formatted(usernameExpression("p.owner"), payments), (rs, row) -> new PaymentReview(rs.getString(1), rs.getString(2),
-                rs.getInt(3), rs.getString(4) == null ? null : rs.getLong(4),
-                rs.getString(5) == null ? null : rs.getLong(5), rs.getString(6), rs.getString(7)),
-                filter, filter, size, (long) page * size);
+                FROM (SELECT p.charge,p.owner,p.price,p.created,q.retry_after,p.kind,%s username,
+                             q.charge IS NOT NULL approved
+                      FROM recap_refundable p LEFT JOIN recap_refund_approvals q ON q.charge=p.charge)
+                WHERE 1=1
+                """.formatted(usernameExpression("p.owner"));
+        if (filter.owner() == null && (filter.username() == null || filter.username().isBlank())) {
+            payments += " AND (kind='review' OR approved)";
+        }
+        if (filter.plan() != null) throw new IllegalArgumentException("Payments have no plan filter");
+        payments += conditions(filter, "username", false, args);
+        long total = db.queryForObject("SELECT COUNT(*) " + payments, Long.class, args.toArray());
+        args.add(size);
+        args.add((long) page * size);
+        var entries = db.query("SELECT * " + payments + " ORDER BY created DESC,charge LIMIT ? OFFSET ?",
+                (rs, row) -> new PaymentReview(rs.getString(1), rs.getString(2),
+                        rs.getInt(3), rs.getString(4) == null ? null : rs.getLong(4),
+                        rs.getString(5) == null ? null : rs.getLong(5), rs.getString(6), rs.getString(7)),
+                args.toArray());
         return new Page<>(entries, page, size, (total + size - 1) / size, total);
     }
 
@@ -313,25 +364,24 @@ public class StarsAdminController {
     @GetMapping("/api/stars/usage")
     @ResponseBody
     @Transactional(readOnly = true)
-    public Page<Usage> usage(@AuthenticationPrincipal DashboardUserDetails principal,
-                             @RequestParam(required = false) Long owner,
+    public Page<Usage> usage(@AuthenticationPrincipal DashboardUserDetails principal, LedgerFilter filter,
                              @RequestParam(defaultValue = "0") int page,
                              @RequestParam(defaultValue = "20") int size) {
         requireOwner(principal);
         pageArgs(page, size);
-        String where = owner == null ? "" : " WHERE owner=?";
-        Object[] filter = owner == null ? new Object[0] : new Object[] { owner(owner) };
-        Long total = db.queryForObject("SELECT COUNT(*) FROM recap_usage" + where, Long.class, filter);
-        long offset = (long) page * size;
-        Object[] args = owner == null ? new Object[] { size, offset } : new Object[] { owner, size, offset };
+        String username = usernameExpression("recap_usage.owner");
+        var args = new ArrayList<Object>();
+        String where = " WHERE 1=1" + conditions(filter, username, false, args);
+        long count = db.queryForObject("SELECT COUNT(*) FROM recap_usage" + where, Long.class, args.toArray());
+        args.add(size);
+        args.add((long) page * size);
         List<Usage> rows = db.query("""
                 SELECT id,owner,created,kind,plan_id,delta,bytes,tokens,cached,output,actor,reason,
                        %s username
-                FROM recap_usage""".formatted(usernameExpression("recap_usage.owner")) + where + " ORDER BY created DESC,id DESC LIMIT ? OFFSET ?",
+                FROM recap_usage""".formatted(username) + where + " ORDER BY created DESC,id DESC LIMIT ? OFFSET ?",
                 (rs, row) -> new Usage(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getString(4),
                 rs.getString(5), rs.getInt(6), rs.getInt(7), rs.getInt(8), rs.getInt(9), rs.getInt(10),
-                rs.getString(11), rs.getString(12), rs.getString(13)), args);
-        long count = total == null ? 0 : total;
+                rs.getString(11), rs.getString(12), rs.getString(13)), args.toArray());
         return new Page<>(rows, page, size, (count + size - 1) / size, count);
     }
 
