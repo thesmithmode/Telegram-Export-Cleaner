@@ -34,7 +34,7 @@
               data-premium_grant=#{stars.give},data-premium_revoke=#{stars.revoke},data-revoke=#{stars.revoke},data-benefit=#{stars.benefit}">
     <div class="page-heading">
         <h1 th:text="#{stars.title}">Telegram Stars</h1>
-        <button type="button" id="stars-gift-open" disabled class="btn btn--primary" th:text="#{stars.giftTitle}">Gift Premium</button>
+        <button type="button" id="stars-gift-open" hidden disabled class="btn btn--primary" th:text="#{stars.giftTitle}">Gift Premium</button>
         <button id="stars-refresh" class="btn" type="button" disabled th:text="#{stars.refresh}">Refresh</button>
     </div>
 
@@ -42,14 +42,16 @@
     <p id="stars-notice" role="status" aria-live="polite"></p>
 
     <nav class="stars-tabs" role="tablist" th:attr="aria-label=#{stars.title}">
-        <button type="button" role="tab" id="stars-tab-rights" aria-controls="stars-rights" aria-selected="true" th:text="#{stars.rights}">Rights</button>
-        <button type="button" role="tab" id="stars-tab-payments" aria-controls="stars-payments" aria-selected="false"><span th:text="#{stars.payments}">Payments and refunds</span> <bdi id="stars-review" th:title="#{stars.paymentsToReview}"></bdi></button>
+        <button type="button" role="tab" id="stars-tab-rights" aria-controls="stars-rights" aria-selected="false" hidden th:text="#{stars.rights}">Rights</button>
+        <button type="button" role="tab" id="stars-tab-payments" aria-controls="stars-payments" aria-selected="true"><span th:text="#{stars.payments}">Payments and refunds</span> <bdi id="stars-review" th:title="#{stars.paymentsToReview}"></bdi></button>
         <button type="button" role="tab" id="stars-tab-history" aria-controls="stars-history" aria-selected="false" th:text="#{stars.history}">History</button>
+        <button type="button" role="tab" id="stars-tab-orders-tab" aria-controls="stars-orders-tab" aria-selected="false">Покупки</button>
+        <button type="button" role="tab" id="stars-tab-summary-tab" aria-controls="stars-summary-tab" aria-selected="false">Сводка и резерв</button>
         <button type="button" role="tab" id="stars-tab-compensations" aria-controls="stars-compensations" aria-selected="false">Компенсации</button>
         <button type="button" role="tab" id="stars-tab-plans" aria-controls="stars-plans" aria-selected="false" th:text="#{stars.plans}">Plans</button>
     </nav>
 
-    <section class="stars-panel" id="stars-rights" role="tabpanel" aria-labelledby="stars-tab-rights">
+    <section class="stars-panel" id="stars-rights" role="tabpanel" aria-labelledby="stars-tab-rights" hidden>
         <div class="stars-toolbar">
             <label for="stars-owner-filter" th:text="#{stars.owner}">Telegram ID</label>
             <input id="stars-owner-filter" type="search" th:value="${param.owner != null ? param.owner[0] : ''}" inputmode="numeric" autocomplete="off">
@@ -91,7 +93,7 @@
         </details>
     </section>
 
-    <section class="stars-panel" id="stars-payments" role="tabpanel" aria-labelledby="stars-tab-payments" hidden>
+    <section class="stars-panel" id="stars-payments" role="tabpanel" aria-labelledby="stars-tab-payments">
         <div class="stars-toolbar">
             <label for="stars-payment-owner" th:text="#{stars.owner}">Telegram ID</label>
             <input id="stars-payment-owner" type="search" th:value="${param.owner != null ? param.owner[0] : ''}" inputmode="numeric" autocomplete="off">
@@ -128,8 +130,10 @@
             <div class="stars-pager"><button type="button" id="stars-usage-prev" class="btn" th:text="#{stars.prev}">Previous</button>
                 <bdi id="stars-usage-page"></bdi><button type="button" id="stars-usage-next" class="btn" th:text="#{stars.next}">Next</button></div>
         </div>
-        <details id="stars-orders">
-            <summary th:text="#{stars.purchases}">Paid periods</summary>
+    </section>
+    <section class="stars-panel" id="stars-orders-tab" role="tabpanel" aria-labelledby="stars-tab-orders-tab" hidden>
+        <div id="stars-orders">
+            <h2 th:text="#{stars.purchases}">Paid periods</h2>
         <div class="stars-ledger" id="stars-ledger" hidden>
             <table id="stars-table"><thead><tr>
                 <th th:text="#{stars.owner}">Telegram ID</th><th th:text="#{events.col.status}">Status</th>
@@ -140,7 +144,7 @@
             <div id="stars-pager" class="stars-pager"><button type="button" id="stars-prev" class="btn" th:text="#{stars.prev}">Previous</button>
                 <bdi id="stars-page"></bdi><button type="button" id="stars-next" class="btn" th:text="#{stars.next}">Next</button></div>
         </div>
-        </details>
+        </div>
     </section>
 
     <section class="stars-panel" id="stars-plans" role="tabpanel" aria-labelledby="stars-tab-plans" hidden>
@@ -172,7 +176,8 @@
         </div>
     </section>
 
-    <details id="stars-summary" hidden>
+    <section class="stars-panel" id="stars-summary-tab" role="tabpanel" aria-labelledby="stars-tab-summary-tab" hidden>
+    <details id="stars-summary" open hidden>
         <summary th:text="#{stars.stats}">Statistics</summary>
         <section class="stars-grid">
         <article class="stars-card stars-net">
@@ -201,6 +206,7 @@
         </article>
         </section>
     </details>
+    </section>
 
     <section class="stars-panel" id="stars-compensations" role="tabpanel" aria-labelledby="stars-tab-compensations" hidden>
         <th:block th:replace="~{dashboard/fragments/mass-compensation :: mass-compensation}"></th:block>

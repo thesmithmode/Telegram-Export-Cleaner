@@ -38,7 +38,7 @@ public class OwnerUsersController {
                            int price, boolean refunded, String kind) { }
     public record Gift(String id, long expires, String plan, int quota, int remaining, boolean revoked,
                        boolean fullHistory) { }
-    public record Detail(User user, Counts counts, List<Purchase> purchases, List<Gift> gifts, List<Gift> compensations, boolean modernRights) { }
+    public record Detail(User user, Counts counts, List<Purchase> purchases, List<Gift> gifts, List<Gift> compensations, boolean modernRights, boolean historyAccess) { }
     private static final String OWNERS = """
             SELECT bot_user_id owner FROM bot_users UNION SELECT owner FROM recap_orders WHERE charge IS NOT NULL
             UNION SELECT owner FROM recap_grants UNION SELECT owner FROM export_premium
@@ -160,6 +160,8 @@ public class OwnerUsersController {
                 WHERE owner=? AND plan_id='compensation' ORDER BY expires DESC,id DESC
                 """, (rs, i) -> new Gift(rs.getString(1), rs.getLong(2), rs.getString(3), rs.getInt(4),
                         rs.getInt(5), rs.getBoolean(6), rs.getBoolean(7)), owner);
-        return new Detail(user, counts, purchases, gifts, compensations, modernRights);
+        boolean historyAccess = Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM export_premium WHERE owner=? "
+                + (modernRights ? "AND history_access=1" : "") + ")", Boolean.class, owner));
+        return new Detail(user, counts, purchases, gifts, compensations, modernRights, historyAccess);
     }
 }

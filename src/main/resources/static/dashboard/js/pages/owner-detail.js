@@ -47,7 +47,7 @@
                 };
                 controls.append(button);
             }
-            const hasHistory = rights.content.some(r => r.lifetimePremium);
+            const hasHistory = detail.historyAccess;
             action(hasHistory ? "Отозвать всю историю" : "Выдать всю историю", "premium", !hasHistory);
             if (detail.modernRights) action(god ? "Отозвать God mode" : "Выдать God mode", "god-mode", !god);
             const form = el("form");
