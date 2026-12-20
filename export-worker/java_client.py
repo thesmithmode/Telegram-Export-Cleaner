@@ -1056,7 +1056,7 @@ class JavaBotClient:
 
     async def _scheduled_export(self, payload, path, filename, enabled):
         from delivery_journal import ScheduledDeliveryJournal
-        from scheduled_delivery import deliver
+        from scheduled_delivery import deliver, groups
         from urllib.parse import quote
 
         size = os.path.getsize(path)
@@ -1129,6 +1129,18 @@ class JavaBotClient:
                 confirm(size)
             if state == "ready":
                 await self.retry_scheduled_acks()
+            # Persist the final outcome before any cancellable receipt writes.
+            if self.delivery_receipt:
+                offset = 0
+                batches = [1] if len(files) == 1 else groups(len(files))
+                for index, count in enumerate(batches):
+                    try:
+                        ids = journal.message_ids(f"{payload.task_id}:files:{index}")
+                        for (_, name), message_id in zip(files[offset:offset + count], ids, strict=True):
+                            await self.delivery_receipt(payload.task_id, name, message_id)
+                    except Exception:
+                        logger.warning("Scheduled receipt storage failed for %s", payload.task_id)
+                    offset += count
             return True
         finally:
             if split:

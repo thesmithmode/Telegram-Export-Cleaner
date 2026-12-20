@@ -18,13 +18,27 @@ class ScheduledResultStoreTest {
         var created = store.create(1, "task", 2, "rev", 3, "export");
         assertThat(store.create(1, "task", 2, "rev", 3, "export")).isEqualTo(created);
         assertThatThrownBy(() -> store.create(1, "task", 2, "other", 3, "export")).isInstanceOf(IllegalStateException.class);
+        for (Runnable conflict : java.util.List.<Runnable>of(
+                () -> store.create(1, "task", 3, "rev", 3, "export"),
+                () -> store.create(1, "task", 2, "rev", 4, "export"),
+                () -> store.create(1, "task", 2, "rev", 3, "other"))) {
+            assertThatThrownBy(conflict::run).isInstanceOf(IllegalStateException.class);
+        }
+        assertThatThrownBy(() -> store.ready(1, "task", null)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> store.ready(1, "task", " ")).isInstanceOf(IllegalArgumentException.class);
+        assertThat(store.ownsPendingDelivery(1, "export", "d")).isTrue();
+        assertThat(store.ownsPendingDelivery(2, "export", "d")).isFalse();
         assertThat(store.find(2, "task")).isEmpty();
         assertThat(store.delivered(1, "task", "d")).isFalse();
         assertThat(store.ready(1, "task", "d")).isTrue();
         assertThat(store.ready(1, "task", "different")).isFalse();
         assertThat(store.failed(1, "task", "timeout")).isFalse();
         assertThat(store.delivered(2, "task", "d")).isFalse();
+        assertThat(store.offered(1, "task", "wrong")).isFalse();
+        assertThat(store.offered(1, "task", "d")).isTrue();
         assertThat(store.delivered(1, "task", "d")).isTrue();
+        assertThat(store.delivered(1, "task", "other")).isFalse();
+        assertThat(store.ownsPendingDelivery(1, "export", "d")).isFalse();
         assertThat(store.delivered(1, "task", "d")).isTrue();
         assertThat(store.ready(1, "task", "d")).isTrue();
         assertThat(store.find(1, "task").orElseThrow().status()).isEqualTo("delivered");
