@@ -70,4 +70,87 @@ class ScheduledRecapControllerTest {
                 .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isNotFound());
     }
 
+    @Test void validatesPrepareAndStartsOnlyNewWork() {
+        assertThat(controller.prepare(new ScheduledRecapController.Prepare(0, 2, "task", "text", false)).getStatusCode().value()).isEqualTo(400);
+        assertThat(controller.prepare(new ScheduledRecapController.Prepare(1, 0, "task", "text", false)).getStatusCode().value()).isEqualTo(400);
+        assertThat(controller.prepare(new ScheduledRecapController.Prepare(1, 2, null, "text", false)).getStatusCode().value()).isEqualTo(400);
+        assertThat(controller.prepare(new ScheduledRecapController.Prepare(1, 2, " ", "text", false)).getStatusCode().value()).isEqualTo(400);
+        assertThat(controller.prepare(new ScheduledRecapController.Prepare(1, 2, "task", null, false)).getStatusCode().value()).isEqualTo(400);
+        var settings = new ScheduledRecaps.Settings("rev", null, false, java.time.Instant.ofEpochSecond(3));
+        when(service.prepare(1, 2, "task", "text", false)).thenReturn(new ScheduledRecapService.Prepared("pending", "export", 4, settings));
+        var generator = mock(ScheduledRecapGenerator.class);
+        when(generators.getIfAvailable()).thenReturn(generator);
+        assertThat(controller.prepare(new ScheduledRecapController.Prepare(1, 2, "task", "text", false)).getBody()).containsEntry("status", "pending");
+        verify(generator).start(1, 2, "task", "export", 4, settings);
+        doThrow(new IllegalStateException()).when(generator).start(1, 2, "task", "export", 4, settings);
+        assertThat(controller.prepare(new ScheduledRecapController.Prepare(1, 2, "task", "text", false)).getBody()).containsEntry("status", "failed");
+        verify(store).failed(1, "task", "unavailable");
+        when(generators.getIfAvailable()).thenReturn(null);
+        assertThat(controller.prepare(new ScheduledRecapController.Prepare(1, 2, "task", "text", false)).getBody()).containsEntry("status", "failed");
+    }
+
+    @Test void terminalAndDeliveryStatuses() {
+        when(store.find(1, "task")).thenReturn(Optional.empty());
+        when(store.terminal(1, "task")).thenReturn(Optional.of(new ScheduledResultStore.Terminal(2, "file_only")));
+        assertThat(controller.get("task", 1).getBody()).containsEntry("status", "cancelled");
+        when(schedules.validTask(1, 2, "task")).thenReturn(true);
+        assertThat(controller.get("task", 1).getBody()).containsEntry("status", "file_only");
+        when(store.terminal(1, "task")).thenReturn(Optional.of(new ScheduledResultStore.Terminal(2, "cancelled")));
+        assertThat(controller.get("task", 1).getBody()).containsEntry("status", "cancelled");
+        when(store.find(1, "task")).thenReturn(Optional.of(row("delivered", "d", null, null)));
+        assertThat(controller.get("task", 1).getBody()).containsEntry("status", "delivered");
+        assertThat(controller.ack("task", new ScheduledRecapController.Ack(1, "d")).getStatusCode().value()).isEqualTo(200);
+        when(store.find(1, "task")).thenReturn(Optional.of(row("preparing", null, null, null)));
+        assertThat(controller.ack("task", new ScheduledRecapController.Ack(1, null)).getStatusCode().value()).isEqualTo(409);
+        when(store.find(1, "task")).thenReturn(Optional.of(row("ready", "d", null, null)));
+        when(schedules.current(eq(1L), any())).thenReturn(true);
+        assertThat(controller.get("task", 1).getStatusCode().value()).isEqualTo(503);
+    }
+
+    @Test void recoversOrphanOnlyWhenInactive() {
+        when(store.find(1, "task")).thenReturn(Optional.of(row("preparing", null, null, null)), Optional.of(row("failed", null, "orphan", null)));
+        when(schedules.current(eq(1L), any())).thenReturn(true);
+        var generator = mock(ScheduledRecapGenerator.class);
+        when(generators.getIfAvailable()).thenReturn(generator);
+        when(store.expireOrphan(1, "task")).thenReturn(true);
+        when(users.getLanguage(1)).thenReturn(Optional.empty());
+        when(i18n.msg(BotLanguage.EN, "bot.ai.scheduled_error_unknown")).thenReturn("failed");
+        assertThat(controller.get("task", 1).getBody()).containsEntry("status", "failed");
+        verify(store).expireOrphan(1, "task");
+    }
+
+    @Test void errorKindsHaveCorrectTextAndRetry() {
+        when(schedules.current(eq(1L), any())).thenReturn(true);
+        when(users.getLanguage(1)).thenReturn(Optional.empty());
+        when(i18n.msg(eq(BotLanguage.EN), anyString())).thenAnswer(invocation -> invocation.getArgument(1));
+        for (String code : new String[]{"analysis_timeout", "error_timeout", "error_overload", "too_large", "unexpected"}) {
+            when(store.find(1, "task")).thenReturn(Optional.of(row("failed", null, code, "retry")));
+            when(vault.recovery(1, "retry")).thenReturn(Optional.of(mock(AiVault.Recovery.class)));
+            assertThat(controller.get("task", 1).getBody()).containsEntry("retryData", "ai:retry:retry");
+        }
+        when(vault.recovery(1, "retry")).thenReturn(Optional.empty());
+        assertThat(controller.get("task", 1).getBody()).doesNotContainKey("retryData");
+    }
+
+    @Test void pendingWorkIsNotExpiredWhileActiveOrBeforeTimeout() {
+        when(store.find(1, "task")).thenReturn(Optional.of(row("preparing", null, null, null)));
+        when(schedules.current(eq(1L), any())).thenReturn(true);
+        when(vault.pendingDelivery(1, "export")).thenReturn(Optional.of("delivery"));
+        assertThat(controller.get("task", 1).getBody()).containsEntry("status", "pending");
+        when(vault.pendingDelivery(1, "export")).thenReturn(Optional.empty());
+        assertThat(controller.get("task", 1).getBody()).containsEntry("status", "pending");
+        var generator = mock(ScheduledRecapGenerator.class);
+        when(generators.getIfAvailable()).thenReturn(generator);
+        when(generator.active(1, "export")).thenReturn(true, false);
+        assertThat(controller.get("task", 1).getBody()).containsEntry("status", "pending");
+        assertThat(controller.get("task", 1).getBody()).containsEntry("status", "pending");
+        verify(store, times(1)).expireOrphan(1, "task");
+    }
+
+    @Test void acceptsMissingTextForOversizedExportAndRejectsUnknownAck() {
+        when(service.prepare(1, 2, "task", null, true)).thenReturn(new ScheduledRecapService.Prepared("failed", null, 0, null));
+        assertThat(controller.prepare(new ScheduledRecapController.Prepare(1, 2, "task", null, true)).getBody()).containsEntry("status", "failed");
+        assertThat(controller.ack("missing", new ScheduledRecapController.Ack(1, "delivery")).getStatusCode().value()).isEqualTo(404);
+    }
+
 }

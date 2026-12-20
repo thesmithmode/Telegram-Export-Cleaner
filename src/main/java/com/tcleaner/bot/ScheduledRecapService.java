@@ -51,7 +51,14 @@ public class ScheduledRecapService {
         }
         byte[] content = text.getBytes(StandardCharsets.UTF_8);
         try {
-            String exportId = vault.register(owner, content);
+            String exportId;
+            try {
+                exportId = vault.register(owner, content);
+            } catch (AiVault.Unavailable unavailable) {
+                store.create(owner, task, subscription, settings.get().revision(), settings.get().run().getEpochSecond(), UUID.randomUUID().toString());
+                store.failed(owner, task, "unavailable");
+                return new Prepared("failed", null, 0, null);
+            }
             store.create(owner, task, subscription, settings.get().revision(), settings.get().run().getEpochSecond(), exportId);
             return new Prepared("pending", exportId, content.length, settings.get());
         } finally { Arrays.fill(content, (byte) 0); }
