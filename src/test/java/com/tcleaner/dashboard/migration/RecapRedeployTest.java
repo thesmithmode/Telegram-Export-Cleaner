@@ -20,6 +20,24 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class RecapRedeployTest {
     @Test
+    void lifetimePremiumMigratesOnceWithoutPromotingNewHistoryRights(@TempDir Path temp) throws Exception {
+        String url = "jdbc:sqlite:" + temp.resolve("dashboard.db");
+        var prior = previousChangelogs(temp);
+        var root = prior.resolve("db.changelog-root.yaml");
+        Files.writeString(root, Files.readString(root).split("  - include:\n      file: god-mode.sql")[0]);
+        migrate(url, prior);
+        var db = new JdbcTemplate(new DriverManagerDataSource(url));
+        db.update("INSERT INTO export_premium(owner,actor) VALUES(42,'old')");
+        db.update("INSERT INTO recap_free(owner,quota,remaining,expires) VALUES(42,10,7,123)");
+        migrate(url);
+        assertThat(db.queryForObject("SELECT count(*) FROM god_mode WHERE owner=42", Integer.class)).isOne();
+        assertThat(db.queryForObject("SELECT remaining FROM recap_free WHERE owner=42", Integer.class)).isEqualTo(7);
+        db.update("INSERT INTO export_premium(owner,actor) VALUES(43,'new')");
+        migrate(url);
+        assertThat(db.queryForObject("SELECT count(*) FROM god_mode WHERE owner=43", Integer.class)).isZero();
+    }
+
+    @Test
     void profileUpgradeOnlySeedsKnownNamesAndDoesNotResetThemOnRestart(@TempDir Path temp) throws Exception {
         String url = "jdbc:sqlite:" + temp.resolve("dashboard.db");
         var prior = previousChangelogs(temp);
@@ -113,7 +131,7 @@ class RecapRedeployTest {
         assertThat(restored.queryForObject("SELECT remaining FROM recap_free WHERE owner=42", Integer.class)).isEqualTo(7);
         assertThat(restored.queryForObject("SELECT delta FROM recap_usage WHERE owner=42", Integer.class)).isEqualTo(-1);
         assertThat(restored.queryForObject("""
-                SELECT count(*) FROM recap_jobs WHERE owner=42 AND schedule_revision IS NULL AND schedule_run IS NULL
+                SELECT count(*) FROM recap_jobs WHERE owner=42 AND schedule_revision IS NULL AND schedule_run IS NULL AND followup=0
                 """, Integer.class)).isOne();
         assertThat(restored.queryForObject("SELECT stage FROM recap_jobs WHERE owner=42", String.class)).isEqualTo("queued");
     }
@@ -174,8 +192,8 @@ class RecapRedeployTest {
                     """);
             st.executeUpdate("""
                     INSERT INTO recap_jobs(owner,order_id,id,export_id,question,bonus,ceiling,plan_id,bytes,period,screen,
-                                           schedule_revision,schedule_run)
-                    VALUES(43,'new','job','file',0,0,1,'start',1024,0,0,'rev',123)
+                                           schedule_revision,schedule_run,followup)
+                    VALUES(43,'new','job','file',0,0,1,'start',1024,0,0,'rev',123,1)
                     """);
             st.executeUpdate("INSERT INTO export_premium(owner,granted_at,actor) VALUES(43,123,'admin')");
             st.executeUpdate("INSERT INTO recap_job_allocations(job_id,order_id,points,revoked) VALUES('job','new',2,1)");
@@ -218,7 +236,7 @@ class RecapRedeployTest {
         migrate(restoredUrl);
         var restored = new JdbcTemplate(new DriverManagerDataSource(restoredUrl));
         assertThat(restored.queryForObject("""
-                SELECT count(*) FROM recap_jobs WHERE id='job' AND schedule_revision='rev' AND schedule_run=123
+                SELECT count(*) FROM recap_jobs WHERE id='job' AND schedule_revision='rev' AND schedule_run=123 AND followup=1
                 """, Integer.class)).isOne();
         assertThat(restored.queryForObject("SELECT remaining FROM recap_orders WHERE charge='legacy'", Integer.class)).isEqualTo(7);
         assertThat(restored.queryForObject("SELECT remaining FROM recap_orders JOIN recap_recurring USING(charge) WHERE charge='paid'", Integer.class)).isEqualTo(86);
@@ -233,7 +251,29 @@ class RecapRedeployTest {
         assertThat(restored.queryForObject("SELECT amount FROM recap_compensation_awards", Integer.class)).isEqualTo(6);
         assertThat(restored.queryForObject("PRAGMA integrity_check", String.class)).isEqualTo("ok");
 
-        // Old snapshots predate scheduled jobs and temporary full-history grants.
+        // Snapshots from before follow-up support can already contain scheduled jobs.
+        snapshot.execute("ALTER TABLE recap_jobs DROP COLUMN followup");
+        snapshot.update("""
+                INSERT INTO recap_jobs(owner,order_id,cost,id,export_id,created,stage,question,bonus,ceiling,plan_id,bytes,period,screen)
+                SELECT 44,order_id,cost,'unscheduled',export_id,created,stage,question,bonus,ceiling,plan_id,bytes,period,screen
+                FROM recap_jobs WHERE id='job'
+                """);
+        try (var connection = DriverManager.getConnection(restoredUrl); var statement = connection.createStatement()) {
+            statement.execute("ATTACH DATABASE '" + latest + "' AS finance");
+            org.springframework.jdbc.datasource.init.ScriptUtils.executeSqlScript(connection,
+                    new org.springframework.core.io.FileSystemResource("ops/restore-finance.sql"));
+        }
+        assertThat(restored.queryForObject("""
+                SELECT count(*) FROM recap_jobs WHERE id='job' AND schedule_revision='rev' AND schedule_run=123 AND followup=0
+                """, Integer.class)).isOne();
+        assertThat(restored.queryForObject("""
+                SELECT count(*) FROM recap_jobs WHERE id='unscheduled' AND schedule_revision IS NULL AND schedule_run IS NULL AND followup=0
+                """, Integer.class)).isOne();
+
+        assertThat(restored.queryForObject("SELECT god_mode FROM export_premium WHERE owner=43", Integer.class)).isZero();
+        // Old snapshots predate God mode, compensation and scheduled jobs.
+        snapshot.execute("ALTER TABLE export_premium DROP COLUMN god_mode");
+        snapshot.execute("ALTER TABLE export_premium DROP COLUMN history_access");
         snapshot.execute("DROP TABLE recap_compensation_awards");
         snapshot.execute("DROP TABLE recap_compensation_incidents");
         snapshot.execute("ALTER TABLE recap_grants DROP COLUMN full_history");
@@ -251,13 +291,14 @@ class RecapRedeployTest {
         }
         assertThat(restored.queryForObject("SELECT COUNT(*) FROM recap_compensation_awards", Integer.class)).isZero();
         assertThat(restored.queryForObject("""
-                SELECT count(*) FROM recap_jobs WHERE id='job' AND schedule_revision IS NULL AND schedule_run IS NULL
+                SELECT count(*) FROM recap_jobs WHERE id='job' AND schedule_revision IS NULL AND schedule_run IS NULL AND followup=0
                 """, Integer.class)).isOne();
         assertThat(restored.queryForObject("SELECT remaining FROM recap_orders WHERE charge='paid'", Integer.class))
                 .isEqualTo(86);
         assertThat(restored.queryForList("SELECT full_history FROM recap_grants ORDER BY owner", Integer.class))
                 .containsExactly(0, 0);
         assertThat(restored.queryForObject("SELECT revoked FROM recap_job_allocations", Integer.class)).isZero();
+        assertThat(restored.queryForObject("SELECT god_mode FROM export_premium WHERE owner=43", Integer.class)).isOne();
     }
 
     @Test
