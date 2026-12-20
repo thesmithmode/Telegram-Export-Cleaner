@@ -393,7 +393,8 @@ class BotAiFlowTest {
                 new ClassPathResource("db/changelog/recap-admin.sql"),
                 new ClassPathResource("db/changelog/recap-quota.sql"),
                 new ClassPathResource("db/changelog/recap-recurring.sql"),
-                new ClassPathResource("db/changelog/export-premium.sql")).execute(jdbc.getDataSource());
+                new ClassPathResource("db/changelog/export-premium.sql"),
+                new ClassPathResource("db/changelog/god-mode.sql")).execute(jdbc.getDataSource());
         var quota = new RecapQuota(jdbc, vault);
         org.springframework.test.util.ReflectionTestUtils.setField(flow, "luna", luna);
         org.springframework.test.util.ReflectionTestUtils.setField(flow, "quota", quota);
@@ -1203,7 +1204,7 @@ class BotAiFlowTest {
         when(passes.recurringSalesOpen()).thenReturn(false);
         org.springframework.test.util.ReflectionTestUtils.setField(flow, "stars", mock(BotStars.class));
         callback(OWNER, "ai:pass");
-        verify(messenger).sendSensitive(eq(OWNER), eq("Balance: 1 token\nAccess until: 18.05.2033 06:33 MSK"), any());
+        verify(messenger).sendSensitive(eq(OWNER), eq("Balance: 10 tokens\n\nBalance: 1 token\nAccess until: 18.05.2033 06:33 MSK"), any());
         assertThat(currentActions()).containsExactly(ExportBot.CB_SETTINGS_OPEN);
     }
 
@@ -1233,10 +1234,10 @@ class BotAiFlowTest {
                 new RecapSubscriptions.State("plan", "receipt", 1900000000, true, null, false, 1, 0));
         callback(OWNER, "ai:pass");
         verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith(
-                "Balance: 9 tokens\nNext subscription renewal: 17.03.2030"), any());
+                "Balance: 10 tokens\n\nBalance: 9 tokens\nNext subscription renewal: 17.03.2030"), any());
         callback(OWNER, "ai:pass");
         verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith(
-                "Balance: 9 tokens\nAccess until: 18.05.2033"), any());
+                "Balance: 10 tokens\n\nBalance: 9 tokens\nAccess until: 18.05.2033"), any());
     }
 
     @Test
@@ -5678,9 +5679,16 @@ class BotAiFlowTest {
 
     @Test
     void queueRechecksSubscriptionAndHandlesConcurrentCancellation() {
-        var quota = org.mockito.Mockito.spy(queuedServiceRequest());
+        var quota = org.mockito.Mockito.spy(serviceAccess());
         org.springframework.test.util.ReflectionTestUtils.setField(flow, "quota", quota);
         var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        jdbc.update("UPDATE recap_plans SET enabled=0 WHERE id='free'");
+        jdbc.update("INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id) VALUES ('original',42,99,20,1048575,unixepoch(),20,'original-charge',unixepoch()+500,NULL)");
+        when(passes.active(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("original", 2000000000, 3, 1024)));
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:summary:"));
+        callback(OWNER, lastButton("ai:charge:"));
+        assertThat(quota.pending()).singleElement().extracting(RecapQuota.Entry::order).isEqualTo("original");
         when(passes.active(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("replacement", 2000000000, 3, 1024)));
         String id = quota.pending().getFirst().id();
         org.mockito.Mockito.doAnswer(call -> {
@@ -5690,7 +5698,7 @@ class BotAiFlowTest {
         flow.pumpRecaps();
         verify(quota).cancel(OWNER, id);
         assertThat(quota.queued(OWNER)).isFalse();
-        assertThat(quota.free(OWNER).remaining()).isEqualTo(10);
+        assertThat(quota.free(OWNER).remaining()).isZero();
     }
 
     @Test
@@ -5925,6 +5933,11 @@ class BotAiFlowTest {
         assertThat(quota.pending()).isEmpty();
         when(luna.enabled()).thenReturn(true);
         when(passes.active(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("legacy-auto", 0, 20, 1)));
+        flow.scheduleRecap(OWNER, 7, "free-first", vault.offer(OWNER, 85, bytes(EXPORT).length), 85, "document");
+        awaitWorkers("scheduledDownloads");
+        assertThat(quota.pending()).singleElement().extracting(RecapQuota.Entry::order).isEqualTo(RecapPasses.FREE);
+        assertThat(quota.cancelPending(OWNER)).contains(0);
+        jdbc.update("INSERT INTO recap_free VALUES(?,unixepoch()+500,10,0)", OWNER);
         flow.scheduleRecap(OWNER, 7, "too-large", vault.offer(OWNER, 82, bytes(EXPORT).length), 82, "document");
         awaitWorkers("scheduledDownloads");
         assertThat(quota.pending()).isEmpty();
@@ -5936,6 +5949,9 @@ class BotAiFlowTest {
         assertThat(quota.cancelPending(OWNER)).contains(0);
 
         when(passes.active(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("paid-auto", 0, 20, 1048575)));
+        // A disabled free plan must not hide an active paid subscription, even with unused free balance.
+        jdbc.update("UPDATE recap_free SET remaining=10 WHERE owner=?", OWNER);
+        jdbc.update("UPDATE recap_plans SET enabled=0 WHERE id='free'");
         flow.scheduleRecap(OWNER, 7, "paid", vault.offer(OWNER, 84, bytes(EXPORT).length), 84, "document");
         awaitWorkers("scheduledDownloads");
         assertThat(quota.pending()).singleElement().extracting(RecapQuota.Entry::ceiling).isEqualTo(12);
