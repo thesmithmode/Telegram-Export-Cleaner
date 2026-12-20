@@ -126,3 +126,64 @@ async def test_file_only_checks_cancellation_between_groups(tmp_path, monkeypatc
             assert not await client._scheduled_export(payload, str(path), 'export.txt', True)
     assert calls == ['prepare', 'run-3', 'sendMediaGroup', 'run-3']
     assert confirmed == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('end,success', [('delivered', True), ('cancelled', False), ('ready', False), ('failed', False)])
+async def test_previous_delivery_cancellation_or_missing_text_prevents_sending(tmp_path, monkeypatch, end, success):
+    from unittest.mock import AsyncMock
+    path = tmp_path / 'export.txt'
+    path.write_text('synthetic')
+    payload = SimpleNamespace(task_id='task', user_id=42, subscription_id=7)
+    statuses = iter(['pending', 'pending', end])
+    routes = []
+
+    async def transport(request):
+        routes.append(request.url.path.split('/')[-1])
+        return httpx.Response(200, json={'status': next(statuses)})
+
+    client = JavaBotClient(max_retries=0)
+    await client.aclose()
+    monkeypatch.setattr(java_client.asyncio, 'sleep', AsyncMock())
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+        client._http_client = http
+        assert await client._scheduled_export(payload, str(path), 'export.txt', True) is success
+    assert routes == ['prepare', 'task', 'task']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('lost', [True, False])
+async def test_group_receipts_keep_filename_order_and_do_not_trigger_resend(tmp_path, monkeypatch, lost):
+    monkeypatch.setattr(java_client.settings, 'CACHE_DB_PATH', str(tmp_path / 'cache.db'))
+    monkeypatch.setattr(java_client, 'TELEGRAM_MAX_FILE_SIZE_BYTES', 4)
+    path = tmp_path / 'export.txt'
+    path.write_text('abcdefgh')
+    client = JavaBotClient(max_retries=0)
+    await client.aclose()
+    payload = SimpleNamespace(source='subscription', user_id=42, user_chat_id=43, subscription_id=7, task_id='group')
+    monkeypatch.setenv('AI_ANALYSIS_ENABLED', 'false')
+    routes, receipts = [], []
+
+    async def transport(request):
+        routes.append(request.url.path.split('/')[-1])
+        return httpx.Response(200, json={'ok': True, 'result': [{'message_id': 21}, {'message_id': 23}]})
+
+    async def receipt(*args):
+        receipts.append(args)
+        if lost:
+            raise OSError('synthetic')
+
+    client.delivery_receipt = receipt
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+        client._http_client = http
+        assert not await client._deliver_export(payload, str(path), 'export.txt')
+        payload.user_chat_id = 42
+        monkeypatch.setattr(java_client, '_MAX_EXPORT_PARTS', 1)
+        assert not await client._deliver_export(payload, str(path), 'export.txt')
+        assert routes == []
+        monkeypatch.setattr(java_client, '_MAX_EXPORT_PARTS', 2)
+        assert await client._deliver_export(payload, str(path), 'export.txt')
+        assert await client._deliver_export(payload, str(path), 'export.txt')
+    assert routes == ['sendMediaGroup']
+    expected = [('group', 'part1_export.txt', 21), ('group', 'part2_export.txt', 23)]
+    assert receipts == (expected[:1] if lost else expected) * 2
