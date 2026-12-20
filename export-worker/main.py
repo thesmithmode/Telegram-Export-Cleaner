@@ -1071,7 +1071,7 @@ class ExportWorker:
         )
 
     def _remember_terminal_result(
-        self, job: ExportRequest, receipt: dict, *, notify_on_recovery: bool = False,
+        self, job: ExportRequest, receipt: dict, *, notify_on_recovery: bool = False, denied: bool = False,
     ) -> dict:
         receipt["job"] = job.model_dump(include={
             "task_id", "user_id", "chat_id", "topic_id", "source", "subscription_id",
@@ -1093,7 +1093,7 @@ class ExportWorker:
                 if "error" in receipt:
                     durable = {
                         "job": receipt["job"],
-                        "failure_code": {
+                        "failure_code": "ACCESS_DENIED" if denied else {
                             "Export timed out": "TIMEOUT",
                             "Failed to deliver export": "DELIVERY_FAILED",
                             "Telegram did not confirm the empty subscription notification": "EMPTY_FAILED",
@@ -1109,6 +1109,7 @@ class ExportWorker:
             failed = "error" in receipt or "failure_code" in receipt
             if failed:
                 reason = receipt.get("error") or {
+                    "ACCESS_DENIED": "Access denied",
                     "TIMEOUT": "Export timed out",
                     "DELIVERY_FAILED": "Failed to deliver export",
                     "EMPTY_FAILED": "Telegram did not confirm the empty subscription notification",
@@ -1365,7 +1366,8 @@ class ExportWorker:
         notify_on_recovery: bool = True, defer: bool = False,
     ) -> bool:
         logger.error("Export %s: %s", job.task_id, error)
-        receipt = self._remember_terminal_result(job, {"error": error}, notify_on_recovery=notify_on_recovery)
+        receipt = self._remember_terminal_result(job, {"error": error}, notify_on_recovery=notify_on_recovery,
+                                                 denied=not count_failure)
         # Without a fence there may be no card to update. Let recovery choose
         # the notification path before committing and removing the receipt.
         if defer:

@@ -70,3 +70,6 @@ databaseChangeLog:
   - include:
       file: scheduled-result-offered.sql
       relativeToChangelogFile: true
+  - include:
+      file: recap-compensation.sql
+      relativeToChangelogFile: true
