@@ -129,6 +129,7 @@ class JavaBotClient:
 
     def __init__(self, timeout: int = 3600, max_retries: int = 3):
         self.delivery_receipt = None
+        self.scheduled_ack_journal = None
         self.base_url = settings.JAVA_API_BASE_URL.rstrip("/")
         self.timeout = timeout
         self.max_retries = max_retries
@@ -1038,6 +1039,102 @@ class JavaBotClient:
             return f"{base}_to_{t_date[:10]}.txt"
         return f"{base}_{'history' if complete_history is False else 'all'}.txt"
 
+    async def retry_scheduled_acks(self):
+        """Retry durable acknowledgements independently of Telegram delivery."""
+        from urllib.parse import quote
+        if self.scheduled_ack_journal is None:
+            return
+        for task_id, owner, delivery_id in self.scheduled_ack_journal.pending_scheduled_acks():
+            try:
+                url = f"{self.base_url}/api/internal/scheduled-recaps/{quote(task_id, safe='')}/ack"
+                response = await self._post(url, headers=self._java_api_headers(),
+                                            json={"owner": owner, "deliveryId": delivery_id}, timeout=10)
+                response.raise_for_status()
+                self.scheduled_ack_journal.remove_scheduled_ack(task_id, owner, delivery_id)
+            except Exception as exc:
+                logger.warning("Scheduled acknowledgement pending for %s: %s", task_id, _safe_err(exc))
+
+    async def _scheduled_export(self, payload, path, filename, enabled):
+        from delivery_journal import ScheduledDeliveryJournal
+        from scheduled_delivery import deliver
+        from urllib.parse import quote
+
+        size = os.path.getsize(path)
+        root = f"{self.base_url}/api/internal/scheduled-recaps"
+        url = f"{root}/{quote(payload.task_id, safe='')}"
+        headers = self._java_api_headers()
+        owner = payload.user_id
+        result = {"status": "file_only"}
+
+        async def status():
+            response = await self._http_client.get(url, params={"owner": owner}, headers=headers)
+            response.raise_for_status()
+            return response.json()
+
+        if enabled:
+            large = size >= 1048576
+            request = {"owner": owner, "subscriptionId": payload.subscription_id, "taskId": payload.task_id,
+                       "text": "" if large else Path(path).read_text(encoding="utf-8"), "tooLarge": large}
+            response = await self._post(root + "/prepare", headers=headers, json=request)
+            response.raise_for_status()
+            result = response.json()
+            if result["status"] in ("pending", "ready", "failed"):
+                async with asyncio.timeout(480):
+                    while True:
+                        result = await status()
+                        if result["status"] != "pending":
+                            break
+                        await asyncio.sleep(1)
+        state = result["status"]
+        if state == "delivered":
+            return True
+        if state not in ("ready", "failed", "file_only"):
+            return False
+        if state != "file_only" and not result.get("text"):
+            return False
+
+        async def current():
+            if state == "file_only":
+                return True
+            live = await status()
+            return live["status"] == state and live.get("deliveryId") == result.get("deliveryId")
+
+        journal = ScheduledDeliveryJournal(Path(settings.CACHE_DB_PATH).with_name("scheduled-delivery.db"))
+        files = []
+        split = size > TELEGRAM_MAX_FILE_SIZE_BYTES
+        try:
+            if split:
+                parts = self._split_file_by_size(path, TELEGRAM_MAX_FILE_SIZE_BYTES,
+                                                 preserve_links=getattr(payload, "preserve_links", False))
+                try:
+                    async for part in parts:
+                        files.append((part, f"part{len(files) + 1}_{filename}"))
+                        if len(files) > _MAX_EXPORT_PARTS:
+                            return False
+                finally:
+                    await parts.aclose()
+            else:
+                files.append((path, filename))
+            outcome = await deliver(self, journal, payload.task_id, owner, files, result.get("text"), current,
+                                    failed=state == "failed", retry_data=result.get("retryData"),
+                                    another_data=result.get("anotherData"), another_label=result.get("anotherLabel"))
+            if outcome != "confirmed":
+                return False
+            if state == "ready":
+                if self.scheduled_ack_journal is None:
+                    raise RuntimeError("Scheduled acknowledgement journal is unavailable")
+                self.scheduled_ack_journal.store_scheduled_ack(payload.task_id, owner, result["deliveryId"])
+            confirm = _document_confirmation.get()
+            if confirm is not None:
+                confirm(size)
+            if state == "ready":
+                await self.retry_scheduled_acks()
+            return True
+        finally:
+            if split:
+                for part, _ in files:
+                    _remove_temporary_file(part)
+
     async def _deliver_export(self, payload, file_path, filename) -> bool:
         owner = payload.user_id
         preserve_links = getattr(payload, "preserve_links", False)
@@ -1047,6 +1144,10 @@ class JavaBotClient:
                  or (payload.source == "subscription" and payload.subscription_id is not None))
             and owner is not None and owner > 0 and owner == payload.user_chat_id
         )
+        if getattr(payload, "source", None) == "subscription" and payload.subscription_id is not None:
+            if owner != payload.user_chat_id or not owner or owner <= 0:
+                return False
+            return await self._scheduled_export(payload, file_path, filename, ai_requested)
         labels = {"24h": "hours24", "3d": "days3", "7d": "days7", "30d": "days30"}
         language = getattr(payload, "language", None)
         caption = None

@@ -104,3 +104,58 @@ async def test_unicode_caption_and_cancel_before_text(tmp_path):
     post.reset_mock()
     assert await deliver(client, Journal(), 'run2', 1, [(str(path), 'x')], '😀' * 1024) == 'confirmed'
     assert post.await_args.kwargs['data']['caption'] == '😀' * 1024
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [1, 2, 11])
+@pytest.mark.parametrize("retry", [None, "ai:retry:one"])
+async def test_failure_after_export(tmp_path, count, retry):
+    path = tmp_path / "file"
+    path.write_text("export")
+    async def post(url, **kwargs):
+        n = len(kwargs.get("files", {}))
+        result = [{"message_id": i + 1} for i in range(n)] if n > 1 else {"message_id": 1}
+        return SimpleNamespace(status_code=200, json=lambda: {"ok": True, "result": result})
+    client = SimpleNamespace(_post=AsyncMock(side_effect=post), bot_token="test", _tg_timeout=10)
+    journal = Journal()
+    for _ in range(2):
+        assert await deliver(client, journal, "incident", 42, [(path, "x")] * count, "failure",
+                             failed=True, retry_data=retry) == "confirmed"
+    calls = client._post.await_args_list
+    assert len(calls) == {1: 1, 2: 2, 11: 3}[count]
+    data = calls[-1].kwargs["data"]
+    assert data["caption" if count == 1 else "text"] == "failure"
+    assert ("reply_markup" in data) == bool(retry)
+    if retry:
+        assert retry in data["reply_markup"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('count,text_size', [(1, 100), (1, 5000), (2, 100), (2, 5000)])
+async def test_another_question_button(tmp_path, count, text_size):
+    paths = []
+    for i in range(count):
+        path = tmp_path / str(i)
+        path.write_text('x')
+        paths.append((str(path), str(i)))
+    calls = []
+    async def post(url, **kwargs):
+        calls.append((url, kwargs))
+        if url.endswith('sendMediaGroup'):
+            return response(messages(count))
+        return response({'message_id': len(calls)})
+    client = SimpleNamespace(_post=post, bot_token='test', _tg_timeout=1)
+    journal = Journal()
+    kwargs = dict(another_data='ai:another:1', another_label='Ещё вопрос')
+    assert await deliver(client, journal, 'run', 1, paths, 'a' * text_size, **kwargs) == 'confirmed'
+    buttons = [(url, json.loads(data['data']['reply_markup'])) for url, data in calls if 'reply_markup' in data['data']]
+    if count == 2 and text_size == 100:
+        assert buttons == []
+    else:
+        assert len(buttons) == 1
+        assert buttons[0][1]['inline_keyboard'][0][0]['callback_data'] == 'ai:another:1'
+        assert buttons[0][0].endswith('sendDocument' if text_size == 100 else 'sendMessage')
+        if text_size > 4096:
+            assert 'reply_markup' in calls[-1][1]['data']
+    previous_calls = len(calls)
+    assert await deliver(client, journal, 'run', 1, paths, 'a' * text_size, **kwargs) == 'confirmed'
+    assert len(calls) == previous_calls
