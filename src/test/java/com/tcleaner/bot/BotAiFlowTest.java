@@ -564,6 +564,7 @@ class BotAiFlowTest {
     @Test
     void followupRefundsUnusedReservationAfterCacheDiscount() throws Exception {
         var quota = serviceAccess();
+        jdbc.update("INSERT INTO recap_free VALUES(?,unixepoch()+500,10,0)", OWNER);
         var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
         var luna = (com.tcleaner.ai.OpenAiRecapService) org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
         jdbc.update("""
@@ -597,6 +598,7 @@ class BotAiFlowTest {
     @Test
     void oneTokenFollowupStartsWithoutConfirmation() throws Exception {
         var quota = serviceAccess();
+        jdbc.update("INSERT INTO recap_free VALUES(?,unixepoch()+500,10,0)", OWNER);
         var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
         var luna = (com.tcleaner.ai.OpenAiRecapService) org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
         jdbc.update("""
@@ -622,6 +624,7 @@ class BotAiFlowTest {
     @Test
     void followupPriceIncreaseRequiresNewConsentBeforeReservation() throws Exception {
         var quota = serviceAccess();
+        jdbc.update("INSERT INTO recap_free VALUES(?,unixepoch()+500,10,0)", OWNER);
         var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
         var luna = (com.tcleaner.ai.OpenAiRecapService) org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
         jdbc.update("""
@@ -668,6 +671,7 @@ class BotAiFlowTest {
     @Test
     void decliningIncreasedFollowupQuoteDoesNotCharge() throws Exception {
         var quota = serviceAccess();
+        jdbc.update("INSERT INTO recap_free VALUES(?,unixepoch()+500,10,0)", OWNER);
         var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
         var luna = (com.tcleaner.ai.OpenAiRecapService) org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
         jdbc.update("""
@@ -710,6 +714,7 @@ class BotAiFlowTest {
     @Test
     void decliningInitialFollowupQuoteDoesNotCharge() throws Exception {
         var quota = serviceAccess();
+        jdbc.update("INSERT INTO recap_free VALUES(?,unixepoch()+500,10,0)", OWNER);
         var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
         var luna = (com.tcleaner.ai.OpenAiRecapService) org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
         jdbc.update("""
@@ -5611,6 +5616,54 @@ class BotAiFlowTest {
         callback(document, "ai:plans");
         verify(stars, never()).resetNavigation(OWNER, 78);
         verify(stars).subscription(OWNER, "ai:plans");
+    }
+
+    @Test
+    void recapNavigationRequiresATextCardWithAnExportButton() {
+        serviceAccess();
+        var stars = mock(BotStars.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "stars", stars);
+        String export = "ai:export:" + register(EXPORT);
+        var row = new InlineKeyboardRow(InlineKeyboardButton.builder().text("Export").callbackData(export).build());
+        var markup = InlineKeyboardMarkup.builder().keyboardRow(row).build();
+        var card = message(OWNER, "Recap");
+        when(card.getReplyMarkup()).thenReturn(markup);
+        callback(card, "ai:plans");
+        verify(stars).startFromRecap(eq(OWNER), eq(10), any());
+        verify(stars).subscription(OWNER, "ai:plans", 10);
+
+        var noExport = message(OWNER, "Recap");
+        when(noExport.getReplyMarkup()).thenReturn(InlineKeyboardMarkup.builder().keyboardRow(
+                new InlineKeyboardRow(InlineKeyboardButton.builder().text("Other").callbackData("ai:keys").build())).build());
+        callback(noExport, "ai:upgrades");
+        var missingKeyboard = message(OWNER, "Recap");
+        callback(missingKeyboard, "ai:plans");
+        var missingId = message(OWNER, "Recap");
+        when(missingId.getMessageId()).thenReturn(null);
+        when(missingId.getReplyMarkup()).thenReturn(markup);
+        callback(missingId, "ai:plans");
+        callback(card, "ai:plans:answer");
+        verify(stars, org.mockito.Mockito.times(1)).startFromRecap(eq(OWNER), anyInt(), any());
+        verify(stars).subscription(OWNER, "ai:upgrades", 10);
+        verify(stars, org.mockito.Mockito.times(2)).subscription(OWNER, "ai:plans");
+    }
+
+    @Test
+    void staleKeyCancellationCannotDiscardCurrentSetup() {
+        callback(OWNER, "ai:add", 712);
+        String original = lastEditedButton(712, "ai:cancelkey:");
+        callback(OWNER, "ai:add", 712);
+        String current = lastEditedButton(712, "ai:cancelkey:");
+        assertThat(current).isNotEqualTo(original);
+        callback(OWNER, original, 712);
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("expired"), isNull());
+        callback(OWNER, current, 712);
+        verify(messenger).tryEditMessageWithOutcome(eq(OWNER), eq(712),
+                org.mockito.ArgumentMatchers.contains("Manage API keys"), any());
+        callback(OWNER, current, 712);
+        verify(messenger, org.mockito.Mockito.times(2)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.contains("expired"), isNull());
+        verify(adapter, never()).listTextCatalog(any());
     }
 
     private String latestBack(int card) {
