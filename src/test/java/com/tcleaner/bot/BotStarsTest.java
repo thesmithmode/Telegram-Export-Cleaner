@@ -123,6 +123,30 @@ class BotStarsTest {
                 """.formatted(user, type, refund ? "refunded_payment" : "successful_payment", id), Update.class);
     }
 
+
+    @Test void settlementFailureReportsOnlyWhenAlertsConfigured() throws Exception {
+        String id = passes.order(42);
+        assertThat(passes.approve(42, id, "q", "XTR", 25)).isTrue();
+        db.execute("DROP TABLE recap_orders");
+        var receipt = receipt(42, "private", id, false);
+        org.junit.jupiter.api.Assertions.assertThrows(RuntimeException.class, () -> stars.handle(receipt));
+        var alerts = mock(OwnerAlerts.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(stars, "ownerAlerts", alerts);
+        org.junit.jupiter.api.Assertions.assertThrows(RuntimeException.class, () -> stars.handle(receipt));
+        verify(alerts).failed(42, OwnerAlerts.Fault.PAYMENT);
+    }
+    @Test void reviewReportsPaymentForReconciliation() throws Exception {
+        var mocked = mock(RecapPasses.class);
+        var instance = new BotStars(client, mocked, i18n, users, messenger, gate);
+        var alerts = mock(OwnerAlerts.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(instance, "ownerAlerts", alerts);
+        when(mocked.settle(anyLong(), anyString(), anyString(), org.mockito.ArgumentMatchers.anyInt(), anyString(), any(), org.mockito.ArgumentMatchers.anyBoolean(), org.mockito.ArgumentMatchers.anyBoolean())).thenReturn(RecapPasses.Settlement.REVIEW);
+        assertThat(instance.handle(receipt(42, "private", "rs.review", false))).isTrue();
+        verify(alerts).failed(42, OwnerAlerts.Fault.PAYMENT);
+        verify(alerts, never()).paid(anyLong(), anyString());
+        verify(messenger).sendSensitive(eq(42L), anyString(), isNull());
+    }
+
     @Test
     void delayedSecondPaymentShowsTheEndOfPrepaidAccess() throws Exception {
         String delayed = passes.order(42);
@@ -186,6 +210,8 @@ class BotStarsTest {
         noChat.getMessage().setChat(null);
         assertThat(stars.handle(noChat)).isTrue();
         verify(messenger, never()).sendSensitive(anyLong(), anyString(), any());
+        var alerts = org.mockito.Mockito.mock(OwnerAlerts.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(stars, "ownerAlerts", alerts);
         var payment = receipt(42, "private", id, false);
         assertThat(stars.handle(payment)).isTrue();
         assertThat(stars.handle(payment)).isTrue();
@@ -197,6 +223,7 @@ class BotStarsTest {
         assertThat(stars.handle(payment)).isTrue();
         assertThat(passes.active(42)).isEmpty();
         verify(messenger).sendSensitive(42, i18n.msg(BotLanguage.EN, "bot.ai.pass_refund"), null);
+        verify(alerts).paid(42, "charge");
         verify(messenger, times(2)).sendSensitive(eq(42L), anyString(), isNull());
     }
 
