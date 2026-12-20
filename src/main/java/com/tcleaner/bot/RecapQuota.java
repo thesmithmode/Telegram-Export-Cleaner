@@ -28,7 +28,7 @@ class RecapQuota {
     }
 
     record Entry(long owner, String id, String order, String export, boolean question, boolean bonus,
-                 int ceiling, long period, int screen, String stage, int cost, ScheduledRecaps.Dispatch schedule) { }
+                 int ceiling, long period, int screen, String stage, int cost, ScheduledRecaps.Dispatch schedule, boolean followup) { }
 
     static int points(int tokens, int cached) {
         if (tokens < 1 || tokens > 272_000 || cached < 0 || cached > tokens) throw new AiVault.Unavailable();
@@ -66,6 +66,12 @@ class RecapQuota {
 
     String enqueue(long owner, RecapPasses.Pass pass, String export, String instruction, AiProviders.Model model,
                    boolean question, boolean bonus, int ceiling, int screen, ScheduledRecaps.Dispatch schedule) {
+        return enqueue(owner, pass, export, instruction, model, question, bonus, ceiling, screen, schedule, false);
+    }
+
+    String enqueue(long owner, RecapPasses.Pass pass, String export, String instruction, AiProviders.Model model,
+                   boolean question, boolean bonus, int ceiling, int screen, ScheduledRecaps.Dispatch schedule,
+                   boolean followup) {
         return tx.execute(status -> {
             String id = vault.rememberRecap(owner, export, new AiVault.Credential("managed", pass.id(), true),
                     instruction, true, model);
@@ -74,12 +80,12 @@ class RecapQuota {
                             String.class, owner, pass.id());
             require(db.update("""
                     INSERT INTO recap_jobs(owner,id,order_id,export_id,question,bonus,ceiling,plan_id,bytes,period,screen,
-                                           schedule_revision,schedule_run)
-                    SELECT ?,?,?,?,?,?,?,?,byte_count,?,?,?,? FROM ai_exports
+                                           schedule_revision,schedule_run,followup)
+                    SELECT ?,?,?,?,?,?,?,?,byte_count,?,?,?,?,? FROM ai_exports
                     WHERE id=? AND owner=? AND byte_count<=? AND (SELECT count(*) FROM recap_jobs)<500
                     ON CONFLICT(owner) DO NOTHING
                     """, owner, id, pass.id(), export, question, bonus, ceiling, plan, pass.expires(), screen,
-                    schedule == null ? null : schedule.revision(), schedule == null ? null : schedule.run(),
+                    schedule == null ? null : schedule.revision(), schedule == null ? null : schedule.run(), followup,
                     export, owner, MAX_BYTES));
             return id;
         });
@@ -98,11 +104,11 @@ class RecapQuota {
 
     private List<Entry> entries(String condition, Object... args) {
         return db.query("""
-                SELECT owner,id,order_id,export_id,question,bonus,ceiling,period,screen,stage,cost,schedule_revision,schedule_run
+                SELECT owner,id,order_id,export_id,question,bonus,ceiling,period,screen,stage,cost,schedule_revision,schedule_run,followup
                 FROM recap_jobs
                 """ + condition, (r, i) -> new Entry(r.getLong(1), r.getString(2), r.getString(3), r.getString(4),
                 r.getBoolean(5), r.getBoolean(6), r.getInt(7), r.getLong(8), r.getInt(9), r.getString(10), r.getInt(11),
-                r.getString(12) == null ? null : new ScheduledRecaps.Dispatch(r.getString(12), r.getLong(13))), args);
+                r.getString(12) == null ? null : new ScheduledRecaps.Dispatch(r.getString(12), r.getLong(13)), r.getBoolean(14)), args);
     }
 
     boolean legacy(RecapPasses.Pass pass) {
