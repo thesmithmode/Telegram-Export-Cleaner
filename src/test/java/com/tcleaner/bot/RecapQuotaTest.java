@@ -123,6 +123,25 @@ class RecapQuotaTest {
     }
 
     @Test
+    void godModeNeverReservesOrChargesAndCanBeRevokedBeforeExecution() {
+        db.update("INSERT INTO export_premium(owner,actor,god_mode) VALUES(1,'fixture',1)");
+        var pass = new RecapPasses.Pass(RecapPasses.GOD, 0, Integer.MAX_VALUE, AiVault.MAX_BYTES);
+        var job = enqueue(pass, false);
+        quota.reserve(job, 70000);
+        quota.release(job);
+        assertThat(quota.free(1).remaining()).isEqualTo(10);
+        var next = enqueue(pass, false);
+        quota.reserve(next, 70000);
+        deliver(next, 70000, 0, 20);
+        assertThat(db.queryForObject("SELECT count(*) FROM recap_usage", Integer.class)).isZero();
+        assertThat(quota.free(1).remaining()).isEqualTo(10);
+        var stale = enqueue(pass, false);
+        db.update("UPDATE export_premium SET god_mode=0 WHERE owner=1");
+        assertThatThrownBy(() -> quota.reserve(stale, 100)).isInstanceOf(RecapPasses.Exhausted.class);
+        quota.release(stale);
+    }
+
+    @Test
     void prepaidFuturePeriodDoesNotBlockCurrentFreeBalance() {
         db.update("""
                 INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
@@ -142,8 +161,11 @@ class RecapQuotaTest {
                 VALUES ('x',1,100,100,1000,unixepoch(),3,'receipt',unixepoch()+1000,'start')
                 """);
         var free = enqueue(quota.free(1), false);
-        assertThatThrownBy(() -> quota.reserve(free, 10)).isInstanceOf(RecapPasses.Exhausted.class);
-        assertThat(quota.cancel(1, free.id())).isTrue();
+        quota.reserve(free, 10);
+        assertThat(quota.free(1).remaining()).isEqualTo(9);
+        assertThat(balance()).isEqualTo(3);
+        quota.release(free);
+        assertThat(quota.free(1).remaining()).isEqualTo(10);
         var pass = new RecapPasses.Pass("x", 123, 3, 1000);
         var job = enqueue(pass, false);
         quota.reserve(job, 70_000);
@@ -189,6 +211,24 @@ class RecapQuotaTest {
         assertThat(db.queryForObject("SELECT count(*) FROM recap_job_allocations",Integer.class)).isZero();
     }
 
+    @Test
+    void grantsAndPaidOrdersSpendByExpiryAndReleaseOnlyOnce() {
+        db.update("INSERT INTO recap_grants VALUES('comp',1,unixepoch()+500,2,2,'plus',0,0)");
+        db.update("INSERT INTO recap_grants VALUES('gift',1,unixepoch()+1000,3,3,'plus',0,0)");
+        db.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
+                VALUES ('paid',1,300,320,1000,unixepoch(),4,'paid-charge',unixepoch()+2000,'plus')
+                """);
+        var job = enqueue(new RecapPasses.Pass("paid", 123, 9, 1000), false);
+        quota.reserve(job, 130000);
+        assertThat(db.queryForList("SELECT remaining FROM recap_grants ORDER BY expires", Integer.class)).containsExactly(0, 0);
+        assertThat(balance()).isEqualTo(3);
+        quota.release(job);
+        quota.release(job);
+        assertThat(db.queryForList("SELECT remaining FROM recap_grants ORDER BY expires", Integer.class)).containsExactly(2, 3);
+        assertThat(balance()).isEqualTo(4);
+    }
+
     private int balance() {
         return db.queryForObject("SELECT remaining FROM recap_orders", Integer.class);
     }
@@ -202,11 +242,13 @@ class RecapQuotaTest {
     }
 
     @Test
-    void giftedAccessBlocksFreeRequestsAndSurvivesRevocationDuringGeneration() {
+    void giftedAccessAllowsFreeRequestsAndSurvivesRevocationDuringGeneration() {
         db.update("INSERT INTO recap_grants VALUES('bonus',1,unixepoch()+500,4,4,'plus',0,0)");
         var free = enqueue(quota.free(1), false);
-        assertThatThrownBy(() -> quota.reserve(free, 10)).isInstanceOf(RecapPasses.Exhausted.class);
-        assertThat(quota.cancelPending(1)).isPresent();
+        quota.reserve(free, 10);
+        assertThat(quota.free(1).remaining()).isEqualTo(9);
+        quota.release(free);
+        assertThat(quota.free(1).remaining()).isEqualTo(10);
         var grant = new RecapPasses.Pass("grant:bonus", 123, 4, 1000);
         assertThat(quota.legacy(grant)).isFalse();
         var job = enqueue(grant, false);
@@ -291,5 +333,46 @@ class RecapQuotaTest {
         quota.release(job);
         assertThat(balance()).isEqualTo(3);
         assertThat(db.queryForObject("SELECT remaining FROM recap_grants", Integer.class)).isEqualTo(2);
+    }
+
+    @Test
+    void legacyHoldWithoutAllocationsIsReleasedOnceOnRestart() {
+        db.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires)
+                VALUES ('old',1,100,3,1000,unixepoch(),1,'receipt',unixepoch()+1000)
+                """);
+        var job = enqueue(new RecapPasses.Pass("old", 123, 1, 1000), false);
+        quota.reserve(job, 1000);
+        assertThat(balance()).isZero();
+        new RecapQuota(db,vault).release(job);
+        quota.release(job);
+        assertThat(balance()).isOne();
+    }
+
+    @Test
+    void compensationGiftAndPaymentKeepTheirOwnExpiryAndRefundExactlyOnce() {
+        db.update("INSERT INTO recap_grants VALUES('outage',1,unixepoch()+500,2,2,'compensation',0,0)");
+        db.update("INSERT INTO recap_grants VALUES('gift',1,unixepoch()+1000,3,3,'plus',0,1)");
+        db.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
+                VALUES ('a',1,100,100,1000,unixepoch(),4,'paid',unixepoch()+2000,'start')
+                """);
+        var pass = new RecapPasses.Pass("a", 123, 9, 1000);
+        var job = enqueue(pass, false);
+        int tokens = com.tcleaner.ai.OpenAiRecapService.INPUT_PER_CREDIT * 6;
+        quota.reserve(job, tokens);
+        assertThat(balance()).isEqualTo(3);
+        assertThat(db.queryForList("SELECT remaining FROM recap_grants ORDER BY expires", Integer.class))
+                .containsExactly(0,0);
+        quota.release(job);
+        quota.release(job);
+        assertThat(balance()).isEqualTo(4);
+        assertThat(db.queryForList("SELECT remaining FROM recap_grants ORDER BY expires", Integer.class))
+                .containsExactly(2,3);
+        var next = enqueue(pass, false);
+        quota.reserve(next, tokens);
+        deliver(next, tokens, 0, 10);
+        assertThat(balance()).isEqualTo(3);
+        assertThat(db.queryForObject("SELECT delta FROM recap_usage", Integer.class)).isEqualTo(-6);
     }
 }

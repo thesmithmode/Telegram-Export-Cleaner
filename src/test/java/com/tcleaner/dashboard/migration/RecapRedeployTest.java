@@ -20,6 +20,24 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class RecapRedeployTest {
     @Test
+    void lifetimePremiumMigratesOnceWithoutPromotingNewHistoryRights(@TempDir Path temp) throws Exception {
+        String url = "jdbc:sqlite:" + temp.resolve("dashboard.db");
+        var prior = previousChangelogs(temp);
+        var root = prior.resolve("db.changelog-root.yaml");
+        Files.writeString(root, Files.readString(root).split("  - include:\n      file: god-mode.sql")[0]);
+        migrate(url, prior);
+        var db = new JdbcTemplate(new DriverManagerDataSource(url));
+        db.update("INSERT INTO export_premium(owner,actor) VALUES(42,'old')");
+        db.update("INSERT INTO recap_free(owner,quota,remaining,expires) VALUES(42,10,7,123)");
+        migrate(url);
+        assertThat(db.queryForObject("SELECT count(*) FROM god_mode WHERE owner=42", Integer.class)).isOne();
+        assertThat(db.queryForObject("SELECT remaining FROM recap_free WHERE owner=42", Integer.class)).isEqualTo(7);
+        db.update("INSERT INTO export_premium(owner,actor) VALUES(43,'new')");
+        migrate(url);
+        assertThat(db.queryForObject("SELECT count(*) FROM god_mode WHERE owner=43", Integer.class)).isZero();
+    }
+
+    @Test
     void profileUpgradeOnlySeedsKnownNamesAndDoesNotResetThemOnRestart(@TempDir Path temp) throws Exception {
         String url = "jdbc:sqlite:" + temp.resolve("dashboard.db");
         var prior = previousChangelogs(temp);
@@ -252,7 +270,10 @@ class RecapRedeployTest {
                 SELECT count(*) FROM recap_jobs WHERE id='unscheduled' AND schedule_revision IS NULL AND schedule_run IS NULL AND followup=0
                 """, Integer.class)).isOne();
 
-        // Old snapshots predate scheduled jobs and temporary full-history grants.
+        assertThat(restored.queryForObject("SELECT god_mode FROM export_premium WHERE owner=43", Integer.class)).isZero();
+        // Old snapshots predate God mode, compensation and scheduled jobs.
+        snapshot.execute("ALTER TABLE export_premium DROP COLUMN god_mode");
+        snapshot.execute("ALTER TABLE export_premium DROP COLUMN history_access");
         snapshot.execute("DROP TABLE recap_compensation_awards");
         snapshot.execute("DROP TABLE recap_compensation_incidents");
         snapshot.execute("ALTER TABLE recap_grants DROP COLUMN full_history");
@@ -277,6 +298,7 @@ class RecapRedeployTest {
         assertThat(restored.queryForList("SELECT full_history FROM recap_grants ORDER BY owner", Integer.class))
                 .containsExactly(0, 0);
         assertThat(restored.queryForObject("SELECT revoked FROM recap_job_allocations", Integer.class)).isZero();
+        assertThat(restored.queryForObject("SELECT god_mode FROM export_premium WHERE owner=43", Integer.class)).isOne();
     }
 
     @Test
