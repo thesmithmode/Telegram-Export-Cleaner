@@ -75,11 +75,9 @@ class OwnerUsersControllerTest {
 
     @Test
     void readsGodModeFromViewWhenAvailable() throws Exception {
-        db.execute("ALTER TABLE export_premium ADD COLUMN history_access INTEGER NOT NULL DEFAULT 1");
-        db.execute("CREATE VIEW god_mode AS SELECT 99999 AS owner");
+        db.update("INSERT INTO export_premium(owner,actor,god_mode,history_access) VALUES(99999,'test',1,0)");
         mvc.perform(get("/dashboard/api/stars/users/99999").with(user(DashboardTestUsers.admin())))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.user.status").value("god"));
-        db.execute("DROP VIEW god_mode");
     }
 
 }

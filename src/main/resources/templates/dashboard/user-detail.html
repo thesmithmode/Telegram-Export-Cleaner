@@ -13,7 +13,7 @@
     <h1 th:text="#{userDetail.heading}">Пользователь</h1>
     <p id="user-identity" th:text="${botUserId}"></p>
     <a sec:authorize="hasRole('ADMIN')" class="btn"
-       th:href="@{/dashboard/stars(owner=${botUserId})}" th:text="#{stars.rights}">Access and tokens</a>
+       href="#owner-detail" th:text="#{stars.rights}">Access and tokens</a>
 
     <section sec:authorize="hasRole('ADMIN')" id="owner-detail" aria-label="Права и покупки">
         <h2>Права и покупки</h2>
