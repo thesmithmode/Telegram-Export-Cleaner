@@ -6355,4 +6355,94 @@ class BotAiFlowTest {
         assertThat(jdbc.queryForObject("SELECT remaining FROM recap_orders WHERE id='new'", Integer.class)).isEqualTo(8);
         assertThat(jdbc.queryForObject("SELECT remaining FROM recap_orders WHERE id='old'", Integer.class)).isOne();
     }
+
+    private ScheduledResultStore startSilent(String export) {
+        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/scheduled-result.sql"),
+                new ClassPathResource("db/changelog/scheduled-result-retry.sql"),
+                new ClassPathResource("db/changelog/scheduled-result-offered.sql")).execute(jdbc.getDataSource());
+        var results = new ScheduledResultStore(jdbc);
+        results.create(OWNER, "silent", 7, "r", 0, export);
+        var schedules = mock(ScheduledRecaps.class);
+        var settings = new ScheduledRecaps.Settings("r", null, false, java.time.Instant.EPOCH);
+        when(schedules.current(eq(OWNER), any())).thenReturn(true);
+        when(schedules.instruction(eq(OWNER), eq(7L), eq(settings), anyString())).thenReturn("Summary");
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "schedules", schedules);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "scheduledResults", results);
+        flow.start(OWNER, 7, "silent", export, bytes(EXPORT).length, settings);
+        return results;
+    }
+
+    @Test
+    void scheduledServiceDeliveryHoldsUntilAckAndBlocksManualSend() throws Exception {
+        var quota = serviceAccess();
+        String export = register(EXPORT);
+        var results = startSilent(export);
+        assertThat(flow.active(OWNER, export)).isTrue();
+        assertThat(flow.active(OWNER, "other")).isFalse();
+        assertThatThrownBy(() -> flow.start(OWNER, 7, "silent", export, 1, null))
+                .isInstanceOf(AiVault.Unavailable.class);
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        var result = results.find(OWNER, "silent").orElseThrow();
+        assertThat(result.status()).isEqualTo("ready");
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(9);
+        assertThat(vault.unsentAnswer(OWNER, result.deliveryId())).contains("Synthetic answer");
+        verify(messenger, never()).sendSensitive(anyLong(), anyString(), any());
+        callback(OWNER, "ai:export:" + export);
+        assertThat(vault.pendingDelivery(OWNER, export)).contains(result.deliveryId());
+        assertThat(results.offered(OWNER, "silent", result.deliveryId())).isTrue();
+        assertThat(quota.discardScheduledDelivery(OWNER, export, result.deliveryId())).isFalse();
+        assertThat(quota.delivered(OWNER, export, result.deliveryId())).isTrue();
+        assertThat(results.delivered(OWNER, "silent", result.deliveryId())).isTrue();
+        assertThat(flow.active(OWNER, export)).isFalse();
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(9);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = AiProviders.Error.class, names = {"OVERLOAD", "TIMEOUT", "CONTEXT"})
+    void scheduledProviderFailureRestoresBalanceAndOnlyTransientErrorsOfferRetry(AiProviders.Error error) throws Exception {
+        var quota = serviceAccess();
+        String export = register(EXPORT);
+        var results = startSilent(export);
+        var luna = (com.tcleaner.ai.OpenAiRecapService)
+                org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
+        org.mockito.Mockito.doAnswer(call -> {
+            call.getArgument(2, java.util.function.IntConsumer.class).accept(40000);
+            assertThat(flow.active(OWNER, export)).isTrue();
+            assertThat(flow.active(OWNER, "other")).isFalse();
+            throw new AiProviders.Failure(error);
+        }).when(luna).generateService(anyString(), anyString(), any());
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        var result = results.find(OWNER, "silent").orElseThrow();
+        assertThat(result.status()).isEqualTo("failed");
+        if (error == AiProviders.Error.CONTEXT) {
+            assertThat(result.errorCode()).isEqualTo("too_large");
+            assertThat(result.retryId()).isNull();
+        } else {
+            assertThat(vault.recovery(OWNER, result.retryId()).orElseThrow().exportId()).isEqualTo(export);
+        }
+        assertThat(results.retryByExport(OWNER, export, "late")).isFalse();
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(10);
+        assertThat(flow.active(OWNER, export)).isFalse();
+        verify(messenger, never()).sendSensitive(anyLong(), anyString(), any());
+        verify(messenger, never()).sendAiStatusGetId(anyLong(), anyString(), any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void scheduledRecoveryOfInterruptedOrExpiredQueueIsSilent(boolean interrupted) {
+        var quota = serviceAccess();
+        String export = register(EXPORT);
+        var results = startSilent(export);
+        var entry = quota.pending().getFirst();
+        if (interrupted) quota.reserve(entry, 500);
+        else vault.forgetRecap(OWNER, entry.id());
+        flow.pumpRecaps();
+        assertThat(results.find(OWNER, "silent").orElseThrow().errorCode())
+                .isEqualTo(interrupted ? "analysis_timeout" : "expired");
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(10);
+        assertThat(flow.active(OWNER, export)).isFalse();
+        verify(messenger, never()).sendSensitive(anyLong(), anyString(), any());
+    }
 }

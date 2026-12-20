@@ -159,3 +159,41 @@ async def test_another_question_button(tmp_path, count, text_size):
     previous_calls = len(calls)
     assert await deliver(client, journal, 'run', 1, paths, 'a' * text_size, **kwargs) == 'confirmed'
     assert len(calls) == previous_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('bad', [
+    TimeoutError(), SimpleNamespace(status_code=503), response({'message_id': False}),
+    SimpleNamespace(status_code=200, json=lambda: json.loads('not json')),
+])
+async def test_uncertain_text_after_document_keeps_document_receipt_and_blocks_replay(tmp_path, bad):
+    path = tmp_path / 'x'
+    path.write_text('x')
+    post = AsyncMock(side_effect=[response({'message_id': 9}), bad])
+    client = SimpleNamespace(_post=post, bot_token='test', _tg_timeout=1)
+    journal = Journal()
+    for _ in range(2):
+        assert await deliver(client, journal, 'run', 1, [(path, 'x')], 'a' * 1025) == 'unknown'
+    assert journal.ids == {'run:files:0': [9]}
+    assert journal.states['run:text:0'] == 'unknown'
+    assert post.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_rejects_empty_or_invalid_parts_without_resending(tmp_path):
+    post = AsyncMock(return_value=response(None))
+    client = SimpleNamespace(_post=post, bot_token='test', _tg_timeout=1)
+    path = tmp_path / 'doc'
+    path.write_text('hello')
+    journal = Journal()
+    with pytest.raises(ValueError, match='at least one'):
+        await deliver(client, journal, 'run', 1, [])
+    for part in ('files', 'text'):
+        journal.states[f'run:{part}:0'] = 'corrupt'
+        with pytest.raises(ValueError, match='invalid journal'):
+            await deliver(client, journal, 'run', 1, [(path, 'doc')], 'a' * 1025)
+        journal.states[f'run:{part}:0'] = 'confirmed'
+    post.assert_not_awaited()
+    assert await deliver(client, journal, 'second', 1, [(path, 'doc')]) == 'unknown'
+    assert await deliver(client, journal, 'second', 1, [(path, 'doc')]) == 'unknown'
+    post.assert_awaited_once()
