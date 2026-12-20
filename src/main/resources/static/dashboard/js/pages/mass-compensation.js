@@ -54,16 +54,21 @@
             const total = expected.awards.reduce((sum, item) => sum + item.amount, 0);
             render(`Получателей: ${expected.awards.length}. Токенов: ${total}.`,
                 [...expected.warnings, ...expected.awards]);
-            reviewed = { request, expected };
+            reviewed = { request, expected, total };
             issue.disabled = expected.awards.length === 0;
         } catch (error) { render(error.message, []); }
     });
     issue.addEventListener("click", async () => {
-        if (!reviewed || !window.confirm("Начислить компенсацию указанным получателям?")) return;
-        const data = reviewed;
+        if (!reviewed || issue.disabled) return;
+        const preview = reviewed;
+        const { request, expected, total } = preview;
+        const date = value => new Date(value * 1000).toLocaleString();
+        const details = `${request.incident}\n${date(request.start)} — ${date(request.end)}\n`
+            + `Получателей: ${expected.awards.length} · Токенов: ${total}\nСрок действия: 30 дней.`;
+        if (!await window.confirmStarsAction("Начислить компенсацию", details) || reviewed !== preview) return;
         reset();
         try {
-            await post("issue", data);
+            await post("issue", { request, expected });
             render("Начисление выполнено. Повтор с тем же названием сбоя не создаст дублей.", []);
             history();
         } catch (error) { render(error.message + ". Обновите предпросмотр.", []); }
