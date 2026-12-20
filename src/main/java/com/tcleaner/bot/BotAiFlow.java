@@ -2022,7 +2022,7 @@ public class BotAiFlow {
     private boolean matchesActiveProfile(long owner, Flow flow) {
         if (flow.access != null) {
             if (RecapPasses.FREE.equals(flow.access.id()) && included(owner, flow)) return true;
-            return (RecapPasses.FREE.equals(flow.access.id()) ? access(owner) : passes.active(owner))
+            return (!managed() || RecapPasses.FREE.equals(flow.access.id()) ? access(owner) : passes.active(owner))
                     .filter(p -> p.remaining() > 0 && (p.id().equals(flow.access.id())
                             || (!flow.access.buckets().isEmpty() && !p.buckets().isEmpty()))).isPresent();
         }
