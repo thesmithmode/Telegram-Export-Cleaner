@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org">
+<body>
+<section th:fragment="mass-compensation" id="mass-compensation" class="stars-card">
+    <h2>Массовая компенсация</h2>
+    <p>Укажите уникальное название сбоя и точное время его начала и окончания в вашем часовом поясе.</p>
+    <form id="mass-compensation-form">
+        <label for="mass-compensation-incident">Название сбоя</label>
+        <input id="mass-compensation-incident" maxlength="100" required>
+        <label for="mass-compensation-start">Начало</label>
+        <input id="mass-compensation-start" type="datetime-local" step="1" required>
+        <label for="mass-compensation-end">Окончание</label>
+        <input id="mass-compensation-end" type="datetime-local" step="1" required>
+        <button class="btn" type="submit">Предпросмотр</button>
+    </form>
+    <p id="mass-compensation-status" role="status" aria-live="polite"></p>
+    <ul id="mass-compensation-results"></ul>
+    <button id="mass-compensation-issue" class="btn btn--primary" type="button" disabled>Начислить</button>
+    <h3>Журнал начислений</h3>
+    <ul id="mass-compensation-history"></ul>
+    <script th:src="@{/dashboard/js/pages/mass-compensation.js}" defer></script>
+</section>
+</body>
+</html>
