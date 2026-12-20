@@ -6509,4 +6509,33 @@ class BotAiFlowTest {
         assertThat(quota.queued(OWNER)).isEqualTo(change.equals("renewal"));
         assertThat(jdbc.queryForObject("SELECT remaining FROM recap_orders WHERE id='sub'", Integer.class)).isEqualTo(99);
     }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"silent", "legacy", "manual"})
+    void unreadableQueuedInstructionReleasesJobWithoutChargingOrDuplicatingAlerts(String mode) {
+        var quota = serviceAccess();
+        String export = register(EXPORT);
+        ScheduledResultStore results = null;
+        if ("manual".equals(mode)) {
+            quota.enqueue(OWNER, quota.free(OWNER), export, "Summarize",
+                    new AiProviders.Model("managed", RecapQuota.MAX_BYTES, null, null), false, false, 1, 0);
+        } else {
+            results = startSilent(export);
+            if ("legacy".equals(mode)) {
+                org.springframework.test.util.ReflectionTestUtils.setField(flow, "scheduledResults", null);
+            }
+        }
+        var entry = quota.pending().getFirst();
+        jdbc.update("UPDATE ai_recap_recovery SET instruction=zeroblob(length(instruction)) WHERE id=?", entry.id());
+        flow.pumpRecaps();
+        flow.pumpRecaps();
+        assertThat(quota.pending()).isEmpty();
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(10);
+        if ("silent".equals(mode)) {
+            assertThat(results.find(OWNER, "silent").orElseThrow().errorCode()).isEqualTo("expired");
+            verify(messenger, never()).sendSensitive(anyLong(), anyString(), any());
+        } else {
+            verify(messenger).sendSensitive(eq(OWNER), anyString(), org.mockito.ArgumentMatchers.isNull());
+        }
+    }
 }
