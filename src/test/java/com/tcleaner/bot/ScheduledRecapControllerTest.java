@@ -161,4 +161,29 @@ class ScheduledRecapControllerTest {
         assertThat(controller.ack("missing", new ScheduledRecapController.Ack(1, "delivery")).getStatusCode().value()).isEqualTo(404);
     }
 
+    @Test void cancelledPreparationOnlyReleasesExistingPendingDelivery() {
+        when(store.find(1, "task")).thenReturn(Optional.of(row("preparing", null, null, null)));
+        assertThat(controller.get("task", 1).getBody()).containsEntry("status", "cancelled");
+        verifyNoInteractions(quota);
+        when(vault.pendingDelivery(1, "export")).thenReturn(Optional.of("pending"));
+        assertThat(controller.get("task", 1).getBody()).containsEntry("status", "cancelled");
+        verify(quota).discardScheduledDelivery(1, "export", "pending");
+        when(store.find(1, "task")).thenReturn(Optional.of(row("failed", null, "error_timeout", null)));
+        assertThat(controller.get("task", 1).getBody()).containsEntry("status", "cancelled");
+        verifyNoMoreInteractions(quota);
+    }
+
+    @Test void lostOfferRaceDoesNotExposeAnswerOrAllowRetryWithoutRecovery() {
+        when(schedules.current(eq(1L), any())).thenReturn(true);
+        when(store.find(1, "task")).thenReturn(Optional.of(row("ready", "d", null, null)));
+        when(vault.unsentAnswer(1, "d")).thenReturn(Optional.of("answer"));
+        when(store.offered(1, "task", "d")).thenReturn(false);
+        var response = controller.get("task", 1);
+        assertThat(response.getStatusCode().value()).isEqualTo(409);
+        assertThat(response.getBody()).isNull();
+        when(store.find(1, "task")).thenReturn(Optional.of(row("failed", null, "error_timeout", null)));
+        when(i18n.msg(BotLanguage.EN, "bot.ai.scheduled_error_timeout")).thenReturn("timeout");
+        assertThat(controller.get("task", 1).getBody()).doesNotContainKey("retryData");
+        assertThat(ScheduledRecapErrors.retryable(null)).isFalse();
+    }
 }

@@ -375,4 +375,25 @@ class RecapQuotaTest {
         assertThat(balance()).isEqualTo(3);
         assertThat(db.queryForObject("SELECT delta FROM recap_usage", Integer.class)).isEqualTo(-6);
     }
+
+    @Test
+    void grantedGodModeProtectsFreeAndPaidJobsQueuedBeforeTheGrant() {
+        var free = enqueue(quota.free(1), false);
+        db.update("INSERT INTO export_premium(owner,actor,god_mode) VALUES(1,'fixture',1)");
+        assertThatThrownBy(() -> quota.reserve(free, 100)).isInstanceOf(RecapPasses.Exhausted.class);
+        quota.release(free);
+        assertThat(quota.free(1).remaining()).isEqualTo(10);
+        db.update("UPDATE export_premium SET god_mode=0 WHERE owner=1");
+        db.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
+                VALUES ('sub',1,100,100,1048575,unixepoch(),100,'receipt',unixepoch()+3600,'start')
+                """);
+        var paid = enqueue(new RecapPasses.Pass("sub", 2000000000, 100, RecapQuota.MAX_BYTES), false);
+        db.update("UPDATE export_premium SET god_mode=1 WHERE owner=1");
+        assertThatThrownBy(() -> quota.reserve(paid, 40000)).isInstanceOf(RecapPasses.Exhausted.class);
+        quota.release(paid);
+        assertThat(db.queryForObject("SELECT remaining FROM recap_orders WHERE id='sub'", Integer.class)).isEqualTo(100);
+        assertThat(db.queryForObject("SELECT count(*) FROM recap_job_allocations", Integer.class)).isZero();
+        assertThat(quota.queued(1)).isFalse();
+    }
 }

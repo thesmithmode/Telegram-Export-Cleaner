@@ -6445,4 +6445,68 @@ class BotAiFlowTest {
         assertThat(flow.active(OWNER, export)).isFalse();
         verify(messenger, never()).sendSensitive(anyLong(), anyString(), any());
     }
+
+    @Test
+    void subscriberCanUseBothIncludedFollowupsAfterLastFreeSummary() throws Exception {
+        var quota = serviceAccess();
+        jdbc.update("INSERT INTO recap_free VALUES(?,unixepoch()+500,10,1)", OWNER);
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        when(passes.active(OWNER)).thenReturn(Optional.of(
+                new RecapPasses.Pass("sub", 2000000000, 100, RecapQuota.MAX_BYTES,
+                        List.of(new RecapPasses.Bucket(2000000000, 100)))));
+        String export = register(EXPORT);
+        callback(OWNER, "ai:export:" + export);
+        callback(OWNER, lastButton("ai:summary:"));
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        assertThat(quota.free(OWNER).remaining()).isZero();
+        for (int i = 1; i <= 2; i++) {
+            callback(OWNER, lastButton("ai:another:"));
+            assertThat(flow.message(message(OWNER, "Question " + i))).isTrue();
+            awaitAnalysisWorkers();
+            assertThat(quota.pending().getFirst().bonus()).isTrue();
+            flow.pumpRecaps();
+            awaitAnalysisWorkers();
+        }
+        assertThat(quota.bonus(OWNER, export)).isFalse();
+        callback(OWNER, lastButton("ai:another:"));
+        assertThat(flow.message(message(OWNER, "Third question"))).isTrue();
+        awaitAnalysisWorkers();
+        assertThat(quota.pending()).isEmpty();
+        assertThat(lastButton("ai:charge:")).isNotBlank();
+        assertThat(jdbc.queryForObject("SELECT SUM(delta) FROM recap_usage", Integer.class)).isEqualTo(-1);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"renewal", "legacy", "exhausted", "expired"})
+    void paidFollowupRechecksCurrentEntitlementAfterCounting(String change) throws Exception {
+        var quota = serviceAccess();
+        jdbc.update("INSERT INTO recap_free VALUES(?,unixepoch()+500,10,0)", OWNER);
+        jdbc.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
+                VALUES ('sub',?,100,100,1048575,unixepoch(),100,'receipt',unixepoch()+3600,'start')
+                """, OWNER);
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        var buckets = List.of(new RecapPasses.Bucket(2000000000, 100));
+        when(passes.active(OWNER)).thenReturn(Optional.of(
+                new RecapPasses.Pass("sub", 2000000000, 100, RecapQuota.MAX_BYTES, buckets)));
+        String export = register(EXPORT);
+        callback(OWNER, "ai:export:" + export);
+        callback(OWNER, lastButton("ai:summary:"));
+        callback(OWNER, lastButton("ai:charge:"));
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        callback(OWNER, lastButton("ai:another:"));
+        var luna = (com.tcleaner.ai.OpenAiRecapService) org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
+        when(luna.count(anyString(), anyString())).thenAnswer(call -> {
+            var next = new RecapPasses.Pass("new", 2000000000, change.equals("exhausted") ? 0 : 100,
+                    RecapQuota.MAX_BYTES, change.equals("legacy") ? List.of() : buckets);
+            when(passes.active(OWNER)).thenReturn(change.equals("expired") ? Optional.empty() : Optional.of(next));
+            return 100;
+        });
+        assertThat(flow.message(message(OWNER, "Follow up"))).isTrue();
+        awaitAnalysisWorkers();
+        assertThat(quota.queued(OWNER)).isEqualTo(change.equals("renewal"));
+        assertThat(jdbc.queryForObject("SELECT remaining FROM recap_orders WHERE id='sub'", Integer.class)).isEqualTo(99);
+    }
 }

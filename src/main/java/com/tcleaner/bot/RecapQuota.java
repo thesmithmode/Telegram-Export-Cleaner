@@ -175,9 +175,12 @@ class RecapQuota {
         if (cost > job.ceiling) throw new RecapPasses.Exhausted();
         tx.executeWithoutResult(status -> {
             require(db.update("UPDATE recap_jobs SET cost=?,stage='running' WHERE id=? AND stage='queued'", cost, job.id));
-            if (RecapPasses.GOD.equals(job.order)) {
-                if (!Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM god_mode WHERE owner=?)", Boolean.class, job.owner))) throw new RecapPasses.Exhausted();
-            } else if (FREE.equals(job.order)) {
+            // The grant may have changed since enqueue. Never debit a newly unlimited account.
+            boolean unlimited = Boolean.TRUE.equals(db.queryForObject(
+                    "SELECT EXISTS(SELECT 1 FROM god_mode WHERE owner=?)", Boolean.class, job.owner));
+            if (unlimited != RecapPasses.GOD.equals(job.order)) throw new RecapPasses.Exhausted();
+            if (unlimited) return;
+            if (FREE.equals(job.order)) {
                 if (!freeEnabled()) throw new RecapPasses.Exhausted();
                 if (job.bonus) {
                     require(db.update("""
