@@ -63,6 +63,17 @@ class OwnerUsersControllerTest {
     }
 
     @Test
+    void compensationIsNotGiftOrGiftStatus() throws Exception {
+        db.update("INSERT INTO recap_grants(id,owner,expires,quota,remaining,plan_id) "
+                + "VALUES('comp-test',8884,unixepoch()+100,10,9,'compensation')");
+        mvc.perform(get("/dashboard/api/stars/users/8884").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.user.status").value("free"))
+                .andExpect(jsonPath("$.counts.gifts").value(0))
+                .andExpect(jsonPath("$.gifts.length()").value(0))
+                .andExpect(jsonPath("$.compensations[0].remaining").value(9));
+    }
+
+    @Test
     void readsGodModeFromViewWhenAvailable() throws Exception {
         db.execute("ALTER TABLE export_premium ADD COLUMN history_access INTEGER NOT NULL DEFAULT 1");
         db.execute("CREATE VIEW god_mode AS SELECT 99999 AS owner");

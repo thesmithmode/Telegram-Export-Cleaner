@@ -245,7 +245,7 @@ public class StarsAdminController {
                 FROM recap_orders WHERE charge IS NOT NULL AND refunded=0 AND expires>unixepoch()
                   AND (?=0 OR owner=?)
                 UNION ALL
-                SELECT owner,CASE WHEN EXISTS(SELECT 1 FROM recap_compensation_awards a WHERE a.grant_id=recap_grants.id) THEN 'compensation' ELSE 'gift' END,plan_id,expires,remaining,quota,
+                SELECT owner,CASE WHEN plan_id='compensation' OR EXISTS(SELECT 1 FROM recap_compensation_awards a WHERE a.grant_id=recap_grants.id) THEN 'compensation' ELSE 'gift' END,plan_id,expires,remaining,quota,
                        CASE WHEN expires>unixepoch() THEN 'ACTIVE' ELSE 'EXPIRED' END,id
                 FROM recap_grants WHERE revoked=0 AND expires>unixepoch() AND (?=0 OR owner=?)
                 UNION ALL
@@ -382,7 +382,7 @@ public class StarsAdminController {
                   AND charge IS NOT NULL AND refunded=0 AND expires>unixepoch() LIMIT 1
                 """, (rs, row) -> rs.getInt(1), user, planId, request.expires()).stream().findFirst().orElse(null);
         } else {
-            quota = db.query("SELECT quota FROM recap_grants WHERE id=? AND owner=? AND revoked=0 AND NOT EXISTS (SELECT 1 FROM recap_compensation_awards a WHERE a.grant_id=recap_grants.id)",
+            quota = db.query("SELECT quota FROM recap_grants WHERE id=? AND owner=? AND revoked=0 AND plan_id<>'compensation' AND NOT EXISTS (SELECT 1 FROM recap_compensation_awards a WHERE a.grant_id=recap_grants.id)",
                     (rs, row) -> rs.getInt(1), request.grantId(), user).stream().findFirst().orElse(null);
         }
         if (quota == null) return ResponseEntity.status(HttpStatus.CONFLICT).build();
@@ -421,7 +421,7 @@ public class StarsAdminController {
                     """, next, next, user, planId, request.expires(), old);
             case "gift" -> db.update("""
                     UPDATE recap_grants SET remaining=?,quota=MAX(quota,?) WHERE id=? AND owner=? AND remaining=?
-                      AND revoked=0 AND expires>unixepoch()
+                      AND revoked=0 AND expires>unixepoch() AND plan_id<>'compensation'
                       AND NOT EXISTS (SELECT 1 FROM recap_compensation_awards a WHERE a.grant_id=recap_grants.id)
                     """, next, next, request.grantId(), user, old);
             default -> 0;

@@ -85,6 +85,8 @@
                 `${date(p.created)} · ${{ purchase: "покупка", renewal: "автопродление", unknown: "тип неизвестен" }[p.kind]} · ${p.plan || "—"} · ${p.price} ⭐ · ${p.refunded ? "возврат" : "оплачено"}${god ? "" : ` · ${p.remaining} / ${p.quota} · до ${date(p.expires)}`}`)));
             children.push(list("Подарки", detail.gifts.map(g =>
                 `${g.plan} · до ${date(g.expires)} · ${g.revoked ? "отозван" : "выдан"}${god ? "" : ` · ${g.remaining} / ${g.quota}`}`)));
+            if (!god) children.push(list("Компенсации", detail.compensations.map(g =>
+                `${g.remaining} / ${g.quota} · до ${date(g.expires)} · ${g.revoked ? "отозвана" : "начислена"}`)));
             if (!god) children.push(list("Последние операции", usage.content.map(u =>
                 `${date(u.created)} · ${u.kind} · ${u.planId} · ${u.delta}`)));
             if (usage.totalElements > usage.content.length) children.push(el("p", { text: `Показаны последние ${usage.content.length} операций из ${usage.totalElements}.` }));

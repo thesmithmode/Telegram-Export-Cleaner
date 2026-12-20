@@ -12,7 +12,7 @@
     });
     const actionDialog = get("dialog");
     const giftDialog = get("gift-dialog");
-    const tabs = ["rights", "payments", "history", "plans"];
+    const tabs = ["rights", "payments", "history", "plans", "compensations"];
     const pages = { rights: 0, usage: 0, orders: 0, payments: 0 };
     const pageData = {};
     let activeTab = "rights";
@@ -490,7 +490,7 @@
     }
 
     function loadTab(name) {
-        return { rights: loadRights, history: loadUsage, plans: loadPlans, payments: loadPayments }[name]();
+        return { rights: loadRights, history: loadUsage, plans: loadPlans, payments: loadPayments, compensations: () => Promise.resolve() }[name]();
     }
 
     function activateTab(name) {
