@@ -441,4 +441,38 @@ class RecapPassesTest {
                 .isInstanceOf(RecapPasses.Exhausted.class);
         assertThat(passes.active(42)).isEmpty();
     }
+
+    @Test
+    void serviceOnlyDoesNotExposeLegacyBillingOrUseTheLegacyProvider() {
+        var service = new RecapPasses(db, vault, providers, new ObjectMapper(), "", "fixture", true, 999L);
+        assertThat(service.providerNames()).isEmpty();
+        assertThatThrownBy(() -> service.generate(42, "old", "Q", "T", () -> {}))
+                .isInstanceOf(RecapPasses.Exhausted.class);
+        assertThatThrownBy(() -> service.generateGod(42, "Q", "T", () -> {}))
+                .isInstanceOf(RecapPasses.Exhausted.class);
+        assertThat(passes.recurringSalesOpen()).isFalse();
+        String id = passes.order(42);
+        var off = configure("");
+        assertThat(off.salesOpen()).isFalse();
+        assertThat(off.approve(42, id, "claim", "XTR", 25)).isFalse();
+        var locked = new RecapPasses(db, new AiVault(db, "", ""), providers, new ObjectMapper(),
+                CONFIG, "", true, 999L);
+        assertThat(locked.approve(42, id, "claim", "XTR", 25)).isFalse();
+        assertThat(locked.salesOpen()).isFalse();
+        assertThat(passes.approve(42, id, "approved", "XTR", 25)).isTrue();
+    }
+
+    @Test
+    void legacyAndRecurringOrdersKeepSeparateBalancesDuringTransition() {
+        String legacy = settled();
+        db.update("UPDATE recap_orders SET expires=unixepoch()+5000 WHERE id=?", legacy);
+        db.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
+                VALUES ('new',42,100,100,1048575,unixepoch(),9,'receipt',unixepoch()+1000,'start')
+                """);
+        var service = new RecapPasses(db, vault, providers, new ObjectMapper(), CONFIG, "fixture", true, 999L);
+        assertThat(service.active(42).orElseThrow().remaining()).isEqualTo(9);
+        assertThat(service.activeLegacy(42).orElseThrow().remaining()).isOne();
+        assertThat(service.activeLegacy(42).orElseThrow().id()).isEqualTo(legacy);
+    }
 }
