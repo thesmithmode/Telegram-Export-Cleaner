@@ -1106,6 +1106,9 @@ public class BotAiFlow {
         }
         if (!managed() || vault.hasPersonalDefault(owner)) throw new AiVault.Unavailable();
         var pass = access(owner).orElseThrow(AiVault.Unavailable::new);
+        if (RecapPasses.FREE.equals(pass.id()) && size > pass.maxBytes()) {
+            pass = passes.active(owner).filter(p -> p.remaining() > 0 && size <= p.maxBytes()).orElse(pass);
+        }
         if (pass.remaining() <= 0 || size > pass.maxBytes()) throw new AiVault.Unavailable();
         int ceiling = RecapPasses.FREE.equals(pass.id()) || quota.legacy(pass) ? 1 : Math.min(12, pass.remaining());
         quota.enqueue(owner, pass, id, flow.instruction,
@@ -1221,7 +1224,10 @@ public class BotAiFlow {
     private java.util.Optional<RecapPasses.Pass> access(long owner) {
         if (passes == null) return java.util.Optional.empty();
         if (!managed()) return passes.access(owner);
-        return passes.active(owner).or(() -> java.util.Optional.of(quota.free(owner)));
+        var paid = passes.active(owner);
+        if (paid.filter(p -> RecapPasses.GOD.equals(p.id())).isPresent()) return paid;
+        var free = quota.free(owner);
+        return free.remaining() > 0 ? java.util.Optional.of(free) : paid.or(() -> java.util.Optional.of(free));
     }
 
     private boolean included(long owner, Flow flow) {
@@ -1256,6 +1262,7 @@ public class BotAiFlow {
     }
 
     private String profile(long owner, RecapPasses.Pass pass) {
+        if (RecapPasses.GOD.equals(pass.id())) return "∞";
         String balance = balance(owner, pass.remaining());
         if (pass.expires() == 0) return balance;
         if (RecapPasses.FREE.equals(pass.id())) {
@@ -1322,7 +1329,11 @@ public class BotAiFlow {
                     continue;
                 }
                 var saved = vault.recovery(owner, entry.id());
-                var pass = access(owner).filter(p -> p.id().equals(entry.order()));
+                var pass = RecapPasses.FREE.equals(entry.order())
+                        ? java.util.Optional.of(quota.free(owner))
+                        : passes.active(owner).filter(p -> p.id().equals(entry.order())
+                            || (!RecapPasses.GOD.equals(entry.order()) && !p.buckets().isEmpty()
+                                && !quota.legacy(new RecapPasses.Pass(entry.order(), 0, 0, 0))));
                 if (saved.isEmpty() || pass.isEmpty()) {
                     if (quota.cancel(owner, entry.id())) {
                         screen(owner, entry.screen(), label(owner, "expired"), List.of());
@@ -1376,8 +1387,13 @@ public class BotAiFlow {
         var active = passes.activeLegacy(owner);
         List<InlineKeyboardRow> rows = new ArrayList<>();
         String text;
-        if (managed()) {
-            text = profile(owner, access(owner).orElseThrow());
+        if (managed() || passes.god(owner)) {
+            var selected = access(owner).orElseThrow();
+            text = profile(owner, selected);
+            if (managed() && RecapPasses.FREE.equals(selected.id())) {
+                var paid = passes.active(owner);
+                if (paid.isPresent()) text += "\n\n" + profile(owner, paid.get());
+            }
         } else if (active.isPresent()) {
             var pass = active.get();
             var until = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
@@ -1432,6 +1448,10 @@ public class BotAiFlow {
     }
 
     private void useAccess(long owner, Flow flow, RecapPasses.Pass pass, int size) {
+        if (managed() && RecapPasses.FREE.equals(pass.id()) && size > pass.maxBytes()) {
+            var paid = passes.active(owner).filter(p -> p.remaining() > 0 && size <= p.maxBytes());
+            if (paid.isPresent()) pass = paid.get();
+        }
         flow.access = pass;
         flow.provider = "managed";
         flow.credential = new AiVault.Credential(flow.provider, pass.id(), true);
@@ -1847,7 +1867,7 @@ public class BotAiFlow {
         if (flow.access != null) {
             var pass = flow.access;
             if (managed()) return label(owner, flow.instruction == null ? "brief_help" : "recap_followup");
-            String disclosure = pass.expires() == 0
+            String disclosure = RecapPasses.GOD.equals(pass.id()) ? "∞" : pass.expires() == 0
                     ? label(owner, "pass_free", pass.remaining(), pass.maxBytes()/1024, passes.disclosure(pass.id()))
                     : label(owner, "pass_route", pass.remaining(), passes.providerNames());
             return flow.instruction == null ? label(owner, "brief_help") + "\n" + disclosure : disclosure;
@@ -1963,7 +1983,8 @@ public class BotAiFlow {
             // Re-disclose current routing and limits. Never silently switch to a private key.
             if (flow.newQuestion) flow.instruction = null;
             replace(owner, flow);
-            var current = access(owner);
+            var current = flow.newQuestion && managed() && quota.freeEnabled() && quota.bonus(owner, flow.exportId)
+                    && !passes.god(owner) ? java.util.Optional.of(quota.free(owner)) : access(owner);
             if (current.isEmpty()) {
                 pickRecapProfile(owner, flow);
             } else {
@@ -1997,8 +2018,12 @@ public class BotAiFlow {
     }
 
     private boolean matchesActiveProfile(long owner, Flow flow) {
-        if (flow.access != null) return access(owner)
-                .filter(p -> p.id().equals(flow.access.id()) && (p.remaining() > 0 || included(owner, flow))).isPresent();
+        if (flow.access != null) {
+            if (RecapPasses.FREE.equals(flow.access.id()) && included(owner, flow)) return true;
+            return (RecapPasses.FREE.equals(flow.access.id()) ? access(owner) : passes.active(owner))
+                    .filter(p -> p.remaining() > 0 && (p.id().equals(flow.access.id())
+                            || (!flow.access.buckets().isEmpty() && !p.buckets().isEmpty()))).isPresent();
+        }
         return availableProfiles(owner).stream().anyMatch(p -> p.credential().equals(flow.credential));
     }
 
@@ -2014,7 +2039,7 @@ public class BotAiFlow {
             flow.bonus = included(owner, flow) && flow.question;
             boolean free = RecapPasses.FREE.equals(flow.access.id());
             flow.ceiling = free || quota.legacy(flow.access) ? 1 : Math.min(12, flow.access.remaining());
-            if (!flow.bonus && (!free || flow.question)) {
+            if (!RecapPasses.GOD.equals(flow.access.id()) && !flow.bonus && (!free || flow.question)) {
                 if (flow.replyPromptId > 0) {
                     messenger.deleteSensitiveMessage(owner, flow.replyPromptId);
                     flow.replyPromptId = 0;
@@ -2281,6 +2306,8 @@ public class BotAiFlow {
                     }
                     deliver(owner, job, flow, presented);
                     return;
+                } else if (RecapPasses.GOD.equals(flow.access.id())) {
+                    answer = passes.generateGod(owner, flow.instruction, export, () -> checkActive(job));
                 } else if (flow.access.expires() == 0) {
                     answer = passes.generateFree(owner, flow.instruction, export, () -> checkActive(job));
                 } else {
@@ -2590,7 +2617,7 @@ public class BotAiFlow {
             retireStatusCard(owner, published.obsoleteStatusId());
             if (receipt != null) vault.clearReceipt(receipt);
             if (last && flow.queued != null) {
-                access(owner).ifPresent(pass -> {
+                access(owner).filter(pass -> !RecapPasses.GOD.equals(pass.id())).ifPresent(pass -> {
                     var rows = new ArrayList<>(keyboard.getKeyboard());
                     if (pass.remaining() == 0 && passes.recurringSalesOpen()) {
                         offerPlans(owner, rows, subscribed(pass), ":answer");

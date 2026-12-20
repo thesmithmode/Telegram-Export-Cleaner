@@ -83,8 +83,15 @@ class RecapPasses {
     boolean recurringEnabled() { return vault != null && subscriptionConfigured && vault.enabled(); }
     String routes() { return router == null ? "" : router.routeSignature(); }
 
+    static final String GOD = "god";
+
+    boolean god(long owner) {
+        return Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM god_mode WHERE owner=?)", Boolean.class, owner));
+    }
+
     Optional<Pass> active(long user) {
         if (!enabled() && !recurringEnabled()) return Optional.empty();
+        if (god(user)) return Optional.of(new Pass(GOD, 0, Integer.MAX_VALUE, AiVault.MAX_BYTES));
         var paid = activeOrder(user, !recurringEnabled());
         if (!recurringEnabled() || paid.filter(p -> p.buckets().isEmpty()).isPresent()) return paid;
         var gifts = db.query("""
@@ -543,6 +550,7 @@ class RecapPasses {
     String disclosure(String id) { return FREE.equals(id) ? router.providerNames(true) : providerNames(); }
 
     Optional<Pass> access(long user) {
+        if (enabled() && router != null && god(user)) return Optional.of(new Pass(GOD, 0, Integer.MAX_VALUE, AiVault.MAX_BYTES));
         var paid = activeLegacy(user);
         if (paid.isPresent() || !enabled() || router == null || !router.hasFree()) return paid;
         if (activeOrder(user, false).isPresent()) return Optional.empty();
@@ -550,6 +558,13 @@ class RecapPasses {
                 SELECT COALESCE((SELECT used FROM recap_free_day WHERE owner=? AND day=unixepoch()/86400),0)
                 """, Integer.class, user);
         return Optional.of(new Pass(FREE, 0, 3 - used, Math.min(64, kb) * 1024));
+    }
+
+    String generateGod(long user, String instruction, String export, Runnable check) {
+        check.run();
+        RecapRouter.checkSize(instruction, export);
+        if (!enabled() || router == null || !god(user)) throw new Exhausted();
+        return router.generate(instruction, export, check);
     }
 
     String generateFree(long user, String instruction, String export, Runnable check) {
