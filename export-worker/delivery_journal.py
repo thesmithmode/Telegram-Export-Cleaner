@@ -18,6 +18,32 @@ class DeliveryJournal:
                 )
             """)
 
+    def store_scheduled_ack(self, task_id: str, owner: int, delivery_id: str) -> None:
+        ScheduledDeliveryJournal._validate_key(task_id)
+        if type(owner) is not int or owner <= 0 or not isinstance(delivery_id, str) or not delivery_id:
+            raise ValueError("invalid scheduled acknowledgement")
+        with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
+            db.execute("""CREATE TABLE IF NOT EXISTS scheduled_delivery_acks (
+                task_id TEXT PRIMARY KEY, owner INTEGER NOT NULL, delivery_id TEXT NOT NULL
+            )""")
+            db.execute("INSERT OR IGNORE INTO scheduled_delivery_acks VALUES (?, ?, ?)",
+                       (task_id, owner, delivery_id))
+            row = db.execute("SELECT owner, delivery_id FROM scheduled_delivery_acks WHERE task_id=?", (task_id,)).fetchone()
+            if row != (owner, delivery_id):
+                raise RuntimeError("scheduled acknowledgement conflicts with journal")
+
+    def pending_scheduled_acks(self) -> list[tuple[str, int, str]]:
+        with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
+            db.execute("""CREATE TABLE IF NOT EXISTS scheduled_delivery_acks (
+                task_id TEXT PRIMARY KEY, owner INTEGER NOT NULL, delivery_id TEXT NOT NULL
+            )""")
+            return list(db.execute("SELECT task_id, owner, delivery_id FROM scheduled_delivery_acks"))
+
+    def remove_scheduled_ack(self, task_id: str, owner: int, delivery_id: str) -> None:
+        with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
+            db.execute("DELETE FROM scheduled_delivery_acks WHERE task_id=? AND owner=? AND delivery_id=?",
+                       (task_id, owner, delivery_id))
+
     def store(self, task_id: str, payload: dict) -> None:
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("INSERT OR REPLACE INTO confirmed_deliveries VALUES (?, ?)",

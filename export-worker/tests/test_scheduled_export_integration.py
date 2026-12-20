@@ -1,0 +1,92 @@
+import json
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from delivery_journal import DeliveryJournal
+from java_client import JavaBotClient, on_document_confirmed
+import java_client
+
+
+@pytest.mark.asyncio
+async def test_ack_lost_resume_without_duplicate_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(java_client.settings, 'CACHE_DB_PATH', str(tmp_path / 'cache.db'))
+    path = tmp_path / 'export.txt'
+    path.write_text('synthetic')
+    payload = SimpleNamespace(task_id='run-1', user_id=42, subscription_id=7, preserve_links=False)
+    calls = []
+    ack_count = 0
+
+    async def transport(request):
+        nonlocal ack_count
+        route = request.url.path.rsplit('/', 1)[-1]
+        calls.append(route)
+        if route == 'prepare':
+            return httpx.Response(200, json={'status': 'pending'})
+        if route == 'run-1':
+            return httpx.Response(200, json={'status': 'ready', 'text': 'recap', 'deliveryId': 'd1'})
+        if route == 'sendDocument':
+            return httpx.Response(200, json={'ok': True, 'result': {'message_id': 123}})
+        if route == 'ack':
+            ack_count += 1
+            assert json.loads(await request.aread()) == {'owner': 42, 'deliveryId': 'd1'}
+            if ack_count == 1:
+                raise httpx.ReadTimeout('lost response')
+            return httpx.Response(200)
+        raise AssertionError(route)
+
+    client = JavaBotClient(max_retries=0)
+    await client.aclose()
+    client.scheduled_ack_journal = DeliveryJournal(tmp_path / 'acks.db')
+    confirmed = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+        client._http_client = http
+        with on_document_confirmed(confirmed.append):
+            assert await client._scheduled_export(payload, str(path), 'export.txt', True)
+        assert confirmed == [len('synthetic')]
+        assert client.scheduled_ack_journal.pending_scheduled_acks() == [('run-1', 42, 'd1')]
+        client.scheduled_ack_journal = DeliveryJournal(tmp_path / 'acks.db')
+        await client.retry_scheduled_acks()
+        assert client.scheduled_ack_journal.pending_scheduled_acks() == []
+    assert calls.count('sendDocument') == 1
+    assert calls.count('ack') == 2
+
+
+@pytest.mark.asyncio
+async def test_scheduled_split_sends_group_and_cleans_parts(tmp_path, monkeypatch):
+    monkeypatch.setattr(java_client.settings, 'CACHE_DB_PATH', str(tmp_path / 'cache.db'))
+    monkeypatch.setattr(java_client, 'TELEGRAM_MAX_FILE_SIZE_BYTES', 4)
+    path = tmp_path / 'export.txt'
+    path.write_text('abcdefghijkl')
+    payload = SimpleNamespace(task_id='run-2', user_id=42, subscription_id=7, preserve_links=False)
+    calls = []
+    async def transport(request):
+        route = request.url.path.rsplit('/', 1)[-1]
+        calls.append(route)
+        if route == 'sendMediaGroup':
+            body = await request.aread()
+            assert all(bytes(f'part{i}_export.txt', 'ascii') in body for i in range(1, 4))
+            return httpx.Response(200, json={'ok': True, 'result': [{'message_id': i} for i in (1, 2, 3)]})
+        raise AssertionError(route)
+    client = JavaBotClient(max_retries=0)
+    await client.aclose()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+        client._http_client = http
+        assert await client._scheduled_export(payload, str(path), 'export.txt', False)
+    assert calls == ['sendMediaGroup']
+
+
+@pytest.mark.asyncio
+async def test_failed_ack_stays_journaled_and_conflict_is_rejected(tmp_path):
+    journal = DeliveryJournal(tmp_path / 'acks.db')
+    journal.store_scheduled_ack('run-1', 42, 'd1')
+    with pytest.raises(RuntimeError):
+        journal.store_scheduled_ack('run-1', 42, 'different')
+    client = JavaBotClient(max_retries=0)
+    await client.aclose()
+    client.scheduled_ack_journal = journal
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(409))) as http:
+        client._http_client = http
+        await client.retry_scheduled_acks()
+    assert journal.pending_scheduled_acks() == [('run-1', 42, 'd1')]

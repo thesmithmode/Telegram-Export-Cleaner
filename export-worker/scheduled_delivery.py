@@ -42,7 +42,7 @@ def confirmed_ids(response, count):
         return None
 
 
-async def deliver(client, journal, run_key, chat_id, files, text=None, check_current=None):
+async def deliver(client, journal, run_key, chat_id, files, text=None, check_current=None, *, failed=False, retry_data=None, another_data=None, another_label=None):
     """Deliver (path, filename) pairs and optional plain text; return status.
 
     'unknown' requires reconciliation, never blind retry. Exceptions in the
@@ -51,7 +51,17 @@ async def deliver(client, journal, run_key, chat_id, files, text=None, check_cur
     """
     if not files:
         raise ValueError('at least one file required')
-    caption = text if text and len(text) <= 1024 else None
+    caption = text if text and len(text) <= 1024 and not (failed and len(files) > 1) else None
+    markup = {}
+    if failed and retry_data:
+        markup['reply_markup'] = json.dumps({'inline_keyboard': [[
+            {'text': 'Повторить', 'callback_data': retry_data}
+        ]]}, ensure_ascii=False)
+    another_markup = {}
+    if not failed and another_data and another_label:
+        another_markup['reply_markup'] = json.dumps({'inline_keyboard': [[
+            {'text': another_label, 'callback_data': another_data}
+        ]]}, ensure_ascii=False)
     batches = [1] if len(files) == 1 else list(groups(len(files)))
     offset = 0
     for index, size in enumerate(batches):
@@ -70,6 +80,7 @@ async def deliver(client, journal, run_key, chat_id, files, text=None, check_cur
                         data = {'chat_id': chat_id}
                         if index == 0 and caption:
                             data['caption'] = caption
+                            data.update(markup if failed else another_markup)
                         response = await client._post(
                             f'https://api.telegram.org/bot{client.bot_token}/sendDocument',
                             data=data, files={'document': (uploads[0][0], uploads[0][1], 'text/plain')},
@@ -93,7 +104,8 @@ async def deliver(client, journal, run_key, chat_id, files, text=None, check_cur
             raise ValueError('invalid journal state')
         offset += size
     if text and caption is None:
-        for index, part in enumerate(chunks(text)):
+        text_parts = list(chunks(text))
+        for index, part in enumerate(text_parts):
             if check_current is not None and not await check_current():
                 return 'cancelled'
             key = f'{run_key}:text:{index}'
@@ -104,7 +116,7 @@ async def deliver(client, journal, run_key, chat_id, files, text=None, check_cur
                 try:
                     response = await client._post(
                         f'https://api.telegram.org/bot{client.bot_token}/sendMessage',
-                        data={'chat_id': chat_id, 'text': part}, timeout=client._tg_timeout)
+                        data={'chat_id': chat_id, 'text': part, **(markup if failed and index == 0 else another_markup if not failed and index == len(text_parts) - 1 else {})}, timeout=client._tg_timeout)
                     ids = confirmed_ids(response, 1)
                 except Exception:
                     return 'unknown'
