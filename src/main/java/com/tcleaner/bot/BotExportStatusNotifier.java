@@ -19,6 +19,7 @@ public class BotExportStatusNotifier {
 
     private static final Logger log = LoggerFactory.getLogger(BotExportStatusNotifier.class);
 
+    @org.springframework.beans.factory.annotation.Autowired private OwnerAlerts ownerAlerts;
     private final ExportJobProducer jobProducer;
     private final BotMessenger messenger;
     private final BotI18n i18n;
@@ -41,6 +42,9 @@ public class BotExportStatusNotifier {
         }
         if (payload.getTaskId() == null || payload.getTaskId().isBlank()) {
             return;
+        }
+        if (type == StatsEventType.EXPORT_FAILED && ownerAlerts != null) {
+            ownerAlerts.exportFailed(payload.getBotUserId(), payload.getError());
         }
         if (resolveMessage(payload) == null) {
             return;
