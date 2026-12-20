@@ -80,6 +80,7 @@
                     `${r.source} · ${r.planId} · ${r.remaining} / ${r.quota} · до ${date(r.expires)}`)));
                 children.push(el("p", { text: `Потрачено: ${c.spent} · Бесплатно: ${c.freeSpent}` }));
             }
+            children.push(el("p", { text: "Дата старого заказа может быть датой создания счёта, а не оплаты." }));
             children.push(list("Покупки", detail.purchases.map(p =>
                 `${date(p.created)} · ${{ purchase: "покупка", renewal: "автопродление", unknown: "тип неизвестен" }[p.kind]} · ${p.plan || "—"} · ${p.price} ⭐ · ${p.refunded ? "возврат" : "оплачено"}${god ? "" : ` · ${p.remaining} / ${p.quota} · до ${date(p.expires)}`}`)));
             children.push(list("Подарки", detail.gifts.map(g =>

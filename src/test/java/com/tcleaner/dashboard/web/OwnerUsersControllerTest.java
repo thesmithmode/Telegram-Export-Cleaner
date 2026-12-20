@@ -53,6 +53,16 @@ class OwnerUsersControllerTest {
     }
 
     @Test
+    void legacyInvoiceTimestampIsNotPresentedAsPurchaseDate() throws Exception {
+        db.update("""
+                INSERT INTO recap_orders(id,admin_ref,owner,price,quota,max_bytes,created,remaining,charge,expires)
+                VALUES ('legacy-date','legacy-date',8883,10,100,10,1,80,'legacy-charge',unixepoch()+100)
+                """);
+        mvc.perform(get("/dashboard/api/stars/users/8883").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.user.firstPurchase").doesNotExist());
+    }
+
+    @Test
     void readsGodModeFromViewWhenAvailable() throws Exception {
         db.execute("ALTER TABLE export_premium ADD COLUMN history_access INTEGER NOT NULL DEFAULT 1");
         db.execute("CREATE VIEW god_mode AS SELECT 99999 AS owner");

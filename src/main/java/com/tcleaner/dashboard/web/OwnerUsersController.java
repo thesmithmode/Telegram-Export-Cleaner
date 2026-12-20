@@ -55,7 +55,8 @@ public class OwnerUsersController {
                                   AND g.expires>unixepoch()) THEN 'gift'
                      WHEN EXISTS (SELECT 1 FROM export_premium p WHERE p.owner=owners.owner %s) THEN 'history'
                      ELSE 'free' END status,
-                (SELECT MIN(created) FROM recap_orders o WHERE o.owner=owners.owner AND o.charge IS NOT NULL) first_purchase,
+                (SELECT CASE WHEN o.contract_charge IS NOT NULL THEN o.created END FROM recap_orders o
+                    WHERE o.owner=owners.owner AND o.charge IS NOT NULL ORDER BY o.created,o.id LIMIT 1) first_purchase,
                 (SELECT COUNT(*) FROM recap_orders o WHERE o.owner=owners.owner AND o.charge IS NOT NULL
                      AND o.contract_charge IS NOT NULL AND o.contract_charge<>o.charge) renewals,
                 (SELECT COUNT(*) FROM recap_orders o WHERE o.owner=owners.owner AND o.charge IS NOT NULL
