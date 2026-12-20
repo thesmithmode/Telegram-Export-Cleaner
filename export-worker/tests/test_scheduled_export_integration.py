@@ -90,3 +90,39 @@ async def test_failed_ack_stays_journaled_and_conflict_is_rejected(tmp_path):
         client._http_client = http
         await client.retry_scheduled_acks()
     assert journal.pending_scheduled_acks() == [('run-1', 42, 'd1')]
+
+
+@pytest.mark.asyncio
+async def test_file_only_checks_cancellation_between_groups(tmp_path, monkeypatch):
+    monkeypatch.setattr(java_client.settings, 'CACHE_DB_PATH', str(tmp_path / 'cache.db'))
+    monkeypatch.setattr(java_client, 'TELEGRAM_MAX_FILE_SIZE_BYTES', 4)
+    path = tmp_path / 'export.txt'
+    path.write_text('x' * 44)
+    payload = SimpleNamespace(task_id='run-3', user_id=42, subscription_id=7, preserve_links=False)
+    calls = []
+    checks = 0
+
+    async def transport(request):
+        nonlocal checks
+        route = request.url.path.rsplit('/', 1)[-1]
+        calls.append(route)
+        if route == 'prepare':
+            return httpx.Response(200, json={'status': 'file_only'})
+        if route == 'run-3':
+            checks += 1
+            return httpx.Response(200, json={'status': 'file_only' if checks == 1 else 'cancelled'})
+        if route == 'sendMediaGroup':
+            body = await request.aread()
+            assert all(f'part{i}_export.txt'.encode() in body for i in range(1, 10))
+            return httpx.Response(200, json={'ok': True, 'result': [{'message_id': i} for i in range(1, 10)]})
+        raise AssertionError(route)
+
+    client = JavaBotClient(max_retries=0)
+    await client.aclose()
+    confirmed = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+        client._http_client = http
+        with on_document_confirmed(confirmed.append):
+            assert not await client._scheduled_export(payload, str(path), 'export.txt', True)
+    assert calls == ['prepare', 'run-3', 'sendMediaGroup', 'run-3']
+    assert confirmed == []
