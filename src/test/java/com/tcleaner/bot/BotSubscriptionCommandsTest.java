@@ -386,4 +386,33 @@ class BotSubscriptionCommandsTest {
         return ChatSubscription.builder().id(id).botUserId(owner).chatRefId(chatRef).status(status)
                 .periodHours(period).desiredTimeMsk(time).preserveLinks(preserveLinks).build();
     }
+
+    @Test
+    void channelSelectionCleansOnlyStandaloneRepliesAndKeepsTheCard() {
+        var users = mock(BotUserUpserter.class);
+        var messenger = mock(BotMessenger.class);
+        var commands = new BotSubscriptionCommands(mock(SubscriptionService.class), mock(ChatUpserter.class),
+                mock(ChatRepository.class), users, new ChatEligibilityService(), messenger,
+                new BotI18n(new BotI18nConfig().botMessageSource()), mock(BotKeyboards.class));
+        when(users.resolveLanguage(42L)).thenReturn(com.tcleaner.core.BotLanguage.RU);
+        when(messenger.sendWithKeyboardGetId(eq(42L), anyString(), any())).thenReturn(200);
+        when(messenger.askSensitiveReply(eq(42L), anyString())).thenReturn(301, 302, 303, 304);
+        when(messenger.deleteSensitiveMessage(42L, 404)).thenReturn(true);
+        when(messenger.tryEditMessage(eq(42L), eq(200), anyString(), any())).thenReturn(true);
+        assertTrue(commands.handle(command(42L, "/subscribe")));
+        var prose = reply(42L, "This message should stay", 301);
+        when(prose.getMessageId()).thenReturn(401);
+        assertTrue(commands.handle(prose));
+        var card = reply(42L, "https://t.me/+private", 302);
+        when(card.getMessageId()).thenReturn(200);
+        assertTrue(commands.handle(card));
+        var address = reply(42L, "https://t.me/+private", 303);
+        when(address.getMessageId()).thenReturn(404);
+        assertTrue(commands.handle(address));
+        verify(messenger, never()).deleteSensitiveMessage(42L, 401);
+        verify(messenger, never()).deleteSensitiveMessage(42L, 200);
+        verify(messenger).deleteSensitiveMessage(42L, 404);
+        verify(messenger).tryEditMessage(eq(42L), eq(200), anyString(), any());
+        assertFalse(commands.handle(address));
+    }
 }

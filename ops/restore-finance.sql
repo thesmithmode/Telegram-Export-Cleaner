@@ -2,8 +2,10 @@
 -- copy of a migrated dashboard database. Run with sqlite3 -bail.
 BEGIN IMMEDIATE;
 DELETE FROM main.export_premium;
-INSERT INTO main.export_premium (owner, granted_at, actor)
-SELECT owner, granted_at, actor FROM finance.export_premium;
+-- Before god_mode existed, every lifetime premium implied God mode.
+INSERT INTO main.export_premium (owner, granted_at, actor, god_mode, history_access)
+SELECT owner, granted_at, actor, god_mode, history_access FROM finance.export_premium
+NATURAL LEFT JOIN (SELECT 1 AS god_mode, 1 AS history_access);
 DELETE FROM main.recap_adjustments;
 INSERT INTO main.recap_adjustments (charge, payload, owner, order_id, price, quota_delta, remaining_delta, old_plan_id, old_plan_price, old_plan_quota, plan_id, expires, refunded)
 SELECT charge, payload, owner, order_id, price, quota_delta, remaining_delta, old_plan_id, old_plan_price, old_plan_quota, plan_id, expires, refunded FROM finance.recap_adjustments;

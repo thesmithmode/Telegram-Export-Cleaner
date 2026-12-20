@@ -37,7 +37,8 @@ class RecapSubscriptionsTest {
                 new ClassPathResource("db/changelog/recap-admin.sql"),
                 new ClassPathResource("db/changelog/recap-quota.sql"),
                 new ClassPathResource("db/changelog/recap-recurring.sql"),
-                new ClassPathResource("db/changelog/export-premium.sql")).execute(source);
+                new ClassPathResource("db/changelog/export-premium.sql"),
+                new ClassPathResource("db/changelog/god-mode.sql")).execute(source);
         return new JdbcTemplate(source);
     }
     @Test void catalogCheckoutRecurringReceiptsAreIdempotentAndRefundRevokesPeriod(@TempDir Path temp) {

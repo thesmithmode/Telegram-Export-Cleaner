@@ -75,7 +75,7 @@ class RecapQuota {
         return tx.execute(status -> {
             String id = vault.rememberRecap(owner, export, new AiVault.Credential("managed", pass.id(), true),
                     instruction, true, model);
-            String plan = FREE.equals(pass.id()) ? "free" : pass.id().startsWith("grant:") ? "gift" :
+            String plan = RecapPasses.GOD.equals(pass.id()) ? "god" : FREE.equals(pass.id()) ? "free" : pass.id().startsWith("grant:") ? "gift" :
                     db.queryForObject("SELECT coalesce(plan_id,'legacy') FROM recap_orders WHERE owner=? AND id=?",
                             String.class, owner, pass.id());
             require(db.update("""
@@ -112,7 +112,7 @@ class RecapQuota {
     }
 
     boolean legacy(RecapPasses.Pass pass) {
-        return !FREE.equals(pass.id()) && !pass.id().startsWith("grant:") && Boolean.TRUE.equals(
+        return !RecapPasses.GOD.equals(pass.id()) && !FREE.equals(pass.id()) && !pass.id().startsWith("grant:") && Boolean.TRUE.equals(
                 db.queryForObject("SELECT EXISTS(SELECT 1 FROM recap_orders WHERE id=? AND plan_id IS NULL)",
                         Boolean.class, pass.id()));
     }
@@ -158,7 +158,7 @@ class RecapQuota {
     }
 
     void reserve(Entry job, int tokens) {
-        int cost = job.bonus ? 0 : FREE.equals(job.order) ? 1 : points(tokens, 0);
+        int cost = RecapPasses.GOD.equals(job.order) || job.bonus ? 0 : FREE.equals(job.order) ? 1 : points(tokens, 0);
         if (job.ceiling == 1 && cost > 1 && Boolean.TRUE.equals(db.queryForObject(
                 "SELECT EXISTS(SELECT 1 FROM recap_jobs WHERE id=? AND plan_id='legacy')", Boolean.class, job.id))) {
             cost = 1;
@@ -170,14 +170,10 @@ class RecapQuota {
         if (cost > job.ceiling) throw new RecapPasses.Exhausted();
         tx.executeWithoutResult(status -> {
             require(db.update("UPDATE recap_jobs SET cost=?,stage='running' WHERE id=? AND stage='queued'", cost, job.id));
-            if (FREE.equals(job.order)) {
+            if (RecapPasses.GOD.equals(job.order)) {
+                if (!Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM god_mode WHERE owner=?)", Boolean.class, job.owner))) throw new RecapPasses.Exhausted();
+            } else if (FREE.equals(job.order)) {
                 if (!freeEnabled()) throw new RecapPasses.Exhausted();
-                if (Boolean.TRUE.equals(db.queryForObject("""
-                    SELECT EXISTS(SELECT 1 FROM recap_orders WHERE owner=? AND charge IS NOT NULL AND refunded=0
-                       AND expires>unixepoch() AND expires<=unixepoch()+2592000)
-                    OR EXISTS(SELECT 1 FROM recap_grants WHERE owner=? AND revoked=0
-                       AND expires>unixepoch())
-                    """, Boolean.class, job.owner, job.owner))) throw new RecapPasses.Exhausted();
                 if (job.bonus) {
                     require(db.update("""
                             UPDATE recap_bonus SET remaining=remaining-1 WHERE owner=? AND export_id=?
@@ -275,6 +271,8 @@ class RecapQuota {
                     (rs, i) -> rs.getInt(1), job.id).stream().findFirst();
             if (held.isEmpty()) {
                 cancel(job.owner, job.id);
+            } else if (RecapPasses.GOD.equals(job.order)) {
+                // No reservation to restore.
             } else if (job.bonus) {
                 db.update("UPDATE recap_bonus SET remaining=remaining+1 WHERE owner=? AND export_id=?", job.owner, job.export);
             } else if (FREE.equals(job.order)) {
@@ -310,7 +308,7 @@ class RecapQuota {
             if (jobs.isEmpty()) return true;
             Entry job = jobs.getFirst();
             int held = job.cost;
-            int cost = FREE.equals(job.order) ? held : Math.min(held, db.queryForObject(
+            int cost = RecapPasses.GOD.equals(job.order) ? 0 : FREE.equals(job.order) ? held : Math.min(held, db.queryForObject(
                     "SELECT tokens,cached FROM recap_jobs WHERE id=?",
                     (rs, i) -> points(rs.getInt(1), rs.getInt(2)), job.id));
             if (FREE.equals(job.order)) {
@@ -323,7 +321,7 @@ class RecapQuota {
                 returnPaid(job, held - cost);
             }
             db.update("DELETE FROM recap_job_allocations WHERE job_id=?",job.id);
-            require(db.update("""
+            if (!RecapPasses.GOD.equals(job.order)) require(db.update("""
                     INSERT INTO recap_usage(owner,kind,plan_id,delta,bytes,tokens,cached,output)
                     SELECT owner,?,plan_id,?,bytes,tokens,cached,output FROM recap_jobs WHERE id=?
                     """, job.bonus ? "bonus" : job.question ? "question" : "summary", -cost, job.id));
