@@ -6243,4 +6243,65 @@ class BotAiFlowTest {
         verify(messenger, never()).sendAiStatusGetId(eq(OWNER), anyString(), any());
         verify(messenger, never()).sendSensitive(eq(OWNER), eq("🕐 In the queue…"), any());
     }
+
+    @Test
+    void unlimitedProfileHasNoCountOrDateWithOrWithoutRecurringProvider() throws Exception {
+        serviceAccess();
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        var unlimited = Optional.of(new RecapPasses.Pass(RecapPasses.GOD, 0, Integer.MAX_VALUE, RecapQuota.MAX_BYTES));
+        when(passes.god(OWNER)).thenReturn(true);
+        when(passes.active(OWNER)).thenReturn(unlimited);
+        when(passes.access(OWNER)).thenReturn(unlimited);
+        callback(OWNER, "ai:pass");
+        when(passes.recurringEnabled()).thenReturn(false);
+        callback(OWNER, "ai:pass");
+        verify(messenger, org.mockito.Mockito.times(2)).sendSensitive(eq(OWNER), eq("∞"), any());
+        when(passes.generateGod(eq(OWNER), anyString(), anyString(), any())).thenReturn("Synthetic answer");
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:summary:"));
+        awaitAnalysisWorkers();
+        verify(passes).generateGod(eq(OWNER), anyString(), anyString(), any());
+        verify(passes, never()).generateFree(eq(OWNER), anyString(), anyString(), any());
+    }
+
+    @Test
+    void revokedUnlimitedQueuedJobCannotSpendAReplacementPaidPass() {
+        var quota = serviceAccess();
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        var paid = new RecapPasses.Pass("new", 2000000000, 9, RecapQuota.MAX_BYTES,
+                List.of(new RecapPasses.Bucket(2000000000, 9)));
+        when(passes.active(OWNER)).thenReturn(Optional.of(paid));
+        var god = new RecapPasses.Pass(RecapPasses.GOD, 0, Integer.MAX_VALUE, RecapQuota.MAX_BYTES);
+        quota.enqueue(OWNER, god, register(EXPORT), "Question", MODEL, true, false, 12, 0);
+        flow.pumpRecaps();
+        assertThat(quota.queued(OWNER)).isFalse();
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(10);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM recap_usage", Integer.class)).isZero();
+    }
+
+    @Test
+    void queuedGiftUsesNewPaidBucketAfterExpiryButLegacyOrderCannotSwitch() throws Exception {
+        var quota = serviceAccess();
+        jdbc.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
+                VALUES ('new',42,100,100,1048575,unixepoch(),9,'receipt',unixepoch()+5000,'start'),
+                       ('old',42,100,100,1048575,unixepoch(),1,'old',unixepoch()-1,NULL)
+                """);
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        var paid = new RecapPasses.Pass("new", 2000000000, 9, RecapQuota.MAX_BYTES,
+                List.of(new RecapPasses.Bucket(2000000000, 9)));
+        when(passes.active(OWNER)).thenReturn(Optional.of(paid));
+        var legacy = new RecapPasses.Pass("old", 123, 1, RecapQuota.MAX_BYTES);
+        quota.enqueue(OWNER, legacy, register(EXPORT), "Question", MODEL, true, false, 1, 0);
+        flow.pumpRecaps();
+        assertThat(quota.queued(OWNER)).isFalse();
+        var gift = new RecapPasses.Pass("grant:old", 123, 5, RecapQuota.MAX_BYTES);
+        assertThat(quota.legacy(gift)).isFalse();
+        quota.enqueue(OWNER, gift, register(EXPORT), "Question", MODEL, true, false, 5, 0);
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        assertThat(quota.queued(OWNER)).isFalse();
+        assertThat(jdbc.queryForObject("SELECT remaining FROM recap_orders WHERE id='new'", Integer.class)).isEqualTo(8);
+        assertThat(jdbc.queryForObject("SELECT remaining FROM recap_orders WHERE id='old'", Integer.class)).isOne();
+    }
 }
