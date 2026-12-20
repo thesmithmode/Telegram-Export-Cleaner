@@ -1,0 +1,105 @@
+package com.tcleaner.bot;
+
+import com.tcleaner.ai.AiVault;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+import com.tcleaner.core.BotLanguage;
+import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
+import java.util.Map;
+
+@RestController
+@RequestMapping("/api/internal/scheduled-recaps")
+public class ScheduledRecapController {
+    private final ScheduledResultStore store;
+    private final ScheduledRecaps schedules;
+    private final AiVault vault;
+    private final RecapQuota quota;
+    private final ObjectProvider<ScheduledRecapGenerator> generators;
+    private final ScheduledRecapService service;
+    private final BotI18n i18n;
+    private final BotUserUpserter users;
+
+    ScheduledRecapController(ScheduledResultStore store, ScheduledRecaps schedules, AiVault vault,
+                             RecapQuota quota, ObjectProvider<ScheduledRecapGenerator> generators, ScheduledRecapService service, BotI18n i18n, BotUserUpserter users) {
+        this.store = store; this.schedules = schedules; this.vault = vault; this.quota = quota; this.generators = generators; this.service = service; this.i18n = i18n; this.users = users;
+    }
+
+    public record Prepare(long owner, long subscriptionId, String taskId, String text, boolean tooLarge) { }
+    public record Ack(long owner, String deliveryId) { }
+
+    @PostMapping("/prepare")
+    public synchronized ResponseEntity<Map<String, String>> prepare(@RequestBody Prepare request) {
+        if (request.owner() <= 0 || request.subscriptionId() <= 0 || request.taskId() == null || request.taskId().isBlank()) return ResponseEntity.badRequest().build();
+        if (!request.tooLarge() && request.text() == null) return ResponseEntity.badRequest().build();
+        var prepared = service.prepare(request.owner(), request.subscriptionId(), request.taskId(), request.text(), request.tooLarge());
+        if (prepared.exportId() != null) {
+            try {
+                var generator = generators.getIfAvailable();
+                if (generator == null) throw new IllegalStateException("Generator unavailable");
+                generator.start(request.owner(), request.subscriptionId(), request.taskId(), prepared.exportId(), prepared.size(), prepared.settings());
+            } catch (RuntimeException failure) {
+                store.failed(request.owner(), request.taskId(), "unavailable");
+                return ResponseEntity.ok(Map.of("status", "failed"));
+            }
+        }
+        return ResponseEntity.ok(Map.of("status", prepared.status()));
+    }
+
+    @GetMapping("/{taskId}")
+    public synchronized ResponseEntity<Map<String, String>> get(@PathVariable String taskId, @RequestParam long owner) {
+        var result = store.find(owner, taskId);
+        if (result.isEmpty()) return store.terminal(owner, taskId).map(value -> ResponseEntity.ok(Map.of("status", value.status().equals("file_only") && !schedules.validTask(owner, value.scheduleId(), taskId) ? "cancelled" : value.status()))).orElseGet(() -> ResponseEntity.notFound().build());
+        var row = result.get();
+        if ((!row.status().equals("delivered"))
+                && !schedules.current(owner, new ScheduledRecaps.Dispatch(row.revision(), row.run())))
+            return ResponseEntity.ok(Map.of("status", "cancelled"));
+        if (row.status().equals("preparing")) {
+            var pending = vault.pendingDelivery(owner, row.exportId());
+            if (pending.isPresent() && store.ready(owner, taskId, pending.get())) row = store.find(owner, taskId).orElseThrow();
+            else if (pending.isEmpty()) {
+                var generator = generators.getIfAvailable();
+                if (generator != null && !generator.active(owner, row.exportId()) && store.expireOrphan(owner, taskId))
+                    row = store.find(owner, taskId).orElseThrow();
+            }
+        }
+        if (row.status().equals("ready")) {
+            var text = vault.unsentAnswer(owner, row.deliveryId());
+            if (text.isEmpty()) return ResponseEntity.status(503).build();
+            BotLanguage language = users.getLanguage(owner).flatMap(BotLanguage::fromCode).orElse(BotLanguage.EN);
+            return ResponseEntity.ok(Map.of("status", "ready", "text", text.get(), "deliveryId", row.deliveryId(),
+                    "anotherData", "ai:another:" + row.deliveryId(), "anotherLabel", i18n.msg(language, "bot.ai.another_question")));
+        }
+        if (row.status().equals("failed")) {
+            BotLanguage language = users.getLanguage(owner).flatMap(BotLanguage::fromCode).orElse(BotLanguage.EN);
+            String code = row.errorCode();
+            String key = switch (code) {
+                case "analysis_timeout", "error_timeout" -> "timeout";
+                case "error_overload" -> "overload";
+                case "too_large" -> "context";
+                default -> "unknown";
+            };
+            String message = i18n.msg(language, "bot.ai.scheduled_error_" + key);
+            if (row.retryId() != null && vault.recovery(owner, row.retryId()).isPresent())
+                return ResponseEntity.ok(Map.of("status", "failed", "text", message, "retryData", "ai:retry:" + row.retryId()));
+            return ResponseEntity.ok(Map.of("status", "failed", "text", message));
+        }
+        return ResponseEntity.ok(Map.of("status", status(row.status())));
+    }
+
+    @org.springframework.transaction.annotation.Transactional
+    @PostMapping("/{taskId}/ack")
+    public synchronized ResponseEntity<Void> ack(@PathVariable String taskId, @RequestBody Ack request) {
+        var result = store.find(request.owner(), taskId);
+        if (result.isEmpty() || !java.util.Objects.equals(result.get().deliveryId(), request.deliveryId())) return ResponseEntity.notFound().build();
+        var row = result.get();
+        if (row.status().equals("delivered")) return ResponseEntity.ok().build();
+        if (!row.status().equals("ready")) return ResponseEntity.status(409).build();
+        if (!quota.delivered(request.owner(), row.exportId(), request.deliveryId())) return ResponseEntity.status(409).build();
+        if (!store.delivered(request.owner(), taskId, request.deliveryId())) throw new IllegalStateException("Delivery state changed");
+        return ResponseEntity.ok().build();
+    }
+
+    private static String status(String value) { return value.equals("preparing") ? "pending" : value; }
+}
