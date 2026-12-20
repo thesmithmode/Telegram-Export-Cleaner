@@ -67,3 +67,6 @@ databaseChangeLog:
   - include:
       file: scheduled-result-retry.sql
       relativeToChangelogFile: true
+  - include:
+      file: scheduled-result-offered.sql
+      relativeToChangelogFile: true

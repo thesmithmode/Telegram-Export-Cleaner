@@ -290,6 +290,22 @@ class RecapQuota {
                 (rs, i) -> rs.getString(1), owner).stream().findFirst();
     }
 
+    boolean discardScheduledDelivery(long owner, String export, String delivery) {
+        return Boolean.TRUE.equals(tx.execute(status -> {
+            int cancelled = db.update("""
+                    UPDATE scheduled_results SET status='failed',delivery_id=NULL,error_code='cancelled'
+                    WHERE owner=? AND export_id=? AND offered=0
+                      AND (status='preparing' OR (status='ready' AND delivery_id=?))
+                    """, owner, export, delivery);
+            if (cancelled == 0) return false;
+            for (Entry job : entries("WHERE owner=? AND export_id=? AND stage='delivery'", owner, export)) {
+                if (db.update("UPDATE recap_jobs SET stage='running' WHERE owner=? AND id=? AND stage='delivery'", owner, job.id) == 1) release(job);
+            }
+            vault.forgetRecap(owner, delivery);
+            return true;
+        }));
+    }
+
     // Until the last Telegram fragment is acknowledged, retain both the encrypted answer and its hold.
     String checkpoint(Entry job, int tokens, int cached, int output, java.util.function.Supplier<String> save) {
         return tx.execute(status -> {

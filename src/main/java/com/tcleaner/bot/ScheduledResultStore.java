@@ -24,8 +24,8 @@ public class ScheduledResultStore {
         requireText(revision);
         requireText(exportId);
         db.update("""
-                INSERT INTO scheduled_results(owner,task,schedule_id,revision,run,export_id,status,created_at)
-                VALUES(?,?,?,?,?,?,'preparing',unixepoch()) ON CONFLICT(owner,task) DO NOTHING
+                INSERT INTO scheduled_results(owner,task,schedule_id,revision,run,export_id,status,created_at,offered)
+                VALUES(?,?,?,?,?,?,'preparing',unixepoch(),0) ON CONFLICT(owner,task) DO NOTHING
                 """, owner, task, scheduleId, revision, run, exportId);
         Result result = find(owner, task).orElseThrow();
         if (result.scheduleId() != scheduleId || result.run() != run
@@ -59,6 +59,17 @@ public class ScheduledResultStore {
         requireText(deliveryId);
         int changed = db.update("UPDATE scheduled_results SET status='delivered' WHERE owner=? AND task=? AND status='ready' AND delivery_id=?", owner, task, deliveryId);
         return changed == 1 || find(owner, task).filter(r -> r.status().equals("delivered") && Objects.equals(r.deliveryId(), deliveryId)).isPresent();
+    }
+
+    public boolean offered(long owner, String task, String deliveryId) {
+        return db.update("UPDATE scheduled_results SET offered=1 WHERE owner=? AND task=? AND status='ready' AND delivery_id=?", owner, task, deliveryId) == 1;
+    }
+
+    public boolean ownsPendingDelivery(long owner, String exportId, String deliveryId) {
+        return Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM scheduled_results WHERE owner=? AND export_id=?
+                  AND (status='preparing' OR (status='ready' AND delivery_id=?)))
+                """, Boolean.class, owner, exportId, deliveryId));
     }
 
     public boolean contains(long owner, String exportId) {

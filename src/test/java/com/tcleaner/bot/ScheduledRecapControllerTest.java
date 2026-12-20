@@ -20,7 +20,7 @@ class ScheduledRecapControllerTest {
     BotI18n i18n = mock(BotI18n.class);
     BotUserUpserter users = mock(BotUserUpserter.class);
     ScheduledRecapController controller;
-    @BeforeEach void setUp() { controller = new ScheduledRecapController(store, schedules, vault, quota, generators, service, i18n, users); }
+    @BeforeEach void setUp() { controller = new ScheduledRecapController(store, schedules, vault, quota, generators, service, i18n, users); when(store.offered(anyLong(), anyString(), anyString())).thenReturn(true); }
     ScheduledResultStore.Result row(String status, String delivery, String error, String retry) {
         return new ScheduledResultStore.Result(1, "task", 2, "rev", 3, "export", status, delivery, error, retry);
     }
@@ -42,7 +42,7 @@ class ScheduledRecapControllerTest {
     @Test void cancelledScheduleCannotDeliver() {
         when(store.find(1, "task")).thenReturn(Optional.of(row("ready", "delivery", null, null)));
         assertThat(controller.get("task", 1).getBody()).containsEntry("status", "cancelled");
-        verifyNoInteractions(vault);
+        verify(vault, never()).unsentAnswer(anyLong(), anyString());
     }
     @Test void failureUsesLocalizedMessage() {
         when(store.find(1, "task")).thenReturn(Optional.of(row("failed", null, "too_large", null)));
@@ -123,11 +123,19 @@ class ScheduledRecapControllerTest {
         when(schedules.current(eq(1L), any())).thenReturn(true);
         when(users.getLanguage(1)).thenReturn(Optional.empty());
         when(i18n.msg(eq(BotLanguage.EN), anyString())).thenAnswer(invocation -> invocation.getArgument(1));
-        for (String code : new String[]{"analysis_timeout", "error_timeout", "error_overload", "too_large", "unexpected"}) {
+        for (String code : new String[]{"analysis_timeout", "error_timeout", "error_network", "error_overload"}) {
             when(store.find(1, "task")).thenReturn(Optional.of(row("failed", null, code, "retry")));
             when(vault.recovery(1, "retry")).thenReturn(Optional.of(mock(AiVault.Recovery.class)));
-            assertThat(controller.get("task", 1).getBody()).containsEntry("retryData", "ai:retry:retry");
+            String reason = switch (code) { case "analysis_timeout", "error_timeout" -> "timeout"; case "error_overload" -> "overload"; default -> "unknown"; };
+            assertThat(controller.get("task", 1).getBody()).containsEntry("retryData", "ai:retry:retry")
+                    .containsEntry("text", "bot.ai.scheduled_error_" + reason);
         }
+        for (String code : new String[]{"too_large", "unexpected"}) {
+            when(store.find(1, "task")).thenReturn(Optional.of(row("failed", null, code, "retry")));
+            assertThat(controller.get("task", 1).getBody()).doesNotContainKey("retryData")
+                    .containsEntry("text", "bot.ai.scheduled_error_" + (code.equals("too_large") ? "context" : "unknown"));
+        }
+        when(store.find(1, "task")).thenReturn(Optional.of(row("failed", null, "error_timeout", "retry")));
         when(vault.recovery(1, "retry")).thenReturn(Optional.empty());
         assertThat(controller.get("task", 1).getBody()).doesNotContainKey("retryData");
     }

@@ -811,6 +811,32 @@ class BotAiFlowTest {
     }
 
     @Test
+    void scheduledCheckpointCannotBeRedeliveredByManualCallback() throws Exception {
+        String id = managedRecovery("Scheduled answer");
+        String export = vault.recovery(OWNER, id).orElseThrow().exportId();
+        var results = mock(ScheduledResultStore.class);
+        when(results.ownsPendingDelivery(OWNER, export, id)).thenReturn(true);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "scheduledResults", results);
+        callback(OWNER, "ai:redeliver:" + id);
+        awaitAnalysisWorkers();
+        verify(messenger, never()).sendSensitive(eq(OWNER), eq("Scheduled answer"), any());
+        assertThat(vault.unsentAnswer(OWNER, id)).contains("Scheduled answer");
+    }
+
+    @Test
+    void manualContinuationOfFinishedScheduledExportCanBeRedelivered() throws Exception {
+        String id = managedRecovery("Manual answer");
+        String export = vault.recovery(OWNER, id).orElseThrow().exportId();
+        var results = mock(ScheduledResultStore.class);
+        when(results.contains(OWNER, export)).thenReturn(true);
+        when(results.ownsPendingDelivery(OWNER, export, id)).thenReturn(false);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "scheduledResults", results);
+        callback(OWNER, "ai:redeliver:" + id);
+        awaitAnalysisWorkers();
+        verify(messenger).sendSensitive(eq(OWNER), eq("Manual answer"), any(InlineKeyboardMarkup.class));
+    }
+
+    @Test
     void duplicateRecoveryClicksStayBlockedUntilFinalDeliveryIsAcknowledged() throws Exception {
         var passes = paidAccess();
         String id = managedRecovery("Saved answer");
