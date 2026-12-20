@@ -507,6 +507,31 @@ public class StarsAdminController {
         return ResponseEntity.noContent().build();
     }
 
+    public record GiftRevoke(long owner, String grantId, String reason) { }
+
+    @PostMapping("/api/stars/gift/revoke")
+    @ResponseBody
+    @Transactional
+    public ResponseEntity<Void> revokeGift(@AuthenticationPrincipal DashboardUserDetails principal,
+                                            @RequestBody GiftRevoke request) {
+        requireOwner(principal);
+        long user = owner(request.owner());
+        String why = reason(request.reason());
+        if (request.grantId() == null || request.grantId().isBlank() || request.grantId().length() > 100) {
+            throw new IllegalArgumentException("Invalid grant");
+        }
+        List<String> plans = db.query("SELECT plan_id FROM recap_grants WHERE id=? AND owner=?",
+                (rs, row) -> rs.getString(1), request.grantId(), user);
+        int changed = db.update("""
+                UPDATE recap_grants SET revoked=1 WHERE id=? AND owner=? AND revoked=0
+                  AND plan_id<>'compensation'
+                  AND NOT EXISTS (SELECT 1 FROM recap_compensation_awards a WHERE a.grant_id=recap_grants.id)
+                """, request.grantId(), user);
+        if (changed != 1) return ResponseEntity.status(HttpStatus.CONFLICT).build();
+        audit(user, "gift_revoke", plans.getFirst(), 0, actor(principal), why);
+        return ResponseEntity.noContent().build();
+    }
+
     public record PlanChange(int price, int quota, boolean enabled, int revision, String reason) { }
 
     @PostMapping("/api/stars/plans/{id}")

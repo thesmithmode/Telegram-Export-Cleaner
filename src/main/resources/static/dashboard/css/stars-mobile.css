@@ -72,3 +72,9 @@
     .stars-ledger td:has(> .btn)::before { display: none !important; }
     .stars-ledger td:has(> .btn) .btn + .btn { margin-inline-start: 4px; }
 }
+@media (max-width: 760px) {
+    .stars-tabs { grid-template-columns: repeat(3,minmax(0,1fr)); }
+    #mass-compensation-form { display: grid; gap: 8px; }
+    #mass-compensation-form input { width: 100%; min-width: 0; box-sizing: border-box; }
+    #mass-compensation-results, #mass-compensation-history { overflow-wrap: anywhere; padding-inline-start: 1.25rem; }
+}

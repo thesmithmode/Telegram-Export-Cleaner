@@ -92,6 +92,19 @@ class StarsAdminControllerTest {
         postJson(API + "/balance", "{\"owner\":90001,\"source\":\"gift\",\"planId\":\"compensation\",\"expires\":0,\"grantId\":\"comp.test\",\"operation\":\"subtract\",\"amount\":1,\"expectedRemaining\":5,\"reason\":\"test\"}")
                 .andExpect(status().isConflict());
         assertThat(db.queryForObject("SELECT remaining FROM recap_grants WHERE id='comp.test'", Integer.class)).isEqualTo(5);
+        postJson(API + "/gift/revoke", "{\"owner\":90001,\"grantId\":\"comp.test\",\"reason\":\"test\"}")
+                .andExpect(status().isConflict());
+    }
+
+    @Test
+    void revokesOnlyTheRequestedGift() throws Exception {
+        db.update("INSERT INTO recap_grants(id,owner,expires,quota,remaining,plan_id) "
+                + "VALUES('gift.revoke',42,unixepoch()+500,5,5,'plus')");
+        postJson(API + "/gift/revoke", "{\"owner\":42,\"grantId\":\"gift.revoke\",\"reason\":\"test\"}")
+                .andExpect(status().isNoContent());
+        assertThat(db.queryForObject("SELECT revoked FROM recap_grants WHERE id='gift.revoke'", Integer.class)).isEqualTo(1);
+        postJson(API + "/gift/revoke", "{\"owner\":42,\"grantId\":\"gift.revoke\",\"reason\":\"test\"}")
+                .andExpect(status().isConflict());
     }
 
     @Test
