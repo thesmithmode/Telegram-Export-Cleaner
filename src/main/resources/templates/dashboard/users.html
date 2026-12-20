@@ -5,16 +5,20 @@
 <div th:fragment="users-content" class="users">
     <div class="section-header"><h1 th:text="#{users.heading}">Пользователи</h1>
         <span class="count-badge" data-count-target="users"></span></div>
+    <div th:replace="~{dashboard/fragments/period-filter :: period-filter}"></div>
+    <p class="tec-caption" id="owner-metric-note" th:attr="data-all=#{stats.delivered},data-period=#{stats.processed}"></p>
     <label for="owner-sort">Сортировка</label>
     <select id="owner-sort">
         <option value="status">Статус</option><option value="name">Имя</option>
         <option value="start">Первая покупка</option><option value="renewals">Продления</option>
-        <option value="owner">ID</option>
+        <option value="owner">ID</option><option value="exports">Экспорты</option>
+        <option value="messages">Сообщения</option><option value="bytes">Объём</option><option value="lastSeen">Последний визит</option>
     </select>
     <button type="button" class="btn" id="owner-direction">↑</button>
     <div class="table-wrap"><table class="data-table"><thead><tr>
         <th>Пользователь / ID</th><th>Статус</th><th>Первая покупка</th><th>Стаж</th><th>Продления</th>
-    </tr></thead><tbody id="owner-users"><tr><td colspan="5">Загрузка…</td></tr></tbody></table></div>
+        <th>Экспортов</th><th>Сообщений</th><th>Объём</th><th>Последний визит</th>
+    </tr></thead><tbody id="owner-users"><tr><td colspan="9">Загрузка…</td></tr></tbody></table></div>
     <nav aria-label="Страницы пользователей"><button type="button" class="btn" id="owner-prev">Назад</button>
         <span id="owner-page"></span> <button type="button" class="btn" id="owner-next">Далее</button></nav>
     <script th:src="@{/dashboard/js/pages/owner-users.js}" defer></script>
