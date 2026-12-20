@@ -233,12 +233,30 @@ class RecapRedeployTest {
         assertThat(restored.queryForObject("SELECT amount FROM recap_compensation_awards", Integer.class)).isEqualTo(6);
         assertThat(restored.queryForObject("PRAGMA integrity_check", String.class)).isEqualTo("ok");
 
+        // Snapshots from before follow-up support can already contain scheduled jobs.
+        snapshot.execute("ALTER TABLE recap_jobs DROP COLUMN followup");
+        snapshot.update("""
+                INSERT INTO recap_jobs(owner,order_id,cost,id,export_id,created,stage,question,bonus,ceiling,plan_id,bytes,period,screen)
+                SELECT 44,order_id,cost,'unscheduled',export_id,created,stage,question,bonus,ceiling,plan_id,bytes,period,screen
+                FROM recap_jobs WHERE id='job'
+                """);
+        try (var connection = DriverManager.getConnection(restoredUrl); var statement = connection.createStatement()) {
+            statement.execute("ATTACH DATABASE '" + latest + "' AS finance");
+            org.springframework.jdbc.datasource.init.ScriptUtils.executeSqlScript(connection,
+                    new org.springframework.core.io.FileSystemResource("ops/restore-finance.sql"));
+        }
+        assertThat(restored.queryForObject("""
+                SELECT count(*) FROM recap_jobs WHERE id='job' AND schedule_revision='rev' AND schedule_run=123 AND followup=0
+                """, Integer.class)).isOne();
+        assertThat(restored.queryForObject("""
+                SELECT count(*) FROM recap_jobs WHERE id='unscheduled' AND schedule_revision IS NULL AND schedule_run IS NULL AND followup=0
+                """, Integer.class)).isOne();
+
         // Old snapshots predate scheduled jobs and temporary full-history grants.
         snapshot.execute("DROP TABLE recap_compensation_awards");
         snapshot.execute("DROP TABLE recap_compensation_incidents");
         snapshot.execute("ALTER TABLE recap_grants DROP COLUMN full_history");
         snapshot.execute("ALTER TABLE recap_job_allocations DROP COLUMN revoked");
-        snapshot.execute("ALTER TABLE recap_jobs DROP COLUMN followup");
         snapshot.execute("ALTER TABLE recap_jobs DROP COLUMN schedule_run");
         snapshot.execute("ALTER TABLE recap_jobs DROP COLUMN schedule_revision");
         Path normalized = temp.resolve("normalized.db");
