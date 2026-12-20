@@ -425,4 +425,20 @@ class RecapPassesTest {
         assertThat(disabled.approve(42,"draft","query","XTR",25)).isFalse();
         assertThatThrownBy(() -> disabled.order(42)).isInstanceOf(AiVault.Unavailable.class);
     }
+
+    @Test
+    void unlimitedAccessRechecksGrantWithoutChargingLegacyOrFree() {
+        db.update("INSERT INTO export_premium(owner,actor,god_mode) VALUES(42,'admin',1)");
+        when(adapter.generateRecap(any(), any(), anyString(), anyString())).thenReturn("Answer");
+        assertThat(passes.active(42).orElseThrow().id()).isEqualTo(RecapPasses.GOD);
+        assertThat(passes.access(42).orElseThrow().id()).isEqualTo(RecapPasses.GOD);
+        assertThat(passes.generateGod(42, "Q", "T", () -> {})).isEqualTo("Answer");
+        assertThat(db.queryForObject("SELECT count(*) FROM recap_free_day", Integer.class)).isZero();
+        assertThatThrownBy(() -> configure("").generateGod(42, "Q", "T", () -> {}))
+                .isInstanceOf(RecapPasses.Exhausted.class);
+        db.update("UPDATE export_premium SET god_mode=0");
+        assertThatThrownBy(() -> passes.generateGod(42, "Q", "T", () -> {}))
+                .isInstanceOf(RecapPasses.Exhausted.class);
+        assertThat(passes.active(42)).isEmpty();
+    }
 }
