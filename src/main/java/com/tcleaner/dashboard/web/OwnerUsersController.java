@@ -105,6 +105,7 @@ public class OwnerUsersController {
         String column = switch (sort) {
             case "status" -> "status";
             case "name" -> "COALESCE(NULLIF(display_name,''),username,'') COLLATE NOCASE";
+            case "username" -> "COALESCE(username,'') COLLATE NOCASE";
             case "start" -> "first_purchase";
             case "renewals" -> "renewals";
             case "owner" -> "owner";

@@ -16,6 +16,12 @@
     }
     async function load() {
         const currentRequest = ++request;
+        const sort = document.getElementById("owner-sort").value;
+        document.getElementById("owner-direction").textContent = direction === "asc" ? "↑" : "↓";
+        document.querySelectorAll("[data-owner-sort]").forEach(header => {
+            if (header.dataset.ownerSort === sort) header.setAttribute("aria-sort", direction === "asc" ? "ascending" : "descending");
+            else header.removeAttribute("aria-sort");
+        });
         const body = document.getElementById("owner-users");
         const note = document.getElementById("owner-metric-note");
         note.textContent = readPeriodFromUrl().period === "all" ? note.dataset.all : note.dataset.period;
@@ -24,15 +30,16 @@
         previous.disabled = next.disabled = true;
         try {
             const data = await fetchJson("/dashboard/api/stars/users", {
-                page, size: 50, sort: document.getElementById("owner-sort").value, direction, ...readPeriodFromUrl()
+                page, size: 50, sort, direction, ...readPeriodFromUrl()
             });
             if (currentRequest !== request) return;
             body.replaceChildren(...data.content.map(u => {
                 const username = u.username ? "@" + u.username.replace(/^@+/, "") : "—";
-                const name = u.displayName || (u.username ? username : "Пользователь");
-                const link = el("a", { href: `/dashboard/user/${encodeURIComponent(u.owner)}`, text: name });
-                return el("tr", null, el("td", null, link, el("div", { text: `ID ${u.owner}` })),
-                    el("td", { text: u.displayName ? username : "—" }),
+                const href = `/dashboard/user/${encodeURIComponent(u.owner)}`;
+                const id = `ID ${u.owner}`;
+                const link = el("a", { href, text: u.displayName || id });
+                return el("tr", null, el("td", null, link, u.displayName && el("div", { text: id })),
+                    el("td", null, u.username ? el("a", { href, text: username }) : "—"),
                     el("td", { class: "telegram-user-cell" }, window.Dashboard.telegramAction({ username: u.username, botUserId: u.owner })),
                     el("td", { text: labels[u.status] || u.status }), el("td", { text: date(u.firstPurchase) }),
                     el("td", { text: age(u.firstPurchase) }), el("td", { text: String(u.renewals) }),
@@ -60,27 +67,21 @@
         const select = document.getElementById("owner-sort");
         if ([...select.options].some(option => option.value === saved.get("sort"))) select.value = saved.get("sort");
         direction = saved.get("direction") === "desc" ? "desc" : "asc";
-        document.getElementById("owner-direction").textContent = direction === "asc" ? "↑" : "↓";
         document.getElementById("owner-prev").onclick = () => { page--; load(); };
         document.getElementById("owner-next").onclick = () => { page++; load(); };
         document.querySelectorAll("[data-owner-sort]").forEach(header => {
             header.tabIndex = 0;
             const sort = () => {
-                const select = document.getElementById("owner-sort");
                 direction = select.value === header.dataset.ownerSort && direction === "asc" ? "desc" : "asc";
                 select.value = header.dataset.ownerSort;
-                document.getElementById("owner-direction").textContent = direction === "asc" ? "↑" : "↓";
-                document.querySelectorAll("[data-owner-sort]").forEach(h => h.removeAttribute("aria-sort"));
-                header.setAttribute("aria-sort", direction === "asc" ? "ascending" : "descending");
                 saveSort(); page = 0; load();
             };
             header.onclick = sort;
             header.onkeydown = event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); sort(); } };
         });
         document.getElementById("owner-sort").onchange = () => { saveSort(); page = 0; load(); };
-        document.getElementById("owner-direction").onclick = event => {
+        document.getElementById("owner-direction").onclick = () => {
             direction = direction === "asc" ? "desc" : "asc";
-            event.currentTarget.textContent = direction === "asc" ? "↑" : "↓";
             saveSort(); page = 0; load();
         };
         load();

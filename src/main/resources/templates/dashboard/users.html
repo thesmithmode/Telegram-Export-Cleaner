@@ -9,14 +9,14 @@
     <p class="tec-caption" id="owner-metric-note" th:attr="data-all=#{stats.delivered},data-period=#{stats.processed}"></p>
     <label for="owner-sort">Сортировка</label>
     <select id="owner-sort">
-        <option value="status">Статус</option><option value="name">Имя</option>
+        <option value="status">Статус</option><option value="name">Имя</option><option value="username">@username</option>
         <option value="start">Первая покупка</option><option value="renewals">Продления</option>
         <option value="owner">ID</option><option value="exports">Экспорты</option>
         <option value="messages">Сообщения</option><option value="bytes">Объём</option><option value="lastSeen">Последний визит</option>
     </select>
     <button type="button" class="btn" id="owner-direction">↑</button>
     <div class="table-wrap"><table class="data-table"><thead><tr>
-        <th data-owner-sort="name" th:text="#{users.col.user}">Пользователь</th><th th:text="#{users.col.username}">@username</th><th th:text="#{users.col.telegram}">Telegram</th><th data-owner-sort="status">Статус</th><th data-owner-sort="start" title="Для старых заказов дата оплаты неизвестна">Первая покупка</th><th title="Рассчитан от известной даты оплаты">Стаж</th><th data-owner-sort="renewals">Продления</th>
+        <th data-owner-sort="name" th:text="#{users.col.user}">Пользователь</th><th data-owner-sort="username" th:text="#{users.col.username}">@username</th><th th:text="#{users.col.telegram}">Telegram</th><th data-owner-sort="status">Статус</th><th data-owner-sort="start" title="Для старых заказов дата оплаты неизвестна">Первая покупка</th><th title="Рассчитан от известной даты оплаты">Стаж</th><th data-owner-sort="renewals">Продления</th>
         <th data-owner-sort="exports" th:text="#{users.col.exports}">Экспортов</th><th data-owner-sort="messages" th:text="#{users.col.messages}">Сообщений</th><th data-owner-sort="bytes" th:text="#{users.col.bytes}">Объём</th><th data-owner-sort="lastSeen" th:text="#{users.col.lastSeen}">Последний визит</th>
     </tr></thead><tbody id="owner-users"><tr><td colspan="11">Загрузка…</td></tr></tbody></table></div>
     <nav aria-label="Страницы пользователей"><button type="button" class="btn" id="owner-prev">Назад</button>

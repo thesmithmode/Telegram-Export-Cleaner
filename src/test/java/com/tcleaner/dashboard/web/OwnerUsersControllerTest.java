@@ -53,6 +53,21 @@ class OwnerUsersControllerTest {
     }
 
     @Test
+    void sortsUsernameIndependentlyOfDisplayNameBeforePaging() throws Exception {
+        db.update("""
+                INSERT INTO bot_users(bot_user_id,username,display_name,first_seen,last_seen)
+                VALUES (9110,'Zulu','Alice','2020-01-01','2020-01-01'),
+                       (9111,'alpha','Bob','2020-01-01','2020-01-01')
+                """);
+        for (String direction : new String[]{"asc", "desc"}) {
+            mvc.perform(get("/dashboard/api/stars/users").param("sort", "username")
+                    .param("direction", direction).param("size", "1").with(user(DashboardTestUsers.admin())))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.content[0].owner").value(direction.equals("asc") ? 9111 : 9110));
+        }
+    }
+
+    @Test
     void legacyInvoiceTimestampIsNotPresentedAsPurchaseDate() throws Exception {
         db.update("""
                 INSERT INTO recap_orders(id,admin_ref,owner,price,quota,max_bytes,created,remaining,charge,expires)
