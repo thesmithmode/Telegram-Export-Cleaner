@@ -411,9 +411,13 @@ class StarsAdminControllerTest {
     void userCardLinksToTheMatchingAccessFilter() throws Exception {
         mvc.perform(get("/dashboard/user/42").with(user(DashboardTestUsers.admin())))
                 .andExpect(status().isOk())
+                .andExpect(content().string(org.hamcrest.Matchers.containsString("stars-confirmation.js")))
+                .andExpect(content().string(org.hamcrest.Matchers.containsString("id=\"stars-confirm\"")))
                 .andExpect(content().string(org.hamcrest.Matchers.containsString("#owner-detail")));
         mvc.perform(get("/dashboard/stars").param("owner", "42").with(user(DashboardTestUsers.admin())))
                 .andExpect(status().isOk())
+                .andExpect(content().string(org.hamcrest.Matchers.containsString("stars-confirmation.js")))
+                .andExpect(content().string(org.hamcrest.Matchers.containsString("id=\"stars-confirm\"")))
                 .andExpect(content().string(org.hamcrest.Matchers.matchesPattern(
                         "(?s).*<input[^>]*id=\"stars-payment-owner\"[^>]*value=\"42\"[^>]*>.*")));
     }

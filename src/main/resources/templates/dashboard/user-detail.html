@@ -19,6 +19,7 @@
         <h2>Права и покупки</h2>
         <p id="owner-detail-status">Загрузка…</p>
         <div id="owner-detail-content"></div>
+        <div th:replace="~{dashboard/fragments/stars-confirmation :: confirmation}"></div>
     </section>
     <script sec:authorize="hasRole('ADMIN')" th:src="@{/dashboard/js/pages/owner-detail.js}" defer></script>
     <div th:replace="~{dashboard/fragments/period-filter :: period-filter}"></div>
