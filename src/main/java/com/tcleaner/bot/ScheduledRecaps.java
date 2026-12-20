@@ -89,6 +89,13 @@ public class ScheduledRecaps {
         }
     }
 
+    boolean validTask(long owner, long id, String task) {
+        var row = subscriptions.findOwned(owner, id).filter(s -> s.getStatus() == SubscriptionStatus.ACTIVE).orElse(null);
+        if (row == null || row.getLastRunAt() == null) return false;
+        String end = DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(row.getLastRunAt().atOffset(ZoneOffset.UTC));
+        return producer.subscriptionTaskId(owner, id, end).equals(task);
+    }
+
     // Only the most recent, still active dispatch can start a recap. Never apply new
     // consent retroactively to a file that was already queued before configuration.
     Optional<Settings> claim(long owner, long id, String task) {

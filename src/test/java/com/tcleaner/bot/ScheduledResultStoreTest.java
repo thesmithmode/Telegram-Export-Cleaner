@@ -13,7 +13,7 @@ class ScheduledResultStoreTest {
     @TempDir Path temp;
     @Test void transitionsAndReplay() {
         var source = new DriverManagerDataSource("jdbc:sqlite:" + temp.resolve("results.db"));
-        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/scheduled-result.sql")).execute(source);
+        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/scheduled-result.sql"), new ClassPathResource("db/changelog/scheduled-result-retry.sql")).execute(source);
         var store = new ScheduledResultStore(new JdbcTemplate(source));
         var created = store.create(1, "task", 2, "rev", 3, "export");
         assertThat(store.create(1, "task", 2, "rev", 3, "export")).isEqualTo(created);
@@ -29,9 +29,30 @@ class ScheduledResultStoreTest {
         assertThat(store.ready(1, "task", "d")).isTrue();
         assertThat(store.find(1, "task").orElseThrow().status()).isEqualTo("delivered");
         store.create(1, "task2", 2, "rev", 3, "export");
+        assertThat(store.retryByExport(1, "export", "retry")).isTrue();
         assertThat(store.failed(1, "task2", "timeout")).isTrue();
         assertThat(store.failed(1, "task2", "timeout")).isTrue();
         assertThat(store.failed(1, "task2", "other")).isFalse();
         assertThat(store.ready(1, "task2", "d")).isFalse();
     }
+    @Test void orphanExpiresOnlyWithoutJobOrCheckpoint() {
+        var source = new DriverManagerDataSource("jdbc:sqlite:" + temp.resolve("orphan.db"));
+        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/scheduled-result.sql"), new ClassPathResource("db/changelog/scheduled-result-retry.sql")).execute(source);
+        var db = new JdbcTemplate(source);
+        db.execute("CREATE TABLE recap_jobs(owner INTEGER, export_id TEXT)");
+        db.execute("CREATE TABLE ai_recap_recovery(owner INTEGER, export_id TEXT, unsent BLOB, expires_at INTEGER)");
+        var store = new ScheduledResultStore(db);
+        store.create(1, "task", 2, "rev", 3, "export");
+        assertThat(store.expireOrphan(1, "task")).isFalse();
+        db.update("UPDATE scheduled_results SET created_at=unixepoch()-361");
+        db.update("INSERT INTO recap_jobs VALUES(1,'export')");
+        assertThat(store.expireOrphan(1, "task")).isFalse();
+        db.update("DELETE FROM recap_jobs");
+        db.update("INSERT INTO ai_recap_recovery VALUES(1,'export',x'01',unixepoch()+60)");
+        assertThat(store.expireOrphan(1, "task")).isFalse();
+        db.update("DELETE FROM ai_recap_recovery");
+        assertThat(store.expireOrphan(1, "task")).isTrue();
+        assertThat(store.find(1, "task").orElseThrow().status()).isEqualTo("failed");
+    }
+
 }
