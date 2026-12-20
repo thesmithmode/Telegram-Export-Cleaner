@@ -19,6 +19,15 @@ public class MassCompensationService {
     public record Request(String incident, long start, long end) { }
     public record Award(long owner, long amount) { }
     public record Preview(List<Award> awards, List<String> warnings) { }
+    public record Incident(String id, long start, long end, String actor, long created, long recipients, long amount) { }
+    public List<Incident> history() {
+        return db.query("""
+                SELECT i.id,i.starts,i.ends,i.actor,i.created,COUNT(a.owner),COALESCE(SUM(a.amount),0)
+                FROM recap_compensation_incidents i LEFT JOIN recap_compensation_awards a ON a.incident_id=i.id
+                GROUP BY i.id ORDER BY i.created DESC,i.id DESC LIMIT 100
+                """, (rs, n) -> new Incident(rs.getString(1), rs.getLong(2), rs.getLong(3),
+                rs.getString(4), rs.getLong(5), rs.getLong(6), rs.getLong(7)));
+    }
     private record Order(String id, long owner, long start, long end, int quota, String contract,
                          String charge, String replaces, boolean adjusted) { }
 
@@ -45,23 +54,32 @@ public class MassCompensationService {
                 warnings.add("Неоднозначная старая смена тарифа: " + entry.getKey());
                 continue;
             }
+            record Replacement(String previous, long timestamp) { }
+            var replacements = db.query("""
+                    SELECT c.replaces_charge,o.created FROM recap_checkouts c
+                    JOIN recap_orders o ON o.charge=c.first_charge AND o.owner=c.owner
+                    WHERE c.owner=? AND c.replaces_charge IS NOT NULL AND o.refunded=0
+                    """, (rs, n) -> new Replacement(rs.getString(1), rs.getLong(2)), entry.getKey());
             List<CompensationCalculator.Interval> intervals = new ArrayList<>();
             for (Order order : orders) {
                 long end = order.end();
-                for (Order replacement : orders) {
-                    if (replacement.replaces() != null && replacement.replaces().equals(order.contract())
-                            && replacement.start() >= order.start() && replacement.start() < end) {
-                        end = replacement.start();
+                for (Replacement replacement : replacements) {
+                    if (replacement.previous().equals(order.contract())
+                            && replacement.timestamp() >= order.start() && replacement.timestamp() < end) {
+                        end = replacement.timestamp();
                     }
                 }
                 if (order.start() < end) intervals.add(new CompensationCalculator.Interval(order.start(), end, order.quota()));
             }
             intervals.sort(Comparator.comparingLong(CompensationCalculator.Interval::start));
             boolean overlap = false;
-            for (int i = 1; i < intervals.size(); i++) {
-                if (intervals.get(i).start() < intervals.get(i - 1).end()
-                        && intervals.get(i).start() < request.end()
-                        && intervals.get(i - 1).end() > request.start()) overlap = true;
+            long previousEnd = request.start();
+            for (var interval : intervals) {
+                long left = Math.max(interval.start(), request.start());
+                long right = Math.min(interval.end(), request.end());
+                if (left >= right) continue;
+                if (left < previousEnd) overlap = true;
+                previousEnd = Math.max(previousEnd, right);
             }
             if (overlap) {
                 warnings.add("Пересекающиеся оплаченные периоды: " + entry.getKey());
@@ -74,11 +92,11 @@ public class MassCompensationService {
     }
 
     @Transactional
-    public Preview issue(Request request, String actor) {
+    public Preview issue(Request request, Preview expected, String actor) {
         validate(request);
         if (actor == null || actor.isBlank()) throw new IllegalArgumentException("Actor required");
         Preview result = preview(request);
-        if (!result.warnings().isEmpty()) throw new IllegalStateException("Ambiguous paid periods require review");
+        if (!result.equals(expected)) throw new IllegalStateException("Preview changed; review it again");
         db.update("INSERT INTO recap_compensation_incidents(id,starts,ends,actor) VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING",
                 request.incident(), request.start(), request.end(), actor);
         Integer matches = db.queryForObject("SELECT COUNT(*) FROM recap_compensation_incidents WHERE id=? AND starts=? AND ends=?",
