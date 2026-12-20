@@ -81,6 +81,8 @@
         return action;
     }
 
+    window.Dashboard.telegramAction = telegramAction;
+
     function usernameCell(u) {
         return u.username
             ? el("code", { text: "@" + normalizeUsername(u.username) })

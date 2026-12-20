@@ -1094,3 +1094,17 @@ th[data-sort-key].is-sort-asc::after  { content: "▲"; opacity: 1; }
     .stars-toolbar > *, .stars-override > * { flex: 1 1 100%; }
     .stars-ledger th, .stars-ledger td { padding: 9px 10px; }
 }
+
+/* Owner tools must remain usable in narrow Telegram webviews. */
+#owner-detail form, #owner-detail-content > div:first-child {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .5rem;
+    align-items: center;
+    margin-block: .75rem;
+}
+#owner-detail form input, #owner-detail form select {
+    max-width: 100%;
+    min-width: 0;
+}
+#owner-detail-content li { overflow-wrap: anywhere; }

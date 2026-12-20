@@ -2,44 +2,27 @@
 <html lang="ru" xmlns:th="http://www.thymeleaf.org"
       th:replace="~{dashboard/layout :: layout(title=#{users.title}, content=~{::users-content})}">
 <body>
-
-<!--
-  Страница "Пользователи" — только ADMIN (URL-guard в DashboardSecurityConfig).
-  Таблица загружается через GET /dashboard/api/stats/users из js/pages/users.js.
--->
 <div th:fragment="users-content" class="users">
-    <div class="section-header">
-        <h1 th:text="#{users.heading}">Пользователи</h1>
-        <span class="count-badge" data-count-target="users"></span>
-    </div>
-
+    <div class="section-header"><h1 th:text="#{users.heading}">Пользователи</h1>
+        <span class="count-badge" data-count-target="users"></span></div>
     <div th:replace="~{dashboard/fragments/period-filter :: period-filter}"></div>
-    <p class="tec-caption" id="users-metric-note" th:attr="data-all=#{stats.delivered},data-period=#{stats.processed}" th:text="#{stats.processed}"></p>
-
-    <div class="table-wrap">
-        <table class="data-table" id="users-table">
-            <thead>
-            <tr>
-                <th data-sort-key="user" data-sort-type="string" th:text="#{users.col.user}">Пользователь</th>
-                <th data-sort-key="username" data-sort-type="string" th:text="#{users.col.username}">@username</th>
-                <th class="telegram-user-col" th:text="#{users.col.telegram}">Telegram</th>
-                <th data-sort-key="totalExports" data-sort-type="number" th:text="#{users.col.exports}">Экспортов</th>
-                <th data-sort-key="totalMessages" data-sort-type="number" th:text="#{users.col.messages}">Сообщений</th>
-                <th data-sort-key="totalBytes" data-sort-type="number" th:text="#{users.col.bytes}">Объём</th>
-                <th data-sort-key="lastSeen" data-sort-type="date" th:text="#{users.col.lastSeen}">Последний визит</th>
-            </tr>
-            </thead>
-            <tbody id="users-tbody">
-            <tr>
-                <td colspan="7"
-                    th:text="#{overview.loading}" class="dashboard-table-note">Загрузка…</td>
-            </tr>
-            </tbody>
-        </table>
-    </div>
-
+    <p class="tec-caption" id="owner-metric-note" th:attr="data-all=#{stats.delivered},data-period=#{stats.processed}"></p>
+    <label for="owner-sort">Сортировка</label>
+    <select id="owner-sort">
+        <option value="status">Статус</option><option value="name">Имя</option>
+        <option value="start">Первая покупка</option><option value="renewals">Продления</option>
+        <option value="owner">ID</option><option value="exports">Экспорты</option>
+        <option value="messages">Сообщения</option><option value="bytes">Объём</option><option value="lastSeen">Последний визит</option>
+    </select>
+    <button type="button" class="btn" id="owner-direction">↑</button>
+    <div class="table-wrap"><table class="data-table"><thead><tr>
+        <th data-owner-sort="name" th:text="#{users.col.user}">Пользователь</th><th th:text="#{users.col.username}">@username</th><th th:text="#{users.col.telegram}">Telegram</th><th data-owner-sort="status">Статус</th><th data-owner-sort="start" title="Для старых заказов дата оплаты неизвестна">Первая покупка</th><th title="Рассчитан от известной даты оплаты">Стаж</th><th data-owner-sort="renewals">Продления</th>
+        <th data-owner-sort="exports" th:text="#{users.col.exports}">Экспортов</th><th data-owner-sort="messages" th:text="#{users.col.messages}">Сообщений</th><th data-owner-sort="bytes" th:text="#{users.col.bytes}">Объём</th><th data-owner-sort="lastSeen" th:text="#{users.col.lastSeen}">Последний визит</th>
+    </tr></thead><tbody id="owner-users"><tr><td colspan="11">Загрузка…</td></tr></tbody></table></div>
+    <nav aria-label="Страницы пользователей"><button type="button" class="btn" id="owner-prev">Назад</button>
+        <span id="owner-page"></span> <button type="button" class="btn" id="owner-next">Далее</button></nav>
     <script th:src="@{/dashboard/js/pages/users.js}" defer></script>
-</div>
-
+    <script th:src="@{/dashboard/js/pages/owner-users.js}" defer></script>
+  </div>
 </body>
 </html>
