@@ -3537,6 +3537,7 @@ async def test_failed_access_pending_redis_retries_from_journal_without_second_n
     assert job.task_id in restarted._pending_deliveries
     persisted = restarted._pending_deliveries[job.task_id]
     assert set(persisted) == {"job", "failure_code"}
+    assert persisted["failure_code"] == "ACCESS_DENIED"
     assert set(persisted["job"]) == {
         "task_id", "user_id", "chat_id", "topic_id", "source", "subscription_id",
     }
