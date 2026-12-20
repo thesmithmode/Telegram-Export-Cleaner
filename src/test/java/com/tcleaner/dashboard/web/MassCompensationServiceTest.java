@@ -20,7 +20,8 @@ class MassCompensationServiceTest {
         var source = new DriverManagerDataSource("jdbc:sqlite:" + temp.resolve("test.db"));
         db = new JdbcTemplate(source);
         tx = new TransactionTemplate(new DataSourceTransactionManager(source));
-        db.execute("CREATE TABLE god_mode(owner INTEGER PRIMARY KEY)");
+        db.execute("CREATE TABLE export_premium(owner INTEGER PRIMARY KEY)");
+        db.execute("CREATE TABLE bot_users(bot_user_id INTEGER PRIMARY KEY, username TEXT)");
         db.execute("CREATE TABLE recap_orders(id TEXT PRIMARY KEY,owner INTEGER,created INTEGER,expires INTEGER,quota INTEGER,contract_charge TEXT,charge TEXT,refunded INTEGER)");
         db.execute("CREATE TABLE recap_checkouts(first_charge TEXT,replaces_charge TEXT,owner INTEGER)");
         db.execute("CREATE TABLE recap_adjustments(order_id TEXT)");
@@ -50,7 +51,7 @@ class MassCompensationServiceTest {
         order("old",1,start,start+30*DAY,320,"old");
         db.update("INSERT INTO recap_adjustments VALUES('old')");
         order("god",2,start,start+30*DAY,320,"god");
-        db.update("INSERT INTO god_mode VALUES(2)");
+        db.update("INSERT INTO export_premium VALUES(2)");
         var request = new MassCompensationService.Request("outage",start,start+2*DAY);
         assertEquals(1, service.preview(request).warnings().size());
         tx.executeWithoutResult(status -> service.issue(request, service.preview(request), "admin"));
@@ -72,6 +73,17 @@ class MassCompensationServiceTest {
         db.update("UPDATE recap_orders SET quota=1100");
         assertThrows(IllegalStateException.class, () -> tx.executeWithoutResult(status -> service.issue(request, expected, "admin")));
         assertEquals(0, db.queryForObject("SELECT COUNT(*) FROM recap_grants",Integer.class));
+    }
+    @Test void godFlagOnlyExcludesUnlimitedAfterMigration() {
+        long start = 1_600_000_000L;
+        db.execute("ALTER TABLE export_premium ADD COLUMN god_mode INTEGER NOT NULL DEFAULT 0");
+        db.update("INSERT INTO export_premium VALUES(1,0),(2,1)");
+        db.update("INSERT INTO bot_users VALUES(1,'alice')");
+        order("history",1,start,start+30*DAY,320,"history");
+        order("god",2,start,start+30*DAY,320,"god");
+        var preview = service.preview(new MassCompensationService.Request("incident",start,start+DAY));
+        assertEquals(1, preview.awards().size());
+        assertEquals("alice", preview.awards().get(0).username());
     }
     @Test void rollbackAndChangedIncident() {
         long start = 1_600_000_000L;
