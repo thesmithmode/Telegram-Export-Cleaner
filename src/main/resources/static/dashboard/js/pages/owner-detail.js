@@ -17,12 +17,13 @@
         const status = document.getElementById("owner-detail-status");
         const content = document.getElementById("owner-detail-content");
         try {
-            const [detail, rights, usage, plans, overrides] = await Promise.all([
+            const [detail, rights, usage, plans, overrides, account] = await Promise.all([
                 fetchJson(`/dashboard/api/stars/users/${encodeURIComponent(owner)}`),
                 fetchJson("/dashboard/api/stars/rights", { owner, size: 100 }),
                 fetchJson("/dashboard/api/stars/usage", { owner, size: 100 }),
                 fetchJson("/dashboard/api/stars/plans"),
-                fetchJson("/dashboard/api/stars/overrides", { owner })
+                fetchJson("/dashboard/api/stars/overrides", { owner }),
+                fetchJson("/dashboard/api/stars/account", { owner })
             ]);
             const identity = document.getElementById("user-identity");
             if (identity) {
@@ -108,9 +109,16 @@
             if (c.unknownPayments) children.push(el("p", { text: `Платежи без данных о договоре: ${c.unknownPayments}` }));
             if (!god) {
                 const balances = el("div", null, el("h3", { text: "Действующие права и остатки" }));
+                balances.append(el("p", { text: `Доступно: ${account.remainingCredits} токенов · ${account.remainingFree} бесплатных вызовов` }));
+                const freeEnabled = plans.some(p => p.id === "free" && p.enabled);
                 for (const r of rights.content) {
-                    const entry = el("div", null, el("p", { text:
-                        `${r.source} · ${r.planId} · ${r.remaining} / ${r.quota} · до ${date(r.expires)}` }));
+                    const source = { free: "Бесплатный", paid: "Покупка", gift: "Подарок", compensation: "Компенсация", premium: "Вся история" }[r.source] || r.source;
+                    const unavailable = (r.source === "free" && !freeEnabled) ||
+                        (account.legacyBlocksOtherCredits && (r.source === "gift" || r.source === "compensation" || (r.source === "paid" && r.planId !== "legacy")));
+                    const state = r.status === "QUEUED" ? "будущий, пока недоступен" : unavailable ? "сейчас недоступен" : "доступен";
+                    const description = r.source === "premium" ? "Вся история · бессрочно" :
+                        `${source} · ${r.planId} · ${r.remaining} / ${r.quota} · ${state}${r.expires ? ` · до ${date(r.expires)}` : ""}${r.source === "gift" ? ` · полная история: ${r.temporaryPremium ? "да" : "нет"}` : ""}`;
+                    const entry = el("div", null, el("p", { text: description }));
                     if (["free", "paid", "gift"].includes(r.source)) {
                         const edit = el("form");
                         const operation = el("select", { "aria-label": "Изменение остатка" },
@@ -180,7 +188,7 @@
             if (!detail.purchases.length) purchases.append(el("p", { text: "Нет записей" }));
             children.push(purchases);
             children.push(list("Подарки", detail.gifts.map(g =>
-                `${g.plan} · до ${date(g.expires)} · ${g.revoked ? "отозван" : "выдан"}${god ? "" : ` · ${g.remaining} / ${g.quota}`}`)));
+                `${g.plan} · до ${date(g.expires)} · ${g.revoked ? "отозван" : "выдан"} · полная история: ${g.fullHistory ? "да" : "нет"}${god ? "" : ` · ${g.remaining} / ${g.quota}`}`)));
             if (!god) children.push(list("Компенсации", detail.compensations.map(g =>
                 `${g.remaining} / ${g.quota} · до ${date(g.expires)} · ${g.revoked ? "отозвана" : "начислена"}`)));
             if (!god) children.push(list("Последние операции", usage.content.map(u =>
