@@ -1,10 +1,20 @@
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
+import httpx
 
-from scheduled_delivery import chunks, confirmed_ids, deliver, groups
+from scheduled_delivery import DeliveryCheckUnavailable, chunks, confirmed_ids, deliver, groups
+from java_client import JavaBotClient, ScheduleCancelled
+
+
+def make_client(post):
+    with patch("java_client.httpx.AsyncClient"):
+        client = JavaBotClient()
+    client.bot_token = "test"
+    client._http_client.post = post
+    return client
 
 
 class Journal:
@@ -57,7 +67,7 @@ async def test_delivery_order_and_caption(tmp_path, count, text):
             media = json.loads(kwargs['data']['media'])
             return response(messages(len(media)))
         return response({'message_id': len(calls)})
-    client = SimpleNamespace(_post=post, bot_token='test', _tg_timeout=1)
+    client = make_client(post)
     journal = Journal()
     assert await deliver(client, journal, 'run', 1, paths, text) == 'confirmed'
     assert len(calls) == (1 if count <= 2 else 3)
@@ -78,7 +88,7 @@ async def test_lost_response_stops_replay(tmp_path):
     path = tmp_path / 'x'
     path.write_text('x')
     post = AsyncMock(side_effect=TimeoutError())
-    client = SimpleNamespace(_post=post, bot_token='test', _tg_timeout=1)
+    client = make_client(post)
     journal = Journal()
     assert await deliver(client, journal, 'run', 1, [(str(path), 'x')], 'text') == 'unknown'
     assert await deliver(client, journal, 'run', 1, [(str(path), 'x')], 'text') == 'unknown'
@@ -97,7 +107,7 @@ async def test_unicode_caption_and_cancel_before_text(tmp_path):
     path = tmp_path / 'x'
     path.write_text('x')
     post = AsyncMock(return_value=response({'message_id': 1}))
-    client = SimpleNamespace(_post=post, bot_token='test', _tg_timeout=1)
+    client = make_client(post)
     check = AsyncMock(side_effect=[True, False])
     assert await deliver(client, Journal(), 'run', 1, [(str(path), 'x')], '😀' * 1025, check) == 'cancelled'
     assert post.await_count == 1
@@ -115,12 +125,12 @@ async def test_failure_after_export(tmp_path, count, retry):
         n = len(kwargs.get("files", {}))
         result = [{"message_id": i + 1} for i in range(n)] if n > 1 else {"message_id": 1}
         return SimpleNamespace(status_code=200, json=lambda: {"ok": True, "result": result})
-    client = SimpleNamespace(_post=AsyncMock(side_effect=post), bot_token="test", _tg_timeout=10)
+    client = make_client(AsyncMock(side_effect=post))
     journal = Journal()
     for _ in range(2):
         assert await deliver(client, journal, "incident", 42, [(path, "x")] * count, "failure",
                              failed=True, retry_data=retry) == "confirmed"
-    calls = client._post.await_args_list
+    calls = client._http_client.post.await_args_list
     assert len(calls) == {1: 1, 2: 2, 11: 3}[count]
     data = calls[-1].kwargs["data"]
     assert data["caption" if count == 1 else "text"] == "failure"
@@ -143,7 +153,7 @@ async def test_another_question_button(tmp_path, count, text_size):
         if url.endswith('sendMediaGroup'):
             return response(messages(count))
         return response({'message_id': len(calls)})
-    client = SimpleNamespace(_post=post, bot_token='test', _tg_timeout=1)
+    client = make_client(post)
     journal = Journal()
     kwargs = dict(another_data='ai:another:1', another_label='Ещё вопрос')
     assert await deliver(client, journal, 'run', 1, paths, 'a' * text_size, **kwargs) == 'confirmed'
@@ -170,7 +180,7 @@ async def test_uncertain_text_after_document_keeps_document_receipt_and_blocks_r
     path = tmp_path / 'x'
     path.write_text('x')
     post = AsyncMock(side_effect=[response({'message_id': 9}), bad])
-    client = SimpleNamespace(_post=post, bot_token='test', _tg_timeout=1)
+    client = make_client(post)
     journal = Journal()
     for _ in range(2):
         assert await deliver(client, journal, 'run', 1, [(path, 'x')], 'a' * 1025) == 'unknown'
@@ -182,7 +192,7 @@ async def test_uncertain_text_after_document_keeps_document_receipt_and_blocks_r
 @pytest.mark.asyncio
 async def test_rejects_empty_or_invalid_parts_without_resending(tmp_path):
     post = AsyncMock(return_value=response(None))
-    client = SimpleNamespace(_post=post, bot_token='test', _tg_timeout=1)
+    client = make_client(post)
     path = tmp_path / 'doc'
     path.write_text('hello')
     journal = Journal()
@@ -197,3 +207,50 @@ async def test_rejects_empty_or_invalid_parts_without_resending(tmp_path):
     assert await deliver(client, journal, 'second', 1, [(path, 'doc')]) == 'unknown'
     assert await deliver(client, journal, 'second', 1, [(path, 'doc')]) == 'unknown'
     post.assert_awaited_once()
+
+@pytest.mark.asyncio
+async def test_check_failure_after_file_preserves_partial_delivery(tmp_path):
+    path = tmp_path / "file"
+    path.write_text("export")
+    post = AsyncMock(return_value=response({"message_id": 1}))
+    client = make_client(post)
+    journal = Journal()
+    check = AsyncMock(side_effect=[True, OSError("offline")])
+    with pytest.raises(DeliveryCheckUnavailable):
+        await deliver(client, journal, "run", 1, [(str(path), "file")], "a" * 1025, check)
+    assert journal.states["run:files:0"] == "confirmed"
+    assert post.await_count == 1
+    assert await deliver(client, journal, "run", 1, [(str(path), "file")], "a" * 1025,
+                         AsyncMock(return_value=True)) == "confirmed"
+    assert post.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [b"{", b"{}"])
+async def test_malformed_check_after_file_preserves_journal(tmp_path, body):
+    path = tmp_path / "file"
+    path.write_text("export")
+    post = AsyncMock(return_value=response({"message_id": 1}))
+    client = make_client(post)
+    journal = Journal()
+    checks = iter([httpx.Response(200, json={"status": "ready"}), httpx.Response(200, content=body)])
+
+    async def current():
+        return next(checks).json()["status"] == "ready"
+
+    with pytest.raises(DeliveryCheckUnavailable):
+        await deliver(client, journal, "run", 1, [(str(path), "file")], "a" * 1025,
+                      current)
+    assert journal.states["run:files:0"] == "confirmed"
+    assert post.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_schedule_cancelled_is_not_a_check_failure(tmp_path):
+    path = tmp_path / "file"
+    path.write_text("export")
+    client = make_client(AsyncMock())
+    with pytest.raises(ScheduleCancelled):
+        await deliver(client, Journal(), "run", 1, [(str(path), "file")],
+                      check_current=AsyncMock(side_effect=ScheduleCancelled()))
+    client._http_client.post.assert_not_awaited()

@@ -16,8 +16,9 @@ from config import settings
 from delivery_journal import DeliveryJournal
 from java_client import JavaBotClient
 from main import ExportWorker
+from message_cache import MessageCache
 from models import ExportedMessage, ExportRequest
-from queue_consumer import QueueConsumer
+from queue_consumer import QueueConsumer, _CLAIM_JOB_SCRIPT
 
 
 @pytest.fixture
@@ -26,13 +27,269 @@ async def client(monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "EXPORT_MIN_FREE_DISK_MB", 1)
     bot = JavaBotClient()
     bot.bot_token = "test"
-    bot._post = AsyncMock(return_value=httpx.Response(
+    bot._http_client.post = AsyncMock(return_value=httpx.Response(
         200, json={"ok": True, "result": {"message_id": 71}},
     ))
     try:
         yield bot
     finally:
         await bot._http_client.aclose()
+
+
+@pytest.fixture
+async def cached_worker(client, tmp_path, monkeypatch):
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        pytest.skip("requires a disposable Redis service in CI")
+    monkeypatch.setattr(settings, "WORKER_DIRECT_CACHE_EXPORT", True)
+    monkeypatch.setattr(settings, "CACHE_DB_PATH", str(tmp_path / "cache.db"))
+    monkeypatch.setenv("AI_ANALYSIS_ENABLED", "false")
+    cache = MessageCache(db_path=settings.CACHE_DB_PATH, artifact_enabled=False)
+    await cache.initialize()
+    redis = aioredis.from_url("redis://localhost:6379/13", decode_responses=True)
+    async with redis:
+        await redis.flushdb()
+        queue = QueueConsumer()
+        queue.redis_client = redis
+        worker = ExportWorker()
+        worker.initialize = AsyncMock(return_value=True)
+        worker.cleanup = AsyncMock()
+        worker._LIVENESS_FILE = tmp_path / "liveness"
+        worker.queue_consumer = queue
+        worker.control_redis = redis
+        worker.message_cache = cache
+        worker.java_client = client
+        worker._delivery_journal = DeliveryJournal(tmp_path / "finalizations.db")
+        worker._verify_and_normalize_chat = AsyncMock(side_effect=lambda job: (True, job, {}, None))
+        worker._create_tracker = AsyncMock(return_value=None)
+        worker._covers_history = AsyncMock(return_value=False)
+        worker._update_all_queue_positions = AsyncMock()
+        worker._cache_stats_loop = AsyncMock()
+        worker._retry_scheduled_acks = AsyncMock()
+        worker._retire_scheduled_deliveries = AsyncMock()
+        client.delivery_receipt = worker._record_delivery_receipt
+        client.notify_user_failure = AsyncMock()
+        try:
+            yield worker
+        finally:
+            await cache.close()
+
+
+@pytest.fixture
+async def cached_pair(cached_worker):
+    worker = cached_worker
+    queue, redis, cache = worker.queue_consumer, worker.control_redis, worker.message_cache
+
+    async def history(**kwargs):
+        assert kwargs["min_id"] == 1
+        for message in ():
+            yield message
+
+    worker.telegram_client = SimpleNamespace(get_messages_count=AsyncMock(return_value=1), get_chat_history=history)
+    for user in (41, 42):
+        job = ExportRequest(task_id=f"cached_{user}", user_id=user, user_chat_id=user, chat_id=-user)
+        await cache.store_messages(job.chat_id, [
+            ExportedMessage(id=1, date="2026-03-01T12:00:00", text=f"private-{user}"),
+        ])
+        await redis.rpush(queue.queue_name, job.model_dump_json())
+        await redis.set(f"active_export:{user}", job.task_id)
+    return worker
+
+
+async def test_cached_uploads_finish_out_of_order_without_crossing_receipts(cached_pair, client):
+    worker = cached_pair
+    redis = worker.control_redis
+    first_upload = asyncio.Event()
+    release_first = asyncio.Event()
+    second_done = asyncio.Event()
+    bodies = {}
+
+    async def post(url, **kwargs):
+        assert url.endswith("/sendDocument")
+        user = int(kwargs["data"]["chat_id"])
+        bodies[user] = kwargs["files"]["document"][1].read()
+        if user == 41:
+            first_upload.set()
+            await release_first.wait()
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": user + 100}})
+
+    commit = worker._commit_confirmed_delivery
+
+    async def committed(job, receipt):
+        result = await commit(job, receipt)
+        if job.user_id == 42 and result:
+            second_done.set()
+        return result
+
+    client._http_client.post.side_effect = post
+    worker._commit_confirmed_delivery = committed
+    runner = asyncio.create_task(worker.run())
+    try:
+        await asyncio.wait_for(first_upload.wait(), 5)
+        await asyncio.wait_for(second_done.wait(), 5)
+        assert await redis.smembers("staging:jobs") == {"cached_41"}
+        assert await redis.get("active_export:41") == "cached_41"
+        assert not await redis.exists("active_export:42")
+    finally:
+        worker.running = False
+        release_first.set()
+        await asyncio.wait_for(runner, 5)
+    assert client._http_client.post.await_count == 2
+    client.notify_user_failure.assert_not_called()
+    assert not await redis.exists("staging:jobs", "active_export:41", "active_processing_job")
+    for user in (41, 42):
+        assert f"private-{user}".encode() in bodies[user]
+        assert f"private-{83 - user}".encode() not in bodies[user]
+        assert await redis.exists(f"job:completed:cached_{user}")
+        assert await redis.hget(f"job:delivery-receipts:cached_{user}", "export_history.txt") == str(user + 100)
+
+
+async def test_lost_claim_during_upload_finalizes_before_staging_recovery(cached_pair, client):
+    """The queue connection drops after LMOVE while Telegram confirms another job."""
+    worker = cached_pair
+    queue, redis = worker.queue_consumer, worker.control_redis
+    queue.redis_url = "redis://localhost:6379/13"
+    assert await queue.connect()
+    original_eval = queue.redis_client.eval
+    reconnect = queue.connect
+    commit = worker._commit_confirmed_delivery
+    first_upload, disconnected, pending, done = (asyncio.Event() for _ in range(4))
+    recipients, commits = [], []
+
+    async def lose_second_claim(script, *args):
+        result = await original_eval(script, *args)
+        if script == _CLAIM_JOB_SCRIPT and result and "cached_42" in result[1]:
+            await first_upload.wait()
+            raise aioredis.TimeoutError("lost reply after LMOVE")
+        return result
+
+    async def reconnect_after_confirmation():
+        disconnected.set()
+        await pending.wait()
+        return await reconnect()
+
+    async def post(url, **kwargs):
+        user = int(kwargs["data"]["chat_id"])
+        recipients.append(user)
+        if user == 41:
+            first_upload.set()
+            await disconnected.wait()
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": user + 100}})
+
+    async def committed(job, receipt):
+        result = await commit(job, receipt)
+        commits.append((job.user_id, result))
+        if not result:
+            pending.set()
+        if job.user_id == 42 and result:
+            done.set()
+        return result
+
+    queue.redis_client.eval = lose_second_claim
+    queue.connect = reconnect_after_confirmation
+    worker._commit_confirmed_delivery = committed
+    client._http_client.post.side_effect = post
+    runner = asyncio.create_task(worker.run())
+    try:
+        await asyncio.wait_for(done.wait(), 10)
+    finally:
+        disconnected.set()
+        pending.set()
+        worker.running = False
+        try:
+            await asyncio.wait_for(runner, 5)
+        finally:
+            await queue.disconnect()
+    assert recipients == [41, 42]
+    assert commits == [(41, False), (41, True), (42, True)]
+    client.notify_user_failure.assert_not_called()
+    assert not worker._pending_deliveries
+    assert not await redis.exists("staging:jobs", queue.queue_name + "_recovery_review", "active_processing_job")
+    for user in recipients:
+        assert await redis.exists(f"job:completed:cached_{user}")
+        assert not await redis.exists(f"active_export:{user}")
+        assert await redis.hget(f"job:delivery-receipts:cached_{user}", "export_history.txt") == str(user + 100)
+
+
+async def test_manual_export_completes_during_own_scheduled_recap(cached_worker, client, tmp_path, monkeypatch):
+    """Same chat, same recipient, one suspended recap and another subscription queued."""
+    monkeypatch.setenv("AI_ANALYSIS_ENABLED", "true")
+    worker = cached_worker
+    queue, redis, cache = worker.queue_consumer, worker.control_redis, worker.message_cache
+    client.scheduled_ack_journal = DeliveryJournal(tmp_path / "acks.db")
+    waiting, release, completed = (asyncio.Event() for _ in range(3))
+    trace = []
+    commit = worker._commit_confirmed_delivery
+
+    async def committed(job, receipt):
+        result = await commit(job, receipt)
+        if result and job.source == "bot":
+            completed.set()
+        return result
+
+    async def post(url, **kwargs):
+        if url.endswith("/prepare"):
+            assert "scheduled-content" in kwargs["json"]["text"]
+            trace.append("prepare")
+            return httpx.Response(200, request=httpx.Request("POST", url), json={"status": "pending"})
+        if url.endswith("/ack"):
+            trace.append("ack")
+            return httpx.Response(200)
+        assert url.endswith("/sendDocument")
+        assert int(kwargs["data"]["chat_id"]) == 41
+        body = kwargs["files"]["document"][1].read()
+        if kwargs["data"].get("caption") == "recap":
+            assert b"scheduled-content" in body and b"manual-content" not in body
+            trace.append("scheduled")
+        else:
+            assert b"manual-content" in body and b"scheduled-content" not in body
+            trace.append("manual")
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": len(trace)}})
+
+    async def status(url, **kwargs):
+        assert url.endswith("/scheduled_41")
+        waiting.set()
+        await release.wait()
+        return httpx.Response(200, request=httpx.Request("GET", url),
+                              json={"status": "ready", "text": "recap", "deliveryId": "id"})
+
+    worker._commit_confirmed_delivery = committed
+    client._http_client.post.side_effect = post
+    client._http_client.get = AsyncMock(side_effect=status)
+    await cache.store_messages(-41, [
+        ExportedMessage(id=1, date="2026-03-01T12:00:00", text="scheduled-content"),
+        ExportedMessage(id=2, date="2026-03-02T12:00:00", text="manual-content"),
+    ])
+    await cache.mark_date_range_checked(-41, "2026-03-01", "2026-03-02")
+    scheduled = ExportRequest(
+        task_id="scheduled_41", user_id=41, user_chat_id=41, chat_id=-41, source="subscription",
+        subscription_id=7, from_date="2026-03-01T00:00:00", to_date="2026-03-01T23:59:59",
+    )
+    pending = scheduled.model_copy(update={"task_id": "pending_41", "subscription_id": 8})
+    manual = ExportRequest(
+        task_id="cached_41", user_id=41, user_chat_id=41, chat_id=-41,
+        from_date="2026-03-02T00:00:00", to_date="2026-03-02T23:59:59",
+    )
+    await redis.rpush(queue.subscription_queue_name, scheduled.model_dump_json())
+    runner = asyncio.create_task(worker.run())
+    try:
+        await asyncio.wait_for(waiting.wait(), 5)
+        await redis.rpush(queue.subscription_queue_name, pending.model_dump_json())
+        await redis.set("active_export:41", manual.task_id)
+        await redis.rpush(queue.queue_name, manual.model_dump_json())
+        await asyncio.wait_for(completed.wait(), 5)
+        assert trace == ["prepare", "manual"]
+        assert not await redis.exists("active_export:41", "job:delivery-started:scheduled_41")
+        assert await redis.smembers("staging:jobs") == {scheduled.task_id}
+        assert await redis.llen(queue.subscription_queue_name) == 1
+    finally:
+        worker.running = False
+        release.set()
+        await asyncio.wait_for(runner, 5)
+    assert trace == ["prepare", "manual", "scheduled", "ack"]
+    assert client.scheduled_ack_journal.pending_scheduled_acks() == []
+    assert not await redis.exists("staging:jobs", "active_processing_job")
+    assert await redis.exists("job:completed:cached_41", "job:completed:scheduled_41") == 2
+    client.notify_user_failure.assert_not_called()
 
 
 @pytest.mark.parametrize(("interrupt", "direct"), [
@@ -51,13 +308,14 @@ async def test_delivery_outcome_survives_next_queue_poll(client, tmp_path, monke
         if interrupt == "last_receipt":
             monkeypatch.setattr(settings, "CACHE_DB_PATH", str(tmp_path / "cache.db"))
             # The Java scheduler is outside this queue-to-Telegram test.
-            async def current(url, *, params, headers):
+            async def current(url, *, params, headers, timeout):
                 assert url.endswith("/scheduled-recaps/boundary/current")
                 assert params == {"owner": 41, "subscriptionId": 81}
+                assert timeout == 30
                 return httpx.Response(200, request=httpx.Request("GET", url), json={"current": True})
 
             monkeypatch.setattr(client._http_client, "get", current)
-            client._post.return_value = httpx.Response(
+            client._http_client.post.return_value = httpx.Response(
                 200, json={"ok": True, "result": [{"message_id": 71}, {"message_id": 72}]},
             )
             job = ExportRequest(
@@ -89,7 +347,11 @@ async def test_delivery_outcome_survives_next_queue_poll(client, tmp_path, monke
         if direct:
             monkeypatch.setattr(settings, "WORKER_DIRECT_CACHE_EXPORT", True)
             worker.message_cache = MagicMock(enabled=True)
-            worker._last_export_direct_cache_eligible = True
+            async def direct_cache(*args):
+                worker._job.direct = True
+                return worker._run_cache_aware_export.return_value
+
+            worker._run_cache_aware_export.side_effect = direct_cache
             client._stream_messages_to_cleaned_text = AsyncMock(return_value=str(output))
         client.notify_user_failure = AsyncMock()
         monkeypatch.setenv("AI_ANALYSIS_ENABLED", "true" if interrupt == "optional_offer" else "false")
@@ -113,26 +375,26 @@ async def test_delivery_outcome_survives_next_queue_poll(client, tmp_path, monke
             async def post_with_stalled_bind(url, **kwargs):
                 if url.endswith("/ai/bind"):
                     await stall()
-                return client._post.return_value
+                return client._http_client.post.return_value
 
-            client._post.side_effect = post_with_stalled_bind
+            client._http_client.post.side_effect = post_with_stalled_bind
         elif interrupt == "upload":
-            client._post.side_effect = stall
+            client._http_client.post.side_effect = stall
         elif interrupt in ("partial", "last_receipt"):
             monkeypatch.setattr("java_client.TELEGRAM_MAX_FILE_SIZE_BYTES", 5)
             output.write_text("abcdёж", encoding="utf-8")
 
             async def submit(*args, **kwargs):
-                if interrupt == "partial" and client._post.await_count == 2:
+                if interrupt == "partial" and client._http_client.post.await_count == 2:
                     await stall()
-                return client._post.return_value
+                return client._http_client.post.return_value
 
             async def record(task_id, filename, message_id):
                 if interrupt == "last_receipt" and filename.startswith("part2_"):
                     await stall()
                 await worker._record_delivery_receipt(task_id, filename, message_id)
 
-            client._post.side_effect = submit
+            client._http_client.post.side_effect = submit
             client.delivery_receipt = record
         else:
             unlink = os.unlink
@@ -164,16 +426,16 @@ async def test_delivery_outcome_survives_next_queue_poll(client, tmp_path, monke
         assert await queue.get_job() is None
         if interrupt in ("partial", "last_receipt"):
             if job.subscription_id:
-                client._post.assert_awaited_once()
-                assert client._post.await_args.args[0].endswith("/sendMediaGroup")
+                client._http_client.post.assert_awaited_once()
+                assert client._http_client.post.await_args.args[0].endswith("/sendMediaGroup")
             else:
-                assert client._post.await_count == 2
+                assert client._http_client.post.await_count == 2
             name = "export_2026-03-01_2026-03-02.txt" if job.subscription_id else "export_history.txt"
             assert await redis.hgetall("job:delivery-receipts:boundary") == {f"part1_{name}": "71"}
         elif interrupt == "optional_offer":
-            assert client._post.await_count == 2
+            assert client._http_client.post.await_count == 2
         else:
-            client._post.assert_awaited_once()
+            client._http_client.post.assert_awaited_once()
         assert not await redis.exists("job:failed:boundary")
         client.notify_user_failure.assert_not_awaited()
         if interrupt in ("upload", "partial"):
@@ -212,7 +474,7 @@ async def test_plain_exports_observe_disk_reserve_before_staging(client, tmp_pat
         with pytest.raises(OSError):
             await client._send_file_path_to_user(41, "split", str(path), "export.txt")
         assert not list(tmp_path.glob("tg_part_*"))
-    client._post.assert_not_awaited()
+    client._http_client.post.assert_not_awaited()
 
 
 async def test_jsonl_flush_failure_discards_partial_spool(tmp_path, monkeypatch):

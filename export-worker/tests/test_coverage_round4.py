@@ -1212,7 +1212,7 @@ class TestQueueConsumerEdges:
 
     async def test_disconnect_exception_swallowed(self):
         qc = self._make()
-        qc.redis_client.close = AsyncMock(side_effect=RuntimeError("r"))
+        qc.redis_client.aclose = AsyncMock(side_effect=RuntimeError("r"))
         await qc.disconnect()
 
     async def test_disconnect_no_client(self):

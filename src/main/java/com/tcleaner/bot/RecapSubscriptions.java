@@ -252,6 +252,13 @@ class RecapSubscriptions {
                 """, (rs, row) -> new RenewalCancellation(rs.getLong(1),rs.getString(2)));
     }
 
+    void deferCancellation(RenewalCancellation cancellation, int seconds) {
+        db.update("""
+                UPDATE recap_checkouts SET cancel_retry_at=MAX(cancel_retry_at,unixepoch()+?)
+                WHERE owner=? AND first_charge=? AND cancel_retry_at IS NOT NULL
+                """, seconds, cancellation.owner(), cancellation.charge());
+    }
+
     void renewalCancelled(RenewalCancellation cancellation) {
         setCancelled(cancellation.owner(), cancellation.charge(), true);
     }

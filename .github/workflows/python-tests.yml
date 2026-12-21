@@ -56,6 +56,7 @@ jobs:
             tests/test_json_converter.py \
             tests/test_rich_page_text.py \
             tests/test_export_worker.py \
+            tests/test_export_pipeline.py \
             tests/test_message_cache.py \
             tests/test_date_coverage_regression.py \
             tests/test_cold_cache_completeness.py \
@@ -69,6 +70,8 @@ jobs:
             tests/test_preserve_links.py \
             tests/test_scheduled_delivery.py \
             tests/test_scheduled_delivery_journal.py \
+            tests/test_scheduled_ack_backoff.py \
+            tests/test_scheduled_retention.py \
             tests/test_scheduled_export_integration.py \
             tests/test_ai_export_offer.py \
             tests/test_coverage_gaps.py \
@@ -133,6 +136,8 @@ jobs:
         run: |
           cd export-worker
           pytest tests/test_integration.py -v --tb=short
+          TEST_RECOVERY_REDIS_URL=redis://localhost:6379/15 pytest \
+            tests/test_subscription_empty_export.py::test_empty_schedule_network_failure_requeues_staging -v --tb=short
 
   e2e:
     name: Python E2E Tests

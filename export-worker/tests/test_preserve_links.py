@@ -81,7 +81,7 @@ async def test_same_chat_keeps_one_artifact_for_simultaneous_plain_and_linked_ex
     monkeypatch.setattr(settings, "EXPORT_TEMP_DIR", str(output_dir))
     cache = MessageCache(str(tmp_path / "messages.db"), artifact_enabled=True, artifact_min_bytes=1)
     await cache.initialize()
-    client = JavaBotClient.__new__(JavaBotClient)
+    client = JavaBotClient()
     client._mkstemp = lambda suffix, prefix: tempfile.mkstemp(suffix=suffix, prefix=prefix, dir=output_dir)
     client.bot_token = "test-token"
     delivered = {}
@@ -116,6 +116,7 @@ async def test_same_chat_keeps_one_artifact_for_simultaneous_plain_and_linked_ex
         assert len(list((tmp_path / "artifacts").glob("*.txt"))) == 1
         assert not list((tmp_path / "output").iterdir())
     finally:
+        await client.aclose()
         await cache.close()
 
 

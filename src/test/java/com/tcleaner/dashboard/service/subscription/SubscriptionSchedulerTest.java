@@ -714,6 +714,47 @@ class SubscriptionSchedulerTest {
     }
 
     @Test
+    void onlySuccessfulEnqueuesConsumeTheLastQueueSlot() {
+        var since = Instant.now().minus(Duration.ofHours(25));
+        var time = mskHhMm(4);
+        var missing = activeSub(1L, 10L, 999L, 24, time, since, null);
+        var eligible = activeSub(2L, 20L, 800L, 24, time, since, null);
+        var deferred = activeSub(3L, 30L, 800L, 24, time, since, null);
+        when(jobProducer.getSubscriptionQueueLength()).thenReturn(99L);
+        when(repository.findDueForRun(any())).thenReturn(List.of(missing, eligible, deferred));
+        when(chatRepository.findAllById(any())).thenReturn(List.of(chat(800L, "@chat800")));
+        when(subscriptionService.claimRun(anyLong(), eq(1L), any(), any())).thenReturn(true);
+        when(subscriptionService.finishDispatch(eq(1L), any())).thenReturn(false);
+
+        scheduler.runDueSubscriptions();
+
+        verify(subscriptionService).finishDispatch(eq(1L), any());
+        verify(subscriptionService, never()).recordFailure(anyLong());
+        verify(jobProducer).enqueueSubscription(eq(20L), eq(20L), eq("@chat800"), isNull(), any(), any(), eq(2L), eq(false));
+        verify(subscriptionService, never()).claimRun(eq(3L), anyLong(), any(), any());
+    }
+
+    @Test
+    void expiredAccessClosesThePendingDispatchWithoutPenalizingTheSubscription() {
+        var claimed = Instant.now().minus(Duration.ofDays(5));
+        var sub = activeSub(440L, 80L, 800L, 24, "10:00", claimed.minus(Duration.ofDays(1)), null);
+        sub.setDispatchPending(true);
+        sub.setDispatchPeriodHours(24);
+        sub.setLastRunAt(claimed);
+        when(repository.existsByIdAndVersionAndStatusAndDispatchPendingTrue(440L, 1L, SubscriptionStatus.ACTIVE))
+                .thenReturn(true);
+        when(repository.findDueForRun(any())).thenReturn(List.of(sub));
+        when(chatRepository.findAllById(any())).thenReturn(List.of(chat(800L, "@chat800")));
+        when(jobProducer.enqueueSubscription(eq(80L), eq(80L), eq("@chat800"), isNull(), any(), any(), eq(440L), eq(false)))
+                .thenThrow(new com.tcleaner.bot.ExportAccess.PremiumRequired());
+
+        scheduler.runDueSubscriptions();
+
+        verify(subscriptionService).finishDispatch(440L, claimed);
+        verify(subscriptionService, never()).recordFailure(anyLong());
+    }
+
+    @Test
     void pendingRunBypassesCurrentTimeWindowAndRetriesTheOriginalInterval() {
         var sub = activeSub(440L, 80L, 800L, 24, mskHhMm(360),
                 Instant.now().minus(Duration.ofHours(25)), null);
@@ -781,6 +822,9 @@ class SubscriptionSchedulerTest {
         sub.setLastSuccessAt(now.minusSeconds(90000));
         sub.setLastFailureAt(now.minusSeconds(180000));
         assertThat(scheduler.isPeriodElapsed(sub, now)).isTrue();
+        sub.setLastFailureAt(now.minusSeconds(300));
+        assertThat(scheduler.isPeriodElapsed(sub, now)).isFalse();
+        sub.setLastFailureAt(null);
         sub.setLastRunAt(now.minusSeconds(300));
         assertThat(scheduler.isPeriodElapsed(sub, now)).isFalse();
     }

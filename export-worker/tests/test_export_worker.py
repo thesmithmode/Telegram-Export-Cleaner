@@ -269,9 +269,9 @@ class TestQueueMessageReferencePersistence:
 class TestCancellationSendBarrier:
 
     @pytest.fixture
-    def prepared_client(self, tmp_path):
+    async def prepared_client(self, tmp_path):
         from java_client import JavaBotClient
-        client = JavaBotClient.__new__(JavaBotClient)
+        client = JavaBotClient()
         client.bot_token = "test"
         client.notify_empty_export = AsyncMock()
         client._deliver_export = AsyncMock()
@@ -281,7 +281,10 @@ class TestCancellationSendBarrier:
         cleaned.write_text("synthetic")
         client._stream_to_temp_json = AsyncMock(return_value=str(source))
         client._upload_file_to_java = AsyncMock(return_value=str(cleaned))
-        return client
+        try:
+            yield client
+        finally:
+            await client.aclose()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("count", [0, 1])
@@ -1041,10 +1044,12 @@ async def test_process_job_deadline_distinguishes_early_timeout_delivery_cancel_
     worker.process_job = AsyncMock(side_effect=TimeoutError("rpc timeout"))
     with pytest.raises(TimeoutError, match="rpc timeout"):
         await worker._process_job_with_deadline(job)
-    assert worker._executing_job is None
+    assert worker._job.request is None
 
     async def exceed_deadline(_job):
-        await asyncio.sleep(0.01)
+        # The job can finish only when the watchdog cancels it; two expired
+        # sleeps can otherwise both complete after a busy runner resumes.
+        await asyncio.Event().wait()
 
     worker.process_job = exceed_deadline
     worker.control_redis = AsyncMock()
@@ -1063,7 +1068,7 @@ async def test_process_job_deadline_distinguishes_early_timeout_delivery_cancel_
     worker.is_cancelled = AsyncMock(return_value=False)
     await worker._process_job_with_deadline(job)
     worker._handle_unexpected_error.assert_awaited_once()
-    assert worker._executing_job is None
+    assert worker._job.request is None
 
 
 @pytest.mark.asyncio
@@ -1076,7 +1081,9 @@ async def test_deadline_redis_outage_schedules_staging_recovery(monkeypatch):
     worker.control_redis.exists.side_effect = ConnectionError("Redis unavailable")
 
     async def slow(_job):
-        await asyncio.sleep(0.1)
+        # The job can finish only when the watchdog cancels it; two expired
+        # sleeps can otherwise both complete after a busy runner resumes.
+        await asyncio.Event().wait()
 
     worker.process_job = slow
     with pytest.raises(ConnectionError):
@@ -1111,12 +1118,12 @@ def test_message_count_timeout_budget_is_bounded_and_never_shortens_base():
     assert ExportWorker._timeout_for_message_count(1800, 10_000_000) == 6 * 60 * 60
 
     worker = ExportWorker()
-    worker._job_timeout_state = {
+    worker._job.timeout = {
         "task_id": "budget", "started": 100.0, "base_timeout": 1800.0,
         "deadline": 1900.0, "idle_pause_until": 100.0,
     }
     worker._apply_known_message_count(100_000)
-    assert worker._job_timeout_state["deadline"] == 2700.0
+    assert worker._job.timeout["deadline"] == 2700.0
 
 
 @pytest.mark.asyncio
@@ -1131,12 +1138,12 @@ async def test_job_watchdog_excludes_known_floodwait_from_idle_budget_but_not_ab
         clock[0] += seconds
 
     monkeypatch.setattr("main.asyncio.sleep", advance)
-    worker._job_timeout_state = {
+    worker._job.timeout = {
         "task_id": "flood", "idle_pause_until": 100.0, "started": 100.0,
         "base_timeout": 20.0, "deadline": 120.0,
     }
     await worker._floodwait_callback("flood", None)(5)
-    assert worker._job_timeout_state["idle_pause_until"] == 105.0
+    assert worker._job.timeout["idle_pause_until"] == 105.0
     state = {
         "stage": "fetch",
         "deadline": 120.0,
@@ -1172,7 +1179,7 @@ async def test_job_watchdog_allows_forty_minutes_of_real_progress(monkeypatch):
         "last_progress": 100.0, "idle_anchor": 100.0, "idle_last_check": 100.0,
         "idle_elapsed": 0.0, "idle_pause_until": 100.0, "timeout_reason": None,
     }
-    worker._job_timeout_state = state
+    worker._job.timeout = state
     worker._apply_known_message_count(100_000)
 
     async def advance(_seconds):
@@ -1231,8 +1238,8 @@ async def test_deadline_wrapper_cleans_up_processing_when_worker_is_stopped():
     with pytest.raises(asyncio.CancelledError):
         await task
     assert finished.is_set()
-    assert worker._executing_job is None
-    assert worker._job_timeout_state is None
+    assert worker._job.request is None
+    assert worker._job.timeout is None
 
 
 @pytest.mark.asyncio
@@ -3396,7 +3403,9 @@ async def test_queue_position_updater_coalesces_to_latest_claim():
 
     assert worker.queue_consumer.get_pending_jobs.await_count == 2
     assert any(task_id == "active-latest" and position == 0 for task_id, position, _ in delivered)
-    assert len(delivered) == 6
+    # The first snapshot became stale during the first notice.
+    assert len(delivered) == 4
+    assert delivered[1][0] == "active-latest"
 
 
 @pytest.mark.asyncio
@@ -3505,8 +3514,8 @@ async def test_crash_during_conversion_leaves_staging_recoverable(direct, monkey
     worker._covers_history = AsyncMock(return_value=True)
     worker.heartbeat = AsyncMock()
     worker.message_cache = MagicMock(enabled=True)
-    worker._last_export_direct_cache_eligible = direct
-    worker._last_export_cache_context = None
+    worker._job.direct = direct
+    worker._job.cache_context = None
     monkeypatch.setattr("main.settings.WORKER_DIRECT_CACHE_EXPORT", direct)
     job = ExportRequest(task_id="convert-crash", user_id=42, user_chat_id=42, chat_id=100)
     method = "_stream_messages_to_cleaned_text" if direct else "_stream_to_temp_json"
@@ -3817,7 +3826,8 @@ async def test_failed_conversion_respects_cancel_accepted_during_upload(monkeypa
     worker.queue_consumer.redis_client = redis
     worker._covers_history = AsyncMock(return_value=False)
     worker.heartbeat = AsyncMock()
-    worker.java_client = JavaBotClient.__new__(JavaBotClient)
+    with patch("java_client.httpx.AsyncClient"):
+        worker.java_client = JavaBotClient()
     worker.java_client.bot_token = "test-token"
     worker.java_client.notify_user_failure = AsyncMock()
     job = ExportRequest(task_id="export_1234567890abcdef", user_id=42, user_chat_id=42, chat_id=100)

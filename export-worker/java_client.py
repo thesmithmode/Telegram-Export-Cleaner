@@ -9,19 +9,23 @@ import shutil
 import tempfile
 import time
 import unicodedata
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, Union, AsyncIterator, Callable, Awaitable
+from weakref import WeakValueDictionary
 
 import httpx
 from redis.exceptions import RedisError
 
 from worker_i18n import msg
 from config import settings
+from export_timing import measure, record_upload
 from models import ExportedMessage, SendResponsePayload
 from linked_workspace import current_linked_workspace
+from scheduled_delivery import DeliveryCheckUnavailable, ScheduleCancelled, check_current_run, confirmed_ids
+from delivery_journal import DeliveryJournal
 from text_format import (
     format_cached_message_line,
     format_linked_message_line,
@@ -122,8 +126,14 @@ def _remove_temporary_file(path: str) -> None:
         logger.warning("Temporary export cleanup failed: %s", _safe_err(exc))
 
 
-class ScheduleCancelled(Exception):
-    """The owner paused, removed or superseded the scheduled run."""
+def _short_retry_after(response) -> Optional[int]:
+    if response.status_code != 429:
+        return None
+    try:
+        seconds = response.json()["parameters"]["retry_after"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    return seconds if type(seconds) is int and 1 <= seconds <= 60 else None
 
 
 class JavaBotClient:
@@ -134,6 +144,8 @@ class JavaBotClient:
     def __init__(self, timeout: int = 3600, max_retries: int = 3):
         self.delivery_receipt = None
         self.scheduled_ack_journal = None
+        self._recipient_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
+        self._uploads_after = 0.0
         self.base_url = settings.JAVA_API_BASE_URL.rstrip("/")
         self.timeout = timeout
         self.max_retries = max_retries
@@ -153,11 +165,21 @@ class JavaBotClient:
         self._tg_timeout = httpx.Timeout(timeout=300.0, read=300.0, write=300.0, connect=30.0)
         logger.info(f"Java API Client initialized (O(1) Memory, Timeout: {self.timeout}s)")
 
+    async def _wait_upload_pause(self) -> None:
+        # A concurrent rejection can extend the pause while we sleep.
+        observed = 0.0
+        while observed < self._uploads_after:
+            observed = self._uploads_after
+            remaining = observed - time.monotonic()
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+
     async def _post(self, url: str, **kwargs):
         terminal_message = kwargs.pop("_terminal_message", False)
         background = kwargs.pop("_background", False)
         wait_for_progress_slot = kwargs.pop("_wait_for_progress_slot", False)
         abort_if = kwargs.pop("_abort_if", None)
+        before_upload = kwargs.pop("_before_upload", None)
 
         async def admit_bot_api_call() -> None:
             if self.bot_rate_redis is None or not url.startswith("https://api.telegram.org/"):
@@ -193,19 +215,44 @@ class JavaBotClient:
                 # Telegram's explicit 429 handling still applies.
                 logger.warning("Bot API rate limiter unavailable in Redis")
 
-        await admit_bot_api_call()
+        is_upload = url.startswith("https://api.telegram.org/") and url.endswith(("/sendDocument", "/sendMediaGroup"))
+        if is_upload:
+            while True:
+                with measure("upload_wait"):
+                    await self._wait_upload_pause()
+                    deadline = self._uploads_after
+                    await admit_bot_api_call()
+                if deadline != self._uploads_after:
+                    continue
+                # Check the schedule and claim the journal after admission.
+                # A concurrent rejection during that check requires a fresh
+                # slot and a fresh check, but never a second journal claim.
+                if before_upload is not None and not await before_upload():
+                    return None
+                if deadline == self._uploads_after:
+                    break
+        else:
+            await admit_bot_api_call()
         if abort_if and await abort_if():
             return None
         if wait_for_progress_slot:
             async with asyncio.timeout(_PROGRESS_REQUEST_TIMEOUT):
                 return await self._http_client.post(url, **kwargs)
-        response = await self._http_client.post(url, **kwargs)
+        if is_upload:
+            with measure("upload"):
+                response = await self._http_client.post(url, **kwargs)
+            count = len(kwargs.get("files", {}))
+            if response.status_code == 429:
+                record_upload(0, throttled=True)
+                if delay := _short_retry_after(response):
+                    self._uploads_after = max(self._uploads_after, time.monotonic() + delay)
+            elif count and confirmed_ids(response, count):
+                record_upload(count)
+        else:
+            response = await self._http_client.post(url, **kwargs)
         if terminal_message and url.endswith("/sendMessage") and response.status_code == 429:
-            try:
-                retry_after = response.json()["parameters"]["retry_after"]
-            except (ValueError, KeyError, TypeError):
-                return response
-            if type(retry_after) is not int or not 1 <= retry_after <= 60:
+            retry_after = _short_retry_after(response)
+            if not retry_after:
                 return response
             await asyncio.sleep(retry_after)
             await admit_bot_api_call()
@@ -243,15 +290,7 @@ class JavaBotClient:
                 except Exception as e:
                     logger.debug(f"aclose() on empty messages iterator raised: {e}")
             if payload.user_chat_id and self.bot_token:
-                await payload.begin_delivery()
-                await self.check_schedule(payload)
-                return await self.notify_empty_export(
-                    payload.user_chat_id,
-                    payload.task_id,
-                    payload.from_date,
-                    payload.to_date,
-                    **({"language": payload.language} if payload.language else {}),
-                )
+                return await self.send_empty_export(payload)
             return True
 
         # 1. Stream messages directly to a temporary file on disk (Memory O(1))
@@ -290,12 +329,11 @@ class JavaBotClient:
             logger.error(f"❌ Java API processing failed for task {payload.task_id}")
             if payload.user_chat_id and self.bot_token:
                 # Cancellation may have been accepted while Java was converting.
-                await payload.begin_delivery()
-                await self.check_schedule(payload)
-                await self.notify_user_failure(
-                    payload.user_chat_id, payload.task_id, "Processing service unavailable", "UNAVAILABLE",
-                    **({"language": payload.language} if payload.language else {}),
-                )
+                async with self._notification(payload):
+                    await self.notify_user_failure(
+                        payload.user_chat_id, payload.task_id, "Processing service unavailable", "UNAVAILABLE",
+                        **({"language": payload.language} if payload.language else {}),
+                    )
             return False
 
         try:
@@ -310,15 +348,7 @@ class JavaBotClient:
                     f"instead of uploading empty document"
                 )
                 if payload.user_chat_id and self.bot_token:
-                    await payload.begin_delivery()
-                    await self.check_schedule(payload)
-                    return await self.notify_empty_export(
-                        payload.user_chat_id,
-                        payload.task_id,
-                        payload.from_date,
-                        payload.to_date,
-                        **({"language": payload.language} if payload.language else {}),
-                    )
+                    return await self.send_empty_export(payload)
                 return True
 
             # 3. Deliver cleaned text to user
@@ -331,8 +361,7 @@ class JavaBotClient:
                     period_preset=payload.period_preset,
                     complete_history=payload.complete_history,
                 )
-                await payload.begin_delivery()
-                sent = await self._deliver_export(payload, cleaned_path, filename)
+                sent = await self._send_export(payload, cleaned_path, filename)
                 if not sent:
                     await self._notify_upload_failure(payload)
                     return False
@@ -380,8 +409,7 @@ class JavaBotClient:
                         period_preset=payload.period_preset,
                         complete_history=payload.complete_history,
                     )
-                    await payload.begin_delivery()
-                    sent = await self._deliver_export(payload, artifact_path, filename)
+                    sent = await self._send_export(payload, artifact_path, filename)
                     if not sent:
                         await self._notify_upload_failure(payload)
                         return False, artifact_size
@@ -422,15 +450,7 @@ class JavaBotClient:
                 payload.actual_count,
             )
             if payload.user_chat_id and self.bot_token:
-                await payload.begin_delivery()
-                await self.check_schedule(payload)
-                delivered = await self.notify_empty_export(
-                    payload.user_chat_id,
-                    payload.task_id,
-                    payload.from_date,
-                    payload.to_date,
-                    **({"language": payload.language} if payload.language else {}),
-                )
+                delivered = await self.send_empty_export(payload)
                 return delivered, 0
             return True, 0
 
@@ -451,15 +471,7 @@ class JavaBotClient:
                     payload.actual_count,
                 )
                 if payload.user_chat_id and self.bot_token:
-                    await payload.begin_delivery()
-                    await self.check_schedule(payload)
-                    delivered = await self.notify_empty_export(
-                        payload.user_chat_id,
-                        payload.task_id,
-                        payload.from_date,
-                        payload.to_date,
-                        **({"language": payload.language} if payload.language else {}),
-                    )
+                    delivered = await self.send_empty_export(payload)
                     return delivered, 0
                 return True, 0
 
@@ -473,10 +485,9 @@ class JavaBotClient:
                     complete_history=payload.complete_history,
                 )
                 upload_started = time.monotonic()
-                await payload.begin_delivery()
-                sent = await self._deliver_export(payload, cleaned_path, filename)
+                sent = await self._send_export(payload, cleaned_path, filename)
                 logger.info(
-                    "Task %s: Telegram document upload took %.3fs",
+                    "Task %s: export delivery took %.3fs",
                     payload.task_id,
                     time.monotonic() - upload_started,
                 )
@@ -1036,23 +1047,111 @@ class JavaBotClient:
             return f"{base}_to_{t_date[:10]}.txt"
         return f"{base}_{'history' if complete_history is False else 'all'}.txt"
 
+    @staticmethod
+    def _scheduled_journal():
+        from delivery_journal import ScheduledDeliveryJournal
+        return ScheduledDeliveryJournal(Path(settings.CACHE_DB_PATH).with_name("scheduled-delivery.db"))
+
+    async def _record_completion(self, payload, journal=None, *, cancelled=False):
+        def record():
+            (journal or self._scheduled_journal()).completed(
+                payload.task_id, payload.user_id, payload.subscription_id, cancelled=cancelled)
+        try:
+            await asyncio.to_thread(record)
+        except Exception:
+            # Missing retention metadata must never turn a delivered export into a retry.
+            logger.warning("Scheduled completion metadata unavailable for %s", payload.task_id)
+
+    async def retire_scheduled_deliveries(self):
+        if self.scheduled_ack_journal is None:
+            return
+        journal = await asyncio.to_thread(self._scheduled_journal)
+        batch = await asyncio.to_thread(journal.due_for_retirement, self.scheduled_ack_journal)
+        if not batch:
+            return
+        response = await self._post(f"{self.base_url}/api/internal/scheduled-recaps/retire",
+                                    headers=self._java_api_headers(), json=batch, timeout=10)
+        response.raise_for_status()
+        approved = response.json()
+        candidates = {item["taskId"] for item in batch}
+        if not isinstance(approved, list) or not all(isinstance(key, str) and key in candidates for key in approved):
+            raise ValueError("Invalid scheduled retirement response")
+        await asyncio.to_thread(journal.retire, approved)
+
     async def retry_scheduled_acks(self):
         """Retry durable acknowledgements independently of Telegram delivery."""
         if self.scheduled_ack_journal is None:
             return
-        for task_id, owner, delivery_id in self.scheduled_ack_journal.pending_scheduled_acks():
+        for task_id, owner, delivery_id in self.scheduled_ack_journal.pending_scheduled_acks(due_only=True):
             await self._ack_scheduled_delivery(task_id, owner, delivery_id)
 
     async def _ack_scheduled_delivery(self, task_id, owner, delivery_id):
         from urllib.parse import quote
         try:
             url = f"{self.base_url}/api/internal/scheduled-recaps/{quote(task_id, safe='')}/ack"
-            response = await self._post(url, headers=self._java_api_headers(),
-                                        json={"owner": owner, "deliveryId": delivery_id}, timeout=10)
-            response.raise_for_status()
+            body = {"owner": owner, "deliveryId": delivery_id}
+            stage = self.scheduled_ack_journal.claim_scheduled_ack(task_id, owner, delivery_id)
+            if stage is None:
+                return
+            if stage == 2:
+                body["repeatedConflict"] = True
+            try:
+                # Bound the whole POST within the first attempt's 30s reservation.
+                async with asyncio.timeout(10):
+                    response = await self._post(url, headers=self._java_api_headers(),
+                                                json=body, timeout=10)
+                if response.status_code not in (404, 409) and response.status_code >= 400:
+                    response.raise_for_status()
+            except Exception:
+                if stage == 0:
+                    self.scheduled_ack_journal.release_first_ack(task_id)
+                raise
+            # Java returns 404 for an absent/mismatched delivery and 409 for
+            # an invalid state. A proxy or a transient state can also cause
+            # these responses. Keep the durable receipt and retry slowly.
+            if response.status_code in (404, 409):
+                self.scheduled_ack_journal.defer_scheduled_ack(task_id, owner, delivery_id)
+                logger.warning("Scheduled acknowledgement deferred for %s (HTTP %s)", task_id, response.status_code)
+                return
+            if response.status_code != 200:
+                self.scheduled_ack_journal.delay_uncommitted_ack(task_id)
+                logger.warning("Scheduled acknowledgement uncommitted for %s (HTTP %s)", task_id, response.status_code)
+                return
             self.scheduled_ack_journal.remove_scheduled_ack(task_id, owner, delivery_id)
         except Exception as exc:
             logger.warning("Scheduled acknowledgement pending for %s: %s", task_id, _safe_err(exc))
+
+    def _recipient_lock(self, chat_id: int) -> asyncio.Lock:
+        return self._recipient_locks.setdefault(chat_id, asyncio.Lock())
+
+    async def _send_export(self, payload, path, filename):
+        # A scheduled TXT can wait for AI without blocking the recipient.
+        # Keep each multipart delivery together, including its final recap.
+        if payload.source == "subscription" and payload.subscription_id is not None:
+            if payload._before_scheduled_wait is not None:
+                await payload._before_scheduled_wait()
+            return await self._deliver_export(payload, path, filename)
+        async with self._recipient_lock(payload.user_chat_id):
+            await payload.begin_delivery()
+            return await self._deliver_export(payload, path, filename)
+
+    @asynccontextmanager
+    async def _notification(self, payload):
+        async with self._recipient_lock(payload.user_chat_id):
+            await check_current_run(lambda: self.check_schedule(payload))
+            await payload.begin_delivery()
+            yield
+
+    async def send_empty_export(self, payload, *, subscription_title=None):
+        async with self._notification(payload):
+            language = {"language": payload.language} if payload.language else {}
+            if subscription_title is not None:
+                return await self.notify_subscription_empty(
+                    payload.user_chat_id, subscription_title, payload.from_date, payload.to_date, **language
+                )
+            return await self.notify_empty_export(
+                payload.user_chat_id, payload.task_id, payload.from_date, payload.to_date, **language
+            )
 
     async def check_schedule(self, payload):
         from urllib.parse import quote
@@ -1064,13 +1163,15 @@ class JavaBotClient:
         url = f"{self.base_url}/api/internal/scheduled-recaps/{quote(payload.task_id, safe='')}/current"
         response = await self._http_client.get(url, params={"owner": payload.user_id,
                                                "subscriptionId": payload.subscription_id},
-                                               headers=self._java_api_headers())
+                                               headers=self._java_api_headers(), timeout=30)
         response.raise_for_status()
-        if response.json()["current"] is not True:
+        current = response.json()["current"]
+        if not isinstance(current, bool):
+            raise ValueError("Invalid schedule check")
+        if not current:
             raise ScheduleCancelled()
 
     async def _scheduled_export(self, payload, path, filename, enabled):
-        from delivery_journal import ScheduledDeliveryJournal
         from scheduled_delivery import deliver, groups
         from urllib.parse import quote
 
@@ -1081,31 +1182,50 @@ class JavaBotClient:
         owner = payload.user_id
         result = {"status": "file_only"}
 
-        async def status():
-            response = await self._http_client.get(url, params={"owner": owner}, headers=headers)
+        async def delivery_status(request):
+            try:
+                response = await request
+            except httpx.RequestError as exc:
+                raise DeliveryCheckUnavailable("Scheduled recap request interrupted") from exc
+            if response.status_code in (408, 429) or response.status_code >= 500:
+                raise DeliveryCheckUnavailable(f"Scheduled recap unavailable (HTTP {response.status_code})")
             response.raise_for_status()
-            return response.json()
+            try:
+                data = response.json()
+            except ValueError as exc:
+                raise DeliveryCheckUnavailable("Invalid scheduled delivery response") from exc
+            if not isinstance(data, dict) or data.get("status") not in (
+                    "pending", "ready", "failed", "file_only", "cancelled", "delivered"):
+                raise DeliveryCheckUnavailable("Invalid scheduled delivery status")
+            return data
+
+        async def status():
+            return await delivery_status(self._http_client.get(
+                url, params={"owner": owner}, headers=headers, timeout=30,
+            ))
 
         if enabled:
-            large = size >= 1048576
-            request = {"owner": owner, "subscriptionId": payload.subscription_id, "taskId": payload.task_id,
-                       "text": "" if large else Path(path).read_text(encoding="utf-8"), "tooLarge": large}
-            response = await self._post(root + "/prepare", headers=headers, json=request)
-            response.raise_for_status()
-            result = response.json()
-            if result["status"] in ("pending", "ready", "failed"):
-                try:
-                    async with asyncio.timeout(480):
-                        while True:
-                            result = await status()
-                            if result["status"] != "pending":
-                                break
-                            await asyncio.sleep(1)
-                except TimeoutError:
-                    response = await self._post(url + "/timeout", params={"owner": owner}, headers=headers)
-                    response.raise_for_status()
-                    result = response.json()
+            with measure("ai_wait"):
+                large = size >= 1048576
+                request = {"owner": owner, "subscriptionId": payload.subscription_id, "taskId": payload.task_id,
+                           "text": "" if large else Path(path).read_text(encoding="utf-8"), "tooLarge": large}
+                result = await delivery_status(self._post(
+                    root + "/prepare", headers=headers, json=request, timeout=30,
+                ))
+                if result["status"] in ("pending", "ready", "failed"):
+                    try:
+                        async with asyncio.timeout(480):
+                            while True:
+                                result = await status()
+                                if result["status"] != "pending":
+                                    break
+                                await asyncio.sleep(1)
+                    except TimeoutError:
+                        result = await delivery_status(self._post(
+                            url + "/timeout", params={"owner": owner}, headers=headers, timeout=30,
+                        ))
         if result["status"] == "cancelled":
+            await self._record_completion(payload, cancelled=True)
             raise ScheduleCancelled()
         state = result["status"]
         if state == "delivered":
@@ -1114,17 +1234,21 @@ class JavaBotClient:
             return False
         if state != "file_only" and not result.get("text"):
             return False
+        if state == "ready" and not DeliveryJournal.valid_delivery_id(result.get("deliveryId")):
+            raise DeliveryCheckUnavailable("Invalid scheduled delivery ID")
 
         async def current():
             if not enabled:
                 await self.check_schedule(payload)
                 return True
             live = await status()
+            if live["status"] == "ready" and not DeliveryJournal.valid_delivery_id(live.get("deliveryId")):
+                raise ValueError("Missing scheduled delivery ID")
             if live["status"] == "cancelled":
                 raise ScheduleCancelled()
             return live["status"] == state and live.get("deliveryId") == result.get("deliveryId")
 
-        journal = ScheduledDeliveryJournal(Path(settings.CACHE_DB_PATH).with_name("scheduled-delivery.db"))
+        journal = await asyncio.to_thread(self._scheduled_journal)
         files = []
         split = size > TELEGRAM_MAX_FILE_SIZE_BYTES
         try:
@@ -1140,10 +1264,16 @@ class JavaBotClient:
                     await parts.aclose()
             else:
                 files.append((path, filename))
-            outcome = await deliver(self, journal, payload.task_id, owner, files, result.get("text"), current,
-                                    failed=state == "failed", retry_data=result.get("retryData"),
-                                    retry_label=result.get("retryLabel"),
-                                    another_data=result.get("anotherData"), another_label=result.get("anotherLabel"))
+            # Recheck the schedule and claim delivery only after any previous
+            # upload to this recipient finishes. Cancellation remains possible.
+            async with self._recipient_lock(owner):
+                outcome = await deliver(
+                    self, journal, payload.task_id, owner, files, result.get("text"), current,
+                    before_send=getattr(payload, "begin_delivery", None),
+                    failed=state == "failed", retry_data=result.get("retryData"),
+                    retry_label=result.get("retryLabel"),
+                    another_data=result.get("anotherData"), another_label=result.get("anotherLabel"),
+                )
             if outcome == "cancelled":
                 raise ScheduleCancelled()
             if outcome != "confirmed":
@@ -1169,7 +1299,11 @@ class JavaBotClient:
                     except Exception:
                         logger.warning("Scheduled receipt storage failed for %s", payload.task_id)
                     offset += count
+            await self._record_completion(payload, journal)
             return True
+        except ScheduleCancelled:
+            await self._record_completion(payload, journal, cancelled=True)
+            raise
         finally:
             if split:
                 for part, _ in files:
@@ -1504,17 +1638,10 @@ class JavaBotClient:
                     files={"document": (filename, document, "text/plain")},
                     timeout=self._tg_timeout,
                 )
-                if response.status_code != 429 or attempt == 2:
+                # Only replay an explicit rejection. _post waits for the
+                # shared pause and obtains a fresh Bot API slot on each try.
+                if attempt == 2 or not _short_retry_after(response):
                     break
-                try:
-                    retry_after = response.json()["parameters"]["retry_after"]
-                except (ValueError, KeyError, TypeError):
-                    break
-                # A 429 is an explicit rejection. Never repeat an upload on an
-                # ambiguous transport error, or earlier than Telegram permits.
-                if type(retry_after) is not int or not 1 <= retry_after <= 60:
-                    break
-                await asyncio.sleep(retry_after)
                 document.seek(0)
             message_id = self._confirmed_message_id(response)
             if message_id is None:

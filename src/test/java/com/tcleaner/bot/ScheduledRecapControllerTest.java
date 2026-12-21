@@ -19,11 +19,49 @@ class ScheduledRecapControllerTest {
     ScheduledRecapService service = mock(ScheduledRecapService.class);
     BotI18n i18n = mock(BotI18n.class);
     BotUserUpserter users = mock(BotUserUpserter.class);
+    OwnerAlerts alerts = mock(OwnerAlerts.class);
     ScheduledRecapController controller;
-    @BeforeEach void setUp() { controller = new ScheduledRecapController(store, schedules, vault, quota, generators, service, i18n, users); when(store.offered(anyLong(), anyString(), anyString())).thenReturn(true); }
+    @BeforeEach void setUp() { controller = new ScheduledRecapController(store, schedules, vault, quota, generators, service, i18n, users,
+            org.springframework.transaction.support.TransactionOperations.withoutTransaction(), alerts); when(store.offered(anyLong(), anyString(), anyString())).thenReturn(true); }
     ScheduledResultStore.Result row(String status, String delivery, String error, String retry) {
         return new ScheduledResultStore.Result(1, "task", 2, "rev", 3, "export", status, delivery, error, retry);
     }
+    @Test void warnsOnlyOnEscalatedConflictAndAcceptsOldClients() throws Exception {
+        var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(controller).build();
+        var url = "/api/internal/scheduled-recaps/task/ack";
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(url)
+                .contentType("application/json").content("""
+                        {"owner":1,"deliveryId":"d"}
+                        """)).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isNotFound());
+        verifyNoInteractions(alerts);
+        var request = new ScheduledRecapController.Ack(1, "d", true);
+        assertThat(controller.ack("task", request).getStatusCode().value()).isEqualTo(404);
+        when(store.find(1, "task")).thenReturn(Optional.of(row("ready", "d", null, null)));
+        assertThat(controller.ack("task", request).getStatusCode().value()).isEqualTo(409);
+        when(store.find(1, "task")).thenReturn(Optional.of(row("delivered", "d", null, null)));
+        assertThat(controller.ack("task", request).getStatusCode().value()).isEqualTo(200);
+        verify(alerts, times(2)).failed(1, OwnerAlerts.Fault.DELIVERY_ACK);
+    }
+
+    @Test void otherDatabaseFailuresAreNeverRetried() {
+        var unavailable = new org.springframework.dao.DataAccessResourceFailureException("offline");
+        var constraint = new org.springframework.dao.DataIntegrityViolationException("invalid",
+                new org.sqlite.SQLiteException("constraint", org.sqlite.SQLiteErrorCode.SQLITE_CONSTRAINT));
+        when(store.find(1, "task")).thenThrow(unavailable, constraint);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> controller.get("task", 1)).isSameAs(unavailable);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> controller.get("task", 1)).isSameAs(constraint);
+        verify(store, times(2)).find(1, "task");
+    }
+
+    @Test void retirementOnlyReturnsApprovedTasks() {
+        var item = new ScheduledRecapController.Completed(1, "task", 2, 123);
+        var keep = new ScheduledRecapController.Completed(1, "keep", 2, 123);
+        when(store.retire(1, "task", 2, 123)).thenReturn(true);
+        assertThat(controller.retire(java.util.Collections.nCopies(101, item)).getStatusCode().value()).isEqualTo(400);
+        verifyNoInteractions(store);
+        assertThat(controller.retire(java.util.List.of(item, keep)).getBody()).containsExactly("task");
+    }
+
     @Test void prepareReplayDoesNotStartAgain() {
         when(service.prepare(1, 2, "task", "text", false)).thenReturn(new ScheduledRecapService.Prepared("pending", null, 0, null));
         assertThat(controller.prepare(new ScheduledRecapController.Prepare(1, 2, "task", "text", false)).getBody()).containsEntry("status", "pending");
@@ -138,10 +176,14 @@ class ScheduledRecapControllerTest {
                     .containsEntry("retryLabel", "bot.ai.retry")
                     .containsEntry("text", "bot.ai.scheduled_error_" + reason);
         }
-        for (String code : new String[]{"too_large", "unexpected"}) {
+        for (String code : new String[]{"too_large", "unexpected", "tokens_exhausted"}) {
             when(store.find(1, "task")).thenReturn(Optional.of(row("failed", null, code, "retry")));
             assertThat(controller.get("task", 1).getBody()).doesNotContainKeys("retryData", "retryLabel")
-                    .containsEntry("text", "bot.ai.scheduled_error_" + (code.equals("too_large") ? "context" : "unknown"));
+                    .containsEntry("text", "bot.ai.scheduled_error_" + switch (code) {
+                        case "too_large" -> "context";
+                        case "tokens_exhausted" -> "tokens";
+                        default -> "unknown";
+                    });
         }
         when(store.find(1, "task")).thenReturn(Optional.of(row("failed", null, "error_timeout", "retry")));
         when(vault.recovery(1, "retry")).thenReturn(Optional.empty());

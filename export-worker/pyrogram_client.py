@@ -24,6 +24,7 @@ from pyrogram.errors import (
 )
 
 from config import settings
+from export_timing import measure, record_floodwait
 from json_converter import MessageConverter
 from models import ExportedMessage
 from rich_page_text import render_cached_page
@@ -444,7 +445,8 @@ async def cancellable_floodwait_sleep(
                 logger.warning(f"is_cancelled_fn check failed: {exc}")
 
         step = min(tick_seconds, remaining)
-        await asyncio.sleep(step)
+        with measure("telegram_pause"):
+            await asyncio.sleep(step)
         remaining -= step
         last_progress_at += step
 
@@ -604,9 +606,12 @@ class TelegramClient:
             # by sleeping for every wait. Zero raises every positive FloodWait.
             kwargs["sleep_threshold"] = 0
             try:
-                return await original_invoke(query, *args, **kwargs)
+                with measure("telegram"):
+                    return await original_invoke(query, *args, **kwargs)
             except _FLOOD_WAIT_ERRORS as exc:
-                await self._record_global_floodwait(_flood_seconds(exc))
+                seconds = _flood_seconds(exc)
+                record_floodwait(seconds)
+                await self._record_global_floodwait(seconds)
                 raise
 
         self.client.invoke = guarded_invoke
@@ -1928,7 +1933,14 @@ class TelegramClient:
                         and chat_info["type"] in {"supergroup", "channel"}):
                     name = chat_id.strip().lstrip("@").lower()
                     if not name.lstrip("-").isdigit() and name != chat_info["username"].lower():
-                        resolved = await self.client.invoke(functions.contacts.ResolveUsername(username=name))
+                        request = functions.contacts.ResolveUsername(username=name)
+                        try:
+                            resolved = await self.client.invoke(request)
+                        except _FLOOD_WAIT_ERRORS as exc:
+                            if _flood_seconds(exc) > 10:
+                                raise
+                            # The shared invoke guard waits for the recorded cooldown.
+                            resolved = await self.client.invoke(request)
                         if (not isinstance(resolved.peer, raw_types.PeerChannel)
                                 or pyrogram_utils.get_channel_id(resolved.peer.channel_id) != chat.id):
                             return False, None, "USERNAME_NOT_FOUND"

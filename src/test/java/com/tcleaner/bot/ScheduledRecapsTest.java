@@ -81,6 +81,40 @@ class ScheduledRecapsTest {
     }
 
     @Test
+    void editingAnExistingInstructionAfterDispatchDoesNotApplyItRetroactively() {
+        assertThat(recaps.fileOnly(42, 7, task)).isTrue();
+        recaps.save(42, 7, null, null, "Old prompt");
+        db.update("UPDATE ai_schedules SET enabled_at=?", run.getEpochSecond() - 1);
+        assertThat(recaps.fileOnly(42, 7, task)).isFalse();
+        recaps.save(42, 7, recaps.settings(42, 7).orElseThrow().revision(), null, "New prompt");
+        db.update("UPDATE ai_schedules SET enabled_at=?", run.getEpochSecond() + 1);
+        assertThat(recaps.fileOnly(42, 7, task)).isTrue();
+        assertThat(recaps.claim(42, 7, task)).isEmpty();
+        db.update("UPDATE ai_schedules SET last_task=?", task);
+        assertThat(recaps.fileOnly(42, 7, task)).isFalse();
+    }
+
+    @Test
+    void configuringAiAfterDispatchKeepsOnlyTheCurrentFile() {
+        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/scheduled-result.sql"),
+                new ClassPathResource("db/changelog/scheduled-result-retry.sql"),
+                new ClassPathResource("db/changelog/scheduled-result-offered.sql")).execute(db.getDataSource());
+        var store = new ScheduledResultStore(db);
+        var service = new ScheduledRecapService(store, recaps, vault);
+        recaps.save(42, 7, null, null, null);
+        db.update("UPDATE ai_schedules SET enabled_at=?", run.getEpochSecond());
+        var prepared = service.prepare(42, 7, task, "text", false);
+        assertThat(prepared.status()).isEqualTo("file_only");
+        assertThat(prepared.exportId()).isNull();
+        assertThat(store.find(42, task)).isEmpty();
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM ai_exports", Integer.class)).isZero();
+        recaps.save(42, 7, recaps.settings(42, 7).orElseThrow().revision(), null, "New prompt");
+        assertThat(service.prepare(42, 7, task, "text", false).status()).isEqualTo("file_only");
+        row.setStatus(SubscriptionStatus.PAUSED);
+        assertThat(service.prepare(42, 7, task, "text", false).status()).isEqualTo("cancelled");
+    }
+
+    @Test
     void staleSnapshotCannotReplaceTheNextDispatchClaim() {
         recaps.save(42, 7, null, null, null);
         db.update("UPDATE ai_schedules SET enabled_at=?,last_task='newer'", run.getEpochSecond() - 1);

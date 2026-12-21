@@ -575,7 +575,7 @@ class TestQueueConsumerReconnect:
     async def test_reconnect_succeeds_on_first_attempt(self):
         c = QueueConsumer()
         c.redis_client = AsyncMock()
-        c.redis_client.close = AsyncMock()
+        c.redis_client.aclose = AsyncMock()
 
         with patch.object(c, "connect", AsyncMock(return_value=True)):
             with patch("queue_consumer.asyncio.sleep", AsyncMock()) as sleep_mock:

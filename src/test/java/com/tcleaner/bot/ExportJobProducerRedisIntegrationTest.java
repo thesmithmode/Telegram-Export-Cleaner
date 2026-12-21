@@ -126,12 +126,15 @@ class ExportJobProducerRedisIntegrationTest {
     }
 
     @Test
-    void enqueueCreatesReservationPayloadAndQueueEntryTogether() {
+    void enqueueCreatesReservationPayloadAndQueueEntryTogether() throws Exception {
+        long before = System.currentTimeMillis();
         String task = producer.enqueue(userId, userId, 123L);
+        long after = System.currentTimeMillis();
         taskIds.add(task);
         assertThat(redis.opsForValue().get(activeExportKey())).isEqualTo(task);
         String payload = redis.opsForValue().get("job_json:" + task);
         assertThat(payload).contains(task);
+        assertThat(new ObjectMapper().readTree(payload).path("enqueued_at_ms").asLong()).isBetween(before, after);
         assertThat(redis.opsForList().range(queueName, 0, -1)).containsExactly(payload);
         assertThat(redis.opsForValue().get("job_queue:" + task)).isEqualTo(queueName);
         assertThat(redis.opsForValue().get("queue_msg_ref_state:" + task)).isEqualTo("pending");
@@ -534,10 +537,14 @@ class ExportJobProducerRedisIntegrationTest {
     }
 
     @Test
-    void retryAfterRedisAcceptedTheRunAndLostTheReplyCannotRequeueAConsumedJob() {
+    void retryAfterRedisAcceptedTheRunAndLostTheReplyCannotRequeueAConsumedJob() throws Exception {
         String first = producer.enqueueSubscription(userId, userId, "@fixture", 42, "2026-01-01T10:00:00",
                 "2026-01-02T10:00:00", 123L, false);
         taskIds.add(first);
+        String originalPayload = redis.opsForValue().get("job_json:" + first);
+        long enqueuedAt = new ObjectMapper().readTree(originalPayload).path("enqueued_at_ms").asLong();
+        assertThat(enqueuedAt).isPositive();
+        assertThat(redis.opsForList().range(queueName + "_subscription", 0, -1)).containsExactly(originalPayload);
         assertThat(redis.opsForList().leftPop(queueName + "_subscription")).contains(first);
         redis.delete(List.of("job_json:" + first, "job_queue:" + first));
         String retry = producer.enqueueSubscription(userId, userId, "@fixture", 42, "2026-01-01T10:00:00",

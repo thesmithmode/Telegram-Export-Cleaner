@@ -176,6 +176,7 @@ public class BotAiFlow implements ScheduledRecapGenerator {
     }
 
     private static final class AnalysisDeadlineExceeded extends RuntimeException { }
+    private static final class ScheduledTokensExhausted extends RuntimeException { }
 
     private static final class OwnerLock extends ReentrantLock {
         int users;
@@ -1126,10 +1127,15 @@ public class BotAiFlow implements ScheduledRecapGenerator {
     }
 
     private void startScheduled(long owner, long subscription, String id, int size, ScheduledRecaps.Settings settings) {
-        if (jobs.containsKey(owner) || quota.queued(owner) || vault.pendingDelivery(owner, id).isPresent()) {
-            if (silentRun(owner, id)) throw new AiVault.Unavailable();
-            say(owner, "busy");
-            return;
+        boolean busy = jobs.containsKey(owner) || quota.queued(owner);
+        boolean pending = vault.pendingDelivery(owner, id).isPresent();
+        if (busy || pending) {
+            if (!silentRun(owner, id)) {
+                say(owner, "busy");
+                return;
+            }
+            // A second start must not overwrite this export's job or its unsent answer.
+            if (pending || active(owner, id)) throw new AiVault.Unavailable();
         }
         var flow = new Flow(Step.RECAP_CHOICE, now.get());
         flow.schedule = new ScheduledRecaps.Dispatch(settings.revision(), settings.run().getEpochSecond());
@@ -1140,15 +1146,34 @@ public class BotAiFlow implements ScheduledRecapGenerator {
                 : java.util.Optional.of(vault.namedProfile(owner, settings.keyId()).orElseThrow(AiVault.Unavailable::new));
         if (profile.isPresent()) {
             useProfile(flow, profile.get());
-            dispatch(owner, flow, BotWorkAdmission.IMMEDIATE);
+            if (busy) scheduledFailure(owner, flow, "error_overload");
+            else dispatch(owner, flow, BotWorkAdmission.IMMEDIATE);
             return;
         }
         if (!managed() || vault.hasPersonalDefault(owner)) throw new AiVault.Unavailable();
         var pass = access(owner).orElseThrow(AiVault.Unavailable::new);
-        if (pass.remaining() <= 0 || size > pass.maxBytes()) throw new AiVault.Unavailable();
-        int ceiling = RecapPasses.FREE.equals(pass.id()) || quota.legacy(pass) ? 1 : Math.min(12, pass.remaining());
-        quota.enqueue(owner, pass, id, flow.instruction,
-                new AiProviders.Model("managed", pass.maxBytes(), null, null), false, false, ceiling, 0, flow.schedule);
+        if (size > pass.maxBytes()) {
+            if (!silentRun(owner, id)) throw new AiVault.Unavailable();
+            scheduledFailure(owner, flow, "too_large");
+            return;
+        }
+        if (pass.remaining() <= 0) {
+            if (!silentRun(owner, id) || !emptyBalance(pass)) throw new AiVault.Unavailable();
+            scheduledFailure(owner, flow, "tokens_exhausted");
+            return;
+        }
+        flow.model = new AiProviders.Model("managed", pass.maxBytes(), null, null);
+        if (!busy) {
+            int ceiling = RecapPasses.FREE.equals(pass.id()) || quota.legacy(pass) ? 1 : Math.min(12, pass.remaining());
+            try {
+                quota.enqueue(owner, pass, id, flow.instruction, flow.model, false, false, ceiling, 0, flow.schedule);
+                return;
+            } catch (RecapQuota.QueueFull full) {
+                if (!silentRun(owner, id)) throw full;
+            }
+        }
+        flow.credential = new AiVault.Credential("managed", pass.id(), true);
+        scheduledFailure(owner, flow, "error_overload");
     }
 
     private void requestSnapshot(long owner, String id, Message message) {
@@ -1264,6 +1289,17 @@ public class BotAiFlow implements ScheduledRecapGenerator {
         if (paid.filter(p -> RecapPasses.GOD.equals(p.id())).isPresent()) return paid;
         var free = quota.free(owner);
         return free.remaining() > 0 ? java.util.Optional.of(free) : paid.or(() -> java.util.Optional.of(free));
+    }
+
+    private boolean emptyBalance(RecapPasses.Pass pass) {
+        return !RecapPasses.GOD.equals(pass.id()) && pass.remaining() <= 0
+                && (!RecapPasses.FREE.equals(pass.id()) || quota.freeEnabled());
+    }
+
+    private boolean scheduledBalanceEmpty(long owner, Job job, Flow flow) {
+        return job.silent && flow.access != null && !flow.bonus && access(owner).filter(this::emptyBalance)
+                .filter(p -> p.id().equals(flow.access.id())
+                        || (!p.buckets().isEmpty() && !flow.access.buckets().isEmpty())).isPresent();
     }
 
     private boolean included(long owner, Flow flow) {
@@ -2213,7 +2249,11 @@ public class BotAiFlow implements ScheduledRecapGenerator {
         } catch (RejectedExecutionException ex) {
             stopTimeout(job);
             jobs.remove(owner, job);
-            if (flow.schedule != null && silentRun(owner, flow.exportId)) throw new AiVault.Unavailable();
+            if (job.silent) {
+                if (job.entry != null) quota.release(job.entry);
+                scheduledFailure(owner, flow, "error_overload");
+                return;
+            }
             say(owner, "busy");
         }
     }
@@ -2370,6 +2410,19 @@ public class BotAiFlow implements ScheduledRecapGenerator {
         }
     }
 
+    private static <T> T measureGeneration(Supplier<T> generation) {
+        long startedAt = System.nanoTime();
+        boolean success = false;
+        try {
+            T result = generation.get();
+            success = true;
+            return result;
+        } finally {
+            LOG.info("Recap generation outcome={} elapsedMs={}", success ? "success" : "failure",
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt));
+        }
+    }
+
     private void analyze(long owner, Job job, Flow flow, BotWorkAdmission admission) {
         long startedAt = System.nanoTime();
         int increasedCost = 0;
@@ -2381,7 +2434,7 @@ public class BotAiFlow implements ScheduledRecapGenerator {
             }
             advanceRecap(owner, job, RecapStage.PREPARING);
             if (!matchesActiveProfile(owner, flow)) {
-                reportJob(owner, job, "expired");
+                reportJob(owner, job, scheduledBalanceEmpty(owner, job, flow) ? "tokens_exhausted" : "expired");
                 return;
             }
             byte[] content = vault.export(owner, flow.exportId);
@@ -2407,9 +2460,11 @@ public class BotAiFlow implements ScheduledRecapGenerator {
                 String export = new String(content, StandardCharsets.UTF_8);
                 String answer;
                 if (flow.access == null) {
-                    answer = providers.get(flow.provider).generateRecap(key, flow.model, flow.instruction, export);
+                    byte[] providerKey = key;
+                    answer = measureGeneration(() -> providers.get(flow.provider)
+                            .generateRecap(providerKey, flow.model, flow.instruction, export));
                 } else if (flow.queued != null) {
-                    var result = luna.generateService(flow.instruction, export, tokens -> {
+                    var result = measureGeneration(() -> luna.generateService(flow.instruction, export, tokens -> {
                         checkActive(job);
                         // Token counting is a separate network request.
                         checkSchedule(owner, job, flow);
@@ -2419,10 +2474,15 @@ public class BotAiFlow implements ScheduledRecapGenerator {
                             int actual = RecapQuota.points(tokens, 0);
                             if (actual > flow.ceiling) throw new QuoteIncreased(actual);
                         }
-                        quota.reserve(flow.queued, tokens);
+                        try {
+                            quota.reserve(flow.queued, tokens);
+                        } catch (RecapPasses.Exhausted exhausted) {
+                            if (scheduledBalanceEmpty(owner, job, flow)) throw new ScheduledTokensExhausted();
+                            throw exhausted;
+                        }
                         if (pacing != null) pacing.account(now.get().toEpochMilli(), tokens, flow.instruction);
                         checkActive(job);
-                    });
+                    }));
                     checkActive(job);
                     String presented = AiAnalysis.presentAnswer(flow.instruction, result.answer());
                     synchronized (job) {
@@ -2435,11 +2495,11 @@ public class BotAiFlow implements ScheduledRecapGenerator {
                     deliver(owner, job, flow, presented);
                     return;
                 } else if (RecapPasses.GOD.equals(flow.access.id())) {
-                    answer = passes.generateGod(owner, flow.instruction, export, () -> checkActive(job));
+                    answer = measureGeneration(() -> passes.generateGod(owner, flow.instruction, export, () -> checkActive(job)));
                 } else if (flow.access.expires() == 0) {
-                    answer = passes.generateFree(owner, flow.instruction, export, () -> checkActive(job));
+                    answer = measureGeneration(() -> passes.generateFree(owner, flow.instruction, export, () -> checkActive(job)));
                 } else {
-                    answer = passes.generate(owner, flow.access.id(), flow.instruction, export, () -> checkActive(job));
+                    answer = measureGeneration(() -> passes.generate(owner, flow.access.id(), flow.instruction, export, () -> checkActive(job)));
                 }
                 if (key != null && answer.contains(new String(key, StandardCharsets.US_ASCII))) {
                     reportJob(owner, job, "error_response");
@@ -2455,6 +2515,8 @@ public class BotAiFlow implements ScheduledRecapGenerator {
             }
         } catch (QuoteIncreased increased) {
             increasedCost = increased.cost;
+        } catch (ScheduledTokensExhausted exhausted) {
+            reportJob(owner, job, "tokens_exhausted");
         } catch (RecapPasses.Exhausted exhausted) {
             reportRetry(owner, job, flow, "pass_limit");
         } catch (AnalysisDeadlineExceeded ex) {

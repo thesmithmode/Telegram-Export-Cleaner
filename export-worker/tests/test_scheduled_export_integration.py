@@ -1,12 +1,41 @@
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 
 from delivery_journal import DeliveryJournal
 from java_client import JavaBotClient, on_document_confirmed
+from models import SendResponsePayload
+from scheduled_delivery import DeliveryCheckUnavailable
 import java_client
+
+
+@pytest.mark.asyncio
+async def test_empty_client_notification_checks_before_marker():
+    payload = SendResponsePayload(task_id="run", status="completed", messages=[], user_id=42,
+                                  user_chat_id=42, source="subscription", subscription_id=7)
+    payload._before_delivery = AsyncMock()
+    client = JavaBotClient(max_retries=0)
+    await client.aclose()
+    client.check_schedule = AsyncMock(side_effect=httpx.ConnectError("offline"))
+    with pytest.raises(DeliveryCheckUnavailable):
+        await client.send_response(payload)
+    payload._before_delivery.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("current", [None, "false", 1])
+async def test_invalid_schedule_response_is_not_a_cancellation(current):
+    payload = SimpleNamespace(task_id='run', source='subscription', user_id=42, user_chat_id=42, subscription_id=7)
+    client = JavaBotClient(max_retries=0)
+    await client.aclose()
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json={"current": current}))
+    async with httpx.AsyncClient(transport=transport) as http:
+        client._http_client = http
+        with pytest.raises(ValueError):
+            await client.check_schedule(payload)
 
 
 @pytest.mark.asyncio
@@ -131,7 +160,7 @@ async def test_failed_ack_stays_journaled_and_conflict_is_rejected(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("next_status", ["cancelled", "pending"])
+@pytest.mark.parametrize("next_status", ["cancelled", "pending", None, "ready"])
 async def test_file_only_checks_cancellation_between_groups(tmp_path, monkeypatch, next_status):
     monkeypatch.setattr(java_client.settings, 'CACHE_DB_PATH', str(tmp_path / 'cache.db'))
     monkeypatch.setattr(java_client, 'TELEGRAM_MAX_FILE_SIZE_BYTES', 4)
@@ -162,7 +191,8 @@ async def test_file_only_checks_cancellation_between_groups(tmp_path, monkeypatc
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
         client._http_client = http
         with on_document_confirmed(confirmed.append):
-            with pytest.raises(java_client.ScheduleCancelled):
+            expected = DeliveryCheckUnavailable if next_status in (None, "ready") else java_client.ScheduleCancelled
+            with pytest.raises(expected):
                 await client._scheduled_export(payload, str(path), 'export.txt', True)
     assert calls == ['prepare', 'run-3', 'sendMediaGroup', 'run-3']
     assert confirmed == []
@@ -171,7 +201,6 @@ async def test_file_only_checks_cancellation_between_groups(tmp_path, monkeypatc
 @pytest.mark.asyncio
 @pytest.mark.parametrize('end,success', [('delivered', True), ('cancelled', False), ('ready', False), ('failed', False)])
 async def test_previous_delivery_cancellation_or_missing_text_prevents_sending(tmp_path, monkeypatch, end, success):
-    from unittest.mock import AsyncMock
     path = tmp_path / 'export.txt'
     path.write_text('synthetic')
     payload = SimpleNamespace(task_id='task', source='subscription', user_chat_id=42, user_id=42, subscription_id=7)
@@ -290,3 +319,105 @@ async def test_scheduled_uncertain_upload_does_not_send_failure_notice(tmp_path,
                                   user_chat_id=42, user_id=42, subscription_id=7, source='subscription')
     assert not await client.send_response(payload)
     notify.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_retirement_retries_lost_response_and_rejects_foreign_ids(tmp_path, monkeypatch):
+    from delivery_journal import ScheduledDeliveryJournal
+    import delivery_journal
+
+    monkeypatch.setattr(java_client.settings, 'CACHE_DB_PATH', str(tmp_path / 'cache.db'))
+    clock = 1700000000
+    monkeypatch.setattr(delivery_journal, 'time', SimpleNamespace(time=lambda: clock))
+    path = tmp_path / 'export.txt'
+    path.write_text('text')
+    payload = SimpleNamespace(task_id='run', source='subscription', user_chat_id=42, user_id=42, subscription_id=7)
+    journal = ScheduledDeliveryJournal(tmp_path / 'scheduled-delivery.db')
+    client = JavaBotClient(max_retries=0)
+    await client.aclose()
+    client.scheduled_ack_journal = DeliveryJournal(tmp_path / 'acks.db')
+    calls = []
+
+    def transport(request):
+        route = request.url.path.rsplit('/', 1)[-1]
+        if route == 'current':
+            return httpx.Response(200, json={'current': True})
+        if route == 'sendDocument':
+            return httpx.Response(200, json={'ok': True, 'result': {'message_id': 9}})
+        assert route == 'retire'
+        assert request.extensions['timeout']['read'] == 10
+        assert json.loads(request.content) == [dict(taskId='run', owner=42, subscriptionId=7, completedAt=1700000000)]
+        calls.append(route)
+        if len(calls) == 1:
+            raise httpx.ReadTimeout('lost response')
+        return httpx.Response(200, json=['run', 'foreign'] if len(calls) == 2 else ['run'])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+        client._http_client = http
+        assert await client._scheduled_export(payload, str(path), path.name, False)
+        await client.retire_scheduled_deliveries()
+        assert calls == []
+        clock += 31 * 86400
+        for error in (httpx.ReadTimeout, ValueError):
+            with pytest.raises(error):
+                await client.retire_scheduled_deliveries()
+            assert journal.message_ids('run:files:0') == [9]
+            clock += 86401
+        await client.retire_scheduled_deliveries()
+        assert journal.message_ids('run:files:0') is None
+        clock += 86401
+        await client.retire_scheduled_deliveries()
+        assert len(calls) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delivery_id", [7, ["unexpected"], " "])
+async def test_unjournalable_ready_reply_never_reaches_telegram(tmp_path, monkeypatch, delivery_id):
+    monkeypatch.setattr(java_client.settings, "CACHE_DB_PATH", str(tmp_path / "cache.db"))
+    path = tmp_path / "file.txt"
+    path.write_text("synthetic")
+    client = JavaBotClient(max_retries=0)
+    await client.aclose()
+    client.scheduled_ack_journal = DeliveryJournal(tmp_path / "acks.db")
+    payload = SimpleNamespace(task_id="run", user_id=42, subscription_id=7)
+    calls = []
+
+    def transport(request):
+        route = request.url.path.rsplit("/", 1)[-1]
+        calls.append(route)
+        if route == "prepare":
+            return httpx.Response(200, json={"status": "pending"})
+        if route == "run":
+            return httpx.Response(200, json={"status": "ready", "text": "recap", "deliveryId": delivery_id})
+        if route == "sendDocument":
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
+        return httpx.Response(200)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+        client._http_client = http
+        with pytest.raises(DeliveryCheckUnavailable):
+            await client._scheduled_export(payload, str(path), path.name, True)
+    assert "sendDocument" not in calls
+    assert client.scheduled_ack_journal.pending_scheduled_acks() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", [None, [], {}, {"status": "unexpected"}])
+async def test_invalid_poll_is_unavailable_not_cancelled(tmp_path, reply):
+    path = tmp_path / "export.txt"
+    path.write_text("synthetic")
+    payload = SimpleNamespace(task_id="run", user_id=42, subscription_id=7)
+    client = JavaBotClient(max_retries=0)
+    await client.aclose()
+    routes = []
+
+    def transport(request):
+        route = request.url.path.rsplit("/", 1)[-1]
+        routes.append(route)
+        return httpx.Response(200, json={"status": "pending"} if route == "prepare" else reply)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+        client._http_client = http
+        with pytest.raises(DeliveryCheckUnavailable):
+            await client._scheduled_export(payload, str(path), path.name, True)
+    assert routes == ["prepare", "run"]

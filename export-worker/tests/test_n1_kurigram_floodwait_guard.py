@@ -10,6 +10,7 @@ from pyrogram.raw.functions import Ping
 from pyrogram.raw.functions.messages import GetHistory
 from pyrogram.session import Session
 
+from export_timing import measure_export
 from pyrogram_client import (
     ExportCancelled,
     TelegramClient,
@@ -19,7 +20,7 @@ from pyrogram_client import (
 
 
 @pytest.mark.asyncio
-async def test_kurigram_session_invoke_threshold_zero_surfaces_floodwait(monkeypatch):
+async def test_kurigram_session_invoke_threshold_zero_surfaces_floodwait(monkeypatch, caplog):
     """Exercise the installed Kurigram Session.invoke without a network transport."""
     session = Session(
         client=SimpleNamespace(name="test"),
@@ -43,8 +44,10 @@ async def test_kurigram_session_invoke_threshold_zero_surfaces_floodwait(monkeyp
         raise AssertionError("Session.invoke must not auto-sleep at threshold zero")
 
     monkeypatch.setattr("pyrogram.session.session.asyncio.sleep", unexpected_sleep)
-    with pytest.raises(FloodWait):
-        await worker.client.invoke(Ping(ping_id=1), retries=1, sleep_threshold=60)
+    with caplog.at_level("INFO", logger="export_timing"):
+        with measure_export(SimpleNamespace(task_id="guard", source="bot")), pytest.raises(FloodWait):
+            await worker.client.invoke(Ping(ping_id=1), retries=1, sleep_threshold=60)
+    assert "floodwait_count=1 floodwait_seconds=30" in caplog.text
 
     session.send.assert_awaited_once()
     worker.redis_client.eval.assert_awaited_once()

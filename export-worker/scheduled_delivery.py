@@ -9,6 +9,25 @@ Only one sender may own a run. Keys must identify the run version and part.
 import json
 from contextlib import ExitStack
 
+import httpx
+
+
+class DeliveryCheckUnavailable(RuntimeError):
+    """The schedule could not be checked; delivery may already have started."""
+
+
+class ScheduleCancelled(Exception):
+    """The owner paused, removed or superseded the scheduled run."""
+
+
+async def check_current_run(check_current):
+    if check_current is None:
+        return True
+    try:
+        return await check_current()
+    except (OSError, httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+        raise DeliveryCheckUnavailable("Scheduled delivery check unavailable") from exc
+
 
 def groups(count):
     """Partition files into groups of 2..10, avoiding a singleton tail."""
@@ -43,7 +62,7 @@ def confirmed_ids(response, count):
 
 
 async def deliver(client, journal, run_key, chat_id, files, text=None, check_current=None, *,
-                  failed=False, retry_data=None, retry_label=None, another_data=None, another_label=None):
+                  before_send=None, failed=False, retry_data=None, retry_label=None, another_data=None, another_label=None):
     """Deliver (path, filename) pairs and optional plain text; return status.
 
     'unknown' requires reconciliation, never blind retry. Exceptions in the
@@ -66,38 +85,62 @@ async def deliver(client, journal, run_key, chat_id, files, text=None, check_cur
     batches = [1] if len(files) == 1 else list(groups(len(files)))
     offset = 0
     for index, size in enumerate(batches):
-        if check_current is not None and not await check_current():
-            return 'cancelled'
         key = f'{run_key}:files:{index}'
-        state = await journal.claim(key)
-        if state == 'unknown':
-            return 'unknown'
-        if state == 'new':
+        state = None
+
+        async def before_upload():
+            nonlocal state
+            current = False
             try:
-                with ExitStack() as stack:
-                    selected = files[offset:offset + size]
-                    uploads = [(name, stack.enter_context(open(path, 'rb'))) for path, name in selected]
-                    if size == 1:
-                        data = {'chat_id': chat_id}
-                        if index == 0 and caption:
-                            data['caption'] = caption
-                            data.update(markup if failed else another_markup)
-                        response = await client._post(
-                            f'https://api.telegram.org/bot{client.bot_token}/sendDocument',
-                            data=data, files={'document': (uploads[0][0], uploads[0][1], 'text/plain')},
-                            timeout=client._tg_timeout)
-                    else:
-                        media = [{'type': 'document', 'media': f'attach://file{i}'} for i in range(size)]
-                        if index == 0 and caption:
-                            media[0]['caption'] = caption
-                        response = await client._post(
-                            f'https://api.telegram.org/bot{client.bot_token}/sendMediaGroup',
-                            data={'chat_id': chat_id, 'media': json.dumps(media, ensure_ascii=False)},
-                            files={f'file{i}': (name, stream, 'text/plain') for i, (name, stream) in enumerate(uploads)},
-                            timeout=client._tg_timeout)
-                ids = confirmed_ids(response, size)
-            except Exception:
-                return 'unknown'
+                current = await check_current_run(check_current)
+            finally:
+                # Only a second preflight after a concurrent 429 can own a
+                # fresh claim here. No HTTP request has left this batch yet.
+                if state == 'new' and not current:
+                    await journal.discard_unsubmitted(key)
+            if not current:
+                state = 'cancelled'
+                return False
+            if state is None:
+                if index == 0 and before_send is not None:
+                    await before_send()
+                state = await journal.claim(key)
+            return state == 'new'
+
+        try:
+            with ExitStack() as stack:
+                selected = files[offset:offset + size]
+                uploads = [(name, stack.enter_context(open(path, 'rb'))) for path, name in selected]
+                if size == 1:
+                    data = {'chat_id': chat_id}
+                    if index == 0 and caption:
+                        data['caption'] = caption
+                        data.update(markup if failed else another_markup)
+                    response = await client._post(
+                        f'https://api.telegram.org/bot{client.bot_token}/sendDocument',
+                        data=data, files={'document': (uploads[0][0], uploads[0][1], 'text/plain')},
+                        timeout=client._tg_timeout, _before_upload=before_upload)
+                else:
+                    media = [{'type': 'document', 'media': f'attach://file{i}'} for i in range(size)]
+                    if index == 0 and caption:
+                        media[0]['caption'] = caption
+                    response = await client._post(
+                        f'https://api.telegram.org/bot{client.bot_token}/sendMediaGroup',
+                        data={'chat_id': chat_id, 'media': json.dumps(media, ensure_ascii=False)},
+                        files={f'file{i}': (name, stream, 'text/plain') for i, (name, stream) in enumerate(uploads)},
+                        timeout=client._tg_timeout, _before_upload=before_upload)
+        except (ScheduleCancelled, DeliveryCheckUnavailable):
+            raise
+        except Exception as exc:
+            if state is None:
+                if isinstance(exc, httpx.PoolTimeout):
+                    raise DeliveryCheckUnavailable("Upload admission timed out") from exc
+                raise
+            return 'unknown'
+        if state in ('cancelled', 'unknown'):
+            return state
+        if state == 'new':
+            ids = confirmed_ids(response, size)
             if ids is None:
                 return 'unknown'
             await journal.confirm(key, ids)
@@ -107,7 +150,7 @@ async def deliver(client, journal, run_key, chat_id, files, text=None, check_cur
     if text and caption is None:
         text_parts = list(chunks(text))
         for index, part in enumerate(text_parts):
-            if check_current is not None and not await check_current():
+            if not await check_current_run(check_current):
                 return 'cancelled'
             key = f'{run_key}:text:{index}'
             state = await journal.claim(key)

@@ -2,12 +2,18 @@ package com.tcleaner.bot;
 
 import com.tcleaner.ai.AiVault;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.dao.DataAccessException;
 import org.springframework.http.ResponseEntity;
+import org.springframework.transaction.support.TransactionOperations;
 import org.springframework.web.bind.annotation.*;
+import org.sqlite.SQLiteErrorCode;
+import org.sqlite.SQLiteException;
 
 import com.tcleaner.core.BotLanguage;
 import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
+import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 
 @RestController
 @RequestMapping("/api/internal/scheduled-recaps")
@@ -20,20 +26,50 @@ public class ScheduledRecapController {
     private final ScheduledRecapService service;
     private final BotI18n i18n;
     private final BotUserUpserter users;
+    private final TransactionOperations transactions;
+    private final OwnerAlerts alerts;
 
     ScheduledRecapController(ScheduledResultStore store, ScheduledRecaps schedules, AiVault vault,
-                             RecapQuota quota, ObjectProvider<ScheduledRecapGenerator> generators, ScheduledRecapService service, BotI18n i18n, BotUserUpserter users) {
+                             RecapQuota quota, ObjectProvider<ScheduledRecapGenerator> generators, ScheduledRecapService service,
+                             BotI18n i18n, BotUserUpserter users, TransactionOperations transactions,
+                             @org.jspecify.annotations.Nullable OwnerAlerts alerts) {
         this.store = store; this.schedules = schedules; this.vault = vault; this.quota = quota; this.generators = generators; this.service = service; this.i18n = i18n; this.users = users;
+        this.transactions = transactions;
+        this.alerts = alerts;
+    }
+
+    // Commit while the request still holds the monitor. If another WAL writer invalidated
+    // our snapshot, retry the database step once in a fresh transaction, never generator.start.
+    private <T> T transaction(Supplier<T> step) {
+        try {
+            return transactions.execute(status -> step.get());
+        } catch (DataAccessException failure) {
+            if (!(failure.getMostSpecificCause() instanceof SQLiteException sqlite)
+                    || sqlite.getResultCode() != SQLiteErrorCode.SQLITE_BUSY_SNAPSHOT) throw failure;
+            return transactions.execute(status -> step.get());
+        }
     }
 
     public record Prepare(long owner, long subscriptionId, String taskId, String text, boolean tooLarge) { }
-    public record Ack(long owner, String deliveryId) { }
+    public record Ack(long owner, String deliveryId, Boolean repeatedConflict) {
+        public Ack(long owner, String deliveryId) { this(owner, deliveryId, false); }
+    }
+
+    public record Completed(long owner, String taskId, long subscriptionId, long completedAt) { }
+
+    @PostMapping("/retire")
+    public ResponseEntity<List<String>> retire(@RequestBody List<Completed> batch) {
+        if (batch.size() > 100) return ResponseEntity.badRequest().build();
+        return ResponseEntity.ok(transaction(() -> batch.stream()
+                .filter(item -> store.retire(item.owner(), item.taskId(), item.subscriptionId(), item.completedAt()))
+                .map(Completed::taskId).toList()));
+    }
 
     @PostMapping("/prepare")
     public synchronized ResponseEntity<Map<String, String>> prepare(@RequestBody Prepare request) {
         if (request.owner() <= 0 || request.subscriptionId() <= 0 || request.taskId() == null || request.taskId().isBlank()) return ResponseEntity.badRequest().build();
         if (!request.tooLarge() && request.text() == null) return ResponseEntity.badRequest().build();
-        var prepared = service.prepare(request.owner(), request.subscriptionId(), request.taskId(), request.text(), request.tooLarge());
+        var prepared = transaction(() -> service.prepare(request.owner(), request.subscriptionId(), request.taskId(), request.text(), request.tooLarge()));
         if (prepared.exportId() != null) {
             try {
                 var generator = generators.getIfAvailable();
@@ -56,18 +92,22 @@ public class ScheduledRecapController {
     // Only the worker still waiting for the first result may time out. A committed
     // checkpoint wins the race and follows the normal delivery/ack protocol.
     @PostMapping("/{taskId}/timeout")
-    @org.springframework.transaction.annotation.Transactional
     public synchronized ResponseEntity<Map<String, String>> timeout(@PathVariable String taskId, @RequestParam long owner) {
-        store.find(owner, taskId).filter(row -> row.status().equals("preparing"))
-                .filter(row -> vault.pendingDelivery(owner, row.exportId()).isEmpty())
-                .filter(row -> store.failed(owner, taskId, "analysis_timeout"))
-                .ifPresent(row -> quota.releaseUnsent(owner, row.exportId()));
-        return get(taskId, owner);
+        return transaction(() -> {
+            store.find(owner, taskId).filter(row -> row.status().equals("preparing"))
+                    .filter(row -> vault.pendingDelivery(owner, row.exportId()).isEmpty())
+                    .filter(row -> store.failed(owner, taskId, "analysis_timeout"))
+                    .ifPresent(row -> quota.releaseUnsent(owner, row.exportId()));
+            return readResult(taskId, owner);
+        });
     }
 
     @GetMapping("/{taskId}")
-    @org.springframework.transaction.annotation.Transactional
     public synchronized ResponseEntity<Map<String, String>> get(@PathVariable String taskId, @RequestParam long owner) {
+        return transaction(() -> readResult(taskId, owner));
+    }
+
+    private ResponseEntity<Map<String, String>> readResult(String taskId, long owner) {
         var result = store.find(owner, taskId);
         if (result.isEmpty()) return store.terminal(owner, taskId).map(value -> ResponseEntity.ok(Map.of("status", value.status().equals("file_only") && !schedules.validTask(owner, value.scheduleId(), taskId) ? "cancelled" : value.status()))).orElseGet(() -> ResponseEntity.notFound().build());
         var row = result.get();
@@ -102,6 +142,7 @@ public class ScheduledRecapController {
                 case "analysis_timeout", "error_timeout" -> "bot.ai.scheduled_error_timeout";
                 case "error_overload" -> "bot.ai.scheduled_error_overload";
                 case "too_large" -> "bot.ai.scheduled_error_context";
+                case "tokens_exhausted" -> "bot.ai.scheduled_error_tokens";
                 default -> "bot.ai.scheduled_error_unknown";
             };
             String message = i18n.msg(language, key);
@@ -113,9 +154,17 @@ public class ScheduledRecapController {
         return ResponseEntity.ok(Map.of("status", status(row.status())));
     }
 
-    @org.springframework.transaction.annotation.Transactional
     @PostMapping("/{taskId}/ack")
     public synchronized ResponseEntity<Void> ack(@PathVariable String taskId, @RequestBody Ack request) {
+        var response = transaction(() -> acknowledge(taskId, request));
+        if (alerts != null && Boolean.TRUE.equals(request.repeatedConflict())
+                && response.getStatusCode().is4xxClientError()) {
+            alerts.failed(request.owner(), OwnerAlerts.Fault.DELIVERY_ACK);
+        }
+        return response;
+    }
+
+    private ResponseEntity<Void> acknowledge(String taskId, Ack request) {
         var result = store.find(request.owner(), taskId);
         if (result.isEmpty() || !java.util.Objects.equals(result.get().deliveryId(), request.deliveryId())) return ResponseEntity.notFound().build();
         var row = result.get();

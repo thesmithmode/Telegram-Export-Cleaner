@@ -74,7 +74,23 @@ class OwnerUsersControllerTest {
                 VALUES ('legacy-date','legacy-date',8883,10,100,10,1,80,'legacy-charge',unixepoch()+100)
                 """);
         mvc.perform(get("/dashboard/api/stars/users/8883").with(user(DashboardTestUsers.admin())))
-                .andExpect(status().isOk()).andExpect(jsonPath("$.user.firstPurchase").doesNotExist());
+                .andExpect(status().isOk()).andExpect(jsonPath("$.user.firstPurchase").doesNotExist())
+                .andExpect(jsonPath("$.counts.firstPurchases").value(0))
+                .andExpect(jsonPath("$.counts.repeatPurchases").value(0))
+                .andExpect(jsonPath("$.counts.unknownPayments").value(1));
+    }
+
+    @Test
+    void knownPurchaseAfterLegacyPaymentIsRepeat() throws Exception {
+        db.update("""
+                INSERT INTO recap_orders(id,admin_ref,owner,price,quota,max_bytes,created,remaining,charge,contract_charge,expires)
+                VALUES ('old','old',8885,10,100,10,1,80,'old-charge',NULL,100),
+                       ('new','new',8885,10,100,10,2,80,'new-charge','new-charge',100)
+                """);
+        mvc.perform(get("/dashboard/api/stars/users/8885").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.counts.firstPurchases").value(0))
+                .andExpect(jsonPath("$.counts.repeatPurchases").value(1))
+                .andExpect(jsonPath("$.counts.unknownPayments").value(1));
     }
 
     @Test
@@ -86,6 +102,27 @@ class OwnerUsersControllerTest {
                 .andExpect(jsonPath("$.counts.gifts").value(0))
                 .andExpect(jsonPath("$.gifts.length()").value(0))
                 .andExpect(jsonPath("$.compensations[0].remaining").value(9));
+    }
+
+    @Test
+    void statusUsesActiveRightsAndPaidPrecedesGift() throws Exception {
+        db.update("""
+                INSERT INTO recap_orders(id,admin_ref,owner,price,quota,max_bytes,created,remaining,charge,contract_charge,expires)
+                VALUES ('active','active',8890,10,100,10,1,80,'active','active',unixepoch()+1000),
+                       ('expired','expired',8891,10,100,10,1,80,'expired','expired',1)
+                """);
+        db.update("""
+                INSERT INTO recap_grants(id,owner,expires,quota,remaining,plan_id,revoked,full_history)
+                VALUES ('overlap',8890,unixepoch()+1000,10,9,'start',0,1),
+                       ('gift',8891,unixepoch()+1000,10,9,'start',0,1),
+                       ('revoked',8892,unixepoch()+1000,10,9,'start',1,1)
+                """);
+        for (long id : new long[]{8890,8891,8892}) {
+            String expected = id == 8890 ? "paid" : id == 8891 ? "gift" : "free";
+            mvc.perform(get("/dashboard/api/stars/users/" + id).with(user(DashboardTestUsers.admin())))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.user.status").value(expected))
+                    .andExpect(jsonPath("$.modernRights").value(true)).andExpect(jsonPath("$.historyAccess").value(false));
+        }
     }
 
     @Test

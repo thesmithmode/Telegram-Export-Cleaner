@@ -56,14 +56,16 @@ return 1
 """
 
 _CLAIM_JOB_SCRIPT = """
+local staging_jobs = KEYS[#KEYS - 1]
+local dead_letter = KEYS[#KEYS]
 local function quarantine(source, item, reason)
     -- Preserve the other claim. Move only this conflicting ready entry out
     -- of the head so it cannot starve the whole queue.
-    redis.call('RPUSH', KEYS[8], cjson.encode({
+    redis.call('RPUSH', dead_letter, cjson.encode({
         raw = item, reason = reason, timestamp_epoch = tonumber(redis.call('TIME')[1])
     }))
-    redis.call('LTRIM', KEYS[8], -tonumber(ARGV[1]), -1)
-    redis.call('EXPIRE', KEYS[8], tonumber(ARGV[2]))
+    redis.call('LTRIM', dead_letter, -tonumber(ARGV[1]), -1)
+    redis.call('EXPIRE', dead_letter, tonumber(ARGV[2]))
     redis.call('LPOP', source)
     return {'', reason}
 end
@@ -81,15 +83,15 @@ for i = 1, #KEYS - 2, 2 do
         local ok, job = pcall(cjson.decode, item)
         local id = ok and type(job) == 'table' and job.task_id
         if type(id) == 'string' then
-            local jobs_type = redis.call('TYPE', KEYS[7])
+            local jobs_type = redis.call('TYPE', staging_jobs)
             if type(jobs_type) == 'table' then jobs_type = jobs_type.ok end
             if jobs_type ~= 'none' and jobs_type ~= 'set' then
-                return redis.error_reply('WRONGTYPE staging set ' .. KEYS[7])
+                return redis.error_reply('WRONGTYPE staging set ' .. staging_jobs)
             end
             -- Recovery releases set membership before requeueing an
             -- undelivered job. An identical second ready payload does not
             -- own the staged job, even when its JSON matches byte for byte.
-            if redis.call('SISMEMBER', KEYS[7], id) == 1
+            if redis.call('SISMEMBER', staging_jobs, id) == 1
                or redis.call('EXISTS', 'job:completed:' .. id, 'job:failed:' .. id,
                    'job:sending:' .. id, 'job:delivery-started:' .. id,
                    'recovery:review:blocked:' .. id) > 0 then
@@ -113,7 +115,7 @@ for i = 1, #KEYS - 2, 2 do
         local moved = redis.call('LMOVE', KEYS[i], KEYS[i + 1], 'LEFT', 'RIGHT')
         if moved then
             if type(id) == 'string' then
-                local added = redis.pcall('SADD', KEYS[7], id)
+                local added = redis.pcall('SADD', staging_jobs, id)
                 if type(added) == 'table' and added.err then
                     redis.call('LMOVE', KEYS[i + 1], KEYS[i], 'RIGHT', 'LEFT')
                     return redis.error_reply('Could not track staged job ' .. id)
@@ -121,7 +123,7 @@ for i = 1, #KEYS - 2, 2 do
                 local stored = redis.pcall('SET', 'staging:meta:' .. id,
                     cjson.encode({payload = moved, queue = KEYS[i + 1]}))
                 if type(stored) == 'table' and stored.err then
-                    if added == 1 then redis.call('SREM', KEYS[7], id) end
+                    if added == 1 then redis.call('SREM', staging_jobs, id) end
                     redis.call('LMOVE', KEYS[i + 1], KEYS[i], 'RIGHT', 'LEFT')
                     return redis.error_reply('Could not store staging metadata for ' .. id)
                 end
@@ -306,7 +308,7 @@ class QueueConsumer:
         for attempt in range(max_retries):
             try:
                 if self.redis_client:
-                    await self.redis_client.close()
+                    await self.redis_client.aclose()
                     self.redis_client = None
 
                 # Exponential backoff: 1s, 2s, 4s
@@ -332,7 +334,7 @@ class QueueConsumer:
     async def disconnect(self):
         try:
             if self.redis_client:
-                await self.redis_client.close()
+                await self.redis_client.aclose()
                 logger.info("✅ Disconnected from Redis")
         except Exception as e:
             logger.error(f"Error during disconnect: {e}")
@@ -362,7 +364,7 @@ class QueueConsumer:
             2, self.queue_name, self.express_queue_name, seconds,
         )
 
-    async def get_job(self) -> Optional[ExportRequest]:
+    async def get_job(self, *, interactive_only: bool = False) -> Optional[ExportRequest]:
         if not self.redis_client:
             raise RuntimeError("Not connected to Redis")
 
@@ -370,7 +372,7 @@ class QueueConsumer:
             if self._pending_rejection:
                 await self._move_to_dlq(*self._pending_rejection)
                 return None
-            # One consumer, one in-flight job. A lost EVAL reply may mean
+            # The dispatcher drains active exports before recovery. A lost EVAL reply may mean
             # LMOVE already committed. Drain unresolved staging before claiming
             # another job, including after a partial startup recovery.
             if self.recovery_pending:
@@ -384,13 +386,18 @@ class QueueConsumer:
             background = (self.subscription_queue_name, self.staging_subscription_name)
             # Interactive lanes remain preferred, but cannot starve pending
             # subscriptions indefinitely under continuous load.
-            slots = background + foreground if self._interactive_claims >= 8 else foreground + background
-            self.recovery_pending = True
-            claimed = await self.redis_client.eval(
-                _CLAIM_JOB_SCRIPT, 8, *slots, "staging:jobs", f"{self.queue_name}_dead",
-                MAX_DLQ_ENTRIES, DLQ_TTL_SECONDS,
-            )
-            self.recovery_pending = False
+            slots = foreground
+            if not interactive_only:
+                slots = background + foreground if self._interactive_claims >= 8 else foreground + background
+            try:
+                claimed = await self.redis_client.eval(
+                    _CLAIM_JOB_SCRIPT, len(slots) + 2, *slots, "staging:jobs", f"{self.queue_name}_dead",
+                    MAX_DLQ_ENTRIES, DLQ_TTL_SECONDS,
+                )
+            except BaseException:
+                # A successful reply must never clear a concurrent delivery's recovery request.
+                self.recovery_pending = True
+                raise
             if not claimed:
                 return None
             dest_queue, job_json = claimed

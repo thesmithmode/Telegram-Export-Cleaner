@@ -75,7 +75,7 @@ def _bare_worker() -> ExportWorker:
     w._cache_stats_task = None
     w._pending_cancel_finalizations = {}
     w._cancel_finalization_retry_task = None
-    w._job_timeout_state = None
+    w._job.timeout = None
     return w
 
 

@@ -357,6 +357,7 @@ public class ExportJobProducer {
                 .preserveLinks(preserveLinks != null ? preserveLinks
                         : (users.preservesLinks(userId) ? Boolean.TRUE : null))
                 .recoveryId(recoveryId)
+                .enqueuedAtMs(System.currentTimeMillis())
                 .limit(limit == null ? 0 : limit)
                 .offsetId(offsetId == null ? 0 : offsetId)
                 .build();
@@ -846,6 +847,7 @@ public class ExportJobProducer {
                 .toDate(toDate)
                 .source(ExportSource.SUBSCRIPTION.name().toLowerCase())
                 .subscriptionId(subscriptionId)
+                .enqueuedAtMs(System.currentTimeMillis())
                 .preserveLinks(preserveLinks ? Boolean.TRUE : null)
                 .build();
 

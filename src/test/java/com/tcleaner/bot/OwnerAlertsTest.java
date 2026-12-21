@@ -17,6 +17,95 @@ class OwnerAlertsTest {
     private JdbcTemplate db;
     private OwnerAlerts alerts;
 
+    private static org.telegram.telegrambots.meta.exceptions.TelegramApiRequestException rejected(int code, Integer delay) {
+        var exception = mock(org.telegram.telegrambots.meta.exceptions.TelegramApiRequestException.class);
+        var parameters = mock(org.telegram.telegrambots.meta.api.objects.ResponseParameters.class);
+        when(exception.getErrorCode()).thenReturn(code);
+        when(exception.getParameters()).thenReturn(parameters);
+        when(parameters.getRetryAfter()).thenReturn(delay);
+        return exception;
+    }
+
+    @Test
+    void rateLimitWithoutUsableDelayNeverSchedulesAnotherSend() throws Exception {
+        var noParameters = mock(org.telegram.telegrambots.meta.exceptions.TelegramApiRequestException.class);
+        when(noParameters.getErrorCode()).thenReturn(429);
+        for (var failure : new Exception[]{noParameters, rejected(429, 0), rejected(429, -1), rejected(400, 1)}) {
+            reset(client);
+            when(client.execute(any(SendMessage.class))).thenThrow(failure);
+            alerts.failed(7, OwnerAlerts.Fault.EXPORT);
+            alerts.flush();
+            alerts.flush(java.time.Instant.MAX);
+            verify(client).execute(any(SendMessage.class));
+        }
+    }
+
+    @Test
+    void groupedFailuresHaveNoSingleUserLinkAndEscapedNamesCannotInjectHtml() throws Exception {
+        db.update("UPDATE bot_users SET username='<b>&buyer' WHERE bot_user_id=7");
+        alerts.failed(7, OwnerAlerts.Fault.TIMEOUT);
+        alerts.failed(7, OwnerAlerts.Fault.NETWORK);
+        alerts.failed(8, OwnerAlerts.Fault.NETWORK);
+        alerts.flush();
+        var messages = ArgumentCaptor.forClass(SendMessage.class);
+        verify(client, times(2)).execute(messages.capture());
+        assertThat(messages.getAllValues()).anySatisfy(message -> {
+            assertThat(message.getText()).contains("&lt;b&gt;&amp;buyer");
+            assertThat(message.getReplyMarkup()).isNotNull();
+        });
+        assertThat(messages.getAllValues()).anySatisfy(message -> {
+            assertThat(message.getText()).contains("пользователей — 2");
+            assertThat(message.getReplyMarkup()).isNull();
+        });
+    }
+
+    @Test
+    void retriesExplicitRateLimitOnlyOnceAfterDelay() throws Exception {
+        var first = rejected(429, 1);
+        var second = rejected(429, 1);
+        when(client.execute(any(SendMessage.class))).thenThrow(first, second);
+        alerts.failed(7, OwnerAlerts.Fault.PAYMENT);
+        alerts.flush();
+        alerts.flush(java.time.Instant.EPOCH);
+        verify(client, times(1)).execute(any(SendMessage.class));
+        alerts.flush(java.time.Instant.MAX);
+        alerts.flush(java.time.Instant.MAX);
+        verify(client, times(2)).execute(any(SendMessage.class));
+    }
+
+    @Test
+    void neverRetriesAmbiguousOrUnboundedFailures() throws Exception {
+        for (Exception failure : new Exception[]{rejected(500, 1), rejected(429, null), rejected(429, 61),
+                new org.telegram.telegrambots.meta.exceptions.TelegramApiException("timeout"), new IllegalStateException("network")}) {
+            reset(client);
+            when(client.execute(any(SendMessage.class))).thenThrow(failure);
+            alerts.failed(7, OwnerAlerts.Fault.PAYMENT);
+            alerts.flush();
+            alerts.flush(java.time.Instant.MAX);
+            verify(client, times(1)).execute(any(SendMessage.class));
+        }
+    }
+
+    @Test
+    void retriesTheSamePaymentNotificationWithoutRequeryingTheOrder() throws Exception {
+        var limited = rejected(429, 1);
+        when(client.execute(any(SendMessage.class))).thenThrow(limited).thenReturn(null);
+        db.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,
+                  expires,plan_id,contract_charge,admin_ref)
+                VALUES('paid',7,99,320,500,1,18,'paid',1800000000,'pro','paid','paid')
+                """);
+        alerts.paid(7, "paid");
+        verifyNoInteractions(client);
+        alerts.flush();
+        db.update("DELETE FROM recap_orders WHERE id='paid'");
+        alerts.flush(java.time.Instant.MAX);
+        var messages = ArgumentCaptor.forClass(SendMessage.class);
+        verify(client, times(2)).execute(messages.capture());
+        assertThat(messages.getAllValues().get(0).getText()).contains("99 Stars");
+        assertThat(messages.getAllValues().get(1)).isSameAs(messages.getAllValues().get(0));
+    }
+
     @BeforeEach
     void init(@TempDir Path temp) {
         db = RecapPassesTest.database(temp);
@@ -78,6 +167,30 @@ class OwnerAlertsTest {
         alerts.flush();
         alerts.flush();
         verify(client).execute(any(SendMessage.class));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void unconfirmedSendIsLoggedWithoutRetry(boolean rejected) throws Exception {
+        var logger = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(OwnerAlerts.class);
+        var logs = new ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>();
+        logs.start();
+        logger.addAppender(logs);
+        try {
+            if (rejected) when(client.execute(any(SendMessage.class))).thenThrow(new IllegalStateException("SECRET"));
+            alerts.failed(7, OwnerAlerts.Fault.PAYMENT);
+            alerts.flush();
+            alerts.flush();
+            verify(client).execute(any(SendMessage.class));
+            assertThat(logs.list).anySatisfy(event -> {
+                assertThat(event.getFormattedMessage()).contains("Owner notification unavailable",
+                        rejected ? "IllegalStateException" : "empty Telegram response").doesNotContain("SECRET");
+                assertThat(event.getThrowableProxy()).isNull();
+            });
+        } finally {
+            logger.detachAppender(logs);
+            logs.stop();
+        }
     }
     @Test void dispatchDoesNotOverlapAndDrainsQueuedReceipts() throws Exception {
         var entered = new java.util.concurrent.CountDownLatch(1);

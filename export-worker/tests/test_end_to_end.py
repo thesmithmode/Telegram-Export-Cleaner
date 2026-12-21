@@ -49,13 +49,25 @@ class TestExportWorkerE2E:
                 assert await consumer.get_job() is None
                 assert await redis.sismember("staging:jobs", "stale-idle-entry")
 
+                # Even when a subscription is due, its lane must stay intact
+                # while another scheduled run is waiting on the provider.
+                scheduled = ExportRequest(
+                    task_id="scheduled_waiting", user_id=43, user_chat_id=43,
+                    chat_id=101, source="subscription", subscription_id=7,
+                )
+                scheduled_payload = scheduled.model_dump_json()
+                await redis.rpush(consumer.subscription_queue_name, scheduled_payload)
+                consumer._interactive_claims = 8
+                assert await consumer.get_job(interactive_only=True) is None
+                assert not await redis.exists("staging:meta:scheduled_waiting")
+
                 job = ExportRequest(
                     task_id="export_atomic_claim", user_id=42, user_chat_id=42,
                     chat_id=100, limit=0,
                 )
                 payload = json.dumps(job.model_dump())
                 await redis.rpush(consumer.queue_name, payload)
-                claimed = await consumer.get_job()
+                claimed = await consumer.get_job(interactive_only=True)
 
                 assert claimed is not None and claimed.task_id == job.task_id
                 assert await redis.llen(consumer.queue_name) == 0
@@ -63,6 +75,15 @@ class TestExportWorkerE2E:
                 assert await redis.sismember("staging:jobs", job.task_id)
                 meta = json.loads(await redis.get(f"staging:meta:{job.task_id}"))
                 assert meta == {"queue": consumer.staging_name, "payload": payload}
+                # Keep the regular lane busy to check that fairness survived.
+                await redis.rpush(consumer.queue_name, job.model_copy(update={"task_id": "next"}).model_dump_json())
+                assert (await consumer.get_job()).task_id == scheduled.task_id
+                assert await redis.llen(consumer.queue_name) == 1
+                assert await redis.llen(consumer.subscription_queue_name) == 0
+                assert await redis.lrange(consumer.staging_subscription_name, 0, -1) == [scheduled_payload]
+                assert json.loads(await redis.get("staging:meta:scheduled_waiting")) == {
+                    "queue": consumer.staging_subscription_name, "payload": scheduled_payload,
+                }
             finally:
                 await redis.aclose()
 

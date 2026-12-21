@@ -110,6 +110,30 @@ public class ScheduledResultStore {
                 """, owner, task) == 1;
     }
 
+    // Called in a transaction after the worker has checked its durable ACK and part journals.
+    // A paused schedule may resume the same dispatch. Require a later run or permanent archive.
+    boolean retire(long owner, String task, long scheduleId, long completedAt) {
+        boolean safe = db.queryForObject("""
+                SELECT ? > 0 AND ? <= unixepoch()-30*86400
+                  AND EXISTS (SELECT 1 FROM chat_subscriptions
+                    WHERE id=? AND bot_user_id=? AND (status='ARCHIVED' OR unixepoch(last_run_at)>?))
+                  AND NOT EXISTS (SELECT 1 FROM scheduled_terminal
+                    WHERE owner=? AND task=? AND schedule_id<>?)
+                  AND NOT EXISTS (SELECT 1 FROM scheduled_results r WHERE r.owner=? AND r.task=? AND (
+                    r.schedule_id<>? OR r.status NOT IN ('delivered','failed') OR r.run>?
+                    OR r.created_at IS NULL OR r.created_at>unixepoch()-30*86400
+                    OR EXISTS (SELECT 1 FROM recap_jobs WHERE owner=r.owner AND export_id=r.export_id)
+                    OR EXISTS (SELECT 1 FROM ai_recap_recovery WHERE owner=r.owner AND export_id=r.export_id
+                               AND (unsent IS NOT NULL OR expires_at>unixepoch()))))
+                """, Boolean.class, completedAt, completedAt, scheduleId, owner, completedAt,
+                owner, task, scheduleId, owner, task, scheduleId, completedAt);
+        if (!safe) return false;
+        db.update("DELETE FROM scheduled_results WHERE owner=? AND task=? AND schedule_id=?", owner, task, scheduleId);
+        db.update("DELETE FROM scheduled_terminal WHERE owner=? AND task=? AND schedule_id=?", owner, task, scheduleId);
+        // Missing rows are valid for file-only deliveries and retries after a lost response.
+        return true;
+    }
+
     private static void requireText(String value) {
         if (value == null || value.isBlank()) throw new IllegalArgumentException("Value is required");
     }
