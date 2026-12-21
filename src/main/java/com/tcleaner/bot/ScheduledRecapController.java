@@ -11,6 +11,7 @@ import org.sqlite.SQLiteException;
 
 import com.tcleaner.core.BotLanguage;
 import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
+import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
 
@@ -26,12 +27,15 @@ public class ScheduledRecapController {
     private final BotI18n i18n;
     private final BotUserUpserter users;
     private final TransactionOperations transactions;
+    private final OwnerAlerts alerts;
 
     ScheduledRecapController(ScheduledResultStore store, ScheduledRecaps schedules, AiVault vault,
                              RecapQuota quota, ObjectProvider<ScheduledRecapGenerator> generators, ScheduledRecapService service,
-                             BotI18n i18n, BotUserUpserter users, TransactionOperations transactions) {
+                             BotI18n i18n, BotUserUpserter users, TransactionOperations transactions,
+                             @org.jspecify.annotations.Nullable OwnerAlerts alerts) {
         this.store = store; this.schedules = schedules; this.vault = vault; this.quota = quota; this.generators = generators; this.service = service; this.i18n = i18n; this.users = users;
         this.transactions = transactions;
+        this.alerts = alerts;
     }
 
     // Commit while the request still holds the monitor. If another WAL writer invalidated
@@ -47,7 +51,19 @@ public class ScheduledRecapController {
     }
 
     public record Prepare(long owner, long subscriptionId, String taskId, String text, boolean tooLarge) { }
-    public record Ack(long owner, String deliveryId) { }
+    public record Ack(long owner, String deliveryId, Boolean repeatedConflict) {
+        public Ack(long owner, String deliveryId) { this(owner, deliveryId, false); }
+    }
+
+    public record Completed(long owner, String taskId, long subscriptionId, long completedAt) { }
+
+    @PostMapping("/retire")
+    public ResponseEntity<List<String>> retire(@RequestBody List<Completed> batch) {
+        if (batch.size() > 100) return ResponseEntity.badRequest().build();
+        return ResponseEntity.ok(transaction(() -> batch.stream()
+                .filter(item -> store.retire(item.owner(), item.taskId(), item.subscriptionId(), item.completedAt()))
+                .map(Completed::taskId).toList()));
+    }
 
     @PostMapping("/prepare")
     public synchronized ResponseEntity<Map<String, String>> prepare(@RequestBody Prepare request) {
@@ -140,7 +156,12 @@ public class ScheduledRecapController {
 
     @PostMapping("/{taskId}/ack")
     public synchronized ResponseEntity<Void> ack(@PathVariable String taskId, @RequestBody Ack request) {
-        return transaction(() -> acknowledge(taskId, request));
+        var response = transaction(() -> acknowledge(taskId, request));
+        if (alerts != null && Boolean.TRUE.equals(request.repeatedConflict())
+                && response.getStatusCode().is4xxClientError()) {
+            alerts.failed(request.owner(), OwnerAlerts.Fault.DELIVERY_ACK);
+        }
+        return response;
     }
 
     private ResponseEntity<Void> acknowledge(String taskId, Ack request) {

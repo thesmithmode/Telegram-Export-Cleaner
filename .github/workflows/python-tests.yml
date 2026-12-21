@@ -70,6 +70,7 @@ jobs:
             tests/test_scheduled_delivery.py \
             tests/test_scheduled_delivery_journal.py \
             tests/test_scheduled_ack_backoff.py \
+            tests/test_scheduled_retention.py \
             tests/test_scheduled_export_integration.py \
             tests/test_ai_export_offer.py \
             tests/test_coverage_gaps.py \

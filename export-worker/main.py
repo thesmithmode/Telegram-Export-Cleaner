@@ -2550,6 +2550,7 @@ class ExportWorker:
         waiting_leases = asyncio.create_task(self._renew_waiting_leases(), name="queued-export-leases")
         review_queue = asyncio.create_task(self._review_recovery_queue(), name="recovery-review")
         scheduled_acks = asyncio.create_task(self._retry_scheduled_acks(), name="scheduled-ack-retry")
+        retirement = asyncio.create_task(self._retire_scheduled_deliveries(), name="scheduled-retirement")
         idle_delay = 0.25
 
         try:
@@ -2618,12 +2619,22 @@ class ExportWorker:
             waiting_leases.cancel()
             review_queue.cancel()
             scheduled_acks.cancel()
-            await asyncio.gather(liveness, waiting_leases, review_queue, scheduled_acks, return_exceptions=True)
+            retirement.cancel()
+            await asyncio.gather(liveness, waiting_leases, review_queue, scheduled_acks, retirement, return_exceptions=True)
             self._LIVENESS_FILE.unlink(missing_ok=True)
             if queue_update:
                 queue_update.cancel()
                 await asyncio.gather(queue_update, return_exceptions=True)
             await self.cleanup()
+
+    async def _retire_scheduled_deliveries(self) -> None:
+        while self.running:
+            try:
+                if self.java_client is not None:
+                    await self.java_client.retire_scheduled_deliveries()
+            except Exception:
+                logger.exception("Scheduled delivery cleanup failed")
+            await asyncio.sleep(600)
 
     async def _retry_scheduled_acks(self) -> None:
         while self.running:

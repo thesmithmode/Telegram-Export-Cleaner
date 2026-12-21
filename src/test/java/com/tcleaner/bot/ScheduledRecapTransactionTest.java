@@ -23,7 +23,7 @@ class ScheduledRecapTransactionTest {
                 mock(RecapQuota.class), mock(org.springframework.beans.factory.ObjectProvider.class),
                 mock(ScheduledRecapService.class), mock(BotI18n.class),
                 mock(com.tcleaner.dashboard.service.ingestion.BotUserUpserter.class),
-                new TransactionTemplate(manager));
+                new TransactionTemplate(manager), null);
         var commits = new java.util.ArrayList<Boolean>();
         when(store.find(1, "task")).thenAnswer(invocation -> {
             org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
@@ -63,7 +63,7 @@ class ScheduledRecapTransactionTest {
         var controller = new ScheduledRecapController(store, schedules, vault, quota,
                 mock(org.springframework.beans.factory.ObjectProvider.class), mock(ScheduledRecapService.class),
                 messages, mock(com.tcleaner.dashboard.service.ingestion.BotUserUpserter.class),
-                new TransactionTemplate(new DataSourceTransactionManager(db.getDataSource())));
+                new TransactionTemplate(new DataSourceTransactionManager(db.getDataSource())), null);
         db.update("INSERT INTO recap_free(owner,quota,remaining) VALUES(1,10,9)");
         for (String stage : java.util.List.of("queued", "running")) {
             String export = vault.register(1, stage.getBytes());
@@ -101,7 +101,7 @@ class ScheduledRecapTransactionTest {
         var controller = new ScheduledRecapController(store, mock(ScheduledRecaps.class), vault, quota,
                 mock(org.springframework.beans.factory.ObjectProvider.class), mock(ScheduledRecapService.class),
                 mock(BotI18n.class), mock(com.tcleaner.dashboard.service.ingestion.BotUserUpserter.class),
-                new TransactionTemplate(new DataSourceTransactionManager(db.getDataSource())));
+                new TransactionTemplate(new DataSourceTransactionManager(db.getDataSource())), null);
         doReturn(false).when(store).delivered(1, "task", delivery);
         assertThatThrownBy(() -> controller.ack("task", new ScheduledRecapController.Ack(1, delivery)))
                 .isInstanceOf(IllegalStateException.class);
@@ -145,7 +145,7 @@ class ScheduledRecapTransactionTest {
         when(i18n.msg(com.tcleaner.core.BotLanguage.EN, "bot.ai.another_question")).thenReturn("Ask");
         var controller = new ScheduledRecapController(restartedStore, schedules, restartedVault, new RecapQuota(db, restartedVault),
                 mock(org.springframework.beans.factory.ObjectProvider.class), mock(ScheduledRecapService.class), i18n, users,
-                new TransactionTemplate(new DataSourceTransactionManager(db.getDataSource())));
+                new TransactionTemplate(new DataSourceTransactionManager(db.getDataSource())), null);
         assertThat(controller.get("task", 1).getBody()).containsEntry("status", "ready").containsEntry("deliveryId", delivery).containsEntry("text", "answer");
         assertThat(restartedStore.find(1, "task").orElseThrow().status()).isEqualTo("ready");
     }
@@ -173,7 +173,7 @@ class ScheduledRecapTransactionTest {
         var controller = new ScheduledRecapController(store, schedules, vault, quota,
                 mock(org.springframework.beans.factory.ObjectProvider.class), mock(ScheduledRecapService.class),
                 mock(BotI18n.class), mock(com.tcleaner.dashboard.service.ingestion.BotUserUpserter.class),
-                new TransactionTemplate(new DataSourceTransactionManager(db.getDataSource())));
+                new TransactionTemplate(new DataSourceTransactionManager(db.getDataSource())), null);
         assertThat(controller.get("task", 1).getBody()).containsEntry("status", "cancelled");
         assertThat(db.queryForObject("SELECT remaining FROM recap_free WHERE owner=1", Integer.class)).isEqualTo(10);
         assertThat(db.queryForObject("SELECT count(*) FROM recap_jobs", Integer.class)).isZero();

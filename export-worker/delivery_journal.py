@@ -1,5 +1,6 @@
 """Local durable handoff from confirmed delivery or export failure to Redis finalization."""
 
+import hashlib
 import json
 import sqlite3
 import time
@@ -11,7 +12,7 @@ class DeliveryJournal:
     def __init__(self, path: Path):
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(path)) as db:
+        with closing(sqlite3.connect(path, timeout=30)) as db:
             db.execute("""
                 CREATE TABLE IF NOT EXISTS confirmed_deliveries (
                     task_id TEXT PRIMARY KEY,
@@ -64,25 +65,37 @@ class DeliveryJournal:
                     next_attempt=? + CASE WHEN scheduled_ack_retry.conflicts >= 2 THEN 3600 ELSE 300 END""",
                        (time.time() + 300, task_id, owner, delivery_id, time.time()))
 
-    def scheduled_ack_conflicts(self, task_id: str) -> int:
-        with closing(sqlite3.connect(self.path, timeout=30)) as db:
-            row = db.execute("SELECT conflicts FROM scheduled_ack_retry WHERE task_id=?", (task_id,)).fetchone()
-            return row[0] if row else 0
+    def claim_scheduled_ack(self, task_id: str, owner: int, delivery_id: str) -> int | None:
+        """Reserve a deferred attempt before I/O, including the one-shot escalation."""
+        with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            row = db.execute("""SELECT COALESCE(r.conflicts, 0) FROM scheduled_delivery_acks a
+                LEFT JOIN scheduled_ack_retry r ON r.task_id=a.task_id
+                WHERE a.task_id=? AND a.owner=? AND a.delivery_id=?
+                AND (r.next_attempt IS NULL OR r.next_attempt<=?)""", (task_id, owner, delivery_id, now)).fetchone()
+            if row is None:
+                return None
+            stage = row[0]
+            if stage:
+                db.execute("UPDATE scheduled_ack_retry SET next_attempt=?, conflicts=? WHERE task_id=?",
+                           (now + (3600 if stage >= 2 else 300), 3 if stage == 2 else stage, task_id))
+            return stage
 
     def store(self, task_id: str, payload: dict) -> None:
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
             db.execute("INSERT OR REPLACE INTO confirmed_deliveries VALUES (?, ?)",
                        (task_id, json.dumps(payload)))
 
     def pending(self) -> dict[str, dict]:
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(sqlite3.connect(self.path, timeout=30)) as db:
             return {
                 task_id: json.loads(payload)
                 for task_id, payload in db.execute("SELECT task_id, payload FROM confirmed_deliveries")
             }
 
     def remove(self, task_id: str) -> None:
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
             db.execute("DELETE FROM confirmed_deliveries WHERE task_id = ?", (task_id,))
 
 
@@ -120,7 +133,7 @@ class ScheduledDeliveryJournal:
         prefix = task_id + ":"
         rows = list(db.execute("""SELECT part_key, message_ids FROM scheduled_delivery_parts
             WHERE part_key >= ? AND part_key < ? ORDER BY part_key""", (prefix, task_id + ";")))
-        return rows, json.dumps(rows, separators=(",", ":"))
+        return rows, hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest()
 
     def completed(self, task_id, owner, subscription_id, *, cancelled=False):
         self._validate_task(task_id)

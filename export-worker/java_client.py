@@ -1032,6 +1032,37 @@ class JavaBotClient:
             return f"{base}_to_{t_date[:10]}.txt"
         return f"{base}_{'history' if complete_history is False else 'all'}.txt"
 
+    @staticmethod
+    def _scheduled_journal():
+        from delivery_journal import ScheduledDeliveryJournal
+        return ScheduledDeliveryJournal(Path(settings.CACHE_DB_PATH).with_name("scheduled-delivery.db"))
+
+    async def _record_completion(self, payload, journal=None, *, cancelled=False):
+        def record():
+            (journal or self._scheduled_journal()).completed(
+                payload.task_id, payload.user_id, payload.subscription_id, cancelled=cancelled)
+        try:
+            await asyncio.to_thread(record)
+        except Exception:
+            # Missing retention metadata must never turn a delivered export into a retry.
+            logger.warning("Scheduled completion metadata unavailable for %s", payload.task_id)
+
+    async def retire_scheduled_deliveries(self):
+        if self.scheduled_ack_journal is None:
+            return
+        journal = await asyncio.to_thread(self._scheduled_journal)
+        batch = await asyncio.to_thread(journal.due_for_retirement, self.scheduled_ack_journal)
+        if not batch:
+            return
+        response = await self._post(f"{self.base_url}/api/internal/scheduled-recaps/retire",
+                                    headers=self._java_api_headers(), json=batch, timeout=10)
+        response.raise_for_status()
+        approved = response.json()
+        candidates = {item["taskId"] for item in batch}
+        if not isinstance(approved, list) or not all(isinstance(key, str) and key in candidates for key in approved):
+            raise ValueError("Invalid scheduled retirement response")
+        await asyncio.to_thread(journal.retire, approved)
+
     async def retry_scheduled_acks(self):
         """Retry durable acknowledgements independently of Telegram delivery."""
         if self.scheduled_ack_journal is None:
@@ -1044,7 +1075,10 @@ class JavaBotClient:
         try:
             url = f"{self.base_url}/api/internal/scheduled-recaps/{quote(task_id, safe='')}/ack"
             body = {"owner": owner, "deliveryId": delivery_id}
-            if self.scheduled_ack_journal.scheduled_ack_conflicts(task_id) == 2:
+            stage = self.scheduled_ack_journal.claim_scheduled_ack(task_id, owner, delivery_id)
+            if stage is None:
+                return
+            if stage == 2:
                 body["repeatedConflict"] = True
             response = await self._post(url, headers=self._java_api_headers(),
                                         json=body, timeout=10)
@@ -1083,7 +1117,6 @@ class JavaBotClient:
             raise ScheduleCancelled()
 
     async def _scheduled_export(self, payload, path, filename, enabled):
-        from delivery_journal import ScheduledDeliveryJournal
         from scheduled_delivery import deliver, groups
         from urllib.parse import quote
 
@@ -1119,6 +1152,7 @@ class JavaBotClient:
                     response.raise_for_status()
                     result = response.json()
         if result["status"] == "cancelled":
+            await self._record_completion(payload, cancelled=True)
             raise ScheduleCancelled()
         state = result["status"]
         if state == "delivered":
@@ -1141,7 +1175,7 @@ class JavaBotClient:
                 raise ScheduleCancelled()
             return live["status"] == state and live.get("deliveryId") == result.get("deliveryId")
 
-        journal = ScheduledDeliveryJournal(Path(settings.CACHE_DB_PATH).with_name("scheduled-delivery.db"))
+        journal = await asyncio.to_thread(self._scheduled_journal)
         files = []
         split = size > TELEGRAM_MAX_FILE_SIZE_BYTES
         try:
@@ -1186,6 +1220,7 @@ class JavaBotClient:
                     except Exception:
                         logger.warning("Scheduled receipt storage failed for %s", payload.task_id)
                     offset += count
+            await self._record_completion(payload, journal)
             return True
         finally:
             if split:
