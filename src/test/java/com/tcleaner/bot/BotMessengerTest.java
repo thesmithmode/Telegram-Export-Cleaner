@@ -63,9 +63,11 @@ class BotMessengerTest {
         when(mockTelegramClient.execute(any(org.telegram.telegrambots.meta.api.methods.updatingmessages.EditMessageReplyMarkup.class)))
                 .thenThrow(new TelegramApiException("temporary"))
                 .thenThrow(unchanged)
+                .thenReturn(null)
                 .thenReturn(new Message());
         org.junit.jupiter.api.Assertions.assertFalse(botMessenger.removeInlineKeyboard(42, 4));
         assertTrue(botMessenger.removeInlineKeyboard(42, 4));
+        org.junit.jupiter.api.Assertions.assertFalse(botMessenger.removeInlineKeyboard(42, 5));
         assertTrue(botMessenger.removeInlineKeyboard(42, 5));
     }
 
@@ -295,10 +297,11 @@ class BotMessengerTest {
         var throttled = telegramRequestException(429, "try later");
         var unavailable = telegramRequestException(503, "temporarily unavailable");
         var redirected = telegramRequestException(302, "temporary redirect");
+        var missingStatus = telegramRequestException(null, "missing status");
         when(mockTelegramClient.execute(any(EditMessageText.class)))
-                .thenThrow(throttled, unavailable, redirected, new TelegramApiException());
-        for (int attempt = 0; attempt < 4; attempt++) {
-            org.junit.jupiter.api.Assertions.assertFalse(botMessenger.tryEditMessage(12L, 8, "done", null));
+                .thenThrow(throttled, unavailable, redirected, missingStatus, new TelegramApiException());
+        for (int attempt = 0; attempt < 5; attempt++) {
+            org.junit.jupiter.api.Assertions.assertFalse(botMessenger.tryEditMessageWithoutKeyboard(12L, 8, "done"));
         }
     }
 
