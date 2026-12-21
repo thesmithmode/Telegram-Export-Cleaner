@@ -7,6 +7,7 @@ import stat
 import time
 import uuid
 from contextlib import asynccontextmanager
+from functools import wraps
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, AsyncGenerator, List, Optional, Tuple, Union
@@ -44,6 +45,16 @@ _CHAT_META_SIZE_SELECT_SQL = """
     ), 0)
     FROM messages WHERE chat_id=? AND topic_id=?
 """
+
+
+def _serialized_write(method):
+    @wraps(method)
+    async def wrapped(self, *args, **kwargs):
+        if self._db is None:
+            return await method(self, *args, **kwargs)
+        async with self._write_transaction():
+            return await method(self, *args, **kwargs)
+    return wrapped
 
 
 class MessageCache:
@@ -95,6 +106,8 @@ class MessageCache:
         # concurrent jobs +29% throughput; при N=1 overhead ~ноль (один Lock на чат).
         self._chat_locks: dict = {}
         self._eviction_lock = asyncio.Lock()
+        self._write_lock = asyncio.Lock()
+        self._write_owner = None
         self._active_exports: dict[tuple[int, int], int] = {}
         self._retired_artifacts: dict[tuple[int, int], set[str]] = {}
         # Optional Redis-клиент для публикации cache:ranges:{chat_id}. Java
@@ -529,6 +542,28 @@ class MessageCache:
     # Core write API
     # ------------------------------------------------------------------ #
 
+    @asynccontextmanager
+    async def _write_transaction(self):
+        # aiosqlite serializes statements, so the entire transaction must be
+        # owned by one task until its commit or rollback. Nested helpers share it.
+        task = asyncio.current_task()
+        if self._write_owner is task:
+            yield
+            return
+        async with self._write_lock:
+            self._write_owner = task
+            try:
+                yield
+            except BaseException:
+                if self._db is not None:
+                    try:
+                        await self._db.rollback()
+                    except Exception:
+                        logger.exception("Cache write rollback failed")
+                raise
+            finally:
+                self._write_owner = None
+
     async def store_messages(
         self, chat_id: Union[int, str], messages: List[ExportedMessage],
         topic_id: int = 0,
@@ -560,6 +595,7 @@ class MessageCache:
             await self._publish_cache_ranges_to_redis(chat_id_int)
         return stored
 
+    @_serialized_write
     async def _store_messages_locked(
         self, chat_id_int: int, topic_id: int,
         messages: List[ExportedMessage], now: float,
@@ -665,8 +701,6 @@ class MessageCache:
         )
         # cache:ranges publish теперь вызывается из store_messages ВНЕ per-chat
         # lock — Redis timeout не должен блокировать следующий store этого чата.
-        # evict_if_needed — отдельная операция, её фейл не должен трогать транзакцию store
-        await self.evict_if_needed()
         return len(messages)
 
     async def _publish_cache_ranges_to_redis(self, chat_id_int: int) -> None:
@@ -879,13 +913,7 @@ class MessageCache:
                             lines.append(formatted_line)
 
                     if updates:
-                        await self._db.executemany(
-                            "UPDATE messages"
-                            " SET formatted_line=?, filter_text=?, format_version=?"
-                            " WHERE chat_id=? AND topic_id=? AND msg_id=?",
-                            updates,
-                        )
-                        await self._db.commit()
+                        await self._backfill_export_lines(updates)
                         backfilled_any = True
 
                     for line in lines:
@@ -893,6 +921,14 @@ class MessageCache:
 
         if backfilled_any:
             await self._refresh_chat_meta(chat_id_int, topic_id)
+
+    @_serialized_write
+    async def _backfill_export_lines(self, updates):
+        await self._db.executemany(
+            "UPDATE messages SET formatted_line=?, filter_text=?, format_version=?"
+            " WHERE chat_id=? AND topic_id=? AND msg_id=?", updates,
+        )
+        await self._db.commit()
 
     # ------------------------------------------------------------------ #
     # ID-range management
@@ -928,6 +964,12 @@ class MessageCache:
     ) -> None:
         if not self.enabled or self._db is None or high_id < low_id:
             return
+        await self._mark_id_range_checked(int(chat_id), low_id, high_id, topic_id)
+        if topic_id == 0:
+            await self._publish_cache_ranges_to_redis(int(chat_id))
+
+    @_serialized_write
+    async def _mark_id_range_checked(self, chat_id, low_id, high_id, topic_id):
         # Trim alone says nothing about Telegram. Once we actually re-read
         # an evicted gap, even an empty result invalidates the old TXT prefix.
         try:
@@ -939,8 +981,6 @@ class MessageCache:
             raise
         for path in obsolete:
             self._unlink_artifact_file(path)
-        if topic_id == 0:
-            await self._publish_cache_ranges_to_redis(int(chat_id))
 
     async def get_missing_ranges(
         self, chat_id: Union[int, str], requested_low: int, requested_high: int,
@@ -1064,6 +1104,7 @@ class MessageCache:
             return [(from_date, to_date)]
         return self._compute_missing_date_ranges(cached, from_date, to_date)
 
+    @_serialized_write
     async def begin_date_refresh(
         self, chat_id: int, topic_id: int, start: Optional[datetime], end: Optional[datetime],
     ) -> None:
@@ -1079,6 +1120,7 @@ class MessageCache:
         )
         await self._db.commit()
 
+    @_serialized_write
     async def finish_date_refresh(self, chat_id: int, topic_id: int) -> None:
         """Only after normal exhaustion: remaining candidates were absent from Telegram."""
         if self._db is None:
@@ -1119,6 +1161,7 @@ class MessageCache:
         for path in obsolete:
             self._unlink_artifact_file(path)
 
+    @_serialized_write
     async def mark_date_range_checked(
         self, chat_id: Union[int, str], from_date: str, to_date: str,
         topic_id: int = 0,
@@ -1342,6 +1385,7 @@ class MessageCache:
         return (stat.S_ISREG(info.st_mode) and info.st_size == file_size
                 and Path(file_path) == expected.with_suffix(f".{info.st_mtime_ns}.txt"))
 
+    @_serialized_write
     async def get_full_export_artifact(
         self,
         chat_id: Union[int, str],
@@ -1385,6 +1429,7 @@ class MessageCache:
         await self._db.commit()
         return file_path, file_size
 
+    @_serialized_write
     async def get_latest_full_export_artifact(
         self,
         chat_id: Union[int, str],
@@ -1492,57 +1537,58 @@ class MessageCache:
             raise
 
         async with self._eviction_lock:
-            scope = self._artifact_scope()
-            async with self._db.execute(
-                "SELECT file_path FROM export_artifacts"
-                " WHERE chat_id=? AND topic_id=? AND scope=? AND format_version=?",
-                (chat_id_int, topic_id, scope, EXPORT_TEXT_FORMAT_VERSION),
-            ) as cur:
-                old_row = await cur.fetchone()
-            old_path = old_row[0] if old_row else None
+            async with self._write_transaction():
+                scope = self._artifact_scope()
+                async with self._db.execute(
+                    "SELECT file_path FROM export_artifacts"
+                    " WHERE chat_id=? AND topic_id=? AND scope=? AND format_version=?",
+                    (chat_id_int, topic_id, scope, EXPORT_TEXT_FORMAT_VERSION),
+                ) as cur:
+                    old_row = await cur.fetchone()
+                old_path = old_row[0] if old_row else None
 
-            now = time.time()
-            try:
-                await self._db.execute(
-                    """
-                    INSERT INTO export_artifacts(
-                        chat_id, topic_id, scope, format_version,
-                        coverage_max_id, message_count, file_size, file_path,
-                        last_accessed, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(chat_id, topic_id, scope, format_version) DO UPDATE SET
-                        coverage_max_id = excluded.coverage_max_id,
-                        message_count   = excluded.message_count,
-                        file_size       = excluded.file_size,
-                        file_path       = excluded.file_path,
-                        last_accessed   = excluded.last_accessed,
-                        created_at      = excluded.created_at
-                    """,
-                    (
-                        chat_id_int,
-                        topic_id,
-                        scope,
-                        EXPORT_TEXT_FORMAT_VERSION,
-                        coverage_max_id,
-                        message_count,
-                        file_size,
-                        str(final_path),
-                        now,
-                        now,
-                    ),
-                )
-                await self._db.commit()
-            except Exception:
-                if old_path != str(final_path):
-                    self._unlink_artifact_file(str(final_path))
-                raise
+                now = time.time()
+                try:
+                    await self._db.execute(
+                        """
+                        INSERT INTO export_artifacts(
+                            chat_id, topic_id, scope, format_version,
+                            coverage_max_id, message_count, file_size, file_path,
+                            last_accessed, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(chat_id, topic_id, scope, format_version) DO UPDATE SET
+                            coverage_max_id = excluded.coverage_max_id,
+                            message_count   = excluded.message_count,
+                            file_size       = excluded.file_size,
+                            file_path       = excluded.file_path,
+                            last_accessed   = excluded.last_accessed,
+                            created_at      = excluded.created_at
+                        """,
+                        (
+                            chat_id_int,
+                            topic_id,
+                            scope,
+                            EXPORT_TEXT_FORMAT_VERSION,
+                            coverage_max_id,
+                            message_count,
+                            file_size,
+                            str(final_path),
+                            now,
+                            now,
+                        ),
+                    )
+                    await self._db.commit()
+                except Exception:
+                    if old_path != str(final_path):
+                        self._unlink_artifact_file(str(final_path))
+                    raise
 
-            if old_path and old_path != str(final_path):
-                key = (chat_id_int, topic_id)
-                if key in self._active_exports:
-                    self._retired_artifacts.setdefault(key, set()).add(old_path)
-                else:
-                    self._unlink_artifact_file(old_path)
+                if old_path and old_path != str(final_path):
+                    key = (chat_id_int, topic_id)
+                    if key in self._active_exports:
+                        self._retired_artifacts.setdefault(key, set()).add(old_path)
+                    else:
+                        self._unlink_artifact_file(old_path)
 
         await self.evict_artifacts_if_needed()
         return str(final_path), file_size
@@ -1551,6 +1597,7 @@ class MessageCache:
         async with self._eviction_lock:
             return await self._evict_artifacts_locked(max_bytes)
 
+    @_serialized_write
     async def _evict_artifacts_locked(self, max_bytes: Optional[int] = None) -> int:
         if not self.enabled or self._db is None:
             return 0
@@ -1592,6 +1639,7 @@ class MessageCache:
     # LRU touch & eviction
     # ------------------------------------------------------------------ #
 
+    @_serialized_write
     async def _refresh_chat_meta(self, chat_id: int, topic_id: int) -> None:
         if self._db is None:
             return
@@ -1614,6 +1662,7 @@ class MessageCache:
         )
         await self._db.commit()
 
+    @_serialized_write
     async def _touch(self, chat_id: int, topic_id: int = 0):
         """Обновляет last_accessed и сразу фиксирует изменение в БД."""
         if self._db is None:
@@ -1651,8 +1700,7 @@ class MessageCache:
     async def evict_if_needed(self, max_retries: int = 3) -> int:
         for attempt in range(max_retries):
             try:
-                async with self._eviction_lock:
-                    return await self._evict_impl()
+                return await self._evict_impl()
             except aiosqlite.OperationalError as exc:
                 msg = str(exc).lower()
                 if "locked" not in msg and "busy" not in msg:
@@ -1778,6 +1826,16 @@ class MessageCache:
     async def _evict_impl(self) -> int:
         if self._db is None:
             return 0
+        async with self._eviction_lock:
+            count, invalidated = await self._evict_sql()
+        for chat_id in invalidated:
+            await self._invalidate_cache_ranges_in_redis(chat_id)
+        return count
+
+    @_serialized_write
+    async def _evict_sql(self):
+        if self._db is None:
+            return 0, ()
 
         async with self._db.execute(
             "SELECT COALESCE(SUM(size_bytes), 0) FROM chat_meta"
@@ -1818,7 +1876,7 @@ class MessageCache:
             candidates = await cur.fetchall()
 
         if not candidates:
-            return 0
+            return 0, ()
 
         changed_topics: set[tuple[int, int]] = set()
         evicted_topic0_chat_ids: list[int] = []
@@ -1848,7 +1906,9 @@ class MessageCache:
             await self._delete_chat_cache_rows(chat_id, topic_id)
             if topic_id == 0:
                 evicted_topic0_chat_ids.append(int(chat_id))
-            self._chat_locks.pop(chat_id, None)
+            lock = self._chat_locks.get(chat_id)
+            if lock is not None and not lock.locked() and not lock._waiters:
+                self._chat_locks.pop(chat_id, None)
             total_bytes -= size
             total_with_artifacts -= size
             changed_topics.add((int(chat_id), int(topic_id)))
@@ -1917,9 +1977,7 @@ class MessageCache:
                 logger.warning(f"rollback failed during evict: {rb_exc}")
             raise
 
-        for chat_id in set(evicted_topic0_chat_ids):
-            await self._invalidate_cache_ranges_in_redis(chat_id)
-        return len(changed_topics)
+        return len(changed_topics), set(evicted_topic0_chat_ids)
 
     async def reclaim_idle_pages(self) -> int:
         """Return one bounded batch of free pages to disk between exports."""
