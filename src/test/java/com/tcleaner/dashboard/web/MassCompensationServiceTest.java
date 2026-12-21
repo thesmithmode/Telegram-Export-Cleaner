@@ -9,6 +9,7 @@ import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.support.TransactionTemplate;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
 
 class MassCompensationServiceTest {
     @TempDir Path temp;
@@ -32,6 +33,15 @@ class MassCompensationServiceTest {
     }
     void order(String id, long owner, long start, long end, int quota, String contract) {
         db.update("INSERT INTO recap_orders VALUES(?,?,?,?,?,?,?,0)", id,owner,start,end,quota,contract,id);
+    }
+    @Test void previewDoesNotQueryReplacementHistorySeparatelyForEachOwner() throws Exception {
+        long start = 1_600_000_000L;
+        for (int i = 1; i <= 20; i++) order("paid" + i, i, start, start + 30 * DAY, 320, "paid" + i);
+        var source = spy(db.getDataSource());
+        var preview = new MassCompensationService(new JdbcTemplate(source))
+                .preview(new MassCompensationService.Request("incident", start, start + DAY));
+        assertEquals(20, preview.awards().size());
+        verify(source, atMost(4)).getConnection();
     }
     @Test void replacementAndIdempotentIssue() {
         long start = 1_600_000_000L;
