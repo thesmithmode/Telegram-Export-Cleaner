@@ -1044,7 +1044,9 @@ async def test_process_job_deadline_distinguishes_early_timeout_delivery_cancel_
     assert worker._executing_job is None
 
     async def exceed_deadline(_job):
-        await asyncio.sleep(0.01)
+        # The job can finish only when the watchdog cancels it; two expired
+        # sleeps can otherwise both complete after a busy runner resumes.
+        await asyncio.Event().wait()
 
     worker.process_job = exceed_deadline
     worker.control_redis = AsyncMock()
@@ -1076,7 +1078,9 @@ async def test_deadline_redis_outage_schedules_staging_recovery(monkeypatch):
     worker.control_redis.exists.side_effect = ConnectionError("Redis unavailable")
 
     async def slow(_job):
-        await asyncio.sleep(0.1)
+        # The job can finish only when the watchdog cancels it; two expired
+        # sleeps can otherwise both complete after a busy runner resumes.
+        await asyncio.Event().wait()
 
     worker.process_job = slow
     with pytest.raises(ConnectionError):
