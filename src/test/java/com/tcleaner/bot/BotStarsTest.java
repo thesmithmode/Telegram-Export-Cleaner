@@ -353,6 +353,121 @@ class BotStarsTest {
     }
 
     @Test
+    void subscriptionMenusRespectBalanceAndRenewalWindows() {
+        var billing = mock(RecapPasses.class);
+        var subscriptions = mock(RecapSubscriptions.class);
+        var bot = new BotStars(client, billing, i18n, users, messenger, gate, subscriptions);
+        var basic = new RecapSubscriptions.Plan("basic", 25, 10, 1);
+        var pro = new RecapSubscriptions.Plan("pro", 50, 20, 1);
+        var state = new RecapSubscriptions.State("basic", "charge", 4102444800L, false, null, false, 25, 1);
+        when(billing.recurringEnabled()).thenReturn(true);
+        when(subscriptions.plans(42L)).thenReturn(java.util.List.of(basic, pro));
+        when(subscriptions.state(42)).thenReturn(state);
+        when(subscriptions.balance(42)).thenReturn(new RecapSubscriptions.Balance(5, 10, state.expires(), false, false, java.util.List.of()));
+        assertThat(bot.hasUpgrade(42)).isTrue();
+        assertThat(bot.subscription(42, "ai:plans", 7)).isTrue();
+        assertThat(bot.subscription(42, "ai:upgrades", 7)).isTrue();
+        when(subscriptions.balance(42)).thenReturn(new RecapSubscriptions.Balance(0, 10, state.expires(), true, false, java.util.List.of()));
+        assertThat(bot.hasUpgrade(42)).isTrue();
+        assertThat(bot.subscription(42, "ai:plans", 7)).isTrue();
+        when(subscriptions.balance(42)).thenReturn(new RecapSubscriptions.Balance(5, 10, state.expires(), false, true, java.util.List.of()));
+        assertThat(bot.hasUpgrade(42)).isFalse();
+        assertThat(bot.subscription(42, "ai:upgrades", 7)).isTrue();
+        when(subscriptions.state(42)).thenReturn(new RecapSubscriptions.State("basic", "charge", 1, false, null, false, 25, 1));
+        assertThat(bot.hasUpgrade(42)).isFalse();
+        assertThat(bot.subscription(42, "ai:upgrades", 7)).isTrue();
+        when(subscriptions.state(42)).thenReturn(null);
+        when(subscriptions.exhaustedAfterRefund(42)).thenReturn(true);
+        assertThat(bot.hasUpgrade(42)).isTrue();
+        assertThat(bot.subscription(42, "ai:upgrades", 7)).isTrue();
+        when(subscriptions.plans(42L)).thenReturn(java.util.List.of());
+        assertThat(bot.hasUpgrade(42)).isFalse();
+        assertThat(bot.subscription(42, "ai:plans", 7)).isTrue();
+    }
+
+    @Test
+    void staleSubscriptionActionsCannotMutateOrCharge() {
+        var billing = mock(RecapPasses.class);
+        var subscriptions = mock(RecapSubscriptions.class);
+        var bot = new BotStars(client, billing, i18n, users, messenger, gate, subscriptions);
+        when(billing.recurringEnabled()).thenReturn(true);
+        when(billing.recurringSalesOpen()).thenReturn(true);
+        var state = new RecapSubscriptions.State("basic", "charge", 4102444800L, false, null, false, 25, 1);
+        when(subscriptions.state(42)).thenReturn(state);
+        for (String action : java.util.List.of("ai:sub:cancel:stale", "ai:sub:resume:stale", "ai:plan:downgrade:confirm:stale",
+                "ai:plan:upgrade:confirm:stale", "ai:plan:replace:stale", "ai:plan:downgrade:missing", "ai:plan:upgrade:missing", "ai:plan:missing")) {
+            assertThat(bot.subscription(42, action, 7)).isTrue();
+        }
+        org.mockito.Mockito.verifyNoInteractions(client);
+        verify(subscriptions, never()).setCancelled(anyLong(), anyString(), org.mockito.ArgumentMatchers.anyBoolean());
+    }
+
+    @Test
+    void downgradeRequiresMatchingConfirmationAndClearsPendingOnTelegramFailure() throws Exception {
+        var billing = mock(RecapPasses.class);
+        var subscriptions = mock(RecapSubscriptions.class);
+        var bot = new BotStars(client, billing, i18n, users, messenger, gate, subscriptions);
+        var state = new RecapSubscriptions.State("pro", "charge", 4102444800L, false, null, false, 50, 1);
+        var basic = new RecapSubscriptions.Plan("basic", 25, 10, 2);
+        when(billing.recurringEnabled()).thenReturn(true);
+        when(billing.recurringSalesOpen()).thenReturn(true);
+        when(subscriptions.state(42)).thenReturn(state);
+        when(subscriptions.plan(42L, "basic")).thenReturn(basic);
+        when(subscriptions.plans(42L)).thenReturn(java.util.List.of(basic));
+        when(subscriptions.scheduleDowngrade(42, state, "basic", 2)).thenReturn(true);
+        assertThat(bot.subscription(42, "ai:plan:downgrade:basic", 7)).isTrue();
+        var cards = ArgumentCaptor.forClass(org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup.class);
+        verify(messenger).editMessage(eq(42L), eq(7), anyString(), cards.capture());
+        String confirmation = cards.getValue().getKeyboard().getFirst().getFirst().getCallbackData();
+        when(client.execute(any(org.telegram.telegrambots.meta.api.methods.payments.star.EditUserStarSubscription.class)))
+                .thenThrow(new TelegramApiException("unavailable"));
+        assertThat(bot.subscription(42, confirmation, 7)).isTrue();
+        verify(subscriptions).clearPending(42, "charge", "basic");
+        verify(subscriptions, never()).setCancelled(anyLong(), anyString(), org.mockito.ArgumentMatchers.anyBoolean());
+    }
+
+    @Test
+    void upgradeConfirmationExpiresWhenRenewalApproaches() throws Exception {
+        var billing = mock(RecapPasses.class);
+        var subscriptions = mock(RecapSubscriptions.class);
+        var bot = new BotStars(client, billing, i18n, users, messenger, gate, subscriptions);
+        var state = new RecapSubscriptions.State("basic", "charge", 4102444800L, false, null, false, 25, 1);
+        var pro = new RecapSubscriptions.Plan("pro", 50, 20, 1);
+        when(billing.recurringEnabled()).thenReturn(true);
+        when(billing.recurringSalesOpen()).thenReturn(true);
+        when(subscriptions.state(42)).thenReturn(state);
+        when(subscriptions.plan(42L, "pro")).thenReturn(pro);
+        when(subscriptions.plans(42L)).thenReturn(java.util.List.of(pro));
+        when(subscriptions.previewUpgrade(42, state, pro)).thenReturn(new RecapSubscriptions.Estimate(50, 20));
+        assertThat(bot.subscription(42, "ai:plan:upgrade:pro", 7)).isTrue();
+        var cards = ArgumentCaptor.forClass(org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup.class);
+        verify(messenger).editMessage(eq(42L), eq(7), anyString(), cards.capture());
+        String confirmation = cards.getValue().getKeyboard().getFirst().getFirst().getCallbackData();
+        when(client.execute(any(org.telegram.telegrambots.meta.api.methods.invoices.CreateInvoiceLink.class))).thenReturn("https://t.me/invoice");
+        when(subscriptions.upgrade(42, pro, state)).thenReturn("payload");
+        assertThat(bot.subscription(42, confirmation, 7)).isTrue();
+        verify(subscriptions).upgrade(42, pro, state);
+        when(subscriptions.state(42)).thenReturn(new RecapSubscriptions.State("basic", "charge", 1, false, null, false, 25, 1));
+        assertThat(bot.subscription(42, "ai:plan:upgrade:pro", 7)).isTrue();
+        verify(subscriptions, times(1)).upgrade(42, pro, state);
+    }
+
+    @Test
+    void paymentAlertsOnlyForNewPrivateSettlements() throws Exception {
+        var alerts = mock(OwnerAlerts.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(stars, "ownerAlerts", alerts);
+        String id = passes.order(42);
+        assertThat(passes.approve(42, id, "checkout", "XTR", 25)).isTrue();
+        var update = receipt(42, "private", id, false);
+        assertThat(stars.handle(update)).isTrue();
+        assertThat(stars.handle(update)).isTrue();
+        assertThat(stars.handle(receipt(42, "group", id, false))).isTrue();
+        assertThat(stars.handle(receipt(42, "private", id, true))).isTrue();
+        verify(alerts, times(1)).paid(42, "charge");
+        verify(alerts, never()).failed(anyLong(), any());
+    }
+
+    @Test
     void legacyRefundNeedsApprovalAndIsSentOnlyOnce() throws Exception {
         String id = passes.order(42);
         assertThat(passes.approve(42, id, "checkout", "XTR", 25)).isTrue();
