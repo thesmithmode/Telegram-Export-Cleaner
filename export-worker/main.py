@@ -2681,10 +2681,6 @@ class ExportWorker:
                             consecutive_errors = 0
                         idle_delay = min(1.0, idle_delay * 2)
 
-                except asyncio.CancelledError:
-                    logger.info("Worker cancelled")
-                    break
-
                 except KeyboardInterrupt:
                     logger.info("Worker interrupted")
                     break
@@ -2705,13 +2701,17 @@ class ExportWorker:
                     backoff = min(60.0, 2.0 ** consecutive_errors)
                     await asyncio.sleep(backoff)
 
+            # SIGTERM allows short exports to finish. Keep this wait inside
+            # the cancellation boundary so the shutdown timer can interrupt
+            # it without skipping the cleanup of clients and background tasks.
+            if active and not self.running:
+                await asyncio.wait(active)
+        except asyncio.CancelledError:
+            logger.info("Worker cancelled")
         finally:
-            # A normal stop drains active work. On cancellation / hard error
-            # join cancelled children before closing clients and the cache.
             if active:
-                if self.running:
-                    for task in active:
-                        task.cancel()
+                for task in active:
+                    task.cancel()
                 await asyncio.gather(*active, return_exceptions=True)
             liveness.cancel()
             waiting_leases.cancel()

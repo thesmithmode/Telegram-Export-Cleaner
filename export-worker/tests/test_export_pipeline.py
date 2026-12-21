@@ -65,6 +65,46 @@ async def stop(worker, runner):
     worker._handle_unexpected_error.assert_not_awaited()
 
 
+@pytest.mark.parametrize("draining", [False, True])
+async def test_shutdown_deadline_joins_active_exports_before_cleanup(draining):
+    worker = worker_for(request(1), request(2))
+    both_started = asyncio.Event()
+    stopped = []
+    gates = []
+
+    async def blocked(job):
+        gates.append(worker._job.ready)
+        if job.user_id == 1:
+            worker._job.ready.set()
+        else:
+            both_started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            stopped.append(job.user_id)
+
+    worker.process_job = blocked
+    worker.cleanup.side_effect = lambda: stopped.append("cleanup")
+    runner = asyncio.create_task(worker.run())
+    try:
+        await asyncio.wait_for(both_started.wait(), 5)
+        worker.running = False  # SIGTERM
+        if draining:
+            gates[-1].set()
+            await asyncio.sleep(0)  # let the dispatcher enter its graceful drain
+        runner.cancel()  # shutdown deadline, before or during the drain
+        done, _ = await asyncio.wait({runner}, timeout=2)
+        assert runner in done
+        await runner
+        assert sorted(stopped[:-1]) == [1, 2]
+        assert stopped[-1] == "cleanup"
+        worker._handle_unexpected_error.assert_not_awaited()
+    finally:
+        if not runner.done():
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
+
+
 async def test_claiming_the_next_job_does_not_reset_consecutive_worker_failures(monkeypatch):
     worker = worker_for()
     monkeypatch.setattr(main.settings, "MAIN_LOOP_MAX_CONSECUTIVE_ERRORS", 2)
