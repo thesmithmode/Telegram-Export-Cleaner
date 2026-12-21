@@ -196,6 +196,11 @@ class RecapRedeployTest {
                     VALUES(43,'new','job','file',0,0,1,'start',1024,0,0,'rev',123,1)
                     """);
             st.executeUpdate("INSERT INTO export_premium(owner,granted_at,actor) VALUES(43,123,'admin')");
+            st.executeUpdate("""
+                    INSERT INTO recap_checkouts(payload,owner,plan_id,price,quota,revision,pre_checkout)
+                    VALUES('accepted',42,'start',120,100,2,'query'),('draft',42,'start',120,100,2,NULL)
+                    """);
+            st.executeUpdate("INSERT INTO recap_overrides VALUES(42,'start',101)");
             st.executeUpdate("INSERT INTO recap_job_allocations(job_id,order_id,points,revoked) VALUES('job','new',2,1)");
             st.executeUpdate("""
                     INSERT INTO recap_grants(id,owner,expires,quota,remaining,plan_id,full_history)
@@ -235,6 +240,9 @@ class RecapRedeployTest {
         }
         migrate(restoredUrl);
         var restored = new JdbcTemplate(new DriverManagerDataSource(restoredUrl));
+        // Modern approvals already froze the quota before the override changed.
+        String deltas = "SELECT quota_delta FROM recap_checkouts ORDER BY payload";
+        assertThat(restored.queryForList(deltas, Integer.class)).containsExactly(0, 0);
         assertThat(restored.queryForObject("""
                 SELECT count(*) FROM recap_jobs WHERE id='job' AND schedule_revision='rev' AND schedule_run=123 AND followup=1
                 """, Integer.class)).isOne();
@@ -290,6 +298,7 @@ class RecapRedeployTest {
                     new org.springframework.core.io.FileSystemResource("ops/restore-finance.sql"));
         }
         assertThat(restored.queryForObject("SELECT COUNT(*) FROM recap_compensation_awards", Integer.class)).isZero();
+        assertThat(restored.queryForList(deltas, Integer.class)).containsExactly(1, 0);
         assertThat(restored.queryForObject("""
                 SELECT count(*) FROM recap_jobs WHERE id='job' AND schedule_revision IS NULL AND schedule_run IS NULL AND followup=0
                 """, Integer.class)).isOne();
