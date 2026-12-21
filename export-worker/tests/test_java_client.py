@@ -2842,11 +2842,12 @@ async def test_invalid_bot_api_notice_receipt_is_not_accepted_or_replayed(kind):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("retry_after,retries", [(2, 1), (600, 0), ("bad", 0)])
-async def test_send_document_retries_only_explicit_short_telegram_rate_limit(retry_after, retries):
+async def test_send_document_retries_only_explicit_short_telegram_rate_limit(retry_after, retries, monkeypatch):
     import io
     import httpx
 
     client = JavaBotClient()
+    monkeypatch.setattr("java_client.time", MagicMock(monotonic=lambda: 42.0))
     responses = [httpx.Response(429, json={"parameters": {"retry_after": retry_after}})]
     if retries:
         responses.append(httpx.Response(200, json={"ok": True, "result": {"message_id": 321}}))
@@ -3203,7 +3204,8 @@ async def test_confirmed_part_is_not_uploaded_twice():
 async def test_delivery_barrier_can_cancel_after_preparation_before_telegram(route, tmp_path):
     from pyrogram_client import ExportCancelled
 
-    client = JavaBotClient.__new__(JavaBotClient)
+    with patch("java_client.httpx.AsyncClient"):
+        client = JavaBotClient()
     client.bot_token = "test"
     client._deliver_export = AsyncMock()
     client.notify_empty_export = AsyncMock()

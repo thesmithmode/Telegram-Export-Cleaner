@@ -2,7 +2,7 @@
 import httpx
 import pytest
 import pytest_asyncio
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from java_client import JavaBotClient, ScheduleCancelled
 from main import ExportWorker
@@ -38,7 +38,9 @@ def _make_worker() -> ExportWorker:
         return_value=(True, {"title": "Test Channel", "type": "channel", "id": -1001234567890}, None)
     )
     worker.telegram_client.get_messages_count = AsyncMock(return_value=0)
-    worker.java_client = AsyncMock()
+    with patch("java_client.httpx.AsyncClient"):
+        worker.java_client = JavaBotClient()
+    worker.java_client.check_schedule = AsyncMock()
     worker.java_client.notify_subscription_empty = AsyncMock(return_value=True)
     worker.java_client.send_response = AsyncMock(return_value=True)
     worker.control_redis = AsyncMock()
@@ -240,7 +242,7 @@ async def test_manual_empty_export_records_actual_telegram_outcome(
     elif route.startswith("direct-"):
         monkeypatch.setattr("main.settings.WORKER_DIRECT_CACHE_EXPORT", True)
         worker.message_cache = MessageCache(db_path=str(tmp_path / "cache.sqlite"), enabled=True)
-        worker._last_export_direct_cache_eligible = True
+        worker._job.direct = True
         if route == "direct-none":
             monkeypatch.setattr(client, "_stream_messages_to_cleaned_text", AsyncMock(return_value=None))
         else:
