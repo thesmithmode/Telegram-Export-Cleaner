@@ -96,13 +96,79 @@ class ScheduledDeliveryJournal:
     def __init__(self, path: Path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
             db.execute("""
                 CREATE TABLE IF NOT EXISTS scheduled_delivery_parts (
                     part_key TEXT PRIMARY KEY,
                     message_ids TEXT
                 )
             """)
+            db.execute("""CREATE TABLE IF NOT EXISTS scheduled_completions (
+                task_id TEXT PRIMARY KEY, owner INTEGER NOT NULL, subscription_id INTEGER NOT NULL,
+                completed_at INTEGER NOT NULL, next_check INTEGER NOT NULL, parts_snapshot TEXT NOT NULL
+            )""")
+            db.execute("CREATE INDEX IF NOT EXISTS scheduled_completions_next_check ON scheduled_completions(next_check)")
+
+    @staticmethod
+    def _validate_task(task_id):
+        import re
+        if not isinstance(task_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", task_id):
+            raise ValueError("invalid scheduled task ID")
+
+    @staticmethod
+    def _parts_snapshot(db, task_id):
+        prefix = task_id + ":"
+        rows = list(db.execute("""SELECT part_key, message_ids FROM scheduled_delivery_parts
+            WHERE part_key >= ? AND part_key < ? ORDER BY part_key""", (prefix, task_id + ";")))
+        return rows, json.dumps(rows, separators=(",", ":"))
+
+    def completed(self, task_id, owner, subscription_id, *, cancelled=False):
+        self._validate_task(task_id)
+        with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            parts, snapshot = self._parts_snapshot(db, task_id)
+            if cancelled and parts:
+                return
+            now = int(time.time())
+            db.execute("""INSERT OR IGNORE INTO scheduled_completions
+                VALUES (?, ?, ?, ?, ?, ?)""",
+                       (task_id, owner, subscription_id, now, now + 30 * 86400, snapshot))
+
+    def due_for_retirement(self, ack_journal: DeliveryJournal) -> list[dict]:
+        now = int(time.time())
+        ready = []
+        with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
+            db.execute("ATTACH DATABASE ? AS ack", (str(ack_journal.path),))
+            db.execute("BEGIN IMMEDIATE")
+            candidates = list(db.execute("""SELECT task_id, owner, subscription_id, completed_at, parts_snapshot
+                FROM scheduled_completions WHERE next_check <= ? AND completed_at <= ?
+                ORDER BY next_check, task_id LIMIT 100""", (now, now - 30 * 86400)))
+            for task_id, owner, subscription_id, completed_at, snapshot in candidates:
+                db.execute("UPDATE scheduled_completions SET next_check=? WHERE task_id=?", (now + 86400, task_id))
+                if db.execute("""SELECT 1 FROM ack.scheduled_delivery_acks WHERE task_id=?
+                    UNION ALL SELECT 1 FROM ack.confirmed_deliveries WHERE task_id=? LIMIT 1""",
+                              (task_id, task_id)).fetchone():
+                    continue
+                parts, current = self._parts_snapshot(db, task_id)
+                if current != snapshot or any(ids is None for _, ids in parts):
+                    continue
+                ready.append(dict(taskId=task_id, owner=owner, subscriptionId=subscription_id, completedAt=completed_at))
+        return ready
+
+    def retire(self, task_ids: list[str]):
+        for task_id in task_ids:
+            self._validate_task(task_id)
+        with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            for task_id in task_ids:
+                row = db.execute("SELECT parts_snapshot FROM scheduled_completions WHERE task_id=?", (task_id,)).fetchone()
+                if row is None:
+                    continue
+                parts, snapshot = self._parts_snapshot(db, task_id)
+                if snapshot != row[0] or any(ids is None for _, ids in parts):
+                    continue
+                db.executemany("DELETE FROM scheduled_delivery_parts WHERE part_key=?", ((key,) for key, _ in parts))
+                db.execute("DELETE FROM scheduled_completions WHERE task_id=?", (task_id,))
 
     @staticmethod
     def _validate_key(key):
