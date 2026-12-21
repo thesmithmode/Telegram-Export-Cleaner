@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+import time
 from contextlib import closing
 from pathlib import Path
 
@@ -43,6 +44,23 @@ class DeliveryJournal:
         with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
             db.execute("DELETE FROM scheduled_delivery_acks WHERE task_id=? AND owner=? AND delivery_id=?",
                        (task_id, owner, delivery_id))
+            db.execute("CREATE TABLE IF NOT EXISTS scheduled_ack_retry (task_id TEXT PRIMARY KEY, next_attempt REAL NOT NULL)")
+            db.execute("DELETE FROM scheduled_ack_retry WHERE task_id=? AND NOT EXISTS "
+                       "(SELECT 1 FROM scheduled_delivery_acks WHERE task_id=?)", (task_id, task_id))
+
+    def defer_scheduled_ack(self, task_id: str, owner: int, delivery_id: str) -> None:
+        with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS scheduled_ack_retry (task_id TEXT PRIMARY KEY, next_attempt REAL NOT NULL)")
+            db.execute("""INSERT OR REPLACE INTO scheduled_ack_retry
+                SELECT task_id, ? FROM scheduled_delivery_acks
+                WHERE task_id=? AND owner=? AND delivery_id=?""",
+                       (time.time() + 300, task_id, owner, delivery_id))
+
+    def scheduled_ack_due(self, task_id: str) -> bool:
+        with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS scheduled_ack_retry (task_id TEXT PRIMARY KEY, next_attempt REAL NOT NULL)")
+            row = db.execute("SELECT next_attempt FROM scheduled_ack_retry WHERE task_id=?", (task_id,)).fetchone()
+            return row is None or row[0] <= time.time()
 
     def store(self, task_id: str, payload: dict) -> None:
         with closing(sqlite3.connect(self.path)) as db, db:
