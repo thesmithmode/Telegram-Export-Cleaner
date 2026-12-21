@@ -426,6 +426,13 @@ class RecapPasses {
                         rs.getInt(4),"legacy".equals(rs.getString(5))));
     }
 
+    void deferPaymentRefund(ApprovedRefund payment, int seconds) {
+        db.update("""
+                UPDATE recap_refund_approvals SET retry_after=MAX(retry_after,unixepoch()+?)
+                WHERE owner=? AND charge=?
+                """, seconds, payment.owner(), payment.charge());
+    }
+
     boolean refundSubscription(long user,String payload,String currency,int amount,String charge) {
         if (!"XTR".equals(currency)||charge==null||charge.isBlank()) return false;
         var order=db.query("SELECT id,refunded FROM recap_orders WHERE owner=? AND charge=? AND price=? AND plan_id IS NOT NULL",

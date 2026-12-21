@@ -102,7 +102,7 @@ class OwnerAlerts {
     @Scheduled(fixedDelay = 15000)
     void dispatch() {
         synchronized (this) {
-            if (receipts.isEmpty() && incidents.isEmpty() && retries.stream().noneMatch(r -> !r.due.isAfter(Instant.now()))) return;
+            if (receipts.isEmpty() && incidents.isEmpty() && retries.isEmpty()) return;
         }
         if (sending.compareAndSet(false, true)) {
             Thread.startVirtualThread(() -> {
@@ -116,6 +116,10 @@ class OwnerAlerts {
     }
 
     void flush() {
+        flush(Instant.now());
+    }
+
+    void flush(Instant now) {
         var payments = new ArrayList<Payment>();
         var due = new ArrayList<Retry>();
         var errors = new EnumMap<Fault, Incident>(Fault.class);
@@ -124,7 +128,6 @@ class OwnerAlerts {
             receipts.clear();
             errors.putAll(incidents);
             incidents.clear();
-            Instant now = Instant.now();
             retries.removeIf(retry -> {
                 if (retry.due.isAfter(now)) return false;
                 due.add(retry);

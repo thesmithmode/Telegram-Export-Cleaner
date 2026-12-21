@@ -33,12 +33,10 @@ class OwnerAlertsTest {
         when(client.execute(any(SendMessage.class))).thenThrow(first, second);
         alerts.failed(7, OwnerAlerts.Fault.PAYMENT);
         alerts.flush();
-        alerts.flush();
+        alerts.flush(java.time.Instant.EPOCH);
         verify(client, times(1)).execute(any(SendMessage.class));
-        Thread.sleep(1100);
-        alerts.flush();
-        Thread.sleep(1100);
-        alerts.flush();
+        alerts.flush(java.time.Instant.MAX);
+        alerts.flush(java.time.Instant.MAX);
         verify(client, times(2)).execute(any(SendMessage.class));
     }
 
@@ -50,7 +48,7 @@ class OwnerAlertsTest {
             when(client.execute(any(SendMessage.class))).thenThrow(failure);
             alerts.failed(7, OwnerAlerts.Fault.PAYMENT);
             alerts.flush();
-            alerts.flush();
+            alerts.flush(java.time.Instant.MAX);
             verify(client, times(1)).execute(any(SendMessage.class));
         }
     }
@@ -68,8 +66,7 @@ class OwnerAlertsTest {
         verifyNoInteractions(client);
         alerts.flush();
         db.update("DELETE FROM recap_orders WHERE id='paid'");
-        Thread.sleep(1100);
-        alerts.flush();
+        alerts.flush(java.time.Instant.MAX);
         var messages = ArgumentCaptor.forClass(SendMessage.class);
         verify(client, times(2)).execute(messages.capture());
         assertThat(messages.getAllValues().get(0).getText()).contains("99 Stars");
