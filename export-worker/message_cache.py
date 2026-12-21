@@ -96,6 +96,7 @@ class MessageCache:
         self._chat_locks: dict = {}
         self._eviction_lock = asyncio.Lock()
         self._active_exports: dict[tuple[int, int], int] = {}
+        self._retired_artifacts: dict[tuple[int, int], set[str]] = {}
         # Optional Redis-клиент для публикации cache:ranges:{chat_id}. Java
         # ExportJobProducer.isLikelyCached читает этот ключ и направляет
         # повторные экспорты в Express queue. Без публикации Express ветка
@@ -1490,58 +1491,67 @@ class MessageCache:
                 pass
             raise
 
-        scope = self._artifact_scope()
-        async with self._db.execute(
-            "SELECT file_path FROM export_artifacts"
-            " WHERE chat_id=? AND topic_id=? AND scope=? AND format_version=?",
-            (chat_id_int, topic_id, scope, EXPORT_TEXT_FORMAT_VERSION),
-        ) as cur:
-            old_row = await cur.fetchone()
-        old_path = old_row[0] if old_row else None
+        async with self._eviction_lock:
+            scope = self._artifact_scope()
+            async with self._db.execute(
+                "SELECT file_path FROM export_artifacts"
+                " WHERE chat_id=? AND topic_id=? AND scope=? AND format_version=?",
+                (chat_id_int, topic_id, scope, EXPORT_TEXT_FORMAT_VERSION),
+            ) as cur:
+                old_row = await cur.fetchone()
+            old_path = old_row[0] if old_row else None
 
-        now = time.time()
-        try:
-            await self._db.execute(
-                """
-                INSERT INTO export_artifacts(
-                    chat_id, topic_id, scope, format_version,
-                    coverage_max_id, message_count, file_size, file_path,
-                    last_accessed, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(chat_id, topic_id, scope, format_version) DO UPDATE SET
-                    coverage_max_id = excluded.coverage_max_id,
-                    message_count   = excluded.message_count,
-                    file_size       = excluded.file_size,
-                    file_path       = excluded.file_path,
-                    last_accessed   = excluded.last_accessed,
-                    created_at      = excluded.created_at
-                """,
-                (
-                    chat_id_int,
-                    topic_id,
-                    scope,
-                    EXPORT_TEXT_FORMAT_VERSION,
-                    coverage_max_id,
-                    message_count,
-                    file_size,
-                    str(final_path),
-                    now,
-                    now,
-                ),
-            )
-            await self._db.commit()
-        except Exception:
-            if old_path != str(final_path):
-                self._unlink_artifact_file(str(final_path))
-            raise
+            now = time.time()
+            try:
+                await self._db.execute(
+                    """
+                    INSERT INTO export_artifacts(
+                        chat_id, topic_id, scope, format_version,
+                        coverage_max_id, message_count, file_size, file_path,
+                        last_accessed, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(chat_id, topic_id, scope, format_version) DO UPDATE SET
+                        coverage_max_id = excluded.coverage_max_id,
+                        message_count   = excluded.message_count,
+                        file_size       = excluded.file_size,
+                        file_path       = excluded.file_path,
+                        last_accessed   = excluded.last_accessed,
+                        created_at      = excluded.created_at
+                    """,
+                    (
+                        chat_id_int,
+                        topic_id,
+                        scope,
+                        EXPORT_TEXT_FORMAT_VERSION,
+                        coverage_max_id,
+                        message_count,
+                        file_size,
+                        str(final_path),
+                        now,
+                        now,
+                    ),
+                )
+                await self._db.commit()
+            except Exception:
+                if old_path != str(final_path):
+                    self._unlink_artifact_file(str(final_path))
+                raise
 
-        if old_path and old_path != str(final_path):
-            self._unlink_artifact_file(old_path)
+            if old_path and old_path != str(final_path):
+                key = (chat_id_int, topic_id)
+                if key in self._active_exports:
+                    self._retired_artifacts.setdefault(key, set()).add(old_path)
+                else:
+                    self._unlink_artifact_file(old_path)
 
         await self.evict_artifacts_if_needed()
         return str(final_path), file_size
 
     async def evict_artifacts_if_needed(self, max_bytes: Optional[int] = None) -> int:
+        async with self._eviction_lock:
+            return await self._evict_artifacts_locked(max_bytes)
+
+    async def _evict_artifacts_locked(self, max_bytes: Optional[int] = None) -> int:
         if not self.enabled or self._db is None:
             return 0
         limit = self.artifact_max_bytes if max_bytes is None else int(max_bytes)
@@ -1562,6 +1572,8 @@ class MessageCache:
         for chat_id, topic_id, scope, version, file_size, file_path in rows:
             if total <= limit:
                 break
+            if (chat_id, topic_id) in self._active_exports:
+                continue
             await self._db.execute(
                 "DELETE FROM export_artifacts"
                 " WHERE chat_id=? AND topic_id=? AND scope=? AND format_version=?",
@@ -1626,6 +1638,8 @@ class MessageCache:
                 self._active_exports[key] = remaining
             else:
                 del self._active_exports[key]
+                for path in self._retired_artifacts.pop(key, ()):
+                    self._unlink_artifact_file(path)
 
         # A failed fetch keeps its partial batches for the next run. On success
         # the file has been read, so this topic is eligible for eviction again.
@@ -1779,7 +1793,7 @@ class MessageCache:
             self.artifact_max_bytes,
             max(0, target - total_bytes),
         )
-        artifact_evicted = await self.evict_artifacts_if_needed(max_bytes=artifact_budget)
+        artifact_evicted = await self._evict_artifacts_locked(max_bytes=artifact_budget)
         if artifact_evicted:
             artifact_bytes = await self._artifact_total_bytes()
             total_with_artifacts = total_bytes + artifact_bytes
