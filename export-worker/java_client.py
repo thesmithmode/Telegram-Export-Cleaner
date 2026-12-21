@@ -334,11 +334,12 @@ class JavaBotClient:
                 await payload.begin_delivery()
                 sent = await self._deliver_export(payload, cleaned_path, filename)
                 if not sent:
-                    await self.notify_user_failure(
-                        payload.user_chat_id, payload.task_id,
-                        "Не удалось отправить файл. Попробуйте снова.", "UPLOAD_FAILED",
-                        **({"language": payload.language} if payload.language else {}),
-                    )
+                    if payload.source != "subscription":
+                        await self.notify_user_failure(
+                            payload.user_chat_id, payload.task_id,
+                            "Не удалось отправить файл. Попробуйте снова.", "UPLOAD_FAILED",
+                            **({"language": payload.language} if payload.language else {}),
+                        )
                     return False
 
             return True
@@ -387,11 +388,12 @@ class JavaBotClient:
                     await payload.begin_delivery()
                     sent = await self._deliver_export(payload, artifact_path, filename)
                     if not sent:
-                        await self.notify_user_failure(
-                            payload.user_chat_id, payload.task_id,
-                            "Не удалось отправить файл. Попробуйте снова.", "UPLOAD_FAILED",
-                            **({"language": payload.language} if payload.language else {}),
-                        )
+                        if payload.source != "subscription":
+                            await self.notify_user_failure(
+                                payload.user_chat_id, payload.task_id,
+                                "Не удалось отправить файл. Попробуйте снова.", "UPLOAD_FAILED",
+                                **({"language": payload.language} if payload.language else {}),
+                            )
                         return False, artifact_size
                 logger.info(
                     "Task %s: sent cached export artifact size=%d upload=%.3fs total=%.3fs",
@@ -489,11 +491,12 @@ class JavaBotClient:
                     time.monotonic() - upload_started,
                 )
                 if not sent:
-                    await self.notify_user_failure(
-                        payload.user_chat_id, payload.task_id,
-                        "Не удалось отправить файл. Попробуйте снова.", "UPLOAD_FAILED",
-                        **({"language": payload.language} if payload.language else {}),
-                    )
+                    if payload.source != "subscription":
+                        await self.notify_user_failure(
+                            payload.user_chat_id, payload.task_id,
+                            "Не удалось отправить файл. Попробуйте снова.", "UPLOAD_FAILED",
+                            **({"language": payload.language} if payload.language else {}),
+                        )
                     return False, bytes_count
             if artifact_eligible:
                 try:
@@ -1152,6 +1155,8 @@ class JavaBotClient:
             outcome = await deliver(self, journal, payload.task_id, owner, files, result.get("text"), current,
                                     failed=state == "failed", retry_data=result.get("retryData"),
                                     another_data=result.get("anotherData"), another_label=result.get("anotherLabel"))
+            if outcome == "cancelled":
+                raise ScheduleCancelled()
             if outcome != "confirmed":
                 return False
             if state == "ready":

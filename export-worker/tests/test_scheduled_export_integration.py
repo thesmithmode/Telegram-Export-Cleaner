@@ -228,3 +228,25 @@ async def test_deadline_sends_file_once_and_disabled_ai_checks_pause(tmp_path, m
         assert routes == ['current']
         assert await client._scheduled_export(payload, str(path), 'export.txt', True)
         assert routes == ['current', 'prepare', 'task', 'timeout', 'task', 'sendDocument']
+
+
+@pytest.mark.asyncio
+async def test_scheduled_uncertain_upload_does_not_send_failure_notice(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from models import SendResponsePayload
+    path = tmp_path / 'export.txt'
+    path.write_text('export')
+    client = JavaBotClient(max_retries=0)
+    await client.aclose()
+    client.bot_token = 'test'
+    monkeypatch.setattr(client, '_stream_to_temp_json', AsyncMock(return_value=str(tmp_path / 'input.json')))
+    (tmp_path / 'input.json').write_text('{}')
+    monkeypatch.setattr(client, '_upload_file_to_java', AsyncMock(return_value=str(path)))
+    monkeypatch.setattr(client, '_file_is_effectively_empty', AsyncMock(return_value=False))
+    monkeypatch.setattr(client, '_deliver_export', AsyncMock(return_value=False))
+    notify = AsyncMock()
+    monkeypatch.setattr(client, 'notify_user_failure', notify)
+    payload = SendResponsePayload(task_id='run-4', status='completed', messages=[], actual_count=1,
+                                  user_chat_id=42, user_id=42, subscription_id=7, source='subscription')
+    assert not await client.send_response(payload)
+    notify.assert_not_awaited()
