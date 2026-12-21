@@ -11,6 +11,17 @@ from models import (
 
 class TestExportRequest:
 
+    def test_enqueue_timestamp_survives_recovery_and_legacy_messages(self):
+        fields = dict(task_id="fixture", user_id=42, chat_id=7)
+        legacy = ExportRequest(**fields)
+        assert legacy.enqueued_at_ms is None
+        request = ExportRequest(**fields, enqueued_at_ms=1797890000123)
+        restored = ExportRequest.model_validate_json(request.model_dump_json())
+        assert restored == request
+        assert restored.enqueued_at_ms == 1797890000123
+        with pytest.raises(ValidationError):
+            ExportRequest(**fields, enqueued_at_ms=-1)
+
     @pytest.mark.parametrize("start,end", [(None, None), ("2026-03-01", None), (None, "2026-03-02")])
     def test_preset_requires_both_bounds_but_custom_filters_can_be_open(self, start, end):
         fields = dict(task_id="fixture", user_id=42, chat_id=7, from_date=start, to_date=end)
