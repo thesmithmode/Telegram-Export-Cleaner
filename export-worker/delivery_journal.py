@@ -33,12 +33,17 @@ class DeliveryJournal:
             if row != (owner, delivery_id):
                 raise RuntimeError("scheduled acknowledgement conflicts with journal")
 
-    def pending_scheduled_acks(self) -> list[tuple[str, int, str]]:
+    def pending_scheduled_acks(self, *, due_only: bool = False) -> list[tuple[str, int, str]]:
         with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
             db.execute("""CREATE TABLE IF NOT EXISTS scheduled_delivery_acks (
                 task_id TEXT PRIMARY KEY, owner INTEGER NOT NULL, delivery_id TEXT NOT NULL
             )""")
-            return list(db.execute("SELECT task_id, owner, delivery_id FROM scheduled_delivery_acks"))
+            if not due_only:
+                return list(db.execute("SELECT task_id, owner, delivery_id FROM scheduled_delivery_acks"))
+            db.execute("CREATE TABLE IF NOT EXISTS scheduled_ack_retry (task_id TEXT PRIMARY KEY, next_attempt REAL NOT NULL)")
+            return list(db.execute("""SELECT a.task_id, a.owner, a.delivery_id
+                FROM scheduled_delivery_acks a LEFT JOIN scheduled_ack_retry r ON r.task_id=a.task_id
+                WHERE r.next_attempt IS NULL OR r.next_attempt <= ?""", (time.time(),)))
 
     def remove_scheduled_ack(self, task_id: str, owner: int, delivery_id: str) -> None:
         with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
@@ -55,12 +60,6 @@ class DeliveryJournal:
                 SELECT task_id, ? FROM scheduled_delivery_acks
                 WHERE task_id=? AND owner=? AND delivery_id=?""",
                        (time.time() + 300, task_id, owner, delivery_id))
-
-    def scheduled_ack_due(self, task_id: str) -> bool:
-        with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
-            db.execute("CREATE TABLE IF NOT EXISTS scheduled_ack_retry (task_id TEXT PRIMARY KEY, next_attempt REAL NOT NULL)")
-            row = db.execute("SELECT next_attempt FROM scheduled_ack_retry WHERE task_id=?", (task_id,)).fetchone()
-            return row is None or row[0] <= time.time()
 
     def store(self, task_id: str, payload: dict) -> None:
         with closing(sqlite3.connect(self.path)) as db, db:

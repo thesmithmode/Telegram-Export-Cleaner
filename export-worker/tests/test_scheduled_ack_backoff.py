@@ -100,3 +100,21 @@ async def test_scheduled_timeout_request_is_bounded(tmp_path, monkeypatch):
         assert await client._scheduled_export(SimpleNamespace(task_id="run", user_id=42, subscription_id=7),
                                               str(path), path.name, True)
     assert seen == [("prepare", 30), ("timeout", 30)]
+
+
+def test_pending_ack_selection_upgrades_old_database(tmp_path):
+    import sqlite3
+    import time
+
+    path = tmp_path / "old.db"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE scheduled_delivery_acks (task_id TEXT PRIMARY KEY, owner INTEGER NOT NULL, delivery_id TEXT NOT NULL)")
+        db.executemany("INSERT INTO scheduled_delivery_acks VALUES (?, ?, ?)",
+                       [("ready", 1, "d1"), ("later", 2, "d2"), ("due", 3, "d3")])
+    journal = DeliveryJournal(path)
+    assert len(journal.pending_scheduled_acks(due_only=True)) == 3
+    with sqlite3.connect(path) as db:
+        db.executemany("INSERT INTO scheduled_ack_retry VALUES (?, ?)",
+                       [("later", time.time() + 300), ("due", time.time() - 1)])
+    assert set(journal.pending_scheduled_acks(due_only=True)) == {("ready", 1, "d1"), ("due", 3, "d3")}
+    assert len(journal.pending_scheduled_acks()) == 3
