@@ -2941,3 +2941,49 @@ async def test_concurrent_artifact_saves_and_eviction_keep_protected_paths(tmp_p
         assert set(str(path) for path in c._artifact_root().glob("*.txt")) == {rows[0][0]}
     finally:
         await c.close()
+
+@pytest.mark.asyncio
+async def test_cross_chat_writer_failure_cannot_rollback_other_chat(cache, monkeypatch):
+    entered, resume = asyncio.Event(), asyncio.Event()
+    original = cache._add_range
+    async def injected(chat_id, *args):
+        if chat_id == 1:
+            entered.set()
+            await resume.wait()
+        if chat_id == 2:
+            raise RuntimeError("injected")
+        return await original(chat_id, *args)
+    monkeypatch.setattr(cache, "_add_range", injected)
+    first = asyncio.create_task(cache.store_messages(1, _make_messages([1])))
+    await entered.wait()
+    second = asyncio.create_task(cache.store_messages(2, _make_messages([1])))
+    await asyncio.sleep(0.05)
+    was_blocked = not second.done()
+    resume.set()
+    assert await first == 1
+    with pytest.raises(RuntimeError, match="injected"):
+        await second
+    assert was_blocked
+    assert await cache.count_messages(1, 0, 10) == 1
+    assert await cache.count_messages(2, 0, 10) == 0
+
+@pytest.mark.asyncio
+async def test_cancelled_writer_rolls_back_before_next_writer(cache, monkeypatch):
+    entered = asyncio.Event()
+    original = cache._add_range
+    async def injected(chat_id, *args):
+        if chat_id == 1:
+            entered.set()
+            await asyncio.Event().wait()
+        return await original(chat_id, *args)
+    monkeypatch.setattr(cache, "_add_range", injected)
+    first = asyncio.create_task(cache.store_messages(1, _make_messages([1])))
+    await entered.wait()
+    second = asyncio.create_task(cache.store_messages(2, _make_messages([1])))
+    await asyncio.sleep(0.05)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert await second == 1
+    assert await cache.count_messages(1, 0, 10) == 0
+    assert await cache.count_messages(2, 0, 10) == 1
