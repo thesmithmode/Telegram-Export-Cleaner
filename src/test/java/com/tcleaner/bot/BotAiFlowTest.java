@@ -4167,7 +4167,8 @@ class BotAiFlowTest {
             int count = calls.incrementAndGet();
             if (count <= 2) {
                 firstTwoStarted.countDown();
-                assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+                // The test releases both workers in finally, even if filling the queue fails.
+                release.await();
             } else {
                 queueMadeSpace.countDown();
             }
@@ -4200,7 +4201,9 @@ class BotAiFlowTest {
             release.countDown();
             assertThat(queueMadeSpace.await(2, TimeUnit.SECONDS)).isTrue();
             callback(OWNER, confirmation);
-            verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+            // A free slot says nothing about completion of the retry at the back of the queue.
+            awaitAnalysisWorkers();
+            verify(messenger).sendSensitive(eq(OWNER),
                     org.mockito.ArgumentMatchers.startsWith("Fixture answer"), any(InlineKeyboardMarkup.class));
             assertThat(retriedCalls.get()).isEqualTo(1);
             verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith("This action expired"),
