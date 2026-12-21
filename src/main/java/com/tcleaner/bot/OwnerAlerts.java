@@ -186,7 +186,9 @@ class OwnerAlerts {
                     // A broken dashboard URL must not suppress the alert itself.
                 }
             }
-            client.execute(message.build());
+            if (client.execute(message.build()) == null) {
+                LoggerFactory.getLogger(OwnerAlerts.class).warn("Owner notification unavailable: empty Telegram response");
+            }
         } catch (Exception failure) {
             LoggerFactory.getLogger(OwnerAlerts.class).warn("Owner notification unavailable");
         }

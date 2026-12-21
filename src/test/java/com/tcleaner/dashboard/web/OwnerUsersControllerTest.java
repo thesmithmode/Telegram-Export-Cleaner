@@ -74,7 +74,23 @@ class OwnerUsersControllerTest {
                 VALUES ('legacy-date','legacy-date',8883,10,100,10,1,80,'legacy-charge',unixepoch()+100)
                 """);
         mvc.perform(get("/dashboard/api/stars/users/8883").with(user(DashboardTestUsers.admin())))
-                .andExpect(status().isOk()).andExpect(jsonPath("$.user.firstPurchase").doesNotExist());
+                .andExpect(status().isOk()).andExpect(jsonPath("$.user.firstPurchase").doesNotExist())
+                .andExpect(jsonPath("$.counts.firstPurchases").value(0))
+                .andExpect(jsonPath("$.counts.repeatPurchases").value(0))
+                .andExpect(jsonPath("$.counts.unknownPayments").value(1));
+    }
+
+    @Test
+    void knownPurchaseAfterLegacyPaymentIsRepeat() throws Exception {
+        db.update("""
+                INSERT INTO recap_orders(id,admin_ref,owner,price,quota,max_bytes,created,remaining,charge,contract_charge,expires)
+                VALUES ('old','old',8885,10,100,10,1,80,'old-charge',NULL,100),
+                       ('new','new',8885,10,100,10,2,80,'new-charge','new-charge',100)
+                """);
+        mvc.perform(get("/dashboard/api/stars/users/8885").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.counts.firstPurchases").value(0))
+                .andExpect(jsonPath("$.counts.repeatPurchases").value(1))
+                .andExpect(jsonPath("$.counts.unknownPayments").value(1));
     }
 
     @Test
