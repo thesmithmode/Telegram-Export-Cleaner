@@ -16,7 +16,7 @@ class DeliveryCheckUnavailable(RuntimeError):
     """The schedule could not be checked; delivery may already have started."""
 
 
-async def _is_current(check_current):
+async def check_current_run(check_current):
     if check_current is None:
         return True
     try:
@@ -81,7 +81,7 @@ async def deliver(client, journal, run_key, chat_id, files, text=None, check_cur
     batches = [1] if len(files) == 1 else list(groups(len(files)))
     offset = 0
     for index, size in enumerate(batches):
-        if not await _is_current(check_current):
+        if not await check_current_run(check_current):
             return 'cancelled'
         key = f'{run_key}:files:{index}'
         state = await journal.claim(key)
@@ -122,7 +122,7 @@ async def deliver(client, journal, run_key, chat_id, files, text=None, check_cur
     if text and caption is None:
         text_parts = list(chunks(text))
         for index, part in enumerate(text_parts):
-            if not await _is_current(check_current):
+            if not await check_current_run(check_current):
                 return 'cancelled'
             key = f'{run_key}:text:{index}'
             state = await journal.claim(key)

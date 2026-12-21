@@ -38,7 +38,7 @@ public class ScheduledRecapService {
             store.terminal(owner, subscription, task, "cancelled");
             return new Prepared("cancelled", null, 0, null);
         }
-        if (schedules.settings(owner, subscription).isEmpty()) {
+        if (schedules.fileOnly(owner, subscription, task)) {
             store.terminal(owner, subscription, task, "file_only");
             return new Prepared("file_only", null, 0, null);
         }

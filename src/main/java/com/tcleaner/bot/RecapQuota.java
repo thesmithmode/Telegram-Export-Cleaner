@@ -16,6 +16,8 @@ import static com.tcleaner.bot.RecapPasses.FREE;
 @Service
 class RecapQuota {
     static final int MAX_BYTES = AiVault.MAX_BYTES;
+    private static final int MAX_JOBS = 500;
+    static final class QueueFull extends RecapPasses.Exhausted { }
     private static final int UNIT = com.tcleaner.ai.OpenAiRecapService.INPUT_PER_CREDIT;
     private final JdbcTemplate db;
     private final AiVault vault;
@@ -78,15 +80,19 @@ class RecapQuota {
             String plan = RecapPasses.GOD.equals(pass.id()) ? "god" : FREE.equals(pass.id()) ? "free" : pass.id().startsWith("grant:") ? "gift" :
                     db.queryForObject("SELECT coalesce(plan_id,'legacy') FROM recap_orders WHERE owner=? AND id=?",
                             String.class, owner, pass.id());
-            require(db.update("""
+            int inserted = db.update("""
                     INSERT INTO recap_jobs(owner,id,order_id,export_id,question,bonus,ceiling,plan_id,bytes,period,screen,
                                            schedule_revision,schedule_run,followup)
                     SELECT ?,?,?,?,?,?,?,?,byte_count,?,?,?,?,? FROM ai_exports
-                    WHERE id=? AND owner=? AND byte_count<=? AND (SELECT count(*) FROM recap_jobs)<500
+                    WHERE id=? AND owner=? AND byte_count<=? AND (SELECT count(*) FROM recap_jobs)<?
                     ON CONFLICT(owner) DO NOTHING
                     """, owner, id, pass.id(), export, question, bonus, ceiling, plan, pass.expires(), screen,
                     schedule == null ? null : schedule.revision(), schedule == null ? null : schedule.run(), followup,
-                    export, owner, MAX_BYTES));
+                    export, owner, MAX_BYTES, MAX_JOBS);
+            if (inserted == 0 && db.queryForObject("SELECT count(*) FROM recap_jobs", Integer.class) >= MAX_JOBS) {
+                throw new QueueFull();
+            }
+            require(inserted);
             return id;
         });
     }

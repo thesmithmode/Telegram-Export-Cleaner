@@ -255,6 +255,9 @@ class RecapPasses {
         var transaction = new org.springframework.transaction.support.TransactionTemplate(
                 new org.springframework.jdbc.datasource.DataSourceTransactionManager(db.getDataSource()));
         return transaction.execute(status -> {
+            // Reserve the SQLite writer before reading the contract. A stale WAL snapshot
+            // cannot be promoted to a writer, even with busy_timeout. No checkout is changed.
+            db.update("UPDATE recap_checkouts SET first_charge=first_charge WHERE 0");
             boolean applied = recurring
                     ? recordSubscription(owner, payload, currency, amount, charge, expiration, true, first)
                     : recordUpgrade(owner, payload, currency, amount, charge);
@@ -529,7 +532,7 @@ class RecapPasses {
         });
     }
 
-    static final class Exhausted extends RuntimeException { }
+    static class Exhausted extends RuntimeException { }
 
     String generate(long user, String id, String instruction, String export, Runnable check) {
         check.run();

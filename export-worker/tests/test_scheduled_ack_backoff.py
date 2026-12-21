@@ -1,3 +1,6 @@
+import sqlite3
+import time
+
 import httpx
 import pytest
 
@@ -26,7 +29,7 @@ async def test_conflict_ack_retained_and_deferred(tmp_path, status):
         await client.retry_scheduled_acks()
         assert len(calls) == 1
         assert journal.pending_scheduled_acks() == [("run", 42, "delivery")]
-        with __import__("sqlite3").connect(journal.path) as db:
+        with sqlite3.connect(journal.path) as db:
             db.execute("UPDATE scheduled_ack_retry SET next_attempt=0")
         await client.retry_scheduled_acks()
         assert len(calls) == 2
@@ -103,9 +106,6 @@ async def test_scheduled_timeout_request_is_bounded(tmp_path, monkeypatch):
 
 
 def test_pending_ack_selection_upgrades_old_database(tmp_path):
-    import sqlite3
-    import time
-
     path = tmp_path / "old.db"
     with sqlite3.connect(path) as db:
         db.execute("CREATE TABLE scheduled_delivery_acks (task_id TEXT PRIMARY KEY, owner INTEGER NOT NULL, delivery_id TEXT NOT NULL)")

@@ -20,7 +20,8 @@ class ScheduledRecapControllerTest {
     BotI18n i18n = mock(BotI18n.class);
     BotUserUpserter users = mock(BotUserUpserter.class);
     ScheduledRecapController controller;
-    @BeforeEach void setUp() { controller = new ScheduledRecapController(store, schedules, vault, quota, generators, service, i18n, users); when(store.offered(anyLong(), anyString(), anyString())).thenReturn(true); }
+    @BeforeEach void setUp() { controller = new ScheduledRecapController(store, schedules, vault, quota, generators, service, i18n, users,
+            org.springframework.transaction.support.TransactionOperations.withoutTransaction()); when(store.offered(anyLong(), anyString(), anyString())).thenReturn(true); }
     ScheduledResultStore.Result row(String status, String delivery, String error, String retry) {
         return new ScheduledResultStore.Result(1, "task", 2, "rev", 3, "export", status, delivery, error, retry);
     }

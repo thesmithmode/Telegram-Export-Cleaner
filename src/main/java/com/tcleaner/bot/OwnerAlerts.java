@@ -190,7 +190,8 @@ class OwnerAlerts {
                 LoggerFactory.getLogger(OwnerAlerts.class).warn("Owner notification unavailable: empty Telegram response");
             }
         } catch (Exception failure) {
-            LoggerFactory.getLogger(OwnerAlerts.class).warn("Owner notification unavailable");
+            LoggerFactory.getLogger(OwnerAlerts.class).warn("Owner notification unavailable ({})",
+                    failure.getClass().getSimpleName());
         }
     }
 }

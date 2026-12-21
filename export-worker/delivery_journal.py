@@ -18,15 +18,18 @@ class DeliveryJournal:
                     payload TEXT NOT NULL
                 )
             """)
+            db.execute("""CREATE TABLE IF NOT EXISTS scheduled_delivery_acks (
+                task_id TEXT PRIMARY KEY, owner INTEGER NOT NULL, delivery_id TEXT NOT NULL
+            )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS scheduled_ack_retry (
+                task_id TEXT PRIMARY KEY, next_attempt REAL NOT NULL
+            )""")
 
     def store_scheduled_ack(self, task_id: str, owner: int, delivery_id: str) -> None:
         ScheduledDeliveryJournal._validate_key(task_id)
         if type(owner) is not int or owner <= 0 or not isinstance(delivery_id, str) or not delivery_id:
             raise ValueError("invalid scheduled acknowledgement")
         with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
-            db.execute("""CREATE TABLE IF NOT EXISTS scheduled_delivery_acks (
-                task_id TEXT PRIMARY KEY, owner INTEGER NOT NULL, delivery_id TEXT NOT NULL
-            )""")
             db.execute("INSERT OR IGNORE INTO scheduled_delivery_acks VALUES (?, ?, ?)",
                        (task_id, owner, delivery_id))
             row = db.execute("SELECT owner, delivery_id FROM scheduled_delivery_acks WHERE task_id=?", (task_id,)).fetchone()
@@ -35,12 +38,8 @@ class DeliveryJournal:
 
     def pending_scheduled_acks(self, *, due_only: bool = False) -> list[tuple[str, int, str]]:
         with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
-            db.execute("""CREATE TABLE IF NOT EXISTS scheduled_delivery_acks (
-                task_id TEXT PRIMARY KEY, owner INTEGER NOT NULL, delivery_id TEXT NOT NULL
-            )""")
             if not due_only:
                 return list(db.execute("SELECT task_id, owner, delivery_id FROM scheduled_delivery_acks"))
-            db.execute("CREATE TABLE IF NOT EXISTS scheduled_ack_retry (task_id TEXT PRIMARY KEY, next_attempt REAL NOT NULL)")
             return list(db.execute("""SELECT a.task_id, a.owner, a.delivery_id
                 FROM scheduled_delivery_acks a LEFT JOIN scheduled_ack_retry r ON r.task_id=a.task_id
                 WHERE r.next_attempt IS NULL OR r.next_attempt <= ?""", (time.time(),)))
@@ -49,13 +48,11 @@ class DeliveryJournal:
         with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
             db.execute("DELETE FROM scheduled_delivery_acks WHERE task_id=? AND owner=? AND delivery_id=?",
                        (task_id, owner, delivery_id))
-            db.execute("CREATE TABLE IF NOT EXISTS scheduled_ack_retry (task_id TEXT PRIMARY KEY, next_attempt REAL NOT NULL)")
             db.execute("DELETE FROM scheduled_ack_retry WHERE task_id=? AND NOT EXISTS "
                        "(SELECT 1 FROM scheduled_delivery_acks WHERE task_id=?)", (task_id, task_id))
 
     def defer_scheduled_ack(self, task_id: str, owner: int, delivery_id: str) -> None:
         with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
-            db.execute("CREATE TABLE IF NOT EXISTS scheduled_ack_retry (task_id TEXT PRIMARY KEY, next_attempt REAL NOT NULL)")
             db.execute("""INSERT OR REPLACE INTO scheduled_ack_retry
                 SELECT task_id, ? FROM scheduled_delivery_acks
                 WHERE task_id=? AND owner=? AND delivery_id=?""",

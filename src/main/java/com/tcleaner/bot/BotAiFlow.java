@@ -1126,10 +1126,15 @@ public class BotAiFlow implements ScheduledRecapGenerator {
     }
 
     private void startScheduled(long owner, long subscription, String id, int size, ScheduledRecaps.Settings settings) {
-        if (jobs.containsKey(owner) || quota.queued(owner) || vault.pendingDelivery(owner, id).isPresent()) {
-            if (silentRun(owner, id)) throw new AiVault.Unavailable();
-            say(owner, "busy");
-            return;
+        boolean busy = jobs.containsKey(owner) || quota.queued(owner);
+        boolean pending = vault.pendingDelivery(owner, id).isPresent();
+        if (busy || pending) {
+            if (!silentRun(owner, id)) {
+                say(owner, "busy");
+                return;
+            }
+            // A second start must not overwrite this export's job or its unsent answer.
+            if (pending || active(owner, id)) throw new AiVault.Unavailable();
         }
         var flow = new Flow(Step.RECAP_CHOICE, now.get());
         flow.schedule = new ScheduledRecaps.Dispatch(settings.revision(), settings.run().getEpochSecond());
@@ -1140,15 +1145,30 @@ public class BotAiFlow implements ScheduledRecapGenerator {
                 : java.util.Optional.of(vault.namedProfile(owner, settings.keyId()).orElseThrow(AiVault.Unavailable::new));
         if (profile.isPresent()) {
             useProfile(flow, profile.get());
-            dispatch(owner, flow, BotWorkAdmission.IMMEDIATE);
+            if (busy) scheduledFailure(owner, flow, "error_overload");
+            else dispatch(owner, flow, BotWorkAdmission.IMMEDIATE);
             return;
         }
         if (!managed() || vault.hasPersonalDefault(owner)) throw new AiVault.Unavailable();
         var pass = access(owner).orElseThrow(AiVault.Unavailable::new);
-        if (pass.remaining() <= 0 || size > pass.maxBytes()) throw new AiVault.Unavailable();
-        int ceiling = RecapPasses.FREE.equals(pass.id()) || quota.legacy(pass) ? 1 : Math.min(12, pass.remaining());
-        quota.enqueue(owner, pass, id, flow.instruction,
-                new AiProviders.Model("managed", pass.maxBytes(), null, null), false, false, ceiling, 0, flow.schedule);
+        if (size > pass.maxBytes()) {
+            if (!silentRun(owner, id)) throw new AiVault.Unavailable();
+            scheduledFailure(owner, flow, "too_large");
+            return;
+        }
+        if (pass.remaining() <= 0) throw new AiVault.Unavailable();
+        flow.model = new AiProviders.Model("managed", pass.maxBytes(), null, null);
+        if (!busy) {
+            int ceiling = RecapPasses.FREE.equals(pass.id()) || quota.legacy(pass) ? 1 : Math.min(12, pass.remaining());
+            try {
+                quota.enqueue(owner, pass, id, flow.instruction, flow.model, false, false, ceiling, 0, flow.schedule);
+                return;
+            } catch (RecapQuota.QueueFull full) {
+                if (!silentRun(owner, id)) throw full;
+            }
+        }
+        flow.credential = new AiVault.Credential("managed", pass.id(), true);
+        scheduledFailure(owner, flow, "error_overload");
     }
 
     private void requestSnapshot(long owner, String id, Message message) {
@@ -2213,7 +2233,11 @@ public class BotAiFlow implements ScheduledRecapGenerator {
         } catch (RejectedExecutionException ex) {
             stopTimeout(job);
             jobs.remove(owner, job);
-            if (flow.schedule != null && silentRun(owner, flow.exportId)) throw new AiVault.Unavailable();
+            if (job.silent) {
+                if (job.entry != null) quota.release(job.entry);
+                scheduledFailure(owner, flow, "error_overload");
+                return;
+            }
             say(owner, "busy");
         }
     }
