@@ -248,7 +248,8 @@ class ExportJobProducerRedisIntegrationTest {
         String task = seedQueuedExport("reference");
         assertThat(producer.storeQueueMsgId(task, userId, 17)).isTrue();
         assertThat(producer.storeQueueMsgIdIfCurrent(userId, task, userId, 18)).isTrue();
-        assertThat(producer.storeQueueMsgId(task, userId, 17)).isTrue();
+        // The stale caller must know that its own card is not the active one.
+        assertThat(producer.storeQueueMsgId(task, userId, 17)).isFalse();
         assertThat(producer.getQueueMessageRef(task).messageId()).isEqualTo(18);
     }
 
@@ -299,6 +300,10 @@ class ExportJobProducerRedisIntegrationTest {
     @Test
     void queuedCancellationCommitsRemovalTerminalMarkerAndEventTogether() throws Exception {
         String taskId = seedQueuedExport("atomic_cancel");
+        String meta = "staging:meta:" + taskId;
+        redis.opsForValue().set(meta, new ObjectMapper().writeValueAsString(Map.of(
+                "payload", redis.opsForValue().get("job_json:" + taskId), "queue", queueName + "_staging")));
+        redis.opsForValue().set("staging:recovery-attempts:" + taskId, "1");
         String newOwner = newTaskId("new_owner");
         ExportJobProducer.CancelRequestResult request = producer.requestCancelIfCurrent(userId, taskId);
         assertThat(request.accepted()).isTrue();
@@ -307,6 +312,8 @@ class ExportJobProducerRedisIntegrationTest {
         producer.completeCancelRequest(userId, taskId, request, true);
 
         assertThat(producer.isJobCancelled(taskId)).isTrue();
+        assertThat(redis.hasKey(meta)).isFalse();
+        assertThat(redis.hasKey("staging:recovery-attempts:" + taskId)).isFalse();
         assertThat(redis.hasKey("job:completed:" + taskId)).isTrue();
         assertThat(redis.hasKey("cancel_export:" + taskId)).isFalse();
         assertThat(redis.hasKey("job_json:" + taskId)).isFalse();

@@ -29,7 +29,9 @@ public class AiVault {
     private static final long GLOBAL_SNAPSHOT_LIMIT = 256L * 1024 * 1024;
     private static final long RETENTION = Duration.ofHours(24).toSeconds();
     private static final SecureRandom RANDOM = new SecureRandom();
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(AiVault.class);
     private final JdbcTemplate db;
+    private final ReceiptFallback receiptFallback;
     private final SecretKeySpec master;
     private final SecretKeySpec previous;
 
@@ -42,6 +44,7 @@ public class AiVault {
                    @Value("${ai.previous-master-key:}") String previousKey,
                    @Value("${ai.analysis-enabled:false}") String flag) {
         this.db = db;
+        this.receiptFallback = new ReceiptFallback(db);
         master = "true".equalsIgnoreCase(flag) ? parse(key) : null;
         previous = parsePrevious(previousKey);
     }
@@ -623,20 +626,29 @@ public class AiVault {
             db.update("INSERT OR REPLACE INTO ai_delivery_receipts VALUES(?,?,?,?,?)",
                     receipt.id(), receipt.owner(), receipt.remaining(), receipt.messageId(), receipt.obsolete());
         } catch (org.springframework.dao.DataAccessException unavailable) {
-            volatileReceipts.put(receipt.id(), receipt);
+            try {
+                receiptFallback.save(receipt);
+            } catch (org.springframework.dao.DataAccessException fallbackUnavailable) {
+                volatileReceipts.put(receipt.id(), receipt);
+                LOG.error("Both delivery receipt stores are unavailable; restart may repeat an answer", fallbackUnavailable);
+            }
         }
     }
 
     public java.util.List<Receipt> receipts() {
         var pending = db.query("SELECT owner,id,remaining,message_id,obsolete FROM ai_delivery_receipts",
                 (r, i) -> new Receipt(r.getLong(1), r.getString(2), r.getInt(3), r.getInt(4), r.getInt(5)));
-        pending.addAll(volatileReceipts.values());
-        return pending;
+        var byId = new java.util.LinkedHashMap<String, Receipt>();
+        pending.forEach(receipt -> byId.put(receipt.id(), receipt));
+        receiptFallback.all().forEach(receipt -> byId.put(receipt.id(), receipt));
+        volatileReceipts.values().forEach(receipt -> byId.put(receipt.id(), receipt));
+        return new java.util.ArrayList<>(byId.values());
     }
 
     public void clearReceipt(Receipt receipt) {
         db.update("DELETE FROM ai_delivery_receipts WHERE id=? AND owner=? AND message_id=?",
                 receipt.id(), receipt.owner(), receipt.messageId());
+        receiptFallback.clear(receipt);
         volatileReceipts.remove(receipt.id(), receipt);
     }
 
@@ -680,6 +692,8 @@ public class AiVault {
 
     public boolean hasReceipt(long owner, String id) {
         var pending = volatileReceipts.get(id);
+        if (pending != null) return pending.owner() == owner;
+        pending = receiptFallback.get(id);
         if (pending != null) return pending.owner() == owner;
         return Boolean.TRUE.equals(db.queryForObject(
                 "SELECT EXISTS(SELECT 1 FROM ai_delivery_receipts WHERE owner=? AND id=?)", Boolean.class, owner, id));

@@ -31,6 +31,15 @@ public class BotUserUpserter {
 
     @Transactional
     public BotUser upsert(long botUserId, String username, String displayName, Instant seenAt) {
+        return upsert(botUserId, username, displayName, seenAt, false);
+    }
+
+    @Transactional
+    public BotUser upsertProfile(long botUserId, String username, String displayName, Instant seenAt) {
+        return upsert(botUserId, username, displayName, seenAt, true);
+    }
+
+    private BotUser upsert(long botUserId, String username, String displayName, Instant seenAt, boolean profile) {
         Instant ts = seenAt != null ? seenAt : Instant.now();
         BotUser user = repository.findById(botUserId).orElseGet(() -> BotUser.builder()
                 .botUserId(botUserId)
@@ -40,13 +49,21 @@ public class BotUserUpserter {
                 .totalMessages(0L)
                 .totalBytes(0L)
                 .build());
-        if (username != null && !username.isBlank()) {
-            user.setUsername(username);
+        boolean current = user.getLastSeen() == null || !ts.isBefore(user.getLastSeen());
+        // A partial observation must not advance the clock of the missing field.
+        // Only a complete Telegram profile can confirm removal of a username.
+        boolean hasUsername = username != null && !username.isBlank();
+        if ((profile || hasUsername)
+                && (user.getProfileSeenAt() == null || !ts.isBefore(user.getProfileSeenAt()))) {
+            user.setUsername(hasUsername ? username : null);
+            user.setProfileSeenAt(ts);
         }
-        if (displayName != null && !displayName.isBlank()) {
+        if (displayName != null && !displayName.isBlank()
+                && (user.getDisplayNameSeenAt() == null || !ts.isBefore(user.getDisplayNameSeenAt()))) {
             user.setDisplayName(displayName);
+            user.setDisplayNameSeenAt(ts);
         }
-        if (user.getLastSeen() == null || ts.isAfter(user.getLastSeen())) {
+        if (current) {
             user.setLastSeen(ts);
         }
         return repository.save(user);

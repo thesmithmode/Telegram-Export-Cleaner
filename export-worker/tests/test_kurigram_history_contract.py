@@ -203,7 +203,8 @@ async def test_topic_history_requests_only_remaining_limit_after_floodwait(monke
         side_effect=[page(topic_messages[0]), FloodWait(1), page(topic_messages[1])]
     )
 
-    async def parse(_client, raw, _users, _chats):
+    async def parse(_client, raw, _users, _chats, *, replies):
+        assert replies == 0
         return raw
 
     async def convert(message):

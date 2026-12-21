@@ -27,8 +27,8 @@ final class RecapPacing {
         return true;
     }
 
-    synchronized void account(long now, int tokens) {
-        long interval = Math.ceilDiv((tokens + OpenAiRecapService.OUTPUT_TOKEN_LIMIT) * 60_000L, tpm);
+    synchronized void account(long now, int tokens, String instruction) {
+        long interval = Math.ceilDiv((tokens + OpenAiRecapService.outputLimit(instruction, tokens)) * 60_000L, tpm);
         nextTokens = Math.max(now, nextTokens) + interval;
     }
 

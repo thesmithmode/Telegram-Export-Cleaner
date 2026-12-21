@@ -2,8 +2,10 @@
 -- copy of a migrated dashboard database. Run with sqlite3 -bail.
 BEGIN IMMEDIATE;
 DELETE FROM main.export_premium;
-INSERT INTO main.export_premium (owner, granted_at, actor)
-SELECT owner, granted_at, actor FROM finance.export_premium;
+-- Before god_mode existed, every lifetime premium implied God mode.
+INSERT INTO main.export_premium (owner, granted_at, actor, god_mode, history_access)
+SELECT owner, granted_at, actor, god_mode, history_access FROM finance.export_premium
+NATURAL LEFT JOIN (SELECT 1 AS god_mode, 1 AS history_access);
 DELETE FROM main.recap_adjustments;
 INSERT INTO main.recap_adjustments (charge, payload, owner, order_id, price, quota_delta, remaining_delta, old_plan_id, old_plan_price, old_plan_quota, plan_id, expires, refunded)
 SELECT charge, payload, owner, order_id, price, quota_delta, remaining_delta, old_plan_id, old_plan_price, old_plan_quota, plan_id, expires, refunded FROM finance.recap_adjustments;
@@ -19,21 +21,42 @@ SELECT owner, expires, quota, remaining FROM finance.recap_free;
 DELETE FROM main.recap_free_day;
 INSERT INTO main.recap_free_day (owner, day, used)
 SELECT owner, day, used FROM finance.recap_free_day;
+DELETE FROM main.recap_compensation_awards;
+DELETE FROM main.recap_compensation_incidents;
 DELETE FROM main.recap_grants;
-INSERT INTO main.recap_grants (id, owner, expires, quota, remaining, plan_id, revoked)
-SELECT id, owner, expires, quota, remaining, plan_id, revoked FROM finance.recap_grants;
+-- Supply missing columns in older snapshots. A shared column in a
+-- NATURAL LEFT JOIN keeps the value from the snapshot, including NULL.
+INSERT INTO main.recap_grants (id, owner, expires, quota, remaining, plan_id, revoked, full_history)
+SELECT id, owner, expires, quota, remaining, plan_id, revoked, full_history FROM finance.recap_grants
+NATURAL LEFT JOIN (SELECT 0 AS full_history);
+INSERT INTO main.recap_compensation_incidents (id, starts, ends, actor, created)
+SELECT id, starts, ends, actor, created FROM finance.recap_compensation_incidents;
+INSERT INTO main.recap_compensation_awards (incident_id, owner, grant_id, amount, created)
+SELECT incident_id, owner, grant_id, amount, created FROM finance.recap_compensation_awards;
 DELETE FROM main.recap_job_allocations;
-INSERT INTO main.recap_job_allocations (job_id, order_id, points)
-SELECT job_id, order_id, points FROM finance.recap_job_allocations;
+INSERT INTO main.recap_job_allocations (job_id, order_id, points, revoked)
+SELECT job_id, order_id, points, revoked FROM finance.recap_job_allocations
+NATURAL LEFT JOIN (SELECT 0 AS revoked);
 DELETE FROM main.recap_jobs;
-INSERT INTO main.recap_jobs (owner, order_id, cost, id, export_id, created, stage, question, bonus, ceiling, plan_id, bytes, period, screen, tokens, cached, output)
-SELECT owner, order_id, cost, id, export_id, created, stage, question, bonus, ceiling, plan_id, bytes, period, screen, tokens, cached, output FROM finance.recap_jobs;
+INSERT INTO main.recap_jobs (owner, order_id, cost, id, export_id, created, stage, question, bonus, ceiling, plan_id, bytes, period, screen, tokens, cached, output, schedule_revision, schedule_run, followup)
+SELECT owner, order_id, cost, id, export_id, created, stage, question, bonus, ceiling, plan_id, bytes, period, screen, tokens, cached, output, schedule_revision, schedule_run, followup
+FROM finance.recap_jobs
+NATURAL LEFT JOIN (SELECT NULL AS schedule_revision, NULL AS schedule_run)
+NATURAL LEFT JOIN (SELECT 0 AS followup);
 DELETE FROM main.recap_orders;
 INSERT INTO main.recap_orders (id, owner, price, quota, max_bytes, created, checkout, reserved_until, charge, expires, remaining, reminder, refunded, admin_ref, paid_day, paid_today, compensations, plan_id, plan_price, plan_quota, contract_charge)
 SELECT id, owner, price, quota, max_bytes, created, checkout, reserved_until, charge, expires, remaining, reminder, refunded, admin_ref, paid_day, paid_today, compensations, plan_id, plan_price, plan_quota, contract_charge FROM finance.recap_orders;
 DELETE FROM main.recap_overrides;
 INSERT INTO main.recap_overrides (owner, plan_id, quota)
 SELECT owner, plan_id, quota FROM finance.recap_overrides;
+-- Mirror recap-freeze-pending-quota only for legacy snapshots. Later approvals
+-- may intentionally have a zero delta even if the override has since changed.
+UPDATE main.recap_checkouts AS c SET quota_delta = o.quota - c.quota
+FROM main.recap_overrides AS o
+WHERE NOT EXISTS (SELECT 1 FROM pragma_table_info('recap_job_allocations','finance') WHERE name='revoked')
+  AND c.owner=o.owner AND c.plan_id=o.plan_id AND c.purpose='subscription'
+  AND c.pre_checkout IS NOT NULL AND c.first_charge IS NULL AND c.quota_delta=0
+  AND o.quota<>c.quota;
 DELETE FROM main.recap_refund_approvals;
 INSERT INTO main.recap_refund_approvals (charge, owner, price, payload, kind, actor, approved_at, retry_after, attempts)
 SELECT charge, owner, price, payload, kind, actor, approved_at, retry_after, attempts FROM finance.recap_refund_approvals;

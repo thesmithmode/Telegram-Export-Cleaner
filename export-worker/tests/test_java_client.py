@@ -532,12 +532,27 @@ class TestUploadFileToJava:
 @pytest.mark.asyncio
 class TestSendResponse:
 
-    async def test_failed_status_notifies_user_and_returns_true(self):
+    @pytest.mark.parametrize("recipient, expected", [(123, False), (None, True)])
+    async def test_failure_without_bot_token(self, recipient, expected):
+        client, p = _make_client()
+        try:
+            client.bot_token = ""
+            result = await client.send_response(SendResponsePayload(
+                task_id="t1", status="failed", messages=[], error="Export failed",
+                user_chat_id=recipient,
+            ))
+            assert result is expected
+        finally:
+            p.stop()
+
+    @pytest.mark.parametrize("confirmed", [True, False])
+    async def test_failed_status_reports_actual_notification_result(self, confirmed):
         client, p = _make_client()
         try:
             with patch.object(
                 client, "notify_user_failure", new_callable=AsyncMock
             ) as mock_notify:
+                mock_notify.return_value = confirmed
                 result = await client.send_response(
                     SendResponsePayload(
                         task_id="t1",
@@ -548,8 +563,8 @@ class TestSendResponse:
                         user_chat_id=123,
                     )
                 )
-            assert result is True
-            mock_notify.assert_called_once()
+            assert result is confirmed
+            mock_notify.assert_awaited_once()
         finally:
             p.stop()
 

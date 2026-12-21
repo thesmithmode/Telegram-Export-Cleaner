@@ -17,6 +17,7 @@ TEXT = ("20261208 synthetic message\n" * 10).encode()
     "not_owner", "delivery_failed", "malformed_telegram", "bind_failed",
 ])
 async def test_optional_offer_never_prevents_delivery(tmp_path, monkeypatch, caplog, case):
+    monkeypatch.setattr(java_client.settings, "CACHE_DB_PATH", str(tmp_path / "cache.db"))
     file = tmp_path / "synthetic.txt"
     file.write_bytes(TEXT)
     monkeypatch.setenv("AI_ANALYSIS_ENABLED", "false" if case == "disabled" else "true")
@@ -30,6 +31,14 @@ async def test_optional_offer_never_prevents_delivery(tmp_path, monkeypatch, cap
         route = request.url.path.rsplit("/", 1)[-1]
         calls.append(route)
         body = await request.aread()
+        if route == "prepare":
+            assert json.loads(body)["text"] == TEXT.decode()
+            return httpx.Response(200, json={"status": "pending"})
+        if route == "synthetic-task":
+            return httpx.Response(200, json={"status": "ready", "text": "recap", "deliveryId": "receipt"})
+        if route == "ack":
+            assert json.loads(body) == {"owner": 42, "deliveryId": "receipt"}
+            return httpx.Response(200)
         if route == "offers":
             if case == "network_error":
                 raise OSError("private synthetic message")
@@ -48,6 +57,8 @@ async def test_optional_offer_never_prevents_delivery(tmp_path, monkeypatch, cap
         raise AssertionError(route)
 
     client = java_client.JavaBotClient(max_retries=0)
+    from delivery_journal import DeliveryJournal
+    client.scheduled_ack_journal = DeliveryJournal(tmp_path / "ack.db")
     await client.aclose()
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
         client._http_client = http
@@ -58,9 +69,8 @@ async def test_optional_offer_never_prevents_delivery(tmp_path, monkeypatch, cap
     if case in {"disabled", "api", "not_owner"}:
         assert calls == ["sendDocument"]
     if case == "subscription":
-        assert calls == ["offers", "sendDocument", "bind"]
-        assert bindings == [{"id": EXPORT_ID, "owner": 42, "messageId": 321,
-                             "subscriptionId": 100, "taskId": payload.task_id, "fileId": "doc"}]
+        assert calls == ["prepare", "synthetic-task", "synthetic-task", "sendDocument", "ack"]
+        assert not bindings
     else:
         assert all("fileId" not in binding for binding in bindings)
     if case == "bind_failed":
@@ -157,3 +167,24 @@ async def test_follow_on_offer_carries_source_and_question_reference(tmp_path):
         assert "messages" not in sent
     finally:
         await client.aclose()
+
+
+@pytest.mark.parametrize("lookup_error", [False, True])
+async def test_receipt_recovery_never_uploads_or_creates_another_offer(tmp_path, monkeypatch, lookup_error):
+    monkeypatch.setenv("AI_ANALYSIS_ENABLED", "true")
+    file = tmp_path / "synthetic.txt"
+    file.write_bytes(TEXT)
+    payload = SimpleNamespace(source="bot", subscription_id=None, user_id=42,
+                              user_chat_id=42, task_id="synthetic-task")
+    client = java_client.JavaBotClient(max_retries=0)
+    await client.aclose()
+    client.delivery_receipt_lookup = AsyncMock(
+        side_effect=OSError("synthetic") if lookup_error else None, return_value=321,
+    )
+    client._post = AsyncMock()
+    confirmed = []
+    with java_client.on_document_confirmed(confirmed.append):
+        sent = await client._deliver_export(payload, str(file), file.name)
+    assert sent is (not lookup_error)
+    assert confirmed == ([] if lookup_error else [len(TEXT)])
+    client._post.assert_not_awaited()

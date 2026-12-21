@@ -10,6 +10,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.Arrays;
@@ -31,7 +32,13 @@ public class ScheduledRecaps {
         this.producer = producer;
     }
 
-    record Settings(String revision, String keyId, boolean custom) { }
+    record Dispatch(String revision, long run) {}
+
+    record Settings(String revision, String keyId, boolean custom, Instant run) {
+        Settings(String revision, String keyId, boolean custom) {
+            this(revision, keyId, custom, null);
+        }
+    }
 
     Optional<Settings> settings(long owner, long id) {
         return db.query("SELECT revision,key_id,instruction IS NOT NULL FROM ai_schedules WHERE owner=? AND id=?",
@@ -82,6 +89,13 @@ public class ScheduledRecaps {
         }
     }
 
+    boolean validTask(long owner, long id, String task) {
+        var row = subscriptions.findOwned(owner, id).filter(s -> s.getStatus() == SubscriptionStatus.ACTIVE).orElse(null);
+        if (row == null || row.getLastRunAt() == null) return false;
+        String end = DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(row.getLastRunAt().atOffset(ZoneOffset.UTC));
+        return producer.subscriptionTaskId(owner, id, end).equals(task);
+    }
+
     // Only the most recent, still active dispatch can start a recap. Never apply new
     // consent retroactively to a file that was already queued before configuration.
     Optional<Settings> claim(long owner, long id, String task) {
@@ -91,20 +105,33 @@ public class ScheduledRecaps {
         var run = row.getLastRunAt();
         String end = DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(run.atOffset(ZoneOffset.UTC));
         if (!producer.subscriptionTaskId(owner, id, end).equals(task)) return Optional.empty();
+        // Hibernate stores UTC text. Match the dispatch second independently of the JDBC time zone.
         return db.query("""
                 UPDATE ai_schedules SET last_task=? WHERE owner=? AND id=? AND enabled_at<?
                   AND (last_task IS NULL OR last_task<>?)
-                  AND EXISTS(SELECT 1 FROM chat_subscriptions WHERE id=? AND bot_user_id=? AND status='ACTIVE')
+                  AND EXISTS(SELECT 1 FROM chat_subscriptions WHERE id=? AND bot_user_id=? AND status='ACTIVE'
+                             AND unixepoch(last_run_at)=?)
                 RETURNING revision,key_id,instruction IS NOT NULL
-                """, (rs, i) -> new Settings(rs.getString(1), rs.getString(2), rs.getBoolean(3)),
-                task, owner, id, run.getEpochSecond(), task, id, owner).stream().findFirst();
+                """, (rs, i) -> new Settings(rs.getString(1), rs.getString(2), rs.getBoolean(3), run),
+                task, owner, id, run.getEpochSecond(), task, id, owner, run.getEpochSecond()).stream().findFirst();
+    }
+
+    boolean current(long owner, Dispatch dispatch) {
+        return db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM ai_schedules a JOIN chat_subscriptions s ON s.id=a.id
+                  WHERE a.owner=? AND a.revision=? AND s.bot_user_id=a.owner AND s.status='ACTIVE'
+                    AND unixepoch(s.last_run_at)=?)
+                """, Boolean.class, owner, dispatch.revision(), dispatch.run());
     }
 
     String instruction(long owner, long id, Settings settings, String brief) {
+        // A newer export may have started while Telegram was serving the document.
+        if (settings.run() == null) throw new AiVault.Unavailable();
         var sealed = db.query("""
                 SELECT a.instruction FROM ai_schedules a JOIN chat_subscriptions s ON s.id=a.id
                 WHERE a.owner=? AND a.id=? AND a.revision=? AND s.bot_user_id=a.owner AND s.status='ACTIVE'
-                """, (rs, i) -> rs.getBytes(1), owner, id, settings.revision());
+                  AND unixepoch(s.last_run_at)=?
+                """, (rs, i) -> rs.getBytes(1), owner, id, settings.revision(), settings.run().getEpochSecond());
         if (sealed.isEmpty()) throw new AiVault.Unavailable();
         if (!settings.custom()) return brief;
         byte[] bytes = vault.open(sealed.getFirst(), "schedule:" + owner + ":" + id);

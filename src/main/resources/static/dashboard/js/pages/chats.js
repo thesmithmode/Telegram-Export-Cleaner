@@ -1,15 +1,15 @@
 (function () {
     "use strict";
 
-    const { fetchJson, formatNumber, formatBytes, readPeriodFromUrl,
+    const { fetchJson, chatLabel, formatNumber, formatBytes, readPeriodFromUrl,
             renderBarChart, setCountBadge, initSortableTable, onReady, createElement } = window.Dashboard || {};
     if (!fetchJson) { return; }
     const el = createElement;
 
     function row(c) {
         const nameNode = c.chatTitle
-            ? document.createTextNode(c.chatTitle)
-            : el("code", { text: String(c.canonicalChatId) });
+            ? document.createTextNode(chatLabel(c))
+            : el("code", { text: chatLabel(c) });
         return el("tr", null,
             el("td", null, nameNode),
             el("td", { text: formatNumber(c.exportCount) }),
@@ -27,7 +27,7 @@
     }
 
     function sortValue(c, key) {
-        if (key === "chat") { return c.chatTitle || String(c.canonicalChatId || ""); }
+        if (key === "chat") { return chatLabel(c); }
         return c[key];
     }
 
@@ -38,7 +38,7 @@
         try {
             const chats = await fetchJson("/dashboard/api/stats/chats", params);
             renderBarChart("chart-top-chats", chats.slice(0, 20), {
-                labelFn: c => c.chatTitle || c.canonicalChatId,
+                labelFn: chatLabel,
                 valueFn: c => c.totalBytes,
                 label: "bytes", color: "#1e50c8", tickFn: v => formatBytes(v),
             });

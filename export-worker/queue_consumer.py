@@ -32,7 +32,8 @@ end
 -- Java may accept cancellation at any point before the delivery fence.
 -- Decide in the same Redis operation as XADD so a racing failure cannot win.
 if KEYS[1] == 'job:failed:' .. ARGV[1] then
-    if redis.call('EXISTS', 'job:cancelled_event:' .. ARGV[1], KEYS[2]) == 2 then return 2 end
+    -- A cancellation committed during recovery is not a replay of a failure.
+    if redis.call('EXISTS', 'job:cancelled_event:' .. ARGV[1], KEYS[2]) == 2 then return 3 end
     if redis.call('EXISTS', 'cancel_export:' .. ARGV[1]) == 1 then return 3 end
 end
 if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
@@ -247,6 +248,10 @@ redis.call('DEL', KEYS[5], 'staging:recovery-attempts:' .. ARGV[1])
 redis.call('DEL', KEYS[8])
 return 1
 """
+
+class CancellationRequested(Exception):
+    """Redis selected cancellation instead of a worker failure."""
+
 
 class QueueConsumer:
 
@@ -755,8 +760,12 @@ class QueueConsumer:
                 raw or "", meta["payload"],
             )
             if result == 3:
+                if retry_existing:
+                    raise CancellationRequested
                 return await self.mark_job_cancelled(task_id, event["bot_user_id"])
             return result == 1 or (result == 2 and retry_existing)
+        except CancellationRequested:
+            raise
         except Exception as e:
             logger.warning("Could not finalize %s: %s", terminal_key, e)
             return False

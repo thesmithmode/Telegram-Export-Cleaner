@@ -54,11 +54,13 @@ class BotAiFlowTest {
     private static final long OTHER = 51;
     private static final String FAKE = "sk-proj-synthetic_not_a_real_key1234";
     private static final String REPLACEMENT = "sk-proj-synthetic_invalid_key5678";
+    private static final String RECAP_PROMPT = "💬 What would you like to know about the conversation?";
     private static final String EXPORT = "20261208 Synthetic day one\n20261209 Fixture line two\n";
     private static final AiProviders.Model MODEL = new AiProviders.Model("fixture", 28_000, null, null);
 
     @TempDir Path temp;
     private AiVault vault;
+    private String masterKey;
     private JdbcTemplate jdbc;
     private BotAiFlow flow;
     private BotMessenger messenger;
@@ -73,7 +75,8 @@ class BotAiFlowTest {
         jdbc = new JdbcTemplate(ds);
         byte[] master = new byte[32];
         new java.security.SecureRandom().nextBytes(master);
-        vault = new AiVault(jdbc, Base64.getEncoder().encodeToString(master), "");
+        masterKey = Base64.getEncoder().encodeToString(master);
+        vault = new AiVault(jdbc, masterKey, "");
         var users = mock(BotUserUpserter.class);
         when(users.getLanguage(anyLong())).thenReturn(Optional.of("en"));
         messenger = mock(BotMessenger.class);
@@ -382,6 +385,7 @@ class BotAiFlowTest {
         when(passes.recurringSalesOpen()).thenReturn(true);
         var luna = mock(com.tcleaner.ai.OpenAiRecapService.class);
         when(luna.enabled()).thenReturn(true);
+        when(luna.count(anyString(), anyString())).thenReturn(40000);
         when(luna.generateService(anyString(), anyString(), any())).thenAnswer(call -> {
             call.getArgument(2, java.util.function.IntConsumer.class).accept(40000);
             return new com.tcleaner.ai.OpenAiRecapService.Result("Synthetic answer", 40000, 30000, 123);
@@ -390,7 +394,8 @@ class BotAiFlowTest {
                 new ClassPathResource("db/changelog/recap-admin.sql"),
                 new ClassPathResource("db/changelog/recap-quota.sql"),
                 new ClassPathResource("db/changelog/recap-recurring.sql"),
-                new ClassPathResource("db/changelog/export-premium.sql")).execute(jdbc.getDataSource());
+                new ClassPathResource("db/changelog/export-premium.sql"),
+                new ClassPathResource("db/changelog/god-mode.sql")).execute(jdbc.getDataSource());
         var quota = new RecapQuota(jdbc, vault);
         org.springframework.test.util.ReflectionTestUtils.setField(flow, "luna", luna);
         org.springframework.test.util.ReflectionTestUtils.setField(flow, "quota", quota);
@@ -418,8 +423,6 @@ class BotAiFlowTest {
         jdbc.update("UPDATE recap_bonus SET expires=unixepoch()-1");
         callback(OWNER, lastButton("ai:another:"));
         flow.message(message(OWNER, "expired question"));
-        assertThat(quota.pending()).isEmpty();
-        callback(OWNER, lastButton("ai:charge:"));
         assertThat(quota.pending()).hasSize(1);
         callback(OWNER, lastButton("ai:dequeue:"));
         assertThat(quota.pending()).isEmpty();
@@ -468,6 +471,7 @@ class BotAiFlowTest {
     @Test
     void paidQuoteRequiresOneConfirmationAndNeverTouchesFreeBalance() throws Exception {
         var quota = serviceAccess();
+        jdbc.update("INSERT INTO recap_free VALUES(?,unixepoch()+500,10,0)", OWNER);
         var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
         jdbc.update("""
                 INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
@@ -485,7 +489,7 @@ class BotAiFlowTest {
         flow.pumpRecaps();
         awaitAnalysisWorkers();
         assertThat(jdbc.queryForObject("SELECT remaining FROM recap_orders", Integer.class)).isEqualTo(99);
-        assertThat(jdbc.queryForObject("SELECT count(*) FROM recap_free", Integer.class)).isZero();
+        assertThat(quota.free(OWNER).remaining()).isZero();
         assertThat(jdbc.queryForObject("SELECT cached FROM recap_usage", Integer.class)).isEqualTo(30000);
     }
 
@@ -496,7 +500,7 @@ class BotAiFlowTest {
         when(passes.active(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("new",2000000000,360,1048575,
                 List.of(new RecapPasses.Bucket(1999000000,40),new RecapPasses.Bucket(2000000000,320)))));
         callback(OWNER,"ai:pass");
-        verify(messenger).sendSensitive(eq(OWNER),org.mockito.ArgumentMatchers.argThat(t -> t.startsWith("Balance: 360 tokens\nAccess until: ") && t.split("MSK", -1).length == 2),any());
+        verify(messenger).sendSensitive(eq(OWNER),org.mockito.ArgumentMatchers.argThat(t -> t.startsWith("Balance: 10 tokens\n\nBalance: 360 tokens\nAccess until: ") && t.split("MSK", -1).length == 2),any());
     }
 
     @Test
@@ -523,8 +527,35 @@ class BotAiFlowTest {
     }
 
     @Test
+    void godModeFollowupQuestionNeverRequestsPaymentOrUsesFreeTokens() throws Exception {
+        var quota = serviceAccess();
+        jdbc.update("INSERT INTO export_premium(owner,actor,god_mode) VALUES(?,'admin',1)", OWNER);
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        when(passes.god(OWNER)).thenReturn(true);
+        when(passes.active(OWNER)).thenReturn(Optional.of(
+                new RecapPasses.Pass(RecapPasses.GOD, 0, Integer.MAX_VALUE, RecapQuota.MAX_BYTES)));
+        String export = register(EXPORT);
+        callback(OWNER, "ai:export:" + export);
+        callback(OWNER, lastButton("ai:summary:"));
+        assertThat(quota.pending()).hasSize(1);
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        callback(OWNER, lastButton("ai:another:"));
+        assertThat(flow.message(message(OWNER, "Question"))).isTrue();
+        assertThat(quota.pending()).hasSize(1);
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        assertThat(quota.pending()).isEmpty();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM recap_usage WHERE delta<0", Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM recap_free", Integer.class)).isZero();
+        var luna = (com.tcleaner.ai.OpenAiRecapService) org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
+        verify(luna, org.mockito.Mockito.times(2)).generateService(anyString(), anyString(), any());
+    }
+
+    @Test
     void servicePaidFollowupQuestionUsesOneConfirmationAndSettlesCachedPrice() throws Exception {
         var quota = serviceAccess();
+        jdbc.update("INSERT INTO recap_free VALUES(?,unixepoch()+500,10,0)", OWNER);
         var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
         jdbc.update("""
                 INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
@@ -543,6 +574,7 @@ class BotAiFlowTest {
 
         callback(OWNER, lastButton("ai:another:"));
         assertThat(flow.message(message(OWNER, "Which decisions changed?"))).isTrue();
+        awaitAnalysisWorkers();
         var confirmation = lastButton("ai:charge:");
         callback(OWNER, confirmation);
         assertThat(quota.pending()).hasSize(1);
@@ -554,8 +586,191 @@ class BotAiFlowTest {
                 .isEqualTo(98);
         assertThat(jdbc.queryForObject("SELECT count(*) FROM recap_usage WHERE kind='question' AND delta=-1",
                 Integer.class)).isOne();
-        assertThat(jdbc.queryForObject("SELECT count(*) FROM recap_free", Integer.class)).isZero();
+        assertThat(quota.free(OWNER).remaining()).isZero();
         assertThat(quota.pending()).isEmpty();
+    }
+
+    @Test
+    void followupRefundsUnusedReservationAfterCacheDiscount() throws Exception {
+        var quota = serviceAccess();
+        jdbc.update("INSERT INTO recap_free VALUES(?,unixepoch()+500,10,0)", OWNER);
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        var luna = (com.tcleaner.ai.OpenAiRecapService) org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
+        jdbc.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
+                VALUES ('sub',?,100,100,1048575,unixepoch(),100,'receipt',unixepoch()+3600,'start')
+                """, OWNER);
+        when(passes.active(OWNER)).thenReturn(Optional.of(
+                new RecapPasses.Pass("sub", 2000000000, 100, RecapQuota.MAX_BYTES)));
+        String export = register(EXPORT);
+        callback(OWNER, "ai:export:" + export);
+        callback(OWNER, lastButton("ai:summary:"));
+        callback(OWNER, lastButton("ai:charge:"));
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        callback(OWNER, lastButton("ai:another:"));
+        when(luna.count(anyString(), anyString())).thenReturn(100000);
+        org.mockito.Mockito.doAnswer(call -> {
+            call.getArgument(2, java.util.function.IntConsumer.class).accept(100000);
+            return new com.tcleaner.ai.OpenAiRecapService.Result("Answer", 100000, 40000, 1);
+        }).when(luna).generateService(anyString(), anyString(), any());
+        assertThat(flow.message(message(OWNER, "Question"))).isTrue();
+        awaitAnalysisWorkers();
+        callback(OWNER, lastButton("ai:charge:"));
+        assertThat(quota.pending().getFirst().ceiling()).isEqualTo(5);
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        assertThat(jdbc.queryForObject("SELECT remaining FROM recap_orders WHERE id='sub'", Integer.class)).isEqualTo(96);
+        assertThat(jdbc.queryForObject("SELECT delta FROM recap_usage WHERE kind='question'", Integer.class)).isEqualTo(-3);
+    }
+
+    @Test
+    void oneTokenFollowupStartsWithoutConfirmation() throws Exception {
+        var quota = serviceAccess();
+        jdbc.update("INSERT INTO recap_free VALUES(?,unixepoch()+500,10,0)", OWNER);
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        var luna = (com.tcleaner.ai.OpenAiRecapService) org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
+        jdbc.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
+                VALUES ('sub',?,100,100,1048575,unixepoch(),100,'receipt',unixepoch()+3600,'start')
+                """, OWNER);
+        when(passes.active(OWNER)).thenReturn(Optional.of(
+                new RecapPasses.Pass("sub", 2000000000, 100, RecapQuota.MAX_BYTES)));
+        String export = register(EXPORT);
+        callback(OWNER, "ai:export:" + export);
+        callback(OWNER, lastButton("ai:summary:"));
+        callback(OWNER, lastButton("ai:charge:"));
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        callback(OWNER, lastButton("ai:another:"));
+        when(luna.count(anyString(), anyString())).thenReturn(20000);
+        assertThat(flow.message(message(OWNER, "Question"))).isTrue();
+        awaitAnalysisWorkers();
+        assertThat(quota.pending()).hasSize(1);
+        assertThat(quota.pending().getFirst().ceiling()).isEqualTo(1);
+    }
+
+    @Test
+    void followupPriceIncreaseRequiresNewConsentBeforeReservation() throws Exception {
+        var quota = serviceAccess();
+        jdbc.update("INSERT INTO recap_free VALUES(?,unixepoch()+500,10,0)", OWNER);
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        var luna = (com.tcleaner.ai.OpenAiRecapService) org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
+        jdbc.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
+                VALUES ('sub',?,100,100,1048575,unixepoch(),100,'receipt',unixepoch()+3600,'start')
+                """, OWNER);
+        when(passes.active(OWNER)).thenReturn(Optional.of(
+                new RecapPasses.Pass("sub", 2000000000, 100, RecapQuota.MAX_BYTES)));
+        String export = register(EXPORT);
+        callback(OWNER, "ai:export:" + export);
+        callback(OWNER, lastButton("ai:summary:"));
+        callback(OWNER, lastButton("ai:charge:"));
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        callback(OWNER, lastButton("ai:another:"));
+        org.mockito.Mockito.doAnswer(call -> {
+            call.getArgument(2, java.util.function.IntConsumer.class).accept(100000);
+            return new com.tcleaner.ai.OpenAiRecapService.Result("Answer", 100000, 0, 1);
+        }).when(luna).generateService(anyString(), anyString(), any());
+        when(luna.count(anyString(), anyString())).thenReturn(60000);
+        assertThat(flow.message(message(OWNER, "Question"))).isTrue();
+        awaitAnalysisWorkers();
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("up to 3"), any());
+        String firstConfirmation = lastButton("ai:charge:");
+        callback(OWNER, firstConfirmation);
+        assertThat(quota.pending().getFirst().ceiling()).isEqualTo(3);
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        assertThat(quota.pending()).isEmpty();
+        assertThat(jdbc.queryForObject("SELECT remaining FROM recap_orders WHERE id='sub'", Integer.class)).isEqualTo(99);
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("up to 5"), any());
+        callback(OWNER, firstConfirmation);
+        assertThat(quota.pending()).isEmpty();
+        callback(OWNER, lastButton("ai:charge:"));
+        assertThat(quota.pending()).hasSize(1);
+        assertThat(quota.pending().getFirst().ceiling()).isEqualTo(5);
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        assertThat(quota.pending()).isEmpty();
+        assertThat(jdbc.queryForObject("SELECT remaining FROM recap_orders WHERE id='sub'", Integer.class)).isEqualTo(94);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM recap_usage WHERE kind='question' AND delta=-5", Integer.class)).isOne();
+    }
+
+    @Test
+    void decliningIncreasedFollowupQuoteDoesNotCharge() throws Exception {
+        var quota = serviceAccess();
+        jdbc.update("INSERT INTO recap_free VALUES(?,unixepoch()+500,10,0)", OWNER);
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        var luna = (com.tcleaner.ai.OpenAiRecapService) org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
+        jdbc.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
+                VALUES ('sub',?,100,100,1048575,unixepoch(),100,'receipt',unixepoch()+3600,'start')
+                """, OWNER);
+        when(passes.active(OWNER)).thenReturn(Optional.of(
+                new RecapPasses.Pass("sub", 2000000000, 100, RecapQuota.MAX_BYTES)));
+        String export = register(EXPORT);
+        callback(OWNER, "ai:export:" + export);
+        callback(OWNER, lastButton("ai:summary:"));
+        callback(OWNER, lastButton("ai:charge:"));
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        callback(OWNER, lastButton("ai:another:"));
+        org.mockito.Mockito.doAnswer(call -> {
+            call.getArgument(2, java.util.function.IntConsumer.class).accept(100000);
+            return new com.tcleaner.ai.OpenAiRecapService.Result("Answer", 100000, 0, 1);
+        }).when(luna).generateService(anyString(), anyString(), any());
+        when(luna.count(anyString(), anyString())).thenReturn(60000);
+        assertThat(flow.message(message(OWNER, "Question"))).isTrue();
+        awaitAnalysisWorkers();
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("up to 3"), any());
+        String firstConfirmation = lastButton("ai:charge:");
+        callback(OWNER, firstConfirmation);
+        assertThat(quota.pending().getFirst().ceiling()).isEqualTo(3);
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        assertThat(quota.pending()).isEmpty();
+        assertThat(jdbc.queryForObject("SELECT remaining FROM recap_orders WHERE id='sub'", Integer.class)).isEqualTo(99);
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("up to 5"), any());
+        callback(OWNER, firstConfirmation);
+        assertThat(quota.pending()).isEmpty();
+        callback(OWNER, "ai:export:" + export);
+        assertThat(quota.pending()).isEmpty();
+        assertThat(jdbc.queryForObject("SELECT remaining FROM recap_orders WHERE id='sub'", Integer.class)).isEqualTo(99);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM recap_usage WHERE kind='question'", Integer.class)).isZero();
+    }
+
+    @Test
+    void decliningInitialFollowupQuoteDoesNotCharge() throws Exception {
+        var quota = serviceAccess();
+        jdbc.update("INSERT INTO recap_free VALUES(?,unixepoch()+500,10,0)", OWNER);
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        var luna = (com.tcleaner.ai.OpenAiRecapService) org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
+        jdbc.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
+                VALUES ('sub',?,100,100,1048575,unixepoch(),100,'receipt',unixepoch()+3600,'start')
+                """, OWNER);
+        when(passes.active(OWNER)).thenReturn(Optional.of(
+                new RecapPasses.Pass("sub", 2000000000, 100, RecapQuota.MAX_BYTES)));
+        String export = register(EXPORT);
+        callback(OWNER, "ai:export:" + export);
+        callback(OWNER, lastButton("ai:summary:"));
+        callback(OWNER, lastButton("ai:charge:"));
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        callback(OWNER, lastButton("ai:another:"));
+        org.mockito.Mockito.doAnswer(call -> {
+            call.getArgument(2, java.util.function.IntConsumer.class).accept(100000);
+            return new com.tcleaner.ai.OpenAiRecapService.Result("Answer", 100000, 0, 1);
+        }).when(luna).generateService(anyString(), anyString(), any());
+        when(luna.count(anyString(), anyString())).thenReturn(60000);
+        assertThat(flow.message(message(OWNER, "Question"))).isTrue();
+        awaitAnalysisWorkers();
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("up to 3"), any());
+        callback(OWNER, "ai:export:" + export);
+        assertThat(quota.pending()).isEmpty();
+        assertThat(jdbc.queryForObject("SELECT remaining FROM recap_orders WHERE id='sub'", Integer.class)).isEqualTo(99);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM recap_usage WHERE kind='question'", Integer.class)).isZero();
     }
 
     @Test
@@ -738,6 +953,8 @@ class BotAiFlowTest {
     @org.junit.jupiter.params.provider.EnumSource(value = AiProviders.Error.class,
             names = {"AUTH", "OVERLOAD", "TIMEOUT", "NETWORK", "RESPONSE"})
     void managedFailuresRequireNewConsentAndKeepPersonalKeyVerified(AiProviders.Error error) throws Exception {
+        var ownerAlerts = mock(OwnerAlerts.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "ownerAlerts", ownerAlerts);
         var passes = paidAccess();
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         var original = vault.activeProfile(OWNER);
@@ -746,6 +963,8 @@ class BotAiFlowTest {
         callback(OWNER, "ai:retry:" + managedRecovery(null));
         callback(OWNER, lastButton("ai:resume:"));
         awaitAnalysisWorkers();
+        if (error == AiProviders.Error.OVERLOAD || error == AiProviders.Error.TIMEOUT || error == AiProviders.Error.NETWORK || error == AiProviders.Error.RESPONSE)
+            verify(ownerAlerts, timeout(3000)).failed(eq(OWNER), any(OwnerAlerts.Fault.class));
         assertThat(vault.activeProfile(OWNER)).isEqualTo(original);
         assertThat(currentActions()).contains("ai:pass").noneMatch(a -> a.startsWith("ai:recovermodel:"));
         when(passes.access(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("daily", 0, 1, 1024)));
@@ -805,6 +1024,32 @@ class BotAiFlowTest {
         verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("action expired"), isNull());
         assertThat(vault.recovery(OWNER, id)).isPresent();
         verify(passes, never()).generate(anyLong(), anyString(), anyString(), anyString(), any());
+    }
+
+    @Test
+    void scheduledCheckpointCannotBeRedeliveredByManualCallback() throws Exception {
+        String id = managedRecovery("Scheduled answer");
+        String export = vault.recovery(OWNER, id).orElseThrow().exportId();
+        var results = mock(ScheduledResultStore.class);
+        when(results.ownsPendingDelivery(OWNER, export, id)).thenReturn(true);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "scheduledResults", results);
+        callback(OWNER, "ai:redeliver:" + id);
+        awaitAnalysisWorkers();
+        verify(messenger, never()).sendSensitive(eq(OWNER), eq("Scheduled answer"), any());
+        assertThat(vault.unsentAnswer(OWNER, id)).contains("Scheduled answer");
+    }
+
+    @Test
+    void manualContinuationOfFinishedScheduledExportCanBeRedelivered() throws Exception {
+        String id = managedRecovery("Manual answer");
+        String export = vault.recovery(OWNER, id).orElseThrow().exportId();
+        var results = mock(ScheduledResultStore.class);
+        when(results.contains(OWNER, export)).thenReturn(true);
+        when(results.ownsPendingDelivery(OWNER, export, id)).thenReturn(false);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "scheduledResults", results);
+        callback(OWNER, "ai:redeliver:" + id);
+        awaitAnalysisWorkers();
+        verify(messenger).sendSensitive(eq(OWNER), eq("Manual answer"), any(InlineKeyboardMarkup.class));
     }
 
     @Test
@@ -872,6 +1117,8 @@ class BotAiFlowTest {
 
     @Test
     void deadlineInDeliveryQueueOffersSameSavedAnswerWithoutRegeneration() throws Exception {
+        var ownerAlerts = mock(OwnerAlerts.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "ownerAlerts", ownerAlerts);
         String id = managedRecovery("Waiting for delivery");
         var requests = (java.util.concurrent.ThreadPoolExecutor)
                 org.springframework.test.util.ReflectionTestUtils.getField(flow, "requests");
@@ -890,7 +1137,8 @@ class BotAiFlowTest {
             callback(OWNER, "ai:redeliver:" + id);
             java.util.Objects.requireNonNull(deadlines.getQueue().peek()).run();
             verify(messenger, timeout(3000)).sendSensitive(eq(OWNER),
-                    org.mockito.ArgumentMatchers.contains("Telegram did not confirm delivery"), any());
+                    org.mockito.ArgumentMatchers.contains("Telegram didn’t confirm delivery"), any());
+            verify(ownerAlerts, timeout(3000)).failed(OWNER, OwnerAlerts.Fault.DELIVERY);
             assertThat(currentActions()).containsExactly("ai:redeliver:" + id);
             assertThat(vault.unsentAnswer(OWNER, id)).contains("Waiting for delivery");
         } finally {
@@ -1062,8 +1310,10 @@ class BotAiFlowTest {
         openOfferedDocument(OWNER, "snapshot");
         awaitAnalysisWorkers();
         verify(messenger).sendAiStatusGetId(eq(OWNER), eq("Loading the export…"), any());
+        var keyboard = org.mockito.ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
         verify(messenger).tryEditMessageWithOutcome(eq(OWNER), eq(717),
-                org.mockito.ArgumentMatchers.contains("Briefly"), any());
+                org.mockito.ArgumentMatchers.contains(RECAP_PROMPT), keyboard.capture());
+        assertThat(cardActions(keyboard.getValue())).anyMatch(action -> action.startsWith("ai:summary:"));
     }
 
     @Test
@@ -1196,7 +1446,7 @@ class BotAiFlowTest {
         when(passes.recurringSalesOpen()).thenReturn(false);
         org.springframework.test.util.ReflectionTestUtils.setField(flow, "stars", mock(BotStars.class));
         callback(OWNER, "ai:pass");
-        verify(messenger).sendSensitive(eq(OWNER), eq("Balance: 1 token\nAccess until: 18.05.2033 06:33 MSK"), any());
+        verify(messenger).sendSensitive(eq(OWNER), eq("Balance: 10 tokens\n\nBalance: 1 token\nAccess until: 18.05.2033 06:33 MSK"), any());
         assertThat(currentActions()).containsExactly(ExportBot.CB_SETTINGS_OPEN);
     }
 
@@ -1226,10 +1476,10 @@ class BotAiFlowTest {
                 new RecapSubscriptions.State("plan", "receipt", 1900000000, true, null, false, 1, 0));
         callback(OWNER, "ai:pass");
         verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith(
-                "Balance: 9 tokens\nNext subscription renewal: 17.03.2030"), any());
+                "Balance: 10 tokens\n\nBalance: 9 tokens\nNext subscription renewal: 17.03.2030"), any());
         callback(OWNER, "ai:pass");
         verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith(
-                "Balance: 9 tokens\nAccess until: 18.05.2033"), any());
+                "Balance: 10 tokens\n\nBalance: 9 tokens\nAccess until: 18.05.2033"), any());
     }
 
     @Test
@@ -1310,7 +1560,8 @@ class BotAiFlowTest {
         when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn(first + "tail");
         when(messenger.tryEditSensitiveText(eq(OWNER), eq(731), eq(first), any())).thenReturn(true);
         callback(OWNER, "ai:export:" + register(EXPORT));
-        callback(OWNER, lastButton("ai:summary:"), 731);
+        callback(OWNER, legacyCustomAction(), 731);
+        assertThat(flow.message(message(OWNER, "List all customers"))).isTrue();
         awaitAnalysisWorkers();
         var keyboard = org.mockito.ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
         verify(messenger).tryEditSensitiveText(eq(OWNER), eq(731), eq(first), keyboard.capture());
@@ -1348,7 +1599,7 @@ class BotAiFlowTest {
                 eq("Decisions\n\nTeam A chose C# and https://example.org/a_b.\n\n`a ** b`"), any(InlineKeyboardMarkup.class));
         var instruction = org.mockito.ArgumentCaptor.forClass(String.class);
         verify(adapter).generateRecap(any(), any(), instruction.capture(), eq(EXPORT));
-        assertThat(instruction.getValue()).contains("English", "plain text", "facts", "natural", "main takeaway", "Do not list posts", "900 characters");
+        assertThat(instruction.getValue()).contains("English", "plain text", "facts", "natural", "main takeaway", "Do not list posts", "630 characters");
     }
 
     @Test
@@ -1376,7 +1627,8 @@ class BotAiFlowTest {
             return true;
         });
         callback(OWNER, "ai:export:" + register(EXPORT));
-        callback(OWNER, lastButton("ai:summary:"));
+        callback(OWNER, legacyCustomAction());
+        assertThat(flow.message(message(OWNER, "List all customers"))).isTrue();
         awaitAnalysisWorkers();
         verify(messenger, never()).sendSensitive(eq(OWNER), eq(tail), any(InlineKeyboardMarkup.class));
         String resend = lastButton("ai:redeliver:");
@@ -1424,7 +1676,8 @@ class BotAiFlowTest {
         when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn(first + "tail");
         when(messenger.sendSensitive(eq(OWNER), eq("tail"), any(InlineKeyboardMarkup.class))).thenReturn(false, true);
         callback(OWNER, "ai:export:" + register(EXPORT));
-        callback(OWNER, lastButton("ai:summary:"));
+        callback(OWNER, legacyCustomAction());
+        assertThat(flow.message(message(OWNER, "List all customers"))).isTrue();
         awaitAnalysisWorkers();
         String resend = lastButton("ai:redeliver:");
         callback(OTHER, resend);
@@ -1598,6 +1851,8 @@ class BotAiFlowTest {
 
     @Test
     void deadlineCancelsTheProviderCallAndKeepsTheQuestionForRetry() throws Exception {
+        var ownerAlerts = mock(OwnerAlerts.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "ownerAlerts", ownerAlerts);
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         var started = new CountDownLatch(1);
         var release = new CountDownLatch(1);
@@ -1619,6 +1874,7 @@ class BotAiFlowTest {
 
             verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
                     org.mockito.ArgumentMatchers.startsWith("The two-minute analysis limit"), any(InlineKeyboardMarkup.class));
+            verify(ownerAlerts, timeout(3000)).failed(OWNER, OwnerAlerts.Fault.TIMEOUT);
             callback(OWNER, lastButton("ai:retry:"));
             verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq("Recap after timeout"), any(InlineKeyboardMarkup.class));
             verify(adapter, org.mockito.Mockito.times(2)).generateRecap(any(), eq(MODEL),
@@ -1695,7 +1951,8 @@ class BotAiFlowTest {
             throw new IllegalStateException("transport interrupted before failure handling");
         }).thenReturn(true);
         callback(OWNER, "ai:export:" + export);
-        callback(OWNER, lastButton("ai:summary:"));
+        callback(OWNER, legacyCustomAction());
+        assertThat(flow.message(message(OWNER, "List all customers"))).isTrue();
         awaitAnalysisWorkers();
         assertThat(observed).containsExactly(first + "tail", "tail");
         assertThat(savedTail(export)).isEqualTo("tail");
@@ -1769,7 +2026,7 @@ class BotAiFlowTest {
         callback(OWNER, "ai:export:" + register(EXPORT));
         callback(OWNER, lastButton("ai:summary:"));
         verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
-                org.mockito.ArgumentMatchers.contains("Telegram did not confirm delivery"), any(InlineKeyboardMarkup.class));
+                org.mockito.ArgumentMatchers.contains("Telegram didn’t confirm delivery"), any(InlineKeyboardMarkup.class));
         assertThat(lastButton("ai:redeliver:")).startsWith("ai:redeliver:");
         assertThat(currentActions()).noneMatch(a -> a.startsWith("ai:retry:") || a.startsWith("ai:otherkey:")
                 || a.startsWith("ai:recovermodel:"));
@@ -2084,6 +2341,66 @@ class BotAiFlowTest {
     }
 
     @Test
+    void doubleFailureSurvivesRestartForCompleteAnswer() throws Exception {
+        doubleFailureSurvivesRestart("Visible answer", null);
+    }
+
+    @Test
+    void doubleFailureSurvivesRestartForPartialAnswer() throws Exception {
+        doubleFailureSurvivesRestart("x".repeat(3500) + "Remaining tail", "Remaining tail");
+    }
+
+    private void doubleFailureSurvivesRestart(String answer, String tail) throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String export = register(EXPORT);
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn(answer);
+        jdbc.execute("""
+                CREATE TRIGGER reject_receipt BEFORE INSERT ON ai_delivery_receipts
+                BEGIN SELECT RAISE(ABORT, 'fixture journal unavailable'); END
+                """);
+        jdbc.execute("""
+                CREATE TRIGGER reject_ack BEFORE UPDATE OF unsent ON ai_recap_recovery
+                BEGIN SELECT RAISE(ABORT, 'fixture settlement unavailable'); END
+                """);
+        callback(OWNER, "ai:export:" + export);
+        callback(OWNER, legacyCustomAction());
+        assertThat(flow.message(message(OWNER, "List all customers"))).isTrue();
+        awaitAnalysisWorkers();
+        String id = vault.pendingDelivery(OWNER, export).orElseThrow();
+        flow.shutdown();
+        var process = new ProcessBuilder(java.nio.file.Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp", System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
+                ReceiptRestartProbe.class.getName(), temp.resolve("ai.db").toString(), masterKey, id)
+                .redirectErrorStream(true).start();
+        assertThat(process.waitFor(20, TimeUnit.SECONDS)).isTrue();
+        assertThat(process.exitValue()).as(new String(process.getInputStream().readAllBytes(),
+                java.nio.charset.StandardCharsets.UTF_8)).isZero();
+        vault = new AiVault(jdbc, masterKey, "");
+        var users = mock(BotUserUpserter.class);
+        when(users.getLanguage(anyLong())).thenReturn(Optional.of("en"));
+        flow = new BotAiFlow(vault, mock(AiProviders.class), messenger,
+                new BotI18n(new BotI18nConfig().botMessageSource()), users);
+        assertThat(vault.hasReceipt(OWNER, id)).isTrue();
+        assertThat(vault.unsentAnswer(OWNER, id)).isEmpty();
+        callback(OWNER, "ai:export:" + export);
+        callback(OWNER, "ai:redeliver:" + id);
+        awaitAnalysisWorkers();
+        assertThat(vault.hasReceipt(OWNER, id)).isTrue();
+        jdbc.execute("DROP TRIGGER reject_ack");
+        flow.retryReceipts();
+        assertThat(vault.receipts()).isEmpty();
+        if (tail == null) {
+            assertThat(vault.pendingDelivery(OWNER, export)).isEmpty();
+        } else {
+            assertThat(vault.unsentAnswer(OWNER, id)).contains(tail);
+            callback(OWNER, "ai:redeliver:" + id);
+            awaitAnalysisWorkers();
+            verify(messenger).sendSensitiveGetId(eq(OWNER), eq(tail), any());
+        }
+        verify(messenger).sendSensitiveGetId(eq(OWNER), eq(answer.substring(0, Math.min(3500, answer.length()))), any());
+    }
+
+    @Test
     void olderAnswerCanStillAskAgainAfterCancellingPersonalRequest() throws Exception {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         String export = register(EXPORT);
@@ -2211,6 +2528,7 @@ class BotAiFlowTest {
         String follow = lastButton("ai:another:");
         callback(OWNER, "ai:keys");
         callback(OWNER, follow, 901);
+        verify(messenger).askSensitiveReply(eq(OWNER), org.mockito.ArgumentMatchers.contains("question about the recap"));
         verify(messenger, never()).removeInlineKeyboard(OWNER, 901);
         assertThat(flow.message(message(OWNER, "Second fixture question"))).isTrue();
         awaitAnalysisWorkers();
@@ -2549,10 +2867,12 @@ class BotAiFlowTest {
             var card = org.mockito.ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
             verify(messenger).sendAiStatusGetId(eq(OWNER), anyString(), card.capture());
             String stop = card.getValue().getKeyboard().getFirst().getFirst().getCallbackData();
+            callback(OWNER, "ai:stopload:obsolete", 717);
+            verify(messenger, never()).tryEditMessageWithoutKeyboardWithOutcome(eq(OWNER), eq(717), anyString());
             callback(OWNER, stop, 717);
             callback(OWNER, stop, 717);
             verify(messenger).tryEditMessageWithoutKeyboardWithOutcome(eq(OWNER), eq(717), anyString());
-            verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith("This action expired"), isNull());
+            verify(messenger, org.mockito.Mockito.times(2)).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith("This action expired"), isNull());
             assertThat(flow.isInteractive(OWNER)).isFalse();
         } finally {
             release.countDown();
@@ -2754,7 +3074,7 @@ class BotAiFlowTest {
         awaitModels();
         selectAndProbe(OWNER);
         verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
-                org.mockito.ArgumentMatchers.startsWith("API key saved"), any(InlineKeyboardMarkup.class));
+                org.mockito.ArgumentMatchers.startsWith("✅ Key saved."), any(InlineKeyboardMarkup.class));
         assertThat(currentActions()).anyMatch(a -> a.startsWith("ai:pickprofile:"));
         callback(OWNER, lastButton("ai:pickprofile:"));
         verify(adapter, never()).generateRecap(any(), any(), anyString(), anyString());
@@ -2779,11 +3099,11 @@ class BotAiFlowTest {
         awaitModels();
         selectAndProbe(OWNER);
         verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
-                org.mockito.ArgumentMatchers.startsWith("API key saved"), any(InlineKeyboardMarkup.class));
+                org.mockito.ArgumentMatchers.startsWith("✅ Key saved."), any(InlineKeyboardMarkup.class));
         assertThat(currentActions()).anyMatch(a -> a.startsWith("ai:pickprofile:"));
         callback(OWNER, lastButton("ai:pickprofile:"));
         verify(messenger).askSensitiveReply(eq(OWNER),
-                org.mockito.ArgumentMatchers.contains("analysis instruction"));
+                org.mockito.ArgumentMatchers.contains("your question about the recap"));
         verify(adapter, never()).generateRecap(any(), any(), anyString(), anyString());
     }
 
@@ -3335,7 +3655,7 @@ class BotAiFlowTest {
         when(document.getFileId()).thenReturn("fixture-document");
         assertThat(flow.callback(query, msg)).isTrue();
         verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
-                org.mockito.ArgumentMatchers.contains("Briefly"), any());
+                org.mockito.ArgumentMatchers.contains(RECAP_PROMPT), any());
         assertThat(vault.export(OWNER, id)).isEqualTo(bytes(EXPORT));
         callback(OWNER, action);
         verify(messenger).readExportDocument("fixture-document", bytes(EXPORT).length);
@@ -3371,9 +3691,9 @@ class BotAiFlowTest {
             release.countDown();
         }
         verify(messenger, timeout(5000)).sendSensitive(eq(OWNER),
-                org.mockito.ArgumentMatchers.contains("Briefly"), any(InlineKeyboardMarkup.class));
+                org.mockito.ArgumentMatchers.contains(RECAP_PROMPT), any(InlineKeyboardMarkup.class));
         verify(messenger, timeout(5000)).sendSensitive(eq(OTHER),
-                org.mockito.ArgumentMatchers.contains("Briefly"), any(InlineKeyboardMarkup.class));
+                org.mockito.ArgumentMatchers.contains(RECAP_PROMPT), any(InlineKeyboardMarkup.class));
     }
 
     @Test
@@ -3415,7 +3735,7 @@ class BotAiFlowTest {
             released.release(2);
         }
         verify(messenger, timeout(5000)).sendSensitive(eq(OTHER),
-                org.mockito.ArgumentMatchers.contains("Briefly"), any(InlineKeyboardMarkup.class));
+                org.mockito.ArgumentMatchers.contains(RECAP_PROMPT), any(InlineKeyboardMarkup.class));
         org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(5))
                 .until(() -> java.util.Arrays.equals(originalContent, new byte[originalContent.length]));
         assertThat(flow.isInteractive(OWNER)).isFalse();
@@ -3508,7 +3828,7 @@ class BotAiFlowTest {
             beginSetup(OWNER);
             release.countDown();
             verify(messenger, org.mockito.Mockito.after(300).never()).sendSensitive(eq(OWNER),
-                    org.mockito.ArgumentMatchers.contains("Briefly"), any());
+                    org.mockito.ArgumentMatchers.contains(RECAP_PROMPT), any());
             assertThat(flow.message(message(OWNER, REPLACEMENT))).isTrue();
             awaitModels();
             selectAndProbe(OWNER);
@@ -3549,7 +3869,7 @@ class BotAiFlowTest {
         awaitModels();
         selectAndProbe(OWNER);
         verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
-                org.mockito.ArgumentMatchers.startsWith("API key saved"), any(InlineKeyboardMarkup.class));
+                org.mockito.ArgumentMatchers.startsWith("✅ Key saved."), any(InlineKeyboardMarkup.class));
         assertThat(lastButton("ai:export:")).isEqualTo("ai:export:" + export);
         callback(OWNER, lastButton("ai:export:"));
         when(adapter.generateRecap(any(), eq(MODEL), eq("Extract the key decisions."), eq(EXPORT)))
@@ -3574,7 +3894,7 @@ class BotAiFlowTest {
         assertThat(cancelFlow(flow, OWNER)).isTrue();
         release.countDown();
         verify(messenger, org.mockito.Mockito.after(300).never()).sendSensitive(eq(OWNER),
-                org.mockito.ArgumentMatchers.startsWith("API key saved"), isNull());
+                org.mockito.ArgumentMatchers.startsWith("✅ Key saved."), isNull());
         assertThat(vault.credentials(OWNER)).isEmpty();
     }
 
@@ -3747,7 +4067,8 @@ class BotAiFlowTest {
         String export = register(EXPORT);
         try {
             callback(OWNER, "ai:export:" + export);
-            callback(OWNER, lastButton("ai:summary:"));
+            callback(OWNER, legacyCustomAction());
+            assertThat(flow.message(message(OWNER, "List all customers"))).isTrue();
             assertThat(inflight.await(2, TimeUnit.SECONDS)).isTrue();
             assertThat(flow.canCancel(OWNER)).isTrue();
             callback(OWNER, "ai:export:" + export);
@@ -3780,7 +4101,8 @@ class BotAiFlowTest {
         var bot = pollingBot(mock(BotSecurityGate.class), mock(ExportBotCommandHandler.class));
         try {
             callback(OWNER, "ai:export:" + register(EXPORT));
-            callback(OWNER, lastButton("ai:summary:"));
+            callback(OWNER, legacyCustomAction());
+            assertThat(flow.message(message(OWNER, "List all customers"))).isTrue();
             assertThat(firstPart.await(5, TimeUnit.SECONDS)).isTrue();
             bot.consume(List.of(pollingMessage(OWNER, "/cancel")));
             verify(messenger, timeout(3000)).sendSensitive(eq(OWNER),
@@ -3835,7 +4157,7 @@ class BotAiFlowTest {
             assertThat(cancelFlow(flow, 109)).isTrue();
             callback(OWNER, confirmation);
             verify(messenger).sendSensitive(eq(OWNER),
-                    org.mockito.ArgumentMatchers.startsWith("Analysis queued"), any(InlineKeyboardMarkup.class));
+                    org.mockito.ArgumentMatchers.startsWith("🕐 In the queue"), any(InlineKeyboardMarkup.class));
             release.countDown();
             assertThat(queueMadeSpace.await(2, TimeUnit.SECONDS)).isTrue();
             callback(OWNER, confirmation);
@@ -3882,7 +4204,7 @@ class BotAiFlowTest {
             awaitModels();
             selectAndProbe(82L);
             verify(messenger, timeout(2000)).sendSensitive(eq(82L),
-                    org.mockito.ArgumentMatchers.startsWith("API key saved"), isNull());
+                    org.mockito.ArgumentMatchers.startsWith("✅ Key saved."), isNull());
 
             clock.updateAndGet(time -> time.plusSeconds(121));
             release.countDown();
@@ -3929,7 +4251,7 @@ class BotAiFlowTest {
             release.countDown();
         }
         verify(messenger, org.mockito.Mockito.after(300).never()).sendSensitive(anyLong(),
-                org.mockito.ArgumentMatchers.startsWith("API key saved"), isNull());
+                org.mockito.ArgumentMatchers.startsWith("✅ Key saved."), isNull());
         verify(adapter, org.mockito.Mockito.atLeast(2)).listTextModels(any());
         assertThat(vault.credentials(OTHER)).isEmpty();
     }
@@ -3998,6 +4320,7 @@ class BotAiFlowTest {
         flow.shutdown();
         flow = new BotAiFlow(disabled, mock(AiProviders.class), messenger,
                 new BotI18n(new BotI18nConfig().botMessageSource()), mock(BotUserUpserter.class));
+        flow.retryReceipts();
         callback(OWNER, "ai:add");
         verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.startsWith("AI analysis is not enabled"),
                 isNull());
@@ -4324,12 +4647,13 @@ class BotAiFlowTest {
         flow.shutdown();
         flow = new BotAiFlow(vault, registry, messenger, new BotI18n(new BotI18nConfig().botMessageSource()), users);
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
-        when(adapter.generateRecap(any(), any(), anyString(), anyString())).thenReturn("Ответ");
+        String brief = "Я".repeat(629) + ".";
+        when(adapter.generateRecap(any(), any(), anyString(), anyString())).thenReturn(brief + " Лишняя фраза.");
         callback(OWNER, "ai:export:" + register(EXPORT));
         callback(OWNER, lastButton("ai:summary:"));
         verify(adapter, timeout(2000)).generateRecap(any(), eq(MODEL),
                 eq(AiAnalysis.briefInstruction("Russian")), eq(EXPORT));
-        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq("Ответ"), any(InlineKeyboardMarkup.class));
+        verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq(brief), any(InlineKeyboardMarkup.class));
     }
 
     private AiProviders.Model fixtureModel(AiVault.Profile profile) {
@@ -4354,7 +4678,7 @@ class BotAiFlowTest {
 
     private void verifySaved(long owner) {
         verify(messenger, timeout(2000)).sendSensitive(eq(owner),
-                org.mockito.ArgumentMatchers.startsWith("API key saved"), isNull());
+                org.mockito.ArgumentMatchers.startsWith("✅ Key saved."), isNull());
     }
 
     private void openFailedRecapChoice() {
@@ -4488,7 +4812,7 @@ class BotAiFlowTest {
             assertThat(cancelFlow(flow, OWNER)).isTrue();
             release.countDown();
             verify(messenger, org.mockito.Mockito.after(300).never()).sendSensitive(eq(OWNER),
-                    org.mockito.ArgumentMatchers.startsWith("API key saved"), isNull());
+                    org.mockito.ArgumentMatchers.startsWith("✅ Key saved."), isNull());
             assertThat(vault.activeProfile(OWNER)).contains(original);
         } finally {
             release.countDown();
@@ -4625,7 +4949,7 @@ class BotAiFlowTest {
         String probe = keyboard.getValue().getKeyboard().getFirst().getFirst().getCallbackData();
         callback(OWNER, probe, 712);
         verify(messenger, timeout(2000)).tryEditMessageWithOutcome(eq(OWNER), eq(712),
-                org.mockito.ArgumentMatchers.startsWith("API key saved"), any(InlineKeyboardMarkup.class));
+                org.mockito.ArgumentMatchers.startsWith("✅ Key saved."), any(InlineKeyboardMarkup.class));
         assertThat(vault.activeProfile(OWNER).orElseThrow().modelId()).isEqualTo(MODEL.id());
         verify(messenger, never()).sendSensitive(eq(OWNER), anyString(), any());
     }
@@ -4642,6 +4966,16 @@ class BotAiFlowTest {
                 org.mockito.ArgumentMatchers.contains("Manage API keys"), any(InlineKeyboardMarkup.class));
         verify(messenger, never()).askSensitiveReply(eq(OWNER), anyString());
         verify(messenger, never()).sendSensitive(eq(OWNER), anyString(), any());
+    }
+
+    @Test
+    void backFromKeyPromptReturnsToKeysWithoutReportingAnalysisCancellation() {
+        callback(OWNER, "ai:add", 712);
+        callback(OWNER, lastEditedButton(712, "ai:issuer:"), 712);
+        callback(OWNER, lastEditedButton(712, "ai:cancelkey:"), 712);
+        verify(messenger).tryEditMessageWithOutcome(eq(OWNER), eq(712),
+                eq("🔑 Manage API keys"), any(InlineKeyboardMarkup.class));
+        verify(adapter, never()).listTextCatalog(any());
     }
 
     @Test
@@ -4777,7 +5111,7 @@ class BotAiFlowTest {
             when(adapter.generateRecap(any(), eq(MODEL), anyString(), eq(EXPORT))).thenReturn("Verified recap");
             callback(OWNER, "ai:export:" + register(EXPORT));
             callback(OWNER, lastButton("ai:summary:"));
-            verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("Position: 2"),
+            verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("In the queue · No. 2"),
                     any(InlineKeyboardMarkup.class));
             release.countDown();
             verify(messenger, timeout(2000)).sendSensitive(eq(OWNER), eq("Verified recap"), any(InlineKeyboardMarkup.class));
@@ -4806,11 +5140,11 @@ class BotAiFlowTest {
             // The async provider can enter before the initial Telegram card is sent.
             var calls = org.mockito.Mockito.mockingDetails(messenger).getInvocations();
             boolean providerWasInitial = calls.stream().anyMatch(inv -> inv.getMethod().getName().equals("sendAiStatusGetId")
-                    && inv.getArgument(1, String.class).contains("Waiting for the model"));
+                    && inv.getArgument(1, String.class).contains("Analyzing messages"));
             if (!providerWasInitial) {
                 verify(messenger, timeout(2000)).tryEditMessage(eq(OWNER), eq(123),
                         org.mockito.ArgumentMatchers.argThat(value -> value != null
-                                && value.contains("Waiting for the model") && !value.contains("%")), any());
+                                && value.contains("Analyzing messages") && !value.contains("%")), any());
             }
             release.countDown();
             verify(messenger, timeout(2000)).tryEditSensitiveText(eq(OWNER), eq(123),
@@ -4916,12 +5250,12 @@ class BotAiFlowTest {
 
             finishSending.countDown();
             verify(messenger, timeout(2000)).tryEditMessage(eq(OWNER), eq(135),
-                    org.mockito.ArgumentMatchers.contains("Telegram did not confirm delivery"),
+                    org.mockito.ArgumentMatchers.contains("Telegram didn’t confirm delivery"),
                     org.mockito.ArgumentMatchers.argThat(keyboard -> keyboard.getKeyboard().stream()
                             .flatMap(List::stream).map(button -> button.getCallbackData().split(":")[1])
                             .toList().equals(List.of("redeliver", "export"))));
             verify(messenger, never()).tryEditMessage(eq(OWNER), eq(135),
-                    org.mockito.ArgumentMatchers.contains("Recap sent"), any());
+                    org.mockito.ArgumentMatchers.contains("Answer sent"), any());
             verify(messenger).sendAiStatusGetId(eq(OWNER), anyString(), any());
         } finally {
             startRecap.countDown();
@@ -5096,7 +5430,7 @@ class BotAiFlowTest {
         jdbc.update("INSERT INTO recap_free VALUES(?,2000000000,10,0)", OWNER);
         callback(OWNER, "ai:export:" + register(EXPORT), 10);
         verify(messenger).tryEditMessageWithOutcome(eq(OWNER), eq(10),
-                eq("You’re out of free tokens. Your balance resets 18.05.2033 06:33 MSK."), any());
+                eq("❗ You’re out of free tokens.\n🕐 Resets at 18.05.2033 06:33 Moscow time."), any());
         assertThat(lastEditedButton(10, "ai:plans")).isEqualTo("ai:plans");
         callback(OWNER, lastEditedButton(10, "ai:pickrecap:"), 10);
         String back = latestBack(10);
@@ -5104,6 +5438,30 @@ class BotAiFlowTest {
         jdbc.update("UPDATE recap_free SET remaining=1 WHERE owner=?", OWNER);
         callback(OWNER, back, 10);
         assertThat(lastEditedButton(10, "ai:summary:")).isNotBlank();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void exhaustedPaidSubscriptionOffersUpgradeOnlyWhenAvailable(boolean upgrade) {
+        serviceAccess();
+        jdbc.update("INSERT INTO recap_free VALUES(?,unixepoch()+500,10,0)", OWNER);
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        var stars = mock(BotStars.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "stars", stars);
+        when(stars.hasUpgrade(OWNER)).thenReturn(upgrade);
+        when(passes.active(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass(
+                "paid", 2000000000, 0, 1024, List.of(new RecapPasses.Bucket(2000000000, 0)))));
+        callback(OWNER, "ai:export:" + register(EXPORT), 10);
+        verify(messenger).tryEditMessageWithOutcome(eq(OWNER), eq(10),
+                eq(new BotI18n(new BotI18nConfig().botMessageSource())
+                        .msg(java.util.Locale.ENGLISH, "bot.ai.paid_exhausted")), any());
+        var calls = org.mockito.Mockito.mockingDetails(messenger).getInvocations();
+        var keyboard = calls.stream().filter(call -> call.getMethod().getName().equals("tryEditMessageWithOutcome"))
+                .map(call -> (InlineKeyboardMarkup) call.getArgument(3)).reduce((a, b) -> b).orElseThrow();
+        var actions = keyboard.getKeyboard().stream().flatMap(List::stream)
+                .map(InlineKeyboardButton::getCallbackData).toList();
+        if (upgrade) assertThat(actions).contains("ai:upgrades");
+        else assertThat(actions).doesNotContain("ai:upgrades", "ai:plans");
     }
 
     @Test
@@ -5131,7 +5489,7 @@ class BotAiFlowTest {
                 text -> text.startsWith("Balance: 0 tokens\nNext balance reset: ") && text.endsWith("MSK")), any());
         assertThat(currentActions()).doesNotContain("ai:plans");
         callback(OWNER, "ai:export:" + register(EXPORT));
-        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("coming soon"), any());
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("Subscription sales are temporarily unavailable"), any());
         assertThat(currentActions()).doesNotContain("ai:plans");
         assertThat(jdbc.queryForObject("SELECT count(*) FROM recap_jobs", Integer.class)).isZero();
     }
@@ -5318,6 +5676,69 @@ class BotAiFlowTest {
         verify(stars).subscription(OWNER, "ai:plans");
     }
 
+    @Test
+    void recapNavigationRequiresATextCardWithAnExportButton() {
+        serviceAccess();
+        var stars = mock(BotStars.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "stars", stars);
+        String export = "ai:export:" + register(EXPORT);
+        var row = new InlineKeyboardRow(InlineKeyboardButton.builder().text("Export").callbackData(export).build());
+        var markup = InlineKeyboardMarkup.builder().keyboardRow(row).build();
+        var card = message(OWNER, "Recap");
+        when(card.getReplyMarkup()).thenReturn(markup);
+        callback(card, "ai:plans");
+        verify(stars).startFromRecap(eq(OWNER), eq(10), any());
+        verify(stars).subscription(OWNER, "ai:plans", 10);
+
+        var noExport = message(OWNER, "Recap");
+        when(noExport.getReplyMarkup()).thenReturn(InlineKeyboardMarkup.builder().keyboardRow(
+                new InlineKeyboardRow(InlineKeyboardButton.builder().text("Other").callbackData("ai:keys").build())).build());
+        callback(noExport, "ai:upgrades");
+        var missingKeyboard = message(OWNER, "Recap");
+        callback(missingKeyboard, "ai:plans");
+        var missingId = message(OWNER, "Recap");
+        when(missingId.getMessageId()).thenReturn(null);
+        when(missingId.getReplyMarkup()).thenReturn(markup);
+        callback(missingId, "ai:plans");
+        callback(card, "ai:plans:answer");
+        verify(stars, org.mockito.Mockito.times(1)).startFromRecap(eq(OWNER), anyInt(), any());
+        verify(stars).subscription(OWNER, "ai:upgrades", 10);
+        verify(stars, org.mockito.Mockito.times(2)).subscription(OWNER, "ai:plans");
+    }
+
+    @Test
+    void obsoleteActionsCannotCancelCurrentExportChoice() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        callback(OWNER, "ai:export:" + register(EXPORT), 712);
+        String current = lastEditedButton(712, "ai:summary:");
+        callback(OWNER, "ai:stopload:old", 712);
+        callback(OWNER, "ai:cancelkey:old", 712);
+        callback(OWNER, "ai:summary:old", 713);
+        callback(OWNER, "ai:summary:old", 712);
+        verify(messenger, org.mockito.Mockito.times(4)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.contains("expired"), isNull());
+        assertThat(lastEditedButton(712, "ai:summary:")).isEqualTo(current);
+        verify(adapter, never()).generateRecap(any(), any(), anyString(), anyString());
+    }
+
+    @Test
+    void staleKeyCancellationCannotDiscardCurrentSetup() {
+        callback(OWNER, "ai:add", 712);
+        String original = lastEditedButton(712, "ai:cancelkey:");
+        callback(OWNER, "ai:add", 712);
+        String current = lastEditedButton(712, "ai:cancelkey:");
+        assertThat(current).isNotEqualTo(original);
+        callback(OWNER, original, 712);
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("expired"), isNull());
+        callback(OWNER, current, 712);
+        verify(messenger).tryEditMessageWithOutcome(eq(OWNER), eq(712),
+                org.mockito.ArgumentMatchers.contains("Manage API keys"), any());
+        callback(OWNER, current, 712);
+        verify(messenger, org.mockito.Mockito.times(2)).sendSensitive(eq(OWNER),
+                org.mockito.ArgumentMatchers.contains("expired"), isNull());
+        verify(adapter, never()).listTextCatalog(any());
+    }
+
     private String latestBack(int card) {
         return org.mockito.Mockito.mockingDetails(messenger).getInvocations().stream()
                 .filter(call -> List.of("editMessage", "tryEditMessageWithOutcome").contains(call.getMethod().getName()))
@@ -5345,14 +5766,15 @@ class BotAiFlowTest {
         var stars = mock(BotStars.class);
         org.springframework.test.util.ReflectionTestUtils.setField(flow, "stars", stars);
 
-        for (String action : List.of("ai:plans", "ai:plan:start", "ai:sub:manage")) {
+        for (String action : List.of("ai:plans", "ai:upgrades", "ai:plan:start", "ai:sub:manage")) {
             callback(OWNER, action);
             verify(stars).subscription(OWNER, action);
         }
     }
 
-    @Test
-    void shorterExportRechecksEntitlementAndOffersAvailablePurchaseOrSupport() throws Exception {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = AiProviders.Error.class, names = {"CONTEXT", "OUTPUT_LIMIT"})
+    void shorterExportRechecksEntitlementAndOffersAvailablePurchaseOrSupport(AiProviders.Error error) throws Exception {
         var sources = mock(com.tcleaner.ai.AiShorterExportService.class);
         var producer = mock(ExportJobProducer.class);
         org.springframework.test.util.ReflectionTestUtils.setField(flow, "exportSources", sources);
@@ -5363,7 +5785,7 @@ class BotAiFlowTest {
                 "2020-01-01", "2020-01-31", null, null, true, null);
         when(sources.lookup(OWNER, id)).thenReturn(Optional.of(source));
         when(adapter.generateRecap(any(), eq(MODEL), eq("Fixture question"), eq(EXPORT)))
-                .thenThrow(new AiProviders.Failure(AiProviders.Error.CONTEXT));
+                .thenThrow(new AiProviders.Failure(error));
         callback(OWNER, "ai:export:" + id);
         callback(OWNER, legacyCustomAction());
         assertThat(flow.message(message(OWNER, "Fixture question"))).isTrue();
@@ -5385,12 +5807,18 @@ class BotAiFlowTest {
         callback(OWNER, action);
         assertThat(lastButton("billing:")).isEqualTo("billing:support");
         verify(producer, never()).enqueueShorter(anyLong(), anyLong(), any());
+        var messages = new BotI18n(new BotI18nConfig().botMessageSource());
+        String date = ExportAccess.firstFreeDate().format(BotInputParser.dateFormat());
+        verify(messenger).sendSensitive(eq(OWNER),
+                eq(messages.msg(java.util.Locale.ENGLISH, "bot.export.limit", date)), any());
 
         when(passes.recurringSalesOpen()).thenReturn(true);
         when(producer.requiresPremium(eq(OWNER), anyString())).thenReturn(false);
         when(producer.enqueueShorter(eq(OWNER), eq(OWNER), any())).thenThrow(new ExportAccess.PremiumRequired());
         callback(OWNER, action);
         assertThat(lastButton("ai:plans")).isEqualTo("ai:plans");
+        verify(messenger).sendSensitive(eq(OWNER),
+                eq(messages.msg(java.util.Locale.ENGLISH, "bot.export.subscription_limit", date)), any());
     }
 
     private RecapQuota queuedServiceRequest() {
@@ -5440,7 +5868,7 @@ class BotAiFlowTest {
         callback(OWNER, "ai:export:" + register(EXPORT), 635);
         callback(OWNER, lastEditedButton(635, "ai:summary:"), 635);
         assertThat(quota.pending().getFirst().screen()).isEqualTo(635);
-        verify(messenger, never()).sendAiStatusGetId(eq(OWNER), eq("Your request is queued."), any());
+        verify(messenger, never()).sendAiStatusGetId(eq(OWNER), eq("🕐 In the queue…"), any());
         callback(OWNER, lastEditedButton(635, "ai:dequeue:"), 635);
         verify(messenger).tryEditMessageWithOutcome(eq(OWNER), eq(635), anyString(),
                 org.mockito.ArgumentMatchers.argThat(keys -> keys.getKeyboard().isEmpty()));
@@ -5486,7 +5914,7 @@ class BotAiFlowTest {
     void queuedCancellationRemovesTheReplacementWaitingCard() {
         var quota = serviceAccess();
         org.mockito.Mockito.doReturn(632).when(messenger)
-                .sendAiStatusGetId(eq(OWNER), eq("Your request is queued."), any());
+                .sendAiStatusGetId(eq(OWNER), eq("🕐 In the queue…"), any());
         when(messenger.deleteSensitiveMessage(OWNER, 632)).thenReturn(false);
         callback(OWNER, "ai:export:" + register(EXPORT));
         callback(OWNER, lastButton("ai:summary:"));
@@ -5499,7 +5927,7 @@ class BotAiFlowTest {
     @Test
     void queueDoesNotLeaveAReplacementCardIfCancelledWhileTelegramSendsIt() {
         var quota = serviceAccess();
-        when(messenger.sendAiStatusGetId(eq(OWNER), eq("Your request is queued."), any())).thenAnswer(call -> {
+        when(messenger.sendAiStatusGetId(eq(OWNER), eq("🕐 In the queue…"), any())).thenAnswer(call -> {
             quota.cancelPending(OWNER);
             return 633;
         });
@@ -5533,10 +5961,45 @@ class BotAiFlowTest {
     }
 
     @Test
-    void queueRechecksSubscriptionAndHandlesConcurrentCancellation() {
+    void busyServiceSkipsQueueReadUntilCapacityReturns() throws Exception {
         var quota = org.mockito.Mockito.spy(queuedServiceRequest());
         org.springframework.test.util.ReflectionTestUtils.setField(flow, "quota", quota);
+        var pool = (java.util.concurrent.ThreadPoolExecutor)
+                org.springframework.test.util.ReflectionTestUtils.getField(flow, "managedRequests");
+        var occupied = new CountDownLatch(2);
+        var resume = new java.util.concurrent.CompletableFuture<Void>();
+        try {
+            for (int i = 0; i < 2; i++) {
+                pool.execute(() -> {
+                    occupied.countDown();
+                    resume.join();
+                });
+            }
+            assertThat(occupied.await(5, TimeUnit.SECONDS)).isTrue();
+            flow.pumpRecaps();
+            verify(quota, never()).pending();
+        } finally {
+            resume.complete(null);
+        }
+        org.awaitility.Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> pool.getActiveCount() == 0);
+        flow.pumpRecaps();
+        verify(quota).pending();
+        awaitWorkers("managedRequests");
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(9);
+    }
+
+    @Test
+    void queueRechecksSubscriptionAndHandlesConcurrentCancellation() {
+        var quota = org.mockito.Mockito.spy(serviceAccess());
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "quota", quota);
         var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        jdbc.update("UPDATE recap_plans SET enabled=0 WHERE id='free'");
+        jdbc.update("INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id) VALUES ('original',42,99,20,1048575,unixepoch(),20,'original-charge',unixepoch()+500,NULL)");
+        when(passes.active(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("original", 2000000000, 3, 1024)));
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:summary:"));
+        callback(OWNER, lastButton("ai:charge:"));
+        assertThat(quota.pending()).singleElement().extracting(RecapQuota.Entry::order).isEqualTo("original");
         when(passes.active(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("replacement", 2000000000, 3, 1024)));
         String id = quota.pending().getFirst().id();
         org.mockito.Mockito.doAnswer(call -> {
@@ -5546,7 +6009,7 @@ class BotAiFlowTest {
         flow.pumpRecaps();
         verify(quota).cancel(OWNER, id);
         assertThat(quota.queued(OWNER)).isFalse();
-        assertThat(quota.free(OWNER).remaining()).isEqualTo(10);
+        assertThat(quota.free(OWNER).remaining()).isZero();
     }
 
     @Test
@@ -5603,13 +6066,14 @@ class BotAiFlowTest {
         }
     }
 
-    @Test
-    void automaticRecapBindsOnceAndDoesNotWaitForPersonalRequests() throws Exception {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"active", "disabled", "changed", "paused", "newer", "counting"})
+    void automaticRecapBindsOnceAndDoesNotWaitForPersonalRequests(String state) throws Exception {
         var quota = serviceAccess();
-        jdbc.execute("CREATE TABLE chat_subscriptions(id INTEGER PRIMARY KEY,bot_user_id INTEGER,status TEXT)");
-        jdbc.update("INSERT INTO chat_subscriptions VALUES (7,42,'ACTIVE')");
+        jdbc.execute("CREATE TABLE chat_subscriptions(id INTEGER PRIMARY KEY,bot_user_id INTEGER,status TEXT,last_run_at TEXT)");
         var service = mock(com.tcleaner.dashboard.service.subscription.SubscriptionService.class);
         var run = java.time.Instant.parse("2026-03-01T04:30:00Z");
+        jdbc.update("INSERT INTO chat_subscriptions VALUES (7,42,'ACTIVE',datetime(?,'unixepoch'))", run.getEpochSecond());
         var row = com.tcleaner.dashboard.domain.ChatSubscription.builder().id(7L).botUserId(OWNER)
                 .status(com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE).lastRunAt(run).build();
         when(service.findOwned(OWNER, 7L)).thenReturn(Optional.of(row));
@@ -5640,13 +6104,57 @@ class BotAiFlowTest {
             assertThat(quota.pending()).hasSize(1);
             assertThat(vault.recovery(OWNER, quota.pending().getFirst().id()).orElseThrow().instruction())
                     .isEqualTo("Only decisions");
+            var luna = (com.tcleaner.ai.OpenAiRecapService)
+                    org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
+            var generatedAfterRevocation = new java.util.concurrent.atomic.AtomicBoolean();
+            switch (state) {
+                case "counting" -> org.mockito.Mockito.doAnswer(call -> {
+                    schedules.disable(OWNER, 7, schedules.settings(OWNER, 7).orElseThrow().revision());
+                    call.getArgument(2, java.util.function.IntConsumer.class).accept(40000);
+                    generatedAfterRevocation.set(true);
+                    return new com.tcleaner.ai.OpenAiRecapService.Result("Unexpected answer", 40000, 30000, 123);
+                }).when(luna).generateService(anyString(), anyString(), any());
+                case "disabled" -> schedules.disable(OWNER, 7, schedules.settings(OWNER, 7).orElseThrow().revision());
+                case "changed" -> schedules.save(OWNER, 7, schedules.settings(OWNER, 7).orElseThrow().revision(),
+                        null, "New instructions");
+                case "paused" -> jdbc.update("UPDATE chat_subscriptions SET status='PAUSED'");
+                case "newer" -> jdbc.update("UPDATE chat_subscriptions SET last_run_at=datetime(last_run_at,'+1 day')");
+            }
             flow.pumpRecaps();
             awaitWorkers("managedRequests");
-            assertThat(quota.free(OWNER).remaining()).isEqualTo(9);
+            assertThat(generatedAfterRevocation).isFalse();
+            verify(luna, org.mockito.Mockito.times("active".equals(state) || "counting".equals(state) ? 1 : 0))
+                    .generateService(anyString(), anyString(), any());
+            assertThat(quota.free(OWNER).remaining()).isEqualTo("active".equals(state) ? 9 : 10);
             assertThat(quota.pending()).isEmpty();
         } finally {
             release.countDown();
         }
+    }
+
+    @Test
+    void scheduledResultIsKeptForWorkerWithoutChatMessages() throws Exception {
+        serviceAccess();
+        vault.saveConnection(OWNER, "openai", null, bytes(FAKE), MODEL);
+        var chosen = vault.connections(OWNER).getFirst();
+        var schedules = mock(ScheduledRecaps.class);
+        var results = mock(ScheduledResultStore.class);
+        var settings = new ScheduledRecaps.Settings("rev", chosen.id(), false, java.time.Instant.EPOCH);
+        when(schedules.current(OWNER, new ScheduledRecaps.Dispatch("rev", 0))).thenReturn(true);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "schedules", schedules);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "scheduledResults", results);
+        when(schedules.instruction(eq(OWNER), eq(7L), eq(settings), anyString())).thenAnswer(call -> call.getArgument(3));
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenReturn("Scheduled answer");
+        String id = vault.register(OWNER, bytes(EXPORT));
+        when(results.contains(OWNER, id)).thenReturn(true);
+        when(results.readyByExport(eq(OWNER), eq(id), anyString())).thenReturn(true);
+        flow.start(OWNER, 7L, "scheduled", id, bytes(EXPORT).length, settings);
+        awaitAnalysisWorkers();
+        String delivery = vault.pendingDelivery(OWNER, id).orElseThrow();
+        verify(results).readyByExport(OWNER, id, delivery);
+        assertThat(vault.unsentAnswer(OWNER, delivery)).contains("Scheduled answer");
+        verify(messenger, never()).sendSensitive(anyLong(), anyString(), any());
+        verify(messenger, never()).sendAiStatusGetId(anyLong(), anyString(), any());
     }
 
     @Test
@@ -5656,7 +6164,8 @@ class BotAiFlowTest {
         vault.saveConnection(OWNER, "openai", null, bytes(REPLACEMENT), MODEL);
         var chosen = vault.connections(OWNER).getLast();
         var schedules = mock(ScheduledRecaps.class);
-        var settings = new ScheduledRecaps.Settings("rev", chosen.id(), false);
+        var settings = new ScheduledRecaps.Settings("rev", chosen.id(), false, java.time.Instant.EPOCH);
+        when(schedules.current(OWNER, new ScheduledRecaps.Dispatch("rev", 0))).thenReturn(true);
         org.springframework.test.util.ReflectionTestUtils.setField(flow, "schedules", schedules);
         when(schedules.claim(eq(OWNER), eq(7L), anyString())).thenReturn(Optional.of(settings));
         when(schedules.instruction(eq(OWNER), eq(7L), eq(settings), anyString())).thenAnswer(call -> call.getArgument(3));
@@ -5705,7 +6214,7 @@ class BotAiFlowTest {
     void scheduledServiceCallsRespectFreePauseBusyOwnerAndRevokedDefault() throws Exception {
         var quota = serviceAccess();
         var schedules = mock(ScheduledRecaps.class);
-        var settings = new ScheduledRecaps.Settings("version", null, false);
+        var settings = new ScheduledRecaps.Settings("version", null, false, java.time.Instant.EPOCH);
         org.springframework.test.util.ReflectionTestUtils.setField(flow, "schedules", schedules);
         when(schedules.claim(eq(OWNER), eq(7L), anyString())).thenReturn(Optional.of(settings));
         when(schedules.instruction(eq(OWNER), eq(7L), eq(settings), anyString())).thenAnswer(call -> call.getArgument(3));
@@ -5744,7 +6253,7 @@ class BotAiFlowTest {
         var luna = (com.tcleaner.ai.OpenAiRecapService)
                 org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
         var schedules = mock(ScheduledRecaps.class);
-        var settings = new ScheduledRecaps.Settings("version", null, false);
+        var settings = new ScheduledRecaps.Settings("version", null, false, java.time.Instant.EPOCH);
         org.springframework.test.util.ReflectionTestUtils.setField(flow, "schedules", schedules);
         when(schedules.claim(eq(OWNER), eq(7L), anyString())).thenReturn(Optional.of(settings));
         when(schedules.instruction(eq(OWNER), eq(7L), eq(settings), anyString())).thenAnswer(call -> call.getArgument(3));
@@ -5760,6 +6269,11 @@ class BotAiFlowTest {
         assertThat(quota.pending()).isEmpty();
         when(luna.enabled()).thenReturn(true);
         when(passes.active(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("legacy-auto", 0, 20, 1)));
+        flow.scheduleRecap(OWNER, 7, "free-first", vault.offer(OWNER, 85, bytes(EXPORT).length), 85, "document");
+        awaitWorkers("scheduledDownloads");
+        assertThat(quota.pending()).singleElement().extracting(RecapQuota.Entry::order).isEqualTo(RecapPasses.FREE);
+        assertThat(quota.cancelPending(OWNER)).contains(0);
+        jdbc.update("INSERT INTO recap_free VALUES(?,unixepoch()+500,10,0)", OWNER);
         flow.scheduleRecap(OWNER, 7, "too-large", vault.offer(OWNER, 82, bytes(EXPORT).length), 82, "document");
         awaitWorkers("scheduledDownloads");
         assertThat(quota.pending()).isEmpty();
@@ -5771,10 +6285,257 @@ class BotAiFlowTest {
         assertThat(quota.cancelPending(OWNER)).contains(0);
 
         when(passes.active(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("paid-auto", 0, 20, 1048575)));
+        // A disabled free plan must not hide an active paid subscription, even with unused free balance.
+        jdbc.update("UPDATE recap_free SET remaining=10 WHERE owner=?", OWNER);
+        jdbc.update("UPDATE recap_plans SET enabled=0 WHERE id='free'");
         flow.scheduleRecap(OWNER, 7, "paid", vault.offer(OWNER, 84, bytes(EXPORT).length), 84, "document");
         awaitWorkers("scheduledDownloads");
         assertThat(quota.pending()).singleElement().extracting(RecapQuota.Entry::ceiling).isEqualTo(12);
         verify(messenger, never()).sendAiStatusGetId(eq(OWNER), anyString(), any());
-        verify(messenger, never()).sendSensitive(eq(OWNER), eq("Your request is queued."), any());
+        verify(messenger, never()).sendSensitive(eq(OWNER), eq("🕐 In the queue…"), any());
+    }
+
+    @Test
+    void unlimitedProfileHasNoCountOrDateWithOrWithoutRecurringProvider() throws Exception {
+        serviceAccess();
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        var unlimited = Optional.of(new RecapPasses.Pass(RecapPasses.GOD, 0, Integer.MAX_VALUE, RecapQuota.MAX_BYTES));
+        when(passes.god(OWNER)).thenReturn(true);
+        when(passes.active(OWNER)).thenReturn(unlimited);
+        when(passes.access(OWNER)).thenReturn(unlimited);
+        callback(OWNER, "ai:pass");
+        when(passes.recurringEnabled()).thenReturn(false);
+        callback(OWNER, "ai:pass");
+        verify(messenger, org.mockito.Mockito.times(2)).sendSensitive(eq(OWNER), eq("∞"), any());
+        when(passes.generateGod(eq(OWNER), anyString(), anyString(), any())).thenReturn("Synthetic answer");
+        callback(OWNER, "ai:export:" + register(EXPORT));
+        callback(OWNER, lastButton("ai:summary:"));
+        awaitAnalysisWorkers();
+        verify(passes).generateGod(eq(OWNER), anyString(), anyString(), any());
+        verify(passes, never()).generateFree(eq(OWNER), anyString(), anyString(), any());
+    }
+
+    @Test
+    void revokedUnlimitedQueuedJobCannotSpendAReplacementPaidPass() {
+        var quota = serviceAccess();
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        var paid = new RecapPasses.Pass("new", 2000000000, 9, RecapQuota.MAX_BYTES,
+                List.of(new RecapPasses.Bucket(2000000000, 9)));
+        when(passes.active(OWNER)).thenReturn(Optional.of(paid));
+        var god = new RecapPasses.Pass(RecapPasses.GOD, 0, Integer.MAX_VALUE, RecapQuota.MAX_BYTES);
+        quota.enqueue(OWNER, god, register(EXPORT), "Question", MODEL, true, false, 12, 0);
+        flow.pumpRecaps();
+        assertThat(quota.queued(OWNER)).isFalse();
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(10);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM recap_usage", Integer.class)).isZero();
+    }
+
+    @Test
+    void queuedGiftUsesNewPaidBucketAfterExpiryButLegacyOrderCannotSwitch() throws Exception {
+        var quota = serviceAccess();
+        jdbc.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
+                VALUES ('new',42,100,100,1048575,unixepoch(),9,'receipt',unixepoch()+5000,'start'),
+                       ('old',42,100,100,1048575,unixepoch(),1,'old',unixepoch()-1,NULL)
+                """);
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        var paid = new RecapPasses.Pass("new", 2000000000, 9, RecapQuota.MAX_BYTES,
+                List.of(new RecapPasses.Bucket(2000000000, 9)));
+        when(passes.active(OWNER)).thenReturn(Optional.of(paid));
+        var legacy = new RecapPasses.Pass("old", 123, 1, RecapQuota.MAX_BYTES);
+        quota.enqueue(OWNER, legacy, register(EXPORT), "Question", MODEL, true, false, 1, 0);
+        flow.pumpRecaps();
+        assertThat(quota.queued(OWNER)).isFalse();
+        var gift = new RecapPasses.Pass("grant:old", 123, 5, RecapQuota.MAX_BYTES);
+        assertThat(quota.legacy(gift)).isFalse();
+        quota.enqueue(OWNER, gift, register(EXPORT), "Question", MODEL, true, false, 5, 0);
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        assertThat(quota.queued(OWNER)).isFalse();
+        assertThat(jdbc.queryForObject("SELECT remaining FROM recap_orders WHERE id='new'", Integer.class)).isEqualTo(8);
+        assertThat(jdbc.queryForObject("SELECT remaining FROM recap_orders WHERE id='old'", Integer.class)).isOne();
+    }
+
+    private ScheduledResultStore startSilent(String export) {
+        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/scheduled-result.sql"),
+                new ClassPathResource("db/changelog/scheduled-result-retry.sql"),
+                new ClassPathResource("db/changelog/scheduled-result-offered.sql")).execute(jdbc.getDataSource());
+        var results = new ScheduledResultStore(jdbc);
+        results.create(OWNER, "silent", 7, "r", 0, export);
+        var schedules = mock(ScheduledRecaps.class);
+        var settings = new ScheduledRecaps.Settings("r", null, false, java.time.Instant.EPOCH);
+        when(schedules.current(eq(OWNER), any())).thenReturn(true);
+        when(schedules.instruction(eq(OWNER), eq(7L), eq(settings), anyString())).thenReturn("Summary");
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "schedules", schedules);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "scheduledResults", results);
+        flow.start(OWNER, 7, "silent", export, bytes(EXPORT).length, settings);
+        return results;
+    }
+
+    @Test
+    void scheduledServiceDeliveryHoldsUntilAckAndBlocksManualSend() throws Exception {
+        var quota = serviceAccess();
+        String export = register(EXPORT);
+        var results = startSilent(export);
+        assertThat(flow.active(OWNER, export)).isTrue();
+        assertThat(flow.active(OWNER, "other")).isFalse();
+        assertThatThrownBy(() -> flow.start(OWNER, 7, "silent", export, 1, null))
+                .isInstanceOf(AiVault.Unavailable.class);
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        var result = results.find(OWNER, "silent").orElseThrow();
+        assertThat(result.status()).isEqualTo("ready");
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(9);
+        assertThat(vault.unsentAnswer(OWNER, result.deliveryId())).contains("Synthetic answer");
+        verify(messenger, never()).sendSensitive(anyLong(), anyString(), any());
+        callback(OWNER, "ai:export:" + export);
+        assertThat(vault.pendingDelivery(OWNER, export)).contains(result.deliveryId());
+        assertThat(results.offered(OWNER, "silent", result.deliveryId())).isTrue();
+        assertThat(quota.discardScheduledDelivery(OWNER, export, result.deliveryId())).isFalse();
+        assertThat(quota.delivered(OWNER, export, result.deliveryId())).isTrue();
+        assertThat(results.delivered(OWNER, "silent", result.deliveryId())).isTrue();
+        assertThat(flow.active(OWNER, export)).isFalse();
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(9);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = AiProviders.Error.class, names = {"OVERLOAD", "TIMEOUT", "CONTEXT"})
+    void scheduledProviderFailureRestoresBalanceAndOnlyTransientErrorsOfferRetry(AiProviders.Error error) throws Exception {
+        var quota = serviceAccess();
+        String export = register(EXPORT);
+        var results = startSilent(export);
+        var luna = (com.tcleaner.ai.OpenAiRecapService)
+                org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
+        org.mockito.Mockito.doAnswer(call -> {
+            call.getArgument(2, java.util.function.IntConsumer.class).accept(40000);
+            assertThat(flow.active(OWNER, export)).isTrue();
+            assertThat(flow.active(OWNER, "other")).isFalse();
+            throw new AiProviders.Failure(error);
+        }).when(luna).generateService(anyString(), anyString(), any());
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        var result = results.find(OWNER, "silent").orElseThrow();
+        assertThat(result.status()).isEqualTo("failed");
+        if (error == AiProviders.Error.CONTEXT) {
+            assertThat(result.errorCode()).isEqualTo("too_large");
+            assertThat(result.retryId()).isNull();
+        } else {
+            assertThat(vault.recovery(OWNER, result.retryId()).orElseThrow().exportId()).isEqualTo(export);
+        }
+        assertThat(results.retryByExport(OWNER, export, "late")).isFalse();
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(10);
+        assertThat(flow.active(OWNER, export)).isFalse();
+        verify(messenger, never()).sendSensitive(anyLong(), anyString(), any());
+        verify(messenger, never()).sendAiStatusGetId(anyLong(), anyString(), any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void scheduledRecoveryOfInterruptedOrExpiredQueueIsSilent(boolean interrupted) {
+        var quota = serviceAccess();
+        String export = register(EXPORT);
+        var results = startSilent(export);
+        var entry = quota.pending().getFirst();
+        if (interrupted) quota.reserve(entry, 500);
+        else vault.forgetRecap(OWNER, entry.id());
+        flow.pumpRecaps();
+        assertThat(results.find(OWNER, "silent").orElseThrow().errorCode())
+                .isEqualTo(interrupted ? "analysis_timeout" : "expired");
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(10);
+        assertThat(flow.active(OWNER, export)).isFalse();
+        verify(messenger, never()).sendSensitive(anyLong(), anyString(), any());
+    }
+
+    @Test
+    void subscriberCanUseBothIncludedFollowupsAfterLastFreeSummary() throws Exception {
+        var quota = serviceAccess();
+        jdbc.update("INSERT INTO recap_free VALUES(?,unixepoch()+500,10,1)", OWNER);
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        when(passes.active(OWNER)).thenReturn(Optional.of(
+                new RecapPasses.Pass("sub", 2000000000, 100, RecapQuota.MAX_BYTES,
+                        List.of(new RecapPasses.Bucket(2000000000, 100)))));
+        String export = register(EXPORT);
+        callback(OWNER, "ai:export:" + export);
+        callback(OWNER, lastButton("ai:summary:"));
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        assertThat(quota.free(OWNER).remaining()).isZero();
+        for (int i = 1; i <= 2; i++) {
+            callback(OWNER, lastButton("ai:another:"));
+            assertThat(flow.message(message(OWNER, "Question " + i))).isTrue();
+            awaitAnalysisWorkers();
+            assertThat(quota.pending().getFirst().bonus()).isTrue();
+            flow.pumpRecaps();
+            awaitAnalysisWorkers();
+        }
+        assertThat(quota.bonus(OWNER, export)).isFalse();
+        callback(OWNER, lastButton("ai:another:"));
+        assertThat(flow.message(message(OWNER, "Third question"))).isTrue();
+        awaitAnalysisWorkers();
+        assertThat(quota.pending()).isEmpty();
+        assertThat(lastButton("ai:charge:")).isNotBlank();
+        assertThat(jdbc.queryForObject("SELECT SUM(delta) FROM recap_usage", Integer.class)).isEqualTo(-1);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"renewal", "legacy", "exhausted", "expired"})
+    void paidFollowupRechecksCurrentEntitlementAfterCounting(String change) throws Exception {
+        var quota = serviceAccess();
+        jdbc.update("INSERT INTO recap_free VALUES(?,unixepoch()+500,10,0)", OWNER);
+        jdbc.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
+                VALUES ('sub',?,100,100,1048575,unixepoch(),100,'receipt',unixepoch()+3600,'start')
+                """, OWNER);
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        var buckets = List.of(new RecapPasses.Bucket(2000000000, 100));
+        when(passes.active(OWNER)).thenReturn(Optional.of(
+                new RecapPasses.Pass("sub", 2000000000, 100, RecapQuota.MAX_BYTES, buckets)));
+        String export = register(EXPORT);
+        callback(OWNER, "ai:export:" + export);
+        callback(OWNER, lastButton("ai:summary:"));
+        callback(OWNER, lastButton("ai:charge:"));
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        callback(OWNER, lastButton("ai:another:"));
+        var luna = (com.tcleaner.ai.OpenAiRecapService) org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
+        when(luna.count(anyString(), anyString())).thenAnswer(call -> {
+            var next = new RecapPasses.Pass("new", 2000000000, change.equals("exhausted") ? 0 : 100,
+                    RecapQuota.MAX_BYTES, change.equals("legacy") ? List.of() : buckets);
+            when(passes.active(OWNER)).thenReturn(change.equals("expired") ? Optional.empty() : Optional.of(next));
+            return 100;
+        });
+        assertThat(flow.message(message(OWNER, "Follow up"))).isTrue();
+        awaitAnalysisWorkers();
+        assertThat(quota.queued(OWNER)).isEqualTo(change.equals("renewal"));
+        assertThat(jdbc.queryForObject("SELECT remaining FROM recap_orders WHERE id='sub'", Integer.class)).isEqualTo(99);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"silent", "legacy", "manual"})
+    void unreadableQueuedInstructionReleasesJobWithoutChargingOrDuplicatingAlerts(String mode) {
+        var quota = serviceAccess();
+        String export = register(EXPORT);
+        ScheduledResultStore results = null;
+        if ("manual".equals(mode)) {
+            quota.enqueue(OWNER, quota.free(OWNER), export, "Summarize",
+                    new AiProviders.Model("managed", RecapQuota.MAX_BYTES, null, null), false, false, 1, 0);
+        } else {
+            results = startSilent(export);
+            if ("legacy".equals(mode)) {
+                org.springframework.test.util.ReflectionTestUtils.setField(flow, "scheduledResults", null);
+            }
+        }
+        var entry = quota.pending().getFirst();
+        jdbc.update("UPDATE ai_recap_recovery SET instruction=zeroblob(length(instruction)) WHERE id=?", entry.id());
+        flow.pumpRecaps();
+        flow.pumpRecaps();
+        assertThat(quota.pending()).isEmpty();
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(10);
+        if ("silent".equals(mode)) {
+            assertThat(results.find(OWNER, "silent").orElseThrow().errorCode()).isEqualTo("expired");
+            verify(messenger, never()).sendSensitive(anyLong(), anyString(), any());
+        } else {
+            verify(messenger).sendSensitive(eq(OWNER), anyString(), org.mockito.ArgumentMatchers.isNull());
+        }
     }
 }

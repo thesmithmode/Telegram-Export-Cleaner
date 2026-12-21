@@ -46,7 +46,8 @@ class RecapPassesTest {
                 new ClassPathResource("db/changelog/recap-admin.sql"),
                 new ClassPathResource("db/changelog/recap-quota.sql"),
                 new ClassPathResource("db/changelog/recap-recurring.sql"),
-                new ClassPathResource("db/changelog/export-premium.sql")).execute(source);
+                new ClassPathResource("db/changelog/export-premium.sql"),
+                new ClassPathResource("db/changelog/god-mode.sql")).execute(source);
         return new JdbcTemplate(source);
     }
 
@@ -339,6 +340,10 @@ class RecapPassesTest {
         assertThatThrownBy(() -> passes.generateFree(42, "Q", "T", () -> {}))
                 .isInstanceOf(RecapPasses.Exhausted.class);
         var mixed = configure(config);
+        var large = configure(config.replace("\"kb\":1", "\"kb\":64"));
+        assertThatThrownBy(() -> large.generateFree(42, "Q", "\001".repeat(30_000), () -> {}))
+                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                        failure -> assertThat(failure.error()).isEqualTo(AiProviders.Error.CONTEXT));
         var daily = mixed.access(42).orElseThrow();
         assertThat(daily.id()).isEqualTo(RecapPasses.FREE);
         assertThat(daily.remaining()).isEqualTo(3);
@@ -419,5 +424,55 @@ class RecapPassesTest {
         assertThat(disabled.salesOpen()).isFalse();
         assertThat(disabled.approve(42,"draft","query","XTR",25)).isFalse();
         assertThatThrownBy(() -> disabled.order(42)).isInstanceOf(AiVault.Unavailable.class);
+    }
+
+    @Test
+    void unlimitedAccessRechecksGrantWithoutChargingLegacyOrFree() {
+        db.update("INSERT INTO export_premium(owner,actor,god_mode) VALUES(42,'admin',1)");
+        when(adapter.generateRecap(any(), any(), anyString(), anyString())).thenReturn("Answer");
+        assertThat(passes.active(42).orElseThrow().id()).isEqualTo(RecapPasses.GOD);
+        assertThat(passes.access(42).orElseThrow().id()).isEqualTo(RecapPasses.GOD);
+        assertThat(passes.generateGod(42, "Q", "T", () -> {})).isEqualTo("Answer");
+        assertThat(db.queryForObject("SELECT count(*) FROM recap_free_day", Integer.class)).isZero();
+        assertThatThrownBy(() -> configure("").generateGod(42, "Q", "T", () -> {}))
+                .isInstanceOf(RecapPasses.Exhausted.class);
+        db.update("UPDATE export_premium SET god_mode=0");
+        assertThatThrownBy(() -> passes.generateGod(42, "Q", "T", () -> {}))
+                .isInstanceOf(RecapPasses.Exhausted.class);
+        assertThat(passes.active(42)).isEmpty();
+    }
+
+    @Test
+    void serviceOnlyDoesNotExposeLegacyBillingOrUseTheLegacyProvider() {
+        var service = new RecapPasses(db, vault, providers, new ObjectMapper(), "", "fixture", true, 999L);
+        assertThat(service.providerNames()).isEmpty();
+        assertThatThrownBy(() -> service.generate(42, "old", "Q", "T", () -> {}))
+                .isInstanceOf(RecapPasses.Exhausted.class);
+        assertThatThrownBy(() -> service.generateGod(42, "Q", "T", () -> {}))
+                .isInstanceOf(RecapPasses.Exhausted.class);
+        assertThat(passes.recurringSalesOpen()).isFalse();
+        String id = passes.order(42);
+        var off = configure("");
+        assertThat(off.salesOpen()).isFalse();
+        assertThat(off.approve(42, id, "claim", "XTR", 25)).isFalse();
+        var locked = new RecapPasses(db, new AiVault(db, "", ""), providers, new ObjectMapper(),
+                CONFIG, "", true, 999L);
+        assertThat(locked.approve(42, id, "claim", "XTR", 25)).isFalse();
+        assertThat(locked.salesOpen()).isFalse();
+        assertThat(passes.approve(42, id, "approved", "XTR", 25)).isTrue();
+    }
+
+    @Test
+    void legacyAndRecurringOrdersKeepSeparateBalancesDuringTransition() {
+        String legacy = settled();
+        db.update("UPDATE recap_orders SET expires=unixepoch()+5000 WHERE id=?", legacy);
+        db.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
+                VALUES ('new',42,100,100,1048575,unixepoch(),9,'receipt',unixepoch()+1000,'start')
+                """);
+        var service = new RecapPasses(db, vault, providers, new ObjectMapper(), CONFIG, "fixture", true, 999L);
+        assertThat(service.active(42).orElseThrow().remaining()).isEqualTo(9);
+        assertThat(service.activeLegacy(42).orElseThrow().remaining()).isOne();
+        assertThat(service.activeLegacy(42).orElseThrow().id()).isEqualTo(legacy);
     }
 }

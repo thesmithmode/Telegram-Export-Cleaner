@@ -595,14 +595,14 @@ class TestJavaClientSendResponse:
         try:
             jc = JavaBotClient(max_retries=1)
             jc._http_client = AsyncMock()
-            jc.notify_user_failure = AsyncMock()
+            jc.notify_user_failure = AsyncMock(return_value=True)
             payload = SendResponsePayload(
                 task_id="t", status="failed", messages=[],
                 error="X", user_chat_id=42,
             )
             result = await jc.send_response(payload)
             assert result is True
-            jc.notify_user_failure.assert_awaited_once()
+            jc.notify_user_failure.assert_awaited_once_with(42, "t", "X", None)
         finally:
             p.stop()
 

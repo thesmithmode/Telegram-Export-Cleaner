@@ -15,7 +15,7 @@ from typing import Awaitable, Callable, Optional, AsyncGenerator, Union
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
-from pyrogram import Client, types as pyrogram_types
+from pyrogram import Client, types as pyrogram_types, utils as pyrogram_utils
 from pyrogram.storage.sqlite_storage import get_input_peer
 from pyrogram.raw import functions, types as raw_types
 from pyrogram.errors import (
@@ -1057,6 +1057,9 @@ class TelegramClient:
                     break
 
                 except _FLOOD_WAIT_ERRORS as e:
+                    # max_id=0 would reopen the entire history after ID 1.
+                    if last_offset_id == 1:
+                        return
                     # Rate limited by Telegram API - respect their wait time
                     if retry_count >= max_retries:
                         logger.error(
@@ -1385,7 +1388,7 @@ class TelegramClient:
                 continue
             try:
                 parsed[index] = await pyrogram_types.Message._parse(
-                    self.client, raw_message, users, chats
+                    self.client, raw_message, users, chats, replies=0
                 )
             except ExportCancelled:
                 raise
@@ -1919,6 +1922,16 @@ class TelegramClient:
                     # The next guarded request waits out the shared cooldown.
                     chat = await self.client.get_chat(chat_id)
                 chat_info = await self._export_chat_info(chat)
+                # get_chat can use a cached username for a different public channel.
+                # Only a mismatch (including additional aliases) needs a fresh lookup.
+                if (isinstance(chat_id, str) and chat_info["username"]
+                        and chat_info["type"] in {"supergroup", "channel"}):
+                    name = chat_id.strip().lstrip("@").lower()
+                    if not name.lstrip("-").isdigit() and name != chat_info["username"].lower():
+                        resolved = await self.client.invoke(functions.contacts.ResolveUsername(username=name))
+                        if (not isinstance(resolved.peer, raw_types.PeerChannel)
+                                or pyrogram_utils.get_channel_id(resolved.peer.channel_id) != chat.id):
+                            return False, None, "USERNAME_NOT_FOUND"
             rejection = self._validate_public_export_chat(chat_info, chat_id)
             if rejection:
                 return (False, None, rejection)

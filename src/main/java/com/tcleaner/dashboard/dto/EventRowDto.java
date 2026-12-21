@@ -11,6 +11,7 @@ public record EventRowDto(
         String displayName,
         String chatTitle,
         String canonicalChatId,
+        Integer topicId,
         String startedAt,
         String finishedAt,
         String status,

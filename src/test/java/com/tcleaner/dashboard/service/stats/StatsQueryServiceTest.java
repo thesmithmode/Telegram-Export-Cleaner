@@ -90,7 +90,7 @@ class StatsQueryServiceTest {
         // Один чат
         Chat chat = chatRepo.save(Chat.builder()
                 .canonicalChatId("-100chat1").chatIdRaw("@chat1")
-                .chatTitle("Test Chat")
+                .chatTitle("Test Chat").topicId(42)
                 .firstSeen(now).lastSeen(now).build());
         chatId = chat.getId();
 
@@ -197,6 +197,7 @@ class StatsQueryServiceTest {
         assertThat(rows).hasSizeGreaterThanOrEqualTo(2);
         assertThat(rows.get(0).botUserId()).isEqualTo(1L);   // alice
         assertThat(rows.get(0).username()).isEqualTo("alice");
+        assertThat(rows.get(0).lastSeen()).endsWith("Z");
     }
 
     @Test
@@ -221,6 +222,7 @@ class StatsQueryServiceTest {
         assertThat(row.exportCount()).isEqualTo(3);
         assertThat(row.totalBytes()).isEqualTo(3500L);
         assertThat(row.chatTitle()).isEqualTo("Test Chat");
+        assertThat(row.topicId()).isEqualTo(42);
     }
 
     @Test
@@ -326,6 +328,7 @@ class StatsQueryServiceTest {
             assertThat(rows).extracting(com.tcleaner.dashboard.dto.EventRowDto::status)
                     .containsOnly(status.toUpperCase(java.util.Locale.ROOT));
             assertThat(rows).allSatisfy(row -> assertThat(row.displayName()).isNotBlank());
+            assertThat(rows).allSatisfy(row -> assertThat(row.topicId()).isEqualTo(42));
         }
     }
 
@@ -361,7 +364,8 @@ class StatsQueryServiceTest {
         assertThat(dto.totalMessages()).isEqualTo(300L);
         assertThat(dto.totalBytes()).isEqualTo(3000L);
         assertThat(dto.firstSeen()).isNotNull();
-        assertThat(dto.lastSeen()).isNotNull();
+        assertThat(dto.lastSeen()).endsWith("Z");
+        assertThat(dto.firstSeen()).endsWith("Z");
     }
 
     // ─── helpers ─────────────────────────────────────────────────────────────

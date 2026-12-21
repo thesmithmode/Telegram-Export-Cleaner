@@ -38,8 +38,16 @@ jobs:
           fetch-depth: 0
 
       - name: Check public files
+        env:
+          BEFORE: ${{ github.event.before }}
         run: |
           python3 ops/check-public-files.py
+          # A branch creation has no previous tip. A force push can also
+          # leave the old tip unreachable in the fresh checkout.
+          if [[ ! "$BEFORE" =~ ^[0-9a-f]{40}$ || "$BEFORE" =~ ^0+$ ]] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            BEFORE=$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')
+          fi
+          python3 ops/check-public-files.py --range "$BEFORE" "$GITHUB_SHA"
           python3 ops/test-public-files.py
 
       - name: Set up JDK 21
@@ -63,6 +71,9 @@ jobs:
 
       - name: Require Redis integration tests to pass
         run: python3 ops/check-java-tests.py redis
+
+      - name: Require SQLite upgrade and recovery tests to pass
+        run: python3 ops/check-java-tests.py migration
 
       - name: Summarize Java coverage even when regression tests fail
         if: always() && hashFiles('target/jacoco.exec') != ''
@@ -146,7 +157,7 @@ jobs:
 
       - name: Gitleaks secrets scan (blocking)
         # Утечка секрета = CRITICAL. Любая находка должна резать pipeline.
-        uses: gitleaks/gitleaks-action@v2
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2.3.9
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -201,7 +212,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Build Java image for Compose smoke
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: Dockerfile
@@ -210,7 +221,7 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Build Python image for Compose smoke
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: ./export-worker
           file: export-worker/Dockerfile

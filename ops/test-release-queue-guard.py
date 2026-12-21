@@ -219,7 +219,7 @@ class WorkerStartupRollbackTests(unittest.TestCase):
         launch = launch.split('            WORKER_OK=""', 1)[0]
         compose_helpers = SCRIPT.parent / "production-compose.sh"
         command = (
-            f"DEPLOY_ROOT={str(SCRIPT.parent.parent)!r}\n"
+            "DEPLOY_ROOT=$HOST_DATA_PATH\n"
             "DEPLOY_CANDIDATE=$DEPLOY_ROOT\n"
             "DEPLOY_PREVIOUS=$DEPLOY_ROOT\n"
             f"source {str(compose_helpers)!r}\n"
@@ -227,12 +227,18 @@ class WorkerStartupRollbackTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as work:
             folder = Path(work)
+            (folder / ".env").write_text('AI_MASTER_KEY=""\n')
             trace = folder / "docker-calls"
             fake = folder / "docker"
             fake.write_text(textwrap.dedent(r"""
                 #!/usr/bin/env bash
                 case "$1" in
                   compose)
+                    if [[ " $* " == *" stop java-bot " ]]; then
+                      echo "stop java" >> "$TRACE"
+                      [[ "$SCENARIO" != stop-failed ]] || exit 1
+                      exit 0
+                    fi
                     if [[ "${IMAGE_TAG:-new}" == rollback ]]; then
                       echo "restore old images" >> "$TRACE"
                       exit 0
@@ -261,7 +267,7 @@ class WorkerStartupRollbackTests(unittest.TestCase):
                       '{{.State.Status}} {{.State.StartedAt}}')
                         [[ "$target" == "$FIXTURE_ID" ]] || exit 99
                         case "$SCENARIO" in
-                          created) echo 'created 0001-01-01T00:00:00Z' ;;
+                          created|stop-failed) echo 'created 0001-01-01T00:00:00Z' ;;
                           previously-started) echo 'created 2026-01-01T00:00:00Z' ;;
                           exited-busy) echo 'exited 2026-01-01T00:00:00Z' ;;
                           unknown) exit 1 ;;
@@ -288,6 +294,7 @@ class WorkerStartupRollbackTests(unittest.TestCase):
                 "PATH": f"{folder}:{os.environ['PATH']}", "TRACE": str(trace), "SCENARIO": scenario,
                 "FIXTURE_ID": "a" * 64, "DRAIN_TIMEOUT_SECONDS": "0",
                 "PREV_JAVA_ID": "previous-java", "PREV_WORKER_ID": "previous-worker",
+                "HOST_DATA_PATH": str(folder), "REQUIRE_DASHBOARD_DB": "0",
                 "RELEASE_GUARD": str(SCRIPT),
             }
             result = subprocess.run(["bash", "-ec", command], env=env, cwd=SCRIPT.parent.parent,
@@ -302,12 +309,17 @@ class WorkerStartupRollbackTests(unittest.TestCase):
     def test_create_failure_restores_old_images(self):
         result, calls = self.run_startup("missing")
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(calls, ["restore old images"], result.stdout)
+        self.assertEqual(calls, ["stop java", "restore old images"], result.stdout)
 
     def test_failed_start_of_proven_never_started_candidate_restores_old_images(self):
         result, calls = self.run_startup("created")
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(calls, ["create candidate", "start candidate", "restore old images"], result.stdout)
+        self.assertEqual(calls, ["create candidate", "start candidate", "stop java", "restore old images"], result.stdout)
+
+    def test_failed_java_stop_prevents_restore(self):
+        result, calls = self.run_startup("stop-failed")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(calls, ["create candidate", "start candidate", "stop java"], result.stdout)
 
     def test_never_skips_queue_guard_when_candidate_may_have_run(self):
         for scenario in ("previously-started", "exited-busy", "unknown"):

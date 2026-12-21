@@ -83,8 +83,15 @@ class RecapPasses {
     boolean recurringEnabled() { return vault != null && subscriptionConfigured && vault.enabled(); }
     String routes() { return router == null ? "" : router.routeSignature(); }
 
+    static final String GOD = "god";
+
+    boolean god(long owner) {
+        return Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM god_mode WHERE owner=?)", Boolean.class, owner));
+    }
+
     Optional<Pass> active(long user) {
         if (!enabled() && !recurringEnabled()) return Optional.empty();
+        if (god(user)) return Optional.of(new Pass(GOD, 0, Integer.MAX_VALUE, AiVault.MAX_BYTES));
         var paid = activeOrder(user, !recurringEnabled());
         if (!recurringEnabled() || paid.filter(p -> p.buckets().isEmpty()).isPresent()) return paid;
         var gifts = db.query("""
@@ -220,18 +227,24 @@ class RecapPasses {
                 WHERE payload=? AND owner=? AND price=? AND purpose='subscription' AND created>unixepoch()-1800
                   AND first_charge IS NULL
                   AND EXISTS (SELECT 1 FROM recap_plans p WHERE p.id=recap_checkouts.plan_id AND p.enabled=1
-                      AND p.price=recap_checkouts.plan_price AND p.revision=recap_checkouts.revision AND p.quota=recap_checkouts.quota)
+                      AND p.price=recap_checkouts.plan_price AND p.revision=recap_checkouts.revision AND p.quota=recap_checkouts.quota
+                      AND COALESCE((SELECT quota FROM recap_overrides
+                          WHERE owner=recap_checkouts.owner AND plan_id=p.id),p.quota)
+                          =recap_checkouts.quota+recap_checkouts.quota_delta)
                   AND NOT EXISTS (SELECT 1 FROM recap_checkouts other WHERE other.owner=recap_checkouts.owner
                       AND other.payload<>recap_checkouts.payload AND other.reserved_until>unixepoch())
-                  AND ((replaces_charge IS NULL AND NOT EXISTS (SELECT 1 FROM recap_orders o
-                        WHERE o.owner=recap_checkouts.owner AND o.refunded=0 AND o.expires>unixepoch()))
+                  AND ((replaces_charge IS NULL AND %s)
                     OR EXISTS (SELECT 1 FROM recap_orders o JOIN recap_recurring r
                         ON r.owner=o.owner AND r.expires=o.expires AND r.plan_id=o.plan_id
                         WHERE o.id=recap_checkouts.order_id AND o.owner=recap_checkouts.owner AND o.refunded=0
                           AND r.charge=recap_checkouts.replaces_charge AND o.expires>unixepoch()
-                          AND o.charge IS NOT NULL AND COALESCE(o.plan_price,o.price)<recap_checkouts.price))
+                          AND (o.contract_charge IS NULL OR o.contract_charge=r.charge)
+                          AND o.charge IS NOT NULL AND %s
+                          AND CASE WHEN recap_checkouts.payload GLOB 'rs.refresh.*' THEN (%s)
+                                   ELSE COALESCE(o.plan_price,o.price)<recap_checkouts.price END))
                   AND (pre_checkout IS NULL OR pre_checkout=?) AND EXISTS(SELECT 1 FROM recap_sales WHERE id=1 AND paused=0)
-                """,query,payload,user,amount,query)==1;
+                """.formatted(RecapSubscriptions.initialAllowed("recap_checkouts.owner"),
+                        RecapSubscriptions.REPLACEMENT_SAFE, RecapSubscriptions.EXHAUSTED),query,payload,user,amount,query)==1;
     }
 
     enum Settlement { APPLIED, REVIEW, IGNORED }
@@ -256,16 +269,16 @@ class RecapPasses {
         if (!"XTR".equals(currency)||charge==null||charge.isBlank()||!recurring||expiration==null) return false;
         return new org.springframework.transaction.support.TransactionTemplate(
                 new org.springframework.jdbc.datasource.DataSourceTransactionManager(db.getDataSource())).execute(status -> {
-            record Contract(String plan, int quota, int revision, String firstCharge, String previous) {}
+            record Contract(String plan, int quota, int revision, int delta, String firstCharge, String previous) {}
             Contract contract = db.query("""
-                    SELECT plan_id,quota,revision,first_charge,replaces_charge FROM recap_checkouts
+                    SELECT plan_id,quota,revision,quota_delta,first_charge,replaces_charge FROM recap_checkouts
                     WHERE payload=? AND owner=? AND price=? AND purpose='subscription' AND pre_checkout IS NOT NULL
                       AND (stop_after IS NULL OR ?<=stop_after)
                       AND NOT EXISTS (SELECT 1 FROM recap_refunds WHERE charge=?)
                       AND NOT EXISTS (SELECT 1 FROM recap_refund_approvals WHERE charge=?)
                       AND NOT EXISTS (SELECT 1 FROM recap_orders WHERE charge=?)
                       AND NOT EXISTS (SELECT 1 FROM recap_adjustments WHERE charge=?)
-                    """, (rs,n) -> new Contract(rs.getString(1),rs.getInt(2),rs.getInt(3),rs.getString(4),rs.getString(5)),
+                    """, (rs,n) -> new Contract(rs.getString(1),rs.getInt(2),rs.getInt(3),rs.getInt(4),rs.getString(5),rs.getString(6)),
                     payload,user,amount,expiration,charge,charge,charge,charge).stream().findFirst().orElse(null);
             if (contract == null || firstRecurring != (contract.firstCharge() == null)) return false;
             if (firstRecurring) {
@@ -274,11 +287,11 @@ class RecapPasses {
                         WHERE payload=? AND first_charge IS NULL
                         """, charge,payload) != 1) return false;
             }
-            // The reservation may expire before Telegram delivers the first receipt.
-            // Only the first settled initial purchase may own the recurring contract.
-            if (firstRecurring && contract.previous() == null && db.update("""
+            // Either a delayed first receipt or an old renewal can arrive after a fresh purchase.
+            // Preserve explicit cutoffs for historical periods of an upgraded subscription.
+            if ((!firstRecurring || contract.previous() == null) && db.update("""
                     UPDATE recap_checkouts SET stop_after=0,cancel_retry_at=unixepoch()
-                    WHERE payload=? AND EXISTS(
+                    WHERE payload=? AND stop_after IS NULL AND EXISTS(
                         SELECT 1 FROM recap_recurring r WHERE r.owner=recap_checkouts.owner
                           AND r.expires>unixepoch() AND r.charge<>recap_checkouts.first_charge)
                     """, payload) == 1) return false;
@@ -303,7 +316,9 @@ class RecapPasses {
             }
             String plan = contract.plan();
             int quota = contract.quota();
-            int override=db.queryForObject("SELECT COALESCE((SELECT quota FROM recap_overrides WHERE owner=? AND plan_id=?),?)",Integer.class,user,plan,quota);
+            // Freeze the accepted offer for the initial payment. Renewals still
+            // use the current personal allowance or the original catalog quota.
+            int override=firstRecurring ? quota + contract.delta() : db.queryForObject("SELECT COALESCE((SELECT quota FROM recap_overrides WHERE owner=? AND plan_id=?),?)",Integer.class,user,plan,quota);
             String id="sub."+UUID.randomUUID();
             if(db.update("""
                     INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,admin_ref,charge,expires,plan_id,plan_price,plan_quota,contract_charge)
@@ -313,7 +328,9 @@ class RecapPasses {
                     INSERT INTO recap_recurring(owner,plan_id,charge,expires,cancelled,pending_plan,revision,notice_after)
                     VALUES(?,?,?,?,0,NULL,?,0) ON CONFLICT(owner) DO UPDATE SET
                     plan_id=excluded.plan_id,charge=excluded.charge,expires=excluded.expires,
-                    cancelled=0,pending_plan=CASE WHEN excluded.charge=recap_recurring.charge
+                    cancelled=CASE WHEN excluded.charge=recap_recurring.charge
+                        THEN recap_recurring.cancelled ELSE 0 END,
+                    pending_plan=CASE WHEN excluded.charge=recap_recurring.charge
                         THEN recap_recurring.pending_plan END,
                     revision=excluded.revision,notice_after=0,
                     updated=MAX(updated+1,unixepoch())
@@ -429,6 +446,12 @@ class RecapPasses {
                         UPDATE recap_adjustments SET old_plan_id=?,old_plan_price=?,old_plan_quota=?
                         WHERE order_id=? AND old_plan_id=? AND refunded=0
                         """,adjustment.prior(),adjustment.priorPrice(),adjustment.priorQuota(),adjustment.order(),adjustment.target());
+                // One active job per owner. The part of the refund not covered by
+                // the available balance must also be withheld on release/settlement.
+                db.update("""
+                        UPDATE recap_job_allocations SET revoked=MIN(points,revoked+MAX(0,?-o.remaining))
+                        FROM recap_orders o WHERE order_id=o.id AND o.id=? AND o.owner=?
+                        """,adjustment.points(),adjustment.order(),user);
                 db.update("""
                         UPDATE recap_orders SET quota=MAX(0,quota-?),remaining=MAX(0,remaining-?)
                         WHERE id=? AND owner=?
@@ -472,13 +495,23 @@ class RecapPasses {
                     """.formatted(source), charge, user, id, amount, charge, charge, id) != 1) return false;
 
             if (subscription) {
-                // Telegram specifies an absolute expiry for each renewal.
-                db.update("""
+                // Only a refund of the current period retires this Telegram
+                // contract. Keep its cancellation durable after removing access.
+                record Renewal(String charge, long expires, boolean renewing) {}
+                var retired = db.query("""
                         DELETE FROM recap_recurring WHERE owner=?
                         AND EXISTS(SELECT 1 FROM recap_orders o WHERE o.id=? AND o.expires=recap_recurring.expires
                             AND (o.contract_charge IS NULL OR o.contract_charge=recap_recurring.charge)
                             AND o.plan_id=recap_recurring.plan_id)
-                        """, user,id);
+                        RETURNING charge,expires,cancelled=0
+                        """, (rs, row) -> new Renewal(rs.getString(1), rs.getLong(2), rs.getBoolean(3)), user, id);
+                for (var renewal : retired) {
+                    db.update("""
+                            UPDATE recap_checkouts SET stop_after=COALESCE(stop_after,?),
+                                cancel_retry_at=CASE WHEN ? THEN COALESCE(cancel_retry_at,unixepoch()) END
+                            WHERE owner=? AND first_charge=? AND ?>unixepoch()
+                            """, renewal.expires(), renewal.renewing(), user, renewal.charge(), renewal.expires());
+                }
                 return true;
             }
             // Remove only the unused part of this period. A future period
@@ -517,6 +550,7 @@ class RecapPasses {
     String disclosure(String id) { return FREE.equals(id) ? router.providerNames(true) : providerNames(); }
 
     Optional<Pass> access(long user) {
+        if (enabled() && router != null && god(user)) return Optional.of(new Pass(GOD, 0, Integer.MAX_VALUE, AiVault.MAX_BYTES));
         var paid = activeLegacy(user);
         if (paid.isPresent() || !enabled() || router == null || !router.hasFree()) return paid;
         if (activeOrder(user, false).isPresent()) return Optional.empty();
@@ -526,11 +560,21 @@ class RecapPasses {
         return Optional.of(new Pass(FREE, 0, 3 - used, Math.min(64, kb) * 1024));
     }
 
+    String generateGod(long user, String instruction, String export, Runnable check) {
+        check.run();
+        RecapRouter.checkSize(instruction, export);
+        if (!enabled() || router == null || !god(user)) throw new Exhausted();
+        return router.generate(instruction, export, check);
+    }
+
     String generateFree(long user, String instruction, String export, Runnable check) {
         check.run();
         if (!enabled() || router == null || !router.hasFree()
-                || export.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > Math.min(64, kb) * 1024
-                || db.update("""
+                || export.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > Math.min(64, kb) * 1024) {
+            throw new Exhausted();
+        }
+        RecapRouter.checkSize(instruction, export);
+        if (db.update("""
                 INSERT INTO recap_free_day(owner,day,used)
                 SELECT ?,unixepoch()/86400,1 WHERE NOT EXISTS (
                     SELECT 1 FROM recap_orders WHERE owner=? AND refunded=0 AND expires>unixepoch())

@@ -25,6 +25,9 @@ class BotUserUpserterTest {
     @Autowired
     private BotUserUpserter upserter;
 
+    @Autowired
+    private jakarta.persistence.EntityManager entityManager;
+
     @MockitoBean
     private TelegramExporter mockExporter;
 
@@ -77,9 +80,92 @@ class BotUserUpserterTest {
         Instant tStale = Instant.parse("2026-04-15T10:00:00Z");
 
         upserter.upsert(42L, "alice", "A", t1);
-        BotUser user = upserter.upsert(42L, "alice", "A", tStale);
+        BotUser user = upserter.upsert(42L, "old", "Old Name", tStale);
 
         assertThat(user.getLastSeen()).isEqualTo(t1);
+        assertThat(user.getFirstSeen()).isEqualTo(t1);
+        assertThat(user.getUsername()).isEqualTo("alice");
+        assertThat(user.getDisplayName()).isEqualTo("A");
+    }
+
+    @Test
+    void onlyCurrentProfileCanReleaseUsername() {
+        Instant latest = Instant.parse("2026-04-15T10:00:00Z");
+        upserter.upsertProfile(42L, "alice", "Alice", latest);
+        BotUser stale = upserter.upsertProfile(42L, null, "Old", latest.minusSeconds(1));
+        assertThat(stale.getUsername()).isEqualTo("alice");
+        BotUser current = upserter.upsertProfile(42L, "  ", "Alice", latest.plusSeconds(1));
+        assertThat(current.getUsername()).isNull();
+        assertThat(current.getDisplayName()).isEqualTo("Alice");
+    }
+
+    @Test
+    void delayedProfileUpdatesUsernameAfterLaterExportWithoutProfile() {
+        Instant first = Instant.parse("2026-04-15T10:00:00Z");
+        upserter.upsertProfile(42L, "old", "Old Name", first);
+        upserter.upsert(42L, null, null, first.plusSeconds(2));
+        BotUser user = upserter.upsertProfile(42L, "new", "New Name", first.plusSeconds(1));
+        entityManager.flush();
+        entityManager.clear();
+        user = entityManager.find(BotUser.class, 42L);
+        assertThat(user.getUsername()).isEqualTo("new");
+        assertThat(user.getDisplayName()).isEqualTo("New Name");
+        assertThat(user.getLastSeen()).isEqualTo(first.plusSeconds(2));
+        assertThat(user.getProfileSeenAt()).isEqualTo(first.plusSeconds(1));
+        assertThat(upserter.upsertProfile(42L, "older", "Older", first).getUsername()).isEqualTo("new");
+        assertThat(upserter.upsertProfile(42L, null, null, first.plusSeconds(3)).getUsername()).isNull();
+        assertThat(upserter.upsertProfile(42L, "new", "New Name", first.plusSeconds(1)).getUsername()).isNull();
+        assertThat(upserter.upsert(42L, "new", null, first.plusSeconds(1)).getUsername()).isNull();
+        assertThat(upserter.upsert(42L, null, "Updated", first.plusSeconds(4)).getUsername()).isNull();
+        assertThat(upserter.upsert(42L, "restored", null, first.plusSeconds(5)).getDisplayName())
+                .isEqualTo("Updated");
+        assertThat(upserter.upsertProfile(42L, null, "Old", first.plusSeconds(3)).getUsername())
+                .isEqualTo("restored");
+    }
+
+    @Test
+    void partialUpdatesDoNotHideAChangeToTheOtherField() {
+        Instant first = Instant.parse("2026-04-15T10:00:00Z");
+        upserter.upsertProfile(42L, "old", "Old Name", first);
+        upserter.upsert(42L, null, "Latest Name", first.plusSeconds(2));
+        entityManager.flush();
+        entityManager.clear();
+
+        BotUser user = upserter.upsertProfile(42L, null, "Earlier Name", first.plusSeconds(1));
+        assertThat(user.getUsername()).isNull();
+        assertThat(user.getDisplayName()).isEqualTo("Latest Name");
+        assertThat(user.getLastSeen()).isEqualTo(first.plusSeconds(2));
+
+        upserter.upsert(42L, "latest", null, first.plusSeconds(4));
+        entityManager.flush();
+        entityManager.clear();
+        user = upserter.upsertProfile(42L, "earlier", "New Name", first.plusSeconds(3));
+        assertThat(user.getUsername()).isEqualTo("latest");
+        assertThat(user.getDisplayName()).isEqualTo("New Name");
+        assertThat(user.getLastSeen()).isEqualTo(first.plusSeconds(4));
+    }
+
+    @Test
+    void migratedUserWithoutProfileTimestampAcceptsDelayedProfile() {
+        Instant first = Instant.parse("2026-04-15T10:00:00Z");
+        BotUser legacy = upserter.upsert(42L, "old", "Old", first);
+        legacy.setProfileSeenAt(null);
+        upserter.upsert(42L, null, null, first.plusSeconds(2));
+        entityManager.flush();
+        entityManager.clear();
+        BotUser updated = upserter.upsertProfile(42L, "new", "New", first.plusSeconds(1));
+        assertThat(updated.getUsername()).isEqualTo("new");
+        assertThat(updated.getLastSeen()).isEqualTo(first.plusSeconds(2));
+    }
+
+    @Test
+    void delayedEventCanFillUnknownDetails() {
+        Instant latest = Instant.parse("2026-04-15T10:00:00Z");
+        upserter.upsert(42L, null, null, latest);
+        BotUser user = upserter.upsert(42L, "alice", "A", latest.minusSeconds(10));
+        assertThat(user.getUsername()).isEqualTo("alice");
+        assertThat(user.getDisplayName()).isEqualTo("A");
+        assertThat(user.getLastSeen()).isEqualTo(latest);
     }
 
     @Test

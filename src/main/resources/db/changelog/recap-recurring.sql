@@ -142,3 +142,23 @@ WHERE NOT EXISTS (SELECT 1 FROM recap_refunds r WHERE r.charge=p.charge)
 -- Existing token-only grants keep their original scope.
 ALTER TABLE recap_grants ADD COLUMN full_history INTEGER NOT NULL DEFAULT 0 CHECK(full_history IN (0,1));
 --rollback ALTER TABLE recap_grants DROP COLUMN full_history;
+
+--changeset app:recap-revoked-holds
+ALTER TABLE recap_job_allocations ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked BETWEEN 0 AND points);
+--rollback ALTER TABLE recap_job_allocations DROP COLUMN revoked;
+
+--changeset app:recap-due-work-indexes
+CREATE INDEX recap_checkouts_retry_due ON recap_checkouts(cancel_retry_at,payload)
+    WHERE cancel_retry_at IS NOT NULL;
+CREATE INDEX recap_recurring_invite_due ON recap_recurring(expires,owner)
+    WHERE cancelled=1 AND pending_plan IS NOT NULL;
+--rollback DROP INDEX recap_recurring_invite_due;
+--rollback DROP INDEX recap_checkouts_retry_due;
+
+--changeset app:recap-freeze-pending-quota
+-- Older releases resolved personal allowances at settlement. Freeze open approvals once.
+UPDATE recap_checkouts AS c SET quota_delta = o.quota - c.quota
+FROM recap_overrides AS o
+WHERE c.owner=o.owner AND c.plan_id=o.plan_id AND c.purpose='subscription'
+  AND c.pre_checkout IS NOT NULL AND c.first_charge IS NULL AND c.quota_delta=0
+  AND o.quota<>c.quota;

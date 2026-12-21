@@ -31,6 +31,8 @@ jobs:
       TEC_TEST_REDIS_PORT: 6379
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Check public files
         run: |
@@ -50,6 +52,9 @@ jobs:
             ops/maven-package.sh
 
       - name: Build and test
+        env:
+          # origin/main already points at the candidate on this runner.
+          TEC_MIGRATION_BASE: ${{ github.event.before }}
         run: |
           # Fresh checkout, Maven cache only. Refuse stale output without
           # fetching maven-clean-plugin separately on every cold runner.
@@ -58,6 +63,9 @@ jobs:
 
       - name: Require Redis integration tests to pass
         run: python3 ops/check-java-tests.py redis
+
+      - name: Require SQLite upgrade and recovery tests to pass
+        run: python3 ops/check-java-tests.py migration
 
   api-live:
     name: API
@@ -90,21 +98,21 @@ jobs:
 
       - name: Extract image metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ghcr.io/${{ github.repository_owner }}/telegram-export-cleaner
           flavor: latest=false
-          tags: type=sha,prefix=,format=long
+          tags: type=sha,prefix=,format=long,suffix=-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build Java API
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: Dockerfile
@@ -116,14 +124,14 @@ jobs:
 
       - name: Extract python-worker metadata
         id: python_meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ghcr.io/${{ github.repository_owner }}/telegram-export-python-worker
           flavor: latest=false
-          tags: type=sha,prefix=,format=long
+          tags: type=sha,prefix=,format=long,suffix=-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Build Python worker
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: ./export-worker
           file: export-worker/Dockerfile
@@ -200,7 +208,7 @@ jobs:
           AI_MASTER_KEY: ${{ secrets.AI_MASTER_KEY }}
           AI_PREVIOUS_MASTER_KEY: ${{ secrets.AI_PREVIOUS_MASTER_KEY }}
           DONATE_TON: ${{ secrets.DONATE_TON }}
-          IMAGE_TAG: ${{ github.sha }}
+          IMAGE_TAG: ${{ needs.docker.outputs.image_tag }}
         run: |
           set -euo pipefail
           write_env() {
@@ -422,6 +430,14 @@ jobs:
                 return
               fi
 
+              # Stop Java before reading the changelog: a running candidate could
+              # otherwise migrate between the check and the old image starting.
+              if ! candidate_compose stop java-bot ||
+                 ! deployment_check_rollback_key ||
+                 ! deployment_check_java_compatibility "$HOST_DATA_PATH/dashboard/dashboard.db" "$PREV_JAVA_ID"; then
+                echo "FAIL: rollback blocked; preserve the current database for recovery"
+                return 1
+              fi
               IMAGE_TAG=rollback previous_compose \
                 up -d --force-recreate --remove-orphans --wait --wait-timeout 300
             }
@@ -432,6 +448,9 @@ jobs:
               echo "FAIL: image pull failed; preserving previous stack"
               exit 1
             fi
+            CANDIDATE_JAVA_IMAGE=$(candidate_compose config --format json |
+              python3 -c 'import json, sys; print(json.load(sys.stdin)["services"]["java-bot"]["image"])') || exit 1
+            deployment_check_java_compatibility "$HOST_DATA_PATH/dashboard/dashboard.db" "$CANDIDATE_JAVA_IMAGE" || exit 1
             chmod 700 "$RELEASE_GUARD"
             RELEASE_GUARD_HANDOFF=$(mktemp)
             cleanup_pre_compose() {
@@ -599,6 +618,7 @@ jobs:
 
       - name: Publish latest from the promoted release
         env:
+          IMAGE_TAG: ${{ needs.docker.outputs.image_tag }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
@@ -607,5 +627,5 @@ jobs:
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           for image in telegram-export-cleaner telegram-export-python-worker; do
             ref="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$image"
-            docker buildx imagetools create --prefer-index=false --tag "$ref:latest" "$ref:$GITHUB_SHA"
+            docker buildx imagetools create --prefer-index=false --tag "$ref:latest" "$ref:$IMAGE_TAG"
           done

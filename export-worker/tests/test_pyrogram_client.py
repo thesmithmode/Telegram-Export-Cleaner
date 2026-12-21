@@ -854,6 +854,29 @@ class TestTelegramClientFloodWait:
         )
 
     @pytest.mark.asyncio
+    async def test_flood_after_oldest_message_does_not_restart_history(self):
+        from pyrogram.errors import FloodWait
+
+        client = TelegramClient()
+        client.is_connected = True
+        calls = 0
+
+        async def history(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                for i in range(100, 0, -1):
+                    yield self._make_msg(i)
+                raise FloodWait(value=1)
+            yield self._make_msg(105)
+
+        client.client = MagicMock(get_chat_history=history)
+        with patch("pyrogram_client.asyncio.sleep", new_callable=AsyncMock):
+            ids = [msg.id async for msg in client.get_chat_history(123)]
+        assert ids == list(range(100, 0, -1))
+        assert calls == 1
+
+    @pytest.mark.asyncio
     async def test_flood_wait_retries_and_resumes(self):
         from pyrogram.errors import FloodWait
 
@@ -1596,7 +1619,7 @@ class TestGetTopicHistoryDirect:
             self._make_search_result([10, 9, 8]), self._make_search_result([])
         ])
 
-        async def parse_side_effect(cli, raw, users, chats):
+        async def parse_side_effect(cli, raw, users, chats, *, replies):
             m = MagicMock()
             m.id = raw.id
             return m
@@ -1608,6 +1631,7 @@ class TestGetTopicHistoryDirect:
             messages.append(msg)
 
         assert len(messages) == 3
+        assert all(c.kwargs["replies"] == 0 for c in mock_parse.await_args_list)
         # A final empty page confirms there are no older messages.
         assert mock_pyrogram.invoke.call_count == 2
 
@@ -1622,7 +1646,7 @@ class TestGetTopicHistoryDirect:
             self._make_search_result([10, 9, 8]), self._make_search_result([])
         ])
 
-        async def parse_side_effect(cli, raw, users, chats):
+        async def parse_side_effect(cli, raw, users, chats, *, replies):
             m = MagicMock()
             m.id = raw.id
             return m
@@ -1648,7 +1672,7 @@ class TestGetTopicHistoryDirect:
 
         mock_pyrogram.invoke = AsyncMock(side_effect=[batch1, batch2, empty])
 
-        async def parse_side_effect(cli, raw, users, chats):
+        async def parse_side_effect(cli, raw, users, chats, *, replies):
             m = MagicMock()
             m.id = raw.id
             return m
@@ -1706,7 +1730,7 @@ class TestGetTopicHistoryDirect:
             self._make_search_result([10, 10, 9]), self._make_search_result([])
         ])
 
-        async def parse_side_effect(cli, raw, users, chats):
+        async def parse_side_effect(cli, raw, users, chats, *, replies):
             m = MagicMock()
             m.id = raw.id
             return m
@@ -1734,7 +1758,7 @@ class TestGetTopicHistoryDirect:
             flood_error, ok_result, self._make_search_result([])
         ])
 
-        async def parse_side_effect(cli, raw, users, chats):
+        async def parse_side_effect(cli, raw, users, chats, *, replies):
             m = MagicMock()
             m.id = raw.id
             return m
@@ -1759,7 +1783,7 @@ class TestGetTopicHistoryDirect:
 
         mock_pyrogram.invoke = AsyncMock(return_value=self._make_search_result([15, 10, 5]))
 
-        async def parse_side_effect(cli, raw, users, chats):
+        async def parse_side_effect(cli, raw, users, chats, *, replies):
             m = MagicMock()
             m.id = raw.id
             return m
@@ -1787,7 +1811,7 @@ class TestGetTopicHistoryDirect:
         ])
 
         call_count = 0
-        async def parse_side_effect(cli, raw, users, chats):
+        async def parse_side_effect(cli, raw, users, chats, *, replies):
             nonlocal call_count
             call_count += 1
             if call_count == 2:  # второе сообщение (id=9) фейлит парсинг
@@ -2050,7 +2074,7 @@ class TestGetTopicHistoryDirect:
 
         mock_pyrogram.invoke = AsyncMock(return_value=self._make_search_result([10, 9, 8]))
 
-        async def parse_side_effect(cli, raw, users, chats):
+        async def parse_side_effect(cli, raw, users, chats, *, replies):
             m = MagicMock()
             m.id = raw.id
             dates = {10: datetime(2025, 1, 3), 9: datetime(2025, 1, 2), 8: datetime(2025, 1, 1)}
@@ -2081,7 +2105,7 @@ class TestGetTopicHistoryDirect:
             self._make_search_result([10, 9, 8]), self._make_search_result([])
         ])
 
-        async def parse_side_effect(cli, raw, users, chats):
+        async def parse_side_effect(cli, raw, users, chats, *, replies):
             m = MagicMock()
             m.id = raw.id
             dates = {10: datetime(2025, 1, 3), 9: datetime(2025, 1, 2), 8: datetime(2025, 1, 1)}
@@ -2110,7 +2134,7 @@ class TestGetTopicHistoryDirect:
 
         mock_pyrogram.invoke = AsyncMock(return_value=self._make_search_result([10, 9, 8, 7]))
 
-        async def parse_side_effect(cli, raw, users, chats):
+        async def parse_side_effect(cli, raw, users, chats, *, replies):
             m = MagicMock()
             m.id = raw.id
             dates = {
@@ -2148,7 +2172,7 @@ class TestGetTopicHistoryDirect:
             self._make_search_result([10, 9, 8]), self._make_search_result([])
         ])
 
-        async def parse_side_effect(cli, raw, users, chats):
+        async def parse_side_effect(cli, raw, users, chats, *, replies):
             m = MagicMock()
             m.id = raw.id
             m.date = datetime(2025, 1, 1)
@@ -2674,6 +2698,23 @@ class TestPublicExportBoundary:
         assert info["id"] == self.CHAT_ID
         client.client.invoke.assert_not_awaited()
         client.client.resolve_peer.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("same_channel", [True, False])
+    async def test_recheck_mismatched_public_username(self, same_channel):
+        from pyrogram.raw import types as raw_types
+
+        client = self.make_client(username="new_primary")
+        resolved = self.CHANNEL_ID if same_channel else 777
+        client.client.invoke.return_value = SimpleNamespace(
+            peer=raw_types.PeerChannel(channel_id=resolved)
+        )
+        ok, info, reason = await client.verify_and_get_info("@old_name")
+        if same_channel:
+            assert ok and info["id"] == self.CHAT_ID
+        else:
+            assert not ok and info is None and reason == "USERNAME_NOT_FOUND"
+        assert client.client.invoke.await_args.args[0].username == "old_name"
 
     @pytest.mark.asyncio
     async def test_active_additional_username_preserves_public_channel_access(self):

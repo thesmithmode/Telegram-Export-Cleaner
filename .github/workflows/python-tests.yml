@@ -51,6 +51,7 @@ jobs:
         run: |
           cd export-worker
           pytest \
+            tests/test_recap_document.py \
             tests/test_models.py \
             tests/test_json_converter.py \
             tests/test_rich_page_text.py \
@@ -66,6 +67,9 @@ jobs:
             tests/test_java_client.py \
             tests/test_worker_localization.py \
             tests/test_preserve_links.py \
+            tests/test_scheduled_delivery.py \
+            tests/test_scheduled_delivery_journal.py \
+            tests/test_scheduled_export_integration.py \
             tests/test_ai_export_offer.py \
             tests/test_coverage_gaps.py \
             tests/test_coverage_gaps2.py \

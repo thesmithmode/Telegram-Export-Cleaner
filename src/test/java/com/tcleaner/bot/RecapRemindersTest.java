@@ -104,6 +104,23 @@ class RecapRemindersTest {
 
     @ParameterizedTest
     @EnumSource(BotLanguage.class)
+    void invitationMatchesThePersonalQuotaOfferedAtCheckout(BotLanguage language) {
+        when(passes.recurringEnabled()).thenReturn(true);
+        when(users.resolveLanguage(42L)).thenReturn(language);
+        db.update("""
+                INSERT INTO recap_recurring(owner,plan_id,charge,expires,cancelled,pending_plan)
+                VALUES(42,'plus','charge',?,1,'start')
+                """, NOW.getEpochSecond());
+        db.update("INSERT INTO recap_overrides VALUES(42,'start',50),(42,'plus',90),(43,'start',75)");
+        worker(0).sendNext();
+        int offered = new RecapSubscriptions(db).plan(42L, "start").offeredQuota();
+        assertThat(offered).isEqualTo(50);
+        verify(messenger).trySendWithKeyboardOutcome(eq(42L),
+                eq(i18n.msg(language, "bot.ai.sub_invoice", "start", offered)), any());
+    }
+
+    @ParameterizedTest
+    @EnumSource(BotLanguage.class)
     void privateLocalizedReminderOnceAtOneDayEvenWithNoQuota(BotLanguage language) {
         order(42, 86_400);
         when(users.resolveLanguage(42)).thenReturn(language);

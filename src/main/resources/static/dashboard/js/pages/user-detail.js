@@ -5,7 +5,7 @@
 (function () {
     "use strict";
 
-    const { fetchJson, formatNumber, formatBytes, readPeriodFromUrl,
+    const { fetchJson, chatLabel, formatNumber, formatBytes, readPeriodFromUrl,
             setKpi, renderTimeseries, renderBarChart, onReady } = window.Dashboard || {};
     if (!fetchJson) { return; }
 
@@ -24,12 +24,17 @@
                 fetchJson("/dashboard/api/stats/chats",
                         { ...params, userId: botUserId, limit: 10 }),
             ]);
+            const identity = document.getElementById("user-identity");
+            if (identity) {
+                const username = detail.username ? "@" + String(detail.username).replace(/^@+/, "") : "";
+                identity.textContent = [detail.displayName, username, `ID ${botUserId}`].filter(Boolean).join(" · ");
+            }
             setKpi("totalExports", formatNumber(detail.totalExports));
             setKpi("totalMessages", formatNumber(detail.totalMessages));
             setKpi("totalBytes", formatBytes(detail.totalBytes));
             renderTimeseries("chart-timeseries", timeseries);
             renderBarChart("chart-top-chats", chats, {
-                labelFn: c => c.chatTitle || c.canonicalChatId,
+                labelFn: chatLabel,
                 valueFn: c => c.totalBytes,
                 label: "bytes", color: "#1e50c8", tickFn: v => formatBytes(v),
             });

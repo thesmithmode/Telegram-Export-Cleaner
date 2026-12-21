@@ -16,7 +16,7 @@ import static com.tcleaner.bot.RecapPasses.FREE;
 @Service
 class RecapQuota {
     static final int MAX_BYTES = AiVault.MAX_BYTES;
-    private static final int UNIT = 24_576;
+    private static final int UNIT = com.tcleaner.ai.OpenAiRecapService.INPUT_PER_CREDIT;
     private final JdbcTemplate db;
     private final AiVault vault;
     private final TransactionTemplate tx;
@@ -28,7 +28,7 @@ class RecapQuota {
     }
 
     record Entry(long owner, String id, String order, String export, boolean question, boolean bonus,
-                 int ceiling, long period, int screen, String stage, int cost) { }
+                 int ceiling, long period, int screen, String stage, int cost, ScheduledRecaps.Dispatch schedule, boolean followup) { }
 
     static int points(int tokens, int cached) {
         if (tokens < 1 || tokens > 272_000 || cached < 0 || cached > tokens) throw new AiVault.Unavailable();
@@ -61,18 +61,31 @@ class RecapQuota {
 
     String enqueue(long owner, RecapPasses.Pass pass, String export, String instruction, AiProviders.Model model,
                    boolean question, boolean bonus, int ceiling, int screen) {
+        return enqueue(owner, pass, export, instruction, model, question, bonus, ceiling, screen, null);
+    }
+
+    String enqueue(long owner, RecapPasses.Pass pass, String export, String instruction, AiProviders.Model model,
+                   boolean question, boolean bonus, int ceiling, int screen, ScheduledRecaps.Dispatch schedule) {
+        return enqueue(owner, pass, export, instruction, model, question, bonus, ceiling, screen, schedule, false);
+    }
+
+    String enqueue(long owner, RecapPasses.Pass pass, String export, String instruction, AiProviders.Model model,
+                   boolean question, boolean bonus, int ceiling, int screen, ScheduledRecaps.Dispatch schedule,
+                   boolean followup) {
         return tx.execute(status -> {
             String id = vault.rememberRecap(owner, export, new AiVault.Credential("managed", pass.id(), true),
                     instruction, true, model);
-            String plan = FREE.equals(pass.id()) ? "free" : pass.id().startsWith("grant:") ? "gift" :
+            String plan = RecapPasses.GOD.equals(pass.id()) ? "god" : FREE.equals(pass.id()) ? "free" : pass.id().startsWith("grant:") ? "gift" :
                     db.queryForObject("SELECT coalesce(plan_id,'legacy') FROM recap_orders WHERE owner=? AND id=?",
                             String.class, owner, pass.id());
             require(db.update("""
-                    INSERT INTO recap_jobs(owner,id,order_id,export_id,question,bonus,ceiling,plan_id,bytes,period,screen)
-                    SELECT ?,?,?,?,?,?,?,?,byte_count,?,? FROM ai_exports
+                    INSERT INTO recap_jobs(owner,id,order_id,export_id,question,bonus,ceiling,plan_id,bytes,period,screen,
+                                           schedule_revision,schedule_run,followup)
+                    SELECT ?,?,?,?,?,?,?,?,byte_count,?,?,?,?,? FROM ai_exports
                     WHERE id=? AND owner=? AND byte_count<=? AND (SELECT count(*) FROM recap_jobs)<500
                     ON CONFLICT(owner) DO NOTHING
                     """, owner, id, pass.id(), export, question, bonus, ceiling, plan, pass.expires(), screen,
+                    schedule == null ? null : schedule.revision(), schedule == null ? null : schedule.run(), followup,
                     export, owner, MAX_BYTES));
             return id;
         });
@@ -91,14 +104,15 @@ class RecapQuota {
 
     private List<Entry> entries(String condition, Object... args) {
         return db.query("""
-                SELECT owner,id,order_id,export_id,question,bonus,ceiling,period,screen,stage,cost
+                SELECT owner,id,order_id,export_id,question,bonus,ceiling,period,screen,stage,cost,schedule_revision,schedule_run,followup
                 FROM recap_jobs
                 """ + condition, (r, i) -> new Entry(r.getLong(1), r.getString(2), r.getString(3), r.getString(4),
-                r.getBoolean(5), r.getBoolean(6), r.getInt(7), r.getLong(8), r.getInt(9), r.getString(10), r.getInt(11)), args);
+                r.getBoolean(5), r.getBoolean(6), r.getInt(7), r.getLong(8), r.getInt(9), r.getString(10), r.getInt(11),
+                r.getString(12) == null ? null : new ScheduledRecaps.Dispatch(r.getString(12), r.getLong(13)), r.getBoolean(14)), args);
     }
 
     boolean legacy(RecapPasses.Pass pass) {
-        return !FREE.equals(pass.id()) && !pass.id().startsWith("grant:") && Boolean.TRUE.equals(
+        return !RecapPasses.GOD.equals(pass.id()) && !FREE.equals(pass.id()) && !pass.id().startsWith("grant:") && Boolean.TRUE.equals(
                 db.queryForObject("SELECT EXISTS(SELECT 1 FROM recap_orders WHERE id=? AND plan_id IS NULL)",
                         Boolean.class, pass.id()));
     }
@@ -125,6 +139,11 @@ class RecapQuota {
         db.update("DELETE FROM recap_usage WHERE created<unixepoch('now','-12 months')");
     }
 
+    boolean queuedExport(long owner, String exportId) {
+        return Boolean.TRUE.equals(db.queryForObject(
+                "SELECT EXISTS(SELECT 1 FROM recap_jobs WHERE owner=? AND export_id=?)", Boolean.class, owner, exportId));
+    }
+
     boolean queued(long owner) {
         return Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM recap_jobs WHERE owner=?)",
                 Boolean.class, owner));
@@ -144,7 +163,7 @@ class RecapQuota {
     }
 
     void reserve(Entry job, int tokens) {
-        int cost = job.bonus ? 0 : FREE.equals(job.order) ? 1 : points(tokens, 0);
+        int cost = RecapPasses.GOD.equals(job.order) || job.bonus ? 0 : FREE.equals(job.order) ? 1 : points(tokens, 0);
         if (job.ceiling == 1 && cost > 1 && Boolean.TRUE.equals(db.queryForObject(
                 "SELECT EXISTS(SELECT 1 FROM recap_jobs WHERE id=? AND plan_id='legacy')", Boolean.class, job.id))) {
             cost = 1;
@@ -156,13 +175,13 @@ class RecapQuota {
         if (cost > job.ceiling) throw new RecapPasses.Exhausted();
         tx.executeWithoutResult(status -> {
             require(db.update("UPDATE recap_jobs SET cost=?,stage='running' WHERE id=? AND stage='queued'", cost, job.id));
+            // The grant may have changed since enqueue. Never debit a newly unlimited account.
+            boolean unlimited = Boolean.TRUE.equals(db.queryForObject(
+                    "SELECT EXISTS(SELECT 1 FROM god_mode WHERE owner=?)", Boolean.class, job.owner));
+            if (unlimited != RecapPasses.GOD.equals(job.order)) throw new RecapPasses.Exhausted();
+            if (unlimited) return;
             if (FREE.equals(job.order)) {
                 if (!freeEnabled()) throw new RecapPasses.Exhausted();
-                if (Boolean.TRUE.equals(db.queryForObject("""
-                    SELECT EXISTS(SELECT 1 FROM recap_orders WHERE owner=? AND charge IS NOT NULL AND refunded=0
-                       AND expires>unixepoch()) OR EXISTS(SELECT 1 FROM recap_grants WHERE owner=? AND revoked=0
-                       AND expires>unixepoch())
-                    """, Boolean.class, job.owner, job.owner))) throw new RecapPasses.Exhausted();
                 if (job.bonus) {
                     require(db.update("""
                             UPDATE recap_bonus SET remaining=remaining-1 WHERE owner=? AND export_id=?
@@ -217,12 +236,13 @@ class RecapQuota {
 
     // Undo the latest-expiring holds first, leaving the earliest credits spent.
     private void returnPaid(Entry job, int amount) {
+        record Hold(String order, int points, int revoked) {}
         var allocations = db.query("""
-                SELECT a.order_id,a.points FROM recap_job_allocations a
+                SELECT a.order_id,a.points,a.revoked FROM recap_job_allocations a
                 LEFT JOIN recap_orders o ON o.id=a.order_id
                 LEFT JOIN recap_grants g ON g.id=substr(a.order_id,7) AND a.order_id LIKE 'grant:%'
                 WHERE a.job_id=? ORDER BY COALESCE(o.expires,g.expires) DESC,a.order_id DESC
-                """, (r,i) -> new Allocation(r.getString(1),r.getInt(2)), job.id);
+                """, (r,i) -> new Hold(r.getString(1),r.getInt(2),r.getInt(3)), job.id);
         if (allocations.isEmpty()) {
             changePaid(job.owner, job.order, amount); // gifts, legacy passes and holds created before migration
             return;
@@ -230,7 +250,8 @@ class RecapQuota {
         int left = amount;
         for (var allocation : allocations) {
             int refund = Math.min(left, allocation.points());
-            changePaid(job.owner, allocation.order(), refund);
+            int credit = refund - allocation.revoked();
+            if (credit > 0) changePaid(job.owner, allocation.order(), credit);
             left -= refund;
             if (left == 0) return;
         }
@@ -258,6 +279,8 @@ class RecapQuota {
                     (rs, i) -> rs.getInt(1), job.id).stream().findFirst();
             if (held.isEmpty()) {
                 cancel(job.owner, job.id);
+            } else if (RecapPasses.GOD.equals(job.order)) {
+                // No reservation to restore.
             } else if (job.bonus) {
                 db.update("UPDATE recap_bonus SET remaining=remaining+1 WHERE owner=? AND export_id=?", job.owner, job.export);
             } else if (FREE.equals(job.order)) {
@@ -272,6 +295,28 @@ class RecapQuota {
     Optional<String> pendingExport(long owner) {
         return db.query("SELECT export_id FROM recap_jobs WHERE owner=? AND stage='delivery'",
                 (rs, i) -> rs.getString(1), owner).stream().findFirst();
+    }
+
+    void releaseUnsent(long owner, String export) {
+        for (var job : entries("WHERE owner=? AND export_id=? AND stage IN ('queued','running')", owner, export)) {
+            release(job);
+        }
+    }
+
+    boolean discardScheduledDelivery(long owner, String export, String delivery) {
+        return Boolean.TRUE.equals(tx.execute(status -> {
+            int cancelled = db.update("""
+                    UPDATE scheduled_results SET status='failed',delivery_id=NULL,error_code='cancelled'
+                    WHERE owner=? AND export_id=? AND offered=0
+                      AND (status='preparing' OR (status='ready' AND delivery_id=?))
+                    """, owner, export, delivery);
+            if (cancelled == 0) return false;
+            for (Entry job : entries("WHERE owner=? AND export_id=? AND stage='delivery'", owner, export)) {
+                if (db.update("UPDATE recap_jobs SET stage='running' WHERE owner=? AND id=? AND stage='delivery'", owner, job.id) == 1) release(job);
+            }
+            vault.forgetRecap(owner, delivery);
+            return true;
+        }));
     }
 
     // Until the last Telegram fragment is acknowledged, retain both the encrypted answer and its hold.
@@ -293,7 +338,7 @@ class RecapQuota {
             if (jobs.isEmpty()) return true;
             Entry job = jobs.getFirst();
             int held = job.cost;
-            int cost = FREE.equals(job.order) ? held : Math.min(held, db.queryForObject(
+            int cost = RecapPasses.GOD.equals(job.order) ? 0 : FREE.equals(job.order) ? held : Math.min(held, db.queryForObject(
                     "SELECT tokens,cached FROM recap_jobs WHERE id=?",
                     (rs, i) -> points(rs.getInt(1), rs.getInt(2)), job.id));
             if (FREE.equals(job.order)) {
@@ -306,7 +351,7 @@ class RecapQuota {
                 returnPaid(job, held - cost);
             }
             db.update("DELETE FROM recap_job_allocations WHERE job_id=?",job.id);
-            require(db.update("""
+            if (!RecapPasses.GOD.equals(job.order)) require(db.update("""
                     INSERT INTO recap_usage(owner,kind,plan_id,delta,bytes,tokens,cached,output)
                     SELECT owner,?,plan_id,?,bytes,tokens,cached,output FROM recap_jobs WHERE id=?
                     """, job.bonus ? "bonus" : job.question ? "question" : "summary", -cost, job.id));

@@ -174,7 +174,18 @@ public class SubscriptionScheduler {
         LocalTime current = now.atZone(MSK).toLocalTime();
         LocalTime start = desired.minus(EARLY_START_BUFFER);
         LocalTime end = desired.plusHours(6);
-        // Either endpoint can cross midnight. Both gates must admit the same overnight window.
+        // At 00:00–00:04 the early buffer opens yesterday. A recurring slot stays
+        // open through today, with the elapsed-period check preventing an extra run.
+        if (start.isAfter(desired) && !firstRun) {
+            Instant previous = anchor(sub);
+            if (previous != null) {
+                var next = previous.atZone(MSK).plusHours(sub.getPeriodHours());
+                // An early run belongs to tomorrow. Never subtract the buffer twice.
+                var opens = next.with(start);
+                if (next.toLocalTime().isBefore(start)) opens = opens.minusDays(1);
+                return !now.isBefore(opens.toInstant());
+            }
+        }
         if (start.isAfter(end)) {
             return !current.isBefore(start) || current.isBefore(end);
         }
@@ -182,12 +193,13 @@ public class SubscriptionScheduler {
         return !current.isBefore(start) && (!firstRun || current.isBefore(end));
     }
 
-    boolean isPeriodElapsed(ChatSubscription sub, Instant now) {
+    private static Instant anchor(ChatSubscription sub) {
         // A slow delivery must not move the next slot. Older rows may lack a claim timestamp.
-        Instant anchor = sub.getLastRunAt();
-        if (anchor == null) {
-            anchor = latest(sub.getLastSuccessAt(), sub.getLastFailureAt());
-        }
+        return sub.getLastRunAt() != null ? sub.getLastRunAt() : latest(sub.getLastSuccessAt(), sub.getLastFailureAt());
+    }
+
+    boolean isPeriodElapsed(ChatSubscription sub, Instant now) {
+        Instant anchor = anchor(sub);
         if (anchor == null) {
             return now.isAfter(sub.getSinceDate()) && inWindow(sub, now, true);
         }

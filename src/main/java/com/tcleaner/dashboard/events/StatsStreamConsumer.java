@@ -90,7 +90,11 @@ public class StatsStreamConsumer implements StreamListener<String, MapRecord<Str
                 ack = true; // poison: повтор не вернёт payload
             } else {
                 StatsEventPayload payload = objectMapper.readValue(json, StatsEventPayload.class);
-                handle(payload);
+                if (payload == null) {
+                    log.warn("JSON null в {}: {} — ACK для выхода из PEL", props.key(), id);
+                } else {
+                    handle(payload);
+                }
                 ack = true;
             }
         } catch (JsonProcessingException ex) {

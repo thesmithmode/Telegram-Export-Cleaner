@@ -10,6 +10,18 @@ previous_compose() {
     -f "$DEPLOY_PREVIOUS/docker-compose.prod.yml" --env-file "$DEPLOY_PREVIOUS/.env" "$@"
 }
 
+# Java may have rewrapped the shared vault before the first health check.
+# Compare the generated dotenv lines without evaluating or logging either key.
+deployment_check_rollback_key() {
+  local previous candidate
+  if ! previous=$(grep '^AI_MASTER_KEY=' "$DEPLOY_PREVIOUS/.env") ||
+     ! candidate=$(grep '^AI_MASTER_KEY=' "$DEPLOY_CANDIDATE/.env") ||
+     [[ "$previous" != "$candidate" ]]; then
+    echo "FAIL: cannot prove vault key compatibility; manual recovery required" >&2
+    return 1
+  fi
+}
+
 deployment_preflight() {
   local version
   local minimum=2.39.4
@@ -116,9 +128,15 @@ deployment_check_data_mounts() {
       return 1
     fi
     export REQUIRE_DASHBOARD_DB=1
-  elif [[ -L "${DEPLOY_ROOT:-.}/.production-current" || -d "$base/dashboard/checkpoints" || -d "$base/dashboard/finance" ]] ||
+  elif [[ -e "$base/dashboard/dashboard.db" || -L "$base/dashboard/dashboard.db" ||
+          -e "$base/dashboard/dashboard.db-wal" || -e "$base/dashboard/dashboard.db-shm" ||
+          -e "$base/dashboard/dashboard.db-journal" || -L "${DEPLOY_ROOT:-.}/.production-current" ||
+          -d "$base/dashboard/checkpoints" || -d "$base/dashboard/finance" ]] ||
+       compgen -G "$base/dashboard/dashboard.db.receipt-*" >/dev/null ||
        compgen -G "$base/backups/dashboard-*.db.gz" >/dev/null; then
     export REQUIRE_DASHBOARD_DB=1
+  else
+    export REQUIRE_DASHBOARD_DB="${REQUIRE_DASHBOARD_DB:-0}"
   fi
   while read -r name directory destination; do
     if ! grep -Fxq "$name" <<< "$containers"; then
@@ -135,4 +153,58 @@ deployment_check_data_mounts() {
 telegram-export-java-bot dashboard /data/stats
 telegram-export-worker cache /data/cache
 MOUNTS
+}
+
+# Inspect live state (including WAL) and the actual image. Additive columns
+# alone don't prevent rollback, but a legacy bot must not resume work it
+# cannot interpret. Only fixed capability names leave the database check.
+deployment_check_java_compatibility() {
+  local db=$1 image=$2 state
+  if [[ ! -f "$db" ]]; then
+    [[ "${REQUIRE_DASHBOARD_DB:-0}" != 1 ]] && return 0
+    echo "FAIL: dashboard database is missing; refusing image start" >&2
+    return 1
+  fi
+  if ! state=$(python3 - "$db" <<'PYCODE'
+import pathlib, sqlite3, sys
+try:
+    path = pathlib.Path(sys.argv[1]).resolve()
+    uri = path.as_uri() + "?mode=ro"
+    with sqlite3.connect(uri, uri=True, timeout=5) as db:
+        db.execute("BEGIN")
+        if db.execute("SELECT 1 FROM DATABASECHANGELOG WHERE ID='named-connections' AND AUTHOR='app'").fetchone():
+            print("ai-analysis.sql:named-connections")
+        if any(c[1] == "god_mode" for c in db.execute("PRAGMA table_info(export_premium)")):
+            if db.execute("SELECT 1 FROM export_premium WHERE god_mode=0 AND history_access=0 LIMIT 1").fetchone():
+                print("god-mode.sql:god-mode-from-lifetime-premium")
+        if any(c[1] == "revoked" for c in db.execute("PRAGMA table_info(recap_job_allocations)")):
+            if db.execute("SELECT 1 FROM recap_job_allocations WHERE revoked>0 LIMIT 1").fetchone():
+                print("recap-recurring.sql:recap-revoked-holds")
+        if any(c[1] == "schedule_revision" for c in db.execute("PRAGMA table_info(recap_jobs)")):
+            if db.execute("SELECT 1 FROM recap_jobs WHERE stage='queued' AND schedule_revision IS NOT NULL LIMIT 1").fetchone():
+                print("recap-quota.sql:recap-job-schedule")
+    if any(p.name.startswith(path.name + ".receipt-") and not p.name.endswith(".tmp")
+           for p in path.parent.iterdir()):
+        print("ReceiptFallback.class")
+except (OSError, sqlite3.Error, ValueError):
+    sys.exit(1)
+PYCODE
+  ); then
+    echo "FAIL: cannot verify dashboard migration state; refusing image start" >&2
+    return 1
+  fi
+  if [[ -n "$state" ]] && ! docker run --rm --pull=never --network none --read-only \
+      --entrypoint sh "$image" -ec '
+        for capability in $1; do
+          if [ "$capability" = ReceiptFallback.class ]; then
+            unzip -l /app/app.jar | grep -Fq "BOOT-INF/classes/com/tcleaner/ai/$capability"
+          else
+            unzip -p /app/app.jar "BOOT-INF/classes/db/changelog/${capability%:*}" |
+              grep -Fxq -- "--changeset app:${capability#*:}"
+          fi
+        done
+      ' sh "$state"; then
+    echo "FAIL: image cannot safely resume the dashboard state; refusing image start" >&2
+    return 1
+  fi
 }

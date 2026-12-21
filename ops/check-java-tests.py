@@ -14,6 +14,10 @@ REDIS_SUITES = {
     "com.tcleaner.ai.AiValidationAdmissionRedisIntegrationTest": 3,
     "com.tcleaner.api.IdempotencyKeyFilterIntegrationTest": 6,
 }
+MIGRATION_SUITES = {
+    "com.tcleaner.dashboard.migration.LiquibaseDriftGateTest": 1,
+    "com.tcleaner.dashboard.migration.RecapRedeployTest": 6,
+}
 
 
 def is_zai_overload(skip: ET.Element) -> bool:
@@ -28,9 +32,9 @@ def is_zai_overload(skip: ET.Element) -> bool:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("group", choices=("redis", "ZaiLiveSmokeTest", "OpenRouterLiveSmokeTest"))
+    parser.add_argument("group", choices=("redis", "migration", "ZaiLiveSmokeTest", "OpenRouterLiveSmokeTest"))
     group = parser.parse_args().group
-    suites = REDIS_SUITES if group == "redis" else {f"com.tcleaner.ai.{group}": 1}
+    suites = {"redis": REDIS_SUITES, "migration": MIGRATION_SUITES}.get(group, {f"com.tcleaner.ai.{group}": 1})
     reports = Path("target/surefire-reports")
     failed = False
     for suite, minimum in suites.items():

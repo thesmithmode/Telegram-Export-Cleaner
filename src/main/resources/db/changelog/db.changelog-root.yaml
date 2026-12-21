@@ -35,6 +35,9 @@ databaseChangeLog:
   - include:
       file: export-premium.sql
       relativeToChangelogFile: true
+  - include:
+      file: bot-user-profile.sql
+      relativeToChangelogFile: true
   - changeSet:
       id: independent-recap-sales
       author: app
@@ -58,3 +61,18 @@ databaseChangeLog:
       changes:
         - sql:
             sql: UPDATE recap_plans SET enabled=1, revision=revision+1 WHERE id='free' AND enabled=0
+  - include:
+      file: god-mode.sql
+      relativeToChangelogFile: true
+  - include:
+      file: recap-compensation.sql
+      relativeToChangelogFile: true
+  - include:
+      file: scheduled-result.sql
+      relativeToChangelogFile: true
+  - include:
+      file: scheduled-result-retry.sql
+      relativeToChangelogFile: true
+  - include:
+      file: scheduled-result-offered.sql
+      relativeToChangelogFile: true

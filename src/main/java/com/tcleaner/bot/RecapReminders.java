@@ -135,9 +135,11 @@ class RecapReminders {
     // Only the subscriber can authorize the next recurring invoice at a different price.
     private void inviteToNextPlan(long now) {
         var due = db.query("""
-                SELECT r.owner,r.pending_plan,r.expires,p.price,p.quota
+                SELECT r.owner,r.pending_plan,r.expires,p.price,COALESCE(personal.quota,p.quota)
                 FROM recap_recurring r JOIN recap_plans p ON p.id=r.pending_plan
-                WHERE r.cancelled=1 AND r.expires<=? AND r.expires>? AND r.notice_after<=?
+                LEFT JOIN recap_overrides personal ON personal.owner=r.owner AND personal.plan_id=p.id
+                WHERE r.cancelled=1 AND r.pending_plan IS NOT NULL
+                  AND r.expires<=? AND r.expires>? AND r.notice_after<=?
                   AND p.enabled=1 AND p.price>0 AND (SELECT paused FROM recap_sales WHERE id=1)=0
                   AND NOT EXISTS(SELECT 1 FROM recap_orders o WHERE o.owner=r.owner AND o.refunded=0
                       AND o.charge IS NOT NULL AND o.expires>?)

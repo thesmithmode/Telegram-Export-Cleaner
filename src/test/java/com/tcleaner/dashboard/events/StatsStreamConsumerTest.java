@@ -268,6 +268,18 @@ class StatsStreamConsumerTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    void jsonNullIsAcknowledgedWithoutDispatchOrRetry() {
+        var ingestion = mock(org.springframework.beans.factory.ObjectProvider.class);
+        var notifier = mock(org.springframework.beans.factory.ObjectProvider.class);
+        var live = new StatsStreamConsumer(mapper, redis, props, ingestion, notifier, retryScheduler);
+        live.onMessage(StreamRecords.newRecord().in(props.key()).withId(RecordId.of("0-5"))
+                .ofMap(Map.of("payload", " null ")));
+        verify(streamOps).acknowledge(props.key(), props.group(), "0-5");
+        org.mockito.Mockito.verifyNoInteractions(ingestion, notifier, retryScheduler);
+    }
+
+    @Test
     @DisplayName("битый JSON → не падает, всё равно XACK")
     void broken_json_still_acks() {
         MapRecord<String, String, String> record = StreamRecords.newRecord()

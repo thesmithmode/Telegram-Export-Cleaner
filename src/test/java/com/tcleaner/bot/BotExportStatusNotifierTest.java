@@ -26,6 +26,28 @@ import static org.mockito.Mockito.when;
 class BotExportStatusNotifierTest {
 
     @Test
+    void failureWaitsForWorkerNoticeDecision() {
+        var redis = mock(org.springframework.data.redis.core.StringRedisTemplate.class);
+        org.springframework.data.redis.core.ValueOperations<String,String> values =
+                mock(org.springframework.data.redis.core.ValueOperations.class);
+        when(redis.opsForValue()).thenReturn(values);
+        String task = "export_1234567890abcdef";
+        when(values.get("queue_msg:" + task)).thenReturn("42:7");
+        when(values.get("failure_notice_pending:" + task)).thenReturn("42");
+        var producer = new ExportJobProducer(redis, null, "queue", null, null, mock(ExportAccess.class));
+        var messenger = mock(BotMessenger.class);
+        runTaskMessageActions(messenger);
+        var notifier = new BotExportStatusNotifier(producer, messenger, new BotI18n(messageSource()),
+                mock(BotUserUpserter.class));
+        var ownerAlerts = mock(OwnerAlerts.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(notifier, "ownerAlerts", ownerAlerts);
+        assertThrows(IllegalStateException.class, () -> notifier.handle(StatsEventPayload.builder()
+                .type(StatsEventType.EXPORT_FAILED).taskId(task).botUserId(42L).source("bot").build()));
+        verify(ownerAlerts).exportFailed(42L, null);
+        verify(messenger, never()).tryEditMessageWithOutcome(anyLong(), anyInt(), anyString(), any());
+    }
+
+    @Test
     void confirmedWorkerFailureKeepsItsOwnRecoveryButtonInsteadOfRepeatingTheError() {
         var redis = mock(org.springframework.data.redis.core.StringRedisTemplate.class);
         org.springframework.data.redis.core.ValueOperations<String,String> values =
@@ -43,6 +65,23 @@ class BotExportStatusNotifierTest {
         notifier.handle(StatsEventPayload.builder().type(StatsEventType.EXPORT_FAILED)
                 .taskId(task).botUserId(42L).source("bot").build());
         verify(messenger).deleteSensitiveMessage(42L, 7);
+        verify(messenger, never()).tryEditMessageWithOutcome(anyLong(), anyInt(), anyString(), any());
+    }
+
+    @Test
+    void undeletableCardDoesNotRepeatConfirmedFailureOrOfferASecondButton() {
+        var producer = mock(ExportJobProducer.class);
+        var messenger = mock(BotMessenger.class);
+        runTaskMessageActions(messenger);
+        var users = mock(BotUserUpserter.class);
+        when(users.resolveLanguage(42L)).thenReturn(BotLanguage.RU);
+        when(producer.getQueueMessageRef("task")).thenReturn(new ExportJobProducer.QueueMessageRef(42L, 7));
+        when(producer.hasFailureNotice("task", 42L)).thenReturn(true);
+        when(messenger.deleteSensitiveMessage(42L, 7)).thenReturn(false);
+        var notifier = new BotExportStatusNotifier(producer, messenger, new BotI18n(messageSource()), users);
+        notifier.handle(StatsEventPayload.builder().type(StatsEventType.EXPORT_FAILED)
+                .taskId("task").botUserId(42L).source("bot").build());
+        verify(messenger).tryEditMessageWithoutKeyboardWithOutcome(42L, 7, "Статус экспорта task в отдельном сообщении.");
         verify(messenger, never()).tryEditMessageWithOutcome(anyLong(), anyInt(), anyString(), any());
     }
 

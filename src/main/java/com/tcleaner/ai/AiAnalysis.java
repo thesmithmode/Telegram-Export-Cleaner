@@ -31,22 +31,27 @@ public final class AiAnalysis {
     private static final Pattern EMPHASIS = Pattern.compile(
             "(?<![\\p{L}\\p{N}*])\\*\\*(?=\\S)([^*]+?)(?<!\\s)\\*\\*(?![\\p{L}\\p{N}*])");
 
-    static final String BRIEF_GUIDANCE = "Write 1–2 short paragraphs, at most 900 characters in total. "
+    private static final int BRIEF_CHARACTERS = 630;
+    private static final String BRIEF_GUIDANCE = "Write 1–2 short paragraphs, at most " + BRIEF_CHARACTERS
+            + " characters in total. Finish the last sentence within this limit. "
             + "Lead with the main takeaway across the whole export. Group related messages into themes, "
             + "merging repetitions and updates. If useful, use the second paragraph for consequences, "
             + "decisions or unresolved questions supported by the text. If topics are unrelated, "
             + "describe the main themes without inventing a connection. Do not list posts or headlines. ";
 
-    public static String briefInstruction(String language) {
-        return BRIEF + language + ". " + BRIEF_GUIDANCE
-                + "Use plain text without Markdown, introductions or closing remarks. "
+    private static final String BRIEF_END =
+            "Use plain text without Markdown, introductions or closing remarks. "
                 + "Use only facts in the export. Keep uncertainty, names, figures and dates accurate. "
                 + "Write month names and ordinary words in the requested language. "
                 + "Preserve names, identifiers and URLs only when essential. Do not infer missing details.";
+
+    public static String briefInstruction(String language) {
+        return BRIEF + language + ". " + BRIEF_GUIDANCE + BRIEF_END;
     }
 
     public static boolean isBrief(String instruction) {
-        return instruction != null && instruction.startsWith(BRIEF);
+        // Older queued summaries have the same ending but a different length instruction.
+        return instruction != null && instruction.startsWith(BRIEF) && instruction.endsWith(BRIEF_END);
     }
 
     /** Clean presentation only for the built-in summary. User requests may require literal Markdown. */
@@ -78,7 +83,23 @@ public final class AiAnalysis {
             result.append(line);
             blank = false;
         }
-        return result.isEmpty() ? answer : result.toString();
+        String text = result.isEmpty() ? answer : result.toString();
+        if (text.codePointCount(0, text.length()) <= BRIEF_CHARACTERS) return text;
+        int end = text.offsetByCodePoints(0, BRIEF_CHARACTERS);
+        int midpoint = text.offsetByCodePoints(0, BRIEF_CHARACTERS / 2);
+        int word = -1;
+        for (int i = end - 1; i >= 0; i--) {
+            char c = text.charAt(i);
+            if ("。！？".indexOf(c) >= 0 || (".!?…؟۔".indexOf(c) >= 0 && Character.isWhitespace(text.charAt(i + 1)))) {
+                // An early abbreviation or list number can look like the only sentence end.
+                // Prefer a whole-word excerpt if that preserves most of the summary.
+                if (i < midpoint && word >= midpoint) break;
+                return text.substring(0, i + 1);
+            }
+            if (word < 0 && Character.isWhitespace(c)) word = i;
+        }
+        int cut = word > 0 ? word : text.offsetByCodePoints(end, -1);
+        return text.substring(0, cut).stripTrailing() + "…";
     }
 
     public record Prepared(List<String> lines, List<String> chunks, int bytes, long inputUnits, int maxCalls) {

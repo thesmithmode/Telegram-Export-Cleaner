@@ -3,7 +3,7 @@ from typing import AsyncIterator, Awaitable, Callable, List, Literal, Optional, 
 from datetime import datetime
 from enum import Enum
 from typing_extensions import TypedDict
-from pydantic import BaseModel, Field, ConfigDict, PrivateAttr, field_validator
+from pydantic import BaseModel, Field, ConfigDict, PrivateAttr, field_validator, model_validator
 
 
 class FromIdInfo(TypedDict):
@@ -105,6 +105,13 @@ class ExportRequest(BaseModel):
             f"Неверный формат даты: '{v}'. Ожидается YYYY-MM-DD, YYYY-MM-DDTHH:MM или YYYY-MM-DDTHH:MM:SS"
         )
 
+    @model_validator(mode="after")
+    def validate_preset_bounds(self) -> "ExportRequest":
+        if self.period_preset and (self.from_date is None or self.to_date is None):
+            raise ValueError("period_preset requires both from_date and to_date")
+        return self
+
+
 class MessageEntity(BaseModel):
 
     model_config = ConfigDict(
@@ -186,7 +193,7 @@ class ExportedMessage(BaseModel):
     # Media dimensions
     width: Optional[int] = Field(None, description="Media width")
     height: Optional[int] = Field(None, description="Media height")
-    duration: Optional[int] = Field(None, description="Media duration (seconds)")
+    duration: Optional[Union[int, float]] = Field(None, description="Media duration (seconds)")
 
 class SendResponsePayload(BaseModel):
 

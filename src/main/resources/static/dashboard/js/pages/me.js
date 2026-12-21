@@ -5,7 +5,7 @@
 (function () {
     "use strict";
 
-    const { fetchJson, formatNumber, formatBytes, readPeriodFromUrl,
+    const { fetchJson, chatLabel, formatNumber, formatBytes, readPeriodFromUrl,
             setKpi, setKpiDelta, setKpiMeta, setCountBadge,
             renderKpiSparkline, renderStatsBar, renderStatusDoughnut,
             renderTimeseries, initSortableTable, onReady } = window.Dashboard || {};
@@ -48,7 +48,7 @@
         }
         for (const r of rows) {
             tbody.appendChild(tr([
-                r.chatTitle || r.canonicalChatId || "—",
+                chatLabel(r),
                 formatNumber(r.exportCount || 0),
                 formatNumber(r.totalMessages || 0),
                 formatBytes(r.totalBytes || 0),
@@ -65,7 +65,7 @@
         for (const r of rows) {
             tbody.appendChild(tr([
                 r.startedAt || "—",
-                r.chatTitle || r.canonicalChatId || "—",
+                chatLabel(r),
                 r.status || "—",
                 formatNumber(r.messagesCount || 0),
             ]));
@@ -73,12 +73,12 @@
     }
 
     function chatsSortValue(c, key) {
-        if (key === "chat") { return c.chatTitle || String(c.canonicalChatId || ""); }
+        if (key === "chat") { return chatLabel(c); }
         return c[key];
     }
 
     function eventsSortValue(e, key) {
-        if (key === "chat") { return e.chatTitle || String(e.canonicalChatId || ""); }
+        if (key === "chat") { return chatLabel(e); }
         return e[key];
     }
 

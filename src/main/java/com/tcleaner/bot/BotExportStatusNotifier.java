@@ -19,6 +19,7 @@ public class BotExportStatusNotifier {
 
     private static final Logger log = LoggerFactory.getLogger(BotExportStatusNotifier.class);
 
+    @org.springframework.beans.factory.annotation.Autowired private OwnerAlerts ownerAlerts;
     private final ExportJobProducer jobProducer;
     private final BotMessenger messenger;
     private final BotI18n i18n;
@@ -42,6 +43,9 @@ public class BotExportStatusNotifier {
         if (payload.getTaskId() == null || payload.getTaskId().isBlank()) {
             return;
         }
+        if (type == StatsEventType.EXPORT_FAILED && ownerAlerts != null) {
+            ownerAlerts.exportFailed(payload.getBotUserId(), payload.getError());
+        }
         if (resolveMessage(payload) == null) {
             return;
         }
@@ -53,6 +57,10 @@ public class BotExportStatusNotifier {
                 return;
             }
             long userId = payload.getBotUserId() == null ? message.chatId() : payload.getBotUserId();
+            if (type == StatsEventType.EXPORT_FAILED
+                    && jobProducer.isFailureNoticePending(payload.getTaskId(), message.chatId())) {
+                throw new IllegalStateException("Waiting for worker failure notice");
+            }
             // The delivered file already has a localized caption and the recap button.
             // Only retire the bot's own progress card. Keep the edit fallback on failure.
             boolean delivered = switch (type) {
@@ -67,13 +75,13 @@ public class BotExportStatusNotifier {
             BotLanguage lang = userUpserter.resolveLanguage(userId);
             String messageKey = switch (type) {
                 case EXPORT_CANCELLED -> "bot.cancel.ok";
-                case EXPORT_FAILED -> "bot.task.failed";
+                case EXPORT_FAILED -> delivered ? "bot.task.status_sent" : "bot.task.failed";
                 default -> "bot.task.completed";
             };
             String text = i18n.msg(lang, messageKey, payload.getTaskId());
             BotMessenger.EditOutcome outcome;
             String callback = BotKeyboards.RANGE_AGAIN + payload.getTaskId();
-            if (type == StatsEventType.EXPORT_FAILED && payload.getSubscriptionId() == null
+            if (type == StatsEventType.EXPORT_FAILED && !delivered && payload.getSubscriptionId() == null
                     && callback.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= 64) {
                 var choose = InlineKeyboardButton.builder().text(i18n.msg(lang, "bot.button.choose_period"))
                         .callbackData(callback).build();

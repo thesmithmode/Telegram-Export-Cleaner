@@ -20,6 +20,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -48,7 +49,7 @@ class TelegramLoginServiceTest {
 
         assertThat(result.role()).isEqualTo(DashboardRole.ADMIN);
         assertThat(result.user()).isSameAs(stored);
-        verify(botUserUpserter, never()).upsert(any(Long.class), any(), any(), any());
+        verifyNoInteractions(botUserUpserter);
         verify(userService).findOrCreate(ADMIN_TG_ID, "Admin", "admin", DashboardRole.ADMIN, null);
     }
 
@@ -63,16 +64,34 @@ class TelegramLoginServiceTest {
 
         assertThat(result.role()).isEqualTo(DashboardRole.USER);
         assertThat(result.user()).isSameAs(stored);
-        verify(botUserUpserter).upsert(eq(USER_TG_ID), eq("alice"), eq("Alice"),
+        verify(botUserUpserter).upsertProfile(eq(USER_TG_ID), eq("alice"), eq("Alice"),
                 eq(Instant.ofEpochSecond(1700000000L)));
         verify(userService).findOrCreate(USER_TG_ID, "Alice", "alice", DashboardRole.USER, USER_TG_ID);
+    }
+
+    @Test
+    void miniAppPreservesFullTelegramNameInBotProfile() {
+        var data = new TelegramMiniAppLoginData(Map.of("auth_date", "1700000000"),
+                Map.of("id", USER_TG_ID, "username", "alice", "first_name", "Alice", "last_name", "Smith"));
+        service.loginOrCreate(data, ADMIN_TG_ID);
+        verify(botUserUpserter).upsertProfile(USER_TG_ID, "alice", "Alice Smith", Instant.ofEpochSecond(1700000000L));
+        verify(userService).findOrCreate(USER_TG_ID, "Alice", "alice", DashboardRole.USER, USER_TG_ID);
+    }
+
+    @Test
+    void miniAppWithoutUsernameRecordsCompleteProfile() {
+        var data = new TelegramMiniAppLoginData(Map.of("auth_date", "1700000000"),
+                Map.of("id", USER_TG_ID, "first_name", "Alice"));
+        service.loginOrCreate(data, ADMIN_TG_ID);
+        verify(botUserUpserter).upsertProfile(USER_TG_ID, null, "Alice", Instant.ofEpochSecond(1700000000L));
+        verify(botUserUpserter, never()).upsert(any(Long.class), any(), any(), any());
     }
 
     @Test
     void userLogin_propagatesUpsertException_andSkipsFindOrCreate() {
         TelegramMiniAppLoginData data = loginData(USER_TG_ID, "bob", "Bob", 1700000000L);
         doThrow(new RuntimeException("DB down"))
-                .when(botUserUpserter).upsert(any(Long.class), any(), any(), any());
+                .when(botUserUpserter).upsertProfile(any(Long.class), any(), any(), any());
 
         assertThatThrownBy(() -> service.loginOrCreate(data, ADMIN_TG_ID))
                 .isInstanceOf(RuntimeException.class)

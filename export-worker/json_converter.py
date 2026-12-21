@@ -3,6 +3,7 @@ import logging
 from typing import Optional, List, Any
 
 from pyrogram import types as pyrogram_types
+from pyrogram.enums import MessageMediaType
 from models import ExportedMessage, MessageEntity as MessageEntityModel
 
 logger = logging.getLogger(__name__)
@@ -145,6 +146,9 @@ class MessageConverter:
                     "peer_type": "user",
                     "peer_id": message.from_user.id
                 }
+            elif isinstance(sender := getattr(message, "sender_chat", None), pyrogram_types.Chat):
+                exported.from_user = sender.title
+                exported.from_id = {"peer_type": sender.type.value, "peer_id": sender.id}
 
             # Text entities (formatting)
             entities = message.entities or message.caption_entities
@@ -153,37 +157,31 @@ class MessageConverter:
                     entities
                 )
 
-            # Media
-            if message.media:
-                media_type = MessageConverter.get_media_type(message.media)
-                if media_type:
-                    exported.media_type = media_type
+            # Kurigram stores the kind in media and the object in the named field.
+            media = message.media
+            if isinstance(media, MessageMediaType):
+                media = getattr(message, media.value, None)
+            media_type = MessageConverter.get_media_type(media)
+            if media_type:
+                exported.media_type = media_type
+                if media_type in {"photo", "video", "audio", "voice", "document", "animation", "sticker"}:
+                    setattr(exported, media_type, getattr(media, "file_name", None))
+                exported.width = getattr(media, "width", None)
+                exported.height = getattr(media, "height", None)
+                exported.duration = getattr(media, "duration", None)
 
-                    # Store filename only for known model fields
-                    known_media_fields = {"photo", "video", "audio", "voice", "document", "animation", "sticker"}
-                    if media_type in known_media_fields:
-                        if hasattr(message.media, 'file_name') and message.media.file_name:
-                            setattr(exported, media_type, message.media.file_name)
-
-                    # Media dimensions
-                    if hasattr(message.media, 'width'):
-                        exported.width = message.media.width
-                    if hasattr(message.media, 'height'):
-                        exported.height = message.media.height
-                    if hasattr(message.media, 'duration'):
-                        exported.duration = message.media.duration
-
-            # Forwarded message info
-            if message.forward_from or message.forward_sender_name:
-                if message.forward_from:
-                    exported.forward_from = MessageConverter.get_user_display_name(
-                        message.forward_from
-                    )
-                else:
-                    exported.forward_from = message.forward_sender_name
-
-            if message.forward_date:
-                exported.forward_date = message.forward_date.isoformat()
+            # Use forward_origin instead of Kurigram's deprecated forward_* properties.
+            if isinstance(message, pyrogram_types.Message):
+                origin = message.forward_origin
+                user = getattr(origin, "sender_user", None)
+                chat = getattr(origin, "chat", None) or getattr(origin, "sender_chat", None)
+                name = getattr(origin, "sender_user_name", None) or getattr(chat, "title", None)
+                date = getattr(origin, "date", None)
+            else:
+                user, name, date = message.forward_from, message.forward_sender_name, message.forward_date
+            exported.forward_from = MessageConverter.get_user_display_name(user) if user else name
+            if date:
+                exported.forward_date = date.isoformat()
 
             # Edited message info
             if message.edit_date:

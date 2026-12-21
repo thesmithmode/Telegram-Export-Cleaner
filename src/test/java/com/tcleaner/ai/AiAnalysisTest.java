@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -13,6 +14,39 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class AiAnalysisTest {
     private static final AiProviders.Model MODEL = new AiProviders.Model("fixture", 28_000,
             BigDecimal.ONE, BigDecimal.valueOf(2));
+
+    @Test
+    void onlyBuiltInSummaryIsLimitedAndNeverSplitsSurrogates() {
+        String prompt = AiAnalysis.briefInstruction("Russian");
+        String text = "Задача выполнена. " + "🌿".repeat(650);
+        assertThat(AiAnalysis.presentAnswer(prompt, text)).isEqualTo("Задача выполнена.");
+        assertThat(AiAnalysis.presentAnswer(prompt, "🌿".repeat(630))).isEqualTo("🌿".repeat(630));
+        assertThat(AiAnalysis.presentAnswer(prompt, "🌿".repeat(631))).isEqualTo("🌿".repeat(629) + "…");
+        assertThat(AiAnalysis.presentAnswer(prompt, "成交。" + "甲".repeat(640))).isEqualTo("成交。");
+        assertThat(AiAnalysis.presentAnswer("Summarize the main points briefly in natural English. List everyone.", text))
+                .isEqualTo(text);
+        String list = "**Alice**\n".repeat(900) + "Bob";
+        assertThat(AiAnalysis.presentAnswer("List every customer", list)).isEqualTo(list);
+    }
+
+    @Test
+    void earlyAbbreviationCannotDiscardTheRestOfTheBrief() {
+        String prompt = AiAnalysis.briefInstruction("English");
+        for (String prefix : List.of("Dr. Smith ", "г. Москва ", "1. Item ", "Prof. García ")) {
+            String answer = AiAnalysis.presentAnswer(prompt, prefix + "word ".repeat(140));
+            assertThat(answer).startsWith(prefix).endsWith("word…").hasSizeBetween(620, 630);
+        }
+    }
+
+    @Test
+    void briefFallsBackToWholeWordsWithoutTreatingDecimalPointAsSentenceEnd() {
+        String prompt = AiAnalysis.briefInstruction("Russian");
+        String prefix = "Версия 3.14 готова";
+        String text = prefix + " " + "я".repeat(640);
+        assertThat(AiAnalysis.presentAnswer(prompt, text)).isEqualTo(prefix + "…");
+        assertThat(AiAnalysis.presentAnswer(null, text)).isEqualTo(text);
+        assertThat(AiAnalysis.presentAnswer(prompt, " \n\n")).isEqualTo(" \n\n");
+    }
 
     @Test
     void briefPresentationPreservesCodeQuotesUrlsAndUnpairedDelimiters() {

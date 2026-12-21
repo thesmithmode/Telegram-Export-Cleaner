@@ -432,6 +432,39 @@ class SubscriptionSchedulerTest {
         assertThat(scheduler.isInDesiredWindow(sub, now)).isFalse();
     }
 
+    @Test
+    void earlyMidnightDispatchCannotDriftEarlierEachDay() {
+        Instant first = ZonedDateTime.of(2026, 1, 15, 23, 58, 0, 0, MSK).toInstant();
+        ChatSubscription sub = activeSub(204L, 1L, 1L, 24, "00:03", first.minusSeconds(86400), first);
+        Instant next = first.plusSeconds(86400);
+        Instant early = next.minusSeconds(300);
+        assertThat(scheduler.isInDesiredWindow(sub, early) && scheduler.isPeriodElapsed(sub, early)).isFalse();
+        assertThat(scheduler.isInDesiredWindow(sub, next) && scheduler.isPeriodElapsed(sub, next)).isTrue();
+    }
+
+    @Test
+    void midnightBufferDoesNotExpandForAPreviousRunJustAfterMidnight() {
+        Instant first = ZonedDateTime.of(2026, 1, 15, 0, 0, 0, 0, MSK).toInstant();
+        ChatSubscription sub = activeSub(205L, 1L, 1L, 24, "00:03", first.minusSeconds(86400), first);
+        Instant start = first.plusSeconds(86400 - 120);
+        assertThat(scheduler.isInDesiredWindow(sub, start.minusSeconds(1))).isFalse();
+        assertThat(scheduler.isInDesiredWindow(sub, start) && scheduler.isPeriodElapsed(sub, start)).isTrue();
+    }
+
+    @Test
+    void recurringMidnightSlotCanCatchUpAfterTheFirstRunWindow() {
+        Instant noon = ZonedDateTime.of(2026, 1, 15, 12, 0, 0, 0, MSK).toInstant();
+        Instant last = noon.minusSeconds(36 * 3600);
+        ChatSubscription sub = activeSub(203L, 1L, 1L, 24, "00:03", last.minusSeconds(86400), last);
+        assertThat(scheduler.isPeriodElapsed(sub, noon)).isTrue();
+        assertThat(scheduler.isInDesiredWindow(sub, noon)).isTrue();
+        sub.setLastSuccessAt(null);
+        sub.setLastRunAt(last);
+        assertThat(scheduler.isInDesiredWindow(sub, noon)).isTrue();
+        sub.setLastRunAt(noon.minusSeconds(3600));
+        assertThat(scheduler.isPeriodElapsed(sub, noon)).isFalse();
+    }
+
     // ─── isInStrictFirstRunWindow через isPeriodElapsed (anchor=null) ────────
 
     @Test

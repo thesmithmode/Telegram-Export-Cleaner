@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 import aiosqlite
 
 from models import ExportedMessage
-from message_cache import MessageCache
+from message_cache import MessageCache, _CHAT_META_SIZE_SELECT_SQL
 
 def _make_msg(msg_id: int, text: str = "", date: str = "2025-01-01T00:00:00") -> ExportedMessage:
     return ExportedMessage(id=msg_id, type="message", date=date, text=text or f"msg_{msg_id}")
@@ -29,6 +29,34 @@ async def cache(tmp_path):
     await c.close()
 
 class TestStoreAndRetrieve:
+
+    @pytest.mark.asyncio
+    async def test_incremental_size_for_new_batches_and_exact_recount_for_edits(self, cache):
+        async def check_totals():
+            async with cache._db.execute(_CHAT_META_SIZE_SELECT_SQL, (123, 7)) as cur:
+                expected = await cur.fetchone()
+            async with cache._db.execute(
+                "SELECT msg_count, size_bytes FROM chat_meta WHERE chat_id=123 AND topic_id=7"
+            ) as cur:
+                assert await cur.fetchone() == expected
+
+        await cache.store_messages(123, _make_messages([51, 52]), topic_id=8)
+        await cache.store_messages(123, _make_messages([100, 101]), topic_id=7)
+        with patch.object(cache._db, "execute", wraps=cache._db.execute) as execute:
+            for start in range(90, 0, -10):
+                await cache.store_messages(123, [_make_msg(i, "Текст 🌍") for i in range(start, start + 10)],
+                                           topic_id=7)
+            await cache.store_messages(123, _make_messages([103, 102]), topic_id=7)
+            assert all(call.args[0] != _CHAT_META_SIZE_SELECT_SQL for call in execute.call_args_list)
+        await check_totals()
+        await cache.store_messages(123, [_make_msg(52, "edited"), _make_msg(104)], topic_id=7)
+        await check_totals()
+        await cache.store_messages(123, [_make_msg(105), _make_msg(105, "آخر")], topic_id=7)
+        await check_totals()
+        await cache._db.execute("DELETE FROM chat_meta WHERE chat_id=123 AND topic_id=7")
+        await cache._db.commit()
+        await cache.store_messages(123, [_make_msg(106)], topic_id=7)
+        await check_totals()
 
     @pytest.mark.asyncio
     async def test_store_and_retrieve_messages(self, cache):
@@ -64,13 +92,14 @@ class TestStoreAndRetrieve:
         assert retrieved[0].text == "version 2"
 
     @pytest.mark.asyncio
-    async def test_legacy_canonical_cache_is_invalidated_once(self, tmp_path):
+    @pytest.mark.parametrize("old_version", ["1", "unknown"])
+    async def test_legacy_canonical_cache_is_invalidated_once(self, tmp_path, old_version):
         db_path = str(tmp_path / "legacy_content.db")
         first = MessageCache(db_path=db_path)
         await first.initialize()
         await first.store_messages(123, [_make_msg(1, text="legacy")])
         await first._db.execute(
-            "UPDATE cache_metadata SET value='1' WHERE key='canonical_content_version'"
+            "UPDATE cache_metadata SET value=? WHERE key='canonical_content_version'", (old_version,)
         )
         await first._db.commit()
         await first.close()
@@ -100,36 +129,68 @@ class TestStoreAndRetrieve:
             await final.close()
 
     @pytest.mark.asyncio
-    async def test_version_migration_clears_artifact_only_partial_state(self, tmp_path):
-        db_path = str(tmp_path / "partial_content.db")
-        artifact_dir = tmp_path / "artifacts"
-        artifact_dir.mkdir()
-        artifact_path = artifact_dir / "stale.txt"
-        artifact_path.write_text("stale", encoding="utf-8")
-
-        first = MessageCache(db_path=db_path, artifact_dir=str(artifact_dir))
+    @pytest.mark.parametrize("version", ["2", "3"])
+    async def test_optional_metadata_preserves_text_and_checked_gaps(self, tmp_path, version):
+        db_path = str(tmp_path / "compatible.db")
+        first = MessageCache(db_path=db_path)
         await first.initialize()
-        await first._db.execute(
-            """
-            INSERT INTO export_artifacts(
-                chat_id, topic_id, scope, format_version, coverage_max_id,
-                message_count, file_size, file_path, last_accessed, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (123, 0, "full", 1, 1, 1, 5, str(artifact_path), time.time(), time.time()),
-        )
-        await first._db.execute(
-            "UPDATE cache_metadata SET value='1' WHERE key='canonical_content_version'"
-        )
-        await first._db.commit()
-        await first.close()
+        try:
+            await first.store_messages(123, [_make_msg(1, text="cached")])
+            await first.mark_id_range_checked(123, 2, 5)
+            await first._db.execute(
+                "UPDATE cache_metadata SET value=? WHERE key='canonical_content_version'", (version,)
+            )
+            await first._db.commit()
+        finally:
+            await first.close()
 
-        migrated = MessageCache(db_path=db_path, artifact_dir=str(artifact_dir))
+        reopened = MessageCache(db_path=db_path)
+        reopened.redis_client = AsyncMock()
+        await reopened.initialize()
+        try:
+            assert [msg.text for msg in await reopened.get_messages(123, 1, 5)] == ["cached"]
+            assert await reopened.get_cached_ranges(123) == [[1, 1]]
+            assert await reopened.get_missing_ranges(123, 1, 5) == []
+            reopened.redis_client.delete.assert_not_awaited()
+        finally:
+            await reopened.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("version,keep", [("1", False), ("2", True), ("3", True)])
+    async def test_version_migration_handles_artifact_only_partial_state(self, tmp_path, version, keep):
+        from pathlib import Path
+
+        options = dict(
+            db_path=str(tmp_path / "partial_content.db"),
+            artifact_dir=str(tmp_path / "artifacts"),
+            artifact_enabled=True,
+            artifact_min_bytes=1,
+        )
+        source = tmp_path / "export.txt"
+        source.write_bytes(b"cached")
+        first = MessageCache(**options)
+        await first.initialize()
+        try:
+            saved = await first.save_full_export_artifact(123, 0, 1, 1, str(source))
+            assert saved is not None
+            artifact_path = Path(saved[0])
+            assert artifact_path.read_bytes() == b"cached"
+            await first._db.execute(
+                "UPDATE cache_metadata SET value=? WHERE key='canonical_content_version'", (version,)
+            )
+            await first._db.commit()
+        finally:
+            await first.close()
+
+        migrated = MessageCache(**options)
         await migrated.initialize()
         try:
             async with migrated._db.execute("SELECT COUNT(*) FROM export_artifacts") as cur:
-                assert (await cur.fetchone())[0] == 0
-            assert not artifact_path.exists()
+                assert (await cur.fetchone())[0] == int(keep)
+            assert artifact_path.exists() == keep
+            assert await migrated.get_full_export_artifact(123, 0, 1, 1) == (saved if keep else None)
+            if keep:
+                assert artifact_path.read_bytes() == b"cached"
         finally:
             await migrated.close()
 
@@ -1931,6 +1992,11 @@ class TestStoreMessagesAtomicity:
             "в ещё-не-закоммиченной транзакции, что невозможно после фикса."
         )
         assert await cache.get_cached_ranges(CHAT) == [[1, 3]]
+
+        async with cache._db.execute("SELECT msg_count, size_bytes FROM chat_meta WHERE chat_id=?", (CHAT,)) as cur:
+            meta = await cur.fetchone()
+        async with cache._db.execute(_CHAT_META_SIZE_SELECT_SQL, (CHAT, 0)) as cur:
+            assert meta == await cur.fetchone()
 
 class TestMarkDateRangeChecked:
 

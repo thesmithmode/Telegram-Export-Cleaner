@@ -40,6 +40,13 @@ public class BotUser {
     @Column(name = "display_name")
     private String displayName;
 
+    // The original profile clock tracks username observations, including removal.
+    @Column(name = "profile_seen_at")
+    private Instant profileSeenAt;
+
+    @Column(name = "display_name_seen_at")
+    private Instant displayNameSeenAt;
+
     @Column(name = "first_seen", nullable = false)
     private Instant firstSeen;
 

@@ -30,6 +30,53 @@ def _make_mock_java_client():
     return client
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("java_wins", [True, False])
+async def test_late_progress_card_reconciled_with_queue_reference(monkeypatch, java_wins):
+    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
+    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+    worker = ExportWorker()
+    worker.control_redis = redis
+    worker.java_client = _make_mock_java_client()
+    worker._get_queue_message_id = AsyncMock(return_value=None)
+    job = ExportRequest(task_id="progress", user_id=42, user_chat_id=123, chat_id=100)
+    tracker = await worker._create_tracker(job)
+    worker.java_client.send_progress_update.side_effect = [None, 77, 77]
+    await tracker.start(total=100)
+    if java_wins:
+        await redis.set("queue_msg:progress", "123:55")
+    await tracker.track(10)
+    expected = 55 if java_wins else 77
+    assert await redis.get("queue_msg:progress") == f"123:{expected}"
+    assert tracker.message_id == expected
+    await tracker.finalize(100)
+    assert worker.java_client.send_progress_update.await_args.kwargs["progress_message_id"] == expected
+    if java_wins:
+        worker.java_client.delete_progress_message.assert_awaited_once_with(123, 77)
+    await redis.aclose()
+
+
+@pytest.mark.parametrize("redis_offline", [False, True])
+async def test_progress_final_edit_uses_concurrent_java_card(monkeypatch, redis_offline):
+    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
+    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+    worker = ExportWorker()
+    worker.control_redis = redis
+    worker.java_client = _make_mock_java_client()
+    worker._get_queue_message_id = AsyncMock(return_value=None)
+    job = ExportRequest(task_id="progress", user_id=42, user_chat_id=123, chat_id=100)
+    tracker = await worker._create_tracker(job)
+    worker.java_client.send_progress_update.side_effect = [77 if redis_offline else None, 77, 55]
+    with patch.object(redis, "pipeline", side_effect=ConnectionError()):
+        await tracker.start(total=100)
+    await redis.set("queue_msg:progress", "123:55")
+    await tracker.finalize(100)
+    assert tracker.message_id == 55
+    assert worker.java_client.send_progress_update.await_args.kwargs["progress_message_id"] == 55
+    worker.java_client.delete_progress_message.assert_awaited_once_with(123, 77)
+    await redis.aclose()
+
+
 def _assert_queue_message_ref_state_written(worker, task_id):
     pipe_set_calls = worker._test_pipe.set.call_args_list
     message_refs = [c for c in pipe_set_calls if c.args[:1] == (f"queue_msg:{task_id}",)]
@@ -197,7 +244,7 @@ class TestQueueMessageReferencePersistence:
         assert pipe.set.call_args_list[0].args == (
             "queue_msg:persist_queue_ref", "123:77"
         )
-        assert pipe.set.call_args_list[0].kwargs == {"ex": 24 * 60 * 60}
+        assert pipe.set.call_args_list[0].kwargs == {"ex": 24 * 60 * 60, "nx": True}
         assert pipe.set.call_args_list[1].args == (
             "queue_msg_ref_state:persist_queue_ref", "stored"
         )
@@ -499,12 +546,15 @@ class TestExportWorkerInitialization:
             mock_java = AsyncMock()
             mock_java_creator.return_value = mock_java
 
-            result = await worker.initialize()
-
-            assert result is True
-            assert worker.queue_consumer is not None
-            assert worker.telegram_client is not None
-            assert worker.java_client is not None
+            try:
+                assert await worker.initialize() is True
+                assert worker.queue_consumer is not None
+                assert worker.telegram_client is not None
+                assert worker.java_client is not None
+                assert mock_java.scheduled_ack_journal is worker._delivery_journal
+                mock_java.retry_scheduled_acks.assert_not_awaited()
+            finally:
+                await worker.cleanup()
 
     @pytest.mark.asyncio
     async def test_initialize_queue_failure(self):
@@ -614,6 +664,10 @@ async def test_recovery_review_notifies_exhausted_safe_job_only():
     worker.queue_consumer.mark_job_failed = AsyncMock(return_value=True)
     worker.java_client = AsyncMock()
 
+    await worker._notify_recovery_review_failures()
+
+    # The shared list may outlive this record's individual retention period.
+    redis.exists.return_value = 0
     await worker._notify_recovery_review_failures()
 
     worker.queue_consumer.mark_job_failed.assert_awaited_once()
@@ -731,6 +785,21 @@ def test_log_memory_usage_cgroup_host_fallback_and_psutil_error(caplog, monkeypa
     monkeypatch.setattr("main.psutil.virtual_memory", lambda: (_ for _ in ()).throw(OSError("proc")))
     worker.log_memory_usage("ERROR")
     assert "Could not get resource stats" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_scheduled_export_skips_card_wait_but_recovers_saved_reference():
+    worker = ExportWorker()
+    job = ExportRequest(task_id="sub_123", source="subscription", subscription_id=7,
+                        user_id=42, user_chat_id=42, chat_id=100)
+    worker.control_redis = AsyncMock()
+    worker.control_redis.get.side_effect = [None, "42:73", RuntimeError("offline"), "42:75"]
+    with patch("main.asyncio.sleep", new=AsyncMock()) as sleep:
+        assert await worker._get_queue_message_id(job) is None
+        sleep.assert_not_awaited()
+        assert await worker._get_queue_message_id(job) == 73
+        assert await worker._get_queue_message_id(job) == 75
+        sleep.assert_awaited_once_with(0.1)
 
 
 @pytest.mark.asyncio
@@ -995,6 +1064,44 @@ async def test_process_job_deadline_distinguishes_early_timeout_delivery_cancel_
     await worker._process_job_with_deadline(job)
     worker._handle_unexpected_error.assert_awaited_once()
     assert worker._executing_job is None
+
+
+@pytest.mark.asyncio
+async def test_deadline_redis_outage_schedules_staging_recovery(monkeypatch):
+    worker = ExportWorker()
+    job = ExportRequest(task_id="deadline-outage", user_id=1, chat_id=2)
+    monkeypatch.setattr("main.settings.JOB_TIMEOUT", 0.001)
+    worker.queue_consumer = MagicMock(recovery_pending=False)
+    worker.control_redis = AsyncMock()
+    worker.control_redis.exists.side_effect = ConnectionError("Redis unavailable")
+
+    async def slow(_job):
+        await asyncio.sleep(0.1)
+
+    worker.process_job = slow
+    with pytest.raises(ConnectionError):
+        await worker._process_job_with_deadline(job)
+    assert worker.queue_consumer.recovery_pending
+
+
+@pytest.mark.asyncio
+async def test_worker_starts_with_utc_telegram_dates(monkeypatch):
+    import datetime
+
+    import main
+
+    if not hasattr(time, "tzset"):
+        pytest.skip("Unix timezone support required")
+    try:
+        with monkeypatch.context() as patcher:
+            patcher.setenv("TZ", "MSK-3")
+            time.tzset()
+            patcher.setattr(main.settings, "JAVA_API_KEY", "")
+            with pytest.raises(SystemExit):
+                await main.main()
+            assert datetime.datetime.fromtimestamp(0) == datetime.datetime(1970, 1, 1)
+    finally:
+        time.tzset()
 
 
 def test_message_count_timeout_budget_is_bounded_and_never_shortens_base():
@@ -3432,6 +3539,7 @@ async def test_failed_access_pending_redis_retries_from_journal_without_second_n
     assert job.task_id in restarted._pending_deliveries
     persisted = restarted._pending_deliveries[job.task_id]
     assert set(persisted) == {"job", "failure_code"}
+    assert persisted["failure_code"] == "ACCESS_DENIED"
     assert set(persisted["job"]) == {
         "task_id", "user_id", "chat_id", "topic_id", "source", "subscription_id",
     }
@@ -3527,7 +3635,8 @@ async def test_watchdog_after_completed_commit_does_not_replace_success_with_tim
 
 
 @pytest.mark.asyncio
-async def test_failure_after_accepted_cancel_commits_only_cancellation(monkeypatch, tmp_path):
+@pytest.mark.parametrize("lost_reply", [False, True])
+async def test_failure_after_accepted_cancel_commits_only_cancellation(monkeypatch, tmp_path, lost_reply):
     monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
     redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
     job = ExportRequest(task_id="failed-while-cancelling", user_id=41, user_chat_id=41, chat_id=100)
@@ -3544,8 +3653,26 @@ async def test_failure_after_accepted_cancel_commits_only_cancellation(monkeypat
         await redis.sadd("staging:jobs", job.task_id)
         await redis.set(f"staging:meta:{job.task_id}", json.dumps({"queue": queue.staging_name, "payload": payload}))
         await redis.set(f"cancel_export:{job.task_id}", "1")
-        await worker._record_delivery_failure(job, "Export failed")
+        if lost_reply:
+            commit = queue.mark_job_cancelled
+
+            async def lose_ack(*args):
+                assert await commit(*args)
+                return False
+
+            monkeypatch.setattr(queue, "mark_job_cancelled", lose_ack)
+        await worker._handle_unexpected_error(job, RuntimeError("internal"))
         assert await queue.is_job_cancelled(job.task_id)
+        if lost_reply:
+            await redis.delete(f"job:completed:{job.task_id}", f"job:cancelled_event:{job.task_id}")
+            restarted = ExportWorker()
+            restarted.queue_consumer = queue
+            restarted._delivery_journal = worker._delivery_journal
+            restarted._pending_deliveries = worker._delivery_journal.pending()
+            await restarted._resume_confirmed_deliveries()
+            assert not await redis.exists(f"job:failed:{job.task_id}")
+        worker.java_client.send_response.assert_not_awaited()
+        worker.java_client.notify_user_failure.assert_not_awaited()
         assert not await redis.exists(f"job:failed:{job.task_id}", f"cancel_export:{job.task_id}")
         assert not await redis.llen(queue.staging_name)
         assert worker._delivery_journal.pending() == {}
@@ -3576,3 +3703,234 @@ async def test_cancel_during_heartbeat_cancels_already_scheduled_count():
     with pytest.raises(asyncio.CancelledError):
         await worker._await_count_with_cancellation(job, pending)
     assert pending.cancelled()
+
+
+def _fail_card_check(transient, redis, job, outcome):
+    operation, prefix = ("set", "failure_notice_pending") if outcome == "fence_error" else ("get", "queue_msg")
+    original = getattr(redis, operation)
+
+    async def fail_card_check(key, *args, **kwargs):
+        if key == f"{prefix}:{job.task_id}":
+            raise ConnectionError("Redis connection lost")
+        return await original(key, *args, **kwargs)
+
+    transient.setattr(redis, operation, fail_card_check)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["cancel", "already_cancelled", "card", "no_card", "restart", "initial_fence",
+                                     "pending_failed", "pending_stored", "fence_error", "lookup_error"])
+async def test_manual_failure_awaits_redis_before_notice(monkeypatch, tmp_path, outcome):
+    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
+    worker = ExportWorker()
+    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+    worker.control_redis = redis
+    worker.java_client = AsyncMock()
+    worker.queue_consumer = QueueConsumer()
+    worker.queue_consumer.redis_client = redis
+    worker._delivery_journal = DeliveryJournal(tmp_path / "finalizations.db")
+    job = ExportRequest(task_id="export_1234567890abcdef", user_id=42, user_chat_id=42, chat_id=100, language="de")
+    try:
+        queue = worker.queue_consumer.staging_name
+        payload = job.model_dump_json()
+        await redis.rpush(queue, payload)
+        await redis.sadd("staging:jobs", job.task_id)
+        await redis.set(f"staging:meta:{job.task_id}", json.dumps({"queue": queue, "payload": payload}))
+        if outcome in ("cancel", "card"):
+            await redis.set(f"queue_msg:{job.task_id}", "42:123")
+        if outcome == "initial_fence":
+            await redis.set(f"queue_msg_ref_state:{job.task_id}", "missing_final")
+            with monkeypatch.context() as transient:
+                _fail_card_check(transient, redis, job, "fence_error")
+                await worker._handle_unexpected_error(job, TimeoutError())
+            assert not await redis.exists(settings.STATS_STREAM_KEY)
+        else:
+            await redis.set(settings.STATS_STREAM_KEY, "wrong-type")
+            await worker._handle_unexpected_error(job, TimeoutError())
+        assert job.task_id in worker._delivery_journal.pending()
+        worker.java_client.send_response.assert_not_awaited()
+        worker.java_client.notify_user_failure.assert_not_awaited()
+        assert not await redis.exists(f"failure_notice_pending:{job.task_id}")
+        if outcome in ("cancel", "already_cancelled"):
+            await redis.set(f"cancel_export:{job.task_id}", "1")
+        client = worker.java_client
+        if outcome in ("pending_failed", "pending_stored"):
+            state = f"queue_msg_ref_state:{job.task_id}"
+            await redis.set(state, "pending")
+
+            async def finish_card_during_notice(*args, **kwargs):
+                assert await redis.get(f"failure_notice_pending:{job.task_id}") == "42"
+                if outcome == "pending_stored":
+                    await redis.set(f"queue_msg:{job.task_id}", "42:123")
+                    await redis.set(state, "stored")
+                else:
+                    await redis.set(state, "missing_final")
+                return True
+
+            client.notify_user_failure.side_effect = finish_card_during_notice
+        if outcome in ("restart", "initial_fence"):
+            worker._pending_deliveries = worker._delivery_journal.pending()
+            worker.java_client = None
+            monkeypatch.setattr("main.JavaBotClient", lambda: client)
+        await redis.delete(settings.STATS_STREAM_KEY)
+        if outcome == "already_cancelled":
+            assert await worker.queue_consumer.mark_job_cancelled(job.task_id, job.user_id)
+        if outcome in ("fence_error", "lookup_error"):
+            with monkeypatch.context() as transient:
+                _fail_card_check(transient, redis, job, outcome)
+                await worker._resume_confirmed_deliveries()
+            client.notify_user_failure.assert_not_awaited()
+            worker._pending_deliveries = worker._delivery_journal.pending()
+            assert job.task_id in worker._pending_deliveries
+        await worker._resume_confirmed_deliveries()
+        await worker._resume_confirmed_deliveries()
+        assert not worker._delivery_journal.pending()
+        events = await redis.xrange(settings.STATS_STREAM_KEY)
+        expected = "export.cancelled" if outcome in ("cancel", "already_cancelled") else "export.failed"
+        assert [json.loads(e[1]["payload"])["type"] for e in events] == [expected]
+        assert not await redis.llen(queue)
+        assert not await redis.exists(f"staging:meta:{job.task_id}", f"cancel_export:{job.task_id}")
+        client.send_response.assert_not_awaited()
+        notice = client.notify_user_failure
+        assert not await redis.exists(f"failure_notice_pending:{job.task_id}")
+        if outcome in ("no_card", "restart", "initial_fence", "pending_failed", "pending_stored", "fence_error", "lookup_error"):
+            notice.assert_awaited_once()
+            assert notice.await_args.kwargs["language"] == "de"
+            assert notice.await_args.kwargs["error_code"] == "TIMEOUT"
+            if outcome in ("restart", "initial_fence"):
+                client.aclose.assert_awaited_once()
+        else:
+            notice.assert_not_awaited()
+    finally:
+        await redis.aclose()
+
+
+@pytest.mark.asyncio
+async def test_failed_conversion_respects_cancel_accepted_during_upload(monkeypatch, tmp_path):
+    from java_client import JavaBotClient
+
+    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
+    worker = ExportWorker()
+    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+    worker.control_redis = redis
+    worker.queue_consumer = QueueConsumer()
+    worker.queue_consumer.redis_client = redis
+    worker._covers_history = AsyncMock(return_value=False)
+    worker.heartbeat = AsyncMock()
+    worker.java_client = JavaBotClient.__new__(JavaBotClient)
+    worker.java_client.bot_token = "test-token"
+    worker.java_client.notify_user_failure = AsyncMock()
+    job = ExportRequest(task_id="export_1234567890abcdef", user_id=42, user_chat_id=42, chat_id=100)
+    queue = worker.queue_consumer.staging_name
+    payload = job.model_dump_json()
+    path = tmp_path / "input.json"
+    path.write_text("[]")
+    worker.java_client._stream_to_temp_json = AsyncMock(return_value=str(path))
+
+    async def cancel_during_conversion(*args, **kwargs):
+        await redis.set(f"cancel_export:{job.task_id}", "1")
+        return None
+
+    worker.java_client._upload_file_to_java = cancel_during_conversion
+    try:
+        await redis.rpush(queue, payload)
+        await redis.sadd("staging:jobs", job.task_id)
+        await redis.set(f"staging:meta:{job.task_id}", json.dumps({"queue": queue, "payload": payload}))
+        await worker._send_completed_result(job, 1, [], None)
+        worker.java_client.notify_user_failure.assert_not_awaited()
+        assert await worker.queue_consumer.is_job_cancelled(job.task_id)
+        events = await redis.xrange(settings.STATS_STREAM_KEY)
+        assert [json.loads(e[1]["payload"])["type"] for e in events] == ["export.cancelled"]
+    finally:
+        await redis.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["sent", "failed", "cancelled"])
+async def test_failure_notice_is_fenced_before_terminal_event(outcome, monkeypatch):
+    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
+    worker = ExportWorker()
+    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+    worker.control_redis = redis
+    job = ExportRequest(task_id="export_1234567890abcdef", user_id=42, user_chat_id=42, chat_id=100)
+    pending = f"failure_notice_pending:{job.task_id}"
+    notice = f"failure_notice:{job.task_id}"
+
+    async def finalize(*args, **kwargs):
+        assert await redis.get(pending) == "42"
+        return outcome != "cancelled"
+
+    async def send(*args, **kwargs):
+        assert await redis.get(pending) == "42"
+        if outcome == "sent":
+            await redis.set(notice, "42", ex=86400)
+        return outcome == "sent"
+
+    worker._record_delivery_failure = AsyncMock(side_effect=finalize)
+    worker._send_unexpected_failure = AsyncMock(side_effect=send)
+    await worker._handle_unexpected_error(job, TimeoutError())
+    assert await redis.get(pending) is None
+    assert (await redis.get(notice) == "42") == (outcome == "sent")
+    assert worker._send_unexpected_failure.await_count == (outcome != "cancelled")
+    await redis.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("card", ["stored", "pending", "missing", "fence_error", "lookup_error"])
+async def test_recovery_failure_notice_retry_respects_interactive_card(card, monkeypatch):
+    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
+    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+    worker = ExportWorker()
+    worker.control_redis = redis
+    job = ExportRequest(task_id="export_1234567890abcdef", user_id=42, user_chat_id=42, chat_id=100)
+    if card == "stored":
+        await redis.set(f"queue_msg:{job.task_id}", "42:7")
+    elif card == "pending":
+        await redis.set(f"queue_msg_ref_state:{job.task_id}", "pending")
+    await redis.rpush("review", json.dumps({
+        "reason": "max_recovery_attempts_exceeded", "payload": job.model_dump_json(),
+    }))
+    await redis.set(f"recovery:review:blocked:{job.task_id}", "1")
+    worker.queue_consumer = AsyncMock()
+    worker.queue_consumer.redis_client = redis
+    worker.queue_consumer.queue_name = "telegram_export"
+    worker.queue_consumer.mark_job_failed.return_value = True
+    worker._cleanup_job = AsyncMock()
+    worker.java_client = AsyncMock()
+    worker.java_client.notify_user_failure.side_effect = [False, True]
+
+    # The review list key is derived from the queue name.
+    await redis.rename("review", "recovery:review:meta:telegram_export_recovery_review")
+    if card in ("fence_error", "lookup_error"):
+        with monkeypatch.context() as transient:
+            _fail_card_check(transient, redis, job, card)
+            await worker._notify_recovery_review_failures()
+        worker.java_client.notify_user_failure.assert_not_awaited()
+        assert await redis.get(f"recovery:review:notified:{job.task_id}") == "finalized"
+    await worker._notify_recovery_review_failures()
+    await worker._notify_recovery_review_failures()
+    worker.queue_consumer.mark_job_failed.assert_awaited_once()
+    assert worker.java_client.notify_user_failure.await_count == (1 if card == "stored" else 2)
+    assert await redis.get(f"recovery:review:notified:{job.task_id}") == "1"
+    await redis.aclose()
+
+
+@pytest.mark.asyncio
+async def test_slow_failure_notice_keeps_its_guard_until_telegram_returns():
+    worker = ExportWorker()
+    worker._SEND_HEARTBEAT_INTERVAL_SECONDS = 0.001
+    redis = worker.control_redis = AsyncMock()
+    job = ExportRequest(task_id="export_1234567890abcdef", user_id=42, user_chat_id=42, chat_id=100)
+    pending = f"failure_notice_pending:{job.task_id}"
+    renewed = asyncio.Event()
+
+    async def extend(key, ttl):
+        assert (key, ttl) == (pending, 180)
+        renewed.set()
+
+    redis.expire.side_effect = extend
+    async with worker._failure_notice_guard(job) as notify:
+        assert notify
+        await asyncio.wait_for(renewed.wait(), timeout=1)
+        redis.delete.assert_not_awaited()
+    redis.delete.assert_awaited_once_with(pending)

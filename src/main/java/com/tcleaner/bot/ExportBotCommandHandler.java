@@ -282,16 +282,28 @@ public class ExportBotCommandHandler {
         boolean edited = editMessageId > 0 && messenger.tryEditMessageWithOutcome(
                 chatId, editMessageId, resultText, cancelKeyboard) == BotMessenger.EditOutcome.UPDATED;
         int sentMsgId = edited ? editMessageId : messenger.sendWithKeyboardGetId(chatId, resultText, cancelKeyboard);
-        if (sentMsgId > 0) {
-            if (!jobProducer.storeQueueMsgId(taskId, chatId, sentMsgId)) {
-                jobProducer.markQueueMessageRefFinal(taskId, true);
-            }
-        } else {
-            jobProducer.markQueueMessageRefFinal(taskId, true);
-        }
+        registerQueueCard(jobProducer, messenger, taskId, chatId, sentMsgId);
 
         log.info("Пользователь {} запросил экспорт чата {}, taskId={}, from={}, to={}",
                 userId, chatDisplay, taskId, from, to);
+    }
+
+    static void registerQueueCard(ExportJobProducer jobs, BotMessenger messenger,
+                                  String taskId, long chatId, int messageId) {
+        if (messageId > 0) {
+            if (jobs.storeQueueMsgId(taskId, chatId, messageId)) return;
+            try {
+                var current = jobs.getQueueMessageRef(taskId);
+                if (current != null && current.chatId() == chatId) {
+                    // A slow Telegram request may finish after the worker published its own card.
+                    if (current.messageId() != messageId) messenger.deleteSensitiveMessage(chatId, messageId);
+                    return;
+                }
+            } catch (RuntimeException ex) {
+                log.warn("Could not reconcile queue card for {}", taskId);
+            }
+        }
+        jobs.markQueueMessageRefFinal(taskId, true);
     }
 
     private void offerRetry(long chatId, int messageId, UserSession session, String preset,
@@ -526,9 +538,11 @@ public class ExportBotCommandHandler {
         session.setFromDate(null);
         session.setToDate(null);
         session.setState(UserSession.State.AWAITING_DATE_CHOICE);
+        boolean recurring = keyboards.recurringSalesOpen();
         showPanel(owner, session, panel > 0 ? panel : session.panelId(),
-                i18n.msg(lang, "bot.export.limit", ExportAccess.firstFreeDate().format(BotInputParser.dateFormat())),
-                keyboards.premiumKeyboard(lang, session));
+                i18n.msg(lang, recurring ? "bot.export.subscription_limit" : "bot.export.limit",
+                        ExportAccess.firstFreeDate().format(BotInputParser.dateFormat())),
+                keyboards.premiumKeyboard(lang, session, recurring));
     }
 
     private void showRangePanel(long chatId, UserSession session, BotLanguage lang, String text) {

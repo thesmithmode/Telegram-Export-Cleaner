@@ -173,6 +173,7 @@ class ManualExportNavigationTest {
         var all = screen.getKeyboard().getFirst().getFirst();
         assertThat(all.getText()).startsWith("🔒");
         press(all.getCallbackData());
+        verify(passes).recurringSalesOpen();
         assertThat(text).contains("7", ExportAccess.firstFreeDate().format(BotInputParser.dateFormat()));
         assertThat(screen.getKeyboard().getFirst().getFirst().getCallbackData()).isEqualTo("ai:plans");
         click("bot.button.back");
@@ -362,6 +363,8 @@ class ManualExportNavigationTest {
                 eq("2025-03-01T00:00:00"), eq("2025-03-05T23:59:59"), anyString())).thenReturn("accepted");
         when(messenger.tryEditMessageWithOutcome(eq(OWNER), eq(7), contains("accepted"), any()))
                 .thenReturn(BotMessenger.EditOutcome.UPDATED);
+        when(producer.getQueueMessageRef("accepted"))
+                .thenReturn(new ExportJobProducer.QueueMessageRef(OWNER, 9));
         press(BotKeyboards.NEW_EXPORT);
         enter("@channel_a");
         click("bot.button.date_range");
@@ -373,6 +376,7 @@ class ManualExportNavigationTest {
         verify(messenger, never()).sendWithKeyboard(eq(OWNER), anyString(), any());
         verify(messenger, never()).sendWithKeyboardGetId(eq(OWNER), anyString(), any());
         verify(producer).storeQueueMsgId("accepted", OWNER, 7);
+        verify(messenger).deleteSensitiveMessage(OWNER, 7);
     }
 
     @Test
