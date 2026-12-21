@@ -49,6 +49,57 @@ class ScheduledResultStoreTest {
         assertThat(store.failed(1, "task2", "other")).isFalse();
         assertThat(store.ready(1, "task2", "d")).isFalse();
     }
+
+    @Test void retirementRequiresAnOldCompletedRunWithoutLiveWork() {
+        var source = new DriverManagerDataSource("jdbc:sqlite:" + temp.resolve("cleanup.db"));
+        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/scheduled-result.sql"),
+                new ClassPathResource("db/changelog/scheduled-result-retry.sql"),
+                new ClassPathResource("db/changelog/scheduled-result-offered.sql")).execute(source);
+        var db = new JdbcTemplate(source);
+        db.execute("CREATE TABLE recap_jobs(owner INTEGER, export_id TEXT)");
+        db.execute("CREATE TABLE ai_recap_recovery(owner INTEGER, export_id TEXT, unsent BLOB, expires_at INTEGER)");
+        db.execute("CREATE TABLE chat_subscriptions(id INTEGER, bot_user_id INTEGER, status TEXT, last_run_at TEXT)");
+        db.update("INSERT INTO chat_subscriptions VALUES (2,1,'PAUSED',datetime(100,'unixepoch'))");
+        var store = new ScheduledResultStore(db);
+        store.terminal(1, 2, "file", "file_only");
+        store.terminal(2, 2, "file", "file_only");
+        assertThat(store.retire(1, "file", 2, 101)).isFalse();
+        assertThat(store.terminal(1, "file")).isPresent();
+        db.update("UPDATE chat_subscriptions SET last_run_at=datetime('now')");
+        assertThat(store.retire(1, "file", 2, 101)).isTrue();
+        assertThat(store.retire(1, "file", 2, 101)).isTrue(); // lost HTTP response
+        assertThat(store.terminal(1, "file")).isEmpty();
+        assertThat(store.terminal(2, "file")).isPresent();
+        assertThat(store.retire(2, "file", 2, 101)).isFalse();
+        db.update("UPDATE chat_subscriptions SET status='ARCHIVED',last_run_at=NULL");
+        store.terminal(1, 2, "stop", "cancelled");
+        assertThat(store.retire(1, "stop", 2, java.time.Instant.now().getEpochSecond())).isFalse();
+        assertThat(store.retire(1, "stop", 2, 101)).isTrue();
+        store.terminal(1, 3, "other", "file_only");
+        assertThat(store.retire(1, "other", 2, 101)).isFalse();
+        store.create(1, "task", 2, "r", 100, "export");
+        store.create(1, "fail", 2, "r", 100, "fail-export");
+        store.failed(1, "fail", "timeout");
+        assertThat(store.retire(1, "fail", 2, 101)).isFalse();
+        db.update("UPDATE scheduled_results SET created_at=100");
+        assertThat(store.retire(1, "task", 2, 101)).isFalse();
+        store.ready(1, "task", "d");
+        assertThat(store.retire(1, "task", 2, 101)).isFalse();
+        store.delivered(1, "task", "d");
+        db.update("INSERT INTO recap_jobs VALUES(1,'export')");
+        assertThat(store.retire(1, "task", 2, 101)).isFalse();
+        db.update("DELETE FROM recap_jobs");
+        db.update("INSERT INTO ai_recap_recovery VALUES(1,'export',NULL,unixepoch()+60)");
+        assertThat(store.retire(1, "task", 2, 101)).isFalse();
+        db.update("UPDATE ai_recap_recovery SET expires_at=1,unsent=x'01'");
+        assertThat(store.retire(1, "task", 2, 101)).isFalse();
+        db.update("DELETE FROM ai_recap_recovery");
+        assertThat(store.retire(1, "task", 2, 101)).isTrue();
+        assertThat(store.retire(1, "fail", 2, 101)).isTrue();
+        assertThat(store.find(1, "task")).isEmpty();
+        assertThat(store.find(1, "fail")).isEmpty();
+    }
+
     @Test void orphanExpiresOnlyWithoutJobOrCheckpoint() {
         var source = new DriverManagerDataSource("jdbc:sqlite:" + temp.resolve("orphan.db"));
         new ResourceDatabasePopulator(new ClassPathResource("db/changelog/scheduled-result.sql"), new ClassPathResource("db/changelog/scheduled-result-retry.sql"), new ClassPathResource("db/changelog/scheduled-result-offered.sql")).execute(source);

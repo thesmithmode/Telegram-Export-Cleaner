@@ -319,3 +319,52 @@ async def test_scheduled_uncertain_upload_does_not_send_failure_notice(tmp_path,
                                   user_chat_id=42, user_id=42, subscription_id=7, source='subscription')
     assert not await client.send_response(payload)
     notify.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_retirement_retries_lost_response_and_rejects_foreign_ids(tmp_path, monkeypatch):
+    from delivery_journal import ScheduledDeliveryJournal
+    import delivery_journal
+
+    monkeypatch.setattr(java_client.settings, 'CACHE_DB_PATH', str(tmp_path / 'cache.db'))
+    clock = 1700000000
+    monkeypatch.setattr(delivery_journal, 'time', SimpleNamespace(time=lambda: clock))
+    path = tmp_path / 'export.txt'
+    path.write_text('text')
+    payload = SimpleNamespace(task_id='run', source='subscription', user_chat_id=42, user_id=42, subscription_id=7)
+    journal = ScheduledDeliveryJournal(tmp_path / 'scheduled-delivery.db')
+    client = JavaBotClient(max_retries=0)
+    await client.aclose()
+    client.scheduled_ack_journal = DeliveryJournal(tmp_path / 'acks.db')
+    calls = []
+
+    def transport(request):
+        route = request.url.path.rsplit('/', 1)[-1]
+        if route == 'current':
+            return httpx.Response(200, json={'current': True})
+        if route == 'sendDocument':
+            return httpx.Response(200, json={'ok': True, 'result': {'message_id': 9}})
+        assert route == 'retire'
+        assert request.extensions['timeout']['read'] == 10
+        assert json.loads(request.content) == [dict(taskId='run', owner=42, subscriptionId=7, completedAt=1700000000)]
+        calls.append(route)
+        if len(calls) == 1:
+            raise httpx.ReadTimeout('lost response')
+        return httpx.Response(200, json=['run', 'foreign'] if len(calls) == 2 else ['run'])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+        client._http_client = http
+        assert await client._scheduled_export(payload, str(path), path.name, False)
+        await client.retire_scheduled_deliveries()
+        assert calls == []
+        clock += 31 * 86400
+        for error in (httpx.ReadTimeout, ValueError):
+            with pytest.raises(error):
+                await client.retire_scheduled_deliveries()
+            assert journal.message_ids('run:files:0') == [9]
+            clock += 86401
+        await client.retire_scheduled_deliveries()
+        assert journal.message_ids('run:files:0') is None
+        clock += 86401
+        await client.retire_scheduled_deliveries()
+        assert len(calls) == 3

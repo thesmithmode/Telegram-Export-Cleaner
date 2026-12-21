@@ -148,10 +148,8 @@ async def test_conflict_count_persists_and_only_third_conflict_is_reported(tmp_p
                     delay = row[0] - before
                     if index < 2:
                         assert 299 <= delay <= 302
-                    elif index != 3:
-                        assert 3599 <= delay <= 3602
                     else:
-                        assert row[0] == 0
+                        assert 3599 <= delay <= 3602
                     db.execute("UPDATE scheduled_ack_retry SET next_attempt=0 WHERE task_id='run'")
                 else:
                     assert row is None
@@ -170,4 +168,34 @@ def test_old_retry_table_migrates_without_losing_delay(tmp_path):
     journal = DeliveryJournal(path)
     assert journal.pending_scheduled_acks(due_only=True) == []
     journal.defer_scheduled_ack("run", 42, "delivery")
-    assert journal.scheduled_ack_conflicts("run") == 2
+    assert journal.claim_scheduled_ack("run", 42, "delivery") is None
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE scheduled_ack_retry SET next_attempt=0")
+    assert journal.claim_scheduled_ack("run", 42, "delivery") == 2
+
+
+@pytest.mark.asyncio
+async def test_lost_escalated_response_does_not_repeat_owner_alert(tmp_path):
+    import json
+    journal = DeliveryJournal(tmp_path / "acks.db")
+    journal.store_scheduled_ack("run", 42, "d")
+    journal.defer_scheduled_ack("run", 42, "d")
+    journal.defer_scheduled_ack("run", 42, "d")
+    bodies = []
+
+    def transport(request):
+        bodies.append(json.loads(request.content))
+        raise httpx.ReadTimeout("response lost")
+
+    client = JavaBotClient(max_retries=0)
+    await client.aclose()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+        client._http_client = http
+        for _ in range(2):
+            with sqlite3.connect(journal.path) as db:
+                db.execute("UPDATE scheduled_ack_retry SET next_attempt=0")
+            client.scheduled_ack_journal = DeliveryJournal(journal.path)
+            await client.retry_scheduled_acks()
+            assert journal.pending_scheduled_acks(due_only=True) == []
+    assert [body.get("repeatedConflict", False) for body in bodies] == [True, False]
+    assert journal.pending_scheduled_acks() == [("run", 42, "d")]
