@@ -92,13 +92,13 @@ class TestQueueConsumerIntegration:
         with patch('queue_consumer.redis.from_url', new_callable=AsyncMock) as mock_redis:
             mock_client = AsyncMock()
             mock_client.ping = AsyncMock(return_value=True)
-            mock_client.close = AsyncMock()
+            mock_client.aclose = AsyncMock()
             mock_redis.return_value = mock_client
 
             async with QueueConsumer() as consumer:
                 assert consumer.redis_client == mock_client
 
-            mock_client.close.assert_called_once()
+            mock_client.aclose.assert_awaited_once()
 
 class TestJavaClientIntegration:
 

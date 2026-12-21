@@ -306,7 +306,7 @@ class QueueConsumer:
         for attempt in range(max_retries):
             try:
                 if self.redis_client:
-                    await self.redis_client.close()
+                    await self.redis_client.aclose()
                     self.redis_client = None
 
                 # Exponential backoff: 1s, 2s, 4s
@@ -332,7 +332,7 @@ class QueueConsumer:
     async def disconnect(self):
         try:
             if self.redis_client:
-                await self.redis_client.close()
+                await self.redis_client.aclose()
                 logger.info("✅ Disconnected from Redis")
         except Exception as e:
             logger.error(f"Error during disconnect: {e}")
