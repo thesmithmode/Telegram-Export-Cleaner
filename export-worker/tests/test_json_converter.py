@@ -151,15 +151,17 @@ class TestMediaTypeDetection:
 class TestMessageConversion:
 
     def test_kurigram_video_uses_the_attachment_not_the_media_enum(self):
+        from message_cache import MessageCache
         from pyrogram import enums, types
 
         video = types.Video(file_id="file", file_unique_id="unique", width=320, height=180,
-                            codec="h264", duration=8, file_name="clip.mp4")
+                            codec="h264", duration=8.25, file_name="clip.mp4")
         message = types.Message(id=1, media=enums.MessageMediaType.VIDEO, video=video, caption="Caption")
         result = MessageConverter.convert_message(message)
         assert result.text == "Caption"
         assert (result.media_type, result.video) == ("video", "clip.mp4")
-        assert (result.width, result.height, result.duration) == (320, 180, 8)
+        assert (result.width, result.height, result.duration) == (320, 180, 8.25)
+        assert MessageCache._deserialize(MessageCache._serialize(result)) == result
         message.video = None
         assert MessageConverter.convert_message(message).text == "Caption"
 
