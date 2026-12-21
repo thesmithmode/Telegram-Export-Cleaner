@@ -298,7 +298,7 @@ class TestQueueConsumerConnectDisconnect:
     async def test_disconnect_exception_silent(self):
         c = QueueConsumer()
         c.redis_client = AsyncMock()
-        c.redis_client.close = AsyncMock(side_effect=RuntimeError("close fail"))
+        c.redis_client.aclose = AsyncMock(side_effect=RuntimeError("close fail"))
         await c.disconnect()  # не должен пробрасывать
 
     @pytest.mark.asyncio
