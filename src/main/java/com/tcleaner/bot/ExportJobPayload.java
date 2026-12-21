@@ -40,6 +40,7 @@ public record ExportJobPayload(
         @JsonProperty("language") String language,
         @JsonProperty("cancel_button_text") String cancelButtonText,
         @JsonProperty("preserve_links") Boolean preserveLinks,
-        @JsonProperty("recovery_id") String recoveryId
+        @JsonProperty("recovery_id") String recoveryId,
+        @JsonProperty("enqueued_at_ms") Long enqueuedAtMs
 ) {
 }

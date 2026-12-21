@@ -66,6 +66,7 @@ class ExportRequest(BaseModel):
     )
     subscription_id: Optional[int] = Field(None, description="Subscription ID for subscription-initiated exports")
     recovery_id: Optional[str] = Field(None, max_length=64, description="Opaque AI recap continuation id")
+    enqueued_at_ms: Optional[int] = Field(None, ge=0, description="Enqueue time in Unix epoch milliseconds")
 
     @property
     def effective_topic_id(self) -> int:
