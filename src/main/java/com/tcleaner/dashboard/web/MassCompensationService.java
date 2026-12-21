@@ -29,8 +29,7 @@ public class MassCompensationService {
                 """, (rs, n) -> new Incident(rs.getString(1), rs.getLong(2), rs.getLong(3),
                 rs.getString(4), rs.getLong(5), rs.getLong(6), rs.getLong(7)));
     }
-    private record Order(String id, long owner, long start, long end, int quota, String contract,
-                         String charge, String replaces, boolean adjusted, String username) { }
+    private record Order(long owner, long start, long end, int quota, boolean adjusted, String username) { }
 
     public Preview preview(Request request) {
         validate(request);
@@ -38,16 +37,21 @@ public class MassCompensationService {
                 .anyMatch(column -> "god_mode".equals(column.get("name")));
         String godFilter = hasGodFlag ? " AND g.god_mode=1" : "";
         var rows = db.query("""
-                SELECT o.id,o.owner,MAX(o.created,o.expires-2592000),o.expires,o.quota,
-                       o.contract_charge,o.charge,c.replaces_charge,
-                       EXISTS(SELECT 1 FROM recap_adjustments a WHERE a.order_id=o.id AND a.refunded=0),
+                SELECT o.owner,MAX(o.created,o.expires-%1$d) AS starts,
+                       COALESCE((
+                           SELECT MIN(r.created) FROM recap_checkouts c
+                           JOIN recap_orders r ON r.charge=c.first_charge AND r.owner=c.owner
+                           WHERE c.owner=o.owner AND c.replaces_charge=o.contract_charge AND r.refunded=0
+                             AND r.created>=MAX(o.created,o.expires-%1$d) AND r.created<o.expires
+                       ),o.expires) AS ends,o.quota,
+                       o.id IN (SELECT order_id FROM recap_adjustments WHERE refunded=0),
                        (SELECT username FROM bot_users u WHERE u.bot_user_id=o.owner)
-                FROM recap_orders o LEFT JOIN recap_checkouts c ON c.first_charge=o.charge
+                FROM recap_orders o
                 WHERE o.charge IS NOT NULL AND o.refunded=0 AND o.expires>? AND o.created<?
-                  AND NOT EXISTS(SELECT 1 FROM export_premium g WHERE g.owner=o.owner%s)
+                  AND NOT EXISTS(SELECT 1 FROM export_premium g WHERE g.owner=o.owner%2$s)
                 ORDER BY o.owner,o.expires,o.id
-                """.formatted(godFilter), (rs, n) -> new Order(rs.getString(1), rs.getLong(2), rs.getLong(3), rs.getLong(4),
-                rs.getInt(5), rs.getString(6), rs.getString(7), rs.getString(8), rs.getBoolean(9), rs.getString(10)),
+                """.formatted(PERIOD, godFilter), (rs, n) -> new Order(rs.getLong(1), rs.getLong(2), rs.getLong(3),
+                rs.getInt(4), rs.getBoolean(5), rs.getString(6)),
                 request.start(), request.end());
         Map<Long, List<Order>> byOwner = new LinkedHashMap<>();
         for (Order row : rows) byOwner.computeIfAbsent(row.owner(), k -> new ArrayList<>()).add(row);
@@ -65,24 +69,11 @@ public class MassCompensationService {
                 warnings.add(new Warning(entry.getKey(), orders.get(0).username(), "Неоднозначная старая смена тарифа"));
                 continue;
             }
-            record Replacement(String previous, long timestamp) { }
-            var replacements = db.query("""
-                    SELECT c.replaces_charge,o.created FROM recap_checkouts c
-                    JOIN recap_orders o ON o.charge=c.first_charge AND o.owner=c.owner
-                    WHERE c.owner=? AND c.replaces_charge IS NOT NULL AND o.refunded=0
-                    """, (rs, n) -> new Replacement(rs.getString(1), rs.getLong(2)), entry.getKey());
-            List<CompensationCalculator.Interval> intervals = new ArrayList<>();
-            for (Order order : orders) {
-                long end = order.end();
-                for (Replacement replacement : replacements) {
-                    if (replacement.previous().equals(order.contract())
-                            && replacement.timestamp() >= order.start() && replacement.timestamp() < end) {
-                        end = replacement.timestamp();
-                    }
-                }
-                if (order.start() < end) intervals.add(new CompensationCalculator.Interval(order.start(), end, order.quota()));
-            }
-            intervals.sort(Comparator.comparingLong(CompensationCalculator.Interval::start));
+            var intervals = orders.stream()
+                    .filter(order -> order.start() < order.end())
+                    .map(order -> new CompensationCalculator.Interval(order.start(), order.end(), order.quota()))
+                    .sorted(Comparator.comparingLong(CompensationCalculator.Interval::start))
+                    .toList();
             boolean overlap = false;
             long previousEnd = request.start();
             for (var interval : intervals) {
