@@ -2859,3 +2859,85 @@ async def test_artifact_copy_failure_preserves_existing_snapshot(cache, tmp_path
     assert size == 8
     assert source.read_text() == "replacement"
     assert not list(tmp_path.rglob("*.tmp"))
+
+@pytest.mark.asyncio
+async def test_protected_artifact_survives_eviction_and_replacement_on_cancel(tmp_path):
+    c = MessageCache(db_path=str(tmp_path / "cache.db"), artifact_enabled=True,
+                     artifact_dir=str(tmp_path / "artifacts"), artifact_min_bytes=1,
+                     artifact_max_bytes=1024 * 1024)
+    await c.initialize()
+    source = tmp_path / "source.txt"
+    source.write_text("first", encoding="utf-8")
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    try:
+        first = await c.save_full_export_artifact(1, 0, 1, 1, str(source))
+        async def hold():
+            async with c.protect_export(1, 0):
+                entered.set()
+                await release.wait()
+        task = asyncio.create_task(hold())
+        await entered.wait()
+        assert await c.evict_artifacts_if_needed(max_bytes=0) == 0
+        assert os.path.exists(first[0])
+        source.write_text("second", encoding="utf-8")
+        second = await c.save_full_export_artifact(1, 0, 2, 2, str(source))
+        assert os.path.exists(first[0])
+        assert os.path.exists(second[0])
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not os.path.exists(first[0])
+        assert not c._active_exports
+        assert await c.evict_artifacts_if_needed(max_bytes=0) == 1
+        assert not os.path.exists(second[0])
+    finally:
+        release.set()
+        await c.close()
+
+@pytest.mark.asyncio
+async def test_nested_protection_keeps_only_matching_artifacts(tmp_path):
+    c = MessageCache(db_path=str(tmp_path / "cache.db"), artifact_enabled=True,
+                     artifact_dir=str(tmp_path / "artifacts"), artifact_min_bytes=1,
+                     artifact_max_bytes=1024 * 1024)
+    await c.initialize()
+    source = tmp_path / "source.txt"
+    source.write_text("data", encoding="utf-8")
+    try:
+        protected = await c.save_full_export_artifact(1, 0, 1, 1, str(source))
+        other = await c.save_full_export_artifact(2, 0, 1, 1, str(source))
+        async with c.protect_export(1, 0):
+            async with c.protect_export(1, 0):
+                assert await c.evict_artifacts_if_needed(max_bytes=0) == 1
+                assert not os.path.exists(other[0])
+            assert os.path.exists(protected[0])
+            assert await c.evict_artifacts_if_needed(max_bytes=0) == 0
+        assert await c.evict_artifacts_if_needed(max_bytes=0) == 1
+        assert not os.path.exists(protected[0])
+    finally:
+        await c.close()
+
+@pytest.mark.asyncio
+async def test_concurrent_artifact_saves_and_eviction_keep_protected_paths(tmp_path):
+    c = MessageCache(db_path=str(tmp_path / "cache.db"), artifact_enabled=True,
+                     artifact_dir=str(tmp_path / "artifacts"), artifact_min_bytes=1,
+                     artifact_max_bytes=1024 * 1024)
+    await c.initialize()
+    source = tmp_path / "source.txt"
+    source.write_text("data", encoding="utf-8")
+    try:
+        async with c.protect_export(1, 0):
+            initial = await c.save_full_export_artifact(1, 0, 1, 1, str(source))
+            results = await asyncio.gather(
+                c.save_full_export_artifact(1, 0, 2, 2, str(source)),
+                c.save_full_export_artifact(1, 0, 3, 3, str(source)),
+                c.evict_artifacts_if_needed(max_bytes=0),
+            )
+            assert results[2] == 0
+            assert all(os.path.exists(item[0]) for item in [initial, *results[:2]])
+        async with c._db.execute("SELECT file_path FROM export_artifacts") as cursor:
+            rows = await cursor.fetchall()
+        assert len(rows) == 1
+        assert set(str(path) for path in c._artifact_root().glob("*.txt")) == {rows[0][0]}
+    finally:
+        await c.close()
