@@ -139,10 +139,14 @@ class ScheduledRecapControllerTest {
                     .containsEntry("retryLabel", "bot.ai.retry")
                     .containsEntry("text", "bot.ai.scheduled_error_" + reason);
         }
-        for (String code : new String[]{"too_large", "unexpected"}) {
+        for (String code : new String[]{"too_large", "unexpected", "tokens_exhausted"}) {
             when(store.find(1, "task")).thenReturn(Optional.of(row("failed", null, code, "retry")));
             assertThat(controller.get("task", 1).getBody()).doesNotContainKeys("retryData", "retryLabel")
-                    .containsEntry("text", "bot.ai.scheduled_error_" + (code.equals("too_large") ? "context" : "unknown"));
+                    .containsEntry("text", "bot.ai.scheduled_error_" + switch (code) {
+                        case "too_large" -> "context";
+                        case "tokens_exhausted" -> "tokens";
+                        default -> "unknown";
+                    });
         }
         when(store.find(1, "task")).thenReturn(Optional.of(row("failed", null, "error_timeout", "retry")));
         when(vault.recovery(1, "retry")).thenReturn(Optional.empty());
