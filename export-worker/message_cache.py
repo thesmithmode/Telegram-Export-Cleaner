@@ -678,7 +678,7 @@ class MessageCache:
             )
 
             # Единственный commit — атомарно фиксирует ВСЁ или НИЧЕГО
-            await self._db.commit()
+            await self._commit_removing_artifacts(obsolete)
         except BaseException:
             # При любой ошибке откатываем всё, чтобы не оставлять messages
             # без ranges/meta (это ломало бы 3-path кэш при следующем запросе).
@@ -694,8 +694,6 @@ class MessageCache:
                 )
             raise
 
-        for path in obsolete:
-            self._unlink_artifact_file(path)
         logger.debug(
             f"Cached {len(messages)} msgs for chat {chat_id_int} (total: {actual_count})"
         )
@@ -975,12 +973,10 @@ class MessageCache:
         try:
             obsolete = await self._invalidate_artifacts_from(int(chat_id), topic_id, low_id)
             await self._add_coverage_range(int(chat_id), topic_id, low_id, high_id)
-            await self._db.commit()
+            await self._commit_removing_artifacts(obsolete)
         except BaseException:
             await self._db.rollback()
             raise
-        for path in obsolete:
-            self._unlink_artifact_file(path)
 
     async def get_missing_ranges(
         self, chat_id: Union[int, str], requested_low: int, requested_high: int,
@@ -1154,12 +1150,10 @@ class MessageCache:
                 [scope + tuple(bounds) for bounds in visible],
             )
             await self._db.execute("DELETE FROM date_candidates")
-            await self._refresh_chat_meta(*scope)  # commits the entire reconciliation
+            await self._refresh_chat_meta(*scope, obsolete=obsolete)  # commits the entire reconciliation
         except BaseException:
             await self._db.rollback()
             raise
-        for path in obsolete:
-            self._unlink_artifact_file(path)
 
     @_serialized_write
     async def mark_date_range_checked(
@@ -1302,6 +1296,31 @@ class MessageCache:
         except (OSError, ValueError):
             return False
 
+    async def _finish_artifact_commit(self) -> bool:
+        """Return whether the caller was cancelled while SQLite was committing."""
+        # A queued SQLite commit can finish after the caller is
+        # cancelled. Wait for its outcome before deciding which
+        # files may be removed.
+        commit = asyncio.create_task(self._db.commit())
+        cancelled = False
+        while not commit.done():
+            try:
+                await asyncio.shield(commit)
+            except asyncio.CancelledError:
+                cancelled = True
+        commit.result()
+        return cancelled
+
+    async def _commit_removing_artifacts(self, paths) -> None:
+        if not paths:
+            await self._db.commit()
+            return
+        cancelled = await self._finish_artifact_commit()
+        for path in paths:
+            self._unlink_artifact_file(path)
+        if cancelled:
+            raise asyncio.CancelledError
+
     def _unlink_artifact_file(self, file_path: str) -> bool:
         if not self._is_artifact_path_safe(file_path):
             logger.warning("Refusing to unlink artifact outside root: %s", file_path)
@@ -1415,8 +1434,7 @@ class MessageCache:
                 " WHERE chat_id=? AND topic_id=? AND scope=? AND format_version=?",
                 (chat_id_int, topic_id, scope, EXPORT_TEXT_FORMAT_VERSION),
             )
-            await self._db.commit()
-            self._unlink_artifact_file(file_path)
+            await self._commit_removing_artifacts((file_path,))
             return None
         if stored_coverage_max_id != coverage_max_id or stored_message_count != message_count:
             return None
@@ -1468,8 +1486,7 @@ class MessageCache:
                 " WHERE chat_id=? AND topic_id=? AND scope=? AND format_version=?",
                 (chat_id_int, topic_id, scope, EXPORT_TEXT_FORMAT_VERSION),
             )
-            await self._db.commit()
-            self._unlink_artifact_file(file_path)
+            await self._commit_removing_artifacts((file_path,))
             return None
 
         await self._db.execute(
@@ -1580,17 +1597,7 @@ class MessageCache:
                             now,
                         ),
                     )
-                    # A queued SQLite commit can finish after the caller is
-                    # cancelled. Wait for its outcome before deciding which
-                    # files may be removed.
-                    commit = asyncio.create_task(self._db.commit())
-                    cancelled = False
-                    while not commit.done():
-                        try:
-                            await asyncio.shield(commit)
-                        except asyncio.CancelledError:
-                            cancelled = True
-                    commit.result()
+                    cancelled = await self._finish_artifact_commit()
                     committed = True
 
                     if old_path and old_path != str(final_path):
@@ -1645,9 +1652,7 @@ class MessageCache:
             evicted += 1
             unlink_after_commit.append(file_path)
         if evicted:
-            await self._db.commit()
-            for file_path in unlink_after_commit:
-                self._unlink_artifact_file(file_path)
+            await self._commit_removing_artifacts(unlink_after_commit)
         return evicted
 
     # ------------------------------------------------------------------ #
@@ -1655,7 +1660,7 @@ class MessageCache:
     # ------------------------------------------------------------------ #
 
     @_serialized_write
-    async def _refresh_chat_meta(self, chat_id: int, topic_id: int) -> None:
+    async def _refresh_chat_meta(self, chat_id: int, topic_id: int, *, obsolete=()) -> None:
         if self._db is None:
             return
         async with self._db.execute(
@@ -1675,7 +1680,7 @@ class MessageCache:
             """,
             (chat_id, topic_id, time.time(), count, size_bytes),
         )
-        await self._db.commit()
+        await self._commit_removing_artifacts(obsolete)
 
     @_serialized_write
     async def _touch(self, chat_id: int, topic_id: int = 0):
@@ -1913,9 +1918,7 @@ class MessageCache:
                 )
                 # Artifact metadata is dropped separately because artifacts are
                 # derived cache; unlink only after that deletion is committed.
-                await self._db.commit()
-                for file_path in artifact_paths:
-                    self._unlink_artifact_file(file_path)
+                await self._commit_removing_artifacts(artifact_paths)
                 artifact_bytes -= chat_artifact_bytes
                 total_with_artifacts -= chat_artifact_bytes
             await self._delete_chat_cache_rows(chat_id, topic_id)

@@ -3012,7 +3012,8 @@ async def test_cancelled_artifact_save_waiting_for_eviction_removes_new_copy(tmp
 
 
 @pytest.mark.asyncio
-async def test_cancelled_artifact_save_during_commit_keeps_committed_file(tmp_path, monkeypatch):
+@pytest.mark.parametrize("operation", ["replace", "evict", "invalidate"])
+async def test_cancelled_artifact_commit_keeps_only_referenced_files(tmp_path, monkeypatch, operation):
     c = MessageCache(db_path=str(tmp_path / "cache.db"), artifact_enabled=True,
                      artifact_dir=str(tmp_path / "artifacts"), artifact_min_bytes=1,
                      artifact_max_bytes=1024 * 1024)
@@ -3028,13 +3029,23 @@ async def test_cancelled_artifact_save_during_commit_keeps_committed_file(tmp_pa
     try:
         initial = await c.save_full_export_artifact(1, 0, 1, 1, str(source))
         monkeypatch.setattr(c._db, "commit", delayed_commit)
-        task = asyncio.create_task(c.save_full_export_artifact(1, 0, 2, 2, str(source)))
-        await entered.wait()
+        if operation == "replace":
+            action = c.save_full_export_artifact(1, 0, 2, 2, str(source))
+        elif operation == "evict":
+            action = c.evict_artifacts_if_needed(max_bytes=0)
+        else:
+            action = c.mark_id_range_checked(1, 1, 2)
+        task = asyncio.create_task(action)
+        await asyncio.wait_for(entered.wait(), 3)
         task.cancel()
         resume.set()
         with pytest.raises(asyncio.CancelledError):
             await task
         monkeypatch.setattr(c._db, "commit", commit)
+        if operation != "replace":
+            assert not os.path.exists(initial[0])
+            assert await c.get_full_export_artifact(1, 0, 1, 1) is None
+            return
         artifact = await c.get_full_export_artifact(1, 0, 2, 2)
         assert artifact is not None
         assert os.path.isfile(artifact[0])
