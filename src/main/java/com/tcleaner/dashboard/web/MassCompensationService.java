@@ -40,7 +40,7 @@ public class MassCompensationService {
         var rows = db.query("""
                 SELECT o.id,o.owner,MAX(o.created,o.expires-2592000),o.expires,o.quota,
                        o.contract_charge,o.charge,c.replaces_charge,
-                       EXISTS(SELECT 1 FROM recap_adjustments a WHERE a.order_id=o.id),
+                       EXISTS(SELECT 1 FROM recap_adjustments a WHERE a.order_id=o.id AND a.refunded=0),
                        (SELECT username FROM bot_users u WHERE u.bot_user_id=o.owner)
                 FROM recap_orders o LEFT JOIN recap_checkouts c ON c.first_charge=o.charge
                 WHERE o.charge IS NOT NULL AND o.refunded=0 AND o.expires>? AND o.created<?

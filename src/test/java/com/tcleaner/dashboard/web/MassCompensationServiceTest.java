@@ -24,7 +24,7 @@ class MassCompensationServiceTest {
         db.execute("CREATE TABLE bot_users(bot_user_id INTEGER PRIMARY KEY, username TEXT)");
         db.execute("CREATE TABLE recap_orders(id TEXT PRIMARY KEY,owner INTEGER,created INTEGER,expires INTEGER,quota INTEGER,contract_charge TEXT,charge TEXT,refunded INTEGER)");
         db.execute("CREATE TABLE recap_checkouts(first_charge TEXT,replaces_charge TEXT,owner INTEGER)");
-        db.execute("CREATE TABLE recap_adjustments(order_id TEXT)");
+        db.execute("CREATE TABLE recap_adjustments(order_id TEXT,refunded INTEGER NOT NULL DEFAULT 0)");
         db.execute("CREATE TABLE recap_grants(id TEXT PRIMARY KEY,owner INTEGER,expires INTEGER,quota INTEGER,remaining INTEGER,plan_id TEXT,revoked INTEGER,full_history INTEGER)");
         db.execute("CREATE TABLE recap_compensation_incidents(id TEXT PRIMARY KEY,starts INTEGER,ends INTEGER,actor TEXT)");
         db.execute("CREATE TABLE recap_compensation_awards(incident_id TEXT,owner INTEGER,grant_id TEXT,amount INTEGER,created INTEGER,PRIMARY KEY(incident_id,owner))");
@@ -50,13 +50,21 @@ class MassCompensationServiceTest {
     @Test void ambiguousHistoryAndGodModeAreExcluded() {
         long start = 1_600_000_000L;
         order("old",1,start,start+30*DAY,320,"old");
-        db.update("INSERT INTO recap_adjustments VALUES('old')");
+        db.update("INSERT INTO recap_adjustments(order_id) VALUES('old')");
         order("god",2,start,start+30*DAY,320,"god");
         db.update("INSERT INTO export_premium VALUES(2)");
         var request = new MassCompensationService.Request("outage",start,start+2*DAY);
         assertEquals(1, service.preview(request).warnings().size());
         tx.executeWithoutResult(status -> service.issue(request, service.preview(request), "admin"));
         assertEquals(0, db.queryForObject("SELECT COUNT(*) FROM recap_grants",Integer.class));
+    }
+    @Test void refundedUpgradeDoesNotMakeOriginalQuotaAmbiguous() {
+        long start = 1_600_000_000L;
+        order("old", 1, start, start + 30 * DAY, 320, "old");
+        db.update("INSERT INTO recap_adjustments VALUES('old',1)");
+        var preview = service.preview(new MassCompensationService.Request("incident", start, start + 2 * DAY));
+        assertTrue(preview.warnings().isEmpty());
+        assertEquals(43, preview.awards().get(0).amount());
     }
     @Test void expiredReplacementStillCutsOffOldOrder() {
         long start = 1_600_000_000L;
