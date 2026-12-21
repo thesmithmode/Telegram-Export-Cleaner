@@ -23,6 +23,7 @@ import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMa
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKeyboardButton;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKeyboardRow;
 import org.telegram.telegrambots.meta.generics.TelegramClient;
+import org.telegram.telegrambots.meta.exceptions.TelegramApiRequestException;
 
 /** Best effort. Only committed payments enter this queue. Never send raw diagnostics to Telegram. */
 @Service
@@ -57,8 +58,10 @@ class OwnerAlerts {
             .withZone(ZoneId.of("Europe/Moscow"));
     private record Incident(Instant first, Set<Long> users) {}
     private record Payment(long user, String charge) {}
+    private record Retry(SendMessage message, Instant due) {}
     private final Map<Fault, Incident> incidents = new EnumMap<>(Fault.class);
     private final Map<Payment, Boolean> receipts = new LinkedHashMap<>();
+    private final ArrayList<Retry> retries = new ArrayList<>();
     private final TelegramClient client;
     private final JdbcTemplate db;
     private final long admin;
@@ -99,7 +102,7 @@ class OwnerAlerts {
     @Scheduled(fixedDelay = 15000)
     void dispatch() {
         synchronized (this) {
-            if (receipts.isEmpty() && incidents.isEmpty()) return;
+            if (receipts.isEmpty() && incidents.isEmpty() && retries.stream().noneMatch(r -> !r.due.isAfter(Instant.now()))) return;
         }
         if (sending.compareAndSet(false, true)) {
             Thread.startVirtualThread(() -> {
@@ -114,13 +117,21 @@ class OwnerAlerts {
 
     void flush() {
         var payments = new ArrayList<Payment>();
+        var due = new ArrayList<Retry>();
         var errors = new EnumMap<Fault, Incident>(Fault.class);
         synchronized (this) {
             payments.addAll(receipts.keySet());
             receipts.clear();
             errors.putAll(incidents);
             incidents.clear();
+            Instant now = Instant.now();
+            retries.removeIf(retry -> {
+                if (retry.due.isAfter(now)) return false;
+                due.add(retry);
+                return true;
+            });
         }
+        due.forEach(retry -> deliver(retry.message, false));
         payments.forEach(p -> send(p.user, () -> payment(p)));
         errors.forEach((fault, incident) -> {
             Long user = incident.users.size() == 1 ? incident.users.iterator().next() : null;
@@ -186,12 +197,30 @@ class OwnerAlerts {
                     // A broken dashboard URL must not suppress the alert itself.
                 }
             }
-            if (client.execute(message.build()) == null) {
-                LoggerFactory.getLogger(OwnerAlerts.class).warn("Owner notification unavailable: empty Telegram response");
-            }
+            deliver(message.build(), true);
         } catch (Exception failure) {
             LoggerFactory.getLogger(OwnerAlerts.class).warn("Owner notification unavailable ({})",
                     failure.getClass().getSimpleName());
+        }
+    }
+
+    private void deliver(SendMessage message, boolean allowRetry) {
+        try {
+            if (client.execute(message) == null) {
+                LoggerFactory.getLogger(OwnerAlerts.class).warn("Owner notification unavailable: empty Telegram response");
+            }
+        } catch (TelegramApiRequestException rejected) {
+            var parameters = rejected.getParameters();
+            Integer delay = parameters == null ? null : parameters.getRetryAfter();
+            if (allowRetry && Integer.valueOf(429).equals(rejected.getErrorCode()) && delay != null && delay >= 1 && delay <= 60) {
+                synchronized (this) {
+                    retries.add(new Retry(message, Instant.now().plusSeconds(delay)));
+                }
+                return;
+            }
+            LoggerFactory.getLogger(OwnerAlerts.class).warn("Owner notification unavailable ({})", rejected.getClass().getSimpleName());
+        } catch (Exception failure) {
+            LoggerFactory.getLogger(OwnerAlerts.class).warn("Owner notification unavailable ({})", failure.getClass().getSimpleName());
         }
     }
 }
