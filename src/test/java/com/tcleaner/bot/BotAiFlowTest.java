@@ -6424,6 +6424,147 @@ class BotAiFlowTest {
     }
 
     @Test
+    void duplicateScheduledStartsPreserveQueuedAndDeliveredAnswers() throws Exception {
+        var quota = serviceAccess();
+        String export = register(EXPORT);
+        var results = startSilent(export);
+        var settings = new ScheduledRecaps.Settings("r", null, false, java.time.Instant.EPOCH);
+        var original = quota.pending().getFirst();
+        assertThatThrownBy(() -> flow.start(OWNER, 7, "silent", export, bytes(EXPORT).length, settings))
+                .isInstanceOf(AiVault.Unavailable.class);
+        assertThat(quota.pending()).containsExactly(original);
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        var ready = results.find(OWNER, "silent").orElseThrow();
+        assertThat(ready.status()).isEqualTo("ready");
+        assertThatThrownBy(() -> flow.start(OWNER, 7, "silent", export, bytes(EXPORT).length, settings))
+                .isInstanceOf(AiVault.Unavailable.class);
+        assertThat(vault.pendingDelivery(OWNER, export)).contains(ready.deliveryId());
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(9);
+    }
+
+    @Test
+    void busyScheduledPersonalProfileKeepsItsOwnRecoveryAndLeavesQueueIntact() {
+        var quota = serviceAccess();
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        String other = register("Already queued");
+        quota.enqueue(OWNER, quota.free(OWNER), other, "Other question", MODEL, false, false, 1, 0);
+        String export = register(EXPORT);
+        var result = startSilent(export).find(OWNER, "silent").orElseThrow();
+        assertThat(result.errorCode()).isEqualTo("error_overload");
+        var recovery = vault.recovery(OWNER, result.retryId()).orElseThrow();
+        assertThat(recovery.exportId()).isEqualTo(export);
+        assertThat(recovery.provider()).isEqualTo("openai");
+        assertThat(quota.queuedExport(OWNER, other)).isTrue();
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(10);
+        verify(messenger, never()).sendSensitive(anyLong(), anyString(), any());
+    }
+
+    @Test
+    void nonSilentScheduledStartReportsBusyWithoutReplacingTheQueue() {
+        var quota = serviceAccess();
+        String export = register(EXPORT);
+        startSilent(export);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "scheduledResults", null);
+        String other = register("Other export");
+        flow.start(OWNER, 7, "other", other, bytes(EXPORT).length,
+                new ScheduledRecaps.Settings("r", null, false, java.time.Instant.EPOCH));
+        assertThat(quota.queuedExport(OWNER, export)).isTrue();
+        assertThat(quota.queuedExport(OWNER, other)).isFalse();
+        verify(messenger).sendSensitive(eq(OWNER), anyString(), isNull());
+    }
+
+    @Test
+    void nonSilentScheduledStartRejectsOversizeAndFullQueue() {
+        var quota = serviceAccess();
+        String export = register(EXPORT);
+        startSilent(export);
+        assertThat(quota.cancelPending(OWNER)).isPresent();
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "scheduledResults", null);
+        var settings = new ScheduledRecaps.Settings("r", null, false, java.time.Instant.EPOCH);
+        assertThatThrownBy(() -> flow.start(OWNER, 7, "manual", export, RecapQuota.MAX_BYTES + 1, settings))
+                .isInstanceOf(AiVault.Unavailable.class);
+        jdbc.update("""
+                WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<500)
+                INSERT INTO recap_jobs(owner,order_id,id,export_id,question,bonus,ceiling,plan_id,bytes,period,screen)
+                SELECT i+?, 'free', 'job-'||i, 'export-'||i, 0, 0, 1, 'free', 100, 0, 0 FROM n
+                """, OWNER);
+        assertThatThrownBy(() -> flow.start(OWNER, 7, "manual", export, bytes(EXPORT).length, settings))
+                .isInstanceOf(RecapQuota.QueueFull.class);
+        assertThat(quota.queuedExport(OWNER, export)).isFalse();
+    }
+
+    @Test
+    void queuedFreeWorkDoesNotChargePaidBalanceAfterFreeBalanceChanges() throws Exception {
+        var quota = serviceAccess();
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        String export = register(EXPORT);
+        var results = startSilent(export);
+        jdbc.update("INSERT INTO recap_free VALUES(?,0,10,0)", OWNER);
+        when(passes.active(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("paid", 2000000000, 5, 1048575)));
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        var result = results.find(OWNER, "silent").orElseThrow();
+        assertThat(result.errorCode()).isEqualTo("expired");
+        assertThat(result.retryId()).isNull();
+        assertThat(quota.free(OWNER).remaining()).isZero();
+        assertThat(quota.pending()).isEmpty();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void scheduledReservationDistinguishesDepletedBalanceFromDisabledPlan(boolean depleted) throws Exception {
+        var quota = serviceAccess();
+        String export = register(EXPORT);
+        var results = startSilent(export);
+        var luna = (com.tcleaner.ai.OpenAiRecapService)
+                org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
+        org.mockito.Mockito.doAnswer(call -> {
+            if (depleted) jdbc.update("INSERT INTO recap_free VALUES(?,0,10,0)", OWNER);
+            else jdbc.update("UPDATE recap_plans SET enabled=0 WHERE id='free'");
+            call.getArgument(2, java.util.function.IntConsumer.class).accept(40000);
+            throw new AssertionError("Reservation must fail before generation");
+        }).when(luna).generateService(anyString(), anyString(), any());
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        var result = results.find(OWNER, "silent").orElseThrow();
+        assertThat(result.errorCode()).isEqualTo(depleted ? "tokens_exhausted" : "pass_limit");
+        assertThat(result.retryId()).isNull();
+        assertThat(quota.pending()).isEmpty();
+        verify(messenger, never()).sendSensitive(anyLong(), anyString(), any());
+    }
+
+    @Test
+    void scheduledReservationRecognizesExhaustedRenewedPaidBuckets() throws Exception {
+        var quota = serviceAccess();
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        jdbc.update("INSERT INTO recap_free VALUES(?,0,10,0)", OWNER);
+        jdbc.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
+                VALUES ('old',42,100,5,1048575,unixepoch(),5,'charge',unixepoch()+500,'start')
+                """);
+        when(passes.active(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("old", 2000000000, 5,
+                RecapQuota.MAX_BYTES, List.of(new RecapPasses.Bucket(2000000000, 5)))));
+        String export = register(EXPORT);
+        var results = startSilent(export);
+        var luna = (com.tcleaner.ai.OpenAiRecapService)
+                org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
+        org.mockito.Mockito.doAnswer(call -> {
+            jdbc.update("UPDATE recap_orders SET remaining=0 WHERE id='old'");
+            when(passes.active(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("new", 2000000000, 0,
+                    RecapQuota.MAX_BYTES, List.of(new RecapPasses.Bucket(2000000000, 0)))));
+            call.getArgument(2, java.util.function.IntConsumer.class).accept(40000);
+            throw new AssertionError("Reservation must fail before generation");
+        }).when(luna).generateService(anyString(), anyString(), any());
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        var result = results.find(OWNER, "silent").orElseThrow();
+        assertThat(result.errorCode()).isEqualTo("tokens_exhausted");
+        assertThat(result.retryId()).isNull();
+        assertThat(quota.pending()).isEmpty();
+    }
+
+    @Test
     void busyScheduledStartOffersRetryWithoutDisturbingQueuedWork() {
         var quota = serviceAccess();
         String other = register("Already queued");
