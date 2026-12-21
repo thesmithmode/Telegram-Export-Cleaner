@@ -368,3 +368,56 @@ async def test_retirement_retries_lost_response_and_rejects_foreign_ids(tmp_path
         clock += 86401
         await client.retire_scheduled_deliveries()
         assert len(calls) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delivery_id", [7, ["unexpected"], " "])
+async def test_unjournalable_ready_reply_never_reaches_telegram(tmp_path, monkeypatch, delivery_id):
+    monkeypatch.setattr(java_client.settings, "CACHE_DB_PATH", str(tmp_path / "cache.db"))
+    path = tmp_path / "file.txt"
+    path.write_text("synthetic")
+    client = JavaBotClient(max_retries=0)
+    await client.aclose()
+    client.scheduled_ack_journal = DeliveryJournal(tmp_path / "acks.db")
+    payload = SimpleNamespace(task_id="run", user_id=42, subscription_id=7)
+    calls = []
+
+    def transport(request):
+        route = request.url.path.rsplit("/", 1)[-1]
+        calls.append(route)
+        if route == "prepare":
+            return httpx.Response(200, json={"status": "pending"})
+        if route == "run":
+            return httpx.Response(200, json={"status": "ready", "text": "recap", "deliveryId": delivery_id})
+        if route == "sendDocument":
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
+        return httpx.Response(200)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+        client._http_client = http
+        with pytest.raises(DeliveryCheckUnavailable):
+            await client._scheduled_export(payload, str(path), path.name, True)
+    assert "sendDocument" not in calls
+    assert client.scheduled_ack_journal.pending_scheduled_acks() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", [None, [], {}, {"status": "unexpected"}])
+async def test_invalid_poll_is_unavailable_not_cancelled(tmp_path, reply):
+    path = tmp_path / "export.txt"
+    path.write_text("synthetic")
+    payload = SimpleNamespace(task_id="run", user_id=42, subscription_id=7)
+    client = JavaBotClient(max_retries=0)
+    await client.aclose()
+    routes = []
+
+    def transport(request):
+        route = request.url.path.rsplit("/", 1)[-1]
+        routes.append(route)
+        return httpx.Response(200, json={"status": "pending"} if route == "prepare" else reply)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+        client._http_client = http
+        with pytest.raises(DeliveryCheckUnavailable):
+            await client._scheduled_export(payload, str(path), path.name, True)
+    assert routes == ["prepare", "run"]

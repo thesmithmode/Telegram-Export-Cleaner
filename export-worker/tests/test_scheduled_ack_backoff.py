@@ -238,3 +238,23 @@ def test_first_ack_reservation_expires_after_restart(tmp_path, monkeypatch):
     now += 30
     assert restarted.claim_scheduled_ack(*key) == 0
     assert restarted.claim_scheduled_ack(*key) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unexpected", [201, 202, 204, 206, 302])
+async def test_ack_requires_http_200(tmp_path, unexpected):
+    journal = DeliveryJournal(tmp_path / "acks.db")
+    journal.store_scheduled_ack("run", 42, "receipt")
+    client = JavaBotClient(max_retries=0)
+    await client.aclose()
+    client.scheduled_ack_journal = journal
+    statuses = iter([unexpected, 200])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda request: httpx.Response(next(statuses)))) as http:
+        client._http_client = http
+        await client.retry_scheduled_acks()
+        assert journal.pending_scheduled_acks() == [("run", 42, "receipt")]
+        with sqlite3.connect(journal.path) as db:
+            db.execute("UPDATE scheduled_ack_retry SET next_attempt=0")
+        await client.retry_scheduled_acks()
+        assert journal.pending_scheduled_acks() == []
