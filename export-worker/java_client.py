@@ -22,6 +22,7 @@ from worker_i18n import msg
 from config import settings
 from models import ExportedMessage, SendResponsePayload
 from linked_workspace import current_linked_workspace
+from scheduled_delivery import check_current_run
 from text_format import (
     format_cached_message_line,
     format_linked_message_line,
@@ -243,8 +244,7 @@ class JavaBotClient:
                 except Exception as e:
                     logger.debug(f"aclose() on empty messages iterator raised: {e}")
             if payload.user_chat_id and self.bot_token:
-                await payload.begin_delivery()
-                await self.check_schedule(payload)
+                await self._begin_notification(payload)
                 return await self.notify_empty_export(
                     payload.user_chat_id,
                     payload.task_id,
@@ -290,8 +290,7 @@ class JavaBotClient:
             logger.error(f"❌ Java API processing failed for task {payload.task_id}")
             if payload.user_chat_id and self.bot_token:
                 # Cancellation may have been accepted while Java was converting.
-                await payload.begin_delivery()
-                await self.check_schedule(payload)
+                await self._begin_notification(payload)
                 await self.notify_user_failure(
                     payload.user_chat_id, payload.task_id, "Processing service unavailable", "UNAVAILABLE",
                     **({"language": payload.language} if payload.language else {}),
@@ -310,8 +309,7 @@ class JavaBotClient:
                     f"instead of uploading empty document"
                 )
                 if payload.user_chat_id and self.bot_token:
-                    await payload.begin_delivery()
-                    await self.check_schedule(payload)
+                    await self._begin_notification(payload)
                     return await self.notify_empty_export(
                         payload.user_chat_id,
                         payload.task_id,
@@ -422,8 +420,7 @@ class JavaBotClient:
                 payload.actual_count,
             )
             if payload.user_chat_id and self.bot_token:
-                await payload.begin_delivery()
-                await self.check_schedule(payload)
+                await self._begin_notification(payload)
                 delivered = await self.notify_empty_export(
                     payload.user_chat_id,
                     payload.task_id,
@@ -451,8 +448,7 @@ class JavaBotClient:
                     payload.actual_count,
                 )
                 if payload.user_chat_id and self.bot_token:
-                    await payload.begin_delivery()
-                    await self.check_schedule(payload)
+                    await self._begin_notification(payload)
                     delivered = await self.notify_empty_export(
                         payload.user_chat_id,
                         payload.task_id,
@@ -1061,6 +1057,10 @@ class JavaBotClient:
         except Exception as exc:
             logger.warning("Scheduled acknowledgement pending for %s: %s", task_id, _safe_err(exc))
 
+    async def _begin_notification(self, payload):
+        await check_current_run(lambda: self.check_schedule(payload))
+        await payload.begin_delivery()
+
     async def check_schedule(self, payload):
         from urllib.parse import quote
 
@@ -1073,7 +1073,10 @@ class JavaBotClient:
                                                "subscriptionId": payload.subscription_id},
                                                headers=self._java_api_headers(), timeout=30)
         response.raise_for_status()
-        if response.json()["current"] is not True:
+        current = response.json()["current"]
+        if not isinstance(current, bool):
+            raise ValueError("Invalid schedule check")
+        if not current:
             raise ScheduleCancelled()
 
     async def _scheduled_export(self, payload, path, filename, enabled):
@@ -1127,6 +1130,10 @@ class JavaBotClient:
                 await self.check_schedule(payload)
                 return True
             live = await status()
+            if live["status"] not in ("pending", "ready", "failed", "file_only", "cancelled", "delivered"):
+                raise ValueError("Invalid scheduled delivery status")
+            if live["status"] == "ready" and not live.get("deliveryId"):
+                raise ValueError("Missing scheduled delivery ID")
             if live["status"] == "cancelled":
                 raise ScheduleCancelled()
             return live["status"] == state and live.get("deliveryId") == result.get("deliveryId")

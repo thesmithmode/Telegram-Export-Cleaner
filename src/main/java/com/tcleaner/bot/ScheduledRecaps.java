@@ -96,6 +96,17 @@ public class ScheduledRecaps {
         return producer.subscriptionTaskId(owner, id, end).equals(task);
     }
 
+    // Called after validTask. A late opt-in or edit leaves this dispatch file-only.
+    boolean fileOnly(long owner, long id, String task) {
+        return db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM chat_subscriptions s
+                  LEFT JOIN ai_schedules a ON a.id=s.id AND a.owner=s.bot_user_id
+                  WHERE s.bot_user_id=? AND s.id=? AND s.status='ACTIVE'
+                    AND (a.id IS NULL OR (a.enabled_at>=unixepoch(s.last_run_at)
+                         AND (a.last_task IS NULL OR a.last_task<>?))))
+                """, Boolean.class, owner, id, task);
+    }
+
     // Only the most recent, still active dispatch can start a recap. Never apply new
     // consent retroactively to a file that was already queued before configuration.
     Optional<Settings> claim(long owner, long id, String task) {

@@ -6373,6 +6373,80 @@ class BotAiFlowTest {
     }
 
     @Test
+    void busyScheduledStartOffersRetryWithoutDisturbingQueuedWork() {
+        var quota = serviceAccess();
+        String other = register("Already queued");
+        quota.enqueue(OWNER, quota.free(OWNER), other, "Other question", MODEL, false, false, 1, 0);
+        String export = register(EXPORT);
+        var result = startSilent(export).find(OWNER, "silent").orElseThrow();
+        assertThat(result.status()).isEqualTo("failed");
+        assertThat(result.errorCode()).isEqualTo("error_overload");
+        assertThat(vault.recovery(OWNER, result.retryId()).orElseThrow().exportId()).isEqualTo(export);
+        assertThat(quota.queuedExport(OWNER, other)).isTrue();
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(10);
+        verify(messenger, never()).sendSensitive(anyLong(), anyString(), any());
+    }
+
+    @Test
+    void fullScheduledQueueOffersRetryWithoutCharging() {
+        var quota = serviceAccess();
+        jdbc.update("""
+                WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<500)
+                INSERT INTO recap_jobs(owner,order_id,id,export_id,question,bonus,ceiling,plan_id,bytes,period,screen)
+                SELECT i+?, 'free', 'job-'||i, 'export-'||i, 0, 0, 1, 'free', 100, 0, 0 FROM n
+                """, OWNER);
+        String export = register(EXPORT);
+        var result = startSilent(export).find(OWNER, "silent").orElseThrow();
+        assertThat(result.errorCode()).isEqualTo("error_overload");
+        assertThat(vault.recovery(OWNER, result.retryId()).orElseThrow().exportId()).isEqualTo(export);
+        assertThat(quota.queued(OWNER)).isFalse();
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(10);
+    }
+
+    @Test
+    void rejectedScheduledWorkerReleasesQueueEntryBeforeRetry() {
+        var quota = serviceAccess();
+        String export = register(EXPORT);
+        var results = startSilent(export);
+        var deadlines = (java.util.concurrent.ScheduledExecutorService)
+                org.springframework.test.util.ReflectionTestUtils.getField(flow, "deadlines");
+        deadlines.shutdown();
+        flow.pumpRecaps();
+        var result = results.find(OWNER, "silent").orElseThrow();
+        assertThat(result.errorCode()).isEqualTo("error_overload");
+        assertThat(vault.recovery(OWNER, result.retryId()).orElseThrow().exportId()).isEqualTo(export);
+        assertThat(quota.queued(OWNER)).isFalse();
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(10);
+    }
+
+    @Test
+    void rejectedScheduledStartCanRetryWithItsPersonalProfile() {
+        serviceAccess();
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var executor = (java.util.concurrent.ThreadPoolExecutor)
+                org.springframework.test.util.ReflectionTestUtils.getField(flow, "requests");
+        executor.shutdown();
+        String export = register(EXPORT);
+        var result = startSilent(export).find(OWNER, "silent").orElseThrow();
+        assertThat(result.errorCode()).isEqualTo("error_overload");
+        assertThat(vault.recovery(OWNER, result.retryId()).orElseThrow().exportId()).isEqualTo(export);
+        assertThat(flow.active(OWNER, export)).isFalse();
+        verify(messenger, never()).sendSensitive(anyLong(), anyString(), any());
+    }
+
+    @Test
+    void oversizedScheduledStartDoesNotOfferAnIdenticalRetry() {
+        var quota = serviceAccess();
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        when(passes.active(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("paid", 2000000000, 2, 1)));
+        jdbc.update("INSERT INTO recap_free(owner,quota,remaining,expires) VALUES(?,10,0,unixepoch()+100)", OWNER);
+        var result = startSilent(register(EXPORT)).find(OWNER, "silent").orElseThrow();
+        assertThat(result.errorCode()).isEqualTo("too_large");
+        assertThat(result.retryId()).isNull();
+        assertThat(quota.queued(OWNER)).isFalse();
+    }
+
+    @Test
     void scheduledServiceDeliveryHoldsUntilAckAndBlocksManualSend() throws Exception {
         var quota = serviceAccess();
         String export = register(EXPORT);

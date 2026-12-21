@@ -51,9 +51,10 @@ async def test_delivery_outcome_survives_next_queue_poll(client, tmp_path, monke
         if interrupt == "last_receipt":
             monkeypatch.setattr(settings, "CACHE_DB_PATH", str(tmp_path / "cache.db"))
             # The Java scheduler is outside this queue-to-Telegram test.
-            async def current(url, *, params, headers):
+            async def current(url, *, params, headers, timeout):
                 assert url.endswith("/scheduled-recaps/boundary/current")
                 assert params == {"owner": 41, "subscriptionId": 81}
+                assert timeout == 30
                 return httpx.Response(200, request=httpx.Request("GET", url), json={"current": True})
 
             monkeypatch.setattr(client._http_client, "get", current)

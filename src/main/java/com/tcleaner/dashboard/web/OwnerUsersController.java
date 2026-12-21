@@ -131,20 +131,20 @@ public class OwnerUsersController {
         List<User> users = db.query(base(modernRights, null) + " SELECT * FROM summary WHERE owner=?", OwnerUsersController::user, owner);
         User user = users.isEmpty() ? new User(owner, null, null, "free", null, 0, 0, 0, 0, 0, 0, null) : users.get(0);
         Counts counts = db.queryForObject("""
-                SELECT COALESCE((SELECT CASE WHEN first.contract_charge=first.charge THEN 1 ELSE 0 END
-                    FROM recap_orders first WHERE first.owner=? AND first.charge IS NOT NULL
-                    ORDER BY first.created,first.id LIMIT 1),0),
-                  COUNT(*) FILTER (WHERE contract_charge=charge) - COALESCE((
-                    SELECT CASE WHEN first.contract_charge=first.charge THEN 1 ELSE 0 END FROM recap_orders first
-                    WHERE first.owner=? AND first.charge IS NOT NULL ORDER BY first.created,first.id LIMIT 1),0),
+                WITH payments AS (
+                    SELECT charge,contract_charge,ROW_NUMBER() OVER (ORDER BY created,id) AS payment_number
+                    FROM recap_orders WHERE owner=? AND charge IS NOT NULL
+                )
+                SELECT COUNT(*) FILTER (WHERE payment_number=1 AND contract_charge=charge),
+                  COUNT(*) FILTER (WHERE payment_number>1 AND contract_charge=charge),
                   COUNT(*) FILTER (WHERE contract_charge IS NOT NULL AND contract_charge<>charge),
                   COUNT(*) FILTER (WHERE contract_charge IS NULL),
                   (SELECT COUNT(*) FROM recap_grants WHERE owner=? AND plan_id<>'compensation'),
                   (SELECT COALESCE(SUM(-delta),0) FROM recap_usage WHERE owner=? AND delta<0 AND kind IN ('summary','question') AND plan_id<>'free'),
                   (SELECT COALESCE(SUM(-delta),0) FROM recap_usage WHERE owner=? AND delta<0 AND kind IN ('summary','question') AND plan_id='free')
-                FROM recap_orders WHERE owner=? AND charge IS NOT NULL
+                FROM payments
                 """, (rs, i) -> new Counts(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getLong(4),
-                        rs.getLong(5), rs.getLong(6), rs.getLong(7)), owner, owner, owner, owner, owner, owner);
+                        rs.getLong(5), rs.getLong(6), rs.getLong(7)), owner, owner, owner, owner);
         List<Purchase> purchases = db.query("""
                 SELECT admin_ref,created,expires,plan_id,quota,remaining,price,refunded,
                   CASE WHEN contract_charge IS NULL THEN 'unknown' WHEN contract_charge=charge THEN 'purchase'

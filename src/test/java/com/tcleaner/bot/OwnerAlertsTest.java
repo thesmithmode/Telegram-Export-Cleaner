@@ -80,18 +80,24 @@ class OwnerAlertsTest {
         verify(client).execute(any(SendMessage.class));
     }
 
-    @Test
-    void unconfirmedSendIsLoggedWithoutRetry() throws Exception {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void unconfirmedSendIsLoggedWithoutRetry(boolean rejected) throws Exception {
         var logger = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(OwnerAlerts.class);
         var logs = new ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>();
         logs.start();
         logger.addAppender(logs);
         try {
+            if (rejected) when(client.execute(any(SendMessage.class))).thenThrow(new IllegalStateException("SECRET"));
             alerts.failed(7, OwnerAlerts.Fault.PAYMENT);
-            alerts.flush(); // The mock returns null, so delivery is unconfirmed.
+            alerts.flush();
             alerts.flush();
             verify(client).execute(any(SendMessage.class));
-            assertThat(logs.list).anySatisfy(event -> assertThat(event.getFormattedMessage()).contains("Owner notification unavailable"));
+            assertThat(logs.list).anySatisfy(event -> {
+                assertThat(event.getFormattedMessage()).contains("Owner notification unavailable",
+                        rejected ? "IllegalStateException" : "empty Telegram response").doesNotContain("SECRET");
+                assertThat(event.getThrowableProxy()).isNull();
+            });
         } finally {
             logger.detachAppender(logs);
             logs.stop();

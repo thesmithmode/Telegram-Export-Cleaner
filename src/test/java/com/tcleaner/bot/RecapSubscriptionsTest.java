@@ -41,6 +41,40 @@ class RecapSubscriptionsTest {
                 new ClassPathResource("db/changelog/god-mode.sql")).execute(source);
         return new JdbcTemplate(source);
     }
+    @Test void settlementCannotLoseItsSnapshotToACompetingWriter(@TempDir Path temp) {
+        var source = database(temp).getDataSource();
+        var other = new JdbcTemplate(new DriverManagerDataSource(
+                "jdbc:sqlite:" + temp.resolve("subscriptions.db") + "?busy_timeout=0"));
+        other.execute("PRAGMA journal_mode=WAL");
+        var db = new JdbcTemplate(source) {
+            boolean attempted;
+            @Override
+            public <T> List<T> query(String sql, org.springframework.jdbc.core.RowMapper<T> mapper, Object... args) {
+                var rows = super.query(sql, mapper, args);
+                if (!attempted && sql.contains("FROM recap_checkouts") && sql.contains("first_charge")) {
+                    attempted = true;
+                    // Insert another commit between reading the contract and applying the charge.
+                    try {
+                        other.update("UPDATE recap_sales SET paused=1");
+                    } catch (org.springframework.dao.DataAccessException busy) {
+                        assertThat(busy.getMostSpecificCause()).hasMessageContaining("SQLITE_BUSY");
+                    }
+                }
+                return rows;
+            }
+        };
+        var service = new RecapSubscriptions(db);
+        var passes = new RecapPasses(db, RecapPassesTest.vault(db), mock(AiProviders.class),
+                new ObjectMapper(), "", "synthetic-test-key", true, 999L);
+        String payload = service.checkout(42, service.plan("plus"));
+        assertThat(passes.approveSubscription(42, payload, "query", "XTR", 300)).isTrue();
+        int expires = (int) (java.time.Instant.now().getEpochSecond() + 2592000);
+        assertThat(passes.settle(42, payload, "XTR", 300, "receipt", expires, true, true))
+                .isEqualTo(RecapPasses.Settlement.APPLIED);
+        assertThat(db.attempted).isTrue();
+        assertThat(other.queryForObject("SELECT count(*) FROM recap_orders WHERE charge='receipt'", Integer.class)).isOne();
+    }
+
     @Test void catalogCheckoutRecurringReceiptsAreIdempotentAndRefundRevokesPeriod(@TempDir Path temp) {
         JdbcTemplate db=database(temp);
         var service=new RecapSubscriptions(db);

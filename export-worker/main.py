@@ -47,7 +47,7 @@ from java_client import (
 )
 from message_cache import MessageCache
 from delivery_journal import DeliveryJournal
-from scheduled_delivery import DeliveryCheckUnavailable, _is_current
+from scheduled_delivery import DeliveryCheckUnavailable, check_current_run
 from models import ExportRequest, ExportedMessage, SendResponsePayload
 from linked_workspace import linked_export_workspace
 from cache_stats import build_snapshot, publish_snapshot
@@ -1276,7 +1276,7 @@ class ExportWorker:
             with workspace, on_document_confirmed(confirm_document):
                 if empty_subscription:
                     if job.user_chat_id:
-                        await _is_current(lambda: self.java_client.check_schedule(payload))
+                        await check_current_run(lambda: self.java_client.check_schedule(payload))
                         await payload.begin_delivery()
                     success = bool(job.user_chat_id) and await self.java_client.notify_subscription_empty(
                         job.user_chat_id, chat_title or chat_username or str(job.chat_id),
