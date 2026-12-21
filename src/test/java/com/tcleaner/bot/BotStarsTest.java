@@ -343,7 +343,28 @@ class BotStarsTest {
         verify(messenger, times(2)).awaitBotApiSlot(null);
     }
 
-    private static TelegramApiException rateLimited(int seconds) {
+    @Test
+    void cancellationWithoutConfirmationKeepsTheLocalRetryDeadline() throws Exception {
+        var bot = new BotStars(client, passes, i18n, users, messenger, gate, new RecapSubscriptions(db));
+        db.update("""
+                INSERT INTO recap_checkouts(payload,owner,plan_id,price,quota,revision,first_charge,cancel_retry_at)
+                VALUES ('a',42,'basic',25,1,1,'no-parameters',0),('b',43,'basic',25,1,1,'no-delay',0),
+                       ('c',44,'basic',25,1,1,'zero',0),('d',45,'basic',25,1,1,'rejected',0)
+                """);
+        var missing = mock(org.telegram.telegrambots.meta.exceptions.TelegramApiRequestException.class);
+        when(missing.getErrorCode()).thenReturn(429);
+        var noDelay = rateLimited(null);
+        var zero = rateLimited(0);
+        var method = org.telegram.telegrambots.meta.api.methods.payments.star.EditUserStarSubscription.class;
+        when(client.execute(any(method))).thenThrow(missing, noDelay, zero).thenReturn(false);
+        bot.cancelUpgradedRenewals();
+        bot.cancelUpgradedRenewals();
+        verify(client, times(4)).execute(any(method));
+        assertThat(db.queryForList("SELECT cancel_retry_at-unixepoch() FROM recap_checkouts", Long.class))
+                .hasSize(4).allSatisfy(delay -> assertThat(delay).isBetween(50L, 60L));
+    }
+
+    private static TelegramApiException rateLimited(Integer seconds) {
         var rejected = mock(org.telegram.telegrambots.meta.exceptions.TelegramApiRequestException.class);
         var parameters = mock(org.telegram.telegrambots.meta.api.objects.ResponseParameters.class);
         when(rejected.getErrorCode()).thenReturn(429);
