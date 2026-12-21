@@ -167,3 +167,24 @@ async def test_follow_on_offer_carries_source_and_question_reference(tmp_path):
         assert "messages" not in sent
     finally:
         await client.aclose()
+
+
+@pytest.mark.parametrize("lookup_error", [False, True])
+async def test_receipt_recovery_never_uploads_or_creates_another_offer(tmp_path, monkeypatch, lookup_error):
+    monkeypatch.setenv("AI_ANALYSIS_ENABLED", "true")
+    file = tmp_path / "synthetic.txt"
+    file.write_bytes(TEXT)
+    payload = SimpleNamespace(source="bot", subscription_id=None, user_id=42,
+                              user_chat_id=42, task_id="synthetic-task")
+    client = java_client.JavaBotClient(max_retries=0)
+    await client.aclose()
+    client.delivery_receipt_lookup = AsyncMock(
+        side_effect=OSError("synthetic") if lookup_error else None, return_value=321,
+    )
+    client._post = AsyncMock()
+    confirmed = []
+    with java_client.on_document_confirmed(confirmed.append):
+        sent = await client._deliver_export(payload, str(file), file.name)
+    assert sent is (not lookup_error)
+    assert confirmed == ([] if lookup_error else [len(TEXT)])
+    client._post.assert_not_awaited()
