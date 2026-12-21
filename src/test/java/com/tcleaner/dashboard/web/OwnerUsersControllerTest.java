@@ -105,6 +105,27 @@ class OwnerUsersControllerTest {
     }
 
     @Test
+    void statusUsesActiveRightsAndPaidPrecedesGift() throws Exception {
+        db.update("""
+                INSERT INTO recap_orders(id,admin_ref,owner,price,quota,max_bytes,created,remaining,charge,contract_charge,expires)
+                VALUES ('active','active',8890,10,100,10,1,80,'active','active',unixepoch()+1000),
+                       ('expired','expired',8891,10,100,10,1,80,'expired','expired',1)
+                """);
+        db.update("""
+                INSERT INTO recap_grants(id,owner,expires,quota,remaining,plan_id,revoked,full_history)
+                VALUES ('overlap',8890,unixepoch()+1000,10,9,'start',0,1),
+                       ('gift',8891,unixepoch()+1000,10,9,'start',0,1),
+                       ('revoked',8892,unixepoch()+1000,10,9,'start',1,1)
+                """);
+        for (long id : new long[]{8890,8891,8892}) {
+            String expected = id == 8890 ? "paid" : id == 8891 ? "gift" : "free";
+            mvc.perform(get("/dashboard/api/stars/users/" + id).with(user(DashboardTestUsers.admin())))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.user.status").value(expected))
+                    .andExpect(jsonPath("$.modernRights").value(true)).andExpect(jsonPath("$.historyAccess").value(false));
+        }
+    }
+
+    @Test
     void readsGodModeFromViewWhenAvailable() throws Exception {
         db.update("INSERT INTO export_premium(owner,actor,god_mode,history_access) VALUES(99999,'test',1,0)");
         mvc.perform(get("/dashboard/api/stars/users/99999").with(user(DashboardTestUsers.admin())))
