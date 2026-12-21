@@ -21,7 +21,7 @@ async def _is_current(check_current):
         return True
     try:
         return await check_current()
-    except (OSError, httpx.HTTPError) as exc:
+    except (OSError, httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
         raise DeliveryCheckUnavailable("Scheduled delivery check unavailable") from exc
 
 
