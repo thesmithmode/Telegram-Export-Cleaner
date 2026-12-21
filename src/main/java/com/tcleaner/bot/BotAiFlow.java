@@ -2410,6 +2410,19 @@ public class BotAiFlow implements ScheduledRecapGenerator {
         }
     }
 
+    private static <T> T measureGeneration(Supplier<T> generation) {
+        long startedAt = System.nanoTime();
+        boolean success = false;
+        try {
+            T result = generation.get();
+            success = true;
+            return result;
+        } finally {
+            LOG.info("Recap generation outcome={} elapsedMs={}", success ? "success" : "failure",
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt));
+        }
+    }
+
     private void analyze(long owner, Job job, Flow flow, BotWorkAdmission admission) {
         long startedAt = System.nanoTime();
         int increasedCost = 0;
@@ -2447,9 +2460,11 @@ public class BotAiFlow implements ScheduledRecapGenerator {
                 String export = new String(content, StandardCharsets.UTF_8);
                 String answer;
                 if (flow.access == null) {
-                    answer = providers.get(flow.provider).generateRecap(key, flow.model, flow.instruction, export);
+                    byte[] providerKey = key;
+                    answer = measureGeneration(() -> providers.get(flow.provider)
+                            .generateRecap(providerKey, flow.model, flow.instruction, export));
                 } else if (flow.queued != null) {
-                    var result = luna.generateService(flow.instruction, export, tokens -> {
+                    var result = measureGeneration(() -> luna.generateService(flow.instruction, export, tokens -> {
                         checkActive(job);
                         // Token counting is a separate network request.
                         checkSchedule(owner, job, flow);
@@ -2467,7 +2482,7 @@ public class BotAiFlow implements ScheduledRecapGenerator {
                         }
                         if (pacing != null) pacing.account(now.get().toEpochMilli(), tokens, flow.instruction);
                         checkActive(job);
-                    });
+                    }));
                     checkActive(job);
                     String presented = AiAnalysis.presentAnswer(flow.instruction, result.answer());
                     synchronized (job) {
@@ -2480,11 +2495,11 @@ public class BotAiFlow implements ScheduledRecapGenerator {
                     deliver(owner, job, flow, presented);
                     return;
                 } else if (RecapPasses.GOD.equals(flow.access.id())) {
-                    answer = passes.generateGod(owner, flow.instruction, export, () -> checkActive(job));
+                    answer = measureGeneration(() -> passes.generateGod(owner, flow.instruction, export, () -> checkActive(job)));
                 } else if (flow.access.expires() == 0) {
-                    answer = passes.generateFree(owner, flow.instruction, export, () -> checkActive(job));
+                    answer = measureGeneration(() -> passes.generateFree(owner, flow.instruction, export, () -> checkActive(job)));
                 } else {
-                    answer = passes.generate(owner, flow.access.id(), flow.instruction, export, () -> checkActive(job));
+                    answer = measureGeneration(() -> passes.generate(owner, flow.access.id(), flow.instruction, export, () -> checkActive(job)));
                 }
                 if (key != null && answer.contains(new String(key, StandardCharsets.US_ASCII))) {
                     reportJob(owner, job, "error_response");
