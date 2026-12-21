@@ -909,12 +909,15 @@ class RecurringTelegramTest {
         bot.refundApprovedPayments();
         bot.refundApprovedPayments();
         verify(client).execute(any(RefundStarPayment.class));
-        verifyNoInteractions(messenger);
+        verify(messenger).awaitBotApiSlot(null);
+        verifyNoMoreInteractions(messenger);
         db.update("UPDATE recap_refund_approvals SET retry_after=0 WHERE charge='crossed-renewal'");
         bot.refundApprovedPayments();
         bot.refundApprovedPayments();
         verify(client, times(2)).execute(any(RefundStarPayment.class));
+        verify(messenger, times(2)).awaitBotApiSlot(null);
         verify(messenger).sendSensitive(eq(42L), anyString(), isNull());
+        verifyNoMoreInteractions(messenger);
         assertThat(subscriptions.state(42).charge()).isEqualTo("replacement");
     }
 
