@@ -114,7 +114,60 @@ def test_pending_ack_selection_upgrades_old_database(tmp_path):
     journal = DeliveryJournal(path)
     assert len(journal.pending_scheduled_acks(due_only=True)) == 3
     with sqlite3.connect(path) as db:
-        db.executemany("INSERT INTO scheduled_ack_retry VALUES (?, ?)",
+        db.executemany("INSERT INTO scheduled_ack_retry (task_id, next_attempt) VALUES (?, ?)",
                        [("later", time.time() + 300), ("due", time.time() - 1)])
     assert set(journal.pending_scheduled_acks(due_only=True)) == {("ready", 1, "d1"), ("due", 3, "d3")}
     assert len(journal.pending_scheduled_acks()) == 3
+
+
+@pytest.mark.asyncio
+async def test_conflict_count_persists_and_only_third_conflict_is_reported(tmp_path):
+    import json
+
+    path = tmp_path / "acks.db"
+    journal = DeliveryJournal(path)
+    journal.store_scheduled_ack("run", 42, "delivery")
+    bodies = []
+    statuses = iter([404, 409, 404, 503, 409, 200])
+
+    def transport(request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(next(statuses))
+
+    client = JavaBotClient(max_retries=0)
+    await client.aclose()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+        client._http_client = http
+        for index in range(6):
+            client.scheduled_ack_journal = DeliveryJournal(path)
+            before = time.time()
+            await client.retry_scheduled_acks()
+            with sqlite3.connect(path) as db:
+                row = db.execute("SELECT next_attempt FROM scheduled_ack_retry WHERE task_id='run'").fetchone()
+                if index < 5:
+                    delay = row[0] - before
+                    if index < 2:
+                        assert 299 <= delay <= 302
+                    elif index != 3:
+                        assert 3599 <= delay <= 3602
+                    else:
+                        assert row[0] == 0
+                    db.execute("UPDATE scheduled_ack_retry SET next_attempt=0 WHERE task_id='run'")
+                else:
+                    assert row is None
+    assert ["repeatedConflict" in body for body in bodies] == [False, False, True, False, False, False]
+    assert all(body["repeatedConflict"] is True for body in bodies if "repeatedConflict" in body)
+    assert journal.pending_scheduled_acks() == []
+
+
+def test_old_retry_table_migrates_without_losing_delay(tmp_path):
+    path = tmp_path / "old.db"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE scheduled_ack_retry (task_id TEXT PRIMARY KEY, next_attempt REAL NOT NULL)")
+        db.execute("INSERT INTO scheduled_ack_retry VALUES ('run', ?)", (time.time() + 300,))
+        db.execute("CREATE TABLE scheduled_delivery_acks (task_id TEXT PRIMARY KEY, owner INTEGER NOT NULL, delivery_id TEXT NOT NULL)")
+        db.execute("INSERT INTO scheduled_delivery_acks VALUES ('run', 42, 'delivery')")
+    journal = DeliveryJournal(path)
+    assert journal.pending_scheduled_acks(due_only=True) == []
+    journal.defer_scheduled_ack("run", 42, "delivery")
+    assert journal.scheduled_ack_conflicts("run") == 2
