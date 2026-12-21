@@ -126,6 +126,7 @@ public class ScheduledRecapController {
                 case "analysis_timeout", "error_timeout" -> "bot.ai.scheduled_error_timeout";
                 case "error_overload" -> "bot.ai.scheduled_error_overload";
                 case "too_large" -> "bot.ai.scheduled_error_context";
+                case "tokens_exhausted" -> "bot.ai.scheduled_error_tokens";
                 default -> "bot.ai.scheduled_error_unknown";
             };
             String message = i18n.msg(language, key);

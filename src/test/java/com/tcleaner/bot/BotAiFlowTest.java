@@ -6373,6 +6373,57 @@ class BotAiFlowTest {
     }
 
     @Test
+    void scheduledEmptyBalanceFailsWithoutRetryOrCharge() {
+        var quota = serviceAccess();
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        when(passes.active(OWNER)).thenReturn(Optional.empty());
+        jdbc.update("INSERT INTO recap_free VALUES(?,0,10,0)", OWNER);
+        String export = register(EXPORT);
+        var result = startSilent(export).find(OWNER, "silent").orElseThrow();
+        assertThat(result.status()).isEqualTo("failed");
+        assertThat(result.errorCode()).isEqualTo("tokens_exhausted");
+        assertThat(result.retryId()).isNull();
+        assertThat(quota.free(OWNER).remaining()).isZero();
+        assertThat(quota.pending()).isEmpty();
+        verify(messenger, never()).sendSensitive(anyLong(), anyString(), any());
+    }
+
+    @Test
+    void scheduledEmptyPaidBalanceIsReportedWithoutRetry() {
+        var quota = serviceAccess();
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        jdbc.update("UPDATE recap_plans SET enabled=0 WHERE id='free'");
+        when(passes.active(OWNER)).thenReturn(Optional.of(new RecapPasses.Pass("paid", 2000000000, 0, 1048575)));
+        var result = startSilent(register(EXPORT)).find(OWNER, "silent").orElseThrow();
+        assertThat(result.errorCode()).isEqualTo("tokens_exhausted");
+        assertThat(result.retryId()).isNull();
+        assertThat(quota.pending()).isEmpty();
+    }
+
+    @Test
+    void scheduledDisabledFreeAccessIsNotReportedAsEmptyBalance() {
+        serviceAccess();
+        jdbc.update("UPDATE recap_plans SET enabled=0 WHERE id='free'");
+        assertThatThrownBy(() -> startSilent(register(EXPORT))).isInstanceOf(AiVault.Unavailable.class);
+    }
+
+    @Test
+    void scheduledBalanceDepletedWhileQueuedFailsWithoutRetryOrCharge() throws Exception {
+        var quota = serviceAccess();
+        String export = register(EXPORT);
+        var results = startSilent(export);
+        jdbc.update("INSERT INTO recap_free VALUES(?,0,10,0)", OWNER);
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        var result = results.find(OWNER, "silent").orElseThrow();
+        assertThat(result.status()).isEqualTo("failed");
+        assertThat(result.errorCode()).isEqualTo("tokens_exhausted");
+        assertThat(result.retryId()).isNull();
+        assertThat(quota.free(OWNER).remaining()).isZero();
+        assertThat(quota.pending()).isEmpty();
+    }
+
+    @Test
     void busyScheduledStartOffersRetryWithoutDisturbingQueuedWork() {
         var quota = serviceAccess();
         String other = register("Already queued");
