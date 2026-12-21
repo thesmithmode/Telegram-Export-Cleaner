@@ -9,6 +9,7 @@ from main import ExportWorker
 from message_cache import MessageCache
 from delivery_journal import DeliveryJournal
 from models import ExportRequest, ExportedMessage
+from scheduled_delivery import DeliveryCheckUnavailable
 
 
 def _make_subscription_job() -> ExportRequest:
@@ -276,3 +277,104 @@ async def test_paused_empty_schedule_is_finalized_without_notification():
     worker.java_client.notify_subscription_empty.assert_not_awaited()
     worker.queue_consumer.mark_job_cancelled.assert_awaited_once_with(job.task_id, job.user_id)
     worker.queue_consumer.mark_job_failed.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_empty_schedule_check_precedes_delivery_fence():
+    worker = _make_worker()
+    job = _make_subscription_job()
+    worker._claim_result_send = AsyncMock(return_value=True)
+    worker.java_client.check_schedule.side_effect = ScheduleCancelled()
+    await worker._send_completed_result(job, 0, [], {})
+    worker._claim_result_send.assert_not_awaited()
+    worker.java_client.notify_subscription_empty.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_unavailable_schedule_check_preserves_staging():
+    worker = _make_worker()
+    job = _make_subscription_job()
+    worker.java_client.send_response.side_effect = DeliveryCheckUnavailable()
+    worker._record_delivery_failure = AsyncMock()
+    worker._cleanup_job = AsyncMock()
+    worker._claim_result_send = AsyncMock(return_value=True)
+
+    assert not await worker._send_completed_result(job, 1, [], {})
+    assert worker.queue_consumer.recovery_pending is True
+    worker._record_delivery_failure.assert_not_awaited()
+    worker._cleanup_job.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_empty_schedule_network_failure_can_recover(subscription_client, monkeypatch):
+    worker = _make_worker()
+    worker.java_client = subscription_client
+    job = _make_subscription_job()
+    worker._claim_result_send = AsyncMock(return_value=True)
+    worker._send_unexpected_failure = AsyncMock()
+    worker._record_delivery_failure = AsyncMock()
+    current = httpx.Response(200, json={"current": True}, request=httpx.Request("GET", "http://java/current"))
+    monkeypatch.setattr(subscription_client._http_client, "get",
+                        AsyncMock(side_effect=[httpx.ConnectError("offline"), current]))
+    notify = AsyncMock(return_value=True)
+    monkeypatch.setattr(subscription_client, "notify_subscription_empty", notify)
+
+    assert not await worker._send_completed_result(job, 0, [], {})
+    assert worker.queue_consumer.recovery_pending is True
+    worker._claim_result_send.assert_not_awaited()
+    worker._send_unexpected_failure.assert_not_awaited()
+    worker._record_delivery_failure.assert_not_awaited()
+    notify.assert_not_awaited()
+    assert await worker._send_completed_result(job, 0, [], {})
+    worker._claim_result_send.assert_awaited_once()
+    notify.assert_awaited_once()
+    worker.queue_consumer.mark_job_completed.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_empty_schedule_network_failure_requeues_staging(subscription_client, monkeypatch):
+    import json
+    import os
+    import uuid
+    import redis.asyncio as aioredis
+    from queue_consumer import QueueConsumer
+
+    url = os.environ.get("TEST_RECOVERY_REDIS_URL")
+    if not url:
+        pytest.skip("Set TEST_RECOVERY_REDIS_URL for Redis recovery integration")
+    import queue_consumer
+    unique = "test_recovery_" + uuid.uuid4().hex
+    monkeypatch.setattr(queue_consumer.settings, "REDIS_QUEUE_NAME", unique)
+    redis = aioredis.from_url(url, decode_responses=True)
+    consumer = QueueConsumer()
+    consumer.redis_client = redis
+    worker = _make_worker()
+    worker.queue_consumer = consumer
+    worker.control_redis = redis
+    worker.java_client = subscription_client
+    job = _make_subscription_job().model_copy(update={"task_id": unique})
+    worker._claim_result_send = AsyncMock(return_value=True)
+    worker._send_unexpected_failure = AsyncMock()
+    worker._record_delivery_failure = AsyncMock()
+    monkeypatch.setattr(subscription_client._http_client, "get", AsyncMock(side_effect=httpx.ConnectError("offline")))
+    notify = AsyncMock(return_value=True)
+    monkeypatch.setattr(subscription_client, "notify_subscription_empty", notify)
+    payload = json.dumps(job.model_dump())
+    meta = f"staging:meta:{unique}"
+    try:
+        await redis.rpush(consumer.staging_subscription_name, payload)
+        await redis.sadd("staging:jobs", unique)
+        await redis.set(meta, json.dumps({"queue": consumer.staging_subscription_name, "payload": payload}))
+        assert not await worker._send_completed_result(job, 0, [], {})
+        assert consumer.recovery_pending
+        assert not await redis.exists(f"job:delivery-started:{unique}")
+        worker._send_unexpected_failure.assert_not_awaited()
+        worker._record_delivery_failure.assert_not_awaited()
+        notify.assert_not_awaited()
+        assert await consumer.recover_staging_jobs() == 1
+        assert await redis.lpop(consumer.subscription_queue_name) == payload
+    finally:
+        await redis.delete(meta, consumer.staging_subscription_name, consumer.subscription_queue_name,
+                           f"staging:recovery-attempts:{unique}")
+        await redis.srem("staging:jobs", unique)
+        await redis.aclose()

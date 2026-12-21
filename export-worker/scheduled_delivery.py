@@ -9,6 +9,21 @@ Only one sender may own a run. Keys must identify the run version and part.
 import json
 from contextlib import ExitStack
 
+import httpx
+
+
+class DeliveryCheckUnavailable(RuntimeError):
+    """The schedule could not be checked; delivery may already have started."""
+
+
+async def _is_current(check_current):
+    if check_current is None:
+        return True
+    try:
+        return await check_current()
+    except (OSError, httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+        raise DeliveryCheckUnavailable("Scheduled delivery check unavailable") from exc
+
 
 def groups(count):
     """Partition files into groups of 2..10, avoiding a singleton tail."""
@@ -66,7 +81,7 @@ async def deliver(client, journal, run_key, chat_id, files, text=None, check_cur
     batches = [1] if len(files) == 1 else list(groups(len(files)))
     offset = 0
     for index, size in enumerate(batches):
-        if check_current is not None and not await check_current():
+        if not await _is_current(check_current):
             return 'cancelled'
         key = f'{run_key}:files:{index}'
         state = await journal.claim(key)
@@ -107,7 +122,7 @@ async def deliver(client, journal, run_key, chat_id, files, text=None, check_cur
     if text and caption is None:
         text_parts = list(chunks(text))
         for index, part in enumerate(text_parts):
-            if check_current is not None and not await check_current():
+            if not await _is_current(check_current):
                 return 'cancelled'
             key = f'{run_key}:text:{index}'
             state = await journal.claim(key)
