@@ -431,27 +431,40 @@ class BotAiFlowTest {
 
     @Test
     void serviceDeliveryResumesWithoutAnotherGenerationOrNewFreePeriod() throws Exception {
-        var quota = serviceAccess();
-        String export = register(EXPORT);
-        when(messenger.sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("Synthetic answer"), any(InlineKeyboardMarkup.class)))
-                .thenReturn(false, true);
-        callback(OWNER, "ai:export:" + export);
-        callback(OWNER, lastButton("ai:summary:"));
-        flow.pumpRecaps();
-        awaitAnalysisWorkers();
-        assertThat(quota.pendingExport(OWNER)).contains(export);
-        assertThat(quota.free(OWNER).expires()).isZero();
-        assertThat(jdbc.queryForObject("SELECT count(*) FROM recap_usage", Integer.class)).isZero();
-        callback(OWNER, "ai:export:" + export);
-        callback(OWNER, lastButton("ai:redeliver:"));
-        awaitAnalysisWorkers();
-        assertThat(quota.pendingExport(OWNER)).isEmpty();
-        assertThat(quota.free(OWNER).remaining()).isEqualTo(9);
-        assertThat(quota.free(OWNER).expires()).isPositive();
-        assertThat(jdbc.queryForObject("SELECT count(*) FROM recap_usage", Integer.class)).isOne();
-        var luna = (com.tcleaner.ai.OpenAiRecapService)
-                org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
-        verify(luna).generateService(anyString(), anyString(), any());
+        var logger = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(BotAiFlow.class);
+        var events = new ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>();
+        events.start();
+        logger.addAppender(events);
+        try {
+            var quota = serviceAccess();
+            String export = register(EXPORT);
+            when(messenger.sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("Synthetic answer"), any(InlineKeyboardMarkup.class)))
+                    .thenReturn(false, true);
+            callback(OWNER, "ai:export:" + export);
+            callback(OWNER, lastButton("ai:summary:"));
+            flow.pumpRecaps();
+            awaitAnalysisWorkers();
+            assertThat(quota.pendingExport(OWNER)).contains(export);
+            assertThat(quota.free(OWNER).expires()).isZero();
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM recap_usage", Integer.class)).isZero();
+            callback(OWNER, "ai:export:" + export);
+            callback(OWNER, lastButton("ai:redeliver:"));
+            awaitAnalysisWorkers();
+            assertThat(quota.pendingExport(OWNER)).isEmpty();
+            assertThat(quota.free(OWNER).remaining()).isEqualTo(9);
+            assertThat(quota.free(OWNER).expires()).isPositive();
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM recap_usage", Integer.class)).isOne();
+            var luna = (com.tcleaner.ai.OpenAiRecapService)
+                    org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
+            verify(luna).generateService(anyString(), anyString(), any());
+            var timings = events.list.stream().map(event -> event.getFormattedMessage())
+                    .filter(message -> message.startsWith("Recap generation ")).toList();
+            assertThat(timings).hasSize(1);
+            assertThat(timings.getFirst()).matches("Recap generation outcome=success elapsedMs=[0-9]+");
+        } finally {
+            logger.detachAppender(events);
+            events.stop();
+        }
     }
 
     @Test
@@ -904,6 +917,32 @@ class BotAiFlowTest {
         awaitAnalysisWorkers();
         verify(messenger).sendSensitive(eq(OWNER), eq("Personal answer"), any(InlineKeyboardMarkup.class));
         verify(passes, never()).generate(anyLong(), anyString(), anyString(), anyString(), any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void generationTimingIsLoggedOnceWithoutPrivateData(boolean succeeds) throws Exception {
+        var logger = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(BotAiFlow.class);
+        var events = new ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>();
+        events.start();
+        logger.addAppender(events);
+        try {
+            vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+            var generation = when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT)));
+            if (succeeds) generation.thenReturn("Personal answer");
+            else generation.thenThrow(new AiProviders.Failure(AiProviders.Error.NETWORK));
+            callback(OWNER, "ai:export:" + register(EXPORT));
+            callback(OWNER, lastButton("ai:summary:"));
+            awaitAnalysisWorkers();
+            var timings = events.list.stream().map(event -> event.getFormattedMessage())
+                    .filter(message -> message.startsWith("Recap generation ")).toList();
+            assertThat(timings).hasSize(1);
+            assertThat(timings.getFirst()).matches("Recap generation outcome="
+                    + (succeeds ? "success" : "failure") + " elapsedMs=[0-9]+");
+        } finally {
+            logger.detachAppender(events);
+            events.stop();
+        }
     }
 
     @Test
