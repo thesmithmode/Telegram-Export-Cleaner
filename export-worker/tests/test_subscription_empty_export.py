@@ -9,6 +9,7 @@ from main import ExportWorker
 from message_cache import MessageCache
 from delivery_journal import DeliveryJournal
 from models import ExportRequest, ExportedMessage
+from scheduled_delivery import DeliveryCheckUnavailable
 
 
 def _make_subscription_job() -> ExportRequest:
@@ -276,3 +277,29 @@ async def test_paused_empty_schedule_is_finalized_without_notification():
     worker.java_client.notify_subscription_empty.assert_not_awaited()
     worker.queue_consumer.mark_job_cancelled.assert_awaited_once_with(job.task_id, job.user_id)
     worker.queue_consumer.mark_job_failed.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_empty_schedule_check_precedes_delivery_fence():
+    worker = _make_worker()
+    job = _make_subscription_job()
+    worker._claim_result_send = AsyncMock(return_value=True)
+    worker.java_client.check_schedule.side_effect = ScheduleCancelled()
+    await worker._send_completed_result(job, 0, [], {})
+    worker._claim_result_send.assert_not_awaited()
+    worker.java_client.notify_subscription_empty.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_unavailable_schedule_check_preserves_staging():
+    worker = _make_worker()
+    job = _make_subscription_job()
+    worker.java_client.send_response.side_effect = DeliveryCheckUnavailable()
+    worker._record_delivery_failure = AsyncMock()
+    worker._cleanup_job = AsyncMock()
+    worker._claim_result_send = AsyncMock(return_value=True)
+
+    assert not await worker._send_completed_result(job, 1, [], {})
+    assert worker.queue_consumer.recovery_pending is True
+    worker._record_delivery_failure.assert_not_awaited()
+    worker._cleanup_job.assert_not_awaited()

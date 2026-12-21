@@ -47,6 +47,7 @@ from java_client import (
 )
 from message_cache import MessageCache
 from delivery_journal import DeliveryJournal
+from scheduled_delivery import DeliveryCheckUnavailable
 from models import ExportRequest, ExportedMessage, SendResponsePayload
 from linked_workspace import linked_export_workspace
 from cache_stats import build_snapshot, publish_snapshot
@@ -1275,8 +1276,8 @@ class ExportWorker:
             with workspace, on_document_confirmed(confirm_document):
                 if empty_subscription:
                     if job.user_chat_id:
-                        await payload.begin_delivery()
                         await self.java_client.check_schedule(payload)
+                        await payload.begin_delivery()
                     success = bool(job.user_chat_id) and await self.java_client.notify_subscription_empty(
                         job.user_chat_id, chat_title or chat_username or str(job.chat_id),
                         job.from_date, job.to_date,
@@ -1296,6 +1297,14 @@ class ExportWorker:
                         job, msg_count,
                         direct_bytes_count if direct_cache_export else payload.converted_bytes,
                     )
+        except DeliveryCheckUnavailable:
+            # A prior part may already be visible in Telegram. Keep the
+            # delivery fence and staging for review instead of recording a
+            # terminal export failure or sending the remaining parts blindly.
+            if self.queue_consumer:
+                self.queue_consumer.recovery_pending = True
+            logger.warning("Schedule check unavailable for %s; preserving delivery staging", job.task_id)
+            return False
         except ScheduleCancelled:
             # The cancellation finalizer requires a durable request, even for
             # a schedule stopped through the dashboard rather than /cancel.
