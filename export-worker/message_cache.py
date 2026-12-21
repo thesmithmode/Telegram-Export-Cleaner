@@ -1520,6 +1520,9 @@ class MessageCache:
                 dst.flush()
                 os.fsync(dst.fileno())
             final_path = final_path.with_suffix(f".{tmp_path.stat().st_mtime_ns}.txt")
+            if final_path.exists():
+                os.unlink(tmp_path)
+                return None
             os.replace(tmp_path, final_path)
             try:
                 dir_fd = os.open(root, os.O_RDONLY)
@@ -1536,19 +1539,19 @@ class MessageCache:
                 pass
             raise
 
-        async with self._eviction_lock:
-            async with self._write_transaction():
-                scope = self._artifact_scope()
-                async with self._db.execute(
-                    "SELECT file_path FROM export_artifacts"
-                    " WHERE chat_id=? AND topic_id=? AND scope=? AND format_version=?",
-                    (chat_id_int, topic_id, scope, EXPORT_TEXT_FORMAT_VERSION),
-                ) as cur:
-                    old_row = await cur.fetchone()
-                old_path = old_row[0] if old_row else None
-
-                now = time.time()
-                try:
+        committed = False
+        try:
+            async with self._eviction_lock:
+                async with self._write_transaction():
+                    scope = self._artifact_scope()
+                    async with self._db.execute(
+                        "SELECT file_path FROM export_artifacts"
+                        " WHERE chat_id=? AND topic_id=? AND scope=? AND format_version=?",
+                        (chat_id_int, topic_id, scope, EXPORT_TEXT_FORMAT_VERSION),
+                    ) as cur:
+                        old_row = await cur.fetchone()
+                    old_path = old_row[0] if old_row else None
+                    now = time.time()
                     await self._db.execute(
                         """
                         INSERT INTO export_artifacts(
@@ -1577,18 +1580,30 @@ class MessageCache:
                             now,
                         ),
                     )
-                    await self._db.commit()
-                except Exception:
-                    if old_path != str(final_path):
-                        self._unlink_artifact_file(str(final_path))
-                    raise
+                    # A queued SQLite commit can finish after the caller is
+                    # cancelled. Wait for its outcome before deciding which
+                    # files may be removed.
+                    commit = asyncio.create_task(self._db.commit())
+                    cancelled = False
+                    while not commit.done():
+                        try:
+                            await asyncio.shield(commit)
+                        except asyncio.CancelledError:
+                            cancelled = True
+                    commit.result()
+                    committed = True
 
-                if old_path and old_path != str(final_path):
-                    key = (chat_id_int, topic_id)
-                    if key in self._active_exports:
-                        self._retired_artifacts.setdefault(key, set()).add(old_path)
-                    else:
-                        self._unlink_artifact_file(old_path)
+                    if old_path and old_path != str(final_path):
+                        key = (chat_id_int, topic_id)
+                        if key in self._active_exports:
+                            self._retired_artifacts.setdefault(key, set()).add(old_path)
+                        else:
+                            self._unlink_artifact_file(old_path)
+                    if cancelled:
+                        raise asyncio.CancelledError
+        finally:
+            if not committed:
+                self._unlink_artifact_file(str(final_path))
 
         await self.evict_artifacts_if_needed()
         return str(final_path), file_size
