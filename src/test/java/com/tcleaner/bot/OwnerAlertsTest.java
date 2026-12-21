@@ -27,6 +27,39 @@ class OwnerAlertsTest {
     }
 
     @Test
+    void rateLimitWithoutUsableDelayNeverSchedulesAnotherSend() throws Exception {
+        var noParameters = mock(org.telegram.telegrambots.meta.exceptions.TelegramApiRequestException.class);
+        when(noParameters.getErrorCode()).thenReturn(429);
+        for (var failure : new Exception[]{noParameters, rejected(429, 0), rejected(429, -1), rejected(400, 1)}) {
+            reset(client);
+            when(client.execute(any(SendMessage.class))).thenThrow(failure);
+            alerts.failed(7, OwnerAlerts.Fault.EXPORT);
+            alerts.flush();
+            alerts.flush(java.time.Instant.MAX);
+            verify(client).execute(any(SendMessage.class));
+        }
+    }
+
+    @Test
+    void groupedFailuresHaveNoSingleUserLinkAndEscapedNamesCannotInjectHtml() throws Exception {
+        db.update("UPDATE bot_users SET username='<b>&buyer' WHERE bot_user_id=7");
+        alerts.failed(7, OwnerAlerts.Fault.TIMEOUT);
+        alerts.failed(7, OwnerAlerts.Fault.NETWORK);
+        alerts.failed(8, OwnerAlerts.Fault.NETWORK);
+        alerts.flush();
+        var messages = ArgumentCaptor.forClass(SendMessage.class);
+        verify(client, times(2)).execute(messages.capture());
+        assertThat(messages.getAllValues()).anySatisfy(message -> {
+            assertThat(message.getText()).contains("&lt;b&gt;&amp;buyer");
+            assertThat(message.getReplyMarkup()).isNotNull();
+        });
+        assertThat(messages.getAllValues()).anySatisfy(message -> {
+            assertThat(message.getText()).contains("пользователей — 2");
+            assertThat(message.getReplyMarkup()).isNull();
+        });
+    }
+
+    @Test
     void retriesExplicitRateLimitOnlyOnceAfterDelay() throws Exception {
         var first = rejected(429, 1);
         var second = rejected(429, 1);
