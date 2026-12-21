@@ -24,6 +24,9 @@ class DeliveryJournal:
             db.execute("""CREATE TABLE IF NOT EXISTS scheduled_ack_retry (
                 task_id TEXT PRIMARY KEY, next_attempt REAL NOT NULL
             )""")
+            if "conflicts" not in {row[1] for row in db.execute("PRAGMA table_info(scheduled_ack_retry)")}:
+                # Existing deferred rows each represent at least one conflict.
+                db.execute("ALTER TABLE scheduled_ack_retry ADD COLUMN conflicts INTEGER NOT NULL DEFAULT 1")
 
     def store_scheduled_ack(self, task_id: str, owner: int, delivery_id: str) -> None:
         ScheduledDeliveryJournal._validate_key(task_id)
@@ -53,10 +56,18 @@ class DeliveryJournal:
 
     def defer_scheduled_ack(self, task_id: str, owner: int, delivery_id: str) -> None:
         with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
-            db.execute("""INSERT OR REPLACE INTO scheduled_ack_retry
-                SELECT task_id, ? FROM scheduled_delivery_acks
-                WHERE task_id=? AND owner=? AND delivery_id=?""",
-                       (time.time() + 300, task_id, owner, delivery_id))
+            db.execute("""INSERT INTO scheduled_ack_retry (task_id, next_attempt, conflicts)
+                SELECT task_id, ?, 1 FROM scheduled_delivery_acks
+                WHERE task_id=? AND owner=? AND delivery_id=?
+                ON CONFLICT(task_id) DO UPDATE SET
+                    conflicts=MIN(scheduled_ack_retry.conflicts + 1, 3),
+                    next_attempt=? + CASE WHEN scheduled_ack_retry.conflicts >= 2 THEN 3600 ELSE 300 END""",
+                       (time.time() + 300, task_id, owner, delivery_id, time.time()))
+
+    def scheduled_ack_conflicts(self, task_id: str) -> int:
+        with closing(sqlite3.connect(self.path, timeout=30)) as db:
+            row = db.execute("SELECT conflicts FROM scheduled_ack_retry WHERE task_id=?", (task_id,)).fetchone()
+            return row[0] if row else 0
 
     def store(self, task_id: str, payload: dict) -> None:
         with closing(sqlite3.connect(self.path)) as db, db:

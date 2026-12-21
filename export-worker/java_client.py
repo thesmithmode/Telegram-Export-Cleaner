@@ -1043,8 +1043,11 @@ class JavaBotClient:
         from urllib.parse import quote
         try:
             url = f"{self.base_url}/api/internal/scheduled-recaps/{quote(task_id, safe='')}/ack"
+            body = {"owner": owner, "deliveryId": delivery_id}
+            if self.scheduled_ack_journal.scheduled_ack_conflicts(task_id) == 2:
+                body["repeatedConflict"] = True
             response = await self._post(url, headers=self._java_api_headers(),
-                                        json={"owner": owner, "deliveryId": delivery_id}, timeout=10)
+                                        json=body, timeout=10)
             # Java returns 404 for an absent/mismatched delivery and 409 for
             # an invalid state. A proxy or a transient state can also cause
             # these responses. Keep the durable receipt and retry slowly.
