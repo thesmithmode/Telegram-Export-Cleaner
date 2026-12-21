@@ -555,18 +555,29 @@ class BotStars {
         }
         return true;
     }
+    private static int retryAfter(TelegramApiException failure) {
+        if (failure instanceof TelegramApiRequestException rejected
+                && Integer.valueOf(429).equals(rejected.getErrorCode()) && rejected.getParameters() != null) {
+            Integer seconds = rejected.getParameters().getRetryAfter();
+            if (seconds != null && seconds > 0) return seconds;
+        }
+        return 0;
+    }
+
     @Scheduled(fixedDelay = 5_000)
     void cancelUpgradedRenewals() {
         if (subscriptions == null) return;
         for (var cancellation : subscriptions.claimRenewalCancellations()) {
             try {
+                messenger.awaitBotApiSlot(null);
                 if (Boolean.TRUE.equals(client.execute(EditUserStarSubscription.builder()
                         .userId(cancellation.owner()).telegramPaymentChargeId(cancellation.charge())
                         .isCanceled(true).build()))) {
                     subscriptions.renewalCancelled(cancellation);
                 }
             } catch (TelegramApiException failure) {
-                // Retry from the subscription record, including after a restart.
+                int delay = retryAfter(failure);
+                if (delay > 0) subscriptions.deferCancellation(cancellation, delay);
             }
         }
     }
@@ -575,6 +586,7 @@ class BotStars {
     void refundApprovedPayments() {
         for (var payment : passes.claimPaymentRefunds()) {
             try {
+                messenger.awaitBotApiSlot(null);
                 try {
                     if (!Boolean.TRUE.equals(client.execute(RefundStarPayment.builder()
                             .userId(payment.owner()).telegramPaymentChargeId(payment.charge()).build()))) continue;
@@ -591,7 +603,8 @@ class BotStars {
                     messenger.sendSensitive(payment.owner(), text(payment.owner(), "pass_refund"), null);
                 }
             } catch (TelegramApiException failure) {
-                // Leave the durable receipt for retry or support reconciliation.
+                int delay = retryAfter(failure);
+                if (delay > 0) passes.deferPaymentRefund(payment, delay);
             }
         }
     }

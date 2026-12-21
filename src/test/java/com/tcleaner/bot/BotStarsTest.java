@@ -301,6 +301,58 @@ class BotStarsTest {
     }
 
     @Test
+    void scheduledRefundRespectsLongTelegramCooldown() throws Exception {
+        String id = passes.order(42);
+        assertThat(passes.approve(42, id, "checkout", "XTR", 25)).isTrue();
+        assertThat(passes.record(42, id, "XTR", 25, "charge", false)).isTrue();
+        db.update("""
+                INSERT INTO recap_refund_approvals(charge,owner,price,payload,kind,actor)
+                SELECT charge,owner,price,payload,kind,'owner' FROM recap_refundable WHERE charge='charge'
+                """);
+        var method = org.telegram.telegrambots.meta.api.methods.payments.RefundStarPayment.class;
+        var rejected = rateLimited(3600);
+        when(client.execute(any(method))).thenThrow(rejected);
+        stars.refundApprovedPayments();
+        stars.refundApprovedPayments();
+        verify(client).execute(any(method));
+        assertThat(db.queryForObject("SELECT retry_after-unixepoch() FROM recap_refund_approvals WHERE charge='charge'",
+                Long.class)).isBetween(3590L, 3600L);
+        verify(messenger).awaitBotApiSlot(null);
+        assertThat(passes.active(42)).isPresent();
+    }
+
+    @Test
+    void scheduledCancellationKeepsTheLongerOfLocalAndTelegramDelays() throws Exception {
+        var bot = new BotStars(client, passes, i18n, users, messenger, gate, new RecapSubscriptions(db));
+        db.update("""
+                INSERT INTO recap_checkouts(payload,owner,plan_id,price,quota,revision,first_charge,cancel_retry_at)
+                VALUES ('a',42,'basic',25,1,1,'slow',0),('b',43,'basic',25,1,1,'fast',0)
+                """);
+        var method = org.telegram.telegrambots.meta.api.methods.payments.star.EditUserStarSubscription.class;
+        var slow = rateLimited(300);
+        var fast = rateLimited(2);
+        when(client.execute(any(method))).thenAnswer(call -> {
+            throw call.getArgument(0, method).getUserId() == 42L ? slow : fast;
+        });
+        bot.cancelUpgradedRenewals();
+        bot.cancelUpgradedRenewals();
+        verify(client, times(2)).execute(any(method));
+        var delays = db.queryForList("SELECT cancel_retry_at-unixepoch() FROM recap_checkouts ORDER BY payload", Long.class);
+        assertThat(delays.getFirst()).isBetween(290L, 300L);
+        assertThat(delays.getLast()).isBetween(50L, 60L);
+        verify(messenger, times(2)).awaitBotApiSlot(null);
+    }
+
+    private static TelegramApiException rateLimited(int seconds) {
+        var rejected = mock(org.telegram.telegrambots.meta.exceptions.TelegramApiRequestException.class);
+        var parameters = mock(org.telegram.telegrambots.meta.api.objects.ResponseParameters.class);
+        when(rejected.getErrorCode()).thenReturn(429);
+        when(rejected.getParameters()).thenReturn(parameters);
+        when(parameters.getRetryAfter()).thenReturn(seconds);
+        return rejected;
+    }
+
+    @Test
     void legacyRefundNeedsApprovalAndIsSentOnlyOnce() throws Exception {
         String id = passes.order(42);
         assertThat(passes.approve(42, id, "checkout", "XTR", 25)).isTrue();
