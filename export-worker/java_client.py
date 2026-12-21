@@ -1041,7 +1041,8 @@ class JavaBotClient:
         if self.scheduled_ack_journal is None:
             return
         for task_id, owner, delivery_id in self.scheduled_ack_journal.pending_scheduled_acks():
-            await self._ack_scheduled_delivery(task_id, owner, delivery_id)
+            if self.scheduled_ack_journal.scheduled_ack_due(task_id):
+                await self._ack_scheduled_delivery(task_id, owner, delivery_id)
 
     async def _ack_scheduled_delivery(self, task_id, owner, delivery_id):
         from urllib.parse import quote
@@ -1049,6 +1050,13 @@ class JavaBotClient:
             url = f"{self.base_url}/api/internal/scheduled-recaps/{quote(task_id, safe='')}/ack"
             response = await self._post(url, headers=self._java_api_headers(),
                                         json={"owner": owner, "deliveryId": delivery_id}, timeout=10)
+            # Java returns 404 for an absent/mismatched delivery and 409 for
+            # an invalid state. A proxy or a transient state can also cause
+            # these responses. Keep the durable receipt and retry slowly.
+            if response.status_code in (404, 409):
+                self.scheduled_ack_journal.defer_scheduled_ack(task_id, owner, delivery_id)
+                logger.warning("Scheduled acknowledgement deferred for %s (HTTP %s)", task_id, response.status_code)
+                return
             response.raise_for_status()
             self.scheduled_ack_journal.remove_scheduled_ack(task_id, owner, delivery_id)
         except Exception as exc:
@@ -1064,7 +1072,7 @@ class JavaBotClient:
         url = f"{self.base_url}/api/internal/scheduled-recaps/{quote(payload.task_id, safe='')}/current"
         response = await self._http_client.get(url, params={"owner": payload.user_id,
                                                "subscriptionId": payload.subscription_id},
-                                               headers=self._java_api_headers())
+                                               headers=self._java_api_headers(), timeout=30)
         response.raise_for_status()
         if response.json()["current"] is not True:
             raise ScheduleCancelled()
@@ -1082,7 +1090,7 @@ class JavaBotClient:
         result = {"status": "file_only"}
 
         async def status():
-            response = await self._http_client.get(url, params={"owner": owner}, headers=headers)
+            response = await self._http_client.get(url, params={"owner": owner}, headers=headers, timeout=30)
             response.raise_for_status()
             return response.json()
 
@@ -1090,7 +1098,7 @@ class JavaBotClient:
             large = size >= 1048576
             request = {"owner": owner, "subscriptionId": payload.subscription_id, "taskId": payload.task_id,
                        "text": "" if large else Path(path).read_text(encoding="utf-8"), "tooLarge": large}
-            response = await self._post(root + "/prepare", headers=headers, json=request)
+            response = await self._post(root + "/prepare", headers=headers, json=request, timeout=30)
             response.raise_for_status()
             result = response.json()
             if result["status"] in ("pending", "ready", "failed"):
@@ -1102,7 +1110,7 @@ class JavaBotClient:
                                 break
                             await asyncio.sleep(1)
                 except TimeoutError:
-                    response = await self._post(url + "/timeout", params={"owner": owner}, headers=headers)
+                    response = await self._post(url + "/timeout", params={"owner": owner}, headers=headers, timeout=30)
                     response.raise_for_status()
                     result = response.json()
         if result["status"] == "cancelled":
