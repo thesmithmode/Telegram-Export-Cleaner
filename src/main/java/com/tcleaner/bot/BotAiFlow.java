@@ -176,6 +176,7 @@ public class BotAiFlow implements ScheduledRecapGenerator {
     }
 
     private static final class AnalysisDeadlineExceeded extends RuntimeException { }
+    private static final class ScheduledTokensExhausted extends RuntimeException { }
 
     private static final class OwnerLock extends ReentrantLock {
         int users;
@@ -1156,7 +1157,11 @@ public class BotAiFlow implements ScheduledRecapGenerator {
             scheduledFailure(owner, flow, "too_large");
             return;
         }
-        if (pass.remaining() <= 0) throw new AiVault.Unavailable();
+        if (pass.remaining() <= 0) {
+            if (!silentRun(owner, id) || !emptyBalance(pass)) throw new AiVault.Unavailable();
+            scheduledFailure(owner, flow, "tokens_exhausted");
+            return;
+        }
         flow.model = new AiProviders.Model("managed", pass.maxBytes(), null, null);
         if (!busy) {
             int ceiling = RecapPasses.FREE.equals(pass.id()) || quota.legacy(pass) ? 1 : Math.min(12, pass.remaining());
@@ -1284,6 +1289,17 @@ public class BotAiFlow implements ScheduledRecapGenerator {
         if (paid.filter(p -> RecapPasses.GOD.equals(p.id())).isPresent()) return paid;
         var free = quota.free(owner);
         return free.remaining() > 0 ? java.util.Optional.of(free) : paid.or(() -> java.util.Optional.of(free));
+    }
+
+    private boolean emptyBalance(RecapPasses.Pass pass) {
+        return !RecapPasses.GOD.equals(pass.id()) && pass.remaining() <= 0
+                && (!RecapPasses.FREE.equals(pass.id()) || quota.freeEnabled());
+    }
+
+    private boolean scheduledBalanceEmpty(long owner, Job job, Flow flow) {
+        return job.silent && flow.access != null && !flow.bonus && access(owner).filter(this::emptyBalance)
+                .filter(p -> p.id().equals(flow.access.id())
+                        || (!p.buckets().isEmpty() && !flow.access.buckets().isEmpty())).isPresent();
     }
 
     private boolean included(long owner, Flow flow) {
@@ -2405,7 +2421,7 @@ public class BotAiFlow implements ScheduledRecapGenerator {
             }
             advanceRecap(owner, job, RecapStage.PREPARING);
             if (!matchesActiveProfile(owner, flow)) {
-                reportJob(owner, job, "expired");
+                reportJob(owner, job, scheduledBalanceEmpty(owner, job, flow) ? "tokens_exhausted" : "expired");
                 return;
             }
             byte[] content = vault.export(owner, flow.exportId);
@@ -2443,7 +2459,12 @@ public class BotAiFlow implements ScheduledRecapGenerator {
                             int actual = RecapQuota.points(tokens, 0);
                             if (actual > flow.ceiling) throw new QuoteIncreased(actual);
                         }
-                        quota.reserve(flow.queued, tokens);
+                        try {
+                            quota.reserve(flow.queued, tokens);
+                        } catch (RecapPasses.Exhausted exhausted) {
+                            if (scheduledBalanceEmpty(owner, job, flow)) throw new ScheduledTokensExhausted();
+                            throw exhausted;
+                        }
                         if (pacing != null) pacing.account(now.get().toEpochMilli(), tokens, flow.instruction);
                         checkActive(job);
                     });
@@ -2479,6 +2500,8 @@ public class BotAiFlow implements ScheduledRecapGenerator {
             }
         } catch (QuoteIncreased increased) {
             increasedCost = increased.cost;
+        } catch (ScheduledTokensExhausted exhausted) {
+            reportJob(owner, job, "tokens_exhausted");
         } catch (RecapPasses.Exhausted exhausted) {
             reportRetry(owner, job, flow, "pass_limit");
         } catch (AnalysisDeadlineExceeded ex) {
