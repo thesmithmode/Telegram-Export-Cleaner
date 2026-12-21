@@ -3,8 +3,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+import httpx
 
-from scheduled_delivery import chunks, confirmed_ids, deliver, groups
+from scheduled_delivery import DeliveryCheckUnavailable, chunks, confirmed_ids, deliver, groups
+from java_client import ScheduleCancelled
 
 
 class Journal:
@@ -197,3 +199,50 @@ async def test_rejects_empty_or_invalid_parts_without_resending(tmp_path):
     assert await deliver(client, journal, 'second', 1, [(path, 'doc')]) == 'unknown'
     assert await deliver(client, journal, 'second', 1, [(path, 'doc')]) == 'unknown'
     post.assert_awaited_once()
+
+@pytest.mark.asyncio
+async def test_check_failure_after_file_preserves_partial_delivery(tmp_path):
+    path = tmp_path / "file"
+    path.write_text("export")
+    post = AsyncMock(return_value=response({"message_id": 1}))
+    client = SimpleNamespace(_post=post, bot_token="test", _tg_timeout=1)
+    journal = Journal()
+    check = AsyncMock(side_effect=[True, OSError("offline")])
+    with pytest.raises(DeliveryCheckUnavailable):
+        await deliver(client, journal, "run", 1, [(str(path), "file")], "a" * 1025, check)
+    assert journal.states["run:files:0"] == "confirmed"
+    assert post.await_count == 1
+    assert await deliver(client, journal, "run", 1, [(str(path), "file")], "a" * 1025,
+                         AsyncMock(return_value=True)) == "confirmed"
+    assert post.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [b"{", b"{}"])
+async def test_malformed_check_after_file_preserves_journal(tmp_path, body):
+    path = tmp_path / "file"
+    path.write_text("export")
+    post = AsyncMock(return_value=response({"message_id": 1}))
+    client = SimpleNamespace(_post=post, bot_token="test", _tg_timeout=1)
+    journal = Journal()
+    checks = iter([httpx.Response(200, json={"status": "ready"}), httpx.Response(200, content=body)])
+
+    async def current():
+        return next(checks).json()["status"] == "ready"
+
+    with pytest.raises(DeliveryCheckUnavailable):
+        await deliver(client, journal, "run", 1, [(str(path), "file")], "a" * 1025,
+                      current)
+    assert journal.states["run:files:0"] == "confirmed"
+    assert post.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_schedule_cancelled_is_not_a_check_failure(tmp_path):
+    path = tmp_path / "file"
+    path.write_text("export")
+    client = SimpleNamespace(_post=AsyncMock(), bot_token="test", _tg_timeout=1)
+    with pytest.raises(ScheduleCancelled):
+        await deliver(client, Journal(), "run", 1, [(str(path), "file")],
+                      check_current=AsyncMock(side_effect=ScheduleCancelled()))
+    client._post.assert_not_awaited()
