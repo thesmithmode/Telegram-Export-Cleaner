@@ -1928,7 +1928,14 @@ class TelegramClient:
                         and chat_info["type"] in {"supergroup", "channel"}):
                     name = chat_id.strip().lstrip("@").lower()
                     if not name.lstrip("-").isdigit() and name != chat_info["username"].lower():
-                        resolved = await self.client.invoke(functions.contacts.ResolveUsername(username=name))
+                        request = functions.contacts.ResolveUsername(username=name)
+                        try:
+                            resolved = await self.client.invoke(request)
+                        except _FLOOD_WAIT_ERRORS as exc:
+                            if _flood_seconds(exc) > 10:
+                                raise
+                            # The shared invoke guard waits for the recorded cooldown.
+                            resolved = await self.client.invoke(request)
                         if (not isinstance(resolved.peer, raw_types.PeerChannel)
                                 or pyrogram_utils.get_channel_id(resolved.peer.channel_id) != chat.id):
                             return False, None, "USERNAME_NOT_FOUND"

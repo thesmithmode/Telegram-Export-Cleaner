@@ -2717,6 +2717,32 @@ class TestPublicExportBoundary:
         assert client.client.invoke.await_args.args[0].username == "old_name"
 
     @pytest.mark.asyncio
+    async def test_recheck_username_retries_short_floodwait(self):
+        from pyrogram.errors import FloodWait
+        from pyrogram.raw import types as raw_types
+
+        client = self.make_client(username="new_primary")
+        client.client.invoke.side_effect = [
+            FloodWait(value=1),
+            SimpleNamespace(peer=raw_types.PeerChannel(channel_id=self.CHANNEL_ID)),
+        ]
+        ok, _, reason = await client.verify_and_get_info("old_name")
+        assert ok and reason is None
+        assert client.client.invoke.await_count == 2
+        calls = client.client.invoke.await_args_list
+        assert calls[0].args[0] is calls[1].args[0]
+
+    @pytest.mark.asyncio
+    async def test_recheck_username_propagates_long_floodwait(self):
+        from pyrogram.errors import FloodWait
+
+        client = self.make_client(username="new_primary")
+        client.client.invoke.side_effect = FloodWait(value=11)
+        with pytest.raises(FloodWait):
+            await client.verify_and_get_info("old_name")
+        assert client.client.invoke.await_count == 1
+
+    @pytest.mark.asyncio
     async def test_active_additional_username_preserves_public_channel_access(self):
         client = self.make_client(aliases=[
             SimpleNamespace(username="retired_name", active=False),
