@@ -54,6 +54,42 @@ async def test_ack_lost_resume_without_duplicate_files(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_new_delivery_only_acknowledges_its_own_run(tmp_path, monkeypatch):
+    monkeypatch.setattr(java_client.settings, 'CACHE_DB_PATH', str(tmp_path / 'cache.db'))
+    path = tmp_path / 'export.txt'
+    path.write_text('synthetic')
+    payload = SimpleNamespace(task_id='new', user_id=42, subscription_id=7)
+    journal = DeliveryJournal(tmp_path / 'acks.db')
+    journal.store_scheduled_ack('old', 51, 'previous')
+    acknowledgements = []
+
+    async def transport(request):
+        route = request.url.path.rsplit('/', 1)[-1]
+        if route == 'prepare':
+            return httpx.Response(200, json={'status': 'pending'})
+        if route == 'new':
+            return httpx.Response(200, json={'status': 'ready', 'text': 'recap', 'deliveryId': 'd1'})
+        if route == 'sendDocument':
+            return httpx.Response(200, json={'ok': True, 'result': {'message_id': 123}})
+        if route == 'ack':
+            task = request.url.path.split('/')[-2]
+            acknowledgements.append(task)
+            return httpx.Response(503 if task == 'old' else 200)
+        raise AssertionError(route)
+
+    client = JavaBotClient(max_retries=0)
+    await client.aclose()
+    client.scheduled_ack_journal = journal
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+        client._http_client = http
+        assert await client._scheduled_export(payload, str(path), path.name, True)
+        assert acknowledgements == ['new']
+        assert journal.pending_scheduled_acks() == [('old', 51, 'previous')]
+        await client.retry_scheduled_acks()
+        assert acknowledgements == ['new', 'old']
+
+
+@pytest.mark.asyncio
 async def test_scheduled_split_sends_group_and_cleans_parts(tmp_path, monkeypatch):
     monkeypatch.setattr(java_client.settings, 'CACHE_DB_PATH', str(tmp_path / 'cache.db'))
     monkeypatch.setattr(java_client, 'TELEGRAM_MAX_FILE_SIZE_BYTES', 4)
@@ -214,9 +250,12 @@ async def test_deadline_sends_file_once_and_disabled_ai_checks_pause(tmp_path, m
         if route == 'current':
             return httpx.Response(200, json={'current': False})
         if route == 'sendDocument':
+            body = await request.aread()
+            assert b'ai:retry:one' in body and b'Retry' in body
             return httpx.Response(200, json={'ok': True, 'result': {'message_id': 12}})
         if 'timeout' in routes:
-            return httpx.Response(200, json={'status': 'failed', 'text': 'timeout'})
+            return httpx.Response(200, json={'status': 'failed', 'text': 'timeout',
+                                             'retryData': 'ai:retry:one', 'retryLabel': '🔄 Retry'})
         return httpx.Response(200, json={'status': 'pending'})
 
     client = JavaBotClient(max_retries=0)

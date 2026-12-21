@@ -106,7 +106,8 @@ public class ScheduledRecapController {
             };
             String message = i18n.msg(language, key);
             if (ScheduledRecapErrors.retryable(code) && row.retryId() != null && vault.recovery(owner, row.retryId()).isPresent())
-                return ResponseEntity.ok(Map.of("status", "failed", "text", message, "retryData", "ai:retry:" + row.retryId()));
+                return ResponseEntity.ok(Map.of("status", "failed", "text", message,
+                        "retryData", "ai:retry:" + row.retryId(), "retryLabel", i18n.msg(language, "bot.ai.retry")));
             return ResponseEntity.ok(Map.of("status", "failed", "text", message));
         }
         return ResponseEntity.ok(Map.of("status", status(row.status())));

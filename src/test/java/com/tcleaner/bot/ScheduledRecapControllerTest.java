@@ -135,11 +135,12 @@ class ScheduledRecapControllerTest {
             when(vault.recovery(1, "retry")).thenReturn(Optional.of(mock(AiVault.Recovery.class)));
             String reason = switch (code) { case "analysis_timeout", "error_timeout" -> "timeout"; case "error_overload" -> "overload"; default -> "unknown"; };
             assertThat(controller.get("task", 1).getBody()).containsEntry("retryData", "ai:retry:retry")
+                    .containsEntry("retryLabel", "bot.ai.retry")
                     .containsEntry("text", "bot.ai.scheduled_error_" + reason);
         }
         for (String code : new String[]{"too_large", "unexpected"}) {
             when(store.find(1, "task")).thenReturn(Optional.of(row("failed", null, code, "retry")));
-            assertThat(controller.get("task", 1).getBody()).doesNotContainKey("retryData")
+            assertThat(controller.get("task", 1).getBody()).doesNotContainKeys("retryData", "retryLabel")
                     .containsEntry("text", "bot.ai.scheduled_error_" + (code.equals("too_large") ? "context" : "unknown"));
         }
         when(store.find(1, "task")).thenReturn(Optional.of(row("failed", null, "error_timeout", "retry")));
