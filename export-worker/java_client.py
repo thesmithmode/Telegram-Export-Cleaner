@@ -1080,8 +1080,17 @@ class JavaBotClient:
                 return
             if stage == 2:
                 body["repeatedConflict"] = True
-            response = await self._post(url, headers=self._java_api_headers(),
-                                        json=body, timeout=10)
+            try:
+                # Bound the whole POST within the first attempt's 30s reservation.
+                async with asyncio.timeout(10):
+                    response = await self._post(url, headers=self._java_api_headers(),
+                                                json=body, timeout=10)
+                if response.status_code not in (404, 409):
+                    response.raise_for_status()
+            except Exception:
+                if stage == 0:
+                    self.scheduled_ack_journal.release_first_ack(task_id)
+                raise
             # Java returns 404 for an absent/mismatched delivery and 409 for
             # an invalid state. A proxy or a transient state can also cause
             # these responses. Keep the durable receipt and retry slowly.
@@ -1089,7 +1098,6 @@ class JavaBotClient:
                 self.scheduled_ack_journal.defer_scheduled_ack(task_id, owner, delivery_id)
                 logger.warning("Scheduled acknowledgement deferred for %s (HTTP %s)", task_id, response.status_code)
                 return
-            response.raise_for_status()
             self.scheduled_ack_journal.remove_scheduled_ack(task_id, owner, delivery_id)
         except Exception as exc:
             logger.warning("Scheduled acknowledgement pending for %s: %s", task_id, _safe_err(exc))
