@@ -551,6 +551,8 @@ class TestExportWorkerInitialization:
                 assert worker.queue_consumer is not None
                 assert worker.telegram_client is not None
                 assert worker.java_client is not None
+                assert mock_java.scheduled_ack_journal is worker._delivery_journal
+                mock_java.retry_scheduled_acks.assert_not_awaited()
             finally:
                 await worker.cleanup()
 

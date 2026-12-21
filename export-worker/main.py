@@ -1496,7 +1496,6 @@ class ExportWorker:
             self.java_client.delivery_receipt_lookup = self._find_delivery_receipt
             self.java_client.bot_rate_redis = self.control_redis
             self.java_client.scheduled_ack_journal = self._delivery_journal
-            await self.java_client.retry_scheduled_acks()
             self.telegram_client.redis_client = self.control_redis
 
             logger.info("4️⃣  Initializing message cache (SQLite)...")

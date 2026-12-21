@@ -1038,18 +1038,21 @@ class JavaBotClient:
 
     async def retry_scheduled_acks(self):
         """Retry durable acknowledgements independently of Telegram delivery."""
-        from urllib.parse import quote
         if self.scheduled_ack_journal is None:
             return
         for task_id, owner, delivery_id in self.scheduled_ack_journal.pending_scheduled_acks():
-            try:
-                url = f"{self.base_url}/api/internal/scheduled-recaps/{quote(task_id, safe='')}/ack"
-                response = await self._post(url, headers=self._java_api_headers(),
-                                            json={"owner": owner, "deliveryId": delivery_id}, timeout=10)
-                response.raise_for_status()
-                self.scheduled_ack_journal.remove_scheduled_ack(task_id, owner, delivery_id)
-            except Exception as exc:
-                logger.warning("Scheduled acknowledgement pending for %s: %s", task_id, _safe_err(exc))
+            await self._ack_scheduled_delivery(task_id, owner, delivery_id)
+
+    async def _ack_scheduled_delivery(self, task_id, owner, delivery_id):
+        from urllib.parse import quote
+        try:
+            url = f"{self.base_url}/api/internal/scheduled-recaps/{quote(task_id, safe='')}/ack"
+            response = await self._post(url, headers=self._java_api_headers(),
+                                        json={"owner": owner, "deliveryId": delivery_id}, timeout=10)
+            response.raise_for_status()
+            self.scheduled_ack_journal.remove_scheduled_ack(task_id, owner, delivery_id)
+        except Exception as exc:
+            logger.warning("Scheduled acknowledgement pending for %s: %s", task_id, _safe_err(exc))
 
     async def check_schedule(self, payload):
         from urllib.parse import quote
@@ -1139,6 +1142,7 @@ class JavaBotClient:
                 files.append((path, filename))
             outcome = await deliver(self, journal, payload.task_id, owner, files, result.get("text"), current,
                                     failed=state == "failed", retry_data=result.get("retryData"),
+                                    retry_label=result.get("retryLabel"),
                                     another_data=result.get("anotherData"), another_label=result.get("anotherLabel"))
             if outcome == "cancelled":
                 raise ScheduleCancelled()
@@ -1152,7 +1156,7 @@ class JavaBotClient:
             if confirm is not None:
                 confirm(size)
             if state == "ready":
-                await self.retry_scheduled_acks()
+                await self._ack_scheduled_delivery(payload.task_id, owner, result["deliveryId"])
             # Persist the final outcome before any cancellable receipt writes.
             if self.delivery_receipt:
                 offset = 0

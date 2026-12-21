@@ -42,7 +42,8 @@ def confirmed_ids(response, count):
         return None
 
 
-async def deliver(client, journal, run_key, chat_id, files, text=None, check_current=None, *, failed=False, retry_data=None, another_data=None, another_label=None):
+async def deliver(client, journal, run_key, chat_id, files, text=None, check_current=None, *,
+                  failed=False, retry_data=None, retry_label=None, another_data=None, another_label=None):
     """Deliver (path, filename) pairs and optional plain text; return status.
 
     'unknown' requires reconciliation, never blind retry. Exceptions in the
@@ -55,7 +56,7 @@ async def deliver(client, journal, run_key, chat_id, files, text=None, check_cur
     markup = {}
     if failed and retry_data:
         markup['reply_markup'] = json.dumps({'inline_keyboard': [[
-            {'text': 'Повторить', 'callback_data': retry_data}
+            {'text': retry_label or 'Повторить', 'callback_data': retry_data}
         ]]}, ensure_ascii=False)
     another_markup = {}
     if not failed and another_data and another_label:
