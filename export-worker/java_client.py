@@ -22,7 +22,8 @@ from worker_i18n import msg
 from config import settings
 from models import ExportedMessage, SendResponsePayload
 from linked_workspace import current_linked_workspace
-from scheduled_delivery import check_current_run
+from scheduled_delivery import DeliveryCheckUnavailable, check_current_run
+from delivery_journal import DeliveryJournal
 from text_format import (
     format_cached_message_line,
     format_linked_message_line,
@@ -1085,7 +1086,7 @@ class JavaBotClient:
                 async with asyncio.timeout(10):
                     response = await self._post(url, headers=self._java_api_headers(),
                                                 json=body, timeout=10)
-                if response.status_code not in (404, 409):
+                if response.status_code not in (404, 409) and response.status_code >= 400:
                     response.raise_for_status()
             except Exception:
                 if stage == 0:
@@ -1097,6 +1098,10 @@ class JavaBotClient:
             if response.status_code in (404, 409):
                 self.scheduled_ack_journal.defer_scheduled_ack(task_id, owner, delivery_id)
                 logger.warning("Scheduled acknowledgement deferred for %s (HTTP %s)", task_id, response.status_code)
+                return
+            if response.status_code != 200:
+                self.scheduled_ack_journal.delay_uncommitted_ack(task_id)
+                logger.warning("Scheduled acknowledgement uncommitted for %s (HTTP %s)", task_id, response.status_code)
                 return
             self.scheduled_ack_journal.remove_scheduled_ack(task_id, owner, delivery_id)
         except Exception as exc:
@@ -1135,10 +1140,20 @@ class JavaBotClient:
         owner = payload.user_id
         result = {"status": "file_only"}
 
+        def delivery_status(response):
+            try:
+                data = response.json()
+            except ValueError as exc:
+                raise DeliveryCheckUnavailable("Invalid scheduled delivery response") from exc
+            if not isinstance(data, dict) or data.get("status") not in (
+                    "pending", "ready", "failed", "file_only", "cancelled", "delivered"):
+                raise DeliveryCheckUnavailable("Invalid scheduled delivery status")
+            return data
+
         async def status():
             response = await self._http_client.get(url, params={"owner": owner}, headers=headers, timeout=30)
             response.raise_for_status()
-            return response.json()
+            return delivery_status(response)
 
         if enabled:
             large = size >= 1048576
@@ -1146,7 +1161,7 @@ class JavaBotClient:
                        "text": "" if large else Path(path).read_text(encoding="utf-8"), "tooLarge": large}
             response = await self._post(root + "/prepare", headers=headers, json=request, timeout=30)
             response.raise_for_status()
-            result = response.json()
+            result = delivery_status(response)
             if result["status"] in ("pending", "ready", "failed"):
                 try:
                     async with asyncio.timeout(480):
@@ -1158,7 +1173,7 @@ class JavaBotClient:
                 except TimeoutError:
                     response = await self._post(url + "/timeout", params={"owner": owner}, headers=headers, timeout=30)
                     response.raise_for_status()
-                    result = response.json()
+                    result = delivery_status(response)
         if result["status"] == "cancelled":
             await self._record_completion(payload, cancelled=True)
             raise ScheduleCancelled()
@@ -1169,6 +1184,8 @@ class JavaBotClient:
             return False
         if state != "file_only" and not result.get("text"):
             return False
+        if state == "ready" and not DeliveryJournal.valid_delivery_id(result.get("deliveryId")):
+            raise DeliveryCheckUnavailable("Invalid scheduled delivery ID")
 
         async def current():
             if not enabled:
@@ -1177,7 +1194,7 @@ class JavaBotClient:
             live = await status()
             if live["status"] not in ("pending", "ready", "failed", "file_only", "cancelled", "delivered"):
                 raise ValueError("Invalid scheduled delivery status")
-            if live["status"] == "ready" and not live.get("deliveryId"):
+            if live["status"] == "ready" and not DeliveryJournal.valid_delivery_id(live.get("deliveryId")):
                 raise ValueError("Missing scheduled delivery ID")
             if live["status"] == "cancelled":
                 raise ScheduleCancelled()

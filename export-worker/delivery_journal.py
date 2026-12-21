@@ -29,9 +29,13 @@ class DeliveryJournal:
                 # Existing deferred rows each represent at least one conflict.
                 db.execute("ALTER TABLE scheduled_ack_retry ADD COLUMN conflicts INTEGER NOT NULL DEFAULT 1")
 
+    @staticmethod
+    def valid_delivery_id(value) -> bool:
+        return isinstance(value, str) and bool(value.strip())
+
     def store_scheduled_ack(self, task_id: str, owner: int, delivery_id: str) -> None:
         ScheduledDeliveryJournal._validate_key(task_id)
-        if type(owner) is not int or owner <= 0 or not isinstance(delivery_id, str) or not delivery_id:
+        if type(owner) is not int or owner <= 0 or not self.valid_delivery_id(delivery_id):
             raise ValueError("invalid scheduled acknowledgement")
         with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
             db.execute("INSERT OR IGNORE INTO scheduled_delivery_acks VALUES (?, ?, ?)",
@@ -91,6 +95,12 @@ class DeliveryJournal:
         """Keep transient failures eligible for the next background pass."""
         with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
             db.execute("DELETE FROM scheduled_ack_retry WHERE task_id=? AND conflicts=0", (task_id,))
+
+    def delay_uncommitted_ack(self, task_id: str) -> None:
+        """Delay an unexpected response without counting it as a conflict."""
+        with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
+            db.execute("UPDATE scheduled_ack_retry SET next_attempt=? WHERE task_id=?",
+                       (time.time() + 300, task_id))
 
     def store(self, task_id: str, payload: dict) -> None:
         with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
