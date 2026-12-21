@@ -17,6 +17,65 @@ class OwnerAlertsTest {
     private JdbcTemplate db;
     private OwnerAlerts alerts;
 
+    private static org.telegram.telegrambots.meta.exceptions.TelegramApiRequestException rejected(int code, Integer delay) {
+        var exception = mock(org.telegram.telegrambots.meta.exceptions.TelegramApiRequestException.class);
+        var parameters = mock(org.telegram.telegrambots.meta.api.objects.ResponseParameters.class);
+        when(exception.getErrorCode()).thenReturn(code);
+        when(exception.getParameters()).thenReturn(parameters);
+        when(parameters.getRetryAfter()).thenReturn(delay);
+        return exception;
+    }
+
+    @Test
+    void retriesExplicitRateLimitOnlyOnceAfterDelay() throws Exception {
+        var first = rejected(429, 1);
+        var second = rejected(429, 1);
+        when(client.execute(any(SendMessage.class))).thenThrow(first, second);
+        alerts.failed(7, OwnerAlerts.Fault.PAYMENT);
+        alerts.flush();
+        alerts.flush();
+        verify(client, times(1)).execute(any(SendMessage.class));
+        Thread.sleep(1100);
+        alerts.flush();
+        Thread.sleep(1100);
+        alerts.flush();
+        verify(client, times(2)).execute(any(SendMessage.class));
+    }
+
+    @Test
+    void neverRetriesAmbiguousOrUnboundedFailures() throws Exception {
+        for (Exception failure : new Exception[]{rejected(500, 1), rejected(429, null), rejected(429, 61),
+                new org.telegram.telegrambots.meta.exceptions.TelegramApiException("timeout"), new IllegalStateException("network")}) {
+            reset(client);
+            when(client.execute(any(SendMessage.class))).thenThrow(failure);
+            alerts.failed(7, OwnerAlerts.Fault.PAYMENT);
+            alerts.flush();
+            alerts.flush();
+            verify(client, times(1)).execute(any(SendMessage.class));
+        }
+    }
+
+    @Test
+    void retriesTheSamePaymentNotificationWithoutRequeryingTheOrder() throws Exception {
+        var limited = rejected(429, 1);
+        when(client.execute(any(SendMessage.class))).thenThrow(limited).thenReturn(null);
+        db.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,
+                  expires,plan_id,contract_charge,admin_ref)
+                VALUES('paid',7,99,320,500,1,18,'paid',1800000000,'pro','paid','paid')
+                """);
+        alerts.paid(7, "paid");
+        verifyNoInteractions(client);
+        alerts.flush();
+        db.update("DELETE FROM recap_orders WHERE id='paid'");
+        Thread.sleep(1100);
+        alerts.flush();
+        var messages = ArgumentCaptor.forClass(SendMessage.class);
+        verify(client, times(2)).execute(messages.capture());
+        assertThat(messages.getAllValues().get(0).getText()).contains("99 Stars");
+        assertThat(messages.getAllValues().get(1)).isSameAs(messages.getAllValues().get(0));
+    }
+
     @BeforeEach
     void init(@TempDir Path temp) {
         db = RecapPassesTest.database(temp);
