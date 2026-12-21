@@ -49,6 +49,14 @@ SELECT id, owner, price, quota, max_bytes, created, checkout, reserved_until, ch
 DELETE FROM main.recap_overrides;
 INSERT INTO main.recap_overrides (owner, plan_id, quota)
 SELECT owner, plan_id, quota FROM finance.recap_overrides;
+-- Mirror recap-freeze-pending-quota only for legacy snapshots. Later approvals
+-- may intentionally have a zero delta even if the override has since changed.
+UPDATE main.recap_checkouts AS c SET quota_delta = o.quota - c.quota
+FROM main.recap_overrides AS o
+WHERE NOT EXISTS (SELECT 1 FROM pragma_table_info('recap_job_allocations','finance') WHERE name='revoked')
+  AND c.owner=o.owner AND c.plan_id=o.plan_id AND c.purpose='subscription'
+  AND c.pre_checkout IS NOT NULL AND c.first_charge IS NULL AND c.quota_delta=0
+  AND o.quota<>c.quota;
 DELETE FROM main.recap_refund_approvals;
 INSERT INTO main.recap_refund_approvals (charge, owner, price, payload, kind, actor, approved_at, retry_after, attempts)
 SELECT charge, owner, price, payload, kind, actor, approved_at, retry_after, attempts FROM finance.recap_refund_approvals;
