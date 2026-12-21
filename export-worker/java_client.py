@@ -334,12 +334,7 @@ class JavaBotClient:
                 await payload.begin_delivery()
                 sent = await self._deliver_export(payload, cleaned_path, filename)
                 if not sent:
-                    if payload.source != "subscription":
-                        await self.notify_user_failure(
-                            payload.user_chat_id, payload.task_id,
-                            "Не удалось отправить файл. Попробуйте снова.", "UPLOAD_FAILED",
-                            **({"language": payload.language} if payload.language else {}),
-                        )
+                    await self._notify_upload_failure(payload)
                     return False
 
             return True
@@ -388,12 +383,7 @@ class JavaBotClient:
                     await payload.begin_delivery()
                     sent = await self._deliver_export(payload, artifact_path, filename)
                     if not sent:
-                        if payload.source != "subscription":
-                            await self.notify_user_failure(
-                                payload.user_chat_id, payload.task_id,
-                                "Не удалось отправить файл. Попробуйте снова.", "UPLOAD_FAILED",
-                                **({"language": payload.language} if payload.language else {}),
-                            )
+                        await self._notify_upload_failure(payload)
                         return False, artifact_size
                 logger.info(
                     "Task %s: sent cached export artifact size=%d upload=%.3fs total=%.3fs",
@@ -491,12 +481,7 @@ class JavaBotClient:
                     time.monotonic() - upload_started,
                 )
                 if not sent:
-                    if payload.source != "subscription":
-                        await self.notify_user_failure(
-                            payload.user_chat_id, payload.task_id,
-                            "Не удалось отправить файл. Попробуйте снова.", "UPLOAD_FAILED",
-                            **({"language": payload.language} if payload.language else {}),
-                        )
+                    await self._notify_upload_failure(payload)
                     return False, bytes_count
             if artifact_eligible:
                 try:
@@ -1186,6 +1171,15 @@ class JavaBotClient:
                 for part, _ in files:
                     _remove_temporary_file(part)
 
+    async def _notify_upload_failure(self, payload):
+        # A scheduled group may already be in Telegram despite a lost response.
+        if payload.source != "subscription":
+            await self.notify_user_failure(
+                payload.user_chat_id, payload.task_id,
+                "Не удалось отправить файл. Попробуйте снова.", "UPLOAD_FAILED",
+                **({"language": payload.language} if payload.language else {}),
+            )
+
     async def _deliver_export(self, payload, file_path, filename) -> bool:
         owner = payload.user_id
         preserve_links = getattr(payload, "preserve_links", False)
@@ -1244,16 +1238,11 @@ class JavaBotClient:
                 "text": offer["label"], "callback_data": offer["callback"],
             }]]}
         sent_messages: list[int] = []
-        document_ids: list[str] = []
-        if offer is not None and payload.source == "subscription":
-            options["document_ids"] = document_ids
         sent = await self._send_file_path_to_user(
             owner, payload.task_id, file_path, filename=filename, sent_messages=sent_messages, **options,
         )
         if sent and sent_messages and offer is not None:
             binding = {"owner": owner, "id": offer["id"], "messageId": sent_messages[-1]}
-            if document_ids:
-                binding.update(subscriptionId=payload.subscription_id, taskId=payload.task_id, fileId=document_ids[-1])
             # Binding is idempotent. A failed bind never causes a second upload.
             for _ in range(2):
                 try:
@@ -1295,15 +1284,13 @@ class JavaBotClient:
 
     async def _send_file_path_to_user(
         self, chat_id, task_id, file_path, filename, sent_messages=None, preserve_links=False,
-        export_caption=None, language=None, reply_markup=None, document_ids=None,
+        export_caption=None, language=None, reply_markup=None,
     ) -> bool:
         file_size = os.path.getsize(file_path)
         if file_size > _MAX_EXPORT_PARTS * TELEGRAM_MAX_FILE_SIZE_BYTES:
             logger.warning("Export %s exceeds the Telegram multipart limit", task_id)
             return False
         capture = {"sent_messages": sent_messages} if sent_messages is not None else {}
-        if document_ids is not None:
-            capture["document_ids"] = document_ids
         if reply_markup is not None:
             capture["reply_markup"] = reply_markup
 
@@ -1493,7 +1480,7 @@ class JavaBotClient:
         return message_id if type(message_id) is int and message_id > 0 else None
 
     async def _send_single_file(
-        self, chat_id, task_id, document, filename, caption, sent_messages=None, *, complete_bytes=None, reply_markup=None, document_ids=None,
+        self, chat_id, task_id, document, filename, caption, sent_messages=None, *, complete_bytes=None, reply_markup=None,
     ) -> bool:
         confirm = _document_confirmation.get() if complete_bytes is not None else None
         url = f"https://api.telegram.org/bot{self.bot_token}/sendDocument"
@@ -1534,11 +1521,6 @@ class JavaBotClient:
                 confirm(complete_bytes)
             if sent_messages is not None:
                 sent_messages[:] = [message_id]
-            if document_ids is not None:
-                document_result = response.json()["result"].get("document")
-                file_id = document_result.get("file_id") if isinstance(document_result, dict) else None
-                if isinstance(file_id, str) and file_id:
-                    document_ids.append(file_id)
             if self.delivery_receipt:
                 try:
                     await self.delivery_receipt(task_id, filename, message_id)

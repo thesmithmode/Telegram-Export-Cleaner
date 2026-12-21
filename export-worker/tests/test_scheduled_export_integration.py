@@ -95,7 +95,8 @@ async def test_failed_ack_stays_journaled_and_conflict_is_rejected(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_file_only_checks_cancellation_between_groups(tmp_path, monkeypatch):
+@pytest.mark.parametrize("next_status", ["cancelled", "pending"])
+async def test_file_only_checks_cancellation_between_groups(tmp_path, monkeypatch, next_status):
     monkeypatch.setattr(java_client.settings, 'CACHE_DB_PATH', str(tmp_path / 'cache.db'))
     monkeypatch.setattr(java_client, 'TELEGRAM_MAX_FILE_SIZE_BYTES', 4)
     path = tmp_path / 'export.txt'
@@ -112,7 +113,7 @@ async def test_file_only_checks_cancellation_between_groups(tmp_path, monkeypatc
             return httpx.Response(200, json={'status': 'file_only'})
         if route == 'run-3':
             checks += 1
-            return httpx.Response(200, json={'status': 'file_only' if checks == 1 else 'cancelled'})
+            return httpx.Response(200, json={'status': 'file_only' if checks == 1 else next_status})
         if route == 'sendMediaGroup':
             body = await request.aread()
             assert all(f'part{i}_export.txt'.encode() in body for i in range(1, 10))

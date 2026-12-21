@@ -50,6 +50,13 @@ async def test_delivery_outcome_survives_next_queue_poll(client, tmp_path, monke
         job = ExportRequest(task_id="boundary", user_id=41, user_chat_id=41, chat_id=100, limit=1)
         if interrupt == "last_receipt":
             monkeypatch.setattr(settings, "CACHE_DB_PATH", str(tmp_path / "cache.db"))
+            # The Java scheduler is outside this queue-to-Telegram test.
+            async def current(url, *, params, headers):
+                assert url.endswith("/scheduled-recaps/boundary/current")
+                assert params == {"owner": 41, "subscriptionId": 81}
+                return httpx.Response(200, request=httpx.Request("GET", url), json={"current": True})
+
+            monkeypatch.setattr(client._http_client, "get", current)
             client._post.return_value = httpx.Response(
                 200, json={"ok": True, "result": [{"message_id": 71}, {"message_id": 72}]},
             )
