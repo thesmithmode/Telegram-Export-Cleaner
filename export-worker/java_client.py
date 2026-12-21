@@ -1040,9 +1040,8 @@ class JavaBotClient:
         """Retry durable acknowledgements independently of Telegram delivery."""
         if self.scheduled_ack_journal is None:
             return
-        for task_id, owner, delivery_id in self.scheduled_ack_journal.pending_scheduled_acks():
-            if self.scheduled_ack_journal.scheduled_ack_due(task_id):
-                await self._ack_scheduled_delivery(task_id, owner, delivery_id)
+        for task_id, owner, delivery_id in self.scheduled_ack_journal.pending_scheduled_acks(due_only=True):
+            await self._ack_scheduled_delivery(task_id, owner, delivery_id)
 
     async def _ack_scheduled_delivery(self, task_id, owner, delivery_id):
         from urllib.parse import quote
