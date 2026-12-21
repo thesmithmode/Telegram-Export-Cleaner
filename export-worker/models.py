@@ -205,6 +205,7 @@ class SendResponsePayload(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     # Worker-local, excluded from validation, serialization and API schemas.
+    _before_scheduled_wait: Optional[Callable[[], Awaitable[None]]] = PrivateAttr(default=None)
     _before_delivery: Optional[Callable[[], Awaitable[None]]] = PrivateAttr(default=None)
 
     async def begin_delivery(self) -> None:

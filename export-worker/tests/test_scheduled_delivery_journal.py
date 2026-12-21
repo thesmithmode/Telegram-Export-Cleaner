@@ -14,6 +14,7 @@ async def test_claim_survives_restart_and_confirmation(tmp_path):
     restarted = ScheduledDeliveryJournal(path)
     assert await restarted.claim('run:files:0') == 'unknown'
     await restarted.confirm('run:files:0', [21, 22])
+    await restarted.discard_unsubmitted('run:files:0')
     assert await journal.claim('run:files:0') == 'confirmed'
     assert journal.message_ids('run:files:0') == [21, 22]
     await journal.confirm('run:files:0', [21, 22])
@@ -66,7 +67,11 @@ async def test_delivery_resume_uses_persistent_journal(tmp_path):
     export.write_text('synthetic')
     response = SimpleNamespace(status_code=200, json=lambda: {'ok': True, 'result': {'message_id': 9}})
     post = AsyncMock(return_value=response)
-    client = SimpleNamespace(_post=post, bot_token='test', _tg_timeout=1)
+    from unittest.mock import patch
+    from java_client import JavaBotClient
+    with patch("java_client.httpx.AsyncClient"):
+        client = JavaBotClient()
+    client._http_client.post = post
     assert await deliver(client, ScheduledDeliveryJournal(path), 'run', 1, [(str(export), 'file')], 'a' * 1025) == 'confirmed'
     assert await deliver(client, ScheduledDeliveryJournal(path), 'run', 1, [(str(export), 'file')], 'a' * 1025) == 'confirmed'
     assert post.await_count == 2

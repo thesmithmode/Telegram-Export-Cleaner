@@ -226,6 +226,17 @@ class ScheduledDeliveryJournal:
         import asyncio
         return await asyncio.to_thread(self._claim, key)
 
+    async def discard_unsubmitted(self, key):
+        """Only for the owner of a fresh claim, before entering the HTTP transport."""
+        import asyncio
+        self._validate_key(key)
+
+        def discard():
+            with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
+                db.execute("DELETE FROM scheduled_delivery_parts WHERE part_key=? AND message_ids IS NULL", (key,))
+
+        await asyncio.to_thread(discard)
+
     def _confirm(self, key, ids):
         self._validate_key(key)
         if (not isinstance(ids, list) or not 1 <= len(ids) <= 10

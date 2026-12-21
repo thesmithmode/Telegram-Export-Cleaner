@@ -56,6 +56,7 @@ jobs:
             tests/test_json_converter.py \
             tests/test_rich_page_text.py \
             tests/test_export_worker.py \
+            tests/test_export_pipeline.py \
             tests/test_message_cache.py \
             tests/test_date_coverage_regression.py \
             tests/test_cold_cache_completeness.py \

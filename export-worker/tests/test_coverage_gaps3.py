@@ -686,7 +686,7 @@ class TestExportWithDateCache:
 
         w.message_cache.mark_date_range_checked.assert_not_awaited()
         w.message_cache.iter_messages_by_date.assert_not_called()
-        assert w._last_export_cache_context is None
+        assert w._job.cache_context is None
 
     @pytest.mark.asyncio
     async def test_empty_gap_marks_date_range_checked(self):
@@ -1477,7 +1477,7 @@ async def test_quick_range_reuses_whole_days_without_marking_partial_days(start,
         )
     w.message_cache.mark_date_range_checked.assert_not_awaited()
     assert w.message_cache.count_messages_by_date.await_args.kwargs["exact_bounds"] == bounds
-    assert w._last_export_cache_context is None
+    assert w._job.cache_context is None
 
 
 @pytest.mark.asyncio
