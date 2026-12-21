@@ -193,7 +193,7 @@ class ExportedMessage(BaseModel):
     # Media dimensions
     width: Optional[int] = Field(None, description="Media width")
     height: Optional[int] = Field(None, description="Media height")
-    duration: Optional[int] = Field(None, description="Media duration (seconds)")
+    duration: Optional[Union[int, float]] = Field(None, description="Media duration (seconds)")
 
 class SendResponsePayload(BaseModel):
 
