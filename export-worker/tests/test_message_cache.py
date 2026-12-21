@@ -2987,3 +2987,112 @@ async def test_cancelled_writer_rolls_back_before_next_writer(cache, monkeypatch
     assert await second == 1
     assert await cache.count_messages(1, 0, 10) == 0
     assert await cache.count_messages(2, 0, 10) == 1
+
+@pytest.mark.asyncio
+async def test_cancelled_artifact_save_waiting_for_eviction_removes_new_copy(tmp_path):
+    c = MessageCache(db_path=str(tmp_path / "cache.db"), artifact_enabled=True,
+                     artifact_dir=str(tmp_path / "artifacts"), artifact_min_bytes=1,
+                     artifact_max_bytes=1024 * 1024)
+    await c.initialize()
+    source = tmp_path / "source.txt"
+    source.write_text("data", encoding="utf-8")
+    try:
+        initial = await c.save_full_export_artifact(1, 0, 1, 1, str(source))
+        async with c._eviction_lock:
+            task = asyncio.create_task(c.save_full_export_artifact(1, 0, 2, 2, str(source)))
+            # The copy is synchronous and the task then waits for the lock.
+            await asyncio.sleep(0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert set(map(str, c._artifact_root().glob("*.txt"))) == {initial[0]}
+        assert await c.get_full_export_artifact(1, 0, 1, 1) == initial
+    finally:
+        await c.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_artifact_save_during_commit_keeps_committed_file(tmp_path, monkeypatch):
+    c = MessageCache(db_path=str(tmp_path / "cache.db"), artifact_enabled=True,
+                     artifact_dir=str(tmp_path / "artifacts"), artifact_min_bytes=1,
+                     artifact_max_bytes=1024 * 1024)
+    await c.initialize()
+    source = tmp_path / "source.txt"
+    source.write_text("data", encoding="utf-8")
+    entered, resume = asyncio.Event(), asyncio.Event()
+    commit = c._db.commit
+    async def delayed_commit():
+        await commit()
+        entered.set()
+        await resume.wait()
+    try:
+        initial = await c.save_full_export_artifact(1, 0, 1, 1, str(source))
+        monkeypatch.setattr(c._db, "commit", delayed_commit)
+        task = asyncio.create_task(c.save_full_export_artifact(1, 0, 2, 2, str(source)))
+        await entered.wait()
+        task.cancel()
+        resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        monkeypatch.setattr(c._db, "commit", commit)
+        artifact = await c.get_full_export_artifact(1, 0, 2, 2)
+        assert artifact is not None
+        assert os.path.isfile(artifact[0])
+        assert not os.path.exists(initial[0])
+        assert len(list(c._artifact_root().glob("*.txt"))) == 1
+    finally:
+        resume.set()
+        await c.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_artifact_commit_preserves_previous_file(tmp_path, monkeypatch):
+    c = MessageCache(db_path=str(tmp_path / "cache.db"), artifact_enabled=True,
+                     artifact_dir=str(tmp_path / "artifacts"), artifact_min_bytes=1,
+                     artifact_max_bytes=1024 * 1024)
+    await c.initialize()
+    source = tmp_path / "source.txt"
+    source.write_text("data", encoding="utf-8")
+    commit = c._db.commit
+
+    async def failing_commit():
+        raise RuntimeError("commit failed")
+
+    try:
+        initial = await c.save_full_export_artifact(1, 0, 1, 1, str(source))
+        monkeypatch.setattr(c._db, "commit", failing_commit)
+        with pytest.raises(RuntimeError, match="commit failed"):
+            await c.save_full_export_artifact(1, 0, 2, 2, str(source))
+        monkeypatch.setattr(c._db, "commit", commit)
+        assert await c.get_full_export_artifact(1, 0, 1, 1) == initial
+        assert set(map(str, c._artifact_root().glob("*.txt"))) == {initial[0]}
+    finally:
+        await c.close()
+
+
+@pytest.mark.asyncio
+async def test_artifact_filename_collision_preserves_existing_file(tmp_path, monkeypatch):
+    c = MessageCache(db_path=str(tmp_path / "cache.db"), artifact_enabled=True,
+                     artifact_dir=str(tmp_path / "artifacts"), artifact_min_bytes=1,
+                     artifact_max_bytes=1024 * 1024)
+    await c.initialize()
+    source = tmp_path / "source.txt"
+    source.write_text("data", encoding="utf-8")
+    try:
+        initial = await c.save_full_export_artifact(1, 0, 1, 1, str(source))
+        timestamp = os.stat(initial[0]).st_mtime_ns
+        import shutil
+        copyfileobj = shutil.copyfileobj
+
+        def copy_with_same_timestamp(src, dst, **kwargs):
+            copyfileobj(src, dst, **kwargs)
+            dst.flush()
+            os.utime(dst.fileno(), ns=(timestamp, timestamp))
+
+        monkeypatch.setattr(shutil, "copyfileobj", copy_with_same_timestamp)
+        assert await c.save_full_export_artifact(1, 0, 1, 1, str(source)) is None
+        assert await c.get_full_export_artifact(1, 0, 1, 1) == initial
+        assert len(list(c._artifact_root().glob("*.txt"))) == 1
+        assert not list(c._artifact_root().glob("*.tmp"))
+    finally:
+        await c.close()
