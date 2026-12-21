@@ -66,7 +66,7 @@ class DeliveryJournal:
                        (time.time() + 300, task_id, owner, delivery_id, time.time()))
 
     def claim_scheduled_ack(self, task_id: str, owner: int, delivery_id: str) -> int | None:
-        """Reserve a deferred attempt before I/O, including the one-shot escalation."""
+        """Reserve an attempt before I/O, including the one-shot escalation."""
         with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             now = time.time()
@@ -80,7 +80,17 @@ class DeliveryJournal:
             if stage:
                 db.execute("UPDATE scheduled_ack_retry SET next_attempt=?, conflicts=? WHERE task_id=?",
                            (now + (3600 if stage >= 2 else 300), 3 if stage == 2 else stage, task_id))
+            else:
+                # A crash during the first POST must not strand the receipt.
+                db.execute("""INSERT INTO scheduled_ack_retry (task_id, next_attempt, conflicts)
+                    VALUES (?, ?, 0) ON CONFLICT(task_id) DO UPDATE SET next_attempt=excluded.next_attempt""",
+                           (task_id, now + 30))
             return stage
+
+    def release_first_ack(self, task_id: str) -> None:
+        """Keep transient failures eligible for the next background pass."""
+        with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
+            db.execute("DELETE FROM scheduled_ack_retry WHERE task_id=? AND conflicts=0", (task_id,))
 
     def store(self, task_id: str, payload: dict) -> None:
         with closing(sqlite3.connect(self.path, timeout=30)) as db, db:

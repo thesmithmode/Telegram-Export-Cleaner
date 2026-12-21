@@ -199,3 +199,42 @@ async def test_lost_escalated_response_does_not_repeat_owner_alert(tmp_path):
             assert journal.pending_scheduled_acks(due_only=True) == []
     assert [body.get("repeatedConflict", False) for body in bodies] == [True, False]
     assert journal.pending_scheduled_acks() == [("run", 42, "d")]
+
+
+@pytest.mark.asyncio
+async def test_background_retry_cannot_double_count_inflight_first_ack(tmp_path):
+    journal = DeliveryJournal(tmp_path / "acks.db")
+    journal.store_scheduled_ack("run", 42, "delivery")
+    calls = []
+
+    async def transport(request):
+        calls.append(request)
+        if len(calls) == 1:
+            # Run the background pass while the foreground HTTP response is pending.
+            await client.retry_scheduled_acks()
+        return httpx.Response(409)
+
+    client = JavaBotClient(max_retries=0)
+    await client.aclose()
+    client.scheduled_ack_journal = journal
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+        client._http_client = http
+        await client._ack_scheduled_delivery("run", 42, "delivery")
+    assert len(calls) == 1
+    with sqlite3.connect(journal.path) as db:
+        assert db.execute("SELECT conflicts FROM scheduled_ack_retry").fetchall() == [(1,)]
+
+
+def test_first_ack_reservation_expires_after_restart(tmp_path, monkeypatch):
+    path = tmp_path / "acks.db"
+    key = ("run", 42, "delivery")
+    journal = DeliveryJournal(path)
+    journal.store_scheduled_ack(*key)
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    assert journal.claim_scheduled_ack(*key) == 0
+    restarted = DeliveryJournal(path)
+    assert restarted.claim_scheduled_ack(*key) is None
+    now += 30
+    assert restarted.claim_scheduled_ack(*key) == 0
+    assert restarted.claim_scheduled_ack(*key) is None
