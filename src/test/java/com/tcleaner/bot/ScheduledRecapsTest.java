@@ -36,8 +36,8 @@ class ScheduledRecapsTest {
     void setUp() {
         var dataSource = new DriverManagerDataSource("jdbc:sqlite:" + temp.resolve("schedule.db") + "?date_class=text");
         db = new JdbcTemplate(dataSource);
-        db.execute("CREATE TABLE chat_subscriptions(id INTEGER PRIMARY KEY,bot_user_id INTEGER,status TEXT,last_run_at TEXT)");
-        db.update("INSERT INTO chat_subscriptions VALUES (7,42,'ACTIVE',datetime(?,'unixepoch'))", run.getEpochSecond());
+        db.execute("CREATE TABLE chat_subscriptions(id INTEGER PRIMARY KEY,bot_user_id INTEGER,status TEXT,last_run_at TEXT,dispatch_revoked BOOLEAN NOT NULL DEFAULT FALSE)");
+        db.update("INSERT INTO chat_subscriptions(id,bot_user_id,status,last_run_at) VALUES (7,42,'ACTIVE',datetime(?,'unixepoch'))", run.getEpochSecond());
         new ResourceDatabasePopulator(new ClassPathResource("db/changelog/ai-analysis.sql")).execute(dataSource);
         vault = new AiVault(db, Base64.getEncoder().encodeToString(new byte[32]), "");
         subscriptions = mock(SubscriptionService.class);
@@ -121,6 +121,16 @@ class ScheduledRecapsTest {
         db.update("UPDATE chat_subscriptions SET last_run_at=datetime(?,'unixepoch')", run.plusSeconds(86400).getEpochSecond());
         assertThat(recaps.claim(42, 7, task)).isEmpty();
         assertThat(db.queryForObject("SELECT last_task FROM ai_schedules", String.class)).isEqualTo("newer");
+    }
+
+    @Test
+    void stalePrePauseSnapshotCannotStartAnAiRunAfterResume() {
+        recaps.save(42, 7, null, null, null);
+        db.update("UPDATE ai_schedules SET enabled_at=?", run.getEpochSecond() - 1);
+        db.update("UPDATE chat_subscriptions SET dispatch_revoked=1");
+        // The first read still returns ACTIVE; the database predicate must reject the stale snapshot.
+        assertThat(recaps.claim(42, 7, task)).isEmpty();
+        assertThat(db.queryForObject("SELECT last_task FROM ai_schedules", String.class)).isNull();
     }
 
     @Test

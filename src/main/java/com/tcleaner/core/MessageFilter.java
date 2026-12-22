@@ -166,7 +166,7 @@ public class MessageFilter {
         }
 
         if (!keywords.isEmpty() || !excludeKeywords.isEmpty()) {
-            String textLower = MarkdownParser.parseText(message.get("text")).toLowerCase(Locale.ROOT);
+            String textLower = MarkdownParser.textForKeywordFilter(message.get("text")).toLowerCase(Locale.ROOT);
             if (!keywords.isEmpty() && !containsAny(textLower, keywords)) {
                 return false;
             }

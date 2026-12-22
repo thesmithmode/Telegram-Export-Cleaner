@@ -4,7 +4,7 @@
 <body>
 
 <!--
-  Страница последних экспортов (raw-лог). Данные — GET /dashboard/api/stats/events.
+  Страница последних экспортов (raw-лог). Данные — GET /dashboard/api/stats/recent.
   Поддерживает фильтр по статусу через select.
 -->
 <div th:fragment="events-content" class="events">
@@ -39,7 +39,8 @@
                 <th data-sort-key="startedAt" data-sort-type="date" th:text="#{events.col.started}">Начало</th>
             </tr>
             </thead>
-            <tbody id="events-tbody">
+            <tbody id="events-tbody"
+                   th:attr="data-loading=#{overview.loading},data-empty=#{me.events.empty},data-error=#{stars.error}">
             <tr>
                 <td colspan="6"
                     th:text="#{overview.loading}" class="dashboard-table-note">Загрузка…</td>
@@ -47,6 +48,8 @@
             </tbody>
         </table>
     </div>
+
+    <button type="button" hidden id="events-retry" class="btn" th:text="#{stars.refresh}">Обновить</button>
 
     <script th:src="@{/dashboard/js/pages/events.js}" defer></script>
 </div>

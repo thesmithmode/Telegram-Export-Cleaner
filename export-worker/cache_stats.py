@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from contextlib import AsyncExitStack
 from dataclasses import asdict, dataclass, field
 from typing import List, Optional
 
@@ -58,57 +59,48 @@ async def build_snapshot(
 ) -> CacheStatsSnapshot:
     """Собрать агрегат chat_meta → CacheStatsSnapshot."""
     ts = time.time() if now is None else now
-    db = cache._db
+    # One SQLite statement is one snapshot, including when a different process
+    # commits mid-refresh. Transfer only one totals row, top_n rows and 3 buckets.
+    sql = """
+        WITH largest AS (
+            SELECT chat_id, topic_id, msg_count, size_bytes, last_accessed
+            FROM chat_meta ORDER BY size_bytes DESC, chat_id, topic_id LIMIT ?
+        ), temperature AS (
+            SELECT size_bytes, CASE WHEN last_accessed >= ? THEN 'hot'
+                                    WHEN last_accessed >= ? THEN 'warm' ELSE 'cold' END AS bucket
+            FROM chat_meta
+        )
+        SELECT 0 AS kind, NULL AS bucket, NULL AS chat_id, NULL AS topic_id,
+               COUNT(DISTINCT chat_id) AS chat_count, COALESCE(SUM(msg_count), 0) AS messages,
+               COALESCE(SUM(size_bytes), 0) AS bytes, NULL AS last_accessed
+        FROM chat_meta
+        UNION ALL
+        SELECT 1, NULL, chat_id, topic_id, NULL, msg_count, size_bytes, last_accessed FROM largest
+        UNION ALL
+        SELECT 2, bucket, NULL, NULL, COUNT(*), NULL, SUM(size_bytes), NULL
+        FROM temperature GROUP BY bucket
+        ORDER BY kind, bytes DESC, chat_id, topic_id
+    """
+    async with AsyncExitStack() as leases:
+        db = await leases.enter_async_context(cache._acquire_read())
+        if db is cache._db:
+            # Pool disabled: don't observe another job's uncommitted changes
+            # on the shared connection. Nothing here starts or commits a write.
+            await leases.enter_async_context(cache._write_transaction())
+        async with db.execute(sql, (top_n, ts - _HOT_DAYS * 86400, ts - _WARM_DAYS * 86400)) as cur:
+            totals, *details = await cur.fetchall()
 
-    async with db.execute(
-        "SELECT COUNT(DISTINCT chat_id), "
-        "COALESCE(SUM(msg_count), 0), "
-        "COALESCE(SUM(size_bytes), 0) FROM chat_meta"
-    ) as cur:
-        row = await cur.fetchone()
-    total_chats, total_messages, used_bytes = row or (0, 0, 0)
-
+    total_chats, total_messages, used_bytes = totals[4:7]
     limit_bytes = int(getattr(cache, "max_disk_bytes", 0) or 0)
     pct = (used_bytes / limit_bytes * 100.0) if limit_bytes > 0 else 0.0
-
-    async with db.execute(
-        "SELECT chat_id, topic_id, msg_count, size_bytes, last_accessed "
-        "FROM chat_meta ORDER BY size_bytes DESC, chat_id ASC LIMIT ?",
-        (top_n,),
-    ) as cur:
-        rows = await cur.fetchall()
-    top_chats = [
-        ChatStatEntry(
-            chat_id=r[0],
-            topic_id=r[1],
-            msg_count=r[2],
-            size_bytes=r[3],
-            last_accessed=r[4],
-            pct=(r[3] / used_bytes * 100.0) if used_bytes > 0 else 0.0,
-        )
-        for r in rows
-    ]
-
-    hot_cutoff = ts - _HOT_DAYS * 86400
-    warm_cutoff = ts - _WARM_DAYS * 86400
-    async with db.execute(
-        """SELECT
-                CASE
-                    WHEN last_accessed >= ? THEN 'hot'
-                    WHEN last_accessed >= ? THEN 'warm'
-                    ELSE 'cold'
-                END AS bucket,
-                COUNT(*) AS chat_count,
-                COALESCE(SUM(size_bytes), 0) AS size_bytes
-            FROM chat_meta
-            GROUP BY bucket""",
-        (hot_cutoff, warm_cutoff),
-    ) as cur:
-        rows = await cur.fetchall()
-    heatmap = {r[0]: {"chat_count": r[1], "size_bytes": r[2]} for r in rows}
-    for name in _BUCKET_ORDER:
-        if name not in heatmap:
-            heatmap[name] = {"chat_count": 0, "size_bytes": 0}
+    top_chats = []
+    heatmap = {name: {"chat_count": 0, "size_bytes": 0} for name in _BUCKET_ORDER}
+    for kind, bucket, chat, topic, count, messages, size, accessed in details:
+        if kind == 1:
+            top_chats.append(ChatStatEntry(chat_id=chat, topic_id=topic, msg_count=messages, size_bytes=size,
+                                           last_accessed=accessed, pct=(size / used_bytes * 100.0) if used_bytes else 0.0))
+        else:
+            heatmap[bucket] = {"chat_count": count, "size_bytes": size}
 
     return CacheStatsSnapshot(
         used_bytes=used_bytes,

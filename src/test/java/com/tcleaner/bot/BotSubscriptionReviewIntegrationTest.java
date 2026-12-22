@@ -55,6 +55,59 @@ class BotSubscriptionReviewIntegrationTest {
         assertThat(recaps.claim(OWNER, sub.getId(), task)).isEmpty();
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void resumingAllowsTheNextExportButDoesNotReviveTheStoppedOne(boolean withRecap,
+            @Autowired org.springframework.jdbc.core.JdbcTemplate db,
+            @Autowired jakarta.persistence.EntityManager em, @Autowired ScheduledRecaps recaps,
+            @Autowired ExportJobProducer producer) {
+        users.setLanguage(OWNER, "ru");
+        var chat = chats.upsert("resume_channel", "@resume_channel", null, null, Instant.now());
+        var sub = subscriptions.create(OWNER, chat.getId(), 24, "10:00", null, true);
+        long id = sub.getId();
+        var ended = Instant.parse("2026-03-01T04:30:00Z");
+        assertThat(subscriptions.claimRun(id, sub.getVersion(), ended, ended.minusSeconds(86400))).isTrue();
+        assertThat(subscriptions.finishDispatch(id, ended)).isTrue();
+        String stale = producer.subscriptionTaskId(OWNER, id, "2026-03-01T04:30:00");
+        if (withRecap) {
+            db.update("INSERT INTO ai_schedules(id,owner,revision,enabled_at) VALUES (?,?,'initial',?)",
+                    id, OWNER, ended.getEpochSecond() - 1);
+        }
+        var claimed = withRecap ? recaps.claim(OWNER, id, stale).orElseThrow() : null;
+        var since = subscriptions.findOwned(OWNER, id).orElseThrow().getSinceDate();
+        assertThat(recaps.validTask(OWNER, id, stale)).isTrue();
+        subscriptions.pause(id);
+        em.flush();
+        assertThat(recaps.validTask(OWNER, id, stale)).isFalse();
+        subscriptions.resume(id);
+        em.flush();
+        em.clear(); // The worker's later check observes the persisted, resumed subscription.
+        assertThat(recaps.validTask(OWNER, id, stale)).as("stopped task after resume").isFalse();
+        if (withRecap) {
+            assertThat(recaps.current(OWNER, new ScheduledRecaps.Dispatch("initial", ended.getEpochSecond()))).isFalse();
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> recaps.instruction(OWNER, id, claimed, "brief"))
+                    .isInstanceOf(com.tcleaner.ai.AiVault.Unavailable.class);
+        } else {
+            assertThat(recaps.fileOnly(OWNER, id, stale)).isFalse();
+        }
+        var resumed = subscriptions.findOwned(OWNER, id).orElseThrow();
+        assertThat(resumed.getSinceDate()).isEqualTo(since);
+        assertThat(subscriptions.recordFailure(id).getConsecutiveFailures()).isZero();
+        assertThat(subscriptions.recordSuccess(id).getLastSuccessAt()).isNull();
+        assertThat(resumed.getLastRunAt()).isEqualTo(ended);
+        var nextEnd = ended.plusSeconds(86400);
+        assertThat(subscriptions.claimRun(id, resumed.getVersion(), nextEnd, ended)).isTrue();
+        var next = producer.subscriptionTaskId(OWNER, id, "2026-03-02T04:30:00");
+        assertThat(recaps.validTask(OWNER, id, stale)).isFalse();
+        subscriptions.resume(id); // A duplicate resume while ACTIVE must not revoke a fresh run.
+        assertThat(recaps.validTask(OWNER, id, next)).isTrue();
+        assertThat(recaps.fileOnly(OWNER, id, next)).isEqualTo(!withRecap);
+        if (withRecap) {
+            assertThat(recaps.claim(OWNER, id, next)).isPresent();
+            assertThat(recaps.current(OWNER, new ScheduledRecaps.Dispatch("initial", nextEnd.getEpochSecond()))).isTrue();
+        }
+    }
+
     @Test
     void aNewPausedSubscriptionCannotBeArchivedByAnEarlierReview() {
         users.setLanguage(OWNER, "ru");

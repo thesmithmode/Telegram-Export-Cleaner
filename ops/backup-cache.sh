@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# Daily SQLite backup for message cache and dashboard DBs.
+# Daily SQLite backups for the message cache, dashboard and worker delivery journals.
 #
 # Usage in root user crontab (`sudo crontab -e`):
 #   0 4 * * * TELEGRAM_CLEANER_BASE=/root/telegram-cleaner /root/telegram-export-cleaner/.production-current/ops/backup-cache.sh >> /var/log/telegram-cleaner-backup.log 2>&1
 #
 # Expects the following layout under $BASE:
 #   cache/messages.db        — written by python-worker
+#   cache/{scheduled-delivery,delivery-finalizations}.db — created on demand by python-worker
 #   dashboard/dashboard.db   — written by java-bot
 #   backups/                 — created here
 #
-# Rotation: keeps $KEEP most recent .db.gz files per DB, deletes older ones.
+# Keep $KEEP snapshots per DB and $KEEP complete worker-journal sets.
 # sqlite3 .backup performs a WAL-safe atomic snapshot on a live open DB;
 # plain cp/rsync can miss WAL pages and yield a corrupted copy.
 
@@ -162,9 +163,14 @@ backup_db() (
     size=$(du -h "$out" | cut -f1)
     echo "[$(date -u +%FT%TZ)] OK: $name -> $out ($size, ${elapsed}s)"
 
+    rotate_archives "$name" "${name}-*.db.gz" "$out" "$work"
+)
+
+rotate_archives() {
+    local name="$1" pattern="$2" out="$3" work="$4"
     # Finish listing before deleting anything. Always retain this checkpoint,
     # even if older archives have future mtimes after a clock correction.
-    if ! find "$BACKUPS" -maxdepth 1 -type f -name "${name}-*.db.gz" \
+    if ! find "$BACKUPS" -maxdepth 1 -type f -name "$pattern" \
             ! -name "${out##*/}" -printf '%T@\t%p\0' | LC_ALL=C sort -z -nr > "$work/rotation"; then
         echo "ERROR: cannot list backups for $name" >&2
         return 1
@@ -182,10 +188,48 @@ backup_db() (
         fi
         echo "[$(date -u +%FT%TZ)] rotated out: $old"
     done < "$work/rotation"
+}
+
+# These journals are optional on a fresh worker. Once a journal has appeared
+# in a checkpoint its disappearance is not an empty first install. Stage every
+# member first; publish and rotate the complete set as one filesystem rename.
+backup_worker_journals() (
+    local work name src old out="$BACKUPS/worker-journals-$STAMP.tar"
+    work=$(mktemp -d "$BACKUPS/.worker-journals.XXXXXXXX") || return 1
+    trap 'rm -rf -- "$work"' EXIT
+    local -a members=()
+    shopt -s nullglob
+    for name in scheduled-delivery delivery-finalizations; do
+        src="$BASE/cache/$name.db"
+        if [[ ! -f "$src" ]]; then
+            if [[ -e "$src" || -L "$src" ]]; then
+                echo "ERROR: expected worker journal file: $src" >&2
+                return 1
+            fi
+            for old in "$BACKUPS"/worker-journals-*.tar; do
+                tar -tf "$old" > "$work/inventory" || return 1
+                if grep -Fxq -- "$name.db.gz" "$work/inventory"; then
+                    echo "ERROR: previously backed up worker journal is missing: $src" >&2
+                    return 1
+                fi
+            done
+            continue
+        fi
+        BACKUPS="$work" backup_db "$src" "$name" || return 1
+        mv -T -- "$work/$name-$STAMP.db.gz" "$work/$name.db.gz" || return 1
+        members+=("$name.db.gz")
+    done
+    if (( ${#members[@]} == 0 )); then return 0; fi
+    tar -cf "$work/set.tar" -C "$work" -- "${members[@]}" &&
+        tar -df "$work/set.tar" -C "$work" -- "${members[@]}" &&
+        chmod 600 "$work/set.tar" && mv -T -- "$work/set.tar" "$out" || return 1
+    echo "[$(date -u +%FT%TZ)] OK: worker journals -> $out"
+    rotate_archives "worker journals" 'worker-journals-*.tar' "$out" "$work"
 )
 
 backup_db "$BASE/cache/messages.db"      "messages" || had_error=1
 backup_db "$BASE/dashboard/dashboard.db" "dashboard" || had_error=1
+backup_worker_journals || had_error=1
 
 if [[ "$had_error" -eq 0 ]]; then
     echo "[$(date -u +%FT%TZ)] backup cycle complete"

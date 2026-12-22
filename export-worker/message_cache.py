@@ -16,6 +16,7 @@ import aiosqlite
 import json as _stdjson
 import msgpack
 
+from delivery_journal import complete_checkpoint
 from models import ExportedMessage
 from pyrogram_client import ensure_utc
 from text_format import (
@@ -45,6 +46,30 @@ _CHAT_META_SIZE_SELECT_SQL = """
     ), 0)
     FROM messages WHERE chat_id=? AND topic_id=?
 """
+
+
+def _copy_artifact_block(src, dst):
+    block_size = 1024 * 1024
+    block = src.read(block_size)
+    if block:
+        dst.write(block)
+    return len(block) == block_size
+
+
+def _sync_artifact_file(handle):
+    handle.flush()
+    os.fsync(handle.fileno())
+
+
+def _sync_artifact_directory(root):
+    try:
+        fd = os.open(root, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass  # Directory syncing is not supported on every filesystem.
 
 
 def _serialized_write(method):
@@ -235,6 +260,9 @@ class MessageCache:
         ) as cur:
             if cur.rowcount:
                 await self._db.execute("DELETE FROM export_artifacts")
+        # Old derived TXT must not be returned or continue counting against the
+        # artifact budget when a formatting/privacy rule changes. Keep canonical rows.
+        await self._db.execute("DELETE FROM export_artifacts WHERE format_version < ?", (EXPORT_TEXT_FORMAT_VERSION,))
         await self._db.commit()
         await self._cleanup_orphan_artifacts()
         # SQLite commit must happen first.  Redis hints are only routing
@@ -902,6 +930,8 @@ class MessageCache:
                                 chat_id_int,
                                 topic_id,
                                 msg_id,
+                                format_version,
+                                data,
                             ))
                         if formatted_line and line_matches_keywords(
                             filter_text,
@@ -922,9 +952,11 @@ class MessageCache:
 
     @_serialized_write
     async def _backfill_export_lines(self, updates):
+        # A newer edit may commit after the read cursor captured this row. Only
+        # replace derived fields for the exact payload/version we formatted.
         await self._db.executemany(
             "UPDATE messages SET formatted_line=?, filter_text=?, format_version=?"
-            " WHERE chat_id=? AND topic_id=? AND msg_id=?", updates,
+            " WHERE chat_id=? AND topic_id=? AND msg_id=? AND format_version=? AND data=?", updates,
         )
         await self._db.commit()
 
@@ -1533,23 +1565,17 @@ class MessageCache:
 
         try:
             with open(source_path, "rb") as src, open(tmp_path, "wb") as dst:
-                shutil.copyfileobj(src, dst, length=1024 * 1024)
-                dst.flush()
-                os.fsync(dst.fileno())
+                # A single blocking fsync can stall every bot job, even on
+                # a small file. Join each bounded write before closing handles.
+                while await complete_checkpoint(asyncio.to_thread(_copy_artifact_block, src, dst)):
+                    pass
+                await complete_checkpoint(asyncio.to_thread(_sync_artifact_file, dst))
             final_path = final_path.with_suffix(f".{tmp_path.stat().st_mtime_ns}.txt")
             if final_path.exists():
                 os.unlink(tmp_path)
                 return None
             os.replace(tmp_path, final_path)
-            try:
-                dir_fd = os.open(root, os.O_RDONLY)
-                try:
-                    os.fsync(dir_fd)
-                finally:
-                    os.close(dir_fd)
-            except OSError:
-                pass
-        except Exception:
+        except BaseException:
             try:
                 os.unlink(tmp_path)
             except FileNotFoundError:
@@ -1558,6 +1584,8 @@ class MessageCache:
 
         committed = False
         try:
+            # From rename onwards the uncommitted-final cleanup owns this path.
+            await complete_checkpoint(asyncio.to_thread(_sync_artifact_directory, root))
             async with self._eviction_lock:
                 async with self._write_transaction():
                     scope = self._artifact_scope()

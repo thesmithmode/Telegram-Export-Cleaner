@@ -12,7 +12,9 @@ import java.util.regex.Pattern;
 public final class BotInputParser {
 
     private static final Pattern TME_LINK_PATTERN =
-            Pattern.compile("(?:https?://|^)t\\.me/([^\\s?#<>]+)", Pattern.CASE_INSENSITIVE);
+            Pattern.compile("(?:https?://|^)t\\.me/([^\\s?#<>]+)(?:\\?([^\\s#<>]*))?", Pattern.CASE_INSENSITIVE);
+    private static final Pattern THREAD_PARAMETER =
+            Pattern.compile("(?:^|&)thread(?:=([^&]*))?(?=&|$)");
     private static final Pattern PUBLIC_PATH =
             Pattern.compile("([a-zA-Z][a-zA-Z0-9_]{3,})(?:/([^/]+)(?:/([^/]+))?)?/?");
     private static final Pattern TRAILING_PUNCTUATION = Pattern.compile("[.,!;:…)\\]}>]+$");
@@ -99,6 +101,18 @@ public final class BotInputParser {
             Integer topic = parseTopicId(parts.group(2));
             boolean valid = (parts.group(2) == null || topic != null)
                     && (parts.group(3) == null || parseTopicId(parts.group(3)) != null);
+            // Telegram also encodes the same public message as /message?thread=topic.
+            // A malformed or contradictory thread must not broaden the export or select the post ID.
+            String query = link.group(2);
+            if (query != null) {
+                Matcher thread = THREAD_PARAMETER.matcher(TRAILING_PUNCTUATION.matcher(query).replaceFirst(""));
+                if (thread.find()) {
+                    Integer explicit = parseTopicId(thread.group(1));
+                    valid = valid && topic != null && explicit != null && !thread.find()
+                            && (parts.group(3) == null || topic.equals(explicit));
+                    topic = explicit;
+                }
+            }
             return new Target(parts.group(1), topic, valid);
         }
         Matcher handle = USERNAME_PATTERN.matcher(input);

@@ -50,6 +50,7 @@
      */
     async function fetchPost(path, body, options = {}) {
         const headers = { "Content-Type": "application/json", "Accept": "application/json" };
+        if (options.idempotencyKey) headers["Idempotency-Key"] = options.idempotencyKey;
         if (csrfToken && csrfHeader) headers[csrfHeader] = csrfToken;
         const res = await fetch(path, {
             method: "POST",
@@ -298,7 +299,7 @@
             data: {
                 labels: points.map(p => p.period),
                 datasets: [{
-                    label: "exports",
+                    label: ctx.canvas.getAttribute("aria-label") || "",
                     data: points.map(p => p.value),
                     borderColor: "#2563eb",
                     backgroundColor: "rgba(37,99,235,.12)",
@@ -400,6 +401,7 @@
      * Тройной цикл: default → desc → asc → default.
      *
      * opts:
+     *   signal    — по отмене запроса снять индикаторы и обработчики его выборки.
      *   rows      — массив DTO (исходный порядок сохраняется).
      *   rerender  — fn(sortedRows) перерендер tbody.
      *   getValue  — fn(row, key) → значение для сортировки (string|number|null).
@@ -472,6 +474,11 @@
         }
 
         applyIndicators();
+        opts.signal?.addEventListener("abort", () => {
+            state.key = null;
+            state.dir = null;
+            applyIndicators();
+        }, { once: true });
         headers.forEach(th => {
             th.addEventListener("click", () => {
                 const key = th.dataset.sortKey;
@@ -486,7 +493,7 @@
                 }
                 applyIndicators();
                 render();
-            });
+            }, opts.signal ? { signal: opts.signal } : undefined);
         });
     }
 

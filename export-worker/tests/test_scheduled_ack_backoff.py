@@ -258,3 +258,56 @@ async def test_ack_requires_http_200(tmp_path, unexpected):
             db.execute("UPDATE scheduled_ack_retry SET next_attempt=0")
         await client.retry_scheduled_acks()
         assert journal.pending_scheduled_acks() == []
+
+
+@pytest.mark.asyncio
+async def test_busy_ack_database_leaves_event_loop_available(tmp_path, monkeypatch):
+    """A writer on the same DB (e.g. scheduled retirement) must not stall unrelated exports."""
+    import asyncio
+    import threading
+    from contextlib import closing
+
+    journal = DeliveryJournal(tmp_path / "acks.db")
+    journal.store_scheduled_ack("run", 42, "receipt")
+    loop = asyncio.get_running_loop()
+    locked = asyncio.Event()
+    heartbeat = threading.Event()
+    claim_started = threading.Event()
+    claim = journal.claim_scheduled_ack
+
+    def competing_writer():
+        with closing(sqlite3.connect(journal.path)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            loop.call_soon_threadsafe(locked.set)
+            return claim_started.wait(5) and heartbeat.wait(5)
+
+    def claim_with_heartbeat(*args):
+        # The same event loop handles the bot and its leases. Its next turn lets
+        # the writer release the DB; the timeout only bounds a broken implementation.
+        claim_started.set()
+        loop.call_soon_threadsafe(heartbeat.set)
+        return claim(*args)
+
+    monkeypatch.setattr(journal, "claim_scheduled_ack", claim_with_heartbeat)
+    client = JavaBotClient(max_retries=0)
+    await client.aclose()
+    client.scheduled_ack_journal = journal
+    requests = []
+
+    def transport(request):
+        requests.append(request)
+        return httpx.Response(200)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+        client._http_client = http
+        holder = asyncio.create_task(asyncio.to_thread(competing_writer))
+        try:
+            await asyncio.wait_for(locked.wait(), 5)
+            await client.retry_scheduled_acks()
+            assert await holder, "SQLite write blocked the event loop until the lock timed out"
+        finally:
+            claim_started.set()
+            heartbeat.set()
+            await holder
+    assert len(requests) == 1
+    assert journal.pending_scheduled_acks() == []

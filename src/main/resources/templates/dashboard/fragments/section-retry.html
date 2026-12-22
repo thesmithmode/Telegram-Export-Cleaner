@@ -1,0 +1,10 @@
+<!DOCTYPE html>
+<html lang="ru" xmlns:th="http://www.thymeleaf.org">
+<body>
+<div th:fragment="retry(key, label)" th:id="|retry-user-${key}|" hidden>
+    <span role="status" th:text="#{stars.error}">Не удалось загрузить данные.</span>
+    <button type="button" class="btn" th:text="#{stars.refresh}"
+            th:attr="aria-label=#{stars.refresh} + ': ' + ${label}">Обновить</button>
+</div>
+</body>
+</html>

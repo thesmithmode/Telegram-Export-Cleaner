@@ -209,6 +209,39 @@ async def test_rejects_empty_or_invalid_parts_without_resending(tmp_path):
     post.assert_awaited_once()
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("during_admission", ["cancel", "timeout"])
+async def test_text_admission_cannot_send_stale_recap_or_strand_unsent_part(tmp_path, during_admission):
+    path = tmp_path / "file"
+    path.write_text("export")
+    post = AsyncMock(return_value=response({"message_id": 1}))
+    client = make_client(post)
+    client.bot_rate_redis = AsyncMock()
+    journal = Journal()
+    current = True
+
+    async def admit(*args):
+        nonlocal current
+        if post.await_count:
+            if during_admission == "timeout":
+                raise httpx.PoolTimeout("no Telegram slot")
+            current = False
+        return 0
+
+    async def check():
+        return current
+
+    client.bot_rate_redis.eval.side_effect = admit
+    delivery = deliver(client, journal, "run", 1, [(str(path), "file")], "a" * 1025, check)
+    if during_admission == "timeout":
+        with pytest.raises(DeliveryCheckUnavailable):
+            await delivery
+    else:
+        assert await delivery == "cancelled"
+    assert journal.states == {"run:files:0": "confirmed"}
+    assert post.await_count == 1
+
+
+@pytest.mark.asyncio
 async def test_check_failure_after_file_preserves_partial_delivery(tmp_path):
     path = tmp_path / "file"
     path.write_text("export")
@@ -254,3 +287,102 @@ async def test_schedule_cancelled_is_not_a_check_failure(tmp_path):
         await deliver(client, Journal(), "run", 1, [(str(path), "file")],
                       check_current=AsyncMock(side_effect=ScheduleCancelled()))
     client._http_client.post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["document", "album", "text"])
+@pytest.mark.parametrize("active", [True, False])
+async def test_explicit_flood_wait_retries_only_rejected_part_after_check(tmp_path, monkeypatch, kind, active):
+    from delivery_journal import ScheduledDeliveryJournal
+
+    path = tmp_path / "export.txt"
+    path.write_bytes(b"private synthetic export")
+    target = {"document": "sendDocument", "album": "sendMediaGroup", "text": "sendMessage"}[kind]
+    paths = [(str(path), "first.txt")]
+    if kind == "album":
+        paths.append((str(path), "second.txt"))
+    text = "word " * 220 if kind == "text" else None
+    db_path = tmp_path / "receipts.db"
+    receipts = ScheduledDeliveryJournal(db_path)
+    requests = []
+    accepted = []
+    current = True
+
+    async def post(url, **kwargs):
+        method = url.rsplit("/", 1)[-1]
+        for _, stream, _ in kwargs.get("files", {}).values():
+            assert stream.read() == b"private synthetic export"  # retry must reopen/rewind files
+        requests.append(method)
+        if method == target and requests.count(method) == 1:
+            return httpx.Response(429, json={"ok": False, "error_code": 429, "parameters": {"retry_after": 1}})
+        accepted.append(method)
+        return response(messages(2) if method == "sendMediaGroup" else {"message_id": len(requests) + 9})
+
+    async def wait(_):
+        nonlocal current
+        current = active
+
+    async def is_current():
+        return current
+
+    monkeypatch.setattr("asyncio.sleep", wait)
+    client = make_client(post)
+    begin = AsyncMock()
+    result = await deliver(client, receipts, "run", 42, paths, text, is_current, before_send=begin)
+    assert result == ("confirmed" if active else "cancelled")
+    begin.assert_awaited_once()
+    assert requests.count(target) == (2 if active else 1)
+    assert accepted.count(target) == (1 if active else 0)
+    if kind == "text":
+        assert accepted.count("sendDocument") == 1
+    prior = len(requests)
+    assert await deliver(client, ScheduledDeliveryJournal(db_path), "run", 42, paths, text, is_current) == result
+    assert len(requests) == prior
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [
+    {"parameters": {"retry_after": 1}},
+    {"ok": True, "error_code": 429, "parameters": {"retry_after": 1}},
+    {"ok": False, "error_code": 500, "parameters": {"retry_after": 1}},
+    {"ok": False, "error_code": 429.0, "parameters": {"retry_after": 1}},
+    {"ok": False, "error_code": 429, "result": {"message_id": 7}, "parameters": {"retry_after": 1}},
+    {"ok": False, "error_code": 429, "parameters": {"retry_after": True}},
+    {"ok": False, "error_code": 429, "parameters": {"retry_after": 61}},
+    [],
+])
+async def test_unconfirmed_flood_wait_never_replays_an_ambiguous_part(tmp_path, monkeypatch, body):
+    from delivery_journal import ScheduledDeliveryJournal
+
+    path = tmp_path / "export"
+    path.write_text("fake")
+    journal = ScheduledDeliveryJournal(tmp_path / "receipts.db")
+    post = AsyncMock(return_value=httpx.Response(429, json=body))
+    monkeypatch.setattr("asyncio.sleep", AsyncMock())
+    client = make_client(post)
+    for _ in range(2):
+        assert await deliver(client, journal, "run", 42, [(path, "file")]) == "unknown"
+    assert post.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lost", [False, True])
+async def test_repeated_or_ambiguous_reply_after_flood_wait(tmp_path, monkeypatch, lost):
+    from delivery_journal import ScheduledDeliveryJournal
+
+    path = tmp_path / "export"
+    path.write_text("fake")
+    journal = ScheduledDeliveryJournal(tmp_path / "receipts.db")
+    refusal = httpx.Response(429, json={"ok": False, "error_code": 429, "parameters": {"retry_after": 1}})
+    post = AsyncMock(side_effect=[refusal, httpx.ReadTimeout("response lost")] if lost else [refusal] * 3)
+    monkeypatch.setattr("asyncio.sleep", AsyncMock())
+    client = make_client(post)
+    if lost:
+        for _ in range(2):
+            assert await deliver(client, journal, "run", 42, [(path, "export")]) == "unknown"
+        assert post.await_count == 2
+    else:
+        with pytest.raises(DeliveryCheckUnavailable, match="repeatedly rejected"):
+            await deliver(client, journal, "run", 42, [(path, "export")])
+        assert post.await_count == 3
+        assert await journal.claim("run:files:0") == "new"  # no false "maybe received"

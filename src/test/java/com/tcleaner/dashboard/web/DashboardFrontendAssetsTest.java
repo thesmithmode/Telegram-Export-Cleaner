@@ -72,6 +72,35 @@ class DashboardFrontendAssetsTest {
     }
 
     @Test
+    void failedEventFiltersDoNotDisplayObsoleteExports() throws Exception {
+        assumeNodeAvailable();
+        var result = run("node", "src/test/resources/dashboard/events-recovery.cjs");
+        assertThat(result.exitCode()).as("event log: %s %s", result.stdout(), result.stderr()).isZero();
+    }
+
+    @Test
+    void userStatsRenderAndRecoverIndependently() throws Exception {
+        assumeNodeAvailable();
+        var result = run("node", "src/test/resources/dashboard/user-detail-recovery.cjs");
+        assertThat(result.exitCode()).as("user stats: %s %s", result.stdout(), result.stderr()).isZero();
+    }
+
+    @Test
+    void subscriptionRowsShowTheSameNextPollAsTheScheduler() throws Exception {
+        assumeNodeAvailable();
+        var result = run("node", "src/test/resources/dashboard/subscription-next-run.cjs");
+        assertThat(result.exitCode()).as("schedule display: %s %s", result.stdout(), result.stderr()).isZero();
+    }
+
+    @Test
+    @DisplayName("owner directory can retry a failed page without changing its filters")
+    void ownerDirectoryRecoversAtTheFailedPage() throws Exception {
+        assumeNodeAvailable();
+        ProcessResult result = run("node", "src/test/resources/dashboard/owner-users.cjs");
+        assertThat(result.exitCode()).as("node owner-users: %s %s", result.stdout(), result.stderr()).isZero();
+    }
+
+    @Test
     @DisplayName("users.js содержит единственную реализацию normalizeUsername")
     void usersJsDoesNotDuplicateCriticalFunctions() throws IOException {
         String source = Files.readString(USERS_JS);

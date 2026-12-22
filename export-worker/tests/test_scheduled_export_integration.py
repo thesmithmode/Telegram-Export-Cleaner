@@ -421,3 +421,129 @@ async def test_invalid_poll_is_unavailable_not_cancelled(tmp_path, reply):
         with pytest.raises(DeliveryCheckUnavailable):
             await client._scheduled_export(payload, str(path), path.name, True)
     assert routes == ["prepare", "run"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pause", ["admission", "retry"])
+@pytest.mark.parametrize("notice", ["subscription_empty", "generic_empty", "conversion_failed"])
+@pytest.mark.parametrize("outcome", ["paused", "unavailable"])
+async def test_terminal_notice_requires_a_current_schedule_at_send(monkeypatch, pause, notice, outcome):
+    from scheduled_delivery import ScheduleCancelled
+
+    payload = SendResponsePayload(task_id="sub_test", status="completed", messages=[], user_id=42,
+                                  user_chat_id=42, source="subscription", subscription_id=7)
+    client = JavaBotClient(max_retries=0)
+    await client.aclose()
+    current = True
+    sent = []
+
+    def transport(request):
+        if request.url.path.endswith("/current"):
+            if not current and outcome == "unavailable":
+                raise httpx.ConnectError("schedule status unavailable", request=request)
+            return httpx.Response(200, json={"current": current})
+        assert request.url.path.endswith("/sendMessage")
+        sent.append(request)
+        if pause == "retry" and len(sent) == 1:
+            return httpx.Response(429, json={"ok": False, "parameters": {"retry_after": 1}})
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 4}})
+
+    async def change_at_slot(*_):
+        nonlocal current
+        if pause == "admission":
+            current = False
+        return 0
+
+    async def change_during_retry(_):
+        nonlocal current
+        current = False
+
+    client.bot_rate_redis = SimpleNamespace(eval=change_at_slot)
+    monkeypatch.setattr(java_client.asyncio, "sleep", change_during_retry)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+        client._http_client = http
+        with pytest.raises(ScheduleCancelled if outcome == "paused" else DeliveryCheckUnavailable):
+            if notice == "conversion_failed":
+                payload.actual_count = 1
+                monkeypatch.setattr(client, "_upload_file_to_java", AsyncMock(return_value=None))
+                await client.send_response(payload)
+            else:
+                title = "@test" if notice == "subscription_empty" else None
+                await client.send_empty_export(payload, subscription_title=title)
+    assert len(sent) == (1 if pause == "retry" else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_contended_first_ack_preserves_worker_heartbeat_and_delivered_file(tmp_path, monkeypatch, cancel):
+    import asyncio
+    import sqlite3
+    import threading
+    from contextlib import closing
+
+    monkeypatch.setattr(java_client.settings, "CACHE_DB_PATH", str(tmp_path / "cache.db"))
+    path = tmp_path / "export.txt"
+    path.write_text("fixture")
+    payload = SimpleNamespace(task_id="run", user_id=42, subscription_id=7)
+    journal = DeliveryJournal(tmp_path / "acks.db")
+    loop = asyncio.get_running_loop()
+    locked = asyncio.Event()
+    pulse = threading.Event()
+    store_started = threading.Event()
+    original = journal.store_scheduled_ack
+    def writer():
+        with closing(sqlite3.connect(journal.path)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            loop.call_soon_threadsafe(locked.set)
+            return store_started.wait(3) and pulse.wait(1.5)
+    def heartbeat():
+        if cancel:
+            sending.cancel()
+            loop.call_soon(sending.cancel)  # even a repeated shutdown must not detach the checkpoint
+        pulse.set()
+    def store(*args):
+        store_started.set()
+        loop.call_soon_threadsafe(heartbeat)
+        return original(*args)
+    def confirmed(size):
+        # The local acknowledgement must already exist before Redis finalization becomes eligible.
+        assert journal.pending_scheduled_acks() == [("run", 42, "d1")]
+        observed.append(size)
+    monkeypatch.setattr(journal, "store_scheduled_ack", store)
+    client = JavaBotClient(max_retries=0)
+    await client.aclose()
+    client.scheduled_ack_journal = journal
+    seen, observed = [], []
+    def endpoint(request):
+        route = request.url.path.rsplit("/", 1)[-1]
+        seen.append(route)
+        if route == "prepare":
+            return httpx.Response(200, json={"status": "pending"})
+        if route == "run":
+            return httpx.Response(200, json={"status": "ready", "text": "recap", "deliveryId": "d1"})
+        if route == "sendDocument":
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 18}})
+        assert route == "ack"
+        return httpx.Response(200)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(endpoint)) as http:
+        client._http_client = http
+        holder = asyncio.create_task(asyncio.to_thread(writer))
+        try:
+            await asyncio.wait_for(locked.wait(), 3)
+            with on_document_confirmed(confirmed):
+                sending = asyncio.create_task(client._scheduled_export(payload, str(path), path.name, True))
+                if cancel:
+                    with pytest.raises(asyncio.CancelledError):
+                        await sending
+                else:
+                    assert await sending
+            assert await holder, "initial ACK persistence blocked unrelated event-loop work"
+            assert observed == [path.stat().st_size]
+            if cancel:
+                assert journal.pending_scheduled_acks() == [("run", 42, "d1")]
+                await client.retry_scheduled_acks()
+            assert journal.pending_scheduled_acks() == []
+            assert seen.count("sendDocument") == seen.count("ack") == 1
+        finally:
+            pulse.set()
+            await holder

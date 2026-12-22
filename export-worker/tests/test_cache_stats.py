@@ -208,3 +208,60 @@ class TestSerialization:
 
     def test_redis_key_is_namespaced(self):
         assert REDIS_SNAPSHOT_KEY == "cache:stats:snapshot"
+
+
+@pytest.mark.parametrize("pool_size", [0, 1])
+async def test_dashboard_never_counts_provisional_cache_rows(tmp_path, monkeypatch, pool_size):
+    import asyncio
+    from message_cache import settings
+
+    monkeypatch.setattr(settings, "CACHE_READ_POOL_SIZE", pool_size)
+    c = MessageCache(db_path=str(tmp_path / "data.db"))
+    await c.initialize()
+    read_started = asyncio.Event()
+    async def read():
+        read_started.set()
+        return await build_snapshot(c)
+    try:
+        await _insert_meta(c, 7, 0, 2, 100, 1)
+        async with c._write_transaction():
+            await c._db.execute("UPDATE chat_meta SET msg_count=30, size_bytes=300 WHERE chat_id=7")
+            task = asyncio.create_task(read())
+            await read_started.wait()
+            # Drain earlier statements from this SQLite connection. A concurrent
+            # metrics read on the writer would already have seen the dirty rows.
+            async with c._db.execute("SELECT 1") as cur:
+                await cur.fetchone()
+            await c._db.rollback()
+        snap = await asyncio.wait_for(task, 3)
+        assert (snap.total_messages, snap.used_bytes) == (2, 100)
+        assert [(r.msg_count, r.size_bytes) for r in snap.top_chats] == [(2, 100)]
+        assert sum(b["size_bytes"] for b in snap.heatmap.values()) == 100
+    finally:
+        await c.close()
+
+
+async def test_chart_rows_and_totals_share_one_snapshot_while_another_connection_commits(cache, monkeypatch):
+    import aiosqlite
+
+    await _insert_meta(cache, 7, 0, 2, 100, 1)
+    async with aiosqlite.connect(cache.db_path) as writer:
+        injected = False
+        original_close = aiosqlite.Cursor.close
+
+        async def commit_after_first_read(cursor):
+            nonlocal injected
+            await original_close(cursor)
+            if not injected:
+                injected = True
+                await writer.execute("UPDATE chat_meta SET msg_count=30, size_bytes=300 WHERE chat_id=7")
+                await writer.commit()
+
+        monkeypatch.setattr(aiosqlite.Cursor, "close", commit_after_first_read)
+        before = await build_snapshot(cache)
+        assert injected
+        after = await build_snapshot(cache)
+        for snapshot, messages, size in [(before, 2, 100), (after, 30, 300)]:
+            assert (snapshot.total_messages, snapshot.used_bytes) == (messages, size)
+            assert [(r.msg_count, r.size_bytes, r.pct) for r in snapshot.top_chats] == [(messages, size, 100.0)]
+            assert sum(b["size_bytes"] for b in snapshot.heatmap.values()) == size

@@ -1,5 +1,6 @@
-"""Private, crash-recoverable temporary workspaces for link-preserving exports."""
+"""Private, crash-recoverable temporary workspaces for export files."""
 
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 import fcntl
@@ -12,12 +13,32 @@ import tempfile
 import uuid
 
 
-_CURRENT_WORKSPACE: ContextVar[str | None] = ContextVar("linked_export_workspace", default=None)
+_CURRENT_WORKSPACE: ContextVar[Callable[[], str] | None] = ContextVar("export_workspace", default=None)
 _JOB_NAME_RE = re.compile(r"^job-[0-9a-f]{32}$")
 
 
-def current_linked_workspace() -> str | None:
-    return _CURRENT_WORKSPACE.get()
+def current_export_workspace() -> str | None:
+    allocate = _CURRENT_WORKSPACE.get()
+    return allocate() if allocate is not None else None
+
+
+@contextmanager
+def export_workspace_scope(base_dir: str | None = None):
+    """Allocate once per job, only if fetch or delivery actually needs a file."""
+    with ExitStack() as cleanup:
+        directory = None
+
+        def allocate() -> str:
+            nonlocal directory
+            if directory is None:
+                directory = cleanup.enter_context(locked_workspace_directory(base_dir))
+            return directory
+
+        token = _CURRENT_WORKSPACE.set(allocate)
+        try:
+            yield
+        finally:
+            _CURRENT_WORKSPACE.reset(token)
 
 
 def _check_owned_directory(path: Path) -> None:
@@ -57,10 +78,11 @@ def _sweep_locked(root: Path) -> None:
 
 
 @contextmanager
-def linked_export_workspace(base_dir: str | None = None):
+def locked_workspace_directory(base_dir: str | None = None):
     """Yield a private job directory and reclaim only unlocked stale job dirs."""
     base = Path(base_dir or tempfile.gettempdir()).resolve()
     base.mkdir(parents=True, exist_ok=True)
+    # Keep the established root so older link-preserving workers share the same locks.
     root = base / f".telegram-link-exports-{os.getuid()}"
     try:
         root.mkdir(mode=0o700)
@@ -84,10 +106,8 @@ def linked_export_workspace(base_dir: str | None = None):
         finally:
             fcntl.flock(registry_fd, fcntl.LOCK_UN)
 
-        token = _CURRENT_WORKSPACE.set(str(job_dir))
         try:
             yield str(job_dir)
         finally:
-            _CURRENT_WORKSPACE.reset(token)
             fcntl.flock(registry_fd, fcntl.LOCK_EX)
             shutil.rmtree(job_dir, ignore_errors=True)

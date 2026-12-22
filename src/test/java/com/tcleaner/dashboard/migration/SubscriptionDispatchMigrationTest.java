@@ -38,6 +38,7 @@ class SubscriptionDispatchMigrationTest {
             assertThat(row.next()).isTrue();
             assertThat(row.getString("last_run_at")).isNotNull();
             assertThat(row.getBoolean("dispatch_pending")).isFalse();
+            assertThat(row.getBoolean("dispatch_revoked")).isFalse();
             assertThat(row.getString("confirm_sent_at")).isNotNull();
             assertThat(row.getString("confirm_token")).isNull();
         }

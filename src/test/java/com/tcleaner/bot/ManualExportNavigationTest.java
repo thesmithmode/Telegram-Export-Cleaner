@@ -8,6 +8,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.telegram.telegrambots.meta.api.methods.send.SendMessage;
 import org.telegram.telegrambots.meta.api.methods.updatingmessages.EditMessageText;
 import org.telegram.telegrambots.meta.api.objects.CallbackQuery;
@@ -259,6 +260,36 @@ class ManualExportNavigationTest {
     }
 
     @Test
+    void cancelStillAnswersWhenTheUserAlreadyDeletedTheProgressCard() {
+        String task = "export_gone";
+        var result = new ExportJobProducer.CancelRequestResult(ExportJobProducer.CancelStatus.REQUESTED, false);
+        when(producer.getQueueMessageRef(task)).thenReturn(new ExportJobProducer.QueueMessageRef(OWNER, 7));
+        when(producer.isJobCancelled(task)).thenReturn(true);
+        when(messenger.tryEditMessageWithoutKeyboardWithOutcome(eq(OWNER), eq(7), anyString()))
+                .thenReturn(BotMessenger.EditOutcome.PERMANENT_FAILURE);
+        commands.notifyExportCancellation(OWNER, new ExportBotCommandHandler.ExportCancellation(task, result), false);
+        verify(messenger).sendGetId(OWNER, i18n.msg(language, "bot.cancel.ok", task));
+    }
+
+    @Test
+    void cancellationUsesNewCardForLaterConfirmationButDoesNotDuplicateAnUncertainEdit() {
+        var old = new ExportJobProducer.QueueMessageRef(OWNER, 7);
+        var result = new ExportJobProducer.CancelRequestResult(ExportJobProducer.CancelStatus.REQUESTED, false);
+        String task = "export_gone_after_request";
+        var request = new ExportBotCommandHandler.ExportCancellation(task, result);
+        String requested = i18n.msg(language, "bot.cancel.requested", task);
+        when(producer.getQueueMessageRef(task)).thenReturn(old);
+        when(messenger.tryEditMessageWithoutKeyboardWithOutcome(OWNER, 7, requested))
+                .thenReturn(BotMessenger.EditOutcome.RETRYABLE_FAILURE, BotMessenger.EditOutcome.PERMANENT_FAILURE);
+        when(messenger.sendGetId(OWNER, requested)).thenReturn(17);
+        commands.notifyExportCancellation(OWNER, request, false);
+        verify(messenger, never()).sendGetId(eq(OWNER), anyString());
+        commands.notifyExportCancellation(OWNER, request, false);
+        verify(messenger).sendGetId(OWNER, requested);
+        verify(producer).replaceRejectedQueueMessage(task, old, 17);
+    }
+
+    @Test
     void cancellationFallbackCannotReplaceAQueueCardRegisteredDuringSend() {
         String task = "export_race";
         var registered = new ExportJobProducer.QueueMessageRef(OWNER, 7);
@@ -451,7 +482,7 @@ class ManualExportNavigationTest {
         enter("@channel_a");
         click("bot.button.cancel_export");
         verify(producer).completeCancelRequest(OWNER, "export_active", accepted, false);
-        verify(messenger).editMessageWithoutKeyboard(eq(OWNER), eq(88), contains("export_active"));
+        verify(messenger).tryEditMessageWithoutKeyboardWithOutcome(eq(OWNER), eq(88), contains("export_active"));
         verify(producer, never()).storeQueueMsgId(anyString(), anyLong(), anyInt());
     }
 
@@ -585,9 +616,10 @@ class ManualExportNavigationTest {
         assertThat(text).contains("https://t.me/");
     }
 
-    @Test
-    void publicLinksInTheShortFormShownInChatKeepTheirTopic() {
-        enter("t.me/channel_a/371/999");
+    @ParameterizedTest
+    @ValueSource(strings = {"t.me/channel_a/371/999", "t.me/channel_a/999?thread=371"})
+    void publicLinksInTheShortFormShownInChatKeepTheirTopic(String link) {
+        enter(link);
         assertThat(text).contains("@channel_a/371");
         click("bot.button.export_all");
         verify(producer).enqueue(eq(OWNER), eq(OWNER), eq("channel_a"), eq(371), isNull(), isNull(), anyString());

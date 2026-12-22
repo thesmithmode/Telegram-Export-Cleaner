@@ -1,0 +1,44 @@
+// Run the shipped owner directory with a transient error on page two; no live data.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const resources = "src/main/resources/";
+const html = fs.readFileSync(resources + "templates/dashboard/users.html", "utf8");
+const script = fs.readFileSync(resources + "static/dashboard/js/pages/owner-users.js", "utf8");
+class Element {
+    constructor(tag) { this.tag = tag; this.children = []; this.options = []; this.dataset = {}; }
+    replaceChildren(...items) { this.children = items; }
+    append(...items) { this.children.push(...items); }
+}
+const el = (tag, attrs, ...items) => Object.assign(new Element(tag), attrs || {}, {children: items});
+const nodes = new Map([...html.matchAll(/id="(owner-[\w-]+)"/g)].map(m => [m[1], new Element(m[1])]));
+const id = key => nodes.get("owner-" + key);
+id("sort").options = [...html.matchAll(/<option value="([^"]+)"/g)].map(m => ({value: m[1]}));
+id("metric-note").dataset = {all: "all", period: "period", error: "Load failed. Select Refresh."};
+const flush = () => new Promise(resolve => setImmediate(resolve));
+const pending = [];
+const doc = {documentElement: {lang: "en"}, getElementById: key => nodes.get(key), querySelectorAll: () => []};
+const win = {location: {search: "?sort=name&direction=desc"}, Dashboard: {
+    createElement: el, onReady: cb => cb(), setCountBadge() {}, readPeriodFromUrl: () => ({period: "week"}),
+    fetchJson: (url, params) => new Promise((resolve, reject) => pending.push({url, params, resolve, reject})),
+}};
+(async () => {
+    vm.runInNewContext(script, {window: win, document: doc, URLSearchParams});
+    const page = {content: [], totalPages: 2, totalElements: 51};
+    pending[0].resolve(page); await flush();
+    assert.equal(id("next").disabled, false);
+    id("next").onclick(); pending[1].reject(new Error("offline")); await flush();
+    assert.equal(id("prev").disabled, false, "must still be able to return to page one after an error on page two");
+    assert.equal(id("next").disabled, true);
+    assert.equal(id("page").textContent, "", "do not keep page-one numbering next to a failed page-two request");
+    assert.equal(id("retry").hidden, false);
+    id("retry").onclick();
+    assert.equal(id("retry").hidden, true);
+    assert.deepEqual({...pending[2].params}, {page: 1, size: 50, sort: "name", direction: "desc", period: "week"});
+    pending[2].resolve(page); await flush();
+    assert.equal(id("page").textContent, "2 / 2"); assert.equal(id("retry").hidden, true);
+    id("prev").onclick(); pending[3].reject(new Error("offline")); await flush();
+    assert.equal(id("prev").disabled, true); assert.equal(id("retry").hidden, false);
+    id("retry").onclick(); pending[4].resolve(page); await flush();
+    assert.equal(id("page").textContent, "1 / 2"); assert.equal(id("next").disabled, false);
+})().catch(error => {console.error(error); process.exitCode = 1;});

@@ -201,10 +201,10 @@ class BotStars {
                 boolean salesOpen = !plans.isEmpty();
                 var rows = new ArrayList<InlineKeyboardRow>();
                 var state = subscriptions.state(owner);
-                var balance = salesOpen && state != null ? subscriptions.balance(owner) : null;
+                var balance = state != null ? subscriptions.balance(owner) : null;
                 boolean afterRefund = upgrades && state == null && salesOpen && subscriptions.exhaustedAfterRefund(owner);
                 boolean renewal = state != null && state.renewalImminent();
-                boolean canReplace = balance != null && balance.canReplace(state);
+                boolean canReplace = salesOpen && balance != null && balance.canReplace(state);
                 boolean restart = canReplace && balance.exhausted();
                 for (var plan : plans) {
                     if (restart) {
@@ -246,7 +246,7 @@ class BotStars {
                 rows.add(helpRow(owner));
                 rows.add(back(owner, backAction(owner, screenId, BotKeyboards.SETTINGS_BACK)));
                 String heading = salesOpen ? text(owner, "sub_title") : text(owner, "sales_soon");
-                if (state != null && salesOpen) {
+                if (state != null) {
                     heading = text(owner, "sub_overview", displayPlan(state.plan()), date(owner, state.expires()),
                             balance.remaining(), balance.quota());
                     if (balance.activeUntil() > 0 && balance.activeUntil() != state.expires()) {
@@ -256,6 +256,7 @@ class BotStars {
                         heading += "\n" + text(owner, "sub_previous", bucket.remaining(), date(owner, bucket.expires()));
                     }
                     if (renewal) heading += "\n" + renewalNotice(owner);
+                    if (!salesOpen) heading += "\n" + text(owner, "sales_paused");
                 }
                 var keyboard = InlineKeyboardMarkup.builder().keyboard(rows).build();
                 if (upgrades && screenId <= 0) {
