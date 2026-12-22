@@ -27,6 +27,8 @@
         note.textContent = readPeriodFromUrl().period === "all" ? note.dataset.all : note.dataset.period;
         const previous = document.getElementById("owner-prev");
         const next = document.getElementById("owner-next");
+        const retry = document.getElementById("owner-retry");
+        retry.hidden = true;
         previous.disabled = next.disabled = true;
         try {
             const data = await fetchJson("/dashboard/api/stars/users", {
@@ -51,9 +53,12 @@
             document.getElementById("owner-page").textContent = data.totalPages ? `${page + 1} / ${data.totalPages}` : "0 / 0";
             previous.disabled = page === 0;
             next.disabled = page + 1 >= data.totalPages;
-        } catch (error) {
+        } catch {
             if (currentRequest !== request) return;
-            body.replaceChildren(el("tr", null, el("td", { colSpan: 11, text: `Ошибка загрузки: ${error.message}` })));
+            body.replaceChildren(el("tr", null, el("td", { colSpan: 11 }, el("span", { role: "status", text: note.dataset.error }))));
+            document.getElementById("owner-page").textContent = "";
+            previous.disabled = page === 0;
+            retry.hidden = false;
         }
     }
     function saveSort() {
@@ -67,6 +72,7 @@
         const select = document.getElementById("owner-sort");
         if ([...select.options].some(option => option.value === saved.get("sort"))) select.value = saved.get("sort");
         direction = saved.get("direction") === "desc" ? "desc" : "asc";
+        document.getElementById("owner-retry").onclick = load;
         document.getElementById("owner-prev").onclick = () => { page--; load(); };
         document.getElementById("owner-next").onclick = () => { page++; load(); };
         document.querySelectorAll("[data-owner-sort]").forEach(header => {

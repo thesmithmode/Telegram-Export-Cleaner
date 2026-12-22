@@ -172,6 +172,7 @@ public class SubscriptionService {
         }
         Instant now = Instant.now();
         subscription.setStatus(SubscriptionStatus.ACTIVE);
+        subscription.setDispatchRevoked(subscription.getLastRunAt() != null);
         subscription.setConfirmSentAt(null);
         subscription.setConfirmToken(null);
         subscription.setLastConfirmAt(now);
@@ -221,6 +222,7 @@ public class SubscriptionService {
         return mutate(id, s -> {
             requireActive(s);
             s.setLastRunAt(Instant.now());
+            s.setDispatchRevoked(false);
         });
     }
 
@@ -340,7 +342,7 @@ public class SubscriptionService {
             log.warn("{}: subscription not found: id={}", op, id);
             return null;
         }
-        if (subscription.getStatus() == SubscriptionStatus.ARCHIVED) {
+        if (subscription.getStatus() == SubscriptionStatus.ARCHIVED || subscription.isDispatchRevoked()) {
             return subscription;
         }
         mutator.accept(subscription);

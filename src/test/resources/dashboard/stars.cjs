@@ -83,6 +83,18 @@ async function decline(start, pattern, escape = false) {
 }
 require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
 (async function () {
+    const http = [];
+    const isolatedWindow = {addEventListener() {}};
+    require("node:vm").runInNewContext(fs.readFileSync(path + "static/dashboard/js/app.js", "utf8"), {
+        window: isolatedWindow,
+        document: {readyState: "loading", addEventListener() {}, querySelector() { return null; }},
+        fetch: async (url, config) => { http.push(config); return {status: 204}; },
+        Intl
+    });
+    await isolatedWindow.Dashboard.fetchPost("/dashboard/api/stars/gift", {}, {idempotencyKey: "single-intent-key"});
+    await isolatedWindow.Dashboard.fetchPost("/dashboard/api/feedback", {});
+    assert.equal(http[0].headers["Idempotency-Key"], "single-intent-key");
+    assert.equal(http[1].headers["Idempotency-Key"], undefined);
     await ready;
     assert.ok(calls.some(url => url.includes("payment-review")));
     assert.ok(!calls.some(url => /usage|rights/.test(url)));
@@ -194,6 +206,17 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
             plans, overrides: [{planId: "plus", quota: 150}], account: {remainingCredits: 3, remainingFree: 10}};
         return data[url.slice("/dashboard/api/stars/".length)];
     };
+    let loseGiftResponse = false, giftConflict = false;
+    const giftKeys = [];
+    const originalPost = window.Dashboard.fetchPost;
+    window.Dashboard.fetchPost = async (url, body, options) => {
+        if (url.endsWith("/gift")) giftKeys.push(options?.idempotencyKey);
+        const result = await originalPost(url, body);
+        if (url.endsWith("/gift") && loseGiftResponse) throw new Error("connection lost");
+        if (url.endsWith("/gift") && giftConflict) return {status:409, ok:false};
+        return result;
+    };
+    window.crypto = require("node:crypto").webcrypto;
     require(process.cwd() + "/" + path + "static/dashboard/js/pages/owner-detail.js");
     await ready;
     const card = byId("owner-detail-content");
@@ -218,11 +241,31 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
     const gift = card.all("form")[0];
     ["plus", "320", "30", "welcome"].forEach((value, i) => gift.children[i].value = value);
     await decline(() => gift.onsubmit({preventDefault() {}}), /@test · ID 42.*plus.*320.*30.*Вся история: да/s);
+    loseGiftResponse = true;
     gift.onsubmit({preventDefault() {}});
     gift.children[1].value = "9999";
     await accept();
-    assert.deepEqual(posts.pop(), ["/dashboard/api/stars/gift", {owner: 42, planId: "plus",
-        quota: 320, days: 30, reason: "welcome", fullHistory: true}]);
+    const firstGift = posts.pop();
+    assert.equal(firstGift[0], "/dashboard/api/stars/gift");
+    assert.match(giftKeys[0], /^[0-9a-f]{32}$/);
+    assert.deepEqual(firstGift[1], {owner: 42, planId: "plus", quota: 320, days: 30, reason: "welcome", fullHistory: true});
+    assert.match(byId("owner-detail-status").textContent, /не подтвержд/i);
+    loseGiftResponse = false;
+    gift.children[1].value = "320";
+    gift.onsubmit({preventDefault() {}});
+    await accept();
+    assert.deepEqual(posts.pop(), firstGift);
+    assert.deepEqual(giftKeys, [giftKeys[0], giftKeys[0]]);
+    const newGift = card.all("form")[0];
+    ["plus", "320", "30", "second intent"].forEach((value, i) => newGift.children[i].value = value);
+    giftConflict = true;
+    newGift.onsubmit({preventDefault() {}});
+    await accept();
+    assert.notEqual(giftKeys[2], giftKeys[0]);
+    assert.match(byId("owner-detail-status").textContent, /не подтвержд/i);
+    giftConflict = false;
+    posts.pop();
+
     const edit = card.all("form")[2];
     ["add", "2", "manual correction"].forEach((value, i) => edit.children[i].value = value);
     await decline(() => edit.onsubmit({preventDefault() {}}), /ID 42.*Покупка.*3 → 5/s, true);
@@ -257,5 +300,63 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
     assert.equal(posts[3][0], "/dashboard/api/stars/mass-compensation/issue");
     assert.deepEqual(posts[3][1].expected, expected);
     assert.equal(mass("issue").disabled, true);
+    // A rejected older preview must never hide the newer recipients while leaving Issue enabled.
+    let rejectOld;
+    const requestPreview = window.Dashboard.fetchPost;
+    window.Dashboard.fetchPost = (url, body) => body.incident === "slow preview"
+        ? new Promise((_, reject) => { rejectOld = reject; }) : requestPreview(url, body);
+    mass("incident").value = "slow preview";
+    const obsolete = preview();
+    mass("incident").value = "current preview";
+    mass("form").listeners.input();
+    await preview();
+    const visible = mass("status").textContent;
+    assert.equal(mass("results").children.length, 2);
+    rejectOld(new Error("old request failed"));
+    await obsolete;
+    assert.equal(mass("status").textContent, visible);
+    assert.equal(mass("results").children.length, 2);
+    assert.equal(mass("issue").disabled, false);
+
+    // A confirmed issue may finish after another incident is already being reviewed.
+    let finishIssue, finishOldHistory, historyLoads = 0;
+    window.Dashboard.fetchJson = async () => {
+        if (++historyLoads === 1) return new Promise(resolve => { finishOldHistory = resolve; });
+        return [{ id: "latest entry", recipients: 2, amount: 150, created: 2000000000 }];
+    };
+    window.Dashboard.fetchPost = (url, body) => url.endsWith("/issue")
+        ? new Promise(resolve => { finishIssue = () => resolve({ok: true, json: async () => ({})}); })
+        : requestPreview(url, body);
+    const issuing = mass("issue").click();
+    await accept();
+    mass("incident").value = "next incident";
+    mass("form").listeners.input();
+    assert.equal(mass("results").children.length, 0);
+    assert.equal(mass("issue").disabled, true);
+    await preview();
+    finishIssue();
+    await issuing;
+    assert.equal(historyLoads, 1);
+    assert.match(mass("outcome").textContent, /current preview.*начисление выполнено/);
+    assert.equal(mass("status").textContent, visible);
+    assert.equal(mass("results").children.length, 2);
+    assert.equal(mass("issue").disabled, false);
+    let failIssue;
+    window.Dashboard.fetchPost = (url, body) => url.endsWith("/issue")
+        ? new Promise((_, reject) => { failIssue = reject; }) : requestPreview(url, body);
+    const uncertain = mass("issue").click();
+    await accept();
+    mass("incident").value = "third incident";
+    mass("form").listeners.input();
+    await preview();
+    failIssue(new Error("network unavailable"));
+    await uncertain;
+    assert.equal(historyLoads, 2);
+    finishOldHistory([]);
+    await flush();
+    assert.match(mass("history").children[0].textContent, /latest entry/);
+    assert.match(mass("outcome").textContent, /next incident.*network unavailable.*Проверьте журнал/);
+    assert.equal(mass("status").textContent, visible);
+    assert.equal(mass("issue").disabled, false);
     global.setTimeout = originalTimeout;
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -170,6 +170,23 @@ class StarsAdminControllerTest {
     }
 
     @Test
+    void retryAfterAnUnknownGiftResponseCannotGrantTheSameIntentTwice() throws Exception {
+        var request = new StarsAdminController.Gift(88, "plus", 5, 7, "gift", false);
+        String key = "sample-gift-intent";
+        // The durable guarantee cannot depend on the filter's 24h Redis reservation.
+        assertThat(controller.gift(DashboardTestUsers.admin(), request, key).getStatusCode().value()).isEqualTo(204);
+        String payload = "{\"owner\":88,\"planId\":\"plus\",\"quota\":5,\"days\":7,\"reason\":\"gift\"}";
+        mvc.perform(post(API + "/gift").with(csrf()).with(user(DashboardTestUsers.admin()))
+                        .header("Idempotency-Key", key).contentType(MediaType.APPLICATION_JSON).content(payload))
+                .andExpect(status().isConflict());
+        assertThat(controller.gift(DashboardTestUsers.admin(), request, key + "-new").getStatusCode().value()).isEqualTo(204);
+        assertThat(db.queryForObject("SELECT SUM(remaining) FROM recap_grants WHERE owner=88", Integer.class))
+                .isEqualTo(10);
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM recap_usage WHERE owner=88 AND kind='gift'", Integer.class))
+                .isEqualTo(2);
+    }
+
+    @Test
     void godModeIsOwnerControlledAndIndependentOfHistoryGrant() throws Exception {
         String grant = "{\"owner\":88,\"enabled\":true}";
         String revoke = "{\"owner\":88,\"enabled\":false}";

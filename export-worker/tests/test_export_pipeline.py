@@ -37,7 +37,7 @@ def worker_for(*jobs):
     worker._verify_and_normalize_chat = AsyncMock(side_effect=lambda job: (True, job, {}, None))
     worker._covers_history = AsyncMock(return_value=False)
     worker._claim_result_send = AsyncMock(return_value=True)
-    worker._remember_confirmed_delivery = MagicMock(return_value={"confirmed": True})
+    worker._remember_confirmed_delivery = AsyncMock(return_value={"confirmed": True})
     worker._commit_confirmed_delivery = AsyncMock(return_value=True)
     worker._handle_unexpected_error = AsyncMock()
     worker.is_cancelled = AsyncMock(return_value=False)
@@ -103,6 +103,47 @@ async def test_shutdown_deadline_joins_active_exports_before_cleanup(draining):
         if not runner.done():
             runner.cancel()
             await asyncio.gather(runner, return_exceptions=True)
+
+
+async def test_shutdown_during_initialization_does_not_dequeue_new_work():
+    import signal
+
+    worker = worker_for()
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def initialize():
+        entered.set()
+        await release.wait()
+        return True
+
+    worker.initialize.side_effect = initialize
+    # Make an erroneous post-signal claim observable without hanging the test.
+    worker.queue_consumer.get_job.side_effect = asyncio.CancelledError()
+    runner = asyncio.create_task(worker.run())
+    await asyncio.wait_for(entered.wait(), 2)
+    worker.handle_signal(signal.SIGTERM, None)
+    release.set()
+    await asyncio.wait_for(runner, 2)
+    worker.queue_consumer.get_job.assert_not_awaited()
+    worker.cleanup.assert_awaited_once()
+
+
+async def test_shutdown_deadline_during_initialization_closes_partial_clients():
+    worker = worker_for()
+    entered = asyncio.Event()
+
+    async def initialize():
+        entered.set()
+        await asyncio.Future()
+
+    worker.initialize.side_effect = initialize
+    runner = asyncio.create_task(worker.run())
+    await asyncio.wait_for(entered.wait(), 2)
+    runner.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await runner
+    worker.cleanup.assert_awaited_once()
+    worker.queue_consumer.get_job.assert_not_awaited()
 
 
 async def test_claiming_the_next_job_does_not_reset_consecutive_worker_failures(monkeypatch):

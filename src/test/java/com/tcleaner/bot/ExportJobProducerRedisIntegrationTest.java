@@ -355,6 +355,18 @@ class ExportJobProducerRedisIntegrationTest {
     }
 
     @Test
+    void replacedDeletedProgressCardIsIdempotentAndCannotOverwriteAnotherCard() {
+        String id = newTaskId("cancel_card");
+        var old = new ExportJobProducer.QueueMessageRef(userId, 7);
+        assertThat(producer.storeQueueMsgId(id, userId, 7)).isTrue();
+        assertThat(producer.replaceRejectedQueueMessage(id, old, 17)).isTrue();
+        assertThat(producer.replaceRejectedQueueMessage(id, old, 17)).isTrue();
+        assertThat(producer.replaceRejectedQueueMessage(id, old, 18)).isFalse();
+        assertThat(producer.storeQueueMsgId(id, userId, 7)).isFalse();
+        assertThat(producer.getQueueMessageRef(id)).isEqualTo(new ExportJobProducer.QueueMessageRef(userId, 17));
+    }
+
+    @Test
     void stagingWindowIsStillActiveAndFallsThroughToWorkerFinalization() {
         String taskId = newTaskId("staging_window");
         String processingQueue = queueName + "_processing";

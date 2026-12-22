@@ -76,6 +76,24 @@ class MassCompensationServiceTest {
         assertTrue(preview.warnings().isEmpty());
         assertEquals(43, preview.awards().get(0).amount());
     }
+    @Test void replacedAdjustedPlanBlocksOnlyAnIncidentThatActuallyTouchesItsPaidInterval() {
+        long start = 1_600_000_000L;
+        long replaced = start + 2 * DAY;
+        order("old", 1, start, start + 30 * DAY, 320, "old");
+        db.update("INSERT INTO recap_adjustments(order_id) VALUES('old')");
+        order("new", 1, replaced, replaced + 30 * DAY, 1100, "new");
+        db.update("INSERT INTO recap_checkouts VALUES('new','old',1)");
+
+        var straddles = new MassCompensationService.Request("straddles", replaced - 1, replaced + DAY);
+        assertTrue(service.preview(straddles).awards().isEmpty());
+        assertEquals(1, service.preview(straddles).warnings().size());
+        var after = new MassCompensationService.Request("after", replaced, replaced + 3 * DAY);
+        var preview = service.preview(after);
+        assertTrue(preview.warnings().isEmpty());
+        assertEquals(220, preview.awards().getFirst().amount());
+        tx.executeWithoutResult(status -> service.issue(after, preview, "admin"));
+        assertEquals(220, db.queryForObject("SELECT remaining FROM recap_grants", Integer.class));
+    }
     @Test void expiredReplacementStillCutsOffOldOrder() {
         long start = 1_600_000_000L;
         order("old",1,start,start+30*DAY,320,"old");

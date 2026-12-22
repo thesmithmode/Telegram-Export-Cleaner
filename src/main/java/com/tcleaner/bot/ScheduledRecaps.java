@@ -89,9 +89,14 @@ public class ScheduledRecaps {
         }
     }
 
+    private Optional<ChatSubscription> currentRun(long owner, long id) {
+        return subscriptions.findOwned(owner, id).filter(s -> s.getStatus() == SubscriptionStatus.ACTIVE
+                && !s.isDispatchRevoked() && s.getLastRunAt() != null);
+    }
+
     boolean validTask(long owner, long id, String task) {
-        var row = subscriptions.findOwned(owner, id).filter(s -> s.getStatus() == SubscriptionStatus.ACTIVE).orElse(null);
-        if (row == null || row.getLastRunAt() == null) return false;
+        var row = currentRun(owner, id).orElse(null);
+        if (row == null) return false;
         String end = DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(row.getLastRunAt().atOffset(ZoneOffset.UTC));
         return producer.subscriptionTaskId(owner, id, end).equals(task);
     }
@@ -101,7 +106,7 @@ public class ScheduledRecaps {
         return db.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM chat_subscriptions s
                   LEFT JOIN ai_schedules a ON a.id=s.id AND a.owner=s.bot_user_id
-                  WHERE s.bot_user_id=? AND s.id=? AND s.status='ACTIVE'
+                  WHERE s.bot_user_id=? AND s.id=? AND s.status='ACTIVE' AND s.dispatch_revoked=0
                     AND (a.id IS NULL OR (a.enabled_at>=unixepoch(s.last_run_at)
                          AND (a.last_task IS NULL OR a.last_task<>?))))
                 """, Boolean.class, owner, id, task);
@@ -110,9 +115,8 @@ public class ScheduledRecaps {
     // Only the most recent, still active dispatch can start a recap. Never apply new
     // consent retroactively to a file that was already queued before configuration.
     Optional<Settings> claim(long owner, long id, String task) {
-        var row = subscriptions.findOwned(owner, id).filter(s -> s.getStatus() == SubscriptionStatus.ACTIVE)
-                .orElse(null);
-        if (row == null || row.getLastRunAt() == null) return Optional.empty();
+        var row = currentRun(owner, id).orElse(null);
+        if (row == null) return Optional.empty();
         var run = row.getLastRunAt();
         String end = DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(run.atOffset(ZoneOffset.UTC));
         if (!producer.subscriptionTaskId(owner, id, end).equals(task)) return Optional.empty();
@@ -120,7 +124,7 @@ public class ScheduledRecaps {
         return db.query("""
                 UPDATE ai_schedules SET last_task=? WHERE owner=? AND id=? AND enabled_at<?
                   AND (last_task IS NULL OR last_task<>?)
-                  AND EXISTS(SELECT 1 FROM chat_subscriptions WHERE id=? AND bot_user_id=? AND status='ACTIVE'
+                  AND EXISTS(SELECT 1 FROM chat_subscriptions WHERE id=? AND bot_user_id=? AND status='ACTIVE' AND dispatch_revoked=0
                              AND unixepoch(last_run_at)=?)
                 RETURNING revision,key_id,instruction IS NOT NULL
                 """, (rs, i) -> new Settings(rs.getString(1), rs.getString(2), rs.getBoolean(3), run),
@@ -130,7 +134,7 @@ public class ScheduledRecaps {
     boolean current(long owner, Dispatch dispatch) {
         return db.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM ai_schedules a JOIN chat_subscriptions s ON s.id=a.id
-                  WHERE a.owner=? AND a.revision=? AND s.bot_user_id=a.owner AND s.status='ACTIVE'
+                  WHERE a.owner=? AND a.revision=? AND s.bot_user_id=a.owner AND s.status='ACTIVE' AND s.dispatch_revoked=0
                     AND unixepoch(s.last_run_at)=?)
                 """, Boolean.class, owner, dispatch.revision(), dispatch.run());
     }
@@ -140,7 +144,7 @@ public class ScheduledRecaps {
         if (settings.run() == null) throw new AiVault.Unavailable();
         var sealed = db.query("""
                 SELECT a.instruction FROM ai_schedules a JOIN chat_subscriptions s ON s.id=a.id
-                WHERE a.owner=? AND a.id=? AND a.revision=? AND s.bot_user_id=a.owner AND s.status='ACTIVE'
+                WHERE a.owner=? AND a.id=? AND a.revision=? AND s.bot_user_id=a.owner AND s.status='ACTIVE' AND s.dispatch_revoked=0
                   AND unixepoch(s.last_run_at)=?
                 """, (rs, i) -> rs.getBytes(1), owner, id, settings.revision(), settings.run().getEpochSecond());
         if (sealed.isEmpty()) throw new AiVault.Unavailable();

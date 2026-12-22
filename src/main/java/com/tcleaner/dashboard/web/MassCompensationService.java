@@ -54,7 +54,13 @@ public class MassCompensationService {
                 rs.getInt(4), rs.getBoolean(5), rs.getString(6)),
                 request.start(), request.end());
         Map<Long, List<Order>> byOwner = new LinkedHashMap<>();
-        for (Order row : rows) byOwner.computeIfAbsent(row.owner(), k -> new ArrayList<>()).add(row);
+        for (Order row : rows) {
+            // Replacement may have ended an old plan before this incident. Its
+            // recorded adjustments cannot make the current paid period ambiguous.
+            if (Math.max(row.start(), request.start()) < Math.min(row.end(), request.end())) {
+                byOwner.computeIfAbsent(row.owner(), k -> new ArrayList<>()).add(row);
+            }
+        }
         List<Award> awards = new ArrayList<>();
         List<Warning> warnings = new ArrayList<>();
         var issued = new java.util.HashSet<>(db.queryForList(
@@ -70,7 +76,6 @@ public class MassCompensationService {
                 continue;
             }
             var intervals = orders.stream()
-                    .filter(order -> order.start() < order.end())
                     .map(order -> new CompensationCalculator.Interval(order.start(), order.end(), order.quota()))
                     .sorted(Comparator.comparingLong(CompensationCalculator.Interval::start))
                     .toList();
@@ -79,7 +84,6 @@ public class MassCompensationService {
             for (var interval : intervals) {
                 long left = Math.max(interval.start(), request.start());
                 long right = Math.min(interval.end(), request.end());
-                if (left >= right) continue;
                 if (left < previousEnd) overlap = true;
                 previousEnd = Math.max(previousEnd, right);
             }

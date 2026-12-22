@@ -43,7 +43,7 @@ public interface ChatSubscriptionRepository extends JpaRepository<ChatSubscripti
     List<ChatSubscription> findDueForArchive(@Param("archiveCutoff") Instant archiveCutoff);
 
     @Modifying(clearAutomatically = true, flushAutomatically = true)
-    @Query("UPDATE ChatSubscription s SET s.lastRunAt = :startedAt, s.dispatchPending = true, s.updatedAt = :startedAt, "
+    @Query("UPDATE ChatSubscription s SET s.lastRunAt = :startedAt, s.dispatchPending = true, s.dispatchRevoked = false, s.updatedAt = :startedAt, "
             + "s.dispatchFromAt = :fromAt, s.dispatchPeriodHours = s.periodHours, s.dispatchPreserveLinks = s.preserveLinks, "
             + "s.version = s.version + 1 WHERE s.id = :id AND s.version = :expectedVersion AND s.dispatchPending = false "
             + "AND s.status = com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE")

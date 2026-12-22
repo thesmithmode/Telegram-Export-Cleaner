@@ -14,32 +14,51 @@
 
     const METRICS = ["exports", "messages", "bytes", "users"];
 
-    async function load() {
+    function load() {
         const period = readPeriodFromUrl();
         const params = { period: period.period, from: period.from, to: period.to };
-        try {
-            // Start all requests together, and render each response as it arrives.
-            const overviewRequest = fetchJson("/dashboard/api/stats/overview", params);
-            METRICS.forEach(metric => {
-                fetchJson("/dashboard/api/stats/timeseries",
-                    { ...params, metric, granularity: "auto" })
-                    .then(points => {
-                        renderKpiSparkline(metric, points);
-                        if (metric === "exports") {
-                            const peak = points.length
-                                ? Math.max(...points.map(p => Number(p.value) || 0)) : null;
-                            setKpiMeta("exports", peak !== null
-                                ? [{ value: formatNumber(peak), label: "пик" }] : null);
-                            renderTimeseries("chart-timeseries", points);
-                            renderStatsBar("stats-chart-timeseries", points);
-                        } else if (metric === "users") {
-                            renderTimeseries("chart-users", points);
-                        }
-                    })
-                    .catch(e => console.error("time series load failed:", metric, e));
-            });
-            const overview = await overviewRequest;
+        const errors = document.getElementById("overview-errors");
+        const names = errors?.querySelector("[data-failed-sections]");
+        const retry = errors?.querySelector("button");
+        const failed = new Map(), busy = new Set();
+        function syncError() {
+            if (!errors) return;
+            errors.hidden = failed.size === 0;
+            if (names) names.textContent = Array.from(failed.keys(), key => errors.dataset[key]).join(", ");
+            if (retry) retry.disabled = Array.from(failed.keys()).every(key => busy.has(key));
+        }
+        async function section(key, work) {
+            if (busy.has(key)) return;
+            busy.add(key);
+            syncError();
+            try {
+                await work();
+                failed.delete(key);
+            } catch (_) {
+                failed.set(key, work);
+            } finally {
+                busy.delete(key);
+                syncError();
+            }
+        }
+        retry?.addEventListener("click", () => failed.forEach((work, key) => section(key, work)));
 
+        METRICS.forEach(metric => section(metric, async () => {
+            const points = await fetchJson("/dashboard/api/stats/timeseries",
+                { ...params, metric, granularity: "auto" });
+            renderKpiSparkline(metric, points);
+            if (metric === "exports") {
+                const peak = points.length
+                    ? Math.max(...points.map(p => Number(p.value) || 0)) : null;
+                setKpiMeta("exports", peak !== null ? [{ value: formatNumber(peak), label: "пик" }] : null);
+                renderTimeseries("chart-timeseries", points);
+                renderStatsBar("stats-chart-timeseries", points);
+            } else if (metric === "users") {
+                renderTimeseries("chart-users", points);
+            }
+        }));
+        section("overview", async () => {
+            const overview = await fetchJson("/dashboard/api/stats/overview", params);
             setKpi("totalExports", formatNumber(overview.totalExports));
             setKpi("totalMessages", formatNumber(overview.totalMessages));
             setKpi("totalBytes", formatBytes(overview.totalBytes));
@@ -74,14 +93,7 @@
                 label: "% от общего", color: "#1e50c8", tickFn: v => v.toFixed(1) + "%",
             });
             setCountBadge("top-chats", (overview.topChats || []).length);
-        } catch (e) {
-            console.error("overview load failed:", e);
-            const main = document.querySelector("main") || document.body;
-            const banner = document.createElement("p");
-            banner.className += " dashboard-error-banner";
-            banner.textContent = "Не удалось загрузить данные. Попробуйте обновить страницу.";
-            main.prepend(banner);
-        }
+        });
     }
 
     function renderCachePanel(data) {
@@ -166,9 +178,8 @@
     }
 
     function cacheTopTitle(c) {
-        if (c.username) { return "@" + c.username; }
-        if (c.title) { return c.topicId ? c.title + " (топик " + c.topicId + ")" : c.title; }
-        return String(c.chatId);
+        const name = c.username ? "@" + c.username : c.title || String(c.chatId);
+        return c.topicId ? name + " (#" + c.topicId + ")" : name;
     }
 
     function cacheTopSortValue(c, key) {

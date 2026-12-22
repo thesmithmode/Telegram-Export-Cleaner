@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
+import tarfile
 import tempfile
 import unittest
 
@@ -257,6 +258,94 @@ exec /usr/bin/rm "$@"
         result = self.backup()
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertTrue(self.previous.is_file())
+
+    def test_worker_journal_checkpoint_restores_delivery_fences_and_pending_ack_from_wal(self):
+        parts = self.cache.with_name("scheduled-delivery.db")
+        finals = self.cache.with_name("delivery-finalizations.db")
+        # Keep the writers open: copying the plain .db would miss committed WAL pages.
+        with sqlite3.connect(parts) as a, sqlite3.connect(finals) as b:
+            for db in (a, b):
+                self.addCleanup(db.close)
+                self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+                db.execute("PRAGMA wal_autocheckpoint=0")
+            a.executescript("""
+                CREATE TABLE scheduled_delivery_parts(part_key TEXT PRIMARY KEY, message_ids TEXT);
+                INSERT INTO scheduled_delivery_parts VALUES('run_a:file', '[101]'),('run_b:file', NULL);
+            """)
+            b.executescript("""
+                CREATE TABLE scheduled_delivery_acks(task_id TEXT PRIMARY KEY, owner INTEGER, delivery_id TEXT);
+                INSERT INTO scheduled_delivery_acks VALUES('run_a', 42, 'delivery_a');
+            """)
+            result = self.backup()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            published = list(self.backups.glob("worker-journals-*.tar"))
+            self.assertEqual(len(published), 1, result.stdout)
+            self.assertEqual(published[0].stat().st_mode & 0o777, 0o600)
+            with tarfile.open(published[0]) as bundle:
+                self.assertCountEqual(bundle.getnames(), [p.name + ".gz" for p in (parts, finals)])
+                for source, table, rows in [
+                    (parts, "scheduled_delivery_parts", [("run_a:file", "[101]"), ("run_b:file", None)]),
+                    (finals, "scheduled_delivery_acks", [("run_a", 42, "delivery_a")]),
+                ]:
+                    member = bundle.getmember(source.name + ".gz")
+                    self.assertEqual(member.mode & 0o777, 0o600)
+                    restored = self.root / source.name
+                    with bundle.extractfile(member) as stream:
+                        restored.write_bytes(gzip.decompress(stream.read()))
+                    with sqlite3.connect(restored) as db:
+                        self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+                        self.assertEqual(db.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall(), rows)
+
+    def test_partial_worker_journal_backup_cannot_replace_last_complete_checkpoint(self):
+        parts = self.cache.with_name("scheduled-delivery.db")
+        finals = self.cache.with_name("delivery-finalizations.db")
+        self.seed(parts, "part")
+        self.seed(finals, "ack")
+        first = self.backup()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        archives = list(self.backups.glob("worker-journals-*.tar"))
+        self.assertEqual(len(archives), 1, first.stdout)
+        original = archives[0].read_bytes()
+        for broken in ("corrupt", "missing"):
+            if broken == "corrupt":
+                finals.write_bytes(b"unreadable SQLite journal")
+            else:
+                finals.unlink()
+            with self.subTest(broken=broken):
+                failed = self.backup()
+                self.assertNotEqual(failed.returncode, 0, failed.stdout)
+                self.assertNotIn("backup cycle complete", failed.stdout)
+                self.assertEqual(list(self.backups.glob("worker-journals-*.tar")), archives)
+                self.assertEqual(archives[0].read_bytes(), original)
+
+    def test_failed_worker_bundle_verification_preserves_previous_set(self):
+        self.seed(self.cache.with_name("scheduled-delivery.db"), "part")
+        first = self.backup()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        previous = next(self.backups.glob("worker-journals-*.tar"))
+        data = previous.read_bytes()
+        self.install("tar", 'if [[ "$1" == -df ]]; then exit 1; fi\nexec /usr/bin/tar "$@"')
+        result = self.backup()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(list(self.backups.glob("worker-journals-*.tar")), [previous])
+        self.assertEqual(previous.read_bytes(), data)
+
+    def test_lazy_journal_can_be_absent_until_first_use_and_rotation_keeps_complete_sets(self):
+        self.seed(self.cache.with_name("delivery-finalizations.db"), "manual")
+        for _ in range(2):
+            result = self.backup()
+            self.assertEqual(result.returncode, 0, result.stderr)
+        archives = list(self.backups.glob("worker-journals-*.tar"))
+        self.assertEqual(len(archives), 1)
+        with tarfile.open(archives[0]) as bundle:
+            self.assertEqual(bundle.getnames(), ["delivery-finalizations.db.gz"])
+        self.seed(self.cache.with_name("scheduled-delivery.db"), "scheduled")
+        result = self.backup()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        archives = list(self.backups.glob("worker-journals-*.tar"))
+        self.assertEqual(len(archives), 1)
+        with tarfile.open(archives[0]) as bundle:
+            self.assertCountEqual(bundle.getnames(), ["delivery-finalizations.db.gz", "scheduled-delivery.db.gz"])
 
     def test_empty_or_corrupt_source_does_not_replace_a_checkpoint(self):
         for content in [b"", b"not a database"]:

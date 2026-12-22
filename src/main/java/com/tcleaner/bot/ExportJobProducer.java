@@ -276,6 +276,12 @@ public class ExportJobProducer {
                     + "redis.call('SET', KEYS[2], 'stored', 'EX', ARGV[3]); "
                     + "if redis.call('GET', KEYS[1]) == ARGV[1] then return 1 end return 0",
             Long.class);
+    private static final DefaultRedisScript<Long> REPLACE_REJECTED_QUEUE_MSG = new DefaultRedisScript<>(
+            "local current=redis.call('GET',KEYS[1]); "
+                    + "if current==ARGV[1] then return 1 end; "
+                    + "if current~=ARGV[4] then return 0 end; "
+                    + "redis.call('SET',KEYS[1],ARGV[1],'EX',ARGV[2]); "
+                    + "redis.call('SET',KEYS[2],'stored','EX',ARGV[3]); return 1", Long.class);
     private static final DefaultRedisScript<Long> FINALIZE_QUEUE_MSG_REF = new DefaultRedisScript<>(
             "if redis.call('EXISTS', KEYS[1]) == 1 then "
                     + "redis.call('SET', KEYS[2], 'stored', 'EX', ARGV[2]); return 1 end "
@@ -476,16 +482,25 @@ public class ExportJobProducer {
     }
 
     public boolean storeQueueMsgId(String taskId, long userChatId, int msgId) {
+        return persistQueueMessage(taskId, STORE_QUEUE_MSG, userChatId + ":" + msgId,
+                String.valueOf(TimeUnit.HOURS.toSeconds(QUEUE_MSG_TTL_HOURS)),
+                String.valueOf(TimeUnit.DAYS.toSeconds(QUEUE_MSG_REF_STATE_TTL_DAYS)));
+    }
+
+    boolean replaceRejectedQueueMessage(String taskId, QueueMessageRef old, int replacement) {
+        return persistQueueMessage(taskId, REPLACE_REJECTED_QUEUE_MSG, old.chatId() + ":" + replacement,
+                String.valueOf(TimeUnit.HOURS.toSeconds(QUEUE_MSG_TTL_HOURS)),
+                String.valueOf(TimeUnit.DAYS.toSeconds(QUEUE_MSG_REF_STATE_TTL_DAYS)), old.chatId() + ":" + old.messageId());
+    }
+
+    private boolean persistQueueMessage(String taskId, DefaultRedisScript<Long> script, Object... args) {
         var keys = List.of("queue_msg:" + taskId, QUEUE_MSG_REF_STATE_PREFIX + taskId);
-        String ref = userChatId + ":" + msgId;
-        String ttl = String.valueOf(TimeUnit.HOURS.toSeconds(QUEUE_MSG_TTL_HOURS));
-        String stateTtl = String.valueOf(TimeUnit.DAYS.toSeconds(QUEUE_MSG_REF_STATE_TTL_DAYS));
         try {
             Long stored;
             try {
-                stored = redis.execute(STORE_QUEUE_MSG, keys, ref, ttl, stateTtl);
+                stored = redis.execute(script, keys, args);
             } catch (org.springframework.dao.DataAccessException firstFailure) {
-                stored = redis.execute(STORE_QUEUE_MSG, keys, ref, ttl, stateTtl);
+                stored = redis.execute(script, keys, args);
             }
             return Long.valueOf(1L).equals(stored);
         } catch (Exception ex) {

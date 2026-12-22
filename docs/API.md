@@ -10,7 +10,7 @@
 |---|---|---|
 | `file` | file, обязательно | JSON с массивом `messages` |
 | `startDate`, `endDate` | YYYY-MM-DD | Границы дат |
-| `keywords`, `excludeKeywords` | CSV | Фильтры включения и исключения, до 4096 символов каждый |
+| `keywords`, `excludeKeywords` | CSV | Фильтры по видимому тексту без Markdown-разметки и скрытых адресов ссылок; до 4096 символов каждый |
 | `taskId` | string | ID задания для передачи метрики размера |
 | `botUserId` | positive long | Поле совместимости |
 | `chatTitle` | string | Поле совместимости |

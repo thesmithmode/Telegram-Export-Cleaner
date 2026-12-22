@@ -9,6 +9,7 @@ import aiosqlite
 
 from models import ExportedMessage
 from message_cache import MessageCache, _CHAT_META_SIZE_SELECT_SQL
+from text_format import EXPORT_TEXT_FORMAT_VERSION
 
 def _make_msg(msg_id: int, text: str = "", date: str = "2025-01-01T00:00:00") -> ExportedMessage:
     return ExportedMessage(id=msg_id, type="message", date=date, text=text or f"msg_{msg_id}")
@@ -324,6 +325,79 @@ class TestExportLines:
 
         assert lines == ["20260609 Keep line"]
 
+    async def test_concurrent_edit_wins_over_legacy_format_backfill(self, cache):
+        # A read cursor can outlive a second transaction replacing the same row.
+        await cache.store_messages(123, [_make_msg(1, text="First draft")], topic_id=7)
+        await cache._db.execute("UPDATE messages SET format_version=0, formatted_line=NULL, filter_text=NULL")
+        await cache._db.commit()
+        entered, release = asyncio.Event(), asyncio.Event()
+        persist = cache._backfill_export_lines
+
+        async def delayed(updates):
+            entered.set()
+            await release.wait()
+            return await persist(updates)
+
+        async def read(**kwargs):
+            return [line async for line in cache.iter_export_lines(123, 1, 1, topic_id=7, **kwargs)]
+
+        with patch.object(cache, "_backfill_export_lines", side_effect=delayed):
+            first = asyncio.create_task(read())
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                await cache.store_messages(123, [_make_msg(1, text="Final revision")], topic_id=7)
+            finally:
+                release.set()
+                await asyncio.wait_for(first, 5)
+        # The first stream can validly serve its earlier snapshot. Future ones must agree
+        # with the new canonical message, including inclusion and exclusion filters.
+        assert (await cache.get_messages(123, 1, 1, topic_id=7))[0].text == "Final revision"
+        assert await read() == ["20250101 Final revision"]
+        assert await read(include_keywords=["revision"]) == ["20250101 Final revision"]
+        assert await read(include_keywords=["draft"]) == []
+
+    async def test_older_export_lines_are_rebuilt_from_canonical_telegram_entities(self, cache):
+        from models import MessageEntity
+
+        msg = _make_msg(7, text="Code example")
+        msg.text_entities = [MessageEntity(type="bank_card", offset=5, length=7)]
+        await cache.store_messages(123, [msg])
+        await cache._db.execute(
+            "UPDATE messages SET formatted_line=?, filter_text=?, format_version=1",
+            ("20250101 Code example", "code example"),
+        )
+        await cache._db.commit()
+        assert [line async for line in cache.iter_export_lines(123)] == ["20250101 Code [CARD]"]
+        assert [line async for line in cache.iter_export_lines(123, include_keywords=["example"])] == []
+        assert (await cache.get_messages(123, 7, 7))[0].text == "Code example"
+
+    async def test_reopening_keeps_canonical_rows_but_retires_old_format_artifact(self, tmp_path):
+        from pathlib import Path
+
+        opts = dict(db_path=str(tmp_path / "cache.db"), artifact_dir=str(tmp_path / "artifacts"),
+                    artifact_enabled=True, artifact_min_bytes=1)
+        old = MessageCache(**opts)
+        source = tmp_path / "source.txt"
+        source.write_text("legacy-formatted fixture")
+        await old.initialize()
+        try:
+            await old.store_messages(123, [_make_msg(7, text="canonical")])
+            with patch("message_cache.EXPORT_TEXT_FORMAT_VERSION", 1):
+                saved = await old.save_full_export_artifact(123, 0, 7, 1, str(source))
+                assert saved and Path(saved[0]).is_file()
+        finally:
+            await old.close()
+
+        current = MessageCache(**opts)
+        await current.initialize()
+        try:
+            assert await current.get_full_export_artifact(123, 0, 7, 1) is None
+            assert not Path(saved[0]).exists()
+            assert await current._artifact_total_bytes() == 0
+            assert [m.text for m in await current.get_messages(123, 7, 7)] == ["canonical"]
+        finally:
+            await current.close()
+
     async def test_iter_export_lines_backfills_legacy_rows(self, tmp_path):
         db_path = str(tmp_path / "legacy_lines.db")
         c = MessageCache(db_path=db_path)
@@ -344,7 +418,7 @@ class TestExportLines:
                 row = await cur.fetchone()
             assert row[0] == "20250101 Legacy"
             assert row[1] == "legacy"
-            assert row[2] == 1
+            assert row[2] == EXPORT_TEXT_FORMAT_VERSION
         finally:
             await c.close()
 
@@ -712,7 +786,7 @@ class TestExportArtifacts:
         def fail_copy(*args, **kwargs):
             raise RuntimeError("copy failed")
 
-        monkeypatch.setattr("message_cache.shutil.copyfileobj", fail_copy)
+        monkeypatch.setattr("message_cache._copy_artifact_block", fail_copy)
         try:
             with pytest.raises(RuntimeError, match="copy failed"):
                 await c.save_full_export_artifact(1, 0, 1, 1, str(source))
@@ -768,7 +842,7 @@ class TestExportArtifacts:
                 raise FileNotFoundError(path)
             return original_unlink(path)
 
-        monkeypatch.setattr("message_cache.shutil.copyfileobj", fail_copy)
+        monkeypatch.setattr("message_cache._copy_artifact_block", fail_copy)
         monkeypatch.setattr(os, "unlink", missing_tmp)
         try:
             with pytest.raises(RuntimeError, match="copy failed"):
@@ -2989,7 +3063,7 @@ async def test_cancelled_writer_rolls_back_before_next_writer(cache, monkeypatch
     assert await cache.count_messages(2, 0, 10) == 1
 
 @pytest.mark.asyncio
-async def test_cancelled_artifact_save_waiting_for_eviction_removes_new_copy(tmp_path):
+async def test_cancelled_artifact_save_waiting_for_eviction_removes_new_copy(tmp_path, monkeypatch):
     c = MessageCache(db_path=str(tmp_path / "cache.db"), artifact_enabled=True,
                      artifact_dir=str(tmp_path / "artifacts"), artifact_min_bytes=1,
                      artifact_max_bytes=1024 * 1024)
@@ -2999,9 +3073,15 @@ async def test_cancelled_artifact_save_waiting_for_eviction_removes_new_copy(tmp
     try:
         initial = await c.save_full_export_artifact(1, 0, 1, 1, str(source))
         async with c._eviction_lock:
+            waiting, original_acquire = asyncio.Event(), c._eviction_lock.acquire
+
+            async def observe_wait():
+                waiting.set()
+                return await original_acquire()
+
+            monkeypatch.setattr(c._eviction_lock, "acquire", observe_wait)
             task = asyncio.create_task(c.save_full_export_artifact(1, 0, 2, 2, str(source)))
-            # The copy is synchronous and the task then waits for the lock.
-            await asyncio.sleep(0)
+            await asyncio.wait_for(waiting.wait(), 3)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
@@ -3092,18 +3172,79 @@ async def test_artifact_filename_collision_preserves_existing_file(tmp_path, mon
     try:
         initial = await c.save_full_export_artifact(1, 0, 1, 1, str(source))
         timestamp = os.stat(initial[0]).st_mtime_ns
-        import shutil
-        copyfileobj = shutil.copyfileobj
+        from message_cache import _copy_artifact_block
 
-        def copy_with_same_timestamp(src, dst, **kwargs):
-            copyfileobj(src, dst, **kwargs)
+        def copy_with_same_timestamp(src, dst):
+            more = _copy_artifact_block(src, dst)
             dst.flush()
             os.utime(dst.fileno(), ns=(timestamp, timestamp))
+            return more
 
-        monkeypatch.setattr(shutil, "copyfileobj", copy_with_same_timestamp)
+        monkeypatch.setattr("message_cache._copy_artifact_block", copy_with_same_timestamp)
         assert await c.save_full_export_artifact(1, 0, 1, 1, str(source)) is None
         assert await c.get_full_export_artifact(1, 0, 1, 1) == initial
         assert len(list(c._artifact_root().glob("*.txt"))) == 1
         assert not list(c._artifact_root().glob("*.tmp"))
     finally:
         await c.close()
+
+
+@pytest.mark.parametrize("phase", ["copy", "file", "directory"])
+async def test_cancelling_slow_artifact_sync_keeps_other_jobs_running_and_old_copy(tmp_path, monkeypatch, phase):
+    import stat
+    import threading
+
+    cache = MessageCache(db_path=str(tmp_path / "cache.db"), artifact_enabled=True,
+                         artifact_dir=str(tmp_path / "files"), artifact_min_bytes=1, artifact_max_bytes=2**23)
+    await cache.initialize()
+    src = tmp_path / "export.txt"
+    src.write_bytes(b"a" * (1024 * 1024 + 1))
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    entered, release = asyncio.Event(), threading.Event()
+    seen = []
+    task = None
+    try:
+        initial = await cache.save_full_export_artifact(1, 0, 1, 1, str(src))
+        assert initial
+
+        def stall(kind):
+            if kind == phase:
+                same_thread = threading.get_ident() == loop_thread
+                seen.append(same_thread)
+                loop.call_soon_threadsafe(entered.set)
+                # Never block the runner on a faulty synchronous implementation.
+                if not same_thread:
+                    assert release.wait(5)
+
+        def slow_sync(fd):
+            stall("directory" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file")
+
+        from message_cache import _copy_artifact_block
+
+        def slow_copy(source, dest):
+            stall("copy")
+            return _copy_artifact_block(source, dest)
+
+        monkeypatch.setattr("message_cache._copy_artifact_block", slow_copy)
+        monkeypatch.setattr(os, "fsync", slow_sync)
+        task = asyncio.create_task(cache.save_full_export_artifact(1, 0, 2, 2, str(src)))
+        await asyncio.wait_for(entered.wait(), 3)
+        assert seen == [False], "cache I/O blocked every export, heartbeat and cancellation handler"
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done(), "a filesystem operation must not outlive cleanup of its files"
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert seen == [False], "cancellation continued copying later blocks"
+        assert {str(p) for p in cache._artifact_root().iterdir()} == {initial[0]}
+        assert await cache.get_full_export_artifact(1, 0, 1, 1) == initial
+        assert await cache.get_full_export_artifact(1, 0, 2, 2) is None
+    finally:
+        release.set()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+        await cache.close()

@@ -13,7 +13,7 @@
     <h3 class="chart-block__title" th:text="${title}">Chart</h3>
     <div class="chart-block__canvas-wrap">
         <canvas th:id="${id}"
-                th:attr="data-height=${height ?: 300}"
+                role="img" th:attr="data-height=${height ?: 300},aria-label=${title}"
                 class="chart-block__canvas"></canvas>
     </div>
     <div class="chart-stats" th:id="'stats-' + ${id}"></div>

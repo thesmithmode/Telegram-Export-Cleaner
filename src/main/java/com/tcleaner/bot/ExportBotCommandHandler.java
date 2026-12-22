@@ -434,19 +434,20 @@ public class ExportBotCommandHandler {
                 return;
             }
             var message = jobProducer.getQueueMessageRef(taskId);
-            if (message != null) {
-                messenger.editMessageWithoutKeyboard(message.chatId(), message.messageId(), text);
-            } else {
-                int fallback = messenger.sendGetId(owner, text);
-                if (fallback > 0) {
-                    // The initial send owns a pending reference, even if it finishes after cancellation.
-                    if (jobProducer.isQueueMessageRefFinal(taskId) && jobProducer.getQueueMessageRef(taskId) == null) {
-                        jobProducer.storeQueueMsgId(taskId, owner, fallback);
-                    }
-                    if (!cancelled && jobProducer.isJobCancelled(taskId)) {
-                        messenger.editMessageWithoutKeyboard(owner, fallback, i18n.msg(lang, "bot.cancel.ok", taskId));
-                    }
-                }
+            if (message != null && messenger.tryEditMessageWithoutKeyboardWithOutcome(message.chatId(),
+                    message.messageId(), text) != BotMessenger.EditOutcome.PERMANENT_FAILURE) return;
+            int fallback = messenger.sendGetId(owner, text);
+            if (fallback <= 0) return;
+            if (message != null && message.chatId() == owner) {
+                // Only replace the card Telegram rejected, never a newer card or another chat.
+                jobProducer.replaceRejectedQueueMessage(taskId, message, fallback);
+            } else if (message == null && jobProducer.isQueueMessageRefFinal(taskId)
+                    && jobProducer.getQueueMessageRef(taskId) == null) {
+                // An initial send can publish its reference while the fallback is in flight.
+                jobProducer.storeQueueMsgId(taskId, owner, fallback);
+            }
+            if (!cancelled && jobProducer.isJobCancelled(taskId)) {
+                messenger.editMessageWithoutKeyboard(owner, fallback, i18n.msg(lang, "bot.cancel.ok", taskId));
             }
         });
     }

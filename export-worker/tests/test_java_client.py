@@ -812,6 +812,90 @@ class TestSendResponse:
 
 class TestDirectCachedResponse:
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("kind", ["bank_card", "bank_card_number"])
+    async def test_marked_entity_has_the_same_public_representation_on_every_export_route(self, kind):
+        from pathlib import Path
+        from models import MessageEntity
+        from text_format import for_export, format_linked_message_line
+
+        msg = ExportedMessage(id=1, type="message", date="2026-06-09T12:00:00",
+            text="⭐😀 demo → link", text_entities=[
+                MessageEntity(type=kind, offset=4, length=4),
+                MessageEntity(type="text_link", offset=11, length=4, url="https://example.org")])
+        assert JavaBotClient._format_cached_message_line(msg) == "20260609 ⭐😀 [CARD] → link"
+        assert format_linked_message_line(msg) == "20260609 ⭐😀 [CARD] → [link](https://example.org)"
+        assert format_linked_message_line(msg, include_keywords=["demo"]) is None
+        assert for_export(msg).text_entities[0].offset == 13
+        client = JavaBotClient()
+        for links in (False, True):
+            path = Path(await client._stream_to_temp_json([msg], 1, preserve_links=links))
+            try:
+                staged = json.loads(path.read_bytes())["messages"][0]
+                assert staged["text"] == "⭐😀 [CARD] → link"
+                assert staged["text_entities"] == [{"type":"text_link","text":"link","href":"https://example.org"}]
+                if links:
+                    assert staged["rendered_text"] == "⭐😀 [CARD] → [link](https://example.org)"
+            finally:
+                path.unlink()
+        assert msg.text == "⭐😀 demo → link"
+
+    def test_colliding_or_invalid_marked_spans_cannot_disclose_annotation_or_its_target(self):
+        from models import MessageEntity
+        from text_format import for_export, format_linked_message_line
+
+        msg = ExportedMessage(id=1, date="2026-06-09T12:00:00", text="A sample B", text_entities=[
+            MessageEntity(type="bank_card",offset=2,length=4), MessageEntity(type="bank_card",offset=4,length=4),
+            MessageEntity(type="text_link",offset=2,length=6,url="https://example.org")])
+        assert format_linked_message_line(msg) == "20260609 A [CARD] B"
+        msg.text_entities = [MessageEntity(type="bank_card",offset=2,length=40)]
+        assert for_export(msg).text == "[CARD]"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("route", ["java-staging", "direct", "direct-filtered-empty"])
+    async def test_ready_input_does_not_starve_cancellation_and_other_jobs(self, tmp_path, route):
+        import asyncio
+        from pathlib import Path
+
+        client, settings_patch = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
+        msg = ExportedMessage(id=1, date="2026-12-22T12:00:00", text="fixture")
+        consumed = 0
+        total = 4096
+
+        # Like a local JSONL spool, this valid async iterator has no implicit scheduling point.
+        async def source():
+            nonlocal consumed
+            for idx in range(total):
+                consumed += 1
+                if idx == 0:
+                    asyncio.get_running_loop().call_soon(asyncio.current_task().cancel)
+                yield msg
+
+        stream = source()
+        async def stage():
+            if route == "java-staging":
+                return await client._stream_to_temp_json(stream, total)
+            payload = SendResponsePayload(task_id="fixture", status="completed", messages=stream,
+                                           keywords="not-present" if route.endswith("empty") else None)
+            return await client._stream_messages_to_cleaned_text(payload)
+
+        try:
+            result = None
+            try:
+                result = await asyncio.create_task(stage())
+            except asyncio.CancelledError:
+                pass
+            else:
+                pytest.fail("cancellation was starved until the entire export was consumed")
+            finally:
+                if result:
+                    Path(result).unlink(missing_ok=True)
+            assert 0 < consumed < total
+            assert not list(tmp_path.iterdir())
+        finally:
+            await stream.aclose()
+            settings_patch.stop()
+
     def test_format_cached_message_line_matches_java_shape(self):
         msg = ExportedMessage(
             id=1,
@@ -1567,114 +1651,59 @@ class TestEntityTransformation:
 class TestBuildFilename:
 
     def test_full_export_with_title(self):
-        _, p = _patch_settings()
-        try:
-            client = JavaBotClient()
-            assert client._build_filename("Pavel Durov", None, None) == "Pavel_Durov_all.txt"
-        finally:
-            p.stop()
+        assert JavaBotClient._build_filename("Pavel Durov", None, None) == "Pavel_Durov_all.txt"
 
     def test_date_range_export(self):
-        _, p = _patch_settings()
-        try:
-            client = JavaBotClient()
-            result = client._build_filename(
-                "Pavel Durov", "2025-01-01T00:00:00", "2025-12-31T23:59:59"
-            )
-            assert result == "Pavel_Durov_2025-01-01_2025-12-31.txt"
-        finally:
-            p.stop()
+        result = JavaBotClient._build_filename(
+            "Pavel Durov", "2025-01-01T00:00:00", "2025-12-31T23:59:59"
+        )
+        assert result == "Pavel_Durov_2025-01-01_2025-12-31.txt"
 
     def test_no_title_fallback(self):
-        _, p = _patch_settings()
-        try:
-            client = JavaBotClient()
-            assert client._build_filename(None, None, None) == "export_all.txt"
-        finally:
-            p.stop()
+        assert JavaBotClient._build_filename(None, None, None) == "export_all.txt"
 
     def test_username_has_priority_over_mixed_unicode_title(self):
-        _, p = _patch_settings()
-        try:
-            client = JavaBotClient()
-            assert (
-                client._build_filename("MIX КИБЕРПОРТАЛ", None, None, "strbypass")
-                == "strbypass_all.txt"
-            )
-        finally:
-            p.stop()
+        assert (
+            JavaBotClient._build_filename("MIX КИБЕРПОРТАЛ", None, None, "strbypass")
+            == "strbypass_all.txt"
+        )
 
     def test_unicode_title_without_username_is_preserved(self):
-        _, p = _patch_settings()
-        try:
-            client = JavaBotClient()
-            assert (
-                client._build_filename("Александр Гурулев", None, None)
-                == "Александр_Гурулев_all.txt"
-            )
-        finally:
-            p.stop()
+        assert (
+            JavaBotClient._build_filename("Александр Гурулев", None, None)
+            == "Александр_Гурулев_all.txt"
+        )
 
     def test_username_priority_strips_at_prefix(self):
-        _, p = _patch_settings()
-        try:
-            client = JavaBotClient()
-            assert (
-                client._build_filename("MIX КИБЕРПОРТАЛ", None, None, "@strbypass")
-                == "strbypass_all.txt"
-            )
-        finally:
-            p.stop()
+        assert (
+            JavaBotClient._build_filename("MIX КИБЕРПОРТАЛ", None, None, "@strbypass")
+            == "strbypass_all.txt"
+        )
 
     def test_non_ascii_title_sanitizes_username_fallback(self):
-        _, p = _patch_settings()
-        try:
-            client = JavaBotClient()
-            assert (
-                client._build_filename("Александр Гурулев", None, None, "@agurulev")
-                == "agurulev_all.txt"
-            )
-        finally:
-            p.stop()
+        assert (
+            JavaBotClient._build_filename("Александр Гурулев", None, None, "@agurulev")
+            == "agurulev_all.txt"
+        )
 
     def test_only_from_date_uses_boundary(self):
-        _, p = _patch_settings()
-        try:
-            client = JavaBotClient()
-            result = client._build_filename("Chat", "2025-06-01T00:00:00", None)
-            assert result == "Chat_from_2025-06-01.txt"
-        finally:
-            p.stop()
+        result = JavaBotClient._build_filename("Chat", "2025-06-01T00:00:00", None)
+        assert result == "Chat_from_2025-06-01.txt"
 
     def test_only_to_date_uses_boundary(self):
-        _, p = _patch_settings()
-        try:
-            client = JavaBotClient()
-            result = client._build_filename("Chat", None, "2025-06-01T00:00:00")
-            assert result == "Chat_to_2025-06-01.txt"
-        finally:
-            p.stop()
+        result = JavaBotClient._build_filename("Chat", None, "2025-06-01T00:00:00")
+        assert result == "Chat_to_2025-06-01.txt"
 
     def test_sanitize_special_chars(self):
-        _, p = _patch_settings()
-        try:
-            client = JavaBotClient()
-            result = client._build_filename("Chat/Name: (test)", None, None)
-            assert "/" not in result
-            assert ":" not in result
-            assert result == "ChatName_test_all.txt"
-        finally:
-            p.stop()
+        result = JavaBotClient._build_filename("Chat/Name: (test)", None, None)
+        assert "/" not in result
+        assert ":" not in result
+        assert result == "ChatName_test_all.txt"
 
     def test_sanitize_long_title(self):
-        _, p = _patch_settings()
-        try:
-            client = JavaBotClient()
-            result = client._build_filename("A" * 200, None, None)
-            # base capped at 80 chars + "_all.txt"
-            assert len(result) <= 90
-        finally:
-            p.stop()
+        result = JavaBotClient._build_filename("A" * 200, None, None)
+        # base capped at 80 chars + "_all.txt"
+        assert len(result) <= 90
 
 # ---------- file-path delivery ------------------------------------------
 
@@ -1969,6 +1998,27 @@ class TestNotifyUserFailure:
 
 @pytest.mark.asyncio
 class TestNotifyEmptyExport:
+
+    @pytest.mark.parametrize("task,expected_button", [
+        ("export_0123456789abcdef", True), ("sub_0123456789abcdef", False), ("api_job", False),
+    ])
+    async def test_empty_result_offers_date_selection_only_for_interactive_exports(self, task, expected_button):
+        import json
+
+        client, patcher = _make_client()
+        try:
+            client._post = AsyncMock(return_value=MagicMock(
+                status_code=200, json=lambda: {"ok": True, "result": {"message_id": 7}}))
+            assert await client.notify_empty_export(123, task, "2026-01-02", "2026-01-03", language="en")
+            data = client._post.call_args.kwargs["data"]
+            if expected_button:
+                assert json.loads(data["reply_markup"]) == {"inline_keyboard": [[{
+                    "text": "Choose period", "callback_data": "range_again:" + task,
+                }]]}
+            else:
+                assert "reply_markup" not in data
+        finally:
+            patcher.stop()
 
     async def test_sends_friendly_sendmessage_with_period(self):
         client, p = _make_client()
@@ -3407,5 +3457,42 @@ async def test_only_the_last_confirmed_part_commits_the_entire_document(tmp_path
         assert confirmations == [(4 * parts, parts)]
         assert client._post.await_count == (0 if cached else parts)
         assert not list(tmp_path.glob("tg_part_*"))
+    finally:
+        patcher.stop()
+
+
+@pytest.mark.parametrize("stage", ["copy_prefix", "append_rows", "split", "scan_blank"])
+async def test_local_file_scans_observe_queued_stop_and_discard_partial_output(tmp_path, stage):
+    import asyncio
+    from types import SimpleNamespace
+
+    client, patcher = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
+    src = tmp_path / "original.txt"
+    data = {"copy_prefix": b"x" * (2 * 1024 * 1024), "append_rows": b"prefix\n",
+            "split": b"m\n" * 4096, "scan_blank": b" " * (2 * 1024 * 1024)}[stage]
+    src.write_bytes(data)
+    published_parts = []
+
+    async def work():
+        if stage in ("copy_prefix", "append_rows"):
+            cache = _LineCache(lines=[None] * 4096 if stage == "append_rows" else [],
+                               latest_artifact=(str(src), len(data), 10, 1))
+            context = dict(chat_id=100, topic_id=0, coverage_max_id=11, message_count=2)
+            return await client._try_extend_full_export_artifact(SimpleNamespace(task_id="resume"), cache, context)
+        if stage == "scan_blank":
+            return await client._file_is_effectively_empty(str(src))
+        async for part in client._split_file_by_size(str(src), len(data) + 1):
+            published_parts.append(part)
+            os.unlink(part)
+
+    try:
+        task = asyncio.create_task(work())
+        # The scan begins first; stopping it must NOT require finishing the entire file.
+        asyncio.get_running_loop().call_soon(task.cancel)
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert published_parts == []
+        assert list(tmp_path.iterdir()) == [src]
+        assert src.read_bytes() == data
     finally:
         patcher.stop()

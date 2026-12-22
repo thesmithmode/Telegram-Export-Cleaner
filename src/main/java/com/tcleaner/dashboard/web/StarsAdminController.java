@@ -17,12 +17,14 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseBody;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -580,7 +582,8 @@ public class StarsAdminController {
     @ResponseBody
     @Transactional
     public ResponseEntity<Void> gift(@AuthenticationPrincipal DashboardUserDetails principal,
-                                     @RequestBody Gift request) {
+                                     @RequestBody Gift request,
+                                     @RequestHeader(name = "Idempotency-Key", required = false) String requestId) {
         requireOwner(principal);
         long user = owner(request.owner());
         String planId = validPlan(request.planId());
@@ -588,10 +591,13 @@ public class StarsAdminController {
             throw new IllegalArgumentException("Invalid gift quota or duration");
         }
         String why = reason(request.reason());
-        String id = UUID.randomUUID().toString();
+        // The general Redis reservation is temporary and may fail open. Persist
+        // the same intent as the grant's existing primary key, in the audit transaction.
+        String id = requestId == null || requestId.isBlank() ? UUID.randomUUID().toString()
+                : UUID.nameUUIDFromBytes(("dashboard-gift:" + requestId).getBytes(StandardCharsets.UTF_8)).toString();
         int changed = db.update("""
                 INSERT INTO recap_grants(id,owner,expires,quota,remaining,plan_id,revoked,full_history)
-                VALUES(?,?,unixepoch()+?*86400,?,?,?,0,?)
+                VALUES(?,?,unixepoch()+?*86400,?,?,?,0,?) ON CONFLICT(id) DO NOTHING
                 """, id, user, request.days(), request.quota(), request.quota(), planId,
                 !Boolean.FALSE.equals(request.fullHistory()));
         if (changed != 1) return ResponseEntity.status(HttpStatus.CONFLICT).build();

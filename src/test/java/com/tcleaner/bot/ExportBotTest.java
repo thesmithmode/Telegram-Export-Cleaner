@@ -578,7 +578,7 @@ class ExportBotTest {
             assertThat(reference.get()).isNull();
             release.countDown();
 
-            verify(messengerMock, timeout(3000)).editMessageWithoutKeyboard(123L, 777, "✅ Экспорт export_test_id отменён.");
+            verify(messengerMock, timeout(3000)).tryEditMessageWithoutKeyboardWithOutcome(123L, 777, "✅ Экспорт export_test_id отменён.");
             verify(messengerMock, never()).sendGetId(eq(123L), contains("export_test_id"));
             verify(jobProducerMock, never()).markQueueMessageRefFinal("export_test_id", true);
         } finally {
@@ -1427,12 +1427,12 @@ class ExportBotTest {
 
             bot.consume(createTextMessageUpdate(123L, "/cancel"));
 
-            verify(messengerMock, timeout(2000)).editMessageWithoutKeyboard(123L, 77, "✅ Экспорт export_queued отменён.");
+            verify(messengerMock, timeout(2000)).tryEditMessageWithoutKeyboardWithOutcome(123L, 77, "✅ Экспорт export_queued отменён.");
             InOrder order = inOrder(jobProducerMock, messengerMock);
             order.verify(jobProducerMock).requestCancelIfCurrent(123L, "export_queued");
             order.verify(jobProducerMock).completeCancelRequest(eq(123L), eq("export_queued"), any(), eq(false));
             order.verify(jobProducerMock).isJobCancelled("export_queued");
-            order.verify(messengerMock).editMessageWithoutKeyboard(123L, 77, "✅ Экспорт export_queued отменён.");
+            order.verify(messengerMock).tryEditMessageWithoutKeyboardWithOutcome(123L, 77, "✅ Экспорт export_queued отменён.");
         }
 
         @Test

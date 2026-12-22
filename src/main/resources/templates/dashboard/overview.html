@@ -15,6 +15,12 @@
     </div>
     <p class="tec-caption" th:text="#{stats.processed}"></p>
 
+    <div id="overview-errors" hidden
+         th:attr="data-overview=#{overview.heading},data-exports=#{overview.kpi.exports},data-messages=#{overview.kpi.messages},data-bytes=#{overview.kpi.bytes},data-users=#{overview.kpi.users}">
+        <span role="status"><span th:text="#{stars.error}">Could not load data.</span> <strong data-failed-sections></strong></span>
+        <button type="button" class="btn" th:text="#{stars.refresh}">Refresh</button>
+    </div>
+
     <div class="kpi-grid">
         <div class="kpi" id="kpi-exports">
             <div class="kpi__label" th:text="#{overview.kpi.exports}">Экспортов</div>
@@ -98,10 +104,10 @@
             <div th:replace="~{dashboard/fragments/chart-block :: chart(
                     id='chart-cache-heatmap', title='LRU-температура', height=220)}"></div>
             <div th:replace="~{dashboard/fragments/chart-block :: chart(
-                    id='chart-cache-types', title='Сегментация по типу чата', height=220)}"></div>
+                    id='chart-cache-types', title=#{overview.cache.topTypes}, height=220)}"></div>
         </div>
         <div class="cache-panel__table">
-            <h3>Топ чатов по размеру</h3>
+            <h3 th:text="#{overview.cache.topRows}">Largest cached chats and topics</h3>
             <table class="table" id="table-cache-top" data-cache-top>
                 <thead>
                     <tr>

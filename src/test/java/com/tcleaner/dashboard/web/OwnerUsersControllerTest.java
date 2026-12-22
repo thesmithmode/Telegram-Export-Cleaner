@@ -156,6 +156,27 @@ class OwnerUsersControllerTest {
     }
 
     @Test
+    void ownerReportUsesUnambiguousInstantsForLifetimeAndFilteredActivity() throws Exception {
+        db.update("""
+                INSERT INTO bot_users(bot_user_id, first_seen, last_seen)
+                VALUES (9112, '2026-04-14', '2026-04-14 23:45:01.123')
+                """);
+        db.update("INSERT INTO chats(id,canonical_chat_id,chat_id_raw,first_seen,last_seen)"
+                + " VALUES(9112,'sample','sample','2026-04-14','2026-04-14')");
+        db.update("INSERT INTO export_events(task_id,bot_user_id,chat_ref_id,started_at,status)"
+                + " VALUES('example-event',9112,9112,'2026-04-14 19:30:05.001','COMPLETED')");
+        var owner = user(DashboardTestUsers.admin());
+        mvc.perform(get("/dashboard/api/stars/users/9112").with(owner)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.user.lastSeen").value("2026-04-14T23:45:01.123Z"));
+        mvc.perform(get("/dashboard/api/stars/users").param("period", "custom")
+                .param("from", "2026-04-14").param("to", "2026-04-14").with(owner)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.content[0].lastSeen").value("2026-04-14T19:30:05.001Z"));
+        mvc.perform(get("/dashboard/api/stars/users").param("period", "custom")
+                .param("from", "2026-04-13").param("to", "2026-04-13").with(owner)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.content[0].lastSeen").isEmpty());
+    }
+
+    @Test
     void allSortOptionsUseFilteredExportStatsWithoutLosingSubscriptionStatus() throws Exception {
         db.update("""
                 INSERT INTO bot_users(bot_user_id,username,first_seen,last_seen,total_exports)

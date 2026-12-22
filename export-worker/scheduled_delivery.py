@@ -6,6 +6,7 @@ or 'unknown'. An interrupted attempt must subsequently return 'unknown'.
 Only one sender may own a run. Keys must identify the run version and part.
 """
 
+import asyncio
 import json
 from contextlib import ExitStack
 
@@ -43,6 +44,20 @@ def chunks(text, limit=4096):
     """Split plain text into Unicode characters without losing content."""
     for start in range(0, len(text), limit):
         yield text[start:start + limit]
+
+
+def short_retry_after(response, *, require_rejection=False):
+    if getattr(response, 'status_code', None) != 429:
+        return None
+    try:
+        body = response.json()
+        if require_rejection and (not isinstance(body, dict) or body.get('ok') is not False
+                or type(body.get('error_code')) is not int or body['error_code'] != 429 or 'result' in body):
+            return None
+        seconds = body['parameters']['retry_after']
+    except (ValueError, KeyError, TypeError):
+        return None
+    return seconds if type(seconds) is int and 1 <= seconds <= 60 else None
 
 
 def confirmed_ids(response, count):
@@ -83,13 +98,30 @@ async def deliver(client, journal, run_key, chat_id, files, text=None, check_cur
             {'text': another_label, 'callback_data': another_data}
         ]]}, ensure_ascii=False)
     batches = [1] if len(files) == 1 else list(groups(len(files)))
+    began_delivery = False
+
+    async def submit_part(request):
+        nonlocal state
+        for attempt in range(3):
+            response = await request()
+            delay = short_retry_after(response, require_rejection=True)
+            if not delay or state != 'new':
+                return response
+            # The Bot API explicitly refused this part; it did not reach the chat.
+            # No other owner can acquire the claim until this atomic release.
+            await journal.release_unsent(key)
+            state = None
+            if attempt == 2:
+                raise DeliveryCheckUnavailable("Scheduled part repeatedly rejected by rate limit")
+            await asyncio.sleep(delay)
+
     offset = 0
     for index, size in enumerate(batches):
         key = f'{run_key}:files:{index}'
         state = None
 
         async def before_upload():
-            nonlocal state
+            nonlocal state, began_delivery
             current = False
             try:
                 current = await check_current_run(check_current)
@@ -97,17 +129,18 @@ async def deliver(client, journal, run_key, chat_id, files, text=None, check_cur
                 # Only a second preflight after a concurrent 429 can own a
                 # fresh claim here. No HTTP request has left this batch yet.
                 if state == 'new' and not current:
-                    await journal.discard_unsubmitted(key)
+                    await journal.release_unsent(key)
             if not current:
                 state = 'cancelled'
                 return False
             if state is None:
-                if index == 0 and before_send is not None:
+                if index == 0 and not began_delivery and before_send is not None:
                     await before_send()
+                    began_delivery = True
                 state = await journal.claim(key)
             return state == 'new'
 
-        try:
+        async def post_files():
             with ExitStack() as stack:
                 selected = files[offset:offset + size]
                 uploads = [(name, stack.enter_context(open(path, 'rb'))) for path, name in selected]
@@ -116,7 +149,7 @@ async def deliver(client, journal, run_key, chat_id, files, text=None, check_cur
                     if index == 0 and caption:
                         data['caption'] = caption
                         data.update(markup if failed else another_markup)
-                    response = await client._post(
+                    return await client._post(
                         f'https://api.telegram.org/bot{client.bot_token}/sendDocument',
                         data=data, files={'document': (uploads[0][0], uploads[0][1], 'text/plain')},
                         timeout=client._tg_timeout, _before_upload=before_upload)
@@ -124,11 +157,13 @@ async def deliver(client, journal, run_key, chat_id, files, text=None, check_cur
                     media = [{'type': 'document', 'media': f'attach://file{i}'} for i in range(size)]
                     if index == 0 and caption:
                         media[0]['caption'] = caption
-                    response = await client._post(
+                    return await client._post(
                         f'https://api.telegram.org/bot{client.bot_token}/sendMediaGroup',
                         data={'chat_id': chat_id, 'media': json.dumps(media, ensure_ascii=False)},
                         files={f'file{i}': (name, stream, 'text/plain') for i, (name, stream) in enumerate(uploads)},
                         timeout=client._tg_timeout, _before_upload=before_upload)
+        try:
+            response = await submit_part(post_files)
         except (ScheduleCancelled, DeliveryCheckUnavailable):
             raise
         except Exception as exc:
@@ -150,20 +185,36 @@ async def deliver(client, journal, run_key, chat_id, files, text=None, check_cur
     if text and caption is None:
         text_parts = list(chunks(text))
         for index, part in enumerate(text_parts):
-            if not await check_current_run(check_current):
-                return 'cancelled'
             key = f'{run_key}:text:{index}'
-            state = await journal.claim(key)
-            if state == 'unknown':
+            state = None
+
+            async def skip_text():
+                # A rate-limit slot can arrive after the owner has stopped the
+                # schedule. Do not claim an unsent chunk while waiting for it.
+                nonlocal state
+                if not await check_current_run(check_current):
+                    state = 'cancelled'
+                else:
+                    state = await journal.claim(key)
+                return state != 'new'
+
+            try:
+                response = await submit_part(lambda: client._post(
+                    f'https://api.telegram.org/bot{client.bot_token}/sendMessage',
+                    data={'chat_id': chat_id, 'text': part, **(markup if failed and index == 0 else another_markup if not failed and index == len(text_parts) - 1 else {})},
+                    timeout=client._tg_timeout, _abort_if=skip_text))
+            except (ScheduleCancelled, DeliveryCheckUnavailable):
+                raise
+            except Exception as exc:
+                if state is None:
+                    if isinstance(exc, httpx.PoolTimeout):
+                        raise DeliveryCheckUnavailable("Text admission timed out") from exc
+                    raise
                 return 'unknown'
+            if state in ('cancelled', 'unknown'):
+                return state
             if state == 'new':
-                try:
-                    response = await client._post(
-                        f'https://api.telegram.org/bot{client.bot_token}/sendMessage',
-                        data={'chat_id': chat_id, 'text': part, **(markup if failed and index == 0 else another_markup if not failed and index == len(text_parts) - 1 else {})}, timeout=client._tg_timeout)
-                    ids = confirmed_ids(response, 1)
-                except Exception:
-                    return 'unknown'
+                ids = confirmed_ids(response, 1)
                 if ids is None:
                     return 'unknown'
                 await journal.confirm(key, ids)

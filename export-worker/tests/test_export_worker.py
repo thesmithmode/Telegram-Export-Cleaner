@@ -99,7 +99,7 @@ async def test_delivery_recovery_evidence_expires_without_extending_staging_meta
     worker._claim_result_send = AsyncMock(return_value=True)
     worker._covers_history = AsyncMock(return_value=True)
     worker.heartbeat = AsyncMock()
-    worker._remember_confirmed_delivery = MagicMock(return_value=object())
+    worker._remember_confirmed_delivery = AsyncMock(return_value=object())
     worker._commit_confirmed_delivery = AsyncMock(return_value=True)
     marker = f"job:delivery-started:{job.task_id}"
     metadata = f"staging:meta:{job.task_id}"
@@ -646,6 +646,19 @@ def test_cgroup_memory_reader_uses_container_usage_and_limit(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_uncertain_scheduled_failure_never_falls_back_to_an_unguarded_message():
+    worker = ExportWorker()
+    worker.java_client = AsyncMock()
+    worker.java_client.send_response.side_effect = RuntimeError("fixture: response lost")
+    job = ExportRequest(task_id="sub_lost_notice", user_id=42, user_chat_id=42, chat_id=100,
+                        source="subscription", subscription_id=7)
+    await worker._send_unexpected_failure(job, TimeoutError(), "Export timed out")
+    payload = worker.java_client.send_response.await_args.args[0]
+    assert (payload.source, payload.subscription_id, payload.user_id) == ("subscription", 7, 42)
+    worker.java_client.notify_user_failure.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_recovery_review_notifies_exhausted_safe_job_only():
     worker = ExportWorker()
     job = ExportRequest(
@@ -913,7 +926,7 @@ async def test_commit_and_journal_failure_paths_are_best_effort():
     job = ExportRequest(task_id="commit-fail", user_id=1, chat_id=2)
     worker._delivery_journal = MagicMock()
     worker._delivery_journal.store.side_effect = OSError("disk full")
-    receipt = worker._remember_confirmed_delivery(job, 4, 99)
+    receipt = await worker._remember_confirmed_delivery(job, 4, 99)
     assert receipt["messages_count"] == 4
     assert job.task_id in worker._pending_deliveries
 
@@ -3612,7 +3625,7 @@ async def test_watchdog_after_completed_commit_does_not_replace_success_with_tim
         await asyncio.Event().wait()
 
     async def confirmed(_job):
-        receipt = worker._remember_confirmed_delivery(_job, 3, 80)
+        receipt = await worker._remember_confirmed_delivery(_job, 3, 80)
         await worker._commit_confirmed_delivery(_job, receipt)
 
     async def watchdog(state):
@@ -3944,3 +3957,150 @@ async def test_slow_failure_notice_keeps_its_guard_until_telegram_returns():
         await asyncio.wait_for(renewed.wait(), timeout=1)
         redis.delete.assert_not_awaited()
     redis.delete.assert_awaited_once_with(pending)
+
+
+def test_next_ordinary_export_reclaims_crashed_spool_and_output(tmp_path):
+    """A killed worker must not retain Telegram text in the host-mounted temp volume."""
+    import os
+    import subprocess
+    import sys
+    import textwrap
+    from pathlib import Path
+
+    script = textwrap.dedent("""
+        import asyncio, os, sys
+        from pathlib import Path
+        from unittest.mock import AsyncMock, MagicMock
+        from config import settings
+        from java_client import JavaBotClient
+        from main import ExportWorker
+        from models import ExportedMessage, ExportRequest
+
+        async def run():
+            root, mode = Path(sys.argv[1]), sys.argv[2]
+            settings.EXPORT_TEMP_DIR = str(root)
+            settings.EXPORT_MIN_FREE_DISK_MB = 0
+            worker = ExportWorker()
+            job = ExportRequest(task_id='export_' + '1' * 16, user_id=1, chat_id=2, limit=1)
+            worker._setup_processing = AsyncMock(return_value=False)
+            worker._verify_and_normalize_chat = AsyncMock(return_value=(True, job, {}, None))
+            worker.is_cancelled = AsyncMock(return_value=False)
+            worker._create_tracker = AsyncMock(return_value=None)
+            worker._await_count_with_cancellation = AsyncMock(return_value=1)
+            worker._bail_if_cancelled_after_counting = AsyncMock(return_value=False)
+            worker._handle_unexpected_error = AsyncMock()
+            async def history(**kwargs):
+                yield ExportedMessage(id=1, date='2025-01-01', text='fixture message')
+            worker.telegram_client = MagicMock()
+            worker.telegram_client.get_chat_history = history
+            async def deliver(job, count, stream, chat_info):
+                assert count == 1 and 'fixture message' in stream.path.read_text()
+                fd, output = JavaBotClient._mkstemp(None, '.txt', 'tg_cleaned_')
+                with os.fdopen(fd, 'w') as fp:
+                    fp.write('fixture output')
+                if mode == 'crash':
+                    print(stream.path, output, sep='\\n', flush=True)
+                    os._exit(0)
+                assert [message.text async for message in stream] == ['fixture message']
+                os.unlink(output)
+            worker._send_completed_result = deliver
+            assert await worker.process_job(job)
+            worker._handle_unexpected_error.assert_not_called()
+        asyncio.run(run())
+    """)
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]))
+    def run(mode):
+        return subprocess.run([sys.executable, '-c', script, str(tmp_path), mode],
+                              check=True, text=True, capture_output=True, env=env, timeout=10)
+
+    unrelated = tmp_path / 'untouched.txt'
+    unrelated.write_text('keep')
+    spool, output = (Path(path) for path in run('crash').stdout.splitlines())
+    assert spool.is_file() and output.is_file()
+    run('recover')
+    assert not spool.exists() and not output.exists()
+    assert unrelated.read_text() == 'keep'
+
+
+@pytest.mark.parametrize("stage", ["success", "failure", "retire"])
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_terminal_receipt_contention_does_not_block_other_exports(tmp_path, monkeypatch, stage, cancel):
+    import sqlite3
+    import threading
+    from contextlib import closing
+    from java_client import JavaBotClient
+    import httpx
+
+    worker = ExportWorker()
+    job = ExportRequest(task_id="receipt-contention", user_id=41, user_chat_id=41, chat_id=202)
+    journal = DeliveryJournal(tmp_path / "receipts.db")
+    worker._delivery_journal = journal
+    worker.queue_consumer = AsyncMock()
+    worker._cleanup_job = AsyncMock()
+    worker._covers_history = AsyncMock(return_value=False)
+    path = tmp_path / "data.txt"
+    path.write_text("synthetic export")
+    client = JavaBotClient.__new__(JavaBotClient)
+    client.bot_token = "1:fake"
+    client.delivery_receipt = None
+    client._tg_timeout = 3
+    client._post = AsyncMock(return_value=httpx.Response(200, json={"ok": True, "result": {"message_id": 42}}))
+    worker.java_client = client
+    async def send(payload):
+        return await client._send_file_path_to_user(job.user_id, job.task_id, str(path), path.name)
+    client.send_response = send
+    receipt = {"job": job.model_dump(include={"task_id", "chat_id", "user_id"}),
+               "messages_count": 1, "bytes_count": path.stat().st_size}
+    if stage == "retire":
+        journal.store(job.task_id, receipt)
+        worker._pending_deliveries[job.task_id] = receipt
+
+    loop = asyncio.get_running_loop()
+    locked = asyncio.Event()
+    started, pulse = threading.Event(), threading.Event()
+    def hold_writer():
+        with closing(sqlite3.connect(journal.path)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            loop.call_soon_threadsafe(locked.set)
+            return started.wait(3) and pulse.wait(1.5)
+    write = journal.remove if stage == "retire" else journal.store
+    def heartbeat():
+        if cancel:
+            task.cancel()
+            loop.call_soon(task.cancel)
+        pulse.set()
+    def monitored_write(*args):
+        started.set()
+        loop.call_soon_threadsafe(heartbeat)
+        return write(*args)
+    monkeypatch.setattr(journal, "remove" if stage == "retire" else "store", monitored_write)
+    holder = asyncio.create_task(asyncio.to_thread(hold_writer))
+    try:
+        await asyncio.wait_for(locked.wait(), 3)
+        if stage == "retire":
+            operation = worker._commit_confirmed_delivery(job, receipt)
+        elif stage == "failure":
+            operation = worker._record_delivery_failure(job, "synthetic detail", defer=True)
+        else:
+            worker.queue_consumer.mark_job_completed.return_value = False
+            operation = worker._send_completed_result(job, 1, [], None)
+        task = asyncio.create_task(operation)
+        await asyncio.gather(task, return_exceptions=True)
+        assert await holder, f"{stage}: terminal SQLite write blocked the event loop"
+        if cancel:
+            assert task.cancelled()
+        else:
+            assert task.result() is (stage == "retire")
+        stored = journal.pending()
+        if stage == "success":
+            assert stored[job.task_id]["bytes_count"] == path.stat().st_size
+            assert client._post.await_count == 1
+        elif stage == "failure":
+            assert stored[job.task_id]["failure_code"] == "EXPORT_FAILED"
+            assert "synthetic detail" not in str(stored)
+        else:
+            assert not stored
+            worker.queue_consumer.mark_job_completed.assert_awaited_once()
+    finally:
+        pulse.set()
+        await holder

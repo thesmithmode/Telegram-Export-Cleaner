@@ -11,7 +11,7 @@ import pytest
 from models import ExportedMessage, MessageEntity, SendResponsePayload
 from text_format import render_message_links
 from java_client import JavaBotClient
-from linked_workspace import linked_export_workspace
+from linked_workspace import current_export_workspace, export_workspace_scope, locked_workspace_directory
 from message_cache import MessageCache
 
 
@@ -269,8 +269,8 @@ async def test_link_mode_split_reserve_drop_removes_part_after_first_upload(tmp_
 def test_link_workspace_sweeps_only_crashed_jobs_and_keeps_active_locks(tmp_path):
     root = tmp_path / f".telegram-link-exports-{os.getuid()}"
     script = (
-        "import os,sys,time; from linked_workspace import linked_export_workspace; "
-        "cm=linked_export_workspace(sys.argv[1]); p=cm.__enter__(); "
+        "import os,sys,time; from linked_workspace import locked_workspace_directory; "
+        "cm=locked_workspace_directory(sys.argv[1]); p=cm.__enter__(); "
         "print(p,flush=True); time.sleep(60)"
     )
     child_env = dict(os.environ, PYTHONPATH=os.path.abspath(os.path.dirname(__file__) + "/.."))
@@ -281,7 +281,7 @@ def test_link_workspace_sweeps_only_crashed_jobs_and_keeps_active_locks(tmp_path
     )
     active_dir = child.stdout.readline().strip()
     try:
-        with linked_export_workspace(str(tmp_path)):
+        with locked_workspace_directory(str(tmp_path)):
             assert os.path.isdir(active_dir)
         assert os.path.isdir(active_dir)
     finally:
@@ -290,20 +290,20 @@ def test_link_workspace_sweeps_only_crashed_jobs_and_keeps_active_locks(tmp_path
 
     # A process crash releases flock but bypasses context cleanup, leaving its job directory.
     crash_script = (
-        "import os,sys; from linked_workspace import linked_export_workspace; "
-        "cm=linked_export_workspace(sys.argv[1]); p=cm.__enter__(); "
+        "import os,sys; from linked_workspace import locked_workspace_directory; "
+        "cm=locked_workspace_directory(sys.argv[1]); p=cm.__enter__(); "
         "open(os.path.join(p,'orphan'),'w').close(); os._exit(0)"
     )
     subprocess.run([sys.executable, "-c", crash_script, str(tmp_path)], cwd=os.path.dirname(__file__),
                    env=child_env, check=True)
     assert list(root.glob("job-*"))
-    with linked_export_workspace(str(tmp_path)) as current_dir:
+    with locked_workspace_directory(str(tmp_path)) as current_dir:
         assert list(root.glob("job-*")) == [Path(current_dir)]
     assert not list(root.glob("job-*"))
 
 
 def test_link_workspace_is_private_and_rejects_symlink_root(tmp_path):
-    with linked_export_workspace(str(tmp_path)) as job_dir:
+    with locked_workspace_directory(str(tmp_path)) as job_dir:
         root = Path(job_dir).parent
         assert root.stat().st_mode & 0o777 == 0o700
         assert Path(job_dir).stat().st_mode & 0o777 == 0o700
@@ -316,7 +316,7 @@ def test_link_workspace_is_private_and_rejects_symlink_root(tmp_path):
     external.mkdir()
     root.symlink_to(external, target_is_directory=True)
     with pytest.raises(OSError, match="Unsafe linked-export workspace root"):
-        with linked_export_workspace(str(tmp_path)):
+        with locked_workspace_directory(str(tmp_path)):
             pass
     assert list(external.iterdir()) == []
 
@@ -330,6 +330,27 @@ def test_link_workspace_rejects_symlink_job_lock(tmp_path):
     outside_lock.write_text("keep", encoding="utf-8")
     (bad_job / ".lock").symlink_to(outside_lock)
     with pytest.raises(OSError):
-        with linked_export_workspace(str(tmp_path)):
+        with locked_workspace_directory(str(tmp_path)):
             pass
     assert outside_lock.read_text(encoding="utf-8") == "keep"
+
+
+@pytest.mark.asyncio
+async def test_job_workspace_is_lazy_and_not_shared_between_concurrent_exports(tmp_path):
+    with export_workspace_scope(str(tmp_path)):
+        pass
+    assert list(tmp_path.iterdir()) == []
+
+    async def temporary_directory():
+        return current_export_workspace()
+
+    with export_workspace_scope(str(tmp_path)):
+        outer = await asyncio.create_task(temporary_directory())
+        assert current_export_workspace() == outer
+        with export_workspace_scope(str(tmp_path)):
+            inner = await asyncio.create_task(temporary_directory())
+            assert inner != outer
+            assert Path(outer).is_dir() and Path(inner).is_dir()
+        assert Path(outer).is_dir() and not Path(inner).exists()
+        assert current_export_workspace() == outer
+    assert current_export_workspace() is None and not Path(outer).exists()

@@ -161,7 +161,10 @@ public class BotAiFlow implements ScheduledRecapGenerator {
         FutureTask<Void> task;
         volatile ScheduledFuture<?> timeout;
         final AtomicReference<RecapStage> stage = new AtomicReference<>(RecapStage.QUEUED);
-        final AtomicBoolean updatePending = new AtomicBoolean();
+        boolean updatePending;
+        boolean terminalRetryScheduled;
+        boolean terminalFallbackSent;
+        String terminalRetryStatus;
         final Object statusLock = new Object();
         boolean sendingLastPart;
         volatile int statusMessageId;
@@ -2301,9 +2304,10 @@ public class BotAiFlow implements ScheduledRecapGenerator {
     }
 
     private void requestRecapStatus(long owner, Job job) {
-        if (job.silent) return;
-        if (job.statusMessageId <= 0 || !job.updatePending.compareAndSet(false, true)) {
-            return;
+        synchronized (job) {
+            if (job.silent || job.statusMessageId <= 0 || job.updatePending
+                    || job.terminalRetryScheduled || job.terminalFallbackSent) return;
+            job.updatePending = true;
         }
         // Separate from the bounded model worker and analysis deadline executors.
         try {
@@ -2318,37 +2322,48 @@ public class BotAiFlow implements ScheduledRecapGenerator {
                         }
                     }
                 } finally {
-                    job.updatePending.set(false);
-                }
-                if (status != null && !status.equals(recapStatus(owner, job))) {
-                    // Catch up any stage that changed during the edit, including the final state after job removal.
-                    requestRecapStatus(owner, job);
-                } else {
-                    retryTerminalStatus(owner, job);
+                    finishRecapStatusAttempt(owner, job, status);
                 }
             });
         } catch (RejectedExecutionException ex) {
-            job.updatePending.set(false);
-            retryTerminalStatus(owner, job);
+            finishRecapStatusAttempt(owner, job, null);
         }
     }
 
-    private void retryTerminalStatus(long owner, Job job) {
+    private void finishRecapStatusAttempt(long owner, Job job, String attempted) {
         synchronized (job) {
-            if (job.statusMessageId <= 0 || !job.stage.get().terminal || recapStatus(owner, job).equals(job.lastStatus)
-                    || deadlines.isShutdown()) {
+            job.updatePending = false;
+            if (job.statusMessageId <= 0) return;
+            String desired = recapStatus(owner, job);
+            if (attempted != null && !attempted.equals(desired)) {
+                // Catch up a stage that changed during the edit, including after job removal.
+                requestRecapStatus(owner, job);
                 return;
+            }
+            if (!job.stage.get().terminal || desired.equals(job.lastStatus) || deadlines.isShutdown()) return;
+            if (!desired.equals(job.terminalRetryStatus)) {
+                // A plain failure may be followed by an actionable recovery card.
+                job.terminalRetryStatus = desired;
+                job.terminalRetries = 0;
             }
             if (job.terminalRetries >= 3) {
                 var result = job.result;
-                if (result != null && job.terminalRetries++ == 3) {
+                if (result != null && !job.terminalFallbackSent) {
+                    job.terminalFallbackSent = true;
                     notices.execute(() -> send(owner, result.text(), result.rows()));
                 }
                 return;
             }
+            job.terminalRetryScheduled = true;
             try {
-                deadlines.schedule(() -> requestRecapStatus(owner, job), 1L << job.terminalRetries++, TimeUnit.SECONDS);
+                deadlines.schedule(() -> {
+                    synchronized (job) {
+                        job.terminalRetryScheduled = false;
+                        requestRecapStatus(owner, job);
+                    }
+                }, 1L << job.terminalRetries++, TimeUnit.SECONDS);
             } catch (RejectedExecutionException ex) {
+                job.terminalRetryScheduled = false;
                 LOG.debug("Recap status scheduler stopped");
             }
         }

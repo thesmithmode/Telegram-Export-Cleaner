@@ -76,3 +76,12 @@ databaseChangeLog:
   - include:
       file: scheduled-result-offered.sql
       relativeToChangelogFile: true
+  - changeSet:
+      id: subscription-resume-revokes-dispatch
+      author: app
+      changes:
+        - sql:
+            sql: ALTER TABLE chat_subscriptions ADD COLUMN dispatch_revoked BOOLEAN NOT NULL DEFAULT FALSE
+      rollback:
+        - sql:
+            sql: ALTER TABLE chat_subscriptions DROP COLUMN dispatch_revoked

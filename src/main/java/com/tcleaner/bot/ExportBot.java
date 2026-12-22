@@ -231,6 +231,10 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
         }
     }
 
+    void bindPollingCursor(java.util.concurrent.atomic.AtomicInteger cursor) {
+        pollingAcknowledgements.bindTransportCursor(cursor);
+    }
+
     synchronized GetUpdates nextUpdatesRequest(Integer receivedWatermark) {
         if (!stopping) {
             for (var pending : List.copyOf(retryWrites.values())) admitUpdate(pending);
