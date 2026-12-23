@@ -52,7 +52,9 @@
         next.textContent = busy ? "Отправляем…" : draft ? "Отправить" : "Проверить";
     }
     function open(focus) {
-        get("target").textContent = document.getElementById("user-identity").textContent + " · Telegram ID " + owner;
+        const identity = document.getElementById("user-identity").textContent.trim();
+        const name = identity === owner ? "" : identity.replace(/(?:^| · )ID [0-9]+$/, "");
+        get("target").textContent = [name, "Telegram ID " + owner].filter(Boolean).join(" · ");
         body.value = "";
         draft = null;
         result.textContent = "";

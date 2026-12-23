@@ -52,6 +52,12 @@ test('support uses a blank composer, explicit review and one send per confirmati
     assert.equal(body.value,'');
     body.value = 'unsent';
     get('support-close').onclick();
+    get('user-identity').textContent = 'Пример · @example · ID 123';
     get('support-history').onclick();
+    assert.equal(get('support-target').textContent, 'Пример · @example · Telegram ID 123');
+    get('support-close').onclick();
+    get('user-identity').textContent = '123';
+    get('support-open').onclick();
+    assert.equal(get('support-target').textContent, 'Telegram ID 123');
     assert.equal(body.value,'');
 });

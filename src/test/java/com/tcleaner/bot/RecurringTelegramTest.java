@@ -1696,6 +1696,15 @@ class RecurringTelegramTest {
     }
 
     @Test
+    void timedHistoryDoesNotCreateAnAiPass() {
+        db.update("INSERT INTO recap_grants VALUES('history',42,unixepoch()+1000,0,0,'plus',0,1)");
+        assertThat(new ExportAccess(db).historyLocked(42)).isFalse();
+        assertThat(passes.active(42)).isEmpty();
+        db.update("INSERT INTO recap_grants VALUES('spent',42,unixepoch()+500,5,0,'plus',0,1)");
+        assertThat(passes.active(42).orElseThrow().id()).isEqualTo("grant:spent");
+    }
+
+    @Test
     void legacyPassKeepsItsOwnBalanceWhileAnIndependentGiftOpensHistory() {
         db.update("""
                 INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires)

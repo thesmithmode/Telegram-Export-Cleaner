@@ -1097,13 +1097,55 @@ th[data-sort-key].is-sort-asc::after  { content: "▲"; opacity: 1; }
 }
 
 /* Owner tools must remain usable in narrow Telegram webviews. */
-#owner-detail form, #owner-detail-content > div:first-child {
+#owner-detail-content { display: grid; gap: 14px; overflow-wrap: anywhere; }
+#owner-detail-content > * { min-width: 0; }
+.access-grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr)); }
+.access-card {
+    padding: 16px; background: var(--surface); border: 1px solid var(--border);
+    border-radius: 12px; min-width: 0;
+}
+div.access-card { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+.access-card + .access-card:not(.access-grid > *) { margin-top: 10px; }
+.access-card :is(h3, p) { margin: 0; }
+.access-card summary, th[data-owner-sort] { cursor: pointer; color: var(--accent); }
+.access-card details { width: 100%; }
+.access-card .btn { margin-top: auto; }
+#access-grant { scroll-margin-top: 80px; border-top: 3px solid var(--accent); }
+.access-field { display: grid; gap: 4px; flex: 1 1 130px; min-width: 0; }
+#access-grant form > label:nth-child(4) { flex-grow: 2; }
+#access-grant form > label:nth-child(5) { flex-basis: 100%; }
+.access-table th, .access-table td { overflow-wrap: normal; }
+.access-table td:first-child { min-width: 130px; max-width: 240px; overflow-wrap: anywhere; }
+@media (max-width: 740px) {
+    .table-wrap table.access-table { min-width: 0; }
+    .access-table thead { display: none; }
+    .access-table, .access-table tbody, .access-table tr { display: block; }
+    .access-table tr { padding: 10px; border-bottom: 1px solid var(--border); }
+    .access-table tbody td[data-label] {
+        display: grid; grid-template-columns: 38% 1fr; gap: 4px 8px; padding: 5px;
+        white-space: normal; overflow-wrap: anywhere; max-width: none; width: auto; text-align: left; border: 0;
+    }
+    .access-table td[data-label]::before { content: attr(data-label); color: var(--muted); }
+    .access-table td[data-label] > * { grid-column: 2; }
+    .access-search select { flex-basis: 160px; }
+}
+.access-preview { flex: 1 0 100%; color: var(--accent); }
+.access-terms { white-space: nowrap; }
+.access-soon { font-weight: 600; color: var(--accent); }
+.access-search select, .access-search input { flex: 1 1 220px; min-width: 0; }
+.access-search input, #owner-detail input[type="number"] {
+    font: inherit; padding: 8px 10px; background: var(--surface); color: var(--text);
+    border: 1px solid var(--border); border-radius: var(--tec-radius); width: 100%;
+}
+#owner-detail form, .access-search {
     display: flex;
     flex-wrap: wrap;
     gap: .5rem;
     align-items: center;
     margin-block: .75rem;
 }
+#owner-detail form { width: 100%; align-items: end; }
+#owner-detail form > input, #owner-detail form > select { flex: 1 1 130px; }
 #owner-detail form input, #owner-detail form select {
     max-width: 100%;
     min-width: 0;

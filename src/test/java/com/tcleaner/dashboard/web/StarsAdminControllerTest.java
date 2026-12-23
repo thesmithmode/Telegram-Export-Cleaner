@@ -160,6 +160,23 @@ class StarsAdminControllerTest {
     }
 
     @Test
+    void historyOnlyGiftExpiresAfterExactNumberOfDays() throws Exception {
+        var access = new com.tcleaner.bot.ExportAccess(db);
+        long before = db.queryForObject("SELECT unixepoch()", Long.class);
+        postJson(API + "/gift", """
+                {"owner":884,"planId":"plus","quota":0,"days":9,"reason":"test","fullHistory":true}
+                """).andExpect(status().isNoContent());
+        assertThat(access.historyLocked(884)).isFalse();
+        assertThat(db.queryForObject("SELECT expires FROM recap_grants WHERE owner=884 AND remaining=0", Long.class))
+                .isBetween(before + 9 * 86400, db.queryForObject("SELECT unixepoch()", Long.class) + 9 * 86400);
+        db.update("UPDATE recap_grants SET expires=unixepoch() WHERE owner=884");
+        assertThat(access.historyLocked(884)).isTrue();
+        postJson(API + "/gift", """
+                {"owner":884,"planId":"plus","quota":0,"days":9,"reason":"test","fullHistory":false}
+                """).andExpect(status().isBadRequest());
+    }
+
+    @Test
     void giftCanExcludeHistoryWhileOldRequestsKeepIt() throws Exception {
         postJson(API + "/gift", "{\"owner\":88,\"planId\":\"plus\",\"quota\":5,\"days\":7,\"reason\":\"gift\",\"fullHistory\":false}")
                 .andExpect(status().isNoContent());

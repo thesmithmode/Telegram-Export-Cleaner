@@ -96,7 +96,7 @@ class RecapPasses {
         if (!recurringEnabled() || paid.filter(p -> p.buckets().isEmpty()).isPresent()) return paid;
         var gifts = db.query("""
                 SELECT 'grant:'||id, expires, remaining, 1048575 FROM recap_grants
-                WHERE owner=? AND revoked=0 AND expires>unixepoch()
+                WHERE owner=? AND quota>0 AND revoked=0 AND expires>unixepoch()
                 ORDER BY expires,id
                 """, (rs, i) -> new Pass(rs.getString(1), rs.getLong(2), rs.getInt(3), rs.getInt(4)), user);
         if (gifts.isEmpty()) return paid;

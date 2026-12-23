@@ -599,7 +599,8 @@ public class StarsAdminController {
         long user = owner(request.owner());
         reserveWriter();
         String planId = validPlan(request.planId());
-        if ("free".equals(planId) || request.quota() < 1 || request.quota() > 10000 || request.days() < 1 || request.days() > 3650) {
+        int minimum = Boolean.TRUE.equals(request.fullHistory()) ? 0 : 1;
+        if ("free".equals(planId) || request.quota() < minimum || request.quota() > 10000 || request.days() < 1 || request.days() > 3650) {
             throw new IllegalArgumentException("Invalid gift quota or duration");
         }
         String why = reason(request.reason());

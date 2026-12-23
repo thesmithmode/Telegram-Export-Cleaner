@@ -6,7 +6,21 @@
     let page = 0;
     let request = 0;
     let direction = "asc";
-    const labels = { paid: "Подписка", gift: "Подарок", history: "Вся история", god: "God mode", free: "Бесплатный" };
+    let query = "";
+    const clock = new Intl.DateTimeFormat("ru-RU", { dateStyle: "short", timeStyle: "short", timeZone: "Europe/Moscow" });
+    function terms(user) {
+        const cell = el("td", { class: "access-terms" });
+        const add = (text, urgent) => cell.append(el("div", { class: urgent ? "access-soon" : "access-term", text }));
+        if (user.status === "god") add("God mode · бессрочно");
+        if (user.lifetimeHistory) add("Вся история · бессрочно");
+        if (user.status === "free") add("Бесплатный");
+        for (const [label, end] of [["Подписка", user.paidUntil], ["Подарок", user.giftUntil], ["Компенсация", user.compensationUntil]]) {
+            if (!end) continue;
+            const soon = end * 1000 - Date.now() <= 72 * 3600000;
+            add(label + " до " + clock.format(end * 1000) + (soon ? " · ≤ 3 дн." : ""), soon);
+        }
+        return cell;
+    }
     function date(value) {
         return value == null ? "—" : new Date(value * 1000).toLocaleDateString(document.documentElement.lang);
     }
@@ -32,21 +46,24 @@
         previous.disabled = next.disabled = true;
         try {
             const data = await fetchJson("/dashboard/api/stars/users", {
-                page, size: 50, sort, direction, ...readPeriodFromUrl()
+                page, size: 50, sort, direction, ...(query ? { q: query } : {}), ...readPeriodFromUrl()
             });
             if (currentRequest !== request) return;
+            const headers = Array.from(document.querySelectorAll(".access-table th"), th => th.textContent);
             body.replaceChildren(...data.content.map(u => {
                 const username = u.username ? "@" + u.username.replace(/^@+/, "") : "—";
                 const href = `/dashboard/user/${encodeURIComponent(u.owner)}`;
                 const id = `ID ${u.owner}`;
                 const link = el("a", { href, text: u.displayName || id });
-                return el("tr", null, el("td", null, link, u.displayName && el("div", { text: id })),
-                    el("td", null, u.username ? el("a", { href, text: username }) : "—"),
+                const row = el("tr", null, el("td", null, link, u.displayName && el("div", { text: id })),
+                    terms(u), el("td", null, u.username ? el("a", { href, text: username }) : "—"),
                     el("td", { class: "telegram-user-cell" }, window.Dashboard.telegramAction({ username: u.username, botUserId: u.owner })),
-                    el("td", { text: labels[u.status] || u.status }), el("td", { text: date(u.firstPurchase) }),
+                    el("td", { text: date(u.firstPurchase) }),
                     el("td", { text: age(u.firstPurchase) }), el("td", { text: String(u.renewals) }),
                     el("td", { text: formatNumber(u.totalExports) }), el("td", { text: formatNumber(u.totalMessages) }),
                     el("td", { text: formatBytes(u.totalBytes) }), el("td", { text: formatDate(u.lastSeen) }));
+                headers.forEach((name, index) => row.children[index].dataset.label = name);
+                return row;
             }));
             if (!data.content.length) body.append(el("tr", null, el("td", { colSpan: 11, text: "Нет пользователей" })));
             setCountBadge("users", data.totalElements);
@@ -65,10 +82,22 @@
         const url = new URL(window.location.href);
         url.searchParams.set("sort", document.getElementById("owner-sort").value);
         url.searchParams.set("direction", direction);
+        if (query) url.searchParams.set("q", query);
+        else url.searchParams.delete("q");
         window.history.replaceState(null, "", url);
     }
     onReady(() => {
         const saved = new URLSearchParams(window.location.search);
+        const input = document.getElementById("owner-query");
+        input.value = query = saved.get("q") || "";
+        document.getElementById("owner-search").onsubmit = event => {
+            event.preventDefault();
+            query = input.value.trim();
+            page = 0; saveSort(); load();
+        };
+        input.oninput = () => {
+            if (!input.value && query) { query = ""; page = 0; saveSort(); load(); }
+        };
         const select = document.getElementById("owner-sort");
         if ([...select.options].some(option => option.value === saved.get("sort"))) select.value = saved.get("sort");
         direction = saved.get("direction") === "desc" ? "desc" : "asc";
@@ -85,7 +114,7 @@
             header.onclick = sort;
             header.onkeydown = event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); sort(); } };
         });
-        document.getElementById("owner-sort").onchange = () => { saveSort(); page = 0; load(); };
+        document.getElementById("owner-sort").onchange = () => { if (select.value === "expiry") direction = "asc"; saveSort(); page = 0; load(); };
         document.getElementById("owner-direction").onclick = () => {
             direction = direction === "asc" ? "desc" : "asc";
             saveSort(); page = 0; load();
