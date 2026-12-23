@@ -72,6 +72,11 @@ public class SubscriptionController {
         this.eligibility = eligibility;
     }
 
+    @org.springframework.web.bind.annotation.ExceptionHandler(SubscriptionService.ScheduleLimitReached.class)
+    public ResponseEntity<Map<String, String>> limitReached() {
+        return ResponseEntity.status(CONFLICT).body(Map.of("code", "SCHEDULE_LIMIT"));
+    }
+
     public record SubscriptionPage(List<SubscriptionDto> content, int number, int totalPages, long totalElements, Long activeCount, Integer scheduleLimit) {}
 
     @GetMapping(params = "page")
@@ -165,6 +170,8 @@ public class SubscriptionController {
                     request.sinceDate());
         } catch (IllegalArgumentException e) {
             throw new ResponseStatusException(BAD_REQUEST, e.getMessage());
+        } catch (SubscriptionService.ScheduleLimitReached e) {
+            throw e;
         } catch (IllegalStateException e) {
             throw new ResponseStatusException(CONFLICT, e.getMessage());
         } catch (org.springframework.dao.DataIntegrityViolationException e) {
@@ -200,6 +207,8 @@ public class SubscriptionController {
         try {
             ChatSubscription resumed = subscriptionService.resume(sub.getId());
             return SubscriptionDto.fromEntity(resumed, getChatDisplay(resumed.getChatRefId()));
+        } catch (SubscriptionService.ScheduleLimitReached e) {
+            throw e;
         } catch (IllegalStateException e) {
             throw new ResponseStatusException(CONFLICT, e.getMessage());
         } catch (NoSuchElementException e) {

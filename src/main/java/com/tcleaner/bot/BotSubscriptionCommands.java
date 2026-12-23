@@ -727,7 +727,7 @@ class BotSubscriptionCommands {
 
     private void reportError(long chatId, long owner, BotLanguage lang, RuntimeException error) {
         String key = TEXT + "conflict";
-        if ("SCHEDULE_LIMIT".equals(error.getMessage())) {
+        if (error instanceof SubscriptionService.ScheduleLimitReached) {
             key = TEXT + "limit";
         } else if (error instanceof NoSuchElementException) {
             key = "bot.subscription.not_found";

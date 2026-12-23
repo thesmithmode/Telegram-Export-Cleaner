@@ -192,7 +192,10 @@ class RecapSubscriptionsTest {
         db.update("INSERT INTO recap_overrides VALUES(42,'start',137)");
         assertThat(stars.subscription(42,"ai:plans")).isTrue();
         var menus=ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
-        verify(messenger).trySendWithKeyboardOutcome(eq(42L),anyString(),menus.capture());
+        var catalogText = ArgumentCaptor.forClass(String.class);
+        verify(messenger).trySendWithKeyboardOutcome(eq(42L),catalogText.capture(),menus.capture());
+        assertThat(catalogText.getValue()).contains("Active schedules · 5", "Active schedules · 20",
+                "Active schedules · 100", "Recommended", "Best value");
         assertThat(menus.getValue().getKeyboard().stream().flatMap(java.util.Collection::stream)
                 .map(b->b.getCallbackData())).contains("ai:plan:start","ai:plan:plus","ai:plan:max")
                 .doesNotContain("ai:plan:pro","ai:plan:startstart");

@@ -902,6 +902,7 @@ class ExportBotTest {
 
     @Test
     void subscriptionButtonsReachTheWizardWithoutConsumingOrdinaryExportLinks() {
+        when(subscriptionServiceMock.scheduleLimit(123L)).thenReturn(1);
         var chats = mock(com.tcleaner.dashboard.service.ingestion.ChatUpserter.class);
         var chat = com.tcleaner.dashboard.domain.Chat.builder().id(71L).build();
         when(chats.upsert(eq("sample_chat"), eq("@sample_chat"), isNull(), eq("Test Chat"), any()))
@@ -912,7 +913,7 @@ class ExportBotTest {
         org.springframework.test.util.ReflectionTestUtils.setField(bot, "subscriptionCommands", commands);
 
         bot.consume(createCallbackUpdate(123L, BotSubscriptionCommands.OPEN));
-        verify(messengerMock).sendWithKeyboardGetId(eq(123L), eq("У вас пока нет выгрузок по расписанию."), any());
+        verify(messengerMock).sendWithKeyboardGetId(eq(123L), eq("У вас пока нет выгрузок по расписанию.\nАктивные расписания · 0/1"), any());
 
         bot.consume(createTextMessageUpdate(123L, "/subscribe @sample_chat 24 09:00"));
         verify(messengerMock).sendWithKeyboardGetId(eq(123L),

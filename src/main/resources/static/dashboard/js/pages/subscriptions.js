@@ -19,7 +19,7 @@
     const i18nEl = document.getElementById("subs-i18n");
     const I18N = {
         empty:          i18nEl?.dataset.empty         || "Подписок нет",
-        conflict:       i18nEl?.dataset.conflict       || "Уже есть активная подписка",
+        conflict:       i18nEl?.dataset.conflict       || "Достигнут лимит активных расписаний",
         firstRun:       i18nEl?.dataset.firstRun       || "Ожидается первый запуск",
         inProgress:     i18nEl?.dataset.inProgress     || "Выполняется…",
         statusActive:   i18nEl?.dataset.statusActive   || "Активна",
@@ -339,7 +339,7 @@
         }
         if (!res.ok) {
             const body = await res.json().catch(() => ({}));
-            throw new Error(body.message === "SCHEDULE_LIMIT" ? I18N.conflict : body.message || `HTTP ${res.status}`);
+            throw new Error(body.code === "SCHEDULE_LIMIT" ? I18N.conflict : body.message || `HTTP ${res.status}`);
         }
         return res;
     }
@@ -431,7 +431,8 @@
                 return;
             }
             if (res.status === 409) {
-                showError(errorEl, I18N.conflict);
+                const body = await res.json().catch(() => ({}));
+                showError(errorEl, body.code === "SCHEDULE_LIMIT" ? I18N.conflict : "HTTP 409");
                 return;
             }
             if (res.status === 400) {

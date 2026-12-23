@@ -101,10 +101,16 @@ public class SubscriptionService {
         return repository.countByBotUserIdAndStatus(owner, SubscriptionStatus.ACTIVE);
     }
 
+    public static final class ScheduleLimitReached extends IllegalStateException {
+        public ScheduleLimitReached() {
+            super("SCHEDULE_LIMIT");
+        }
+    }
+
     // The caller reserves the SQLite writer before checking the allowance and changing rows.
     private void requireAvailableSlot(long owner) {
         if (activeCount(owner) >= scheduleLimit(owner)) {
-            throw new IllegalStateException("SCHEDULE_LIMIT");
+            throw new ScheduleLimitReached();
         }
     }
 

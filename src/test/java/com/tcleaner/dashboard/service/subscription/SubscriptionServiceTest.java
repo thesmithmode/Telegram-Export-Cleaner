@@ -795,6 +795,33 @@ class SubscriptionServiceTest {
         assertThat(subscriptionService.scheduleLimit(BOT_USER_ID)).isEqualTo(2);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {1, 5, 20, 100})
+    void activeScheduleBoundaryAndRelease(int limit) {
+        if (limit > 1) paidOrder("paid-" + limit, limit, 3600, false, true);
+        var first = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null);
+        for (int i = 1; i < limit; i++) {
+            subscriptionService.create(BOT_USER_ID, chatRefId, 24, "10:00", null);
+        }
+        assertThat(subscriptionService.activeCount(BOT_USER_ID)).isEqualTo(limit);
+        assertThatThrownBy(() -> subscriptionService.create(BOT_USER_ID, chatRefId, 24, "11:00", null))
+                .isInstanceOf(SubscriptionService.ScheduleLimitReached.class);
+        subscriptionService.pause(first.getId());
+        var replacement = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "12:00", null);
+        assertThatThrownBy(() -> subscriptionService.resume(first.getId()))
+                .isInstanceOf(SubscriptionService.ScheduleLimitReached.class);
+        subscriptionService.pause(replacement.getId());
+        subscriptionService.resume(first.getId());
+        assertThat(subscriptionService.activeCount(BOT_USER_ID)).isEqualTo(limit);
+        if (limit > 1) {
+            jdbc.update("UPDATE recap_orders SET refunded=1 WHERE owner=?", BOT_USER_ID);
+            subscriptionService.reconcileScheduleLimits();
+            subscriptionService.reconcileScheduleLimits();
+            assertThat(subscriptionService.activeCount(BOT_USER_ID)).isOne();
+            assertThat(subscriptionService.listForUser(BOT_USER_ID)).hasSize(limit + 1);
+        }
+    }
+
     @Test
     void createResumeAndExpiryRespectAllowanceWithoutDeletingSchedules() {
         paidOrder("schedule-upgrade", 2, 1000, false, true);
@@ -804,8 +831,11 @@ class SubscriptionServiceTest {
                 .isInstanceOf(IllegalStateException.class).hasMessage("SCHEDULE_LIMIT");
         subscriptionService.pause(second.getId());
         subscriptionService.resume(second.getId());
-        subscriptionService.claimRun(second.getId(), subscriptionRepo.findById(second.getId()).orElseThrow().getVersion(),
-                Instant.now(), null);
+        // The scheduler reads the committed version after the resume transaction.
+        entityManager.flush();
+        entityManager.clear();
+        var current = subscriptionRepo.findById(second.getId()).orElseThrow();
+        assertThat(subscriptionService.claimRun(current.getId(), current.getVersion(), Instant.now(), null)).isTrue();
         jdbc.update("UPDATE recap_orders SET expires=unixepoch() WHERE id='schedule-upgrade'");
         subscriptionService.reconcileScheduleLimits();
         assertThat(subscriptionRepo.findById(first.getId()).orElseThrow().getStatus()).isEqualTo(SubscriptionStatus.ACTIVE);

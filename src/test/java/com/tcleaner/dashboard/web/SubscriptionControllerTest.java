@@ -233,8 +233,8 @@ class SubscriptionControllerTest {
     }
 
     @Test
-    @DisplayName("create: IllegalStateException (уже есть ACTIVE) → 409")
-    void create_alreadyActiveSubscription_409() throws Exception {
+    @DisplayName("create: лимит тарифа → 409")
+    void create_scheduleLimit_409() throws Exception {
         Instant sinceDate = Instant.parse("2026-04-23T09:00:00Z");
         CreateSubscriptionRequest req = new CreateSubscriptionRequest(
                 "@valid_chat", 24, "09:00", sinceDate);
@@ -242,13 +242,26 @@ class SubscriptionControllerTest {
         Chat chat = stubChat(100L);
         when(chatUpserter.upsert(eq("valid_chat"), eq("@valid_chat"), any(), any(), any())).thenReturn(chat);
         when(subscriptionService.create(anyLong(), anyLong(), anyInt(), anyString(), any()))
-                .thenThrow(new IllegalStateException("user already has an active subscription"));
+                .thenThrow(new SubscriptionService.ScheduleLimitReached());
 
         mockMvc.perform(post("/dashboard/api/subscriptions")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(req))
                         .with(DashboardTestUsers.controllerPrincipal(USER_1)).with(csrf()))
-                .andExpect(status().isConflict());
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("SCHEDULE_LIMIT"));
+    }
+
+    @Test
+    void resumeAtLimitReturnsTheSameConflictCode() throws Exception {
+        var sub = stubSubscription(10L, 1L);
+        sub.setStatus(SubscriptionStatus.PAUSED);
+        when(subscriptionService.findById(10L)).thenReturn(Optional.of(sub));
+        when(subscriptionService.resume(10L)).thenThrow(new SubscriptionService.ScheduleLimitReached());
+        mockMvc.perform(patch("/dashboard/api/subscriptions/10/resume")
+                        .with(DashboardTestUsers.controllerPrincipal(USER_1)).with(csrf()))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("SCHEDULE_LIMIT"));
     }
 
     @Test
