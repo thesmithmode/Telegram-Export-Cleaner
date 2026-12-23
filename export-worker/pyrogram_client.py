@@ -135,9 +135,11 @@ class PersistentPeerStorageAdapter:
     PUBLIC_TYPES = {"channel", "supergroup"}
     USERNAME_TTL = 8 * 60 * 60
 
-    def __init__(self, storage, session_string: str, cache_db_path: str):
+    def __init__(self, storage, session_string: str, cache_db_path: str, *, fallback=False):
         self._storage = storage
-        self._peer_cache_path = Path(cache_db_path).with_name(self.PEER_CACHE_FILENAME)
+        self._peer_cache_path = Path(cache_db_path).with_name(
+            "telegram_peers_fallback.sqlite3" if fallback else self.PEER_CACHE_FILENAME
+        )
         self._session_fingerprint = hashlib.sha256(
             session_string.encode("utf-8")
         ).hexdigest()
@@ -471,9 +473,8 @@ def ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
 
 class TelegramClient:
 
-    # One Telegram user session is shared by all export tasks in this worker.
-    # Keep an in-process deadline as a fallback and Redis deadline so another
-    # worker process using the same account observes the same FloodWait.
+    # Legacy single-session mode for interactive local development. Production
+    # uses the router and imports the old deadline on the primary account.
     _FLOOD_COOLDOWN_KEY = "tg:flood_until"
     _global_flood_until = 0.0
     _GLOBAL_INVOKE_LIMITER_LUA = """
@@ -505,7 +506,12 @@ class TelegramClient:
     _MAX_TOPIC_REFETCH_BATCHES: int = 50
     _MAX_HISTORY_REFETCH_BATCHES: int = 50
 
-    def __init__(self):
+    router = None
+
+    def __init__(self, *, fallback=False):
+        self.account_index = int(fallback)
+        self.session_string = (settings.TELEGRAM_FALLBACK_SESSION_STRING if fallback
+                               else settings.TELEGRAM_SESSION_STRING)
         self.session_path = Path("session")
         self.session_path.mkdir(exist_ok=True)
         # OrderedDict как LRU: move_to_end на hit, popitem(last=False) на overflow.
@@ -518,21 +524,22 @@ class TelegramClient:
         # Create Pyrogram client
         # Production: use string session from env for stateless auth
         # Development: use file-based session with phone number
-        if settings.TELEGRAM_SESSION_STRING:
+        if self.session_string:
             logger.info("Using Pyrogram string session (stateless auth)")
             self.client = Client(
-                name="export_worker",
-                session_string=settings.TELEGRAM_SESSION_STRING,
-                api_id=settings.TELEGRAM_API_ID,
-                api_hash=settings.TELEGRAM_API_HASH,
+                name="export_worker_fallback" if fallback else "export_worker",
+                no_updates=True,
+                session_string=self.session_string,
+                api_id=int(settings.TELEGRAM_FALLBACK_API_ID) if fallback else settings.TELEGRAM_API_ID,
+                api_hash=settings.TELEGRAM_FALLBACK_API_HASH if fallback else settings.TELEGRAM_API_HASH,
                 workers=settings.MAX_WORKERS,
             )
             # Keep the library's original in-memory auth storage as the
             # delegate. The sidecar adapter persists only public chat peers.
             self.client.storage = PersistentPeerStorageAdapter(
                 storage=self.client.storage,
-                session_string=settings.TELEGRAM_SESSION_STRING,
-                cache_db_path=settings.CACHE_DB_PATH,
+                session_string=self.session_string,
+                cache_db_path=settings.CACHE_DB_PATH, fallback=fallback,
             )
         else:
             logger.info("Using Pyrogram file-based session (requires first-time auth)")
@@ -567,6 +574,10 @@ class TelegramClient:
 
             return True
 
+        except _FLOOD_WAIT_ERRORS:
+            if self.router:
+                raise
+            return False
         except (Unauthorized, UserDeactivated, AuthKeyUnregistered, SessionExpired) as e:
             self.is_connected = False
             logger.error("Telegram authorization is invalid (%s)", type(e).__name__)
@@ -577,7 +588,7 @@ class TelegramClient:
             # в репрах локальных переменных (Auth/Session frames). Логи уходят в
             # stderr → docker → Loki/Grafana, поэтому утечка = compromise аккаунта.
             logger.error(
-                f"❌ Connection failed: {type(e).__name__}: {e}"
+                f"❌ Connection failed: {type(e).__name__}"
             )
             return False
 
@@ -587,9 +598,6 @@ class TelegramClient:
         original_invoke = self.client.invoke
 
         async def guarded_invoke(query, *args, **kwargs):
-            await self._wait_for_global_floodwait(
-                is_cancelled_fn=_ACTIVE_CANCEL_CHECK.get()
-            )
             if isinstance(query, (functions.messages.GetHistory, functions.messages.GetReplies)):
                 page_count = _ACTIVE_HISTORY_PAGE_COUNT.get()
                 if page_count is not None:
@@ -599,19 +607,25 @@ class TelegramClient:
                             self._HISTORY_PAGE_PACE_SECONDS,
                             is_cancelled_fn=_ACTIVE_CANCEL_CHECK.get(),
                         )
-            # Surface FloodWait from every RPC so a single process-wide
-            # deadline can pause all callers, including Pyrogram iterators.
+            # Surface FloodWait even from calls inside Pyrogram iterators.
             # Kurigram 2.2.28 sleeps whenever `seconds <= threshold` for a
             # nonnegative threshold; -1 therefore disables the typed error path
             # by sleeping for every wait. Zero raises every positive FloodWait.
             kwargs["sleep_threshold"] = 0
+            if self.router:
+                await self.router.check(self.account_index)
+            else:
+                await self._wait_for_global_floodwait(is_cancelled_fn=_ACTIVE_CANCEL_CHECK.get())
             try:
                 with measure("telegram"):
                     return await original_invoke(query, *args, **kwargs)
             except _FLOOD_WAIT_ERRORS as exc:
                 seconds = _flood_seconds(exc)
                 record_floodwait(seconds)
-                await self._record_global_floodwait(seconds)
+                if self.router:
+                    await self.router.pause(self.account_index, seconds)
+                else:
+                    await self._record_global_floodwait(seconds)
                 raise
 
         self.client.invoke = guarded_invoke
@@ -720,7 +734,7 @@ class TelegramClient:
                 # This isolated enrichment RPC is safe to retry once when the
                 # server asks for only a brief pause. Longer waits stay typed
                 # so the enclosing history retry loop handles them normally.
-                if _flood_seconds(exc) > 10:
+                if self.router or _flood_seconds(exc) > 10:
                     raise
                 raw_page = await self.client.invoke(request, sleep_threshold=0)
             # Telegram layers/clients expose getWebPage either as the WebPage
@@ -1062,6 +1076,8 @@ class TelegramClient:
                     break
 
                 except _FLOOD_WAIT_ERRORS as e:
+                    if self.router:
+                        raise
                     # max_id=0 would reopen the entire history after ID 1.
                     if last_offset_id == 1:
                         return
@@ -1311,6 +1327,8 @@ class TelegramClient:
                     retry_count = 0
 
                 except _FLOOD_WAIT_ERRORS as e:
+                    if self.router:
+                        raise
                     if retry_count >= max_retries:
                         raise
 
@@ -1440,6 +1458,10 @@ class TelegramClient:
         try:
             count = await self.client.get_chat_history_count(chat_id)
             return count if count > 0 else None
+        except _FLOOD_WAIT_ERRORS:
+            if self.router:
+                raise
+            return None
         except Exception as e:
             logger.warning(f"Could not get message count for chat {chat_id}: {e}")
             return None
@@ -1513,6 +1535,10 @@ class TelegramClient:
 
             date_range_count = count_to - count_from
             return max(date_range_count, 0) if date_range_count is not None else None
+        except _FLOOD_WAIT_ERRORS:
+            if self.router:
+                raise
+            return None
         except Exception as e:
             logger.warning(f"Could not get date range count for chat {chat_id}: {e}")
             return None
@@ -1566,6 +1592,10 @@ class TelegramClient:
                 return max(count, 0)
             # Для маленьких чатов count может отсутствовать — считаем по messages
             return len(result.messages) if result.messages else 0
+        except _FLOOD_WAIT_ERRORS:
+            if self.router:
+                raise
+            return None
         except Exception as e:
             logger.warning(f"Could not get topic {topic_id} message count for chat {chat_id}: {e}")
             return None
@@ -1593,6 +1623,10 @@ class TelegramClient:
             if len(self._topic_name_cache) > self._TOPIC_NAME_CACHE_MAX:
                 self._topic_name_cache.popitem(last=False)
             return name
+        except _FLOOD_WAIT_ERRORS:
+            if self.router:
+                raise
+            return None
         except Exception as e:
             logger.warning(f"Could not get topic {topic_id} name for chat {chat_id}: {e}")
             return None
@@ -1684,6 +1718,8 @@ class TelegramClient:
         is_cancelled_fn: Optional[CancelCheck] = None,
     ) -> None:
         # Wait the full Telegram-specified interval before retrying resolution.
+        if self.router:
+            raise floodwait
         wait_time = _flood_seconds(floodwait) + 1
         logger.warning(
             f"FloodWait {_flood_seconds(floodwait)}s during {fallback_name} chat={chat_id}; "
@@ -1699,7 +1735,7 @@ class TelegramClient:
     ) -> tuple[bool, Optional[dict], Optional[str]]:
         # A miss is meaningful only for this account and is never authorization.
         # The normal get_chat and public-eligibility checks still run first.
-        session = settings.TELEGRAM_SESSION_STRING
+        session = self.session_string if getattr(self, "account_index", 0) else settings.TELEGRAM_SESSION_STRING
         key = None
         if self.redis_client is not None and session:
             scope = hashlib.sha256(session.encode("utf-8")).hexdigest()
@@ -1904,7 +1940,7 @@ class TelegramClient:
             logger.warning(
                 f"Canonical mapping fallback failed for {chat_id}: {e}"
             )
-            if propagate_errors:
+            if propagate_errors or (self.router and isinstance(e, _FLOOD_WAIT_ERRORS)):
                 raise
         return None
 
@@ -1922,7 +1958,7 @@ class TelegramClient:
                 try:
                     chat = await self.client.get_chat(chat_id)
                 except _FLOOD_WAIT_ERRORS as exc:
-                    if _flood_seconds(exc) > 10:
+                    if self.router or _flood_seconds(exc) > 10:
                         raise
                     # The next guarded request waits out the shared cooldown.
                     chat = await self.client.get_chat(chat_id)
@@ -1937,7 +1973,7 @@ class TelegramClient:
                         try:
                             resolved = await self.client.invoke(request)
                         except _FLOOD_WAIT_ERRORS as exc:
-                            if _flood_seconds(exc) > 10:
+                            if self.router or _flood_seconds(exc) > 10:
                                 raise
                             # The shared invoke guard waits for the recorded cooldown.
                             resolved = await self.client.invoke(request)

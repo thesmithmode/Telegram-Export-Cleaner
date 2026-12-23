@@ -2269,6 +2269,16 @@ class ExportBotTest {
         }
 
         @Test
+        void maintenanceStartingBetweenButtonAndEnqueueShowsRemainingTime() {
+            when(jobProducerMock.maintenanceSeconds()).thenReturn(0L, 0L, 30L);
+            when(jobProducerMock.enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString()))
+                    .thenThrow(new ExportJobProducer.WorkerUnavailableException());
+            bot.consume(createTextMessageUpdate(53L, "@chan"));
+            bot.consume(createCallbackUpdate(53L, ExportBot.CB_EXPORT_ALL));
+            verify(messengerMock).send(eq(53L), contains("00:00:30"));
+        }
+
+        @Test
         void enqueueWithInvalidWorkerSessionNotifiesUserOfTemporaryOutage() {
             when(jobProducerMock.enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString()))
                     .thenThrow(new ExportJobProducer.WorkerUnavailableException());
@@ -2577,5 +2587,24 @@ class ExportBotTest {
         when(messengerMock.sendWithKeyboard(eq(52L), anyString(), any())).thenReturn(888);
         bot.consume(refund);
         verify(stars).copyNavigation(52L, 0, 888);
+    }
+
+    @Test
+    void cancelDuringMaintenanceShowsTimeWithoutMutatingTheQueue() {
+        when(jobProducerMock.maintenanceSeconds()).thenReturn(50L);
+        bot.consume(createTextMessageUpdate(51L, "/cancel"));
+        verify(messengerMock).send(eq(51L), contains("00:00:50"));
+        verify(jobProducerMock, never()).currentExportReservation(anyLong());
+    }
+
+    @Test
+    void maintenanceRecomputesCountdownForMessagesAndButtons() {
+        when(jobProducerMock.maintenanceSeconds()).thenReturn(7201L, 3599L);
+        bot.consume(createTextMessageUpdate(51L, "/start"));
+        bot.consume(createCallbackUpdate(51L, 51L, "private", ExportBot.CB_EXPORT_ALL));
+        verify(messengerMock).send(eq(51L), contains("02:00:01"));
+        verify(messengerMock).send(eq(51L), contains("00:59:59"));
+        verify(messengerMock).answerCallback(anyString());
+        verify(jobProducerMock, never()).getActiveExport(anyLong());
     }
 }

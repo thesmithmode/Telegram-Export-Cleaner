@@ -31,6 +31,17 @@ public class ExportJobProducer {
     private static final Logger log = LoggerFactory.getLogger(ExportJobProducer.class);
 
     private final StringRedisTemplate redis;
+    public static final String MAINTENANCE_KEY = "tg:maintenance_until";
+
+    public long maintenanceSeconds() {
+        return maintenanceSeconds(redis);
+    }
+
+    public static long maintenanceSeconds(StringRedisTemplate redis) {
+        Long millis = redis.getExpire(MAINTENANCE_KEY, TimeUnit.MILLISECONDS);
+        return millis == null || millis <= 0 ? 0 : Math.max(1, (millis + 999) / 1000);
+    }
+
     private final ObjectMapper objectMapper;
     private final String queueName;
     private final BotUserUpserter users;
@@ -108,7 +119,7 @@ public class ExportJobProducer {
     private static final DefaultRedisScript<Long> ENQUEUE_INTERACTIVE = new DefaultRedisScript<>(
             ENQUEUE_HEADROOM + """
                     if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
-                    if redis.call('EXISTS', KEYS[8]) == 1 then return -4 end
+                    if redis.call('EXISTS', KEYS[8], KEYS[9]) > 0 then return -4 end
                     local size = redis.call('LLEN', KEYS[5]) + redis.call('LLEN', KEYS[6])
                     if size >= tonumber(ARGV[5]) then return -1 end
                     if not has_memory_headroom(string.len(ARGV[2])) then return -3 end
@@ -134,6 +145,7 @@ public class ExportJobProducer {
                     -- Keep this receipt beyond the scheduler's seven-day retry horizon.
                     -- The worker can remove job_json immediately after consumption.
                     if redis.call('GET', KEYS[4]) == '1' then return 2 end
+                    if redis.call('EXISTS', KEYS[5]) == 1 then return -4 end
                     local queue_type = redis.call('TYPE', KEYS[3])
                     if type(queue_type) == 'table' then queue_type = queue_type.ok end
                     if queue_type ~= 'none' and queue_type ~= 'list' then
@@ -380,7 +392,7 @@ public class ExportJobProducer {
         boolean cached = isLikelyCached(chatId);
         String targetQueue = cached ? expressQueue : queueName;
         List<String> keys = List.of(activeKey, JOB_JSON_PREFIX + taskId, "job_queue:" + taskId,
-                QUEUE_MSG_REF_STATE_PREFIX + taskId, queueName, expressQueue, targetQueue, "worker:session_invalid");
+                QUEUE_MSG_REF_STATE_PREFIX + taskId, queueName, expressQueue, targetQueue, "worker:session_invalid", MAINTENANCE_KEY);
         Long result;
         try {
             result = redis.execute(ENQUEUE_INTERACTIVE, keys, taskId, json,
@@ -876,11 +888,12 @@ public class ExportJobProducer {
         String targetQueue = queueName + SUBSCRIPTION_QUEUE_SUFFIX;
         Long enqueued = redis.execute(ENQUEUE_SUBSCRIPTION,
                 List.of(JOB_JSON_PREFIX + taskId, "job_queue:" + taskId, targetQueue,
-                        "subscription:accepted:" + taskId),
+                        "subscription:accepted:" + taskId, MAINTENANCE_KEY),
                 json, Long.toString(TimeUnit.MINUTES.toSeconds(ACTIVE_EXPORT_TTL_MINUTES)));
         if (Long.valueOf(2L).equals(enqueued)) {
             return taskId;
         }
+        if (Long.valueOf(-4L).equals(enqueued)) throw new WorkerUnavailableException();
         if (Long.valueOf(-1L).equals(enqueued)) {
             throw new java.util.concurrent.RejectedExecutionException(
                     "Redis requires memory reserve for active export completion");

@@ -349,6 +349,7 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
             maybeNotifyBlacklistOutage(owner);
             return null;
         }
+        if (commandHandler.notifyMaintenance(owner)) return null;
         if (!hasConfirmation && (aiFlow == null || !aiFlow.canCancel(owner))
                 && securityGate.isFlooded(owner)) {
             return null;
@@ -501,6 +502,15 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
                         || (update.hasCallbackQuery() && isPrivateChatCallback(update.getCallbackQuery())))) {
                     maybeNotifyBlacklistOutage(userId);
                 }
+                if (update.hasCallbackQuery()) {
+                    messenger.answerCallback(update.getCallbackQuery().getId());
+                }
+                return;
+            }
+            if (((update.hasMessage() && isOwnersPrivateChat(update.getMessage(), userId))
+                    || (update.hasCallbackQuery() && isPrivateChatCallback(update.getCallbackQuery())))
+                    && commandHandler.notifyMaintenance(userId)) {
+                deleteRejectedCredential(update, userId);
                 if (update.hasCallbackQuery()) {
                     messenger.answerCallback(update.getCallbackQuery().getId());
                 }

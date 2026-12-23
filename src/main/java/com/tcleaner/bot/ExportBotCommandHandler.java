@@ -240,6 +240,7 @@ public class ExportBotCommandHandler {
             showPremium(userId, editMessageId, session);
             return;
         } catch (ExportJobProducer.WorkerUnavailableException ex) {
+            if (notifyMaintenance(userId)) return;
             offerRetry(chatId, editMessageId, session, periodPreset, lang, "bot.error.export_unavailable");
             return;
         } catch (IllegalStateException ex) {
@@ -401,6 +402,17 @@ public class ExportBotCommandHandler {
 
     void notifyCancellationUnavailable(long owner) {
         messenger.send(owner, i18n.msg(resolveLanguage(owner), "bot.error.internal"));
+    }
+
+    boolean notifyMaintenance(long owner) {
+        long seconds = jobProducer.maintenanceSeconds();
+        if (seconds <= 0) {
+            return false;
+        }
+        String clock = String.format(java.util.Locale.ROOT, "%02d:%02d:%02d",
+                seconds / 3600, seconds / 60 % 60, seconds % 60);
+        messenger.send(owner, i18n.msg(resolveLanguage(owner), "bot.error.maintenance", clock));
+        return true;
     }
 
     void notifyExportServiceUnavailable(long owner) {

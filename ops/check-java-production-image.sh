@@ -50,6 +50,9 @@ TELEGRAM_BOT_USERNAME=TecSmokeBot
 TELEGRAM_API_ID=12345
 TELEGRAM_API_HASH=ci-hash
 TELEGRAM_SESSION_STRING=ci-session
+TELEGRAM_FALLBACK_API_ID=
+TELEGRAM_FALLBACK_API_HASH=
+TELEGRAM_FALLBACK_SESSION_STRING=
 EOF
 compose=(docker compose --project-name tec-ci-smoke --project-directory "$root"
          -f "$root/docker-compose.prod.yml" --env-file "$env_file")

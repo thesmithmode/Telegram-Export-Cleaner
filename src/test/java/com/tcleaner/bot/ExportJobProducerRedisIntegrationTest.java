@@ -141,6 +141,25 @@ class ExportJobProducerRedisIntegrationTest {
     }
 
     @Test
+    void maintenanceRejectsBothQueuesWithoutReservingWork() {
+        String key = ExportJobProducer.MAINTENANCE_KEY;
+        redis.opsForValue().set(key, "1", Duration.ofSeconds(30));
+        try {
+            assertThat(producer.maintenanceSeconds()).isBetween(1L, 30L);
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> producer.enqueue(userId, userId, 123L))
+                    .isInstanceOf(ExportJobProducer.WorkerUnavailableException.class);
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    producer.enqueueSubscription(userId, userId, "@example", null, null, null, 123L))
+                    .isInstanceOf(ExportJobProducer.WorkerUnavailableException.class);
+            assertThat(redis.hasKey(activeExportKey())).isFalse();
+            assertThat(redis.opsForList().size(queueName)).isZero();
+            assertThat(redis.opsForList().size(queueName + "_subscription")).isZero();
+        } finally {
+            redis.delete(key);
+        }
+    }
+
+    @Test
     void invalidWorkerSessionDoesNotReserveAnExport() {
         String invalidKey = "worker:session_invalid";
         redis.opsForValue().set(invalidKey, "1", java.time.Duration.ofSeconds(30));

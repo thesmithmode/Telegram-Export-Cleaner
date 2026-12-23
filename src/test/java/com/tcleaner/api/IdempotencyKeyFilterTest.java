@@ -312,4 +312,54 @@ class IdempotencyKeyFilterTest {
 
         verify(ops).setIfAbsent(eq("idempotency:/api/convert:" + key), anyString(), any(Duration.class));
     }
+
+    @Test
+    void maintenanceRejectsBeforeReservingIdempotencyKey() throws Exception {
+        when(request.getMethod()).thenReturn("POST");
+        when(request.getRequestURI()).thenReturn("/api/convert");
+        when(redis.getExpire("tg:maintenance_until", java.util.concurrent.TimeUnit.MILLISECONDS))
+                .thenReturn(60001L);
+        filter.doFilterInternal(request, response, chain);
+        verify(response).setHeader("Retry-After", "61");
+        verify(response).setStatus(503);
+        verify(chain, never()).doFilter(request, response);
+        assertThat(responseContent.toString()).contains("maintenance");
+    }
+
+    @Test
+    void maintenanceRejectsMalformedAndStaleTaskReferences() throws Exception {
+        when(request.getMethod()).thenReturn("POST");
+        when(request.getRequestURI()).thenReturn("/api/convert");
+        when(request.getHeader("X-Export-Task")).thenReturn("invalid task", "expired");
+        when(redis.getExpire("tg:maintenance_until", java.util.concurrent.TimeUnit.MILLISECONDS))
+                .thenReturn(1L);
+        filter.doFilterInternal(request, response, chain);
+        filter.doFilterInternal(request, response, chain);
+        verify(response, org.mockito.Mockito.times(2)).setHeader("Retry-After", "1");
+        verify(redis, never()).hasKey("job:processing:invalid task");
+        verify(redis).hasKey("job:processing:expired");
+        verify(chain, never()).doFilter(request, response);
+    }
+
+    @Test
+    void absentMaintenanceDeadlineAllowsNormalConversion() throws Exception {
+        when(request.getMethod()).thenReturn("POST");
+        when(request.getRequestURI()).thenReturn("/api/convert");
+        when(redis.getExpire("tg:maintenance_until", java.util.concurrent.TimeUnit.MILLISECONDS))
+                .thenReturn(null);
+        filter.doFilterInternal(request, response, chain);
+        verify(chain).doFilter(request, response);
+    }
+
+    @Test
+    void maintenanceAllowsInFlightConversion() throws Exception {
+        when(request.getMethod()).thenReturn("POST");
+        when(request.getRequestURI()).thenReturn("/api/convert");
+        when(request.getHeader("X-Export-Task")).thenReturn("export_abc");
+        when(redis.getExpire("tg:maintenance_until", java.util.concurrent.TimeUnit.MILLISECONDS))
+                .thenReturn(100L);
+        when(redis.hasKey("job:processing:export_abc")).thenReturn(true);
+        filter.doFilterInternal(request, response, chain);
+        verify(chain).doFilter(request, response);
+    }
 }

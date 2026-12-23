@@ -65,6 +65,7 @@ public class SubscriptionScheduler {
         MDC.put("scheduler", "subscription");
         cyclesCounter.increment();
         try {
+            if (jobProducer.maintenanceSeconds() > 0) return;
             subscriptionService.reconcileScheduleLimits();
             long budget = 100 - jobProducer.getSubscriptionQueueLength();
             if (budget <= 0) {

@@ -43,7 +43,8 @@ public class BotExportStatusNotifier {
         if (payload.getTaskId() == null || payload.getTaskId().isBlank()) {
             return;
         }
-        if (type == StatsEventType.EXPORT_FAILED && ownerAlerts != null) {
+        // Account transitions already notify the owner once per outage.
+        if (type == StatsEventType.EXPORT_FAILED && ownerAlerts != null && !"Maintenance".equals(payload.getError())) {
             ownerAlerts.exportFailed(payload.getBotUserId(), payload.getError());
         }
         if (resolveMessage(payload) == null) {

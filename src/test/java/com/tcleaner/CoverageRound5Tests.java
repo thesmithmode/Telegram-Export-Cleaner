@@ -395,7 +395,7 @@ class CoverageRound5Tests {
         private void verifySubscriptionDispatch(String tid) {
             verify(redis).execute(any(org.springframework.data.redis.core.script.RedisScript.class),
                     eq(List.of("job_json:" + tid, "job_queue:" + tid, "telegram_queue_subscription",
-                            "subscription:accepted:" + tid)), anyString(), eq("3600"));
+                            "subscription:accepted:" + tid, "tg:maintenance_until")), anyString(), eq("3600"));
         }
     }
 

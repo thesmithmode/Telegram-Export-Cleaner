@@ -899,4 +899,12 @@ class SubscriptionSchedulerTest {
         sub.setLastSuccessAt(end);
         assertThat(SubscriptionScheduler.rangeStart(sub, end)).isEqualTo(regular);
     }
+
+    @Test
+    void maintenanceDoesNotClaimScheduledWindows() {
+        when(jobProducer.maintenanceSeconds()).thenReturn(90L);
+        scheduler.runDueSubscriptions();
+        verify(repository, never()).findDueForRun(any());
+        verify(jobProducer, never()).getSubscriptionQueueLength();
+    }
 }

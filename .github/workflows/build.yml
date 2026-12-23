@@ -191,6 +191,9 @@ jobs:
           TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
           TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
           TELEGRAM_SESSION_STRING: ${{ secrets.TELEGRAM_SESSION_STRING }}
+          TELEGRAM_FALLBACK_API_ID: ${{ secrets.TELEGRAM_FALLBACK_API_ID }}
+          TELEGRAM_FALLBACK_API_HASH: ${{ secrets.TELEGRAM_FALLBACK_API_HASH }}
+          TELEGRAM_FALLBACK_SESSION_STRING: ${{ secrets.TELEGRAM_FALLBACK_SESSION_STRING }}
           DASHBOARD_ADMIN_TG_ID: ${{ secrets.DASHBOARD_ADMIN_TG_ID }}
           TRAEFIK_DASHBOARD_DOMAIN: ${{ secrets.TRAEFIK_DASHBOARD_DOMAIN }}
           TRAEFIK_ACME_EMAIL: ${{ secrets.TRAEFIK_ACME_EMAIL }}
@@ -233,6 +236,9 @@ jobs:
             write_env TELEGRAM_API_ID
             write_env TELEGRAM_API_HASH
             write_env TELEGRAM_SESSION_STRING
+            write_env TELEGRAM_FALLBACK_API_ID
+            write_env TELEGRAM_FALLBACK_API_HASH
+            write_env TELEGRAM_FALLBACK_SESSION_STRING
             write_env DASHBOARD_ADMIN_TG_ID
             write_env TRAEFIK_DASHBOARD_DOMAIN
             write_env TRAEFIK_ACME_EMAIL

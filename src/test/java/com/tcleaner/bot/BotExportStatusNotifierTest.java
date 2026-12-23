@@ -26,6 +26,19 @@ import static org.mockito.Mockito.when;
 class BotExportStatusNotifierTest {
 
     @Test
+    void maintenanceDoesNotDuplicateAccountTransitionNotice() {
+        var producer = mock(ExportJobProducer.class);
+        var notifier = new BotExportStatusNotifier(producer, mock(BotMessenger.class),
+                new BotI18n(messageSource()), mock(BotUserUpserter.class));
+        var alerts = mock(OwnerAlerts.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(notifier, "ownerAlerts", alerts);
+        notifier.handle(StatsEventPayload.builder().type(StatsEventType.EXPORT_FAILED)
+                .taskId("export_paused").botUserId(42L).source("bot").error("Maintenance")
+                .queueMessageRefFinal(true).build());
+        verify(alerts, never()).exportFailed(anyLong(), anyString());
+    }
+
+    @Test
     void failureWaitsForWorkerNoticeDecision() {
         var redis = mock(org.springframework.data.redis.core.StringRedisTemplate.class);
         org.springframework.data.redis.core.ValueOperations<String,String> values =
