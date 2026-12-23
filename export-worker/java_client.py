@@ -183,6 +183,7 @@ class JavaBotClient:
         wait_for_progress_slot = kwargs.pop("_wait_for_progress_slot", False)
         abort_if = kwargs.pop("_abort_if", None)
         before_upload = kwargs.pop("_before_upload", None)
+        abort_upload = kwargs.pop("_abort_upload", None)
 
         async def admit_bot_api_call() -> None:
             if self.bot_rate_redis is None or not url.startswith("https://api.telegram.org/"):
@@ -220,20 +221,27 @@ class JavaBotClient:
 
         is_upload = url.startswith("https://api.telegram.org/") and url.endswith(("/sendDocument", "/sendMediaGroup"))
         if is_upload:
-            while True:
-                with measure("upload_wait"):
-                    await self._wait_upload_pause()
-                    deadline = self._uploads_after
-                    await admit_bot_api_call()
-                if deadline != self._uploads_after:
-                    continue
-                # Check the schedule and claim the journal after admission.
-                # A concurrent rejection during that check requires a fresh
-                # slot and a fresh check, but never a second journal claim.
-                if before_upload is not None and not await before_upload():
-                    return None
-                if deadline == self._uploads_after:
-                    break
+            try:
+                while True:
+                    with measure("upload_wait"):
+                        await self._wait_upload_pause()
+                        deadline = self._uploads_after
+                        await admit_bot_api_call()
+                    if deadline != self._uploads_after:
+                        continue
+                    # Check the schedule and claim the journal after admission.
+                    # A concurrent rejection during that check requires a fresh
+                    # slot and a fresh check, but never a second journal claim.
+                    if before_upload is not None and not await before_upload():
+                        return None
+                    if deadline == self._uploads_after:
+                        break
+            except (Exception, asyncio.CancelledError):
+                # Admission can repeat after the journal claim. Only here is it
+                # certain that no upload request has reached the transport.
+                if abort_upload is not None:
+                    await abort_upload()
+                raise
         else:
             await admit_bot_api_call()
         if abort_if and await abort_if():
@@ -1091,12 +1099,24 @@ class JavaBotClient:
         # bounded SQLite write, but unrelated exports and their leases must not.
         journal = self.scheduled_ack_journal
         if journal is None:
-            raise RuntimeError("Scheduled acknowledgement journal is unavailable")
-        async def checkpoint():
-            await asyncio.to_thread(journal.store_scheduled_ack, payload.task_id, payload.user_id, delivery_id)
-            await _confirm_document(confirm, size)
+            raise DeliveryCheckUnavailable("Scheduled acknowledgement journal is unavailable")
 
-        await complete_checkpoint(checkpoint())
+        async def checkpoint():
+            try:
+                await asyncio.to_thread(journal.store_scheduled_ack, payload.task_id, payload.user_id, delivery_id)
+            except Exception as exc:
+                # The worker can persist the missing ACK with the success receipt.
+                # Never turn an accepted document into a delivery failure.
+                if confirm is None:
+                    raise DeliveryCheckUnavailable("Scheduled acknowledgement not saved") from exc
+                logger.exception("Deferring scheduled acknowledgement for %s", payload.task_id)
+                payload._pending_ack_id = delivery_id
+                await _confirm_document(confirm, size)
+                return False
+            await _confirm_document(confirm, size)
+            return True
+
+        return await complete_checkpoint(checkpoint())
 
     async def _record_completion(self, payload, journal=None, *, cancelled=False):
         def record():
@@ -1342,8 +1362,8 @@ class JavaBotClient:
                 return False
             confirm = _document_confirmation.get()
             if state == "ready":
-                await self._checkpoint_scheduled_delivery(payload, result["deliveryId"], size, confirm)
-                await self._ack_scheduled_delivery(payload.task_id, owner, result["deliveryId"])
+                if await self._checkpoint_scheduled_delivery(payload, result["deliveryId"], size, confirm):
+                    await self._ack_scheduled_delivery(payload.task_id, owner, result["deliveryId"])
             else:
                 await _confirm_document(confirm, size)
             # Persist the final outcome before any cancellable receipt writes.

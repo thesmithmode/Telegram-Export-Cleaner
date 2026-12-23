@@ -1085,10 +1085,12 @@ class ExportWorker:
 
     async def _remember_confirmed_delivery(
         self, job: ExportRequest, messages_count: int, bytes_count: Optional[int],
+        pending_ack_id: Optional[str] = None,
     ) -> dict:
-        return await self._remember_terminal_result(
-            job, {"messages_count": messages_count, "bytes_count": bytes_count},
-        )
+        receipt = {"messages_count": messages_count, "bytes_count": bytes_count}
+        if pending_ack_id is not None:
+            receipt["pending_ack_id"] = pending_ack_id
+        return await self._remember_terminal_result(job, receipt)
 
     async def _remember_terminal_result(
         self, job: ExportRequest, receipt: dict, *, notify_on_recovery: bool = False, denied: bool = False,
@@ -1147,6 +1149,18 @@ class ExportWorker:
                     self._pending_deliveries.pop(job.task_id, None)
                     return await self._finalize_cancelled_job(job)
             else:
+                if "pending_ack_id" in receipt:
+                    if not self._delivery_journal:
+                        return False
+
+                    async def restore_ack():
+                        await asyncio.to_thread(
+                            self._delivery_journal.store_scheduled_ack,
+                            job.task_id, job.user_id, receipt["pending_ack_id"], receipt=receipt,
+                        )
+                        del receipt["pending_ack_id"]
+
+                    await complete_checkpoint(restore_ack())
                 finalized = await self.queue_consumer.mark_job_completed(
                     job.task_id, bot_user_id=job.user_id, subscription_id=job.subscription_id,
                     messages_count=receipt["messages_count"], bytes_count=receipt["bytes_count"],
@@ -1289,7 +1303,7 @@ class ExportWorker:
         async def confirm_document(size: int) -> None:
             nonlocal receipt
             if receipt is None:
-                receipt = await self._remember_confirmed_delivery(job, msg_count, size)
+                receipt = await self._remember_confirmed_delivery(job, msg_count, size, payload._pending_ack_id)
 
         payload._before_scheduled_wait = before_scheduled_wait
         payload._before_delivery = before_delivery

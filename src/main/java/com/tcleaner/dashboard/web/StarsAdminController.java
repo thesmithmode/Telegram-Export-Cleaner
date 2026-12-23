@@ -110,7 +110,7 @@ public class StarsAdminController {
     public record Overview(Summary summary, Page<Order> orders) { }
     public record PaymentReview(String charge, String owner, int price, Long created, Long retryAfter, String kind, String username) { }
     public record Balance(long owner, String source, String planId, long expires, int remaining, int quota,
-                          String status, String grantId, boolean lifetimePremium, boolean temporaryPremium, String username) { }
+                          String status, String grantId, String orderRef, boolean lifetimePremium, boolean temporaryPremium, String username) { }
     public record Usage(long id, long owner, long created, String kind, String planId, int delta,
                         int bytes, int tokens, int cached, int output, String actor, String reason, String username) { }
     public record Plan(String id, int price, int quota, boolean enabled, int revision,
@@ -303,21 +303,21 @@ public class StarsAdminController {
                        CASE WHEN f.expires=0 OR f.expires>unixepoch() THEN f.quota
                             WHEN p.enabled=0 THEN 0 ELSE COALESCE(o.quota,p.quota) END quota,
                        CASE WHEN f.expires>unixepoch() THEN 'ACTIVE' ELSE 'READY' END status,
-                       NULL grant_id
+                       NULL grant_id,NULL order_ref
                 FROM recap_free f JOIN recap_plans p ON p.id='free'
                 LEFT JOIN recap_overrides o ON o.owner=f.owner AND o.plan_id=p.id
                 WHERE (?=0 OR f.owner=?)
                 UNION ALL
                 SELECT owner,'paid',COALESCE(plan_id,'legacy'),expires,remaining,quota,
-                       CASE WHEN expires>unixepoch()+2592000 THEN 'QUEUED' ELSE 'ACTIVE' END,NULL
+                       CASE WHEN expires>unixepoch()+2592000 THEN 'QUEUED' ELSE 'ACTIVE' END,NULL,admin_ref
                 FROM recap_orders WHERE charge IS NOT NULL AND refunded=0 AND expires>unixepoch()
                   AND (?=0 OR owner=?)
                 UNION ALL
                 SELECT owner,CASE WHEN plan_id='compensation' OR EXISTS(SELECT 1 FROM recap_compensation_awards a WHERE a.grant_id=recap_grants.id) THEN 'compensation' ELSE 'gift' END,plan_id,expires,remaining,quota,
-                       CASE WHEN expires>unixepoch() THEN 'ACTIVE' ELSE 'EXPIRED' END,id
+                       CASE WHEN expires>unixepoch() THEN 'ACTIVE' ELSE 'EXPIRED' END,id,NULL
                 FROM recap_grants WHERE revoked=0 AND expires>unixepoch() AND (?=0 OR owner=?)
                 UNION ALL
-                SELECT owner,'premium','premium',0,0,0,'ACTIVE',NULL
+                SELECT owner,'premium','premium',0,0,0,'ACTIVE',NULL,NULL
                 FROM export_premium WHERE history_access=1 AND (?=0 OR owner=?)
                 """;
         Long total = db.queryForObject("SELECT COUNT(*) FROM (" + union + ")", Long.class,
@@ -326,11 +326,12 @@ public class StarsAdminController {
                 SELECT rights.*, (SELECT username FROM bot_users u WHERE u.bot_user_id=rights.owner) username,
                        EXISTS(SELECT 1 FROM export_premium p WHERE p.owner=rights.owner AND p.history_access=1) lifetime_premium,
                        EXISTS(SELECT 1 FROM recap_grants g WHERE g.id=rights.grant_id AND g.full_history=1) temporary_premium
-                FROM (%s) rights ORDER BY owner,source,expires LIMIT ? OFFSET ?
+                FROM (%s) rights ORDER BY owner,source,expires,grant_id,order_ref LIMIT ? OFFSET ?
                 """.formatted(union),
                 (rs, row) -> new Balance(rs.getLong("owner"), rs.getString("source"), rs.getString("plan_id"),
                         rs.getLong("expires"), rs.getInt("remaining"), rs.getInt("quota"), rs.getString("status"),
-                        rs.getString("grant_id"), rs.getBoolean("lifetime_premium"), rs.getBoolean("temporary_premium"), rs.getString("username")),
+                        rs.getString("grant_id"), rs.getString("order_ref"),
+                        rs.getBoolean("lifetime_premium"), rs.getBoolean("temporary_premium"), rs.getString("username")),
                 filter, filter, filter, filter, filter, filter, filter, filter, size,
                 (long) page * size);
         long count = total == null ? 0 : total;
@@ -422,7 +423,7 @@ public class StarsAdminController {
                 (rs, row) -> new Override(rs.getLong(1), rs.getString(2), rs.getInt(3)), owner);
     }
 
-    public record BalanceChange(long owner, String source, String planId, long expires, String grantId,
+    public record BalanceChange(long owner, String source, String planId, long expires, String grantId, String orderRef,
                                 String operation, int amount, int expectedRemaining, String reason) { }
 
     @PostMapping("/api/stars/balance")
@@ -441,16 +442,24 @@ public class StarsAdminController {
         String source = request.source();
         String planId = source.equals("free") ? "free" : request.planId();
         if (planId == null || planId.isBlank() || planId.length() > 40) throw new IllegalArgumentException("Invalid plan");
+        String orderId = null;
         Integer quota;
         if (source.equals("free")) {
             quota = db.query("SELECT quota FROM recap_free WHERE owner=?", (rs, row) -> rs.getInt(1), user)
                     .stream().findFirst().orElseGet(() -> db.queryForObject(
                             "SELECT quota FROM recap_plans WHERE id='free'", Integer.class));
         } else if (source.equals("paid")) {
-            quota = db.query("""
-                SELECT quota FROM recap_orders WHERE owner=? AND COALESCE(plan_id,'legacy')=? AND expires=?
-                  AND charge IS NOT NULL AND refunded=0 AND expires>unixepoch() LIMIT 1
-                """, (rs, row) -> rs.getInt(1), user, planId, request.expires()).stream().findFirst().orElse(null);
+            // Older clients omit the reference. Resolve only an unambiguous period before writing.
+            record Period(String id, int quota) { }
+            var matches = db.query("""
+                SELECT id,quota FROM recap_orders WHERE owner=? AND COALESCE(plan_id,'legacy')=? AND expires=?
+                  AND charge IS NOT NULL AND refunded=0 AND expires>unixepoch()
+                  AND (? IS NULL OR admin_ref=?) LIMIT 2
+                """, (rs, row) -> new Period(rs.getString(1), rs.getInt(2)),
+                    user, planId, request.expires(), request.orderRef(), request.orderRef());
+            if (matches.size() != 1) return ResponseEntity.status(HttpStatus.CONFLICT).build();
+            orderId = matches.getFirst().id();
+            quota = matches.getFirst().quota();
         } else {
             quota = db.query("SELECT quota FROM recap_grants WHERE id=? AND owner=? AND revoked=0 AND plan_id<>'compensation' AND NOT EXISTS (SELECT 1 FROM recap_compensation_awards a WHERE a.grant_id=recap_grants.id)",
                     (rs, row) -> rs.getInt(1), request.grantId(), user).stream().findFirst().orElse(null);
@@ -486,9 +495,9 @@ public class StarsAdminController {
                          WHERE p.id='free') END=?
                     """, next, next, old, user, request.expires(), old);
             case "paid" -> db.update("""
-                    UPDATE recap_orders SET remaining=? WHERE owner=? AND COALESCE(plan_id,'legacy')=? AND expires=?
+                    UPDATE recap_orders SET remaining=? WHERE id=? AND owner=? AND COALESCE(plan_id,'legacy')=? AND expires=?
                       AND remaining=? AND charge IS NOT NULL AND refunded=0 AND expires>unixepoch()
-                    """, next, user, planId, request.expires(), old);
+                    """, next, orderId, user, planId, request.expires(), old);
             case "gift" -> db.update("""
                     UPDATE recap_grants SET remaining=?,quota=MAX(quota,?) WHERE id=? AND owner=? AND remaining=?
                       AND revoked=0 AND expires>unixepoch() AND plan_id<>'compensation'

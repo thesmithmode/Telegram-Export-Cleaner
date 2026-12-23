@@ -1,3 +1,4 @@
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -5,6 +6,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 import httpx
 
+from delivery_journal import ScheduledDeliveryJournal
 from scheduled_delivery import DeliveryCheckUnavailable, chunks, confirmed_ids, deliver, groups
 from java_client import JavaBotClient, ScheduleCancelled
 
@@ -442,3 +444,66 @@ async def test_scheduled_upload_flood_wait_is_measured_before_rechecking_schedul
     begin.assert_awaited_once()
     assert "upload_wait_ms=1000 " in caplog.text
     assert "upload_429_count=1 " in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [1, 2])
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_interrupted_readmission_releases_unsent_upload(tmp_path, count, cancel):
+    post = AsyncMock(return_value=httpx.Response(429, json={
+        "ok": False, "error_code": 429, "parameters": {"retry_after": 1},
+    }))
+    client = make_client(post)
+    journal = ScheduledDeliveryJournal(tmp_path / "parts.db")
+    doc = tmp_path / "export.txt"
+    doc.write_text("export")
+    waiting = asyncio.Event()
+
+    async def current():
+        # A concurrent upload is throttled while this batch checks its schedule.
+        await client._post("https://api.telegram.org/bottest/sendDocument", data={"chat_id": 11})
+        return True
+
+    async def wait():
+        if client._uploads_after and cancel:
+            waiting.set()
+            await asyncio.Future()
+
+    client._wait_upload_pause = wait
+    if not cancel:
+        client.bot_rate_redis = SimpleNamespace(eval=AsyncMock(side_effect=[0, 0, TimeoutError()]))
+    task = asyncio.create_task(deliver(client, journal, "job", 42, [(doc, "f.txt")] * count, check_current=current))
+    if cancel:
+        await asyncio.wait_for(waiting.wait(), 2)
+        task.cancel()
+    with pytest.raises(asyncio.CancelledError if cancel else DeliveryCheckUnavailable):
+        await task
+    assert [call.kwargs["data"]["chat_id"] for call in post.await_args_list] == [11]
+    assert await journal.claim("job:files:0") == "new"
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_unsent_release_does_not_release_twice(tmp_path):
+    client = make_client(AsyncMock())
+    path = tmp_path / "export.txt"
+    path.write_text("export")
+    journal = ScheduledDeliveryJournal(tmp_path / "parts.db")
+    release = journal.release_unsent
+
+    async def current():
+        if client._uploads_after:
+            return False
+        client._uploads_after = 1  # expired pause, admission must still repeat
+        return True
+
+    async def interrupted_release(key):
+        await release(key)
+        if journal.release_unsent.await_count == 1:
+            task.cancel()
+
+    journal.release_unsent = AsyncMock(side_effect=interrupted_release)
+    task = asyncio.create_task(deliver(client, journal, "job", 42, [(path, path.name)], check_current=current))
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    client._http_client.post.assert_not_awaited()
+    journal.release_unsent.assert_awaited_once_with("job:files:0")

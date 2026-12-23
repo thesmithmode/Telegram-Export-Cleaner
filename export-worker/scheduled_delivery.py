@@ -12,6 +12,8 @@ from contextlib import ExitStack
 
 import httpx
 
+from delivery_journal import complete_checkpoint
+
 
 class DeliveryCheckUnavailable(RuntimeError):
     """The schedule could not be checked; delivery may already have started."""
@@ -123,24 +125,30 @@ async def deliver(client, journal, run_key, chat_id, files, text=None, check_cur
         key = f'{run_key}:files:{index}'
         state = None
 
+        async def abort_upload():
+            nonlocal state
+            if state == 'new':
+                # Cancellation may re-enter this cleanup after the delete commits.
+                state = None
+                await complete_checkpoint(journal.release_unsent(key))
+
+        async def claim_upload():
+            nonlocal state
+            state = await journal.claim(key)
+
         async def before_upload():
             nonlocal state, began_delivery
-            current = False
-            try:
-                current = await check_current_run(check_current)
-            finally:
-                # Only a second preflight after a concurrent 429 can own a
-                # fresh claim here. No HTTP request has left this batch yet.
-                if state == 'new' and not current:
-                    await journal.release_unsent(key)
-            if not current:
+            if not await check_current_run(check_current):
+                await abort_upload()
                 state = 'cancelled'
                 return False
             if state is None:
                 if index == 0 and not began_delivery and before_send is not None:
                     await before_send()
                     began_delivery = True
-                state = await journal.claim(key)
+                # Cancellation cannot stop a SQLite write in a worker thread.
+                # Learn whether we own the claim before abort_upload runs.
+                await complete_checkpoint(claim_upload())
             return state == 'new'
 
         async def post_files():
@@ -155,7 +163,7 @@ async def deliver(client, journal, run_key, chat_id, files, text=None, check_cur
                     return await client._post(
                         f'https://api.telegram.org/bot{client.bot_token}/sendDocument',
                         data=data, files={'document': (uploads[0][0], uploads[0][1], 'text/plain')},
-                        timeout=client._tg_timeout, _before_upload=before_upload)
+                        timeout=client._tg_timeout, _before_upload=before_upload, _abort_upload=abort_upload)
                 else:
                     media = [{'type': 'document', 'media': f'attach://file{i}'} for i in range(size)]
                     if index == 0 and caption:
@@ -164,7 +172,7 @@ async def deliver(client, journal, run_key, chat_id, files, text=None, check_cur
                         f'https://api.telegram.org/bot{client.bot_token}/sendMediaGroup',
                         data={'chat_id': chat_id, 'media': json.dumps(media, ensure_ascii=False)},
                         files={f'file{i}': (name, stream, 'text/plain') for i, (name, stream) in enumerate(uploads)},
-                        timeout=client._tg_timeout, _before_upload=before_upload)
+                        timeout=client._tg_timeout, _before_upload=before_upload, _abort_upload=abort_upload)
         try:
             response = await submit_part(post_files, upload=True)
         except (ScheduleCancelled, DeliveryCheckUnavailable):

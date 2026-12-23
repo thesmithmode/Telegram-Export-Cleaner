@@ -197,12 +197,18 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
     document.createTextNode = text => Object.assign(new Element("text"), {textContent: text});
     window.Dashboard.createElement = (tag, props, ...children) =>
         Object.assign(new Element(tag), props, {children});
+    const rights = [{...balance, orderRef: "b".repeat(32)}, ...Array.from({length: 101}, (_, i) =>
+        ({...balance, source: "gift", grantId: "gift-" + i}))];
     window.Dashboard.fetchJson = async (url, params) => {
         if (params) assert.equal(params.owner, "42");
+        if (url.endsWith("/rights")) {
+            const {page = 0, size} = params;
+            return {content: rights.slice(page * size, (page + 1) * size), number: page, totalPages: 2};
+        }
         const data = {"users/42": {user: {status: "paid", username: "test"}, counts: {}, modernRights: true,
             purchases: [{...balance, id: "b".repeat(32), plan: "plus", price: 99, compensations: 2,
                 expires: Date.now() / 1000 + 100, created: 1}], gifts: [], compensations: []},
-            rights: {content: [balance, {...balance, source: "gift", grantId: "gift-1"}]}, usage: {content: []},
+            usage: {content: []},
             plans, overrides: [{planId: "plus", quota: 150}], account: {remainingCredits: 3, remainingFree: 10}};
         return data[url.slice("/dashboard/api/stars/".length)];
     };
@@ -220,6 +226,7 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
     require(process.cwd() + "/" + path + "static/dashboard/js/pages/owner-detail.js");
     await ready;
     const card = byId("owner-detail-content");
+    assert.equal(card.all("button").filter(b => b.text === "Отозвать подарок").length, 101);
     assert.match(byId("user-identity").textContent, /@test · ID 42/);
     const history = card.all("button").find(b => b.text === "Выдать всю историю");
     await decline(() => history.click(), /@test · ID 42/);
@@ -231,6 +238,10 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
         {remaining: 3, version: 2}]);
     window.prompt = () => "mistake";
     await decline(() => card.all("button").find(b => b.text === "Отозвать подарок").click(), /ID 42.*Подарок.*mistake/s);
+    card.all("button").filter(b => b.text === "Отозвать подарок").at(-1).click();
+    await accept();
+    assert.deepEqual(posts.pop(), ["/dashboard/api/stars/gift/revoke",
+        {owner: 42, grantId: "gift-100", reason: "mistake"}]);
     const personal = card.all("form")[1];
     ["plus", "200", "new limit"].forEach((value, i) => personal.children[i].value = value);
     await decline(() => personal.onsubmit({preventDefault() {}}), /ID 42.*plus.*150 → 200/s);
@@ -272,7 +283,7 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
     edit.onsubmit({preventDefault() {}});
     await accept();
     assert.deepEqual(posts.pop(), ["/dashboard/api/stars/balance", {owner: 42, source: "paid",
-        planId: "plus", expires: 2000000000, grantId: null, operation: "add", amount: 2,
+        planId: "plus", expires: 2000000000, grantId: null, orderRef: "b".repeat(32), operation: "add", amount: 2,
         expectedRemaining: 3, reason: "manual correction"}]);
 
     const mass = name => byId("mass-compensation-" + name);
