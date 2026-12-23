@@ -100,7 +100,7 @@ async def deliver(client, journal, run_key, chat_id, files, text=None, check_cur
     batches = [1] if len(files) == 1 else list(groups(len(files)))
     began_delivery = False
 
-    async def submit_part(request):
+    async def submit_part(request, *, upload=False):
         nonlocal state
         for attempt in range(3):
             response = await request()
@@ -113,7 +113,10 @@ async def deliver(client, journal, run_key, chat_id, files, text=None, check_cur
             state = None
             if attempt == 2:
                 raise DeliveryCheckUnavailable("Scheduled part repeatedly rejected by rate limit")
-            await asyncio.sleep(delay)
+            # Uploads are paced by _post on the next attempt. This keeps the
+            # shared pause and upload_wait measurement in one place.
+            if not upload:
+                await asyncio.sleep(delay)
 
     offset = 0
     for index, size in enumerate(batches):
@@ -163,7 +166,7 @@ async def deliver(client, journal, run_key, chat_id, files, text=None, check_cur
                         files={f'file{i}': (name, stream, 'text/plain') for i, (name, stream) in enumerate(uploads)},
                         timeout=client._tg_timeout, _before_upload=before_upload)
         try:
-            response = await submit_part(post_files)
+            response = await submit_part(post_files, upload=True)
         except (ScheduleCancelled, DeliveryCheckUnavailable):
             raise
         except Exception as exc:

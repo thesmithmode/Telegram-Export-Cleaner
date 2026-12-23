@@ -293,6 +293,7 @@ async def test_schedule_cancelled_is_not_a_check_failure(tmp_path):
 @pytest.mark.parametrize("kind", ["document", "album", "text"])
 @pytest.mark.parametrize("active", [True, False])
 async def test_explicit_flood_wait_retries_only_rejected_part_after_check(tmp_path, monkeypatch, kind, active):
+    import java_client
     from delivery_journal import ScheduledDeliveryJournal
 
     path = tmp_path / "export.txt"
@@ -307,6 +308,7 @@ async def test_explicit_flood_wait_retries_only_rejected_part_after_check(tmp_pa
     requests = []
     accepted = []
     current = True
+    elapsed = 0
 
     async def post(url, **kwargs):
         method = url.rsplit("/", 1)[-1]
@@ -318,13 +320,15 @@ async def test_explicit_flood_wait_retries_only_rejected_part_after_check(tmp_pa
         accepted.append(method)
         return response(messages(2) if method == "sendMediaGroup" else {"message_id": len(requests) + 9})
 
-    async def wait(_):
-        nonlocal current
+    async def wait(seconds):
+        nonlocal current, elapsed
+        elapsed += seconds
         current = active
 
     async def is_current():
         return current
 
+    monkeypatch.setattr(java_client, "time", SimpleNamespace(monotonic=lambda: elapsed))
     monkeypatch.setattr("asyncio.sleep", wait)
     client = make_client(post)
     begin = AsyncMock()
@@ -368,6 +372,7 @@ async def test_unconfirmed_flood_wait_never_replays_an_ambiguous_part(tmp_path, 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("lost", [False, True])
 async def test_repeated_or_ambiguous_reply_after_flood_wait(tmp_path, monkeypatch, lost):
+    import java_client
     from delivery_journal import ScheduledDeliveryJournal
 
     path = tmp_path / "export"
@@ -375,7 +380,12 @@ async def test_repeated_or_ambiguous_reply_after_flood_wait(tmp_path, monkeypatc
     journal = ScheduledDeliveryJournal(tmp_path / "receipts.db")
     refusal = httpx.Response(429, json={"ok": False, "error_code": 429, "parameters": {"retry_after": 1}})
     post = AsyncMock(side_effect=[refusal, httpx.ReadTimeout("response lost")] if lost else [refusal] * 3)
-    monkeypatch.setattr("asyncio.sleep", AsyncMock())
+    elapsed = 0
+    async def wait(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+    monkeypatch.setattr(java_client, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    monkeypatch.setattr("asyncio.sleep", wait)
     client = make_client(post)
     if lost:
         for _ in range(2):
@@ -386,3 +396,49 @@ async def test_repeated_or_ambiguous_reply_after_flood_wait(tmp_path, monkeypatc
             await deliver(client, journal, "run", 42, [(path, "export")])
         assert post.await_count == 3
         assert await journal.claim("run:files:0") == "new"  # no false "maybe received"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [1, 2])
+@pytest.mark.parametrize("active", [True, False])
+async def test_scheduled_upload_flood_wait_is_measured_before_rechecking_schedule(tmp_path, monkeypatch, caplog, count, active):
+    import logging
+    import export_timing
+    import java_client
+    from delivery_journal import ScheduledDeliveryJournal
+
+    path = tmp_path / "export.txt"
+    path.write_text("synthetic")
+    journal = ScheduledDeliveryJournal(tmp_path / "receipts.db")
+    elapsed = 0
+    requests = []
+    checks = []
+
+    async def pause(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    async def current():
+        checks.append(elapsed)
+        return active or elapsed == 0
+
+    async def post(url, **kwargs):
+        requests.append(elapsed)
+        if len(requests) == 1:
+            return httpx.Response(429, json={"ok": False, "error_code": 429, "parameters": {"retry_after": 1}})
+        return response(messages(count) if count > 1 else {"message_id": 1})
+
+    monkeypatch.setattr(java_client, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    monkeypatch.setattr(export_timing, "monotonic_ns", lambda: int(elapsed * 1_000_000_000))
+    monkeypatch.setattr("asyncio.sleep", pause)
+    caplog.set_level(logging.INFO)
+    begin = AsyncMock()
+    with export_timing.measure_export(SimpleNamespace(task_id="run")):
+        result = await deliver(make_client(post), journal, "run", 42, [(path, "file")] * count,
+                               check_current=current, before_send=begin)
+    assert result == ("confirmed" if active else "cancelled")
+    assert requests == ([0, 1] if active else [0])
+    assert checks == [0, 1]
+    begin.assert_awaited_once()
+    assert "upload_wait_ms=1000 " in caplog.text
+    assert "upload_429_count=1 " in caplog.text
