@@ -105,6 +105,22 @@ backup_db() (
         return 1
     fi
 
+    # A swapped or newly re-opened worker DB can pass integrity_check. Check
+    # the original journal schema, common to all supported versions, and reject
+    # a file containing both identities before it can replace a good backup.
+    local marker foreign presence
+    case "$name" in
+        scheduled-delivery) marker='part_key,message_ids FROM scheduled_delivery_parts'; foreign=confirmed_deliveries ;;
+        delivery-finalizations) marker='task_id,payload FROM confirmed_deliveries'; foreign=scheduled_delivery_parts ;;
+    esac
+    if [[ -n "${marker:-}" ]]; then
+        if ! presence=$(sqlite3 -readonly -bail "$tmp" "SELECT $marker LIMIT 0;
+                SELECT count(*) FROM sqlite_master WHERE name='$foreign';") || [[ "$presence" != 0 ]]; then
+            echo "ERROR: wrong worker journal schema for $name" >&2
+            return 1
+        fi
+    fi
+
     # A newly initialized, unrelated SQLite file can also pass integrity_check.
     if [[ "$name" == dashboard && ${REQUIRE_DASHBOARD_DB:-1} != 0 ]]; then
         if ! sqlite3 -readonly "$tmp" 'SELECT charge, remaining FROM recap_orders LIMIT 0;'; then

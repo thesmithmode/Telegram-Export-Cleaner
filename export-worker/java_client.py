@@ -249,7 +249,8 @@ class JavaBotClient:
             count = len(kwargs.get("files", {}))
             if response.status_code == 429:
                 record_upload(0, throttled=True)
-                if delay := _short_retry_after(response):
+                # A delay hint can pace other uploads, never authorize replay.
+                if delay := _short_retry_after(response, require_rejection=False):
                     self._uploads_after = max(self._uploads_after, time.monotonic() + delay)
             elif count and confirmed_ids(response, count):
                 record_upload(count)
@@ -1666,17 +1667,8 @@ class JavaBotClient:
     @staticmethod
     def _confirmed_message_id(response: httpx.Response) -> Optional[int]:
         """Only an accepted Telegram Message confirms a terminal delivery."""
-        if response.status_code != 200:
-            return None
-        try:
-            body = response.json()
-        except ValueError:
-            return None
-        if not isinstance(body, dict) or body.get("ok") is not True:
-            return None
-        result = body.get("result")
-        message_id = result.get("message_id") if isinstance(result, dict) else None
-        return message_id if type(message_id) is int and message_id > 0 else None
+        ids = confirmed_ids(response, 1)
+        return ids[0] if ids else None
 
     async def _send_single_file(
         self, chat_id, task_id, document, filename, caption, sent_messages=None, *, complete_bytes=None, reply_markup=None,
