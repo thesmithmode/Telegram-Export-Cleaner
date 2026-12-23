@@ -691,11 +691,19 @@ class SubscriptionServiceTest {
         assertThat(subscriptionService.claimRun(sub.getId(), sub.getVersion())).isTrue();
         var pending = subscriptionRepo.findById(sub.getId()).orElseThrow();
         assertThat(pending.isDispatchPending()).isTrue();
+        Instant oldRun = pending.getLastRunAt();
         assertThat(subscriptionService.finishDispatch(sub.getId(), pending.getLastRunAt().minusSeconds(1))).isFalse();
         subscriptionService.pause(sub.getId());
         var resumed = subscriptionService.resume(sub.getId());
         assertThat(resumed.isDispatchPending()).isFalse();
-        assertThat(subscriptionService.finishDispatch(sub.getId(), pending.getLastRunAt())).isFalse();
+        assertThat(resumed.isDispatchRevoked()).isTrue();
+        assertThat(resumed.getLastRunAt()).isEqualTo(oldRun);
+        assertThat(subscriptionService.finishDispatch(sub.getId(), oldRun)).isFalse();
+        subscriptionRepo.flush();
+        assertThat(subscriptionService.claimRun(sub.getId(), resumed.getVersion(), oldRun.plusSeconds(1))).isTrue();
+        var next = subscriptionRepo.findById(sub.getId()).orElseThrow();
+        assertThat(next.isDispatchRevoked()).isFalse();
+        assertThat(next.isDispatchPending()).isTrue();
     }
 
     @Test
