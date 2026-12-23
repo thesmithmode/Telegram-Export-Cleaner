@@ -345,6 +345,33 @@ exec /usr/bin/rm "$@"
                     self.assertEqual(previous.read_bytes(), original)
             swapped.write_bytes(saved)
 
+    def test_invalid_worker_keys_or_columns_cannot_displace_a_valid_backup(self):
+        parts = self.cache.with_name("scheduled-delivery.db")
+        finals = self.cache.with_name("delivery-finalizations.db")
+        ScheduledDeliveryJournal(parts)
+        DeliveryJournal(finals).store_scheduled_ack("run", 42, "receipt")
+        self.assertEqual(self.backup().returncode, 0)
+        previous = next(self.backups.glob("worker-journals-*.tar"))
+        original = previous.read_bytes()
+        for path, damage in (
+            (parts, "ALTER TABLE scheduled_delivery_parts RENAME TO old; "
+                    "CREATE TABLE scheduled_delivery_parts AS SELECT * FROM old"),
+            (parts, "ALTER TABLE scheduled_completions DROP COLUMN parts_snapshot"),
+            (finals, "ALTER TABLE scheduled_delivery_acks DROP COLUMN delivery_id"),
+            (finals, "ALTER TABLE scheduled_ack_retry DROP COLUMN next_attempt"),
+            (finals, "ALTER TABLE confirmed_deliveries RENAME TO old; "
+                     "CREATE TABLE confirmed_deliveries(task_id TEXT, payload TEXT, PRIMARY KEY(task_id,payload))"),
+        ):
+            with self.subTest(damage=damage):
+                saved = path.read_bytes()
+                with sqlite3.connect(path) as db:
+                    db.executescript(damage)
+                result = self.backup()
+                path.write_bytes(saved)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(list(self.backups.glob("worker-journals-*.tar")), [previous])
+                self.assertEqual(previous.read_bytes(), original)
+
     def test_pre_upgrade_worker_journals_remain_eligible_for_backup(self):
         # Earliest supported versions predate the completion and ACK tables.
         with sqlite3.connect(self.cache.with_name("scheduled-delivery.db")) as db:

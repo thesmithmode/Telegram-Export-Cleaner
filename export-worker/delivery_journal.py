@@ -49,7 +49,9 @@ class DeliveryJournal:
     def valid_delivery_id(value) -> bool:
         return isinstance(value, str) and bool(value.strip())
 
-    def store_scheduled_ack(self, task_id: str, owner: int, delivery_id: str) -> None:
+    def store_scheduled_ack(
+        self, task_id: str, owner: int, delivery_id: str, *, receipt: dict | None = None,
+    ) -> None:
         ScheduledDeliveryJournal._validate_key(task_id)
         if type(owner) is not int or owner <= 0 or not self.valid_delivery_id(delivery_id):
             raise ValueError("invalid scheduled acknowledgement")
@@ -59,6 +61,12 @@ class DeliveryJournal:
             row = db.execute("SELECT owner, delivery_id FROM scheduled_delivery_acks WHERE task_id=?", (task_id,)).fetchone()
             if row != (owner, delivery_id):
                 raise RuntimeError("scheduled acknowledgement conflicts with journal")
+            if receipt is not None:
+                # Move the fallback into the ACK queue atomically. A restart
+                # after Java accepts it must not recreate it from the receipt.
+                restored = {k: v for k, v in receipt.items() if k != "pending_ack_id"}
+                db.execute("INSERT OR REPLACE INTO confirmed_deliveries VALUES (?, ?)",
+                           (task_id, json.dumps(restored)))
 
     def pending_scheduled_acks(self, *, due_only: bool = False) -> list[tuple[str, int, str]]:
         with closing(sqlite3.connect(self.path, timeout=30)) as db, db:

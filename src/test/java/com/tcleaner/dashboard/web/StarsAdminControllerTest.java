@@ -486,6 +486,30 @@ class StarsAdminControllerTest {
     }
 
     @Test
+    void paidBalanceTargetsOneOrderEvenWhenPeriodsCoincide() throws Exception {
+        long expiry = db.queryForObject("SELECT expires FROM recap_orders WHERE admin_ref=?", Long.class, ACTIVE);
+        db.update("UPDATE recap_orders SET owner=42,expires=?,remaining=1 WHERE admin_ref=?", expiry, EXPIRED);
+        String change = """
+                {"owner":42,"source":"paid","planId":"legacy","expires":%d,"operation":"add",
+                 "amount":3,"expectedRemaining":1,"reason":"correction","orderRef":%s}
+                """;
+        postJson(API + "/balance", change.formatted(expiry, "null")).andExpect(status().isConflict());
+        assertThat(db.queryForList("SELECT remaining FROM recap_orders WHERE owner=42", Integer.class))
+                .containsExactly(1, 1);
+        for (int page = 0; page < 2; page++) {
+            mvc.perform(get(API + "/rights").param("owner", "42").param("size", "1")
+                            .param("page", Integer.toString(page)).with(user(DashboardTestUsers.admin())))
+                    .andExpect(jsonPath("$.content[0].orderRef").value(page == 0 ? ACTIVE : EXPIRED));
+        }
+        String targeted = change.formatted(expiry, "\"" + EXPIRED + "\"");
+        postJson(API + "/balance", targeted).andExpect(status().isNoContent());
+        postJson(API + "/balance", targeted).andExpect(status().isConflict());
+        assertThat(db.queryForList("SELECT remaining FROM recap_orders WHERE owner=42 ORDER BY admin_ref", Integer.class))
+                .containsExactly(1, 4);
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM recap_usage WHERE reason='correction'", Integer.class)).isOne();
+    }
+
+    @Test
     void freePaidAndGiftBalancesAreVersionedAndAudited() throws Exception {
         postJson(API + "/balance", "{\"owner\":42,\"source\":\"free\",\"planId\":\"free\",\"expires\":0,\"operation\":\"add\",\"amount\":4,\"expectedRemaining\":0,\"reason\":\"initial grant\"}")
                 .andExpect(status().isNoContent());
@@ -739,7 +763,7 @@ class StarsAdminControllerTest {
     @Test
     void addingBalanceDoesNotRepricePaidPeriod() {
         long expires = db.queryForObject("SELECT expires FROM recap_orders WHERE admin_ref=?", Long.class, ACTIVE);
-        var change = new StarsAdminController.BalanceChange(42, "paid", "legacy", expires, null, "add", 100, 1, "extra");
+        var change = new StarsAdminController.BalanceChange(42, "paid", "legacy", expires, null, ACTIVE, "add", 100, 1, "extra");
         assertThat(controller.balance(DashboardTestUsers.admin(), change).getStatusCode().value()).isEqualTo(204);
         assertThat(db.queryForObject("SELECT quota FROM recap_orders WHERE admin_ref=?", Integer.class, ACTIVE)).isEqualTo(6);
     }

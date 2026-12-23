@@ -69,6 +69,47 @@ fi
 
 had_error=0
 
+# integrity_check cannot detect a lost delivery fence or a swapped journal.
+# Older workers did not yet have the ACK, backoff and completion tables.
+check_worker_journal() {
+    python3 - "$1" "$2" <<'PYJOURNAL'
+import sqlite3
+import sys
+from contextlib import closing
+from pathlib import Path
+
+path, kind = sys.argv[1:]
+schemas = {
+    "scheduled-delivery": {
+        "scheduled_delivery_parts": "part_key message_ids",
+        "scheduled_completions": "task_id owner subscription_id completed_at next_check parts_snapshot",
+    },
+    "delivery-finalizations": {
+        "confirmed_deliveries": "task_id payload",
+        "scheduled_delivery_acks": "task_id owner delivery_id",
+        "scheduled_ack_retry": "task_id next_attempt conflicts",
+    },
+}
+expected = schemas[kind]
+with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)) as db:
+    objects = dict(db.execute("SELECT lower(name), type FROM sqlite_master WHERE type IN ('table','view')"))
+    for name, tables in schemas.items():
+        if name != kind and objects.keys() & tables.keys():
+            sys.exit("Unexpected tables from " + name)
+    for table, fields in expected.items():
+        if table not in objects and table not in ("scheduled_delivery_parts", "confirmed_deliveries"):
+            continue
+        info = list(db.execute("SELECT name, pk FROM pragma_table_info(?) ORDER BY cid", (table,)))
+        columns = [name for name, _ in info]
+        keys = [name for name, pk in info if pk]
+        required = fields.split()
+        if table == "scheduled_ack_retry" and "conflicts" not in columns:
+            required.pop()  # Added by DeliveryJournal on upgrade.
+        if objects.get(table) != "table" or columns != required or keys != required[:1]:
+            sys.exit("Invalid journal table " + table)
+PYJOURNAL
+}
+
 backup_db() (
     local src="$1" name="$2"
     if [[ "$name" == dashboard && ${REQUIRE_DASHBOARD_DB:-1} != 0 && ! -s "$src" ]]; then
@@ -105,21 +146,13 @@ backup_db() (
         return 1
     fi
 
-    # A swapped or newly re-opened worker DB can pass integrity_check. Check
-    # the original journal schema, common to all supported versions, and reject
-    # a file containing both identities before it can replace a good backup.
-    local marker foreign presence
     case "$name" in
-        scheduled-delivery) marker='part_key,message_ids FROM scheduled_delivery_parts'; foreign=confirmed_deliveries ;;
-        delivery-finalizations) marker='task_id,payload FROM confirmed_deliveries'; foreign=scheduled_delivery_parts ;;
+        scheduled-delivery|delivery-finalizations)
+            if ! check_worker_journal "$tmp" "$name"; then
+                echo "ERROR: wrong worker journal schema for $name" >&2
+                return 1
+            fi ;;
     esac
-    if [[ -n "${marker:-}" ]]; then
-        if ! presence=$(sqlite3 -readonly -bail "$tmp" "SELECT $marker LIMIT 0;
-                SELECT count(*) FROM sqlite_master WHERE name='$foreign';") || [[ "$presence" != 0 ]]; then
-            echo "ERROR: wrong worker journal schema for $name" >&2
-            return 1
-        fi
-    fi
 
     # A newly initialized, unrelated SQLite file can also pass integrity_check.
     if [[ "$name" == dashboard && ${REQUIRE_DASHBOARD_DB:-1} != 0 ]]; then
