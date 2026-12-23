@@ -31,6 +31,15 @@ class BotSecurityGateTest {
         gate = new BotSecurityGate(redisMock);
     }
 
+    @Test
+    void fullConfirmationCardHasAnIndependentBoundedBudget() {
+        for (int i = 0; i < 24; i++) assertThat(gate.isConfirmationFlooded(51, 777)).isFalse();
+        assertThat(gate.isConfirmationFlooded(51, 777)).isTrue();
+        assertThat(gate.isConfirmationFlooded(51, 778)).isFalse();
+        assertThat(gate.isConfirmationFlooded(52, 777)).isFalse();
+        assertThat(gate.isFlooded(51)).isFalse();
+    }
+
     @Nested
     @DisplayName("Redis blacklist")
     class Blacklist {

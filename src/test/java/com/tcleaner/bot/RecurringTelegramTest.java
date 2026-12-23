@@ -45,6 +45,10 @@ class RecurringTelegramTest {
     @BeforeEach
     void init(@TempDir Path temp) throws Exception {
         db = RecapPassesTest.database(temp);
+        // Historical tariff fixture exercises legacy pro contracts and their upgrades.
+        db.update("UPDATE recap_plans SET price=300,quota=320,revision=1 WHERE id='plus'");
+        db.update("UPDATE recap_plans SET price=1000,quota=1100,enabled=1,revision=1 WHERE id='pro'");
+        db.update("UPDATE recap_plans SET price=5000,quota=5500,revision=1 WHERE id='max'");
         passes = new RecapPasses(db, RecapPassesTest.vault(db), mock(AiProviders.class), json, "",
                 "fixture", true, 999L);
         var users = mock(BotUserUpserter.class);
@@ -1058,10 +1062,12 @@ class RecurringTelegramTest {
         assertThat(passes.recordUpgrade(42,plus,"XTR",100,"charge1")).isTrue();
         var pro = legacyUpgrade("pro");
         assertThat(passes.recordUpgrade(42,pro,"XTR",100,"charge2")).isTrue();
+        assertThat(db.queryForObject("SELECT schedule_limit FROM recap_orders WHERE owner=42", Integer.class)).isEqualTo(50);
         assertThat(passes.refundSubscription(42,plus,"XTR",100,"charge1")).isTrue();
         assertThat(subscriptions.state(42).plan()).isEqualTo("pro");
         assertThat(passes.refundSubscription(42,pro,"XTR",100,"charge2")).isTrue();
         assertThat(subscriptions.state(42).plan()).isEqualTo("start");
+        assertThat(db.queryForObject("SELECT schedule_limit FROM recap_orders WHERE owner=42", Integer.class)).isEqualTo(5);
         assertThat(passes.active(42).orElseThrow().remaining()).isEqualTo(100);
     }
 
@@ -1687,6 +1693,15 @@ class RecurringTelegramTest {
         bot.refundApprovedPayments();
         assertThat(passes.active(42)).isEmpty();
         assertThat(db.queryForObject("SELECT refunded FROM recap_orders WHERE charge='initial'", Integer.class)).isOne();
+    }
+
+    @Test
+    void timedHistoryDoesNotCreateAnAiPass() {
+        db.update("INSERT INTO recap_grants VALUES('history',42,unixepoch()+1000,0,0,'plus',0,1)");
+        assertThat(new ExportAccess(db).historyLocked(42)).isFalse();
+        assertThat(passes.active(42)).isEmpty();
+        db.update("INSERT INTO recap_grants VALUES('spent',42,unixepoch()+500,5,0,'plus',0,1)");
+        assertThat(passes.active(42).orElseThrow().id()).isEqualTo("grant:spent");
     }
 
     @Test

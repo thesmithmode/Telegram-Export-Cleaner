@@ -342,6 +342,24 @@ class RecapRedeployTest {
         }
     }
 
+    @Test
+    void scheduleCatalogIsAppliedOnce(@TempDir Path temp) throws Exception {
+        String url = "jdbc:sqlite:" + temp.resolve("schedule.db");
+        var prior = previousChangelogs(temp);
+        var root = prior.resolve("db.changelog-root.yaml");
+        Files.writeString(root, Files.readString(root).split("  - include:\n      file: schedule-limits.sql")[0]);
+        migrate(url, prior);
+        var db = new JdbcTemplate(new DriverManagerDataSource(url));
+        db.update("UPDATE recap_plans SET price=120 WHERE id='start'");
+        migrate(url);
+        assertThat(db.queryForList("SELECT schedule_limit FROM recap_plans WHERE enabled=1 ORDER BY price", Integer.class))
+                .containsExactly(1, 5, 20, 100);
+        assertThat(db.queryForObject("SELECT price FROM recap_plans WHERE id='start'", Integer.class)).isEqualTo(120);
+        db.update("UPDATE recap_plans SET schedule_limit=17 WHERE id='plus'");
+        migrate(url);
+        assertThat(db.queryForObject("SELECT schedule_limit FROM recap_plans WHERE id='plus'", Integer.class)).isEqualTo(17);
+    }
+
     private Path previousChangelogs(Path temp) throws Exception {
         var original = Path.of("src/main/resources/db/changelog");
         var prior = Files.createDirectory(temp.resolve("previous"));

@@ -160,6 +160,23 @@ class StarsAdminControllerTest {
     }
 
     @Test
+    void historyOnlyGiftExpiresAfterExactNumberOfDays() throws Exception {
+        var access = new com.tcleaner.bot.ExportAccess(db);
+        long before = db.queryForObject("SELECT unixepoch()", Long.class);
+        postJson(API + "/gift", """
+                {"owner":884,"planId":"plus","quota":0,"days":9,"reason":"test","fullHistory":true}
+                """).andExpect(status().isNoContent());
+        assertThat(access.historyLocked(884)).isFalse();
+        assertThat(db.queryForObject("SELECT expires FROM recap_grants WHERE owner=884 AND remaining=0", Long.class))
+                .isBetween(before + 9 * 86400, db.queryForObject("SELECT unixepoch()", Long.class) + 9 * 86400);
+        db.update("UPDATE recap_grants SET expires=unixepoch() WHERE owner=884");
+        assertThat(access.historyLocked(884)).isTrue();
+        postJson(API + "/gift", """
+                {"owner":884,"planId":"plus","quota":0,"days":9,"reason":"test","fullHistory":false}
+                """).andExpect(status().isBadRequest());
+    }
+
+    @Test
     void giftCanExcludeHistoryWhileOldRequestsKeepIt() throws Exception {
         postJson(API + "/gift", "{\"owner\":88,\"planId\":\"plus\",\"quota\":5,\"days\":7,\"reason\":\"gift\",\"fullHistory\":false}")
                 .andExpect(status().isNoContent());
@@ -354,7 +371,7 @@ class StarsAdminControllerTest {
         mvc.perform(get(API + "/plans").with(user(DashboardTestUsers.admin())))
                 .andExpect(status().isOk()).andExpect(jsonPath("$[?(@.id == 'free')].price").value(0))
                 .andExpect(jsonPath("$[?(@.id == 'free')].reserveUsd").value("1.15"))
-                .andExpect(jsonPath("$[?(@.id == 'plus')].quota").value(320));
+                .andExpect(jsonPath("$[?(@.id == 'plus')].quota").value(280));
     }
 
     @Test
@@ -552,6 +569,17 @@ class StarsAdminControllerTest {
                 .andExpect(status().isConflict());
         assertThat(db.queryForObject("SELECT COUNT(*) FROM recap_usage WHERE kind IN ('override_set','override_reset') AND actor='admin' AND reason<>''", Integer.class))
                 .isEqualTo(2);
+    }
+
+    @Test
+    void scheduleLimitsAreValidatedAndVersioned() throws Exception {
+        db.update("UPDATE recap_plans SET schedule_limit=100 WHERE price>100");
+        for (int limit : new int[]{0, 101, 100}) {
+            postJson(API + "/plans/start", """
+                    {"price":100,"quota":100,"enabled":true,"revision":1,"scheduleLimit":%d,"reason":"limits"}
+                    """.formatted(limit)).andExpect(limit == 100 ? status().is2xxSuccessful() : status().isBadRequest());
+        }
+        assertThat(db.queryForObject("SELECT schedule_limit FROM recap_plans WHERE id='start'", Integer.class)).isEqualTo(100);
     }
 
     @Test
@@ -967,5 +995,35 @@ class StarsAdminControllerTest {
         postJson(API + "/gift", """
                 {"owner":92801,"planId":"free","quota":10,"days":3,"reason":"gift"}
                 """).andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void freeCannotExceedAnyOfferedPaidScheduleAllowance() throws Exception {
+        postJson(API + "/plans/free", """
+                {"price":0,"quota":10,"enabled":true,"revision":1,"scheduleLimit":10,"reason":"limits"}
+                """).andExpect(status().isBadRequest());
+        db.update("UPDATE recap_plans SET schedule_limit=4 WHERE id='free'");
+        postJson(API + "/plans/start", """
+                {"price":100,"quota":100,"enabled":true,"revision":1,"scheduleLimit":3,"reason":"limits"}
+                """).andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void enabledScheduleLimitsFollowEditedPricesInBothDirections() throws Exception {
+        for (String change : new String[]{"100,21", "300,5"}) {
+            String[] fields = change.split(",");
+            postJson(API + "/plans/start", """
+                    {"price":%s,"quota":100,"enabled":true,"revision":1,"scheduleLimit":%s}
+                    """.formatted(fields[0], fields[1])).andExpect(status().isBadRequest());
+        }
+        postJson(API + "/plans/start", """
+                {"price":300,"quota":100,"enabled":false,"revision":1,"scheduleLimit":5}
+                """).andExpect(status().isNoContent());
+        postJson(API + "/plans/start", """
+                {"price":300,"quota":100,"enabled":true,"revision":2,"scheduleLimit":5}
+                """).andExpect(status().isBadRequest());
+        postJson(API + "/plans/start", """
+                {"price":300,"quota":100,"enabled":true,"revision":2,"scheduleLimit":20}
+                """).andExpect(status().isNoContent());
     }
 }

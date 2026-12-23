@@ -4,6 +4,7 @@ import com.tcleaner.bot.BotI18n;
 import com.tcleaner.bot.BotKeyboards;
 import com.tcleaner.bot.BotMessenger;
 import com.tcleaner.core.BotLanguage;
+import com.tcleaner.dashboard.domain.Chat;
 import com.tcleaner.dashboard.domain.ChatSubscription;
 import com.tcleaner.dashboard.repository.ChatSubscriptionRepository;
 import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
@@ -15,12 +16,13 @@ import org.slf4j.MDC;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
-import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 /**
  * Планировщик confirmation-flow для подписок.
@@ -116,41 +118,64 @@ public class ConfirmationScheduler {
      */
     void sendConfirmationPrompts(Instant now) {
         List<ChatSubscription> due = repository.findDueForConfirmation(now.minus(CONFIRM_THRESHOLD));
-        for (ChatSubscription sub : due) {
+        // A daily tick sends one card per owner. The 48-hour clock never starts for deferred rows.
+        var groups = due.stream().collect(Collectors.groupingBy(ChatSubscription::getBotUserId,
+                LinkedHashMap::new, Collectors.toList()));
+        groups.forEach((owner, rows) -> {
             try {
-                BotLanguage lang = resolveLang(sub.getBotUserId());
-                String token = UUID.randomUUID().toString().replace("-", "").substring(0, 24);
-                InlineKeyboardMarkup kb = keyboards.subConfirmKeyboard(lang, sub.getId(), token);
-                BotMessenger.SendOutcome outcome = messenger.trySendWithKeyboardOutcome(sub.getBotUserId(),
-                        i18n.msg(lang, "bot.sub.confirm.request"), kb);
-                switch (outcome) {
-                    case DELIVERED -> {
-                        if (subscriptionService.markConfirmSentIfUnchanged(sub.getId(), sub.getLastConfirmAt(), token)) {
-                            log.info("Confirmation prompt sent for subscription {}", sub.getId());
-                        } else {
-                            log.info("Confirmation state changed while sending prompt for subscription {}", sub.getId());
-                        }
-                    }
-                    case RECIPIENT_UNREACHABLE -> {
-                        if (subscriptionService.archiveUnreachableIfUnchanged(sub.getId(), sub.getLastConfirmAt())) {
-                            log.info("Archived subscription {} after Telegram rejected its recipient", sub.getId());
-                        }
-                    }
-                    case RETRYABLE_FAILURE -> {
-                        errorsCounter.increment();
-                        log.warn("Confirmation delivery for subscription {} will be retried", sub.getId());
-                    }
-                    case PERMANENT_FAILURE -> {
-                        errorsCounter.increment();
-                        log.error("Permanent Telegram request failure for subscription {}; leaving confirmation due",
-                                sub.getId());
-                    }
-                }
+                sendCard(owner, rows.stream().limit(BotKeyboards.CONFIRMATION_CARD_SIZE).toList());
             } catch (Exception e) {
                 errorsCounter.increment();
-                log.error("Failed to send confirmation for subscription {}: {}", sub.getId(), e.getMessage(), e);
+                log.error("Failed to prepare a confirmation card", e);
+            }
+        });
+    }
+
+    private void sendCard(long owner, List<ChatSubscription> rows) {
+        BotLanguage lang = resolveLang(owner);
+        boolean group = rows.size() > 1;
+        var chats = repository.confirmationChats(rows.stream().map(ChatSubscription::getChatRefId).distinct().toList())
+                .stream().collect(Collectors.toMap(Chat::getId, c -> c));
+        var tokens = new LinkedHashMap<Long, String>();
+        StringBuilder text = new StringBuilder(i18n.msg(lang, group ? "bot.sub.confirm.batch" : "bot.sub.confirm.request"));
+        for (var row : rows) {
+            String token = (group ? "g" : "") + UUID.randomUUID().toString().replace("-", "").substring(0, 24);
+            tokens.put(row.getId(), token);
+            if (row.getChatRefId() == null) continue;
+            text.append(group ? "\n" + tokens.size() + ". " : "\n\n");
+            text.append(scheduleLabel(row, chats.get(row.getChatRefId()), lang));
+        }
+        long first = rows.getFirst().getId();
+        var keyboard = group ? keyboards.confirmationChoices(tokens)
+                : keyboards.subConfirmKeyboard(lang, first, tokens.get(first));
+        var outcome = messenger.trySendWithKeyboardOutcome(owner, text.toString(), keyboard);
+        for (var row : rows) {
+            try {
+                switch (outcome) {
+                    case DELIVERED -> subscriptionService.markConfirmSentIfUnchanged(row.getId(),
+                            row.getLastConfirmAt(), tokens.get(row.getId()));
+                    case RECIPIENT_UNREACHABLE -> subscriptionService.archiveUnreachableIfUnchanged(
+                            row.getId(), row.getLastConfirmAt());
+                    case RETRYABLE_FAILURE, PERMANENT_FAILURE -> {
+                        errorsCounter.increment();
+                        log.warn("Confirmation was not delivered: {}", outcome);
+                        return;
+                    }
+                }
+            } catch (RuntimeException error) {
+                errorsCounter.increment();
+                log.error("Failed to record confirmation for subscription {}", row.getId(), error);
             }
         }
+    }
+
+    private String scheduleLabel(ChatSubscription row, Chat chat, BotLanguage lang) {
+        String name = chat == null ? "#" + row.getChatRefId() : chat.getChatIdRaw();
+        if (name.length() > 96) name = name.substring(0, 95) + "…";
+        if (chat != null && chat.getTopicId() != null) name += " / " + chat.getTopicId();
+        int period = List.of(24, 48, 72, 168).indexOf(row.getPeriodHours());
+        return name + " · " + i18n.msg(lang, "bot.subui.period." + period) + " · "
+                + row.getDesiredTimeMsk() + (lang == BotLanguage.RU ? " МСК" : " MSK");
     }
 
     /**
@@ -169,20 +194,30 @@ public class ConfirmationScheduler {
     void archiveUnconfirmed(Instant now) {
         Instant archiveCutoff = now.minus(ARCHIVE_THRESHOLD);
         List<ChatSubscription> due = repository.findDueForArchive(archiveCutoff);
+        var archived = new LinkedHashMap<Long, Integer>();
         for (ChatSubscription sub : due) {
             try {
                 if (!subscriptionService.archiveIfStillDue(sub.getId(), sub.getConfirmSentAt(), archiveCutoff)) {
                     log.info("Subscription {} confirmation changed before archive", sub.getId());
                     continue;
                 }
-                BotLanguage lang = resolveLang(sub.getBotUserId());
-                messenger.trySend(sub.getBotUserId(), i18n.msg(lang, "bot.sub.archived"));
+                archived.merge(sub.getBotUserId(), 1, Integer::sum);
                 log.info("Subscription {} archived after 48h without confirmation", sub.getId());
             } catch (Exception e) {
                 errorsCounter.increment();
                 log.error("Failed to archive subscription {}: {}", sub.getId(), e.getMessage(), e);
             }
         }
+        archived.forEach((owner, count) -> {
+            try {
+                var lang = resolveLang(owner);
+                messenger.trySend(owner, count == 1 ? i18n.msg(lang, "bot.sub.archived")
+                        : i18n.msg(lang, "bot.sub.archived.batch", count));
+            } catch (RuntimeException error) {
+                errorsCounter.increment();
+                log.warn("Archive notification failed", error);
+            }
+        });
     }
 
     private BotLanguage resolveLang(long botUserId) {

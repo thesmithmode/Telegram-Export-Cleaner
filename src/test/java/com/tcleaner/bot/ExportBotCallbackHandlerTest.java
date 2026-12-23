@@ -964,4 +964,55 @@ class ExportBotCallbackHandlerTest {
         }
     }
 
+
+    @Test
+    void confirmationLeavesOtherPendingButtonsIntact() {
+        var sub = ChatSubscription.builder().id(5L).botUserId(23L).confirmSentAt(java.time.Instant.now()).confirmToken("gfirst").build();
+        var other = ChatSubscription.builder().id(6L).botUserId(23L).confirmSentAt(java.time.Instant.now()).confirmToken("gsecond")
+                .status(com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE).build();
+        when(subscriptionServiceMock.findById(5L)).thenReturn(Optional.of(sub));
+        when(subscriptionServiceMock.listForUser(23L)).thenReturn(List.of(other));
+        var cb = makeCallback(23L, "sub_confirm:5:gfirst");
+        var keyboard = new BotKeyboards(new BotI18n(newTestMessageSource()));
+        var first = keyboard.subConfirmKeyboard(BotLanguage.EN,5L,"gfirst").getKeyboard().getFirst();
+        var second = keyboard.subConfirmKeyboard(BotLanguage.EN,6L,"gsecond").getKeyboard().getFirst();
+        Message message = (Message) cb.getMessage();
+        message.setText("1. @first\n2. @second");
+        var both = new org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKeyboardRow();
+        both.addAll(first);
+        both.addAll(second);
+        message.setReplyMarkup(InlineKeyboardMarkup.builder().keyboardRow(both).build());
+        handler.handleCallbackSafe(cb);
+        verify(subscriptionServiceMock).confirmReceived(5L, "gfirst");
+        verify(subscriptionServiceMock, never()).confirmReceived(6L, "gsecond");
+        var captured = org.mockito.ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
+        verify(messengerMock).tryEditMessage(eq(23L), anyInt(), eq(message.getText()), captured.capture());
+        assertThat(captured.getValue().getKeyboard()).containsExactly(second);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"ok", "stale", "missing", "foreign"})
+    void finalChoiceChecksOwnerAndAcknowledgesOnlyAValidConfirmation(String state) {
+        var cb = makeCallback(23L, "sub_confirm:5:gfirst");
+        var i18n = new BotI18n(newTestMessageSource());
+        var message = (Message) cb.getMessage();
+        message.setReplyMarkup(new BotKeyboards(i18n).subConfirmKeyboard(BotLanguage.RU, 5L, "gfirst"));
+        if (!state.equals("missing")) {
+            var row = ChatSubscription.builder().id(5L).botUserId(state.equals("foreign") ? 24L : 23L).build();
+            when(subscriptionServiceMock.findById(5L)).thenReturn(Optional.of(row));
+        }
+        if (state.equals("stale")) {
+            when(subscriptionServiceMock.confirmReceived(5L, "gfirst")).thenThrow(new NoSuchElementException());
+        }
+        handler.handleCallbackSafe(cb);
+        if (state.equals("foreign") || state.equals("missing")) {
+            verify(subscriptionServiceMock, never()).confirmReceived(anyLong(), anyString());
+        }
+        if (state.equals("foreign")) {
+            verify(messengerMock, never()).tryEditMessage(anyLong(), anyInt(), any(), any());
+        } else {
+            var key = state.equals("ok") ? "bot.sub.confirm.ok" : "bot.sub.confirm.invalid";
+            verify(messengerMock).tryEditMessage(23L, message.getMessageId(), i18n.msg(BotLanguage.RU, key), null);
+        }
+    }
 }

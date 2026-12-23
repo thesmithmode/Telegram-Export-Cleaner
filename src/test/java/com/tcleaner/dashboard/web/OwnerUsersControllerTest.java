@@ -24,6 +24,56 @@ class OwnerUsersControllerTest {
     @MockitoBean TelegramExporter exporter;
 
     @Test
+    void showsConcurrentRightsAndSortsByFirstActiveExpiryBeforePaging() throws Exception {
+        db.update("""
+                INSERT INTO bot_users(bot_user_id,username,first_seen,last_seen)
+                VALUES(9911,'TestUser9912','2025-01-01','2025-01-01'),(9912,'TestTwo','2025-01-01','2025-01-01')
+                """);
+        db.update("INSERT INTO export_premium(owner,actor,god_mode,history_access) VALUES(9911,'admin',0,1)");
+        long now = java.time.Instant.now().getEpochSecond();
+        db.update("""
+                INSERT INTO recap_grants(id,owner,expires,quota,remaining,plan_id,revoked,full_history)
+                VALUES('first',9911,?,2,2,'plus',0,0),('second',9911,?,2,0,'plus',0,1),
+                      ('ended',9912,1,2,0,'start',0,1),('cancelled',9912,?,2,2,'start',1,1),
+                      ('comp',9911,?,2,1,'compensation',0,0)
+                """, now+800,now+1600,now+90,now+400);
+        db.update("""
+                INSERT INTO recap_orders(id,admin_ref,owner,price,quota,max_bytes,created,remaining,charge,expires)
+                VALUES('p1','p1',9911,10,10,100,1,1,'p1',?),('future','future',9912,10,10,100,1,1,'future',?)
+                """,now+1000,now+3000000);
+        var owner = user(DashboardTestUsers.admin());
+        for (String direction : new String[]{"asc","desc"}) {
+            mvc.perform(get("/dashboard/api/stars/users").param("sort","expiry").param("direction",direction)
+                    .param("q","@TEST").param("size","1").with(owner)).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.totalElements").value(2)).andExpect(jsonPath("$.content[0].owner").value(9911))
+                    .andExpect(jsonPath("$.content[0].lifetimeHistory").value(true))
+                    .andExpect(jsonPath("$.content[0].nextExpiry").value(now+400))
+                    .andExpect(jsonPath("$.content[0].paidUntil").value(now+1000))
+                    .andExpect(jsonPath("$.content[0].giftUntil").value(now+800))
+                    .andExpect(jsonPath("$.content[0].historyUntil").value(now+1600));
+        }
+        mvc.perform(get("/dashboard/api/stars/users").param("q","9912").with(owner))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.totalElements").value(1))
+                .andExpect(jsonPath("$.content[0].owner").value(9912))
+                .andExpect(jsonPath("$.content[0].nextExpiry").doesNotExist());
+        mvc.perform(get("/dashboard/api/stars/users").param("q","@9912").with(owner))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.totalElements").value(1))
+                .andExpect(jsonPath("$.content[0].owner").value(9911));
+    }
+
+    @Test
+    void unknownLegacyExpiryDoesNotBreakTheUserCardOrGrantAccess() throws Exception {
+        db.update("""
+                INSERT INTO recap_orders(id,admin_ref,owner,price,quota,max_bytes,created,remaining,charge,expires)
+                VALUES ('no-end','no-end',9913,10,10,100,1,1,'no-end',NULL)
+                """);
+        mvc.perform(get("/dashboard/api/stars/users/9913").with(user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.user.status").value("free"))
+                .andExpect(jsonPath("$.purchases[0].id").value("no-end"))
+                .andExpect(jsonPath("$.purchases[0].expires").doesNotExist());
+    }
+
+    @Test
     void separatesContractsAndGiftsAndProtectsFinancialData() throws Exception {
         db.update("""
                 INSERT INTO recap_orders(id,admin_ref,owner,price,quota,max_bytes,created,remaining,charge,contract_charge,expires)
@@ -144,12 +194,12 @@ class OwnerUsersControllerTest {
         org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> controller.detail(admin, 0));
         for (int[] values : new int[][]{{-1, 20}, {0, 0}, {0, 101}}) {
             org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
-                    () -> controller.users(admin, values[0], values[1], "status", "asc", "all", null, null));
+                    () -> controller.users(admin, values[0], values[1], "status", "asc", "all", "", null, null));
         }
         org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
-                () -> controller.users(admin, 0, 1, "name", "unknown", "all", null, null));
+                () -> controller.users(admin, 0, 1, "name", "unknown", "all", "", null, null));
         org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
-                () -> controller.users(admin, 0, 1, "unlisted", "asc", "all", null, null));
+                () -> controller.users(admin, 0, 1, "unlisted", "asc", "all", "", null, null));
         var empty = controller.detail(admin, 9120);
         org.junit.jupiter.api.Assertions.assertEquals(9120, empty.user().owner());
         org.junit.jupiter.api.Assertions.assertTrue(empty.purchases().isEmpty());

@@ -160,7 +160,9 @@ class ExportJobProducerTest {
 
     @Test
     void subscriptionQueueSizeDoesNotDependOnInteractiveJobs() {
-        when(listOps.size("telegram_export_subscription")).thenReturn(null, 5L);
+        when(redis.execute(org.mockito.ArgumentMatchers.<RedisScript<Long>>any(),
+                eq(List.of("telegram_export_subscription", "telegram_export_subscription_processing"))))
+                .thenReturn(null, 5L);
         assertEquals(0L, jobProducer.getSubscriptionQueueLength());
         assertEquals(5L, jobProducer.getSubscriptionQueueLength());
     }

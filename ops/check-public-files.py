@@ -74,6 +74,8 @@ def unsafe_example(data):
         b"TELEGRAM_API_ID": b"YOUR_API_ID_HERE", b"TELEGRAM_API_HASH": b"YOUR_API_HASH_HERE",
         b"TELEGRAM_PHONE_NUMBER": b"+0000000000", b"TELEGRAM_BOT_TOKEN": b"your-bot-token-here",
         b"DASHBOARD_ADMIN_TG_ID": b"0", b"TELEGRAM_SESSION_STRING": b"",
+        b"TELEGRAM_FALLBACK_API_ID": b"", b"TELEGRAM_FALLBACK_API_HASH": b"",
+        b"TELEGRAM_FALLBACK_SESSION_STRING": b"",
     }
     for line in data.removeprefix(b"\xef\xbb\xbf").splitlines():
         match = re.match(rb"\s*(?:export\s+)?['\"]?(\w+)['\"]?\s*=(.*)", line)

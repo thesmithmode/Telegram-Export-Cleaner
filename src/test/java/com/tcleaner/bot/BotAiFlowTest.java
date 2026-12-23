@@ -5850,6 +5850,15 @@ class BotAiFlowTest {
     }
 
     @Test
+    void stalePlansOnDocumentExplainWhenBillingIsUnavailable() {
+        var stars = mock(BotStars.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "stars", stars);
+        callback(message(OWNER, null), "ai:plans");
+        var i18n = new BotI18n(new BotI18nConfig().botMessageSource());
+        verify(messenger).sendSensitive(OWNER, i18n.msg(com.tcleaner.core.BotLanguage.EN, "bot.ai.sales_paused"), null);
+    }
+
+    @Test
     void openingPlansReusesTheProfileCard() {
         var users = mock(com.tcleaner.dashboard.service.ingestion.BotUserUpserter.class);
         when(users.resolveLanguage(OWNER)).thenReturn(com.tcleaner.core.BotLanguage.RU);

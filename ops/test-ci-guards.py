@@ -27,6 +27,16 @@ class CiGuards(unittest.TestCase):
                         unpinned.append((path.name, match[1]))
         self.assertEqual(unpinned, [])
 
+    def test_only_zai_uses_live_credentials(self):
+        workflows = OPS.parent / ".github/workflows"
+        for name in ("api-live.yml", "ci.yml", "build.yml"):
+            workflow = (workflows / name).read_text()
+            self.assertNotIn("openrouter", workflow.lower())
+            self.assertIn("ZAI_API_KEY", workflow)
+        live = (workflows / "api-live.yml").read_text()
+        self.assertIn("-Dtest=ZaiLiveSmokeTest", live)
+        self.assertIn("check-java-tests.py ZaiLiveSmokeTest", live)
+
     def test_worker_test_modules_are_in_ci(self):
         workflow = (OPS.parent / ".github/workflows/python-tests.yml").read_text()
         tests = (OPS.parent / "export-worker/tests").glob("test_*.py")
@@ -48,17 +58,16 @@ class CiGuards(unittest.TestCase):
                 self.assertEqual(result.returncode, expected, result.stderr)
 
     def test_only_exact_zai_overload_is_optional_on_dev(self):
-        for ref, provider, skip, allowed in (
-            ("dev", "Zai", TRACE, True),
-            ("dev", "Zai", f'<skipped message="{REASON}"/>', True),
-            ("main", "Zai", TRACE, False),
-            ("dev", "OpenRouter", TRACE, False),
-            ("dev", "Zai", TRACE.replace("1305", "1302"), False),
-            ("dev", "Zai", TRACE.replace("CDATA[", "CDATA[other cause\\n"), False),
-            ("dev", "Zai", "<skipped/>", False),
+        for ref, skip, allowed in (
+            ("dev", TRACE, True),
+            ("dev", f'<skipped message="{REASON}"/>', True),
+            ("main", TRACE, False),
+            ("dev", TRACE.replace("1305", "1302"), False),
+            ("dev", TRACE.replace("CDATA[", "CDATA[other cause\\n"), False),
+            ("dev", "<skipped/>", False),
         ):
-            with self.subTest(ref=ref, provider=provider, skip=skip), tempfile.TemporaryDirectory() as tmp:
-                suite = f"{provider}LiveSmokeTest"
+            with self.subTest(ref=ref, skip=skip), tempfile.TemporaryDirectory() as tmp:
+                suite = "ZaiLiveSmokeTest"
                 name = f"com.tcleaner.ai.{suite}"
                 reports = Path(tmp, "target", "surefire-reports")
                 reports.mkdir(parents=True)

@@ -238,7 +238,10 @@ class OwnerAlertsTest {
         }
         var messages = ArgumentCaptor.forClass(SendMessage.class);
         verify(client, times(5)).execute(messages.capture());
-        assertThat(messages.getAllValues()).allSatisfy(m -> assertThat(m.getReplyMarkup()).isNull());
+        assertThat(messages.getAllValues()).allSatisfy(m -> {
+            assertThat(m.getReplyMarkup().toString()).contains("contact:write:8").doesNotContain("http");
+            assertThat(m.getText()).doesNotContain("&mdash;");
+        });
     }
 
     @Test void receiptOnlyDispatchHandlesBlankUsername() throws Exception {

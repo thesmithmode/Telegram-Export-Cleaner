@@ -1,22 +1,59 @@
 <!DOCTYPE html>
-<html lang="ru" xmlns:th="http://www.thymeleaf.org"
+<html lang="ru" xmlns:sec="http://www.thymeleaf.org/extras/spring-security" xmlns:th="http://www.thymeleaf.org"
       th:replace="~{dashboard/layout :: layout(title=#{users.title}, content=~{::users-content})}">
 <body>
 <div th:fragment="users-content" class="users">
     <div class="section-header"><h1 th:text="#{users.heading}">Пользователи</h1>
         <span class="count-badge" data-count-target="users"></span></div>
+    <th:block sec:authorize="hasRole('ADMIN')">
+        <button type="button" class="btn btn--primary" id="news-open">Объявления</button>
+        <dialog id="news" aria-labelledby="news-title">
+            <div class="support-actions">
+                <h2 id="news-title">Объявления</h2>
+                <button type="button" class="btn" id="news-close">Закрыть</button>
+            </div>
+            <p>Всем пользователям, кроме администратора. Фильтры не учитываются.</p>
+            <label for="news-body">Текст от имени бота</label>
+            <textarea id="news-body" maxlength="4096" autocomplete="off" rows="5"></textarea>
+            <div class="support-actions">
+                <span class="tec-caption" id="news-count"></span>
+                <button type="button" class="btn" id="news-preview" disabled>Предпросмотр</button>
+            </div>
+            <section id="news-confirm" hidden>
+                <h3>Так увидят получатели</h3>
+                <p id="news-copy" dir="auto"></p>
+                <label><input type="checkbox" id="news-check" autocomplete="off"> <span id="news-audience"></span></label>
+                <div class="support-actions">
+                    <button type="button" class="btn" id="news-edit">Изменить</button>
+                    <button type="button" class="btn btn--primary" id="news-send" disabled>Отправить всем</button>
+                </div>
+            </section>
+            <p role="status" id="news-result"></p>
+            <div class="support-actions">
+                <h3>Последние рассылки</h3>
+                <button type="button" class="btn" id="news-refresh">Обновить</button>
+            </div>
+            <p class="tec-caption">Остановка отменит оставшиеся отправки.</p>
+            <div id="news-list"></div>
+        </dialog>
+        <script th:src="@{/dashboard/js/pages/announcements.js}" defer></script>
+    </th:block>
     <div th:replace="~{dashboard/fragments/period-filter :: period-filter}"></div>
     <p class="tec-caption" id="owner-metric-note" th:attr="data-all=#{stats.delivered},data-period=#{stats.processed},data-error=#{stars.error}"></p>
-    <label for="owner-sort">Сортировка</label>
-    <select id="owner-sort">
-        <option value="status">Статус</option><option value="name">Имя</option><option value="username">@username</option>
+    <form class="access-search" id="owner-search">
+    <input id="owner-query" type="search" placeholder="@username или Telegram ID" aria-label="Поиск пользователя" maxlength="64">
+    <button class="btn" type="submit">Найти</button>
+
+    <select id="owner-sort" aria-label="Сортировка">
+        <option value="status">Статус</option><option value="expiry">Скоро истекает</option><option value="name">Имя</option><option value="username">@username</option>
         <option value="start">Первая покупка</option><option value="renewals">Продления</option>
         <option value="owner">ID</option><option value="exports">Экспорты</option>
         <option value="messages">Сообщения</option><option value="bytes">Объём</option><option value="lastSeen">Последний визит</option>
     </select>
-    <button type="button" class="btn" id="owner-direction">↑</button>
-    <div class="table-wrap"><table class="data-table"><thead><tr>
-        <th data-owner-sort="name" th:text="#{users.col.user}">Пользователь</th><th data-owner-sort="username" th:text="#{users.col.username}">@username</th><th th:text="#{users.col.telegram}">Telegram</th><th data-owner-sort="status">Статус</th><th data-owner-sort="start" title="Для старых заказов дата оплаты неизвестна">Первая покупка</th><th title="Рассчитан от известной даты оплаты">Стаж</th><th data-owner-sort="renewals">Продления</th>
+    <button type="button" class="btn" id="owner-direction" aria-label="Изменить направление сортировки">↑</button>
+    </form>
+    <div class="table-wrap"><table class="data-table access-table"><thead><tr>
+        <th data-owner-sort="name" th:text="#{users.col.user}">Пользователь</th><th data-owner-sort="expiry">Доступ и сроки · МСК</th><th data-owner-sort="username" th:text="#{users.col.username}">@username</th><th th:text="#{users.col.telegram}">Telegram</th><th data-owner-sort="start" title="Для старых заказов дата оплаты неизвестна">Первая покупка</th><th title="Рассчитан от известной даты оплаты">Стаж</th><th data-owner-sort="renewals">Продления</th>
         <th data-owner-sort="exports" th:text="#{users.col.exports}">Экспортов</th><th data-owner-sort="messages" th:text="#{users.col.messages}">Сообщений</th><th data-owner-sort="bytes" th:text="#{users.col.bytes}">Объём</th><th data-owner-sort="lastSeen" th:text="#{users.col.lastSeen}">Последний визит</th>
     </tr></thead><tbody id="owner-users"><tr><td colspan="11">Загрузка…</td></tr></tbody></table></div>
     <nav aria-label="Страницы пользователей"><button type="button" class="btn" id="owner-prev">Назад</button>

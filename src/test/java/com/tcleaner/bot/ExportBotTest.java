@@ -112,6 +112,31 @@ class ExportBotTest {
     }
 
     @Test
+    void privateSupportRemainsAvailableDuringExportMaintenance() {
+        var dialog = mock(SupportDialog.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "supportDialog", dialog);
+        when(jobProducerMock.maintenanceSeconds()).thenReturn(55L);
+        when(dialog.action(51,777,"contact:reply")).thenReturn(true);
+        var response = createTextMessageUpdate(51,"response");
+        when(dialog.reply(51,response.getMessage())).thenReturn(true);
+        bot.consume(createCallbackUpdate(51,"contact:reply"));
+        bot.consume(response);
+        verify(messengerMock).answerCallback("cb_contact:reply");
+        verify(jobProducerMock, never()).maintenanceSeconds();
+        bot.consume(createCallbackUpdate(51,-100,"supergroup","contact:reply"));
+        verify(dialog).action(51,777,"contact:reply");
+        bot.consume(createTextMessageUpdate(51,"@example"));
+        bot.consume(createCallbackUpdate(51,"unknown"));
+        verify(messengerMock,org.mockito.Mockito.times(2)).send(eq(51L),contains("00:00:55"));
+        var group = createTextMessageUpdate(51,"response");
+        group.getMessage().setChat(Chat.builder().id(-100L).type("supergroup").build());
+        bot.consume(group);
+        verify(dialog,never()).reply(51,group.getMessage());
+        bot.consume(createTextMessageUpdate(51,"sk-proj-synthetic_not_a_real_key1234"));
+        verify(messengerMock).deleteSensitiveMessage(51,1);
+    }
+
+    @Test
     void discardedKeysAreCleanedUpWithoutProcessingTheCommandOrTouchingOtherChats() {
         String key = "sk-proj-synthetic_not_a_real_key1234";
         when(securityGateMock.isFlooded(51L)).thenReturn(true);
@@ -902,6 +927,7 @@ class ExportBotTest {
 
     @Test
     void subscriptionButtonsReachTheWizardWithoutConsumingOrdinaryExportLinks() {
+        when(subscriptionServiceMock.scheduleLimit(123L)).thenReturn(1);
         var chats = mock(com.tcleaner.dashboard.service.ingestion.ChatUpserter.class);
         var chat = com.tcleaner.dashboard.domain.Chat.builder().id(71L).build();
         when(chats.upsert(eq("sample_chat"), eq("@sample_chat"), isNull(), eq("Test Chat"), any()))
@@ -912,7 +938,7 @@ class ExportBotTest {
         org.springframework.test.util.ReflectionTestUtils.setField(bot, "subscriptionCommands", commands);
 
         bot.consume(createCallbackUpdate(123L, BotSubscriptionCommands.OPEN));
-        verify(messengerMock).sendWithKeyboardGetId(eq(123L), eq("У вас пока нет выгрузок по расписанию."), any());
+        verify(messengerMock).sendWithKeyboardGetId(eq(123L), eq("У вас пока нет выгрузок по расписанию.\nАктивные расписания · 0/1"), any());
 
         bot.consume(createTextMessageUpdate(123L, "/subscribe @sample_chat 24 09:00"));
         verify(messengerMock).sendWithKeyboardGetId(eq(123L),
@@ -2268,6 +2294,16 @@ class ExportBotTest {
         }
 
         @Test
+        void maintenanceStartingBetweenButtonAndEnqueueShowsRemainingTime() {
+            when(jobProducerMock.maintenanceSeconds()).thenReturn(0L, 0L, 30L);
+            when(jobProducerMock.enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString()))
+                    .thenThrow(new ExportJobProducer.WorkerUnavailableException());
+            bot.consume(createTextMessageUpdate(53L, "@chan"));
+            bot.consume(createCallbackUpdate(53L, ExportBot.CB_EXPORT_ALL));
+            verify(messengerMock).send(eq(53L), contains("00:00:30"));
+        }
+
+        @Test
         void enqueueWithInvalidWorkerSessionNotifiesUserOfTemporaryOutage() {
             when(jobProducerMock.enqueue(anyLong(), anyLong(), anyString(), any(), any(), any(), anyString()))
                     .thenThrow(new ExportJobProducer.WorkerUnavailableException());
@@ -2576,5 +2612,58 @@ class ExportBotTest {
         when(messengerMock.sendWithKeyboard(eq(52L), anyString(), any())).thenReturn(888);
         bot.consume(refund);
         verify(stars).copyNavigation(52L, 0, 888);
+    }
+
+    @Test
+    void cancelDuringMaintenanceShowsTimeWithoutMutatingTheQueue() {
+        when(jobProducerMock.maintenanceSeconds()).thenReturn(50L);
+        bot.consume(createTextMessageUpdate(51L, "/cancel"));
+        verify(messengerMock).send(eq(51L), contains("00:00:50"));
+        verify(jobProducerMock, never()).currentExportReservation(anyLong());
+    }
+
+    @Test
+    void maintenanceRecomputesCountdownForMessagesAndButtons() {
+        when(jobProducerMock.maintenanceSeconds()).thenReturn(7201L, 3599L);
+        bot.consume(createTextMessageUpdate(51L, "/start"));
+        bot.consume(createCallbackUpdate(51L, 51L, "private", ExportBot.CB_EXPORT_ALL));
+        verify(messengerMock).send(eq(51L), contains("02:00:01"));
+        verify(messengerMock).send(eq(51L), contains("00:59:59"));
+        verify(messengerMock).answerCallback(anyString());
+        verify(jobProducerMock, never()).getActiveExport(anyLong());
+    }
+
+    @Test
+    void privateScheduleConfirmationsSurviveMaintenanceFloodAndQueueSaturation() throws Exception {
+        when(jobProducerMock.maintenanceSeconds()).thenReturn(300L);
+        when(securityGateMock.isFlooded(51L)).thenReturn(true);
+        var started = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(subscriptionServiceMock.findById(1L)).thenAnswer(call -> {
+            started.countDown();
+            assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+            return Optional.empty();
+        });
+        var batch = new java.util.ArrayList<Update>();
+        for (int i = 1; i <= 20; i++) {
+            var click = createCallbackUpdate(51, "sub_confirm:" + i + ":g" + "a".repeat(24));
+            click.setUpdateId(i);
+            batch.add(click);
+        }
+        try {
+            bot.consume(batch);
+            assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(bot.nextUpdatesRequest(20).getOffset()).isEqualTo(1);
+        } finally {
+            release.countDown();
+        }
+        org.awaitility.Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                .until(() -> bot.nextUpdatesRequest(20).getOffset() == 21);
+        for (long i = 1; i <= 20; i++) verify(subscriptionServiceMock).findById(i);
+        bot.consume(createCallbackUpdate(51, "sub_confirm:21:single"));
+        verify(subscriptionServiceMock).findById(21L);
+        bot.consume(createCallbackUpdate(51, -100, "supergroup", "sub_confirm:22:token"));
+        verify(subscriptionServiceMock, never()).findById(22L);
+        verify(jobProducerMock, never()).maintenanceSeconds();
     }
 }

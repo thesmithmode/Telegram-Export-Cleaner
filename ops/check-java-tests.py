@@ -32,7 +32,7 @@ def is_zai_overload(skip: ET.Element) -> bool:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("group", choices=("redis", "migration", "ZaiLiveSmokeTest", "OpenRouterLiveSmokeTest"))
+    parser.add_argument("group", choices=("redis", "migration", "ZaiLiveSmokeTest"))
     group = parser.parse_args().group
     suites = {"redis": REDIS_SUITES, "migration": MIGRATION_SUITES}.get(group, {f"com.tcleaner.ai.{group}": 1})
     reports = Path("target/surefire-reports")

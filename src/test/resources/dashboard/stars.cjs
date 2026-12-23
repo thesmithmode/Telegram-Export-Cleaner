@@ -31,8 +31,8 @@ const summary = {enabled: true, hasPaidPlans: true, salesPaused: false, netStars
 const balance = {owner: 42, source: "paid", planId: "plus", expires: 2000000000, remaining: 3, quota: 10, status: "ACTIVE", grantId: null};
 const calls = [], posts = [];
 let ready;
-const plans = [{id: "free", price: 0, quota: 10, enabled: true, revision: 1, reserveUsd: "1.15", revenueUsd: "0.00"},
-    {id: "plus", price: 300, quota: 320, enabled: true, revision: 1, reserveUsd: "1.36", revenueUsd: "2.98"}];
+const plans = [{id: "free", price: 0, quota: 10, scheduleLimit: 1, enabled: true, revision: 1, reserveUsd: "1.15", revenueUsd: "0.00"},
+    {id: "plus", price: 250, quota: 280, scheduleLimit: 20, enabled: true, revision: 1, reserveUsd: "1.19", revenueUsd: "2.49"}];
 global.window = {Dashboard: {
     onReady(cb) { ready = cb(); },
     async fetchJson(url) {
@@ -148,10 +148,20 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
     await byId("stars-tab-summary-tab").click();
     assert.match(calls.at(-1), /stars[?]page=0&size=1$/);
     assert.equal(byId("stars-net").textContent, "70");
+    plans.push({...plans[1], id: "start", price: 100, scheduleLimit: 5});
     await byId("stars-tab-plans").click();
     await Promise.resolve();
-    assert.equal(byId("stars-plans-body").children.length, 2);
+    assert.equal(byId("stars-plans-body").children.length, 3);
     const paidRow = byId("stars-plans-body").children[1];
+    assert.equal(byId("stars-plans-body").children[0].children[3].children[0].max, "5");
+    const limit = paidRow.children[3].children[0];
+    assert.equal(limit.min, "5");
+    assert.equal(limit.max, "100");
+    paidRow.children[1].children[0].value = "90";
+    paidRow.children[1].children[0].listeners.input();
+    assert.equal(limit.min, "1");
+    assert.equal(limit.max, "5");
+    plans.pop();
     paidRow.children[1].children[0].value = "1";
     paidRow.all("button")[0].click();
     assert.ok(!byId("stars-dialog").open);
@@ -159,7 +169,7 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
     paidRow.children[2].children[0].value = "330";
     paidRow.all("button")[0].click();
     await accept();
-    assert.deepEqual(posts.pop(), ["/dashboard/api/stars/plans/plus", {price: 350, quota: 330, enabled: true, revision: 1}]);
+    assert.deepEqual(posts.pop(), ["/dashboard/api/stars/plans/plus", {price: 350, quota: 330, scheduleLimit: 20, enabled: true, revision: 1}]);
     await byId("stars-tab-payments").click();
     byId("stars-payment-owner").value = "42";
     await byId("stars-search-payments").click();
@@ -186,7 +196,7 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
     await decline(() => byId("stars-toggle").click(), /stop/, true);
     byId("stars-free-toggle").click();
     await accept();
-    assert.deepEqual(posts[1], ["/dashboard/api/stars/plans/free", {price: 0, quota: 10, revision: 1, enabled: false}]);
+    assert.deepEqual(posts[1], ["/dashboard/api/stars/plans/free", {price: 0, quota: 10, scheduleLimit: 1, revision: 1, enabled: false}]);
     byId("stars-toggle").click();
     await accept();
     assert.deepEqual(posts[2], ["/dashboard/api/stars/sales", {paused: true}]);
@@ -205,7 +215,7 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
             const {page = 0, size} = params;
             return {content: rights.slice(page * size, (page + 1) * size), number: page, totalPages: 2};
         }
-        const data = {"users/42": {user: {status: "paid", username: "test"}, counts: {}, modernRights: true,
+        const data = {"users/42": {user: {status: "gift", username: "test", historyUntil: 2000000000, nextExpiry: 2000000000, giftUntil: 2000000000}, counts: {}, modernRights: true,
             purchases: [{...balance, id: "b".repeat(32), plan: "plus", price: 99, compensations: 2,
                 expires: Date.now() / 1000 + 100, created: 1}], gifts: [], compensations: []},
             usage: {content: []},
@@ -228,8 +238,17 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
     const card = byId("owner-detail-content");
     assert.equal(card.all("button").filter(b => b.text === "Отозвать подарок").length, 101);
     assert.match(byId("user-identity").textContent, /@test · ID 42/);
+    assert.equal(card.children[0].all("strong").filter(item => item.text.includes("МСК")).length, 1);
+    const choose = label => card.all("button").find(b => b.text === label).click();
+    choose("Бессрочно");
+    assert.equal(card.all("form")[0].hidden, true);
+    choose("На срок");
+    assert.equal(card.all("form")[0].hidden, false);
+    choose("7 дн.");
+    assert.equal(card.all("form")[0].all("input")[0].value, "7");
+    choose("Бессрочно");
     const history = card.all("button").find(b => b.text === "Выдать всю историю");
-    await decline(() => history.click(), /@test · ID 42/);
+    await decline(() => history.click(), /@test · ID 42.*Бот не отправит уведомление/s);
     await decline(() => card.all("button").find(b => b.text === "Выдать God mode").click(), /ID 42.*Безлимит/s);
     await decline(() => card.all("button").find(b => b.text === "Компенсация +1").click(), /ID 42.*plus.*3 → 4/s);
     card.all("button").find(b => b.text === "Компенсация +1").click();
@@ -250,11 +269,30 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
     await accept();
     assert.deepEqual(posts.pop(), ["/dashboard/api/stars/premium", {owner: 42, enabled: true}]);
     const gift = card.all("form")[0];
-    ["plus", "320", "30", "welcome"].forEach((value, i) => gift.children[i].value = value);
-    await decline(() => gift.onsubmit({preventDefault() {}}), /@test · ID 42.*plus.*320.*30.*Вся история: да/s);
+    function fillGift(form, reason) {
+        const [days, tokens, why, full, proportional] = form.all("input");
+        form.all("select")[0].value = "plus";
+        days.value = "9";
+        proportional.checked = true;
+        proportional.onchange();
+        assert.equal(tokens.value, 84);
+        assert.match(form.all("p")[0].textContent, /МСК/);
+        assert.equal(tokens.min, 0);
+        full.checked = false;
+        full.onchange();
+        assert.equal(tokens.min, 1);
+        full.checked = true;
+        proportional.checked = false;
+        days.value = "30";
+        days.oninput();
+        tokens.value = "320";
+        why.value = reason;
+    }
+    fillGift(gift, "welcome");
+    await decline(() => gift.onsubmit({preventDefault() {}}), /@test · ID 42.*plus.*320.*30.*Вся история: да.*Бот не отправит уведомление/s);
     loseGiftResponse = true;
     gift.onsubmit({preventDefault() {}});
-    gift.children[1].value = "9999";
+    gift.all("input")[1].value = "9999";
     await accept();
     const firstGift = posts.pop();
     assert.equal(firstGift[0], "/dashboard/api/stars/gift");
@@ -262,13 +300,13 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
     assert.deepEqual(firstGift[1], {owner: 42, planId: "plus", quota: 320, days: 30, reason: "welcome", fullHistory: true});
     assert.match(byId("owner-detail-status").textContent, /не подтвержд/i);
     loseGiftResponse = false;
-    gift.children[1].value = "320";
+    gift.all("input")[1].value = "320";
     gift.onsubmit({preventDefault() {}});
     await accept();
     assert.deepEqual(posts.pop(), firstGift);
     assert.deepEqual(giftKeys, [giftKeys[0], giftKeys[0]]);
     const newGift = card.all("form")[0];
-    ["plus", "320", "30", "second intent"].forEach((value, i) => newGift.children[i].value = value);
+    fillGift(newGift, "second intent");
     giftConflict = true;
     newGift.onsubmit({preventDefault() {}});
     await accept();

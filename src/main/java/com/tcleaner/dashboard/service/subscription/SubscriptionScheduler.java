@@ -21,6 +21,8 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayDeque;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -42,6 +44,7 @@ public class SubscriptionScheduler {
     private final SubscriptionService subscriptionService;
     private final ExportJobProducer jobProducer;
     private final ChatRepository chatRepository;
+    private Long lastServed;
     private final Counter cyclesCounter;
     private final Counter errorsCounter;
 
@@ -65,6 +68,8 @@ public class SubscriptionScheduler {
         MDC.put("scheduler", "subscription");
         cyclesCounter.increment();
         try {
+            if (jobProducer.maintenanceSeconds() > 0) return;
+            subscriptionService.reconcileScheduleLimits();
             long budget = 100 - jobProducer.getSubscriptionQueueLength();
             if (budget <= 0) {
                 log.debug("Subscription backlog full; deferring new subscriptions");
@@ -91,10 +96,27 @@ public class SubscriptionScheduler {
                 return;
             }
 
-            for (ChatSubscription sub : candidates) {
-                if (processCandidate(sub, chatsById.get(sub.getChatRefId()), now) && --budget == 0) {
-                    break;
+            // Rotate after the last successful owner, including when only one slot opens per tick.
+            var queues = new LinkedHashMap<Long, ArrayDeque<ChatSubscription>>();
+            for (var row : candidates) {
+                queues.computeIfAbsent(row.getBotUserId(), ignored -> new ArrayDeque<>()).add(row);
+            }
+            var owners = new ArrayDeque<>(queues.keySet());
+            if (queues.containsKey(lastServed)) {
+                while (!owners.getLast().equals(lastServed)) owners.addLast(owners.removeFirst());
+            }
+            while (budget > 0 && !owners.isEmpty()) {
+                Long owner = owners.removeFirst();
+                var queue = queues.get(owner);
+                while (!queue.isEmpty()) {
+                    var row = queue.removeFirst();
+                    if (processCandidate(row, chatsById.get(row.getChatRefId()), now)) {
+                        lastServed = owner;
+                        budget--;
+                        break;
+                    }
                 }
+                if (!queue.isEmpty()) owners.addLast(owner);
             }
         } catch (Exception e) {
             errorsCounter.increment();
@@ -112,8 +134,7 @@ public class SubscriptionScheduler {
             Instant from;
             if (sub.isDispatchPending()) {
                 // Recreate exactly the same interval after a crash or a lost Redis reply.
-                if (!repository.existsByIdAndVersionAndStatusAndDispatchPendingTrue(sub.getId(), sub.getVersion(),
-                        com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE)) {
+                if (!subscriptionService.mayDispatchPending(sub.getId(), sub.getVersion())) {
                     return false;
                 }
                 startedAt = sub.getLastRunAt();

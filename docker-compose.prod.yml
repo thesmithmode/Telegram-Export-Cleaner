@@ -26,6 +26,12 @@ secrets:
     environment: REDIS_PASSWORD
   telegram_session_string:
     environment: TELEGRAM_SESSION_STRING
+  telegram_fallback_api_id:
+    environment: TELEGRAM_FALLBACK_API_ID
+  telegram_fallback_api_hash:
+    environment: TELEGRAM_FALLBACK_API_HASH
+  telegram_fallback_session_string:
+    environment: TELEGRAM_FALLBACK_SESSION_STRING
   recap_stars_config:
     environment: RECAP_STARS_CONFIG
   recap_openai_api_key:
@@ -307,6 +313,7 @@ services:
       - STATS_STREAM_KEY=${STATS_STREAM_KEY:-stats:events}
       - REDIS_QUEUE_NAME=telegram_export
       - WORKER_NAME=export-worker-prod
+      - ADMIN_TG_ID=${DASHBOARD_ADMIN_TG_ID:-0}
       - MAX_WORKERS=1
       - JOB_TIMEOUT=1800
       - EXPORT_TEMP_DIR=/data/cache/tmp
@@ -326,6 +333,21 @@ services:
     secrets:
       - source: telegram_api_id
         target: TELEGRAM_API_ID
+        uid: "999"
+        gid: "999"
+        mode: 0400
+      - source: telegram_fallback_api_id
+        target: TELEGRAM_FALLBACK_API_ID
+        uid: "999"
+        gid: "999"
+        mode: 0400
+      - source: telegram_fallback_api_hash
+        target: TELEGRAM_FALLBACK_API_HASH
+        uid: "999"
+        gid: "999"
+        mode: 0400
+      - source: telegram_fallback_session_string
+        target: TELEGRAM_FALLBACK_SESSION_STRING
         uid: "999"
         gid: "999"
         mode: 0400

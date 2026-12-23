@@ -951,7 +951,7 @@ class JavaBotClient:
                         url,
                         files=files,
                         data=data,
-                        headers=self._java_api_headers(),
+                        headers={**self._java_api_headers(), **({"X-Export-Task": task_id} if task_id else {})},
                     ) as response:
                         if response.status_code == 200:
                             output_path = await self._stream_convert_response_to_file(
@@ -1773,6 +1773,10 @@ class JavaBotClient:
             "CHAT_NOT_ACCESSIBLE": "forbidden",
         }.get(error_code, "failure")
         text = msg(language, key, task_id)
+        if error_code == "MAINTENANCE" and str(error).isdigit():
+            seconds = int(error)
+            clock = f"{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}"
+            text = msg(language, "maintenance", clock)
         manual = is_interactive_export_task(task_id)
         data = self._notice_data(chat_id, task_id, text, language)
         try:

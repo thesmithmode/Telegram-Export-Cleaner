@@ -1,5 +1,6 @@
 package com.tcleaner.api;
 
+import com.tcleaner.bot.ExportJobProducer;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -58,6 +59,12 @@ public class IdempotencyKeyFilter extends OncePerRequestFilter {
         this.failOpen = failOpen;
     }
 
+    private boolean isActiveDelivery(HttpServletRequest request) {
+        String task = request.getHeader("X-Export-Task");
+        return task != null && task.matches("[A-Za-z0-9_-]{1,128}")
+                && Boolean.TRUE.equals(redis.hasKey("job:processing:" + task));
+    }
+
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
         String path = request.getRequestURI();
@@ -73,6 +80,19 @@ public class IdempotencyKeyFilter extends OncePerRequestFilter {
         if (!MUTATING.contains(request.getMethod())) {
             chain.doFilter(request, response);
             return;
+        }
+
+        if ("/api/convert".equals(request.getRequestURI())) {
+            try {
+                long seconds = ExportJobProducer.maintenanceSeconds(redis);
+                if (seconds > 0 && !isActiveDelivery(request)) {
+                    response.setHeader("Retry-After", Long.toString(seconds));
+                    ApiErrorWriter.writeJson(response, 503, "maintenance", "Service temporarily unavailable");
+                    return;
+                }
+            } catch (DataAccessException unavailable) {
+                log.warn("Cannot check maintenance status");
+            }
         }
 
         String key = request.getHeader(HEADER);

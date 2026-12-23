@@ -41,21 +41,18 @@ public class SubscriptionService {
     @Transactional
     public ChatSubscription create(long botUserId, long chatRefId, int periodHours,
                                    String desiredTimeMsk, Instant sinceDate, boolean preserveLinks) {
-        return createInternal(botUserId, chatRefId, periodHours, desiredTimeMsk,
-                sinceDate, preserveLinks, false, null);
+        return createInternal(botUserId, chatRefId, periodHours, desiredTimeMsk, sinceDate, preserveLinks);
     }
 
-    /** Compare the reviewed replacement with the current row in the creation transaction. */
+    /** Retain the review API while leaving paused schedules unchanged. */
     @Transactional
     public ChatSubscription createReviewed(long botUserId, long chatRefId, int periodHours,
                                            String desiredTimeMsk, boolean preserveLinks, Long expectedPausedId) {
-        return createInternal(botUserId, chatRefId, periodHours, desiredTimeMsk,
-                null, preserveLinks, true, expectedPausedId);
+        return createInternal(botUserId, chatRefId, periodHours, desiredTimeMsk, null, preserveLinks);
     }
 
     private ChatSubscription createInternal(long botUserId, long chatRefId, int periodHours,
-                                            String desiredTimeMsk, Instant sinceDate, boolean preserveLinks,
-                                            boolean reviewed, Long expectedPausedId) {
+                                            String desiredTimeMsk, Instant sinceDate, boolean preserveLinks) {
         validateSchedule(periodHours, desiredTimeMsk);
         Instant now = Instant.now();
         if (sinceDate == null) {
@@ -68,23 +65,7 @@ public class SubscriptionService {
             throw new IllegalArgumentException("since_date cannot be earlier than period window");
         }
         repository.reserveWriter();
-        if (repository.findByBotUserIdAndStatus(botUserId, SubscriptionStatus.ACTIVE).isPresent()) {
-            throw new IllegalStateException("user already has an active subscription");
-        }
-        // A single paused subscription is the implicit replacement. With several, none
-        // is implied, so leave all of them available for explicit management in the bot.
-        var pausedSubscriptions = repository.findAllByBotUserIdAndStatus(botUserId, SubscriptionStatus.PAUSED);
-        Long replacement = pausedSubscriptions.size() == 1 ? pausedSubscriptions.getFirst().getId() : null;
-        if (reviewed && !java.util.Objects.equals(expectedPausedId, replacement)) {
-            throw new IllegalStateException("paused subscription changed since review");
-        }
-        if (pausedSubscriptions.size() == 1) {
-            var paused = pausedSubscriptions.getFirst();
-            paused.setStatus(SubscriptionStatus.ARCHIVED);
-            paused.setUpdatedAt(Instant.now());
-            repository.save(paused);
-            log.info("Auto-archived paused subscription {} for botUserId={} on new create", paused.getId(), botUserId);
-        }
+        requireAvailableSlot(botUserId);
 
         ChatSubscription subscription = ChatSubscription.builder()
                 .botUserId(botUserId)
@@ -108,6 +89,87 @@ public class SubscriptionService {
         log.info("Subscription created: id={} botUserId={} chatRefId={} period={}",
                 saved.getId(), botUserId, chatRefId, periodHours);
         return saved;
+    }
+
+    @Transactional(readOnly = true)
+    public int scheduleLimit(long owner) {
+        return repository.scheduleLimit(owner);
+    }
+
+    @Transactional(readOnly = true)
+    public long activeCount(long owner) {
+        return repository.countByBotUserIdAndStatus(owner, SubscriptionStatus.ACTIVE);
+    }
+
+    public static final class ScheduleLimitReached extends IllegalStateException {
+        public ScheduleLimitReached() {
+            super("SCHEDULE_LIMIT");
+        }
+    }
+
+    // The caller reserves the SQLite writer before checking the allowance and changing rows.
+    private void requireAvailableSlot(long owner) {
+        if (activeCount(owner) >= scheduleLimit(owner)) {
+            throw new ScheduleLimitReached();
+        }
+    }
+
+    /** Pause the newest excess schedules after a paid period ends or is refunded. */
+    @Transactional
+    public void reconcileScheduleLimits() {
+        repository.reserveWriter();
+        repository.ownersWithMultipleSchedules().forEach(this::reconcileOwner);
+        // A late renewal may arrive after all but one schedule were paused.
+        var slots = new java.util.HashMap<Long, Long>();
+        for (var row : repository.renewedSchedules()) {
+            long owner = row.getBotUserId();
+            long available = slots.computeIfAbsent(owner, id -> scheduleLimit(id) - activeCount(id));
+            if (available > 0) {
+                activate(row);
+                slots.put(owner, available - 1);
+            } else {
+                // A newly chosen schedule has priority, even if a slot opens much later.
+                row.setLimitPauseOrder(null);
+            }
+        }
+    }
+
+    private void reconcileOwner(Long owner, List<ChatSubscription> active) {
+        int limit = repository.scheduleLimit(owner);
+        if (active.size() <= limit) {
+            return;
+        }
+        var ordered = active.stream().sorted(java.util.Comparator
+                .comparing(ChatSubscription::getCreatedAt)
+                .thenComparing(ChatSubscription::getId)).toList();
+        Instant now = Instant.now();
+        String expired = repository.expiredRenewableOrder(owner);
+        for (int i = Math.max(0, limit); i < ordered.size(); i++) {
+            var subscription = ordered.get(i);
+            subscription.setStatus(SubscriptionStatus.PAUSED);
+            subscription.setLimitPauseOrder(expired);
+            subscription.setDispatchPending(false);
+            subscription.setDispatchRevoked(subscription.getLastRunAt() != null);
+            subscription.setUpdatedAt(now);
+            repository.save(subscription);
+        }
+    }
+
+    private void reconcileOwner(long owner) {
+        reconcileOwner(owner, repository.findAllByBotUserIdAndStatus(owner, SubscriptionStatus.ACTIVE));
+    }
+
+    /** Recheck a pending dispatch against the current allowance before sending it. */
+    @Transactional
+    public boolean mayDispatchPending(long id, long expectedVersion) {
+        repository.reserveWriter();
+        var subscription = repository.findById(id).orElse(null);
+        if (subscription == null) {
+            return false;
+        }
+        reconcileOwner(subscription.getBotUserId());
+        return subscription.getStatus() == SubscriptionStatus.ACTIVE
+                && subscription.isDispatchPending() && subscription.getVersion() == expectedVersion;
     }
 
     @Transactional(readOnly = true)
@@ -154,6 +216,7 @@ public class SubscriptionService {
                 throw new IllegalStateException("archived subscription cannot be paused");
             }
             s.setDispatchPending(false);
+            s.setLimitPauseOrder(null);
             s.setStatus(SubscriptionStatus.PAUSED);
         });
     }
@@ -168,11 +231,12 @@ public class SubscriptionService {
         if (subscription.getStatus() == SubscriptionStatus.ACTIVE) {
             return subscription;
         }
-        Optional<ChatSubscription> existingActive =
-                repository.findByBotUserIdAndStatus(subscription.getBotUserId(), SubscriptionStatus.ACTIVE);
-        if (existingActive.isPresent()) {
-            throw new IllegalStateException("user already has an active subscription");
-        }
+        requireAvailableSlot(subscription.getBotUserId());
+        return activate(subscription);
+    }
+
+    private ChatSubscription activate(ChatSubscription subscription) {
+        subscription.setLimitPauseOrder(null);
         Instant now = Instant.now();
         subscription.setStatus(SubscriptionStatus.ACTIVE);
         subscription.setDispatchRevoked(subscription.getLastRunAt() != null);
@@ -193,6 +257,7 @@ public class SubscriptionService {
     public ChatSubscription archive(long id) {
         ChatSubscription saved = mutate(id, s -> {
             s.setDispatchPending(false);
+            s.setLimitPauseOrder(null);
             s.setStatus(SubscriptionStatus.ARCHIVED);
         });
         log.info("Subscription archived: id={}", id);
@@ -212,6 +277,12 @@ public class SubscriptionService {
 
     @Transactional
     public boolean claimRun(long id, long expectedVersion, Instant startedAt, Instant from) {
+        repository.reserveWriter();
+        var subscription = repository.findById(id).orElse(null);
+        if (subscription == null) {
+            return false;
+        }
+        reconcileOwner(subscription.getBotUserId());
         return repository.claimRun(id, expectedVersion, startedAt, from) == 1;
     }
 
@@ -248,6 +319,7 @@ public class SubscriptionService {
             s.setLastFailureAt(Instant.now());
             if (failures >= 2) {
                 s.setDispatchPending(false);
+                s.setLimitPauseOrder(null);
                 s.setStatus(SubscriptionStatus.PAUSED);
                 log.warn("Subscription paused after consecutive failures: id={} failures={}", id, failures);
             }

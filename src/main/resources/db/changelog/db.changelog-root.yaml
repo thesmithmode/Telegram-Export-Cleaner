@@ -85,3 +85,18 @@ databaseChangeLog:
       rollback:
         - sql:
             sql: ALTER TABLE chat_subscriptions DROP COLUMN dispatch_revoked
+  - include:
+      file: schedule-limits.sql
+      relativeToChangelogFile: true
+  - include:
+      file: schedule-indexes.sql
+      relativeToChangelogFile: true
+  - include:
+      file: support-messages.sql
+      relativeToChangelogFile: true
+  - include:
+      file: announcements.sql
+      relativeToChangelogFile: true
+  - include:
+      file: schedule-renewals.sql
+      relativeToChangelogFile: true

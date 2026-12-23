@@ -18,12 +18,12 @@ id("metric-note").dataset = {all: "all", period: "period", error: "Load failed. 
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const pending = [];
 const doc = {documentElement: {lang: "en"}, getElementById: key => nodes.get(key), querySelectorAll: () => []};
-const win = {location: {search: "?sort=name&direction=desc"}, Dashboard: {
-    createElement: el, onReady: cb => cb(), setCountBadge() {}, readPeriodFromUrl: () => ({period: "week"}),
+const win = {history: {replaceState() {}}, location: {href: "https://tec.test/dashboard/users", search: "?sort=name&direction=desc"}, Dashboard: {
+    telegramAction: () => el("a"), formatNumber: String, formatDate: String, formatBytes: String, createElement: el, onReady: cb => cb(), setCountBadge() {}, readPeriodFromUrl: () => ({period: "week"}),
     fetchJson: (url, params) => new Promise((resolve, reject) => pending.push({url, params, resolve, reject})),
 }};
 (async () => {
-    vm.runInNewContext(script, {window: win, document: doc, URLSearchParams});
+    vm.runInNewContext(script, {window: win, document: doc, URL, URLSearchParams});
     const page = {content: [], totalPages: 2, totalElements: 51};
     pending[0].resolve(page); await flush();
     assert.equal(id("next").disabled, false);
@@ -41,4 +41,20 @@ const win = {location: {search: "?sort=name&direction=desc"}, Dashboard: {
     assert.equal(id("prev").disabled, true); assert.equal(id("retry").hidden, false);
     id("retry").onclick(); pending[4].resolve(page); await flush();
     assert.equal(id("page").textContent, "1 / 2"); assert.equal(id("next").disabled, false);
+    id("query").value = " @Test ";
+    id("search").onsubmit({preventDefault() {}});
+    assert.equal(pending[5].params.q, "@Test");
+    id("sort").value = "expiry";
+    id("sort").onchange();
+    assert.equal(pending[6].params.direction, "asc");
+    assert.equal(pending[6].params.q, "@Test");
+    pending[6].resolve({...page, content: [{owner: 42, status: "gift", lifetimeHistory: true,
+        giftUntil: Math.floor(Date.now() / 1000) + 600}]});
+    await flush();
+    const terms = id("users").children[0].children[1].children;
+    assert.match(terms[0].text, /бессрочно/);
+    assert.match(terms[1].text, /Подарок до .*3 дн/);
+    id("query").value = "";
+    id("query").oninput();
+    assert.equal(pending[7].params.q, undefined);
 })().catch(error => {console.error(error); process.exitCode = 1;});

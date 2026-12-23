@@ -44,6 +44,7 @@ public class FeedbackService {
     private final Cache rateLimit;
     private final long adminTelegramId;
     private final BotI18n i18n;
+    @Autowired private com.tcleaner.bot.SupportMessages history;
 
     // Optional BotMessenger: без токена бота сервис живёт и отдаёт 503,
     // вместо отказа всего application context.
@@ -134,6 +135,15 @@ public class FeedbackService {
             keyboard = InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
                     InlineKeyboardButton.builder().text(i18n.msg(adminLanguage, "bot.ai.reply_button"))
                             .callbackData(REPLY + botUserId).build())).build();
+        }
+        if (history != null) {
+            try {
+                history.incoming(botUserId, rawMessage.trim());
+            } catch (RuntimeException unavailable) {
+                rateLimit.evict(botUserId);
+                log.warn("Feedback archive unavailable, notification withheld");
+                return Result.SEND_FAILED;
+            }
         }
         if (!messenger.trySendWithKeyboard(adminTelegramId, text, keyboard)) {
             // Освобождаем слот: ошибка доставки не расходует лимит пользователя.

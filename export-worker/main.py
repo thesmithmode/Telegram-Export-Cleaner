@@ -22,15 +22,23 @@ from typing import AsyncGenerator, AsyncIterator, Awaitable, Callable, Literal, 
 StageType = Literal["start", "count", "fetch", "convert", "send"]
 
 
+class _ReadStopped(Exception):
+    """Unwind iterator, spool and cache leases before handling an unavailable reader."""
+
+    def __init__(self, wait_ms=0):
+        self.wait_ms = wait_ms
+
+
 class _ExportCancellationDeferred(Exception):
     """The count RPC ignored task cancellation; finalization waits in background."""
 
 import redis.asyncio as aioredis
 
 from config import settings
+from account_router import AccountRouter
 from export_timing import measure_export
 from pyrogram_client import (
-    TelegramClient,
+    TelegramClient, _FLOOD_WAIT_ERRORS, _flood_seconds,
     create_client as create_telegram_client,
     ensure_utc,
     ExportCancelled,
@@ -118,10 +126,12 @@ class _JobState:
     cache_scope: AsyncExitStack = field(default_factory=AsyncExitStack)
     cached: bool = False
     direct: bool = False
+    reader: Optional[TelegramClient] = None
 
 
 class ExportWorker:
 
+    router: Optional[AccountRouter] = None
     _CANCEL_POLL_INTERVAL_SECONDS = 0.25
     _CANCELLED_REQUEST_SHUTDOWN_TIMEOUT_SECONDS = 0.25
     _SEND_MARKER_TTL_SECONDS = 60 * 60
@@ -167,6 +177,10 @@ class ExportWorker:
     @property
     def _job(self) -> _JobState:
         return self._current.get()
+
+    @property
+    def _reader(self):
+        return self._job.reader or self.telegram_client
 
     # A quiet page can be slow, but an actually idle worker should eventually
     # release its lease. Known Telegram FloodWaits suspend only this watchdog;
@@ -784,6 +798,27 @@ class ExportWorker:
                     name="retry-cancel-finalizations",
                 )
 
+    async def _alert_account_mode(self, mode, primary, fallback):
+        if not settings.TELEGRAM_BOT_TOKEN or not settings.ADMIN_TG_ID:
+            return
+        import httpx
+        title = {"primary": "🟢 Основной аккаунт снова доступен",
+                 "fallback": "🟡 Экспорт переведён на резервный аккаунт",
+                 "maintenance": "🔴 Экспорт временно приостановлен"}[mode]
+        lines = [title]
+        for name, delay in (("Основной", primary), ("Резерв", fallback)):
+            if delay:
+                end = datetime.now(timezone.utc) + timedelta(milliseconds=delay, hours=3)
+                lines.append(f"{name} до {end:%d.%m %H:%M:%S} МСК")
+        try:
+            async with httpx.AsyncClient(timeout=5) as client:
+                response = await client.post(
+                    f"https://api.telegram.org/bot{settings.TELEGRAM_BOT_TOKEN}/sendMessage",
+                    json={"chat_id": settings.ADMIN_TG_ID, "text": "\n".join(lines)})
+                response.raise_for_status()
+        except Exception as exc:
+            logger.warning("Account transition notice failed (%s)", type(exc).__name__)
+
     async def _alert_admin_session_invalid(self) -> None:
         """Уведомляет администратора о невалидной MTProto-сессии напрямую через
         Bot API (httpx). Не зависит от Pyrogram и MTProto. Никогда не бросает —
@@ -846,7 +881,7 @@ class ExportWorker:
             (access_ok, possibly-normalized job, chat_info|None, topic_name|None).
             Если access_ok=False — caller возвращает True (failed-ответ уже отправлен).
         """
-        accessible, chat_info, error_reason = await self.telegram_client.verify_and_get_info(
+        accessible, chat_info, error_reason = await self._reader.verify_and_get_info(
             job.chat_id,
             is_cancelled_fn=self._make_cancel_checker(job.task_id),
         )
@@ -891,7 +926,10 @@ class ExportWorker:
             # SESSION_INVALID means the configured MTProto session is no longer valid.
             # Do not recover from Redis: MTProto session strings are bearer credentials
             # and must not be read from the shared queue/status database.
-            if error_reason == "SESSION_INVALID":
+            if error_reason == "SESSION_INVALID" and self.router and self._reader.account_index:
+                self.router.enabled = False
+                await self.router.status()
+            elif error_reason == "SESSION_INVALID":
                 self.session_invalid = True
                 await self._redis_ops.safe_set("worker:session_invalid", "1", ex=60)
                 await self._alert_admin_session_invalid()
@@ -967,7 +1005,7 @@ class ExportWorker:
 
         topic_name = None
         if job.topic_id:
-            topic_name = await self.telegram_client.get_topic_name(job.chat_id, job.topic_id)
+            topic_name = await self._reader.get_topic_name(job.chat_id, job.topic_id)
             if topic_name:
                 logger.info(f"  Topic: {topic_name} (id={job.topic_id})")
         return True, job, chat_info, topic_name
@@ -1075,11 +1113,13 @@ class ExportWorker:
         excluded_after = None if job.period_preset else end
         try:
             return await asyncio.wait_for(
-                self.telegram_client.no_history_outside(
+                self._reader.no_history_outside(
                     job.chat_id, job.topic_id, start, excluded_after,
                 ),
                 timeout=2.0,
             ) is True
+        except _FLOOD_WAIT_ERRORS:
+            raise
         except Exception:
             return False
 
@@ -1527,7 +1567,11 @@ class ExportWorker:
             logger.info("2️⃣  Connecting to Telegram API...")
             try:
                 async with asyncio.timeout(60):
-                    self.telegram_client = await create_telegram_client()
+                    if settings.TELEGRAM_SESSION_STRING:
+                        self.router = AccountRouter(self.control_redis, self._alert_account_mode)
+                        await self.router.prepare()
+                    else:
+                        self.telegram_client = await create_telegram_client()
             except InvalidTelegramSession:
                 self.session_invalid = True
                 await self._redis_ops.safe_set("worker:session_invalid", "1", ex=60)
@@ -1542,7 +1586,8 @@ class ExportWorker:
             self.java_client.delivery_receipt_lookup = self._find_delivery_receipt
             self.java_client.bot_rate_redis = self.control_redis
             self.java_client.scheduled_ack_journal = self._delivery_journal
-            self.telegram_client.redis_client = self.control_redis
+            if self.telegram_client:
+                self.telegram_client.redis_client = self.control_redis
 
             logger.info("4️⃣  Initializing message cache (SQLite)...")
             self.message_cache = MessageCache(
@@ -1651,6 +1696,65 @@ class ExportWorker:
         with export_workspace_scope(settings.EXPORT_TEMP_DIR):
             return await self._process_job(job)
 
+    async def _maintenance(self, job, wait_ms):
+        if job.source == "subscription":
+            await self.queue_consumer.defer_subscription(job.task_id)
+            await self._cleanup_job(job)
+            return True
+        async with self._failure_notice_guard(job) as notify:
+            if await self._record_delivery_failure(job, "Maintenance", count_failure=False, defer=not notify):
+                await self.java_client.send_response(
+                    self._failure_payload(job, str((wait_ms + 999) // 1000), "MAINTENANCE"))
+        return True
+
+    async def _pause_reader(self, job, error):
+        index = self._reader.account_index
+        # A guarded invoke already recorded the original wait. A synthetic
+        # exception from the guard must not extend it on every concurrent read.
+        if not (await self.router.status())[index]:
+            await self.router.pause(index, _flood_seconds(error))
+        if await self.is_cancelled(job.task_id):
+            raise ExportCancelled("cancelled during failover")
+
+    async def _read_history(self, job, **params):
+        """Keep the active cache batch or spool and resume below the last emitted ID."""
+        remaining = params["limit"]
+        cursor = None
+        resume_before = None
+        verify = False
+        while True:
+            try:
+                if verify:
+                    allowed, normalized, _, _ = await self._verify_and_normalize_chat(job)
+                    if not allowed:
+                        raise _ReadStopped()
+                    if normalized.chat_id != job.chat_id:
+                        raise RuntimeError("Chat changed during history resume")
+                    verify = False
+                async for message in self._reader.get_chat_history(**params):
+                    if resume_before is not None and message.id >= resume_before:
+                        continue
+                    yield message
+                    if self.router:
+                        cursor = message.id
+                        if remaining:
+                            remaining -= 1
+                            if remaining == 0:
+                                return
+                return
+            except _FLOOD_WAIT_ERRORS as exc:
+                if not self.router:
+                    raise
+                await self._pause_reader(job, exc)
+                reader, wait = await self.router.select()
+                if wait:
+                    raise _ReadStopped(wait) from None
+                self._job.reader = reader
+                verify = True
+                if cursor is not None:
+                    resume_before = cursor
+                    params.update(offset_id=cursor, limit=remaining)
+
     async def _process_job(self, job: ExportRequest) -> bool:
         try:
             logger.info(f"📝 Processing job {job.task_id} (chat {job.chat_id})")
@@ -1659,33 +1763,52 @@ class ExportWorker:
             if await self._setup_processing(job):
                 return True
 
-            access_ok, job, chat_info, topic_name = await self._verify_and_normalize_chat(job)
-            if not access_ok:
-                return True
-
-            async with self._job.cache_scope as scope:
-                if self.message_cache and self.message_cache.enabled:
-                    # Cache reads may be lazy. Keep the normalized chat stable until
-                    # the last reader has consumed its rows and reusable artifact.
-                    lock = self._chat_locks.setdefault(job.chat_id, asyncio.Lock())
-                    await scope.enter_async_context(lock)
-                    await scope.enter_async_context(
-                        self.message_cache.protect_export(job.chat_id, job.effective_topic_id)
-                    )
-                export_result = await self._run_cache_aware_export(job, topic_name)
-                if export_result is None:
-                    if await self.is_cancelled(job.task_id):
-                        await self._finalize_cancelled_job(job)
-                    else:
-                        await self._cleanup_job(job)
-                    return True
-                msg_count, messages_for_send = export_result
+            # Only restart the read phase. Never repeat admission, conversion or delivery.
+            while True:
+                if self.router:
+                    self._job.reader, wait = await self.router.select()
+                    if wait:
+                        return await self._maintenance(job, wait)
+                sending = False
                 try:
-                    await self._send_completed_result(job, msg_count, messages_for_send, chat_info)
-                finally:
-                    if isinstance(messages_for_send, _JsonlMessageIterator):
-                        await messages_for_send.aclose()
-                return True
+                    access_ok, job, chat_info, topic_name = await self._verify_and_normalize_chat(job)
+                    if not access_ok:
+                        return True
+
+                    async with self._job.cache_scope as scope:
+                        if self.message_cache and self.message_cache.enabled:
+                            # Cache reads may be lazy. Keep the normalized chat stable until
+                            # the last reader has consumed its rows and reusable artifact.
+                            lock = self._chat_locks.setdefault(job.chat_id, asyncio.Lock())
+                            await scope.enter_async_context(lock)
+                            await scope.enter_async_context(
+                                self.message_cache.protect_export(job.chat_id, job.effective_topic_id)
+                            )
+                        export_result = await self._run_cache_aware_export(job, topic_name)
+                        if export_result is None:
+                            if await self.is_cancelled(job.task_id):
+                                await self._finalize_cancelled_job(job)
+                            else:
+                                await self._cleanup_job(job)
+                            return True
+                        msg_count, messages_for_send = export_result
+                        try:
+                            sending = True
+                            await self._send_completed_result(job, msg_count, messages_for_send, chat_info)
+                        finally:
+                            if isinstance(messages_for_send, _JsonlMessageIterator):
+                                await messages_for_send.aclose()
+                        return True
+
+                except _ReadStopped as stopped:
+                    if stopped.wait_ms:
+                        return await self._maintenance(job, stopped.wait_ms)
+                    return True
+                except _FLOOD_WAIT_ERRORS as exc:
+                    if sending or not self.router:
+                        raise
+                    await self._pause_reader(job, exc)
+                    self._job.cache_scope = AsyncExitStack()
 
         except _ExportCancellationDeferred:
             logger.warning(
@@ -1821,7 +1944,7 @@ class ExportWorker:
             return None
         total = await self._await_count_with_cancellation(
             job,
-            self.telegram_client.get_messages_count(
+            self._reader.get_messages_count(
                 job.chat_id, from_dt, to_dt, topic_id=job.topic_id
             ),
         )
@@ -1847,8 +1970,8 @@ class ExportWorker:
             if exact:
                 gap_from_dt = max(gap_from_dt, exact[0])
                 gap_to_dt = min(gap_to_dt, exact[1])
-            iter_msgs = self.telegram_client.get_chat_history(
-                chat_id=job.chat_id,
+            iter_msgs = self._read_history(
+                job, chat_id=job.chat_id,
                 limit=0,
                 offset_id=0,
                 min_id=0,
@@ -1956,7 +2079,7 @@ class ExportWorker:
             return None
         total = await self._await_count_with_cancellation(
             job,
-            self.telegram_client.get_messages_count(job.chat_id, topic_id=job.topic_id),
+            self._reader.get_messages_count(job.chat_id, topic_id=job.topic_id),
         )
         if job.limit and job.limit > 0 and (total is None or job.limit < total):
             total = job.limit
@@ -1988,8 +2111,8 @@ class ExportWorker:
             if msg.id > latest_new_id:
                 latest_new_id = msg.id
 
-        iter_step1 = self.telegram_client.get_chat_history(
-            chat_id=job.chat_id,
+        iter_step1 = self._read_history(
+            job, chat_id=job.chat_id,
             limit=job.limit,
             offset_id=0,
             min_id=cache_max_id,
@@ -2025,8 +2148,8 @@ class ExportWorker:
         logger.info(f"    Found {len(missing)} gaps: {missing}")
 
         for gap_low, gap_high in missing:
-            iter_gap = self.telegram_client.get_chat_history(
-                chat_id=job.chat_id,
+            iter_gap = self._read_history(
+                job, chat_id=job.chat_id,
                 limit=0,
                 offset_id=gap_high + 1,
                 min_id=gap_low - 1,
@@ -2065,8 +2188,8 @@ class ExportWorker:
             cache_min_id = min(r[0] for r in (refreshed_coverage or effective_ranges))
             logger.info(f"    Cache min ID: {cache_min_id}")
             if cache_min_id > 1:
-                iter_older = self.telegram_client.get_chat_history(
-                    chat_id=job.chat_id,
+                iter_older = self._read_history(
+                    job, chat_id=job.chat_id,
                     limit=0,
                     offset_id=cache_min_id,
                     min_id=0,
@@ -2153,7 +2276,7 @@ class ExportWorker:
 
         total = await self._await_count_with_cancellation(
             job,
-            self.telegram_client.get_messages_count(
+            self._reader.get_messages_count(
                 job.chat_id, from_date, to_date, topic_id=job.topic_id
             ),
         )
@@ -2210,8 +2333,8 @@ class ExportWorker:
         # перевалит за total и прогресс-бар зафиксируется на 100% раньше времени.
 
         try:
-            async for message in self.telegram_client.get_chat_history(
-                chat_id=job.chat_id,
+            async for message in self._read_history(
+                job, chat_id=job.chat_id,
                 limit=job.limit,
                 offset_id=job.offset_id,
                 min_id=0,
@@ -2667,6 +2790,12 @@ class ExportWorker:
                         await asyncio.sleep(1)
                         continue
 
+                    if self.router:
+                        self.router.rewarm()
+                        _, _, wait = await self.router.status()
+                        if wait:
+                            await asyncio.sleep(min(2, wait / 1000))
+                            continue
                     if scheduled:
                         job = await self.queue_consumer.get_job(interactive_only=True)
                     else:
@@ -2803,6 +2932,8 @@ class ExportWorker:
                 logger.warning("Cancellation retry task failed during cleanup: %s", e)
             self._cancel_finalization_retry_task = None
 
+        if self.router:
+            await self.router.close()
         if self.telegram_client:
             try:
                 await self.telegram_client.disconnect()

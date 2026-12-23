@@ -127,6 +127,8 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private BotAiFlow aiFlow;
     @org.springframework.beans.factory.annotation.Autowired
+    private SupportDialog supportDialog;
+    @org.springframework.beans.factory.annotation.Autowired
     private BotStars stars;
     @org.springframework.beans.factory.annotation.Autowired
     private BotSubscriptionCommands subscriptionCommands;
@@ -212,7 +214,7 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
 
     private void admitUpdate(Update update) {
         try {
-            boolean confirmation = isAnalysisConfirmation(update);
+            boolean confirmation = isAnalysisConfirmation(update) || isScheduleConfirmation(update);
             var completion = stars != null && stars.handle(update)
                     ? CompletableFuture.<Void>completedFuture(null) : enqueueUpdate(update, confirmation);
             if (completion == null) {
@@ -220,7 +222,7 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
                 return;
             }
             retryWrites.remove(update.getUpdateId());
-            // A recap confirmation is acknowledged only after the handler has had a chance to persist it.
+            // A recap or schedule confirmation is acknowledged only after the handler has had a chance to persist it.
             // Other slow UI callbacks must not keep Telegram pinned to the first polling page.
             Integer id = update.getUpdateId();
             if (confirmation) completion.whenComplete((unused, failure) -> pollingAcknowledgements.finished(id));
@@ -349,6 +351,7 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
             maybeNotifyBlacklistOutage(owner);
             return null;
         }
+        if (commandHandler.notifyMaintenance(owner)) return null;
         if (!hasConfirmation && (aiFlow == null || !aiFlow.canCancel(owner))
                 && securityGate.isFlooded(owner)) {
             return null;
@@ -420,6 +423,12 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
     private static boolean isOwnersPrivateChat(Message message, long owner) {
         return owner > 0 && message.getChat() != null && "private".equals(message.getChat().getType())
                 && Long.valueOf(owner).equals(message.getChatId());
+    }
+
+    private static boolean isScheduleConfirmation(Update update) {
+        var callback = update.getCallbackQuery();
+        return isPrivateChatCallback(callback) && callback.getData() != null
+                && callback.getData().startsWith(CB_SUB_CONFIRM_PREFIX);
     }
 
     private static boolean isAnalysisConfirmation(Update update) {
@@ -506,6 +515,31 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
                 }
                 return;
             }
+            // Confirmations only update SQLite. Keep the 48-hour deadline actionable during FloodWait.
+            if (isScheduleConfirmation(update)) {
+                callbackHandler.handleCallbackSafe(update.getCallbackQuery(), admission);
+                return;
+            }
+            if (supportDialog != null) {
+                var callback = update.getCallbackQuery();
+                if (callback != null && isPrivateChatCallback(callback)
+                        && supportDialog.action(userId, callback.getMessage().getMessageId(), callback.getData())) {
+                    messenger.answerCallback(callback.getId());
+                    return;
+                }
+                if (update.hasMessage() && isOwnersPrivateChat(update.getMessage(), userId)
+                        && !containsPrivateCredential(update, userId)
+                        && supportDialog.reply(userId, update.getMessage())) return;
+            }
+            if (((update.hasMessage() && isOwnersPrivateChat(update.getMessage(), userId))
+                    || (update.hasCallbackQuery() && isPrivateChatCallback(update.getCallbackQuery())))
+                    && commandHandler.notifyMaintenance(userId)) {
+                deleteRejectedCredential(update, userId);
+                if (update.hasCallbackQuery()) {
+                    messenger.answerCallback(update.getCallbackQuery().getId());
+                }
+                return;
+            }
             processUpdate(update, admission);
         } catch (Exception ex) {
             recordConsumeError();
@@ -524,6 +558,9 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
     }
 
     private boolean isRateLimited(Update update, long owner) {
+        if (isScheduleConfirmation(update)) {
+            return securityGate.isConfirmationFlooded(owner, update.getCallbackQuery().getMessage().getMessageId());
+        }
         if (update.hasCallbackQuery()
                 && BotSubscriptionCommands.isSubscriptionCallback(update.getCallbackQuery().getData())) {
             return securityGate.isSubscriptionFlooded(owner);

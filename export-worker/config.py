@@ -29,6 +29,9 @@ class Settings(BaseSettings):
     # Telegram API (MTProto - for Pyrogram export)
     TELEGRAM_API_ID: int = 0
     TELEGRAM_API_HASH: str = ""
+    TELEGRAM_FALLBACK_API_ID: str = ""
+    TELEGRAM_FALLBACK_API_HASH: str = ""
+    TELEGRAM_FALLBACK_SESSION_STRING: str = ""
     TELEGRAM_PHONE_NUMBER: str = ""
 
     # Telegram Bot API (for sending results back to users)

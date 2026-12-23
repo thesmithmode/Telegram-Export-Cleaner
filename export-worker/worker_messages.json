@@ -1,5 +1,6 @@
 {
   "en": {
+    "maintenance": "🛠 Maintenance in progress. Estimated time remaining — {0}",
     "choose_period": "Choose period",
     "complete": "✅ Export complete",
     "period": "Export for the last {0}",
@@ -38,6 +39,7 @@
     "recap_size_notice": "Recap available for files under 1 MB"
   },
   "ru": {
+    "maintenance": "🛠 Ведутся технические работы. До восстановления примерно — {0}",
     "choose_period": "Выбрать период",
     "complete": "✅ Экспорт завершен",
     "period": "Экспорт за {0}",
@@ -76,6 +78,7 @@
     "recap_size_notice": "Пересказ доступен для файлов меньше 1 МБ"
   },
   "de": {
+    "maintenance": "🛠 Wartungsarbeiten. Voraussichtliche Restzeit — {0}",
     "choose_period": "Zeitraum wählen",
     "complete": "✅ Export abgeschlossen",
     "period": "Export für die letzten {0}",
@@ -114,6 +117,7 @@
     "recap_size_notice": "Zusammenfassung für Dateien unter 1 MB verfügbar"
   },
   "es": {
+    "maintenance": "🛠 Servicio en mantenimiento. Tiempo restante estimado — {0}",
     "choose_period": "Elegir período",
     "complete": "✅ Exportación completada",
     "period": "Exportación de los últimos {0}",
@@ -152,6 +156,7 @@
     "recap_size_notice": "Resumen disponible para archivos de menos de 1 MB"
   },
   "pt-BR": {
+    "maintenance": "🛠 Serviço em manutenção. Tempo restante estimado — {0}",
     "choose_period": "Escolher período",
     "complete": "✅ Exportação concluída",
     "period": "Exportação dos últimos {0}",
@@ -190,6 +195,7 @@
     "recap_size_notice": "Resumo disponível para arquivos menores que 1 MB"
   },
   "tr": {
+    "maintenance": "🛠 Bakım çalışması sürüyor. Tahmini kalan süre — {0}",
     "choose_period": "Tarih aralığı seç",
     "complete": "✅ Dışa aktarma tamamlandı",
     "period": "Son {0} için dışa aktarma",
@@ -228,6 +234,7 @@
     "recap_size_notice": "Özet, 1 MB altındaki dosyalar için kullanılabilir"
   },
   "id": {
+    "maintenance": "🛠 Layanan sedang dalam pemeliharaan. Perkiraan waktu tersisa — {0}",
     "choose_period": "Pilih periode",
     "complete": "✅ Ekspor selesai",
     "period": "Ekspor untuk {0} terakhir",
@@ -266,6 +273,7 @@
     "recap_size_notice": "Ringkasan tersedia untuk file di bawah 1 MB"
   },
   "fa": {
+    "maintenance": "🛠 سرویس در حال تعمیر است. زمان تقریبی باقی‌مانده — {0}",
     "choose_period": "انتخاب بازهٔ زمانی",
     "complete": "✅ خروجی آماده شد",
     "period": "خروجی برای {0} گذشته",
@@ -304,6 +312,7 @@
     "recap_size_notice": "خلاصه برای فایل‌های کمتر از ۱ مگابایت در دسترس است"
   },
   "ar": {
+    "maintenance": "🛠 أعمال الصيانة جارية. الوقت المتبقي تقريبًا — {0}",
     "choose_period": "اختيار الفترة",
     "complete": "✅ اكتمل التصدير",
     "period": "تصدير آخر {0}",
@@ -342,6 +351,7 @@
     "recap_size_notice": "الملخص متاح للملفات الأصغر من 1 ميغابايت"
   },
   "zh": {
+    "maintenance": "🛠 系统维护中。预计剩余时间 — {0}",
     "choose_period": "选择时间范围",
     "complete": "✅ 导出完成",
     "period": "最近 {0}的导出",

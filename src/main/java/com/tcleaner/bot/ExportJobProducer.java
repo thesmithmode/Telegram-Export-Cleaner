@@ -31,6 +31,17 @@ public class ExportJobProducer {
     private static final Logger log = LoggerFactory.getLogger(ExportJobProducer.class);
 
     private final StringRedisTemplate redis;
+    public static final String MAINTENANCE_KEY = "tg:maintenance_until";
+
+    public long maintenanceSeconds() {
+        return maintenanceSeconds(redis);
+    }
+
+    public static long maintenanceSeconds(StringRedisTemplate redis) {
+        Long millis = redis.getExpire(MAINTENANCE_KEY, TimeUnit.MILLISECONDS);
+        return millis == null || millis <= 0 ? 0 : Math.max(1, (millis + 999) / 1000);
+    }
+
     private final ObjectMapper objectMapper;
     private final String queueName;
     private final BotUserUpserter users;
@@ -108,7 +119,7 @@ public class ExportJobProducer {
     private static final DefaultRedisScript<Long> ENQUEUE_INTERACTIVE = new DefaultRedisScript<>(
             ENQUEUE_HEADROOM + """
                     if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
-                    if redis.call('EXISTS', KEYS[8]) == 1 then return -4 end
+                    if redis.call('EXISTS', KEYS[8], KEYS[9]) > 0 then return -4 end
                     local size = redis.call('LLEN', KEYS[5]) + redis.call('LLEN', KEYS[6])
                     if size >= tonumber(ARGV[5]) then return -1 end
                     if not has_memory_headroom(string.len(ARGV[2])) then return -3 end
@@ -129,16 +140,21 @@ public class ExportJobProducer {
                     return 1
                     """,
             Long.class);
+    // A worker can return an undelivered job to the queue at any time. Count both lists atomically.
+    private static final DefaultRedisScript<Long> SUBSCRIPTION_BACKLOG = new DefaultRedisScript<>(
+            "return redis.call('LLEN', KEYS[1]) + redis.call('LLEN', KEYS[2])", Long.class);
     private static final DefaultRedisScript<Long> ENQUEUE_SUBSCRIPTION = new DefaultRedisScript<>(
             ENQUEUE_HEADROOM + """
                     -- Keep this receipt beyond the scheduler's seven-day retry horizon.
                     -- The worker can remove job_json immediately after consumption.
                     if redis.call('GET', KEYS[4]) == '1' then return 2 end
+                    if redis.call('EXISTS', KEYS[5]) == 1 then return -4 end
                     local queue_type = redis.call('TYPE', KEYS[3])
                     if type(queue_type) == 'table' then queue_type = queue_type.ok end
                     if queue_type ~= 'none' and queue_type ~= 'list' then
                         return redis.error_reply('WRONGTYPE subscription queue ' .. KEYS[3])
                     end
+                    if redis.call('LLEN', KEYS[3]) + redis.call('LLEN', KEYS[6]) >= 100 then return -5 end
                     for i = 1, 2 do
                         local value_type = redis.call('TYPE', KEYS[i])
                         if type(value_type) == 'table' then value_type = value_type.ok end
@@ -380,7 +396,7 @@ public class ExportJobProducer {
         boolean cached = isLikelyCached(chatId);
         String targetQueue = cached ? expressQueue : queueName;
         List<String> keys = List.of(activeKey, JOB_JSON_PREFIX + taskId, "job_queue:" + taskId,
-                QUEUE_MSG_REF_STATE_PREFIX + taskId, queueName, expressQueue, targetQueue, "worker:session_invalid");
+                QUEUE_MSG_REF_STATE_PREFIX + taskId, queueName, expressQueue, targetQueue, "worker:session_invalid", MAINTENANCE_KEY);
         Long result;
         try {
             result = redis.execute(ENQUEUE_INTERACTIVE, keys, taskId, json,
@@ -447,7 +463,8 @@ public class ExportJobProducer {
     }
 
     public long getSubscriptionQueueLength() {
-        Long size = redis.opsForList().size(queueName + SUBSCRIPTION_QUEUE_SUFFIX);
+        String queue = queueName + SUBSCRIPTION_QUEUE_SUFFIX;
+        Long size = redis.execute(SUBSCRIPTION_BACKLOG, List.of(queue, queue + "_processing"));
         return size == null ? 0 : size;
     }
 
@@ -876,10 +893,14 @@ public class ExportJobProducer {
         String targetQueue = queueName + SUBSCRIPTION_QUEUE_SUFFIX;
         Long enqueued = redis.execute(ENQUEUE_SUBSCRIPTION,
                 List.of(JOB_JSON_PREFIX + taskId, "job_queue:" + taskId, targetQueue,
-                        "subscription:accepted:" + taskId),
+                        "subscription:accepted:" + taskId, MAINTENANCE_KEY, targetQueue + "_processing"),
                 json, Long.toString(TimeUnit.MINUTES.toSeconds(ACTIVE_EXPORT_TTL_MINUTES)));
         if (Long.valueOf(2L).equals(enqueued)) {
             return taskId;
+        }
+        if (Long.valueOf(-4L).equals(enqueued)) throw new WorkerUnavailableException();
+        if (Long.valueOf(-5L).equals(enqueued)) {
+            throw new java.util.concurrent.RejectedExecutionException("Subscription queue full");
         }
         if (Long.valueOf(-1L).equals(enqueued)) {
             throw new java.util.concurrent.RejectedExecutionException(

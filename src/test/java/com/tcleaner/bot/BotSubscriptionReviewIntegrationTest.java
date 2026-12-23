@@ -109,7 +109,7 @@ class BotSubscriptionReviewIntegrationTest {
     }
 
     @Test
-    void aNewPausedSubscriptionCannotBeArchivedByAnEarlierReview() {
+    void aPausedSubscriptionIsPreservedWhenAnEarlierReviewIsConfirmed() {
         users.setLanguage(OWNER, "ru");
         var messenger = mock(BotMessenger.class);
         var i18n = new BotI18n(new BotI18nConfig().botMessageSource());
@@ -136,7 +136,7 @@ class BotSubscriptionReviewIntegrationTest {
 
         assertThat(subscriptions.findOwned(OWNER, other.getId()).orElseThrow().getStatus())
                 .isEqualTo(SubscriptionStatus.PAUSED);
-        assertThat(subscriptions.listForUser(OWNER)).hasSize(1);
+        assertThat(subscriptions.listForUser(OWNER)).hasSize(2);
     }
 
     private void click(BotSubscriptionCommands commands, Message message, String label) {

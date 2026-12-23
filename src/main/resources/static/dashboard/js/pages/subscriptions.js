@@ -19,7 +19,7 @@
     const i18nEl = document.getElementById("subs-i18n");
     const I18N = {
         empty:          i18nEl?.dataset.empty         || "Подписок нет",
-        conflict:       i18nEl?.dataset.conflict       || "Уже есть активная подписка",
+        conflict:       i18nEl?.dataset.conflict       || "Достигнут лимит активных расписаний",
         firstRun:       i18nEl?.dataset.firstRun       || "Ожидается первый запуск",
         inProgress:     i18nEl?.dataset.inProgress     || "Выполняется…",
         statusActive:   i18nEl?.dataset.statusActive   || "Активна",
@@ -278,11 +278,13 @@
         _inFlight = true;
         const mySeq = ++_seqNext;
         try {
-            const params = ROLE === "ADMIN" ? { page, size: 100 } : undefined;
+            const params = { page, size: 100 };
             const data = await fetchJson("/dashboard/api/subscriptions", params);
             if (mySeq !== _seqNext) return;
             const rows = Array.isArray(data) ? data : data.content;
             const pages = data.totalPages ?? 1;
+            const usage = document.getElementById("schedule-usage");
+            if (usage && data.scheduleLimit != null) usage.textContent = I18N.statusActive + " · " + data.activeCount + "/" + data.scheduleLimit;
             // Deleting the final row can remove the current page.
             if (page > 0 && page >= pages) {
                 _inFlight = false;
@@ -337,7 +339,7 @@
         }
         if (!res.ok) {
             const body = await res.json().catch(() => ({}));
-            throw new Error(body.message || `HTTP ${res.status}`);
+            throw new Error(body.code === "SCHEDULE_LIMIT" ? I18N.conflict : body.message || `HTTP ${res.status}`);
         }
         return res;
     }
@@ -429,7 +431,8 @@
                 return;
             }
             if (res.status === 409) {
-                showError(errorEl, I18N.conflict);
+                const body = await res.json().catch(() => ({}));
+                showError(errorEl, body.code === "SCHEDULE_LIMIT" ? I18N.conflict : "HTTP 409");
                 return;
             }
             if (res.status === 400) {

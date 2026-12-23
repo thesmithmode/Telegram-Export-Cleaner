@@ -865,6 +865,25 @@ class QueueConsumer:
             logger.error(f"Failed to get pending jobs: {e}")
             return {"jobs": [], "total_count": 0}
 
+    async def defer_subscription(self, task_id: str) -> None:
+        """Put an unsent scheduled read back without consuming a crash retry."""
+        raw = await self.redis_client.get(f"staging:meta:{task_id}")
+        meta = json.loads(raw or "{}")
+        if meta.get("queue") != self.staging_subscription_name or not meta.get("payload"):
+            raise RuntimeError("Missing staged schedule")
+        moved = await self.redis_client.eval("""
+            if redis.call('GET', KEYS[3]) ~= ARGV[2] or ARGV[3] ~= redis.call('LINDEX', KEYS[1], 0)
+                or redis.call('EXISTS', KEYS[4], KEYS[5]) > 0 then return 0 end
+            redis.call('LMOVE', KEYS[1], KEYS[2], 'LEFT', 'LEFT')
+            redis.call('SREM', 'staging:jobs', ARGV[1])
+            redis.call('DEL', KEYS[3], KEYS[6])
+            return 1
+        """, 6, self.staging_subscription_name, self.subscription_queue_name,
+            f"staging:meta:{task_id}", f"job:delivery-started:{task_id}",
+            f"job:sending:{task_id}", f"job:processing:{task_id}", task_id, raw, meta["payload"])
+        if not moved:
+            raise RuntimeError("Cannot safely defer scheduled export")
+
     async def recover_staging_jobs(self) -> int:
         self.recovery_pending = True
         if not self.redis_client:

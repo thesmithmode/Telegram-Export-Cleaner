@@ -30,7 +30,8 @@ public class OwnerUsersController {
     }
     public record User(long owner, String username, String displayName, String status, Long firstPurchase,
                        long renewals, long purchases, long gifts, long totalExports, long totalMessages,
-                       long totalBytes, String lastSeen) { }
+                       long totalBytes, String lastSeen, boolean lifetimeHistory, Long historyUntil,
+                       Long paidUntil, Long giftUntil, Long compensationUntil, Long nextExpiry) { }
     public record Page(List<User> content, int number, int size, long totalElements, long totalPages) { }
     public record Counts(long firstPurchases, long repeatPurchases, long renewals, long unknownPayments,
                          long gifts, long spent, long freeSpent) { }
@@ -45,15 +46,26 @@ public class OwnerUsersController {
             UNION SELECT owner FROM recap_free UNION SELECT owner FROM recap_payment_review
             """;
     private static final String BASE = """
-            WITH owners AS (%s), summary AS (
+            WITH owners AS (%s), active AS (
+              SELECT owner, expires, 'paid' kind, 1 full_history FROM recap_orders
+              WHERE charge IS NOT NULL AND refunded=0 AND expires>unixepoch() AND expires<=unixepoch()+2592000
+              UNION ALL
+              SELECT owner, expires, CASE WHEN plan_id='compensation' THEN 'compensation' ELSE 'gift' END,
+                     full_history FROM recap_grants WHERE revoked=0 AND expires>unixepoch()
+            ), terms AS (
+              SELECT owner, min(expires) next_expiry, max(expires) FILTER (WHERE full_history=1) history_until,
+                     min(expires) FILTER (WHERE kind='paid') paid_until,
+                     min(expires) FILTER (WHERE kind='gift') gift_until,
+                     min(expires) FILTER (WHERE kind='compensation') compensation_until
+              FROM active GROUP BY owner
+            ), summary AS (
               SELECT owners.owner, b.username, b.display_name, %s,
+                t.next_expiry,t.history_until,t.paid_until,t.gift_until,t.compensation_until,
+                p.owner IS NOT NULL lifetime_history,
                 CASE WHEN %s THEN 'god'
-                     WHEN EXISTS (SELECT 1 FROM recap_orders o WHERE o.owner=owners.owner AND o.charge IS NOT NULL
-                                  AND o.refunded=0 AND o.expires>unixepoch() AND o.expires<=unixepoch()+2592000)
-                       THEN 'paid'
-                     WHEN EXISTS (SELECT 1 FROM recap_grants g WHERE g.owner=owners.owner AND g.revoked=0
-                                  AND g.expires>unixepoch() AND g.plan_id<>'compensation') THEN 'gift'
-                     WHEN EXISTS (SELECT 1 FROM export_premium p WHERE p.owner=owners.owner %s) THEN 'history'
+                     WHEN t.paid_until IS NOT NULL THEN 'paid'
+                     WHEN t.gift_until IS NOT NULL THEN 'gift'
+                     WHEN p.owner IS NOT NULL THEN 'history'
                      ELSE 'free' END status,
                 (SELECT CASE WHEN o.contract_charge IS NOT NULL THEN o.created END FROM recap_orders o
                     WHERE o.owner=owners.owner AND o.charge IS NOT NULL ORDER BY o.created,o.id LIMIT 1) first_purchase,
@@ -62,7 +74,10 @@ public class OwnerUsersController {
                 (SELECT COUNT(*) FROM recap_orders o WHERE o.owner=owners.owner AND o.charge IS NOT NULL
                      AND o.contract_charge=o.charge) purchases,
                 (SELECT COUNT(*) FROM recap_grants g WHERE g.owner=owners.owner AND g.plan_id<>'compensation') gifts
-              FROM owners LEFT JOIN bot_users b ON b.bot_user_id=owners.owner %s
+              FROM owners LEFT JOIN bot_users b ON b.bot_user_id=owners.owner
+              LEFT JOIN terms t ON t.owner=owners.owner
+              LEFT JOIN export_premium p ON p.owner=owners.owner %s
+              %s
             )
             """;
     // SQLite writes UTC without a zone. Normalize only the returned projection;
@@ -87,12 +102,19 @@ public class OwnerUsersController {
                 god ? "EXISTS (SELECT 1 FROM god_mode gm WHERE gm.owner=owners.owner)" : "0",
                 god ? "AND p.history_access=1" : "", join);
     }
+    private static Long nullableLong(ResultSet row, String column) throws SQLException {
+        long value = row.getLong(column);
+        return row.wasNull() ? null : value;
+    }
     private static User user(ResultSet rs, int index) throws SQLException {
         long first = rs.getLong("first_purchase");
         Long firstPurchase = rs.wasNull() ? null : first;
         return new User(rs.getLong("owner"), rs.getString("username"), rs.getString("display_name"),
                 rs.getString("status"), firstPurchase, rs.getLong("renewals"), rs.getLong("purchases"), rs.getLong("gifts"),
-                rs.getLong("total_exports"), rs.getLong("total_messages"), rs.getLong("total_bytes"), rs.getString("last_seen_utc"));
+                rs.getLong("total_exports"), rs.getLong("total_messages"), rs.getLong("total_bytes"), rs.getString("last_seen_utc"),
+                rs.getBoolean("lifetime_history"), nullableLong(rs, "history_until"),
+                nullableLong(rs, "paid_until"), nullableLong(rs, "gift_until"),
+                nullableLong(rs, "compensation_until"), nullableLong(rs, "next_expiry"));
     }
     @GetMapping
     @Transactional(readOnly = true)
@@ -101,6 +123,7 @@ public class OwnerUsersController {
                       @RequestParam(defaultValue = "status") String sort,
                       @RequestParam(defaultValue = "asc") String direction,
                       @RequestParam(defaultValue = "all") String period,
+                      @RequestParam(defaultValue = "") String q,
                       @RequestParam(required = false) LocalDate from, @RequestParam(required = false) LocalDate to) {
         requireOwner(principal);
         if (page < 0 || size < 1 || size > 100 || !(direction.equals("asc") || direction.equals("desc"))) {
@@ -108,6 +131,7 @@ public class OwnerUsersController {
         }
         String column = switch (sort) {
             case "status" -> "status";
+            case "expiry" -> "next_expiry IS NULL, next_expiry";
             case "name" -> "COALESCE(NULLIF(display_name,''),username,'') COLLATE NOCASE";
             case "username" -> "COALESCE(username,'') COLLATE NOCASE";
             case "start" -> "first_purchase";
@@ -120,10 +144,18 @@ public class OwnerUsersController {
             default -> throw new IllegalArgumentException("Invalid sort");
         };
         boolean god = hasGodMode();
-        long count = db.queryForObject("SELECT COUNT(*) FROM (" + owners(god) + ")", Long.class);
+        String query = q.strip();
+        String search = query.replaceFirst("^@+", "");
+        // A numeric Telegram ID must never select a different user's matching nickname.
+        String match = query.matches("[0-9]+") ? "CAST(owner AS TEXT)=?"
+                : "instr(lower(username),lower(?))>0";
+        String filter = " WHERE (?='' OR " + match + ")";
+        long count = db.queryForObject("SELECT COUNT(*) FROM (" + owners(god)
+                + ") LEFT JOIN bot_users b ON b.bot_user_id=owner" + filter, Long.class, search, search);
         List<User> rows = db.query(base(god, "all".equalsIgnoreCase(period) ? null : periods.resolve(period, from, to))
-                + SELECT_USERS + " ORDER BY " + column + " "
-                + direction + ", owner ASC LIMIT ? OFFSET ?", OwnerUsersController::user, size, (long) page * size);
+                + SELECT_USERS + filter + " ORDER BY " + column + " "
+                + direction + ", owner ASC LIMIT ? OFFSET ?", OwnerUsersController::user,
+                search, search, size,(long) page * size);
         return new Page(rows, page, size, count, (count + size - 1) / size);
     }
     @GetMapping("/{owner}")
@@ -133,7 +165,7 @@ public class OwnerUsersController {
         if (owner <= 0) throw new IllegalArgumentException("Invalid Telegram ID");
         boolean modernRights = hasGodMode();
         List<User> users = db.query(base(modernRights, null) + SELECT_USERS + " WHERE owner=?", OwnerUsersController::user, owner);
-        User user = users.isEmpty() ? new User(owner, null, null, "free", null, 0, 0, 0, 0, 0, 0, null) : users.get(0);
+        User user = users.isEmpty() ? new User(owner, null, null, "free", null, 0, 0, 0, 0, 0, 0, null, false, null, null, null, null, null) : users.get(0);
         Counts counts = db.queryForObject("""
                 WITH payments AS (
                     SELECT charge,contract_charge,ROW_NUMBER() OVER (ORDER BY created,id) AS payment_number
@@ -154,7 +186,7 @@ public class OwnerUsersController {
                   CASE WHEN contract_charge IS NULL THEN 'unknown' WHEN contract_charge=charge THEN 'purchase'
                        ELSE 'renewal' END kind, compensations, %s
                 FROM recap_orders WHERE owner=? AND charge IS NOT NULL ORDER BY created DESC,id DESC
-                """.formatted(StarsAdminController.HAS_SPEND), (rs, i) -> new Purchase(rs.getString(1), rs.getLong(2), rs.getObject(3, Long.class),
+                """.formatted(StarsAdminController.HAS_SPEND), (rs, i) -> new Purchase(rs.getString(1), rs.getLong(2), nullableLong(rs, "expires"),
                         rs.getString(4), rs.getInt(5), rs.getInt(6), rs.getInt(7), rs.getBoolean(8),
                         rs.getString(9), rs.getInt(10), rs.getBoolean(11)), owner);
         List<Gift> gifts = db.query("""

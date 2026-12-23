@@ -96,7 +96,7 @@ class RecapPasses {
         if (!recurringEnabled() || paid.filter(p -> p.buckets().isEmpty()).isPresent()) return paid;
         var gifts = db.query("""
                 SELECT 'grant:'||id, expires, remaining, 1048575 FROM recap_grants
-                WHERE owner=? AND revoked=0 AND expires>unixepoch()
+                WHERE owner=? AND quota>0 AND revoked=0 AND expires>unixepoch()
                 ORDER BY expires,id
                 """, (rs, i) -> new Pass(rs.getString(1), rs.getLong(2), rs.getInt(3), rs.getInt(4)), user);
         if (gifts.isEmpty()) return paid;
@@ -228,6 +228,7 @@ class RecapPasses {
                   AND first_charge IS NULL
                   AND EXISTS (SELECT 1 FROM recap_plans p WHERE p.id=recap_checkouts.plan_id AND p.enabled=1
                       AND p.price=recap_checkouts.plan_price AND p.revision=recap_checkouts.revision AND p.quota=recap_checkouts.quota
+                      AND p.schedule_limit=recap_checkouts.schedule_limit
                       AND COALESCE((SELECT quota FROM recap_overrides
                           WHERE owner=recap_checkouts.owner AND plan_id=p.id),p.quota)
                           =recap_checkouts.quota+recap_checkouts.quota_delta)
@@ -272,16 +273,16 @@ class RecapPasses {
         if (!"XTR".equals(currency)||charge==null||charge.isBlank()||!recurring||expiration==null) return false;
         return new org.springframework.transaction.support.TransactionTemplate(
                 new org.springframework.jdbc.datasource.DataSourceTransactionManager(db.getDataSource())).execute(status -> {
-            record Contract(String plan, int quota, int revision, int delta, String firstCharge, String previous) {}
+            record Contract(String plan, int quota, int revision, int delta, String firstCharge, String previous, int scheduleLimit) {}
             Contract contract = db.query("""
-                    SELECT plan_id,quota,revision,quota_delta,first_charge,replaces_charge FROM recap_checkouts
+                    SELECT plan_id,quota,revision,quota_delta,first_charge,replaces_charge,schedule_limit FROM recap_checkouts
                     WHERE payload=? AND owner=? AND price=? AND purpose='subscription' AND pre_checkout IS NOT NULL
                       AND (stop_after IS NULL OR ?<=stop_after)
                       AND NOT EXISTS (SELECT 1 FROM recap_refunds WHERE charge=?)
                       AND NOT EXISTS (SELECT 1 FROM recap_refund_approvals WHERE charge=?)
                       AND NOT EXISTS (SELECT 1 FROM recap_orders WHERE charge=?)
                       AND NOT EXISTS (SELECT 1 FROM recap_adjustments WHERE charge=?)
-                    """, (rs,n) -> new Contract(rs.getString(1),rs.getInt(2),rs.getInt(3),rs.getInt(4),rs.getString(5),rs.getString(6)),
+                    """, (rs,n) -> new Contract(rs.getString(1),rs.getInt(2),rs.getInt(3),rs.getInt(4),rs.getString(5),rs.getString(6),rs.getInt(7)),
                     payload,user,amount,expiration,charge,charge,charge,charge).stream().findFirst().orElse(null);
             if (contract == null || firstRecurring != (contract.firstCharge() == null)) return false;
             if (firstRecurring) {
@@ -324,9 +325,9 @@ class RecapPasses {
             int override=firstRecurring ? quota + contract.delta() : db.queryForObject("SELECT COALESCE((SELECT quota FROM recap_overrides WHERE owner=? AND plan_id=?),?)",Integer.class,user,plan,quota);
             String id="sub."+UUID.randomUUID();
             if(db.update("""
-                    INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,admin_ref,charge,expires,plan_id,plan_price,plan_quota,contract_charge)
-                    VALUES(?,?,?,?,?,unixepoch(),?,?,?, ?,?,?,?,?)
-                    """,id,user,amount,override,1048575,override,UUID.randomUUID().toString().replace("-",""),charge,expiration,plan,amount,quota,firstRecurring ? charge : contract.firstCharge())!=1) return false;
+                    INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,admin_ref,charge,expires,plan_id,plan_price,plan_quota,contract_charge,schedule_limit)
+                    VALUES(?,?,?,?,?,unixepoch(),?,?,?, ?,?,?,?,?,?)
+                    """,id,user,amount,override,1048575,override,UUID.randomUUID().toString().replace("-",""),charge,expiration,plan,amount,quota,firstRecurring ? charge : contract.firstCharge(),contract.scheduleLimit())!=1) return false;
             db.update("""
                     INSERT INTO recap_recurring(owner,plan_id,charge,expires,cancelled,pending_plan,revision,notice_after)
                     VALUES(?,?,?,?,0,NULL,?,0) ON CONFLICT(owner) DO UPDATE SET
@@ -348,10 +349,10 @@ class RecapPasses {
         return new org.springframework.transaction.support.TransactionTemplate(
                 new org.springframework.jdbc.datasource.DataSourceTransactionManager(db.getDataSource())).execute(status -> {
             record Change(String order, String plan, int price, int quota, int delta,
-                          String oldPlan, int oldPrice, int oldQuota, long expires) {}
+                          String oldPlan, int oldPrice, int oldQuota, long expires, int scheduleLimit, int oldScheduleLimit) {}
             Change change = db.query("""
                     SELECT c.order_id,c.plan_id,c.plan_price,c.quota,c.quota_delta*c.period_seconds/2592000,
-                           o.plan_id,o.plan_price,o.plan_quota,o.expires
+                           o.plan_id,o.plan_price,o.plan_quota,o.expires,c.schedule_limit,o.schedule_limit
                     FROM recap_checkouts c JOIN recap_orders o ON o.id=c.order_id AND o.owner=c.owner
                     WHERE c.payload=? AND c.owner=? AND c.price=? AND c.purpose='upgrade'
                       AND c.pre_checkout IS NOT NULL AND c.first_charge IS NULL
@@ -361,7 +362,7 @@ class RecapPasses {
                       AND NOT EXISTS (SELECT 1 FROM recap_orders WHERE charge=?)
                       AND NOT EXISTS (SELECT 1 FROM recap_adjustments WHERE charge=?)
                     """, (rs,n) -> new Change(rs.getString(1),rs.getString(2),rs.getInt(3),rs.getInt(4),
-                            rs.getInt(5),rs.getString(6),rs.getInt(7),rs.getInt(8),rs.getLong(9)),
+                            rs.getInt(5),rs.getString(6),rs.getInt(7),rs.getInt(8),rs.getLong(9),rs.getInt(10),rs.getInt(11)),
                     payload,user,amount,charge,charge,charge,charge).stream().findFirst().orElse(null);
             if (change == null) return false;
             if (db.update("UPDATE recap_checkouts SET first_charge=?,reserved_until=NULL WHERE payload=? AND first_charge IS NULL",
@@ -369,14 +370,14 @@ class RecapPasses {
             int delta = change.delta();
             String targetPlan = change.plan();
             db.update("""
-                    UPDATE recap_orders SET quota=quota+?,remaining=remaining+?,plan_id=?,plan_price=?,plan_quota=?
+                    UPDATE recap_orders SET quota=quota+?,remaining=remaining+?,plan_id=?,plan_price=?,plan_quota=?,schedule_limit=?
                     WHERE id=? AND owner=?
-                    """,delta,delta,targetPlan,change.price(),change.quota(),change.order(),user);
+                    """,delta,delta,targetPlan,change.price(),change.quota(),change.scheduleLimit(),change.order(),user);
             db.update("""
                     INSERT INTO recap_adjustments(charge,payload,owner,order_id,price,quota_delta,remaining_delta,
-                        old_plan_id,old_plan_price,old_plan_quota,plan_id,expires) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                        old_plan_id,old_plan_price,old_plan_quota,plan_id,expires,old_schedule_limit) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """,charge,payload,user,change.order(),amount,delta,delta,change.oldPlan(),change.oldPrice(),
-                    change.oldQuota(),targetPlan,change.expires());
+                    change.oldQuota(),targetPlan,change.expires(),change.oldScheduleLimit());
             db.update("""
                     UPDATE recap_checkouts SET stop_after=?,cancel_retry_at=(
                         SELECT CASE WHEN r.cancelled=0 THEN COALESCE(recap_checkouts.cancel_retry_at, unixepoch()) END
@@ -439,12 +440,12 @@ class RecapPasses {
                 (rs,n)->new Object[]{rs.getString(1),rs.getInt(2)},user,charge,amount).stream().findFirst();
         if(order.isPresent()) return ((Integer)order.get()[1])==0 && refund(user,(String)order.get()[0],amount,charge,true);
         record Adjustment(String order, int points, String prior, int priorPrice, int priorQuota,
-                          String target, long end, boolean refunded) {}
+                          String target, long end, boolean refunded, int priorScheduleLimit) {}
         var adjustment = db.query("""
-                SELECT order_id,quota_delta,old_plan_id,old_plan_price,old_plan_quota,plan_id,expires,refunded
+                SELECT order_id,quota_delta,old_plan_id,old_plan_price,old_plan_quota,plan_id,expires,refunded,old_schedule_limit
                 FROM recap_adjustments WHERE owner=? AND charge=? AND price=? AND payload=?
                 """, (rs,n) -> new Adjustment(rs.getString(1),rs.getInt(2),rs.getString(3),rs.getInt(4),
-                        rs.getInt(5),rs.getString(6),rs.getLong(7),rs.getBoolean(8)),user,charge,amount,payload)
+                        rs.getInt(5),rs.getString(6),rs.getLong(7),rs.getBoolean(8),rs.getInt(9)),user,charge,amount,payload)
                 .stream().findFirst().orElse(null);
         if (adjustment != null) {
             if (adjustment.refunded()) return false;
@@ -453,9 +454,9 @@ class RecapPasses {
                 if (db.update("UPDATE recap_adjustments SET refunded=1 WHERE charge=? AND refunded=0",charge)!=1) return false;
                 // Keep later upgrades, but make their rollback skip the refunded tier.
                 db.update("""
-                        UPDATE recap_adjustments SET old_plan_id=?,old_plan_price=?,old_plan_quota=?
+                        UPDATE recap_adjustments SET old_plan_id=?,old_plan_price=?,old_plan_quota=?,old_schedule_limit=?
                         WHERE order_id=? AND old_plan_id=? AND refunded=0
-                        """,adjustment.prior(),adjustment.priorPrice(),adjustment.priorQuota(),adjustment.order(),adjustment.target());
+                        """,adjustment.prior(),adjustment.priorPrice(),adjustment.priorQuota(),adjustment.priorScheduleLimit(),adjustment.order(),adjustment.target());
                 // One active job per owner. The part of the refund not covered by
                 // the available balance must also be withheld on release/settlement.
                 db.update("""
@@ -467,9 +468,9 @@ class RecapPasses {
                         WHERE id=? AND owner=?
                         """,adjustment.points(),adjustment.points(),adjustment.order(),user);
                 if (db.update("""
-                        UPDATE recap_orders SET plan_id=?,plan_price=?,plan_quota=?
+                        UPDATE recap_orders SET plan_id=?,plan_price=?,plan_quota=?,schedule_limit=?
                         WHERE id=? AND owner=? AND plan_id=? AND refunded=0
-                        """,adjustment.prior(),adjustment.priorPrice(),adjustment.priorQuota(),
+                        """,adjustment.prior(),adjustment.priorPrice(),adjustment.priorQuota(),adjustment.priorScheduleLimit(),
                         adjustment.order(),user,adjustment.target()) == 1) {
                     db.update("""
                             UPDATE recap_recurring SET plan_id=?,pending_plan=NULL,notice_after=0,updated=MAX(updated+1,unixepoch())

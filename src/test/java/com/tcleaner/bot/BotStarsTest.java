@@ -271,6 +271,8 @@ class BotStarsTest {
         assertThat(text.getValue()).startsWith(i18n.msg(language, "bot.ai.pass_offer", passes.price,
                 passes.quota, passes.kb, passes.providerNames(), "/terms", "/paysupport"))
                 .contains("/paysupport", passes.providerNames()).hasSizeLessThanOrEqualTo(4096);
+        assertThat(i18n.msg(language, "bot.ai.sub_schedules", 20))
+                .contains(java.text.NumberFormat.getIntegerInstance(language.getLocale()).format(20)).doesNotContain("{", "bot.ai.");
         String subscription = i18n.msg(language, "bot.ai.subscription_terms") + "\n\n"
                 + i18n.msg(language, "bot.ai.service_conditions");
         assertThat(subscription).startsWith("📄 ").contains("/paysupport").doesNotContain("@", "bot.ai.", "{")
@@ -524,5 +526,11 @@ class BotStarsTest {
         verify(messenger, times(2)).editMessage(eq(42L), eq(7), anyString(), cards.capture());
         assertThat(cards.getAllValues()).extracting(card -> card.getKeyboard().getLast().getFirst().getCallbackData())
                 .containsExactly("ai:pass", BotKeyboards.SETTINGS_BACK);
+    }
+
+    @Test
+    void unavailablePlansExplainTheProblemOnAnExistingCard() {
+        assertThat(stars.subscription(42, "ai:plans", 7)).isTrue();
+        verify(messenger).editMessage(eq(42L), eq(7), eq(i18n.msg(BotLanguage.EN, "bot.ai.sales_paused")), any());
     }
 }

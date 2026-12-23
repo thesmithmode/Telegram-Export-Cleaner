@@ -38,9 +38,52 @@ class RecapSubscriptionsTest {
                 new ClassPathResource("db/changelog/recap-quota.sql"),
                 new ClassPathResource("db/changelog/recap-recurring.sql"),
                 new ClassPathResource("db/changelog/export-premium.sql"),
-                new ClassPathResource("db/changelog/god-mode.sql")).execute(source);
+                new ClassPathResource("db/changelog/god-mode.sql"),
+                new ClassPathResource("db/changelog/schedule-limits.sql")).execute(source);
         return new JdbcTemplate(source);
     }
+    @Test void catalogAndAcceptedScheduleLimitsAreFrozen(@TempDir Path temp) {
+        var db = database(temp);
+        var service = new RecapSubscriptions(db);
+        assertThat(service.plans()).extracting(RecapSubscriptions.Plan::id)
+                .containsExactly("start", "plus", "max");
+        assertThat(service.plans()).extracting(RecapSubscriptions.Plan::price)
+                .containsExactly(100, 250, 750);
+        assertThat(service.plans()).extracting(RecapSubscriptions.Plan::quota)
+                .containsExactly(100, 280, 875);
+        assertThat(service.plans()).extracting(RecapSubscriptions.Plan::scheduleLimit)
+                .containsExactly(5, 20, 100);
+        assertThat(service.plan("pro")).isNull();
+        var plus = service.plan("plus");
+        String payload = service.checkout(42, plus);
+        var passes = new RecapPasses(db, RecapPassesTest.vault(db), mock(AiProviders.class),
+                new ObjectMapper(), "", "synthetic-test-key", true, 999L);
+        assertThat(passes.approveSubscription(42, payload, "approved", "XTR", 250)).isTrue();
+        // A later catalog change must not alter the accepted contract.
+        db.update("UPDATE recap_plans SET schedule_limit=21 WHERE id='plus'");
+        int expires = (int) java.time.Instant.now().getEpochSecond() + 2592000;
+        assertThat(passes.recordSubscription(42, payload, "XTR", 250, "first", expires, true, true)).isTrue();
+        assertThat(passes.recordSubscription(42, payload, "XTR", 250, "renew", expires + 2592000, true, false)).isTrue();
+        assertThat(db.queryForList("SELECT schedule_limit FROM recap_orders WHERE owner=42 ORDER BY expires", Integer.class))
+                .containsExactly(20, 20);
+    }
+
+    @Test void oldMaxCanScheduleTheCheaperCurrentMax(@TempDir Path temp) {
+        var db = database(temp);
+        var service = new RecapSubscriptions(db);
+        db.update("INSERT INTO recap_recurring(owner,plan_id,charge,expires) VALUES(42,'max','old',unixepoch()+5000)");
+        db.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,
+                    plan_id,plan_price,plan_quota,contract_charge,schedule_limit)
+                SELECT 'old-order',42,5000,5500,1000,unixepoch(),5500,'old',expires,
+                    'max',5000,5500,'old',100 FROM recap_recurring WHERE owner=42
+                """);
+        assertThat(service.state(42).paidPrice()).isEqualTo(5000);
+        assertThat(service.scheduleDowngrade(42, service.state(42), "max")).isTrue();
+        assertThat(service.state(42).pending()).isEqualTo("max");
+        assertThat(service.state(42).paidPrice()).isEqualTo(5000);
+    }
+
     @Test void settlementCannotLoseItsSnapshotToACompetingWriter(@TempDir Path temp) {
         var source = database(temp).getDataSource();
         var other = new JdbcTemplate(new DriverManagerDataSource(
@@ -67,9 +110,9 @@ class RecapSubscriptionsTest {
         var passes = new RecapPasses(db, RecapPassesTest.vault(db), mock(AiProviders.class),
                 new ObjectMapper(), "", "synthetic-test-key", true, 999L);
         String payload = service.checkout(42, service.plan("plus"));
-        assertThat(passes.approveSubscription(42, payload, "query", "XTR", 300)).isTrue();
+        assertThat(passes.approveSubscription(42, payload, "query", "XTR", 250)).isTrue();
         int expires = (int) (java.time.Instant.now().getEpochSecond() + 2592000);
-        assertThat(passes.settle(42, payload, "XTR", 300, "receipt", expires, true, true))
+        assertThat(passes.settle(42, payload, "XTR", 250, "receipt", expires, true, true))
                 .isEqualTo(RecapPasses.Settlement.APPLIED);
         assertThat(db.attempted).isTrue();
         assertThat(other.queryForObject("SELECT count(*) FROM recap_orders WHERE charge='receipt'", Integer.class)).isOne();
@@ -79,7 +122,7 @@ class RecapSubscriptionsTest {
         JdbcTemplate db=database(temp);
         var service=new RecapSubscriptions(db);
         var plan=service.plan("plus");
-        assertThat(plan).isNotNull().extracting(RecapSubscriptions.Plan::price).isEqualTo(300);
+        assertThat(plan).isNotNull().extracting(RecapSubscriptions.Plan::price).isEqualTo(250);
         String payload=service.checkout(42,plan);
         var providers=mock(AiProviders.class);
         var vault=new AiVault(db,Base64.getEncoder().encodeToString(new byte[32]),"");
@@ -89,13 +132,13 @@ class RecapSubscriptionsTest {
         assertThat(passes.enabled()).isTrue();
         assertThat(passes.salesOpen()).isFalse(); // Recurring mode never opens legacy one-off checkout.
         assertThat(passes.invoiceOrder(42)).isEmpty();
-        assertThat(passes.approveSubscription(42,payload,"precheck","XTR",300)).isTrue();
+        assertThat(passes.approveSubscription(42,payload,"precheck","XTR",250)).isTrue();
         int expires=(int)(System.currentTimeMillis()/1000+2592000);
-        assertThat(passes.recordSubscription(42,payload,"XTR",300,"charge-a",expires,true,true)).isTrue();
-        assertThat(passes.recordSubscription(42,payload,"XTR",300,"charge-a",expires,true,false)).isFalse();
-        assertThat(passes.active(42)).isPresent().get().extracting(RecapPasses.Pass::remaining).isEqualTo(320);
+        assertThat(passes.recordSubscription(42,payload,"XTR",250,"charge-a",expires,true,true)).isTrue();
+        assertThat(passes.recordSubscription(42,payload,"XTR",250,"charge-a",expires,true,false)).isFalse();
+        assertThat(passes.active(42)).isPresent().get().extracting(RecapPasses.Pass::remaining).isEqualTo(280);
         assertThat(service.state(42)).isNotNull().extracting(RecapSubscriptions.State::charge).isEqualTo("charge-a");
-        assertThat(passes.refundSubscription(42,payload,"XTR",300,"charge-a")).isTrue();
+        assertThat(passes.refundSubscription(42,payload,"XTR",250,"charge-a")).isTrue();
         assertThat(passes.active(42)).isEmpty();
     }
 
@@ -117,22 +160,22 @@ class RecapSubscriptionsTest {
         var plus=service.plan("plus");
         String upgrade=service.upgrade(42,plus);
         var estimate=service.previewUpgrade(42,plus);
-        assertThat(estimate.amount()).isEqualTo(300);
-        assertThat(estimate.points()).isEqualTo(320);
+        assertThat(estimate.amount()).isEqualTo(250);
+        assertThat(estimate.points()).isEqualTo(280);
         db.update("UPDATE recap_orders SET remaining=40");
-        assertThat(passes.approveSubscription(42,upgrade,"upgrade-checkout","XTR",300)).isTrue();
+        assertThat(passes.approveSubscription(42,upgrade,"upgrade-checkout","XTR",250)).isTrue();
         int end=expires+1296000;
-        assertThat(passes.recordSubscription(42,upgrade,"XTR",300,"new",end,true,true)).isTrue();
-        assertThat(passes.recordSubscription(42,upgrade,"XTR",300,"new",end,true,true)).isFalse();
+        assertThat(passes.recordSubscription(42,upgrade,"XTR",250,"new",end,true,true)).isTrue();
+        assertThat(passes.recordSubscription(42,upgrade,"XTR",250,"new",end,true,true)).isFalse();
         var balance=passes.active(42).orElseThrow();
-        assertThat(balance.remaining()).isEqualTo(360);
-        assertThat(balance.buckets()).containsExactly(new RecapPasses.Bucket(expires,40),new RecapPasses.Bucket(end,320));
+        assertThat(balance.remaining()).isEqualTo(320);
+        assertThat(balance.buckets()).containsExactly(new RecapPasses.Bucket(expires,40),new RecapPasses.Bucket(end,280));
         assertThat(service.state(42).plan()).isEqualTo("plus");
         assertThat(service.state(42).pending()).isNull();
-        assertThat(passes.refundSubscription(42,upgrade,"XTR",300,"new")).isTrue();
+        assertThat(passes.refundSubscription(42,upgrade,"XTR",250,"new")).isTrue();
         assertThat(passes.active(42).orElseThrow().remaining()).isEqualTo(40);
         assertThat(service.state(42)).isNull();
-        assertThat(passes.refundSubscription(42,upgrade,"XTR",300,"new")).isFalse();
+        assertThat(passes.refundSubscription(42,upgrade,"XTR",250,"new")).isFalse();
     }
 
     @Test void botMenuUsesPlanIdsAndCreatesRecurringStarsInvoiceLink(@TempDir Path temp) throws Exception {
@@ -149,10 +192,13 @@ class RecapSubscriptionsTest {
         db.update("INSERT INTO recap_overrides VALUES(42,'start',137)");
         assertThat(stars.subscription(42,"ai:plans")).isTrue();
         var menus=ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
-        verify(messenger).trySendWithKeyboardOutcome(eq(42L),anyString(),menus.capture());
+        var catalogText = ArgumentCaptor.forClass(String.class);
+        verify(messenger).trySendWithKeyboardOutcome(eq(42L),catalogText.capture(),menus.capture());
+        assertThat(catalogText.getValue()).contains("Active schedules · 5", "Active schedules · 20",
+                "Active schedules · 100", "Recommended", "Best value");
         assertThat(menus.getValue().getKeyboard().stream().flatMap(java.util.Collection::stream)
-                .map(b->b.getCallbackData())).contains("ai:plan:start","ai:plan:plus","ai:plan:pro","ai:plan:max")
-                .doesNotContain("ai:plan:startstart");
+                .map(b->b.getCallbackData())).contains("ai:plan:start","ai:plan:plus","ai:plan:max")
+                .doesNotContain("ai:plan:pro","ai:plan:startstart");
         assertThat(stars.subscription(42,"ai:plan:start")).isTrue();
         var invoice = ArgumentCaptor.forClass(CreateInvoiceLink.class);
         verify(client).execute(invoice.capture());
@@ -179,9 +225,9 @@ class RecapSubscriptionsTest {
     @Test void scheduledDowngradeDoesNotReplaceCurrentPlan(@TempDir Path temp) {
         JdbcTemplate db=database(temp);
         var service=new RecapSubscriptions(db);
-        db.update("INSERT INTO recap_recurring(owner,plan_id,charge,expires) VALUES(42,'pro','charge',unixepoch()+1000)");
+        db.update("INSERT INTO recap_recurring(owner,plan_id,charge,expires) VALUES(42,'max','charge',unixepoch()+1000)");
         assertThat(service.scheduleDowngrade(42, service.state(42), "plus")).isTrue();
-        assertThat(service.state(42).plan()).isEqualTo("pro");
+        assertThat(service.state(42).plan()).isEqualTo("max");
         assertThat(service.state(42).pending()).isEqualTo("plus");
         assertThat(service.scheduleDowngrade(42, service.state(42), "max")).isFalse();
     }
@@ -229,7 +275,7 @@ class RecapSubscriptionsTest {
                 """);
         assertThatThrownBy(() -> service.upgrade(42,null)).isInstanceOf(AiVault.Unavailable.class);
         assertThatThrownBy(() -> service.upgrade(42,service.plan("start"))).isInstanceOf(AiVault.Unavailable.class);
-        assertThatThrownBy(() -> service.upgrade(42,new RecapSubscriptions.Plan("plus",101,320,1)))
+        assertThatThrownBy(() -> service.upgrade(42,new RecapSubscriptions.Plan("plus",101,280,1)))
                 .isInstanceOf(AiVault.Unavailable.class);
         assertThat(service.scheduleDowngrade(42, service.state(42), "missing")).isFalse();
         db.update("UPDATE recap_sales SET paused=1");
