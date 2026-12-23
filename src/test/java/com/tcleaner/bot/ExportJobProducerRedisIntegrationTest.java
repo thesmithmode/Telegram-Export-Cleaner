@@ -590,4 +590,14 @@ class ExportJobProducerRedisIntegrationTest {
         assertThat(next).isNotEqualTo(first);
         assertThat(redis.opsForList().leftPop(queueName + "_subscription")).contains(next);
     }
+
+    @Test
+    void fullScheduleQueueRejectsRacingScheduler() {
+        redis.opsForList().rightPushAll(queueName + "_subscription", java.util.Collections.nCopies(100, "test"));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                taskIds.add(producer.enqueueSubscription(userId, userId, "@fixture", 42, "2026-01-01T10:00:00",
+                        "2026-01-02T10:00:00", 123L, false)))
+                .isInstanceOf(java.util.concurrent.RejectedExecutionException.class);
+        assertThat(redis.opsForList().size(queueName + "_subscription")).isEqualTo(100);
+    }
 }

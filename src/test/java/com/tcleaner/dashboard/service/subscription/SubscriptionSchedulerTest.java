@@ -907,4 +907,39 @@ class SubscriptionSchedulerTest {
         verify(repository, never()).findDueForRun(any());
         verify(jobProducer, never()).getSubscriptionQueueLength();
     }
+
+    @Test
+    void oneHundredDueJobsCannotCrowdOutAnotherOwner() {
+        var due = new java.util.ArrayList<ChatSubscription>();
+        var since = Instant.now().minus(Duration.ofHours(25));
+        var time = mskHhMm(4);
+        for (int i=1; i<=101; i++) due.add(activeSub(i, i<=100 ? 10L : 20L, 800L, 24, time, since, null));
+        when(repository.findDueForRun(any())).thenReturn(due);
+        when(chatRepository.findAllById(any())).thenReturn(List.of(chat(800L, "@chat800")));
+        when(subscriptionService.claimRun(anyLong(), eq(1L), any(), any())).thenReturn(true);
+        scheduler.runDueSubscriptions();
+        var owners = ArgumentCaptor.forClass(Long.class);
+        verify(jobProducer, org.mockito.Mockito.times(100)).enqueueSubscription(owners.capture(), anyLong(),
+                anyString(), isNull(), any(), any(), anyLong(), eq(false));
+        assertThat(owners.getAllValues()).startsWith(10L,20L);
+    }
+
+    @Test
+    void oneSlotPerCycleRotatesAmongOwners() {
+        var since = Instant.now().minus(Duration.ofHours(25));
+        String time = mskHhMm(4);
+        var due = List.of(activeSub(1L, 10L, 800L, 24, time, since, null),
+                activeSub(2L, 10L, 800L, 24, time, since, null),
+                activeSub(3L, 20L, 800L, 24, time, since, null));
+        when(jobProducer.getSubscriptionQueueLength()).thenReturn(99L);
+        when(repository.findDueForRun(any())).thenReturn(due);
+        when(chatRepository.findAllById(any())).thenReturn(List.of(chat(800L, "@chat800")));
+        when(subscriptionService.claimRun(anyLong(), eq(1L), any(), any())).thenReturn(true);
+        scheduler.runDueSubscriptions();
+        scheduler.runDueSubscriptions();
+        var owners = ArgumentCaptor.forClass(Long.class);
+        verify(jobProducer, org.mockito.Mockito.times(2)).enqueueSubscription(owners.capture(), anyLong(),
+                anyString(), isNull(), any(), any(), anyLong(), eq(false));
+        assertThat(owners.getAllValues()).containsExactly(10L, 20L);
+    }
 }

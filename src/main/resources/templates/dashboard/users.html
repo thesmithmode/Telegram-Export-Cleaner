@@ -12,8 +12,7 @@
                 <h2 id="news-title">Объявления</h2>
                 <button type="button" class="btn" id="news-close">Закрыть</button>
             </div>
-            <p>Сообщение получат все зарегистрированные пользователи бота, кроме администратора.
-                Фильтры таблицы на рассылку не влияют.</p>
+            <p>Всем пользователям, кроме администратора. Фильтры не учитываются.</p>
             <label for="news-body">Текст от имени бота</label>
             <textarea id="news-body" maxlength="4096" autocomplete="off" rows="5"></textarea>
             <div class="support-actions">
@@ -34,7 +33,7 @@
                 <h3>Последние рассылки</h3>
                 <button type="button" class="btn" id="news-refresh">Обновить</button>
             </div>
-            <p class="tec-caption">Остановка отменяет оставшиеся отправки. Уже отправленные сообщения останутся в чатах.</p>
+            <p class="tec-caption">Остановка отменит оставшиеся отправки.</p>
             <div id="news-list"></div>
         </dialog>
         <script th:src="@{/dashboard/js/pages/announcements.js}" defer></script>
@@ -44,16 +43,15 @@
     <form class="access-search" id="owner-search">
     <input id="owner-query" type="search" placeholder="@username или Telegram ID" aria-label="Поиск пользователя" maxlength="64">
     <button class="btn" type="submit">Найти</button>
-    <label for="owner-sort">Сортировка</label>
-    <select id="owner-sort">
-        <option value="status">Статус</option><option value="expiry">Ближайшее окончание</option><option value="name">Имя</option><option value="username">@username</option>
+
+    <select id="owner-sort" aria-label="Сортировка">
+        <option value="status">Статус</option><option value="expiry">Скоро истекает</option><option value="name">Имя</option><option value="username">@username</option>
         <option value="start">Первая покупка</option><option value="renewals">Продления</option>
         <option value="owner">ID</option><option value="exports">Экспорты</option>
         <option value="messages">Сообщения</option><option value="bytes">Объём</option><option value="lastSeen">Последний визит</option>
     </select>
     <button type="button" class="btn" id="owner-direction" aria-label="Изменить направление сортировки">↑</button>
     </form>
-    <p class="tec-caption">Для каждого вида доступа показан ближайший срок по Москве. Нажмите на имя, чтобы увидеть все сроки или выдать доступ.</p>
     <div class="table-wrap"><table class="data-table access-table"><thead><tr>
         <th data-owner-sort="name" th:text="#{users.col.user}">Пользователь</th><th data-owner-sort="expiry">Доступ и сроки · МСК</th><th data-owner-sort="username" th:text="#{users.col.username}">@username</th><th th:text="#{users.col.telegram}">Telegram</th><th data-owner-sort="start" title="Для старых заказов дата оплаты неизвестна">Первая покупка</th><th title="Рассчитан от известной даты оплаты">Стаж</th><th data-owner-sort="renewals">Продления</th>
         <th data-owner-sort="exports" th:text="#{users.col.exports}">Экспортов</th><th data-owner-sort="messages" th:text="#{users.col.messages}">Сообщений</th><th data-owner-sort="bytes" th:text="#{users.col.bytes}">Объём</th><th data-owner-sort="lastSeen" th:text="#{users.col.lastSeen}">Последний визит</th>

@@ -59,6 +59,12 @@ public class ChatSubscription {
     @Column(name = "status", nullable = false)
     private SubscriptionStatus status;
 
+    /** Only an automatic pause awaiting the same contract's renewal can be undone. */
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    @ToString.Exclude
+    @Column(name = "limit_pause_order")
+    private String limitPauseOrder;
+
     @Column(name = "last_run_at")
     private Instant lastRunAt;
 

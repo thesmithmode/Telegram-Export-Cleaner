@@ -97,3 +97,6 @@ databaseChangeLog:
   - include:
       file: announcements.sql
       relativeToChangelogFile: true
+  - include:
+      file: schedule-renewals.sql
+      relativeToChangelogFile: true

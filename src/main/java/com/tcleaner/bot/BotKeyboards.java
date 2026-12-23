@@ -175,9 +175,13 @@ public class BotKeyboards {
         return button(lang, "bot.ai.support_button", "billing:support");
     }
 
+    boolean canShowPlans() {
+        return passes != null && passes.recurringEnabled();
+    }
+
     public InlineKeyboardMarkup mainMenuKeyboard(BotLanguage lang) {
         var menu = InlineKeyboardMarkup.builder();
-        if (passes != null && passes.recurringEnabled()) {
+        if (canShowPlans()) {
             // Existing subscribers still need access to renewal management while sales are paused.
             menu.keyboardRow(new InlineKeyboardRow(button(lang, "bot.ai.tariffs", "ai:plans")));
         } else if (passes != null && passes.salesOpen()) {
@@ -208,6 +212,22 @@ public class BotKeyboards {
                                 .callbackData(callback)
                                 .build()))
                 .build();
+    }
+
+    /** Numbers refer to the schedule list in the same message and remain stable across edits. */
+    public InlineKeyboardMarkup confirmationChoices(java.util.Map<Long, String> tokens) {
+        var keyboard = InlineKeyboardMarkup.builder();
+        var row = new InlineKeyboardRow();
+        int number = 0;
+        for (var entry : tokens.entrySet()) {
+            if (row.size() == 5) {
+                keyboard.keyboardRow(row);
+                row = new InlineKeyboardRow();
+            }
+            row.add(InlineKeyboardButton.builder().text("✓ " + ++number)
+                    .callbackData(ExportBot.CB_SUB_CONFIRM_PREFIX + entry.getKey() + ":" + entry.getValue()).build());
+        }
+        return keyboard.keyboardRow(row).build();
     }
 
     /** Клавиатура выбора языка — 2 кнопки в ряд. Callback {@code lang:<code>}. */

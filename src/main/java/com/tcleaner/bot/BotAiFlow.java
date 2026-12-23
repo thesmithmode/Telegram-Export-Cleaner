@@ -350,7 +350,10 @@ public class BotAiFlow implements ScheduledRecapGenerator {
                 }
                 case "plans", "upgrades", "plan", "sub" -> {
                     if (screenId > 0) stars.subscription(owner, data, screenId);
-                    else stars.subscription(owner, data);
+                    else if (!stars.subscription(owner, data) && "plans".equals(action)) {
+                        // An old document cannot be edited like a text panel.
+                        say(owner, "sales_paused");
+                    }
                 }
                 case "dequeue" -> {
                     if (quota.cancel(owner, validatedId(args[2]))) {

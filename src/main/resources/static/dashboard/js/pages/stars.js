@@ -344,7 +344,10 @@
         quota.setAttribute("aria-label", plan.id + " · " + (isFree ? labels.calls : labels.points));
         cell(row, "").append(quota);
         const limit = document.createElement("input");
-        limit.type = "number"; limit.min = "1"; limit.max = "100"; limit.required = true;
+        limit.type = "number";
+        limit.min = String(isFree ? 1 : pageData.plans.find(p => p.id === "free")?.scheduleLimit || 1);
+        limit.max = String(isFree ? Math.min(100, ...pageData.plans.filter(p => p.price > 0 && p.enabled).map(p => p.scheduleLimit)) : 100);
+        limit.required = true;
         limit.value = plan.scheduleLimit;
         limit.setAttribute("aria-label", plan.id + " · " + labels.schedules);
         cell(row, "").appendChild(limit);

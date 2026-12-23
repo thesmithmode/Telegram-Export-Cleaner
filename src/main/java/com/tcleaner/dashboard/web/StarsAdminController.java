@@ -667,6 +667,12 @@ public class StarsAdminController {
         if (limit < 1 || limit > 100 || ("pro".equals(planId) && request.enabled())) {
             throw new IllegalArgumentException("Invalid schedule limit or retired plan");
         }
+        boolean invalidAllowance = "free".equals(planId)
+                ? limit > db.queryForObject("SELECT COALESCE(MIN(schedule_limit),100) FROM recap_plans WHERE price>0 AND enabled=1", Integer.class)
+                : request.enabled() && limit < db.queryForObject("SELECT schedule_limit FROM recap_plans WHERE id='free'", Integer.class);
+        if (invalidAllowance) {
+            throw new IllegalArgumentException("Paid schedule allowance cannot be below Free");
+        }
         int oldQuota = ((Number) old.getFirst().get("quota")).intValue();
         int oldPrice = ((Number) old.getFirst().get("price")).intValue();
         boolean oldEnabled = ((Number) old.getFirst().get("enabled")).intValue() != 0;

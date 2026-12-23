@@ -995,4 +995,15 @@ class StarsAdminControllerTest {
                 {"owner":92801,"planId":"free","quota":10,"days":3,"reason":"gift"}
                 """).andExpect(status().isBadRequest());
     }
+
+    @Test
+    void freeCannotExceedAnyOfferedPaidScheduleAllowance() throws Exception {
+        postJson(API + "/plans/free", """
+                {"price":0,"quota":10,"enabled":true,"revision":1,"scheduleLimit":10,"reason":"limits"}
+                """).andExpect(status().isBadRequest());
+        db.update("UPDATE recap_plans SET schedule_limit=4 WHERE id='free'");
+        postJson(API + "/plans/start", """
+                {"price":100,"quota":100,"enabled":true,"revision":1,"scheduleLimit":3,"reason":"limits"}
+                """).andExpect(status().isBadRequest());
+    }
 }

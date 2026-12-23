@@ -4,6 +4,7 @@ import com.tcleaner.bot.BotI18n;
 import com.tcleaner.bot.BotKeyboards;
 import com.tcleaner.bot.BotMessenger;
 import com.tcleaner.core.BotLanguage;
+import com.tcleaner.dashboard.domain.Chat;
 import com.tcleaner.dashboard.domain.ChatSubscription;
 import com.tcleaner.dashboard.repository.ChatSubscriptionRepository;
 import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
@@ -335,5 +336,67 @@ class ConfirmationSchedulerTest {
                 .map(k -> k.getKeyboard().getFirst().getFirst().getCallbackData()).toList();
         org.assertj.core.api.Assertions.assertThat(callbacks).doesNotHaveDuplicates()
                 .allMatch(value -> value.startsWith("sub_confirm:") && value.length() <= 64);
+    }
+
+    @Test
+    void oneDailyCardWithIndependentButtonsForOneHundredSchedules() {
+        var sender = new ConfirmationScheduler(repository, subscriptionService, messenger,
+                i18n, new BotKeyboards(i18n), userUpserter, new SimpleMeterRegistry());
+        var due = new java.util.ArrayList<ChatSubscription>();
+        for (int i=1; i<=100; i++) {
+            var row = sub(i, BOT_USER_ID_1);
+            row.setChatRefId((long)i);
+            row.setPeriodHours(24);
+            row.setDesiredTimeMsk("10:30");
+            due.add(row);
+        }
+        when(repository.confirmationChats(any())).thenReturn(List.of(
+                Chat.builder().id(1L).chatIdRaw("@test").topicId(11).build()));
+        when(repository.findDueForConfirmation(any())).thenReturn(due);
+        when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.RU);
+        when(i18n.msg(eq(BotLanguage.RU), anyString())).thenReturn("Каждый день");
+        successfulConfirmationSend();
+        when(subscriptionService.markConfirmSentIfUnchanged(anyLong(), any(), anyString())).thenReturn(true);
+        sender.sendConfirmationPrompts(Instant.now());
+        var captured = org.mockito.ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
+        var body = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(messenger).trySendWithKeyboardOutcome(eq(BOT_USER_ID_1), body.capture(), captured.capture());
+        var rows = captured.getValue().getKeyboard();
+        org.assertj.core.api.Assertions.assertThat(body.getValue()).contains("1. @test / 11 · Каждый день · 10:30 МСК",
+                "20. #20").doesNotContain("21. #21");
+        org.assertj.core.api.Assertions.assertThat(rows).hasSize(4);
+        org.assertj.core.api.Assertions.assertThat(rows.getFirst().getFirst().getText()).isEqualTo("✓ 1");
+        org.assertj.core.api.Assertions.assertThat(rows.stream().flatMap(List::stream).map(b -> b.getCallbackData()).toList())
+                .hasSize(20).doesNotHaveDuplicates().allMatch(v -> v.length() <= 64);
+        verify(subscriptionService, org.mockito.Mockito.times(20)).markConfirmSentIfUnchanged(anyLong(), any(), anyString());
+    }
+
+    @Test
+    void aSinglePromptShowsChatTimeAndFrequency() {
+        var row = sub(SUB_ID_1, BOT_USER_ID_1);
+        row.setChatRefId(8L);
+        row.setPeriodHours(168);
+        row.setDesiredTimeMsk("23:55");
+        when(repository.findDueForConfirmation(any())).thenReturn(List.of(row));
+        when(repository.confirmationChats(any())).thenReturn(List.of(Chat.builder().id(8L).chatIdRaw("@news").build()));
+        when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.RU);
+        when(i18n.msg(BotLanguage.RU, "bot.sub.confirm.request")).thenReturn("Оставить?");
+        when(i18n.msg(BotLanguage.RU, "bot.subui.period.3")).thenReturn("Раз в неделю");
+        successfulConfirmationSend();
+        scheduler.sendConfirmationPrompts(Instant.now());
+        verify(messenger).trySendWithKeyboardOutcome(eq(BOT_USER_ID_1),
+                eq("Оставить?\n\n@news · Раз в неделю · 23:55 МСК"), any());
+    }
+
+    @Test
+    void expiredRequestsSendOneArchiveNoticePerOwner() {
+        var rows = List.of(sub(1L, BOT_USER_ID_1), sub(2L, BOT_USER_ID_1));
+        rows.forEach(row -> row.setConfirmSentAt(Instant.now().minusSeconds(72 * 3600)));
+        when(repository.findDueForArchive(any())).thenReturn(rows);
+        when(subscriptionService.archiveIfStillDue(anyLong(), any(), any())).thenReturn(true);
+        when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.RU);
+        when(i18n.msg(BotLanguage.RU, "bot.sub.archived.batch", 2)).thenReturn("В архиве 2");
+        scheduler.archiveUnconfirmed(Instant.now());
+        verify(messenger).trySend(BOT_USER_ID_1, "В архиве 2");
     }
 }

@@ -193,7 +193,13 @@ class BotStars {
     }
 
     boolean subscription(long owner, String data, int screenId) {
-        if (subscriptions == null || !passes.recurringEnabled() || data == null || !data.startsWith("ai:")) return false;
+        if (subscriptions == null || !passes.recurringEnabled()) {
+            if (screenId <= 0 || !"ai:plans".equals(data)) return false;
+            panel(owner, screenId, text(owner, "sales_paused"), InlineKeyboardMarkup.builder()
+                    .keyboardRow(back(owner, BotSubscriptionCommands.OPEN)).build());
+            return true;
+        }
+        if (data == null || !data.startsWith("ai:")) return false;
         try {
             boolean upgrades = data.equals("ai:upgrades");
             if (upgrades || data.equals("ai:plans")) {

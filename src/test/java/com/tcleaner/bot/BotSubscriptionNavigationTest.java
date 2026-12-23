@@ -173,7 +173,7 @@ class BotSubscriptionNavigationTest {
                 Chat.builder().chatIdRaw("@older_chat").build()));
 
         push(BotSubscriptionCommands.OPEN);
-        assertThat(labels()).containsExactly("🟢 @older_chat", i18n.msg(BotLanguage.RU, "bot.subui.plans"), "🏠 Главное меню");
+        assertThat(labels()).containsExactly("🟢 @older_chat", "🏠 Главное меню");
         click("🟢 @older_chat");
         click("⏸ На паузу");
 
@@ -299,7 +299,19 @@ class BotSubscriptionNavigationTest {
     }
 
     @Test
+    void fullLimitWithoutRecurringBillingHidesTheOffer() {
+        when(subscriptions.scheduleLimit(OWNER)).thenReturn(1);
+        when(subscriptions.listForUser(OWNER)).thenReturn(List.of(saved(SubscriptionStatus.ACTIVE)));
+        push(BotSubscriptionCommands.OPEN);
+        assertThat(markup.getKeyboard().stream().flatMap(List::stream))
+                .noneMatch(button -> "ai:plans".equals(button.getCallbackData()));
+    }
+
+    @Test
     void fullLimitOffersPlansAndBlocksDirectCreation() {
+        var passes = mock(RecapPasses.class);
+        when(passes.recurringEnabled()).thenReturn(true);
+        ReflectionTestUtils.setField(ReflectionTestUtils.getField(commands, "keyboards"), "passes", passes);
         when(subscriptions.scheduleLimit(OWNER)).thenReturn(1);
         when(subscriptions.listForUser(OWNER)).thenReturn(List.of(saved(SubscriptionStatus.ACTIVE)));
         push(BotSubscriptionCommands.OPEN);

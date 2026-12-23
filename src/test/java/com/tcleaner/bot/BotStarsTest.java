@@ -527,4 +527,10 @@ class BotStarsTest {
         assertThat(cards.getAllValues()).extracting(card -> card.getKeyboard().getLast().getFirst().getCallbackData())
                 .containsExactly("ai:pass", BotKeyboards.SETTINGS_BACK);
     }
+
+    @Test
+    void unavailablePlansExplainTheProblemOnAnExistingCard() {
+        assertThat(stars.subscription(42, "ai:plans", 7)).isTrue();
+        verify(messenger).editMessage(eq(42L), eq(7), eq(i18n.msg(BotLanguage.EN, "bot.ai.sales_paused")), any());
+    }
 }

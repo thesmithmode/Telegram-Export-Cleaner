@@ -704,7 +704,7 @@ class BotSubscriptionCommands {
 
     private void addListActions(List<List<Choice>> rows, Flow flow, BotLanguage lang) {
         if (flow.activeCount < flow.scheduleLimit) rows.add(List.of(button(lang, "new", "new")));
-        else if (flow.scheduleLimit < 100) rows.add(List.of(button(lang, "plans", "plans")));
+        else if (flow.scheduleLimit < 100 && keyboards.canShowPlans()) rows.add(List.of(button(lang, "plans", "plans")));
     }
 
     private Choice button(BotLanguage lang, String key, String action) {

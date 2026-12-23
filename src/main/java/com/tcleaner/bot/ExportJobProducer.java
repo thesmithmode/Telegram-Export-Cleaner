@@ -151,6 +151,7 @@ public class ExportJobProducer {
                     if queue_type ~= 'none' and queue_type ~= 'list' then
                         return redis.error_reply('WRONGTYPE subscription queue ' .. KEYS[3])
                     end
+                    if redis.call('LLEN', KEYS[3]) >= 100 then return -5 end
                     for i = 1, 2 do
                         local value_type = redis.call('TYPE', KEYS[i])
                         if type(value_type) == 'table' then value_type = value_type.ok end
@@ -894,6 +895,9 @@ public class ExportJobProducer {
             return taskId;
         }
         if (Long.valueOf(-4L).equals(enqueued)) throw new WorkerUnavailableException();
+        if (Long.valueOf(-5L).equals(enqueued)) {
+            throw new java.util.concurrent.RejectedExecutionException("Subscription queue full");
+        }
         if (Long.valueOf(-1L).equals(enqueued)) {
             throw new java.util.concurrent.RejectedExecutionException(
                     "Redis requires memory reserve for active export completion");

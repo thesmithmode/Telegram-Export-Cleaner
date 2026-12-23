@@ -13,7 +13,7 @@
     <h1 th:text="#{userDetail.heading}">Пользователь</h1>
     <p id="user-identity" th:text="${botUserId}"></p>
     <th:block sec:authorize="hasRole('ADMIN')">
-        <button type="button" class="btn" id="support-open">Написать пользователю</button>
+        <button type="button" class="btn" id="support-open">Написать</button>
         <button type="button" class="btn" id="support-history">Переписка</button>
         <dialog id="support" aria-labelledby="support-title">
             <div class="support-actions">
@@ -39,11 +39,9 @@
         </dialog>
         <script th:src="@{/dashboard/js/pages/support.js}" defer></script>
     </th:block>
-    <a sec:authorize="hasRole('ADMIN')" class="btn"
-       href="#owner-detail">Доступ и сроки</a>
 
     <section sec:authorize="hasRole('ADMIN')" id="owner-detail" aria-label="Права и покупки">
-        <h2>Права и покупки</h2>
+        <h2>Доступ</h2>
         <p id="owner-detail-status" role="status">Загрузка…</p>
         <div id="owner-detail-content"></div>
         <div th:replace="~{dashboard/fragments/stars-confirmation :: confirmation}"></div>
@@ -78,6 +76,7 @@
             id='chart-top-chats', title=#{userDetail.chart.topChats}, height=260)}"></div>
     <div th:replace="~{dashboard/fragments/section-retry :: retry('chats', #{userDetail.chart.topChats})}"></div>
 
+    <a sec:authorize="hasRole('ADMIN')" class="btn" href="#owner-detail">↑ К доступу</a>
     <script th:src="@{/dashboard/vendor/chart/chart.umd.js}" defer></script>
     <script th:src="@{/dashboard/js/pages/user-detail.js}" defer></script>
 </div>

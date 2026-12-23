@@ -55,13 +55,19 @@
                 const href = `/dashboard/user/${encodeURIComponent(u.owner)}`;
                 const id = `ID ${u.owner}`;
                 const link = el("a", { href, text: u.displayName || id });
-                const row = el("tr", null, el("td", null, link, u.displayName && el("div", { text: id })),
+                const more = el("button", { type: "button", class: "access-more", text: "Статистика", "aria-expanded": "false" });
+                const row = el("tr", null, el("td", null, link, u.displayName && el("div", { class: "tec-caption", text: id }), more),
                     terms(u), el("td", null, u.username ? el("a", { href, text: username }) : "—"),
                     el("td", { class: "telegram-user-cell" }, window.Dashboard.telegramAction({ username: u.username, botUserId: u.owner })),
                     el("td", { text: date(u.firstPurchase) }),
                     el("td", { text: age(u.firstPurchase) }), el("td", { text: String(u.renewals) }),
                     el("td", { text: formatNumber(u.totalExports) }), el("td", { text: formatNumber(u.totalMessages) }),
                     el("td", { text: formatBytes(u.totalBytes) }), el("td", { text: formatDate(u.lastSeen) }));
+                more.onclick = () => {
+                    const open = row.classList.toggle("show-stats");
+                    more.setAttribute("aria-expanded", String(open));
+                    more.textContent = open ? "Свернуть" : "Статистика";
+                };
                 headers.forEach((name, index) => row.children[index].dataset.label = name);
                 return row;
             }));

@@ -930,4 +930,67 @@ class SubscriptionServiceTest {
                 format.format(from), format.format(end), sub.getId(), true);
         assertThat(subscriptionRepo.findById(sub.getId()).orElseThrow().isDispatchPending()).isFalse();
     }
+
+    @Test
+    void delayedRenewalRestoresOnlyLimitPausesOnce() {
+        paidOrder("first", 5, 600, false, true);
+        jdbc.update("UPDATE recap_orders SET contract_charge='first' WHERE id='first'");
+        jdbc.update("INSERT INTO recap_recurring(owner,plan_id,charge,expires) VALUES(?,'start','first',unixepoch()+600)", BOT_USER_ID);
+        var manual = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "07:00", null);
+        subscriptionService.pause(manual.getId());
+        var rows = new java.util.ArrayList<ChatSubscription>();
+        for (int i=0; i<5; i++) rows.add(subscriptionService.create(BOT_USER_ID, chatRefId, 24, "10:00", null));
+        long last = rows.getLast().getId();
+        subscriptionService.recordRunStarted(last);
+        jdbc.update("UPDATE recap_orders SET expires=unixepoch()-1 WHERE id='first'");
+        jdbc.update("UPDATE recap_recurring SET expires=(SELECT expires FROM recap_orders WHERE id='first') WHERE owner=?", BOT_USER_ID);
+        subscriptionService.reconcileScheduleLimits();
+        assertThat(subscriptionService.activeCount(BOT_USER_ID)).isOne();
+        entityManager.flush();
+        entityManager.clear();
+        paidOrder("renewal", 5, 2591900, false, true);
+        jdbc.update("UPDATE recap_orders SET contract_charge='first' WHERE id='renewal'");
+        jdbc.update("UPDATE recap_recurring SET expires=unixepoch()+2591900 WHERE owner=?", BOT_USER_ID);
+        subscriptionService.reconcileScheduleLimits();
+        subscriptionService.reconcileScheduleLimits();
+        assertThat(subscriptionService.activeCount(BOT_USER_ID)).isEqualTo(5);
+        assertThat(subscriptionService.findById(manual.getId()).orElseThrow().getStatus()).isEqualTo(SubscriptionStatus.PAUSED);
+        var restored = subscriptionService.findById(last).orElseThrow();
+        assertThat(restored.isDispatchRevoked()).isTrue();
+        assertThat(restored.isDispatchPending()).isFalse();
+        assertThat(restored.getLastRunAt()).isNotNull();
+    }
+
+    @Test
+    void historicalPaidContractCannotReduceTheFreeAllowance() {
+        jdbc.update("UPDATE recap_plans SET schedule_limit=10 WHERE id='free'");
+        paidOrder("old", 5, 800, false, true);
+        assertThat(subscriptionService.scheduleLimit(BOT_USER_ID)).isEqualTo(10);
+    }
+
+    @Test
+    void renewalHonorsNewChoicesAndDoesNotWakeOtherContracts() {
+        paidOrder("first", 4, 600, false, true);
+        jdbc.update("UPDATE recap_orders SET contract_charge='first' WHERE id='first'");
+        jdbc.update("INSERT INTO recap_recurring(owner,plan_id,charge,expires) VALUES(?,'start','first',unixepoch()+600)", BOT_USER_ID);
+        var rows = new java.util.ArrayList<ChatSubscription>();
+        for (int i = 0; i < 4; i++) rows.add(subscriptionService.create(BOT_USER_ID, chatRefId, 24, "10:00", null));
+        jdbc.update("UPDATE recap_orders SET expires=unixepoch()-1 WHERE id='first'");
+        jdbc.update("UPDATE recap_recurring SET expires=(SELECT expires FROM recap_orders WHERE id='first') WHERE owner=?", BOT_USER_ID);
+        subscriptionService.reconcileScheduleLimits();
+        subscriptionService.pause(rows.get(1).getId());
+        paidOrder("later", 3, 2591900, false, true);
+        jdbc.update("UPDATE recap_orders SET contract_charge='other' WHERE id='later'");
+        subscriptionService.reconcileScheduleLimits();
+        assertThat(subscriptionService.activeCount(BOT_USER_ID)).isOne();
+        var preferred = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "07:00", null);
+        jdbc.update("UPDATE recap_orders SET contract_charge='first' WHERE id='later'");
+        subscriptionService.reconcileScheduleLimits();
+        assertThat(subscriptionService.activeCount(BOT_USER_ID)).isEqualTo(3);
+        assertThat(subscriptionService.findById(rows.get(1).getId()).orElseThrow().getStatus()).isEqualTo(SubscriptionStatus.PAUSED);
+        assertThat(subscriptionService.findById(rows.get(2).getId()).orElseThrow().getStatus()).isEqualTo(SubscriptionStatus.ACTIVE);
+        subscriptionService.pause(preferred.getId());
+        subscriptionService.reconcileScheduleLimits();
+        assertThat(subscriptionService.activeCount(BOT_USER_ID)).isEqualTo(2);
+    }
 }

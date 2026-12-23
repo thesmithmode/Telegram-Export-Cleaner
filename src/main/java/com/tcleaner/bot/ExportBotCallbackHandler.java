@@ -1,6 +1,7 @@
 package com.tcleaner.bot;
 
 import com.tcleaner.core.BotLanguage;
+import com.tcleaner.dashboard.domain.SubscriptionStatus;
 import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
 import com.tcleaner.dashboard.service.subscription.SubscriptionService;
 import com.tcleaner.dashboard.service.FeedbackService;
@@ -11,6 +12,10 @@ import org.springframework.stereotype.Component;
 import org.telegram.telegrambots.meta.api.objects.CallbackQuery;
 import org.telegram.telegrambots.meta.api.objects.message.Message;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
+import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKeyboardRow;
+
+import java.util.HashSet;
+import java.util.NoSuchElementException;
 
 @Component
 @ConditionalOnExpression("'${telegram.bot.token:}' != ''")
@@ -106,7 +111,7 @@ public class ExportBotCallbackHandler {
             return;
         }
         if (data.startsWith(ExportBot.CB_SUB_CONFIRM_PREFIX)) {
-            handleSubConfirmCallback(chatId, userId, messageId,
+            handleSubConfirmCallback(chatId, userId, cbMessage,
                     data.substring(ExportBot.CB_SUB_CONFIRM_PREFIX.length()));
             return;
         }
@@ -389,7 +394,8 @@ public class ExportBotCallbackHandler {
                 keyboards.mainMenuKeyboard(picked)));
     }
 
-    private void handleSubConfirmCallback(long chatId, long userId, int messageId, String idStr) {
+    private void handleSubConfirmCallback(long chatId, long userId, Message message, String idStr) {
+        int messageId = message.getMessageId();
         BotLanguage lang = resolveLanguage(userId);
         String[] parts = idStr.split(":", 2);
         String token = parts.length == 2 ? parts[1] : null;
@@ -400,6 +406,10 @@ public class ExportBotCallbackHandler {
             log.warn("Некорректный sub_confirm id");
             messenger.editMessage(chatId, messageId,
                     i18n.msg(lang, "bot.sub.confirm.invalid"), null);
+            return;
+        }
+        if (token != null && token.startsWith("g")) {
+            confirmGrouped(chatId, userId, message, subscriptionId, token, lang);
             return;
         }
         try {
@@ -429,6 +439,40 @@ public class ExportBotCallbackHandler {
         } catch (java.util.NoSuchElementException ex) {
             messenger.editMessage(chatId, messageId,
                     i18n.msg(lang, "bot.sub.confirm.not_found"), null);
+        }
+    }
+
+    private void confirmGrouped(long chatId, long userId, Message message, long id, String token, BotLanguage lang) {
+        var row = subscriptionService.findById(id);
+        if (row.isPresent() && row.get().getBotUserId() != userId) return;
+        boolean confirmed = false;
+        if (row.isPresent()) {
+            try {
+                subscriptionService.confirmReceived(id, token);
+                confirmed = true;
+            } catch (NoSuchElementException stale) {
+                // A stale button must not clear other outstanding confirmations.
+            }
+        }
+        var pending = new HashSet<String>();
+        for (var sub : subscriptionService.listForUser(userId)) {
+            if (sub.getStatus() == SubscriptionStatus.ACTIVE && sub.getConfirmSentAt() != null) {
+                pending.add(ExportBot.CB_SUB_CONFIRM_PREFIX + sub.getId() + ":" + sub.getConfirmToken());
+            }
+        }
+        var markup = message.getReplyMarkup();
+        if (markup == null) return;
+        var remaining = markup.getKeyboard().stream()
+                .map(buttons -> new InlineKeyboardRow(buttons.stream()
+                        .filter(button -> pending.contains(button.getCallbackData())).toList()))
+                .filter(buttons -> !buttons.isEmpty()).toList();
+        if (remaining.isEmpty()) {
+            String key = confirmed ? "bot.sub.confirm.ok" : "bot.sub.confirm.invalid";
+            messenger.tryEditMessage(chatId, message.getMessageId(), i18n.msg(lang, key), null);
+        } else {
+            // Keep the original numbered list. Failed edits must not send duplicate cards.
+            messenger.tryEditMessage(chatId, message.getMessageId(), message.getText(),
+                    InlineKeyboardMarkup.builder().keyboard(remaining).build());
         }
     }
 

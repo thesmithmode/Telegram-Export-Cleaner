@@ -119,6 +119,19 @@ public class SubscriptionService {
     public void reconcileScheduleLimits() {
         repository.reserveWriter();
         repository.ownersWithMultipleSchedules().forEach(this::reconcileOwner);
+        // A late renewal may arrive after all but one schedule were paused.
+        var slots = new java.util.HashMap<Long, Long>();
+        for (var row : repository.renewedSchedules()) {
+            long owner = row.getBotUserId();
+            long available = slots.computeIfAbsent(owner, id -> scheduleLimit(id) - activeCount(id));
+            if (available > 0) {
+                activate(row);
+                slots.put(owner, available - 1);
+            } else {
+                // A newly chosen schedule has priority, even if a slot opens much later.
+                row.setLimitPauseOrder(null);
+            }
+        }
     }
 
     private void reconcileOwner(Long owner, List<ChatSubscription> active) {
@@ -130,9 +143,11 @@ public class SubscriptionService {
                 .comparing(ChatSubscription::getCreatedAt)
                 .thenComparing(ChatSubscription::getId)).toList();
         Instant now = Instant.now();
+        String expired = repository.expiredRenewableOrder(owner);
         for (int i = Math.max(0, limit); i < ordered.size(); i++) {
             var subscription = ordered.get(i);
             subscription.setStatus(SubscriptionStatus.PAUSED);
+            subscription.setLimitPauseOrder(expired);
             subscription.setDispatchPending(false);
             subscription.setDispatchRevoked(subscription.getLastRunAt() != null);
             subscription.setUpdatedAt(now);
@@ -201,6 +216,7 @@ public class SubscriptionService {
                 throw new IllegalStateException("archived subscription cannot be paused");
             }
             s.setDispatchPending(false);
+            s.setLimitPauseOrder(null);
             s.setStatus(SubscriptionStatus.PAUSED);
         });
     }
@@ -216,6 +232,11 @@ public class SubscriptionService {
             return subscription;
         }
         requireAvailableSlot(subscription.getBotUserId());
+        return activate(subscription);
+    }
+
+    private ChatSubscription activate(ChatSubscription subscription) {
+        subscription.setLimitPauseOrder(null);
         Instant now = Instant.now();
         subscription.setStatus(SubscriptionStatus.ACTIVE);
         subscription.setDispatchRevoked(subscription.getLastRunAt() != null);
@@ -236,6 +257,7 @@ public class SubscriptionService {
     public ChatSubscription archive(long id) {
         ChatSubscription saved = mutate(id, s -> {
             s.setDispatchPending(false);
+            s.setLimitPauseOrder(null);
             s.setStatus(SubscriptionStatus.ARCHIVED);
         });
         log.info("Subscription archived: id={}", id);
@@ -297,6 +319,7 @@ public class SubscriptionService {
             s.setLastFailureAt(Instant.now());
             if (failures >= 2) {
                 s.setDispatchPending(false);
+                s.setLimitPauseOrder(null);
                 s.setStatus(SubscriptionStatus.PAUSED);
                 log.warn("Subscription paused after consecutive failures: id={} failures={}", id, failures);
             }

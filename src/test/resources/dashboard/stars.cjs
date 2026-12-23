@@ -152,6 +152,8 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
     await Promise.resolve();
     assert.equal(byId("stars-plans-body").children.length, 2);
     const paidRow = byId("stars-plans-body").children[1];
+    assert.equal(byId("stars-plans-body").children[0].children[3].children[0].max, "20");
+    assert.equal(paidRow.children[3].children[0].min, "1");
     paidRow.children[1].children[0].value = "1";
     paidRow.all("button")[0].click();
     assert.ok(!byId("stars-dialog").open);
@@ -205,7 +207,7 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
             const {page = 0, size} = params;
             return {content: rights.slice(page * size, (page + 1) * size), number: page, totalPages: 2};
         }
-        const data = {"users/42": {user: {status: "paid", username: "test"}, counts: {}, modernRights: true,
+        const data = {"users/42": {user: {status: "gift", username: "test", historyUntil: 2000000000, nextExpiry: 2000000000, giftUntil: 2000000000}, counts: {}, modernRights: true,
             purchases: [{...balance, id: "b".repeat(32), plan: "plus", price: 99, compensations: 2,
                 expires: Date.now() / 1000 + 100, created: 1}], gifts: [], compensations: []},
             usage: {content: []},
@@ -228,6 +230,15 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
     const card = byId("owner-detail-content");
     assert.equal(card.all("button").filter(b => b.text === "Отозвать подарок").length, 101);
     assert.match(byId("user-identity").textContent, /@test · ID 42/);
+    assert.equal(card.children[0].all("strong").filter(item => item.text.includes("МСК")).length, 1);
+    const choose = label => card.all("button").find(b => b.text === label).click();
+    choose("Бессрочно");
+    assert.equal(card.all("form")[0].hidden, true);
+    choose("На срок");
+    assert.equal(card.all("form")[0].hidden, false);
+    choose("7 дн.");
+    assert.equal(card.all("form")[0].all("input")[0].value, "7");
+    choose("Бессрочно");
     const history = card.all("button").find(b => b.text === "Выдать всю историю");
     await decline(() => history.click(), /@test · ID 42.*Бот не отправит уведомление/s);
     await decline(() => card.all("button").find(b => b.text === "Выдать God mode").click(), /ID 42.*Безлимит/s);
