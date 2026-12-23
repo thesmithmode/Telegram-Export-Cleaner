@@ -72,7 +72,6 @@ jobs:
     uses: ./.github/workflows/api-live.yml
     secrets:
       ZAI_API_KEY: ${{ secrets.ZAI_API_KEY }}
-      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
 
   # ─── 1b. Python тесты (reusable workflow — единый источник истины) ───────────
   python-tests:
