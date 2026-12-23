@@ -81,9 +81,10 @@
         const run     = sub.lastRunAt     ? new Date(sub.lastRunAt).getTime()     : null;
         const failure = sub.lastFailureAt ? new Date(sub.lastFailureAt).getTime() : null;
 
+        // Отозванный запуск остаётся якорем расписания, но больше не выполняется.
         // Запуск начат, но terminal-событие не пришло → "Выполняется…"
         // Таймаут 4ч: если lastRunAt слишком давно — terminal событие потеряно, не зависаем.
-        if (run && (!success || run > success) && (!failure || run > failure)
+        if (!sub.dispatchRevoked && run && (!success || run > success) && (!failure || run > failure)
                 && (Date.now() - run) < MAX_JOB_MS) {
             return I18N.inProgress;
         }

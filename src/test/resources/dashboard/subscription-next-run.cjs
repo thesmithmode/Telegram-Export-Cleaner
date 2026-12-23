@@ -19,3 +19,30 @@ const node = () => ({children: [], style: {}, addEventListener() {}, appendChild
         assert.equal(body.children[0].children[6].textContent, local, `schedule ${desiredTimeMsk}, as of ${now}`);
     }
 })().catch(error => { console.error(error); process.exitCode = 1; });
+
+// A resumed schedule retains its anchor but no longer has a running dispatch.
+(async () => {
+    const run = "2026-12-23T11:00:00Z";
+    const now = "2026-12-23T11:10:00Z";
+    async function render(fields) {
+        const body = node();
+        const timers = [];
+        class Clock extends Date { static now() { return Date.parse(now); } }
+        const document = {createElement: node, addEventListener() {}, querySelector() { return null; },
+            getElementById: id => id === "subscriptions-body" ? body : null};
+        const rows = [{status: "ACTIVE", desiredTimeMsk: "14:00", periodHours: 24,
+            lastRunAt: run, ...fields}];
+        const window = {Dashboard: {onReady: fn => fn(), fetchJson: async () => rows, setCountBadge() {}}};
+        vm.runInNewContext(script, {Date: Clock, document, window,
+            setTimeout: (fn, delay) => { timers.push(delay); return 1; }, clearTimeout() {}});
+        await new Promise(resolve => setImmediate(resolve));
+        return {label: body.children[0].children[6].textContent, timers};
+    }
+    const completed = await render({lastSuccessAt: run});
+    const revoked = await render({dispatchRevoked: true});
+    assert.equal(revoked.label, completed.label, "revoked dispatch must retain the schedule anchor");
+    assert.deepEqual(revoked.timers, [], "revoked dispatch must not poll");
+    const active = await render({dispatchRevoked: false});
+    assert.equal(active.label, "Выполняется…", "new dispatch remains in progress");
+    assert.deepEqual(active.timers, [30000], "new dispatch still polls");
+})().catch(error => { console.error(error); process.exitCode = 1; });
