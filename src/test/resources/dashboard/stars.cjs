@@ -31,8 +31,8 @@ const summary = {enabled: true, hasPaidPlans: true, salesPaused: false, netStars
 const balance = {owner: 42, source: "paid", planId: "plus", expires: 2000000000, remaining: 3, quota: 10, status: "ACTIVE", grantId: null};
 const calls = [], posts = [];
 let ready;
-const plans = [{id: "free", price: 0, quota: 10, enabled: true, revision: 1, reserveUsd: "1.15", revenueUsd: "0.00"},
-    {id: "plus", price: 300, quota: 320, enabled: true, revision: 1, reserveUsd: "1.36", revenueUsd: "2.98"}];
+const plans = [{id: "free", price: 0, quota: 10, scheduleLimit: 1, enabled: true, revision: 1, reserveUsd: "1.15", revenueUsd: "0.00"},
+    {id: "plus", price: 250, quota: 280, scheduleLimit: 20, enabled: true, revision: 1, reserveUsd: "1.19", revenueUsd: "2.49"}];
 global.window = {Dashboard: {
     onReady(cb) { ready = cb(); },
     async fetchJson(url) {
@@ -159,7 +159,7 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
     paidRow.children[2].children[0].value = "330";
     paidRow.all("button")[0].click();
     await accept();
-    assert.deepEqual(posts.pop(), ["/dashboard/api/stars/plans/plus", {price: 350, quota: 330, enabled: true, revision: 1}]);
+    assert.deepEqual(posts.pop(), ["/dashboard/api/stars/plans/plus", {price: 350, quota: 330, scheduleLimit: 20, enabled: true, revision: 1}]);
     await byId("stars-tab-payments").click();
     byId("stars-payment-owner").value = "42";
     await byId("stars-search-payments").click();
@@ -186,7 +186,7 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
     await decline(() => byId("stars-toggle").click(), /stop/, true);
     byId("stars-free-toggle").click();
     await accept();
-    assert.deepEqual(posts[1], ["/dashboard/api/stars/plans/free", {price: 0, quota: 10, revision: 1, enabled: false}]);
+    assert.deepEqual(posts[1], ["/dashboard/api/stars/plans/free", {price: 0, quota: 10, scheduleLimit: 1, revision: 1, enabled: false}]);
     byId("stars-toggle").click();
     await accept();
     assert.deepEqual(posts[2], ["/dashboard/api/stars/sales", {paused: true}]);

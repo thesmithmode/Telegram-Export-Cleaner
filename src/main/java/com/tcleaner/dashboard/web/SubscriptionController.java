@@ -72,7 +72,7 @@ public class SubscriptionController {
         this.eligibility = eligibility;
     }
 
-    public record SubscriptionPage(List<SubscriptionDto> content, int number, int totalPages, long totalElements) {}
+    public record SubscriptionPage(List<SubscriptionDto> content, int number, int totalPages, long totalElements, Long activeCount, Integer scheduleLimit) {}
 
     @GetMapping(params = "page")
     public SubscriptionPage listPage(
@@ -92,7 +92,10 @@ public class SubscriptionController {
         var result = userId == null ? subscriptionService.listAll(request)
                 : subscriptionService.listForUser(userId, request);
         return new SubscriptionPage(toDtoList(result.getContent()), result.getNumber(),
-                result.getTotalPages(), result.getTotalElements());
+                result.getTotalPages(), result.getTotalElements(),
+                userId == null ? null : subscriptionService.listForUser(userId).stream()
+                        .filter(s -> s.getStatus() == com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE).count(),
+                userId == null ? null : subscriptionService.scheduleLimit(userId));
     }
 
     @GetMapping(params = "!page")
@@ -166,7 +169,7 @@ public class SubscriptionController {
         } catch (IllegalStateException e) {
             throw new ResponseStatusException(CONFLICT, e.getMessage());
         } catch (org.springframework.dao.DataIntegrityViolationException e) {
-            throw new ResponseStatusException(CONFLICT, "user already has an active subscription");
+            throw new ResponseStatusException(CONFLICT, "Subscription conflict");
         }
         String display = formatChatDisplay(chat);
         SubscriptionDto dto = SubscriptionDto.fromEntity(created, display);

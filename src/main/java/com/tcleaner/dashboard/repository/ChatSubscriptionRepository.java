@@ -22,6 +22,18 @@ public interface ChatSubscriptionRepository extends JpaRepository<ChatSubscripti
     @Query(value = "UPDATE chat_subscriptions SET id=id WHERE 0", nativeQuery = true)
     void reserveWriter();
 
+    /** The current paid period determines the allowance. Future periods do not apply yet. */
+    @Query(value = """
+            SELECT COALESCE(
+                (SELECT MAX(schedule_limit) FROM recap_orders
+                 WHERE owner = :owner AND charge IS NOT NULL AND refunded = 0
+                   AND expires > unixepoch() AND expires <= unixepoch() + 2592000),
+                (SELECT schedule_limit FROM recap_plans WHERE id = 'free'), 1)
+            """, nativeQuery = true)
+    int scheduleLimit(@Param("owner") long owner);
+
+    long countByBotUserIdAndStatus(Long botUserId, SubscriptionStatus status);
+
     Optional<ChatSubscription> findByBotUserIdAndStatus(Long botUserId, SubscriptionStatus status);
 
     List<ChatSubscription> findAllByBotUserIdAndStatus(Long botUserId, SubscriptionStatus status);

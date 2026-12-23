@@ -7,14 +7,16 @@ INSERT INTO main.export_premium (owner, granted_at, actor, god_mode, history_acc
 SELECT owner, granted_at, actor, god_mode, history_access FROM finance.export_premium
 NATURAL LEFT JOIN (SELECT 1 AS god_mode, 1 AS history_access);
 DELETE FROM main.recap_adjustments;
-INSERT INTO main.recap_adjustments (charge, payload, owner, order_id, price, quota_delta, remaining_delta, old_plan_id, old_plan_price, old_plan_quota, plan_id, expires, refunded)
-SELECT charge, payload, owner, order_id, price, quota_delta, remaining_delta, old_plan_id, old_plan_price, old_plan_quota, plan_id, expires, refunded FROM finance.recap_adjustments;
+INSERT INTO main.recap_adjustments (charge, payload, owner, order_id, price, quota_delta, remaining_delta, old_plan_id, old_plan_price, old_plan_quota, plan_id, expires, refunded, old_schedule_limit)
+SELECT charge, payload, owner, order_id, price, quota_delta, remaining_delta, old_plan_id, old_plan_price, old_plan_quota, plan_id, expires, refunded, COALESCE(old_schedule_limit, CASE old_plan_id WHEN 'start' THEN 5 WHEN 'plus' THEN 20 WHEN 'pro' THEN 50 WHEN 'max' THEN 100 ELSE 1 END) FROM finance.recap_adjustments
+NATURAL LEFT JOIN (SELECT NULL AS old_schedule_limit);
 DELETE FROM main.recap_bonus;
 INSERT INTO main.recap_bonus (owner, export_id, expires, remaining)
 SELECT owner, export_id, expires, remaining FROM finance.recap_bonus;
 DELETE FROM main.recap_checkouts;
-INSERT INTO main.recap_checkouts (payload, owner, plan_id, price, quota, revision, created, purpose, pre_checkout, reserved_until, first_charge, order_id, quota_delta, period_seconds, plan_price, stop_after, cancel_retry_at, replaces_charge)
-SELECT payload, owner, plan_id, price, quota, revision, created, purpose, pre_checkout, reserved_until, first_charge, order_id, quota_delta, period_seconds, plan_price, stop_after, cancel_retry_at, replaces_charge FROM finance.recap_checkouts;
+INSERT INTO main.recap_checkouts (payload, owner, plan_id, price, quota, revision, created, purpose, pre_checkout, reserved_until, first_charge, order_id, quota_delta, period_seconds, plan_price, stop_after, cancel_retry_at, replaces_charge, schedule_limit)
+SELECT payload, owner, plan_id, price, quota, revision, created, purpose, pre_checkout, reserved_until, first_charge, order_id, quota_delta, period_seconds, plan_price, stop_after, cancel_retry_at, replaces_charge, COALESCE(schedule_limit, CASE plan_id WHEN 'start' THEN 5 WHEN 'plus' THEN 20 WHEN 'pro' THEN 50 WHEN 'max' THEN 100 ELSE 1 END) FROM finance.recap_checkouts
+NATURAL LEFT JOIN (SELECT NULL AS schedule_limit);
 DELETE FROM main.recap_free;
 INSERT INTO main.recap_free (owner, expires, quota, remaining)
 SELECT owner, expires, quota, remaining FROM finance.recap_free;
@@ -44,8 +46,9 @@ FROM finance.recap_jobs
 NATURAL LEFT JOIN (SELECT NULL AS schedule_revision, NULL AS schedule_run)
 NATURAL LEFT JOIN (SELECT 0 AS followup);
 DELETE FROM main.recap_orders;
-INSERT INTO main.recap_orders (id, owner, price, quota, max_bytes, created, checkout, reserved_until, charge, expires, remaining, reminder, refunded, admin_ref, paid_day, paid_today, compensations, plan_id, plan_price, plan_quota, contract_charge)
-SELECT id, owner, price, quota, max_bytes, created, checkout, reserved_until, charge, expires, remaining, reminder, refunded, admin_ref, paid_day, paid_today, compensations, plan_id, plan_price, plan_quota, contract_charge FROM finance.recap_orders;
+INSERT INTO main.recap_orders (id, owner, price, quota, max_bytes, created, checkout, reserved_until, charge, expires, remaining, reminder, refunded, admin_ref, paid_day, paid_today, compensations, plan_id, plan_price, plan_quota, contract_charge, schedule_limit)
+SELECT id, owner, price, quota, max_bytes, created, checkout, reserved_until, charge, expires, remaining, reminder, refunded, admin_ref, paid_day, paid_today, compensations, plan_id, plan_price, plan_quota, contract_charge, COALESCE(schedule_limit, CASE plan_id WHEN 'start' THEN 5 WHEN 'plus' THEN 20 WHEN 'pro' THEN 50 WHEN 'max' THEN 100 ELSE 1 END) FROM finance.recap_orders
+NATURAL LEFT JOIN (SELECT NULL AS schedule_limit);
 DELETE FROM main.recap_overrides;
 INSERT INTO main.recap_overrides (owner, plan_id, quota)
 SELECT owner, plan_id, quota FROM finance.recap_overrides;
@@ -64,8 +67,12 @@ DELETE FROM main.recap_payment_review;
 INSERT INTO main.recap_payment_review (charge, owner, payload, price, created, retry_after, attempts)
 SELECT charge, owner, payload, price, created, retry_after, attempts FROM finance.recap_payment_review;
 DELETE FROM main.recap_plans;
-INSERT INTO main.recap_plans (id, price, quota, enabled, revision)
-SELECT id, price, quota, enabled, revision FROM finance.recap_plans;
+INSERT INTO main.recap_plans (id, price, quota, enabled, revision, schedule_limit)
+SELECT id, price, quota, enabled, revision, COALESCE(schedule_limit, CASE id WHEN 'start' THEN 5 WHEN 'plus' THEN 20 WHEN 'pro' THEN 50 WHEN 'max' THEN 100 ELSE 1 END) FROM finance.recap_plans
+NATURAL LEFT JOIN (SELECT NULL AS schedule_limit);
+UPDATE recap_plans SET price=250, quota=280, revision=revision+1 WHERE NOT EXISTS (SELECT 1 FROM pragma_table_info('recap_plans','finance') WHERE name='schedule_limit') AND id='plus' AND price=300 AND quota=320;
+UPDATE recap_plans SET price=750, quota=875, revision=revision+1 WHERE NOT EXISTS (SELECT 1 FROM pragma_table_info('recap_plans','finance') WHERE name='schedule_limit') AND id='max' AND price=5000 AND quota=5500;
+UPDATE recap_plans SET enabled=0, revision=revision+1 WHERE NOT EXISTS (SELECT 1 FROM pragma_table_info('recap_plans','finance') WHERE name='schedule_limit') AND id='pro' AND enabled=1;
 DELETE FROM main.recap_recurring;
 INSERT INTO main.recap_recurring (owner, plan_id, charge, expires, cancelled, pending_plan, revision, updated, notice_after)
 SELECT owner, plan_id, charge, expires, cancelled, pending_plan, revision, updated, notice_after FROM finance.recap_recurring;

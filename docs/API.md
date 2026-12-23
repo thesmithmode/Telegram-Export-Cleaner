@@ -27,3 +27,7 @@
 ## `GET /api/health`
 
 Проверка состояния приложения. Также доступны `/actuator/health`, `/actuator/health/liveness` и `/actuator/health/readiness`.
+
+## Расписания экспорта
+
+По умолчанию Free — 1, Start — 5, Plus — 20, Max — 100. В постраничном ответе GET /dashboard/api/subscriptions?page=0 для одного владельца есть activeCount и scheduleLimit. При превышении лимита создание и возобновление возвращают HTTP 409.

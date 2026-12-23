@@ -760,8 +760,7 @@ class SubscriptionSchedulerTest {
         sub.setDispatchPending(true);
         sub.setDispatchPeriodHours(24);
         sub.setLastRunAt(claimed);
-        when(repository.existsByIdAndVersionAndStatusAndDispatchPendingTrue(440L, 1L, SubscriptionStatus.ACTIVE))
-                .thenReturn(true);
+        when(subscriptionService.mayDispatchPending(440L, 1L)).thenReturn(true);
         when(repository.findDueForRun(any())).thenReturn(List.of(sub));
         when(chatRepository.findAllById(any())).thenReturn(List.of(chat(800L, "@chat800")));
         when(jobProducer.enqueueSubscription(eq(80L), eq(80L), eq("@chat800"), isNull(), any(), any(), eq(440L), eq(false)))
@@ -783,8 +782,7 @@ class SubscriptionSchedulerTest {
         sub.setPeriodHours(48);
         sub.setPreserveLinks(true);
         sub.setLastRunAt(claimed);
-        when(repository.existsByIdAndVersionAndStatusAndDispatchPendingTrue(sub.getId(), 1L,
-                SubscriptionStatus.ACTIVE)).thenReturn(true);
+        when(subscriptionService.mayDispatchPending(sub.getId(), 1L)).thenReturn(true);
         when(repository.findDueForRun(any())).thenReturn(List.of(sub));
         when(chatRepository.findAllById(any())).thenReturn(List.of(chat(800L, "@chat800")));
         scheduler.runDueSubscriptions();
@@ -807,8 +805,7 @@ class SubscriptionSchedulerTest {
         sub.setPeriodHours(48);
         sub.setPreserveLinks(true);
         sub.setLastRunAt(claimed);
-        when(repository.existsByIdAndVersionAndStatusAndDispatchPendingTrue(sub.getId(), 1L,
-                SubscriptionStatus.ACTIVE)).thenReturn(true);
+        when(subscriptionService.mayDispatchPending(sub.getId(), 1L)).thenReturn(true);
         when(repository.findDueForRun(any())).thenReturn(List.of(sub));
         when(chatRepository.findAllById(any())).thenReturn(List.of(chat(800L, "@chat800")));
         scheduler.runDueSubscriptions();
@@ -826,7 +823,7 @@ class SubscriptionSchedulerTest {
         when(repository.findDueForRun(any())).thenReturn(List.of(sub));
         when(chatRepository.findAllById(any())).thenReturn(List.of(chat(800L, "@chat800")));
         scheduler.runDueSubscriptions();
-        verify(repository).existsByIdAndVersionAndStatusAndDispatchPendingTrue(442L, 1L, SubscriptionStatus.ACTIVE);
+        verify(subscriptionService).mayDispatchPending(442L, 1L);
         verify(jobProducer, never()).enqueueSubscription(anyLong(), anyLong(), anyString(), isNull(),
                 anyString(), anyString(), anyLong(), eq(false));
     }

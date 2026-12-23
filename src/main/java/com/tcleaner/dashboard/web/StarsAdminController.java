@@ -113,7 +113,7 @@ public class StarsAdminController {
                           String status, String grantId, String orderRef, boolean lifetimePremium, boolean temporaryPremium, String username) { }
     public record Usage(long id, long owner, long created, String kind, String planId, int delta,
                         int bytes, int tokens, int cached, int output, String actor, String reason, String username) { }
-    public record Plan(String id, int price, int quota, boolean enabled, int revision,
+    public record Plan(String id, int price, int quota, boolean enabled, int revision, int scheduleLimit,
                        String reserveUsd, String revenueUsd) { }
     public record Override(long owner, String planId, int quota) { }
 
@@ -401,13 +401,13 @@ public class StarsAdminController {
     @Transactional(readOnly = true)
     public List<Plan> plans(@AuthenticationPrincipal DashboardUserDetails principal) {
         requireOwner(principal);
-        return db.query("SELECT id,price,quota,enabled,revision FROM recap_plans ORDER BY price,id",
-                (rs, row) -> plan(rs.getString(1), rs.getInt(2), rs.getInt(3), rs.getBoolean(4), rs.getInt(5)));
+        return db.query("SELECT id,price,quota,enabled,revision,schedule_limit FROM recap_plans ORDER BY price,id",
+                (rs, row) -> plan(rs.getString(1), rs.getInt(2), rs.getInt(3), rs.getBoolean(4), rs.getInt(5), rs.getInt(6)));
     }
 
-    private Plan plan(String id, int price, int quota, boolean active, int revision) {
+    private Plan plan(String id, int price, int quota, boolean active, int revision, int scheduleLimit) {
         BigDecimal unit = "free".equals(id) ? USD_PER_FREE_SUMMARY : USD_PER_CREDIT;
-        return new Plan(id, price, quota, active, revision,
+        return new Plan(id, price, quota, active, revision, scheduleLimit,
                 unit.multiply(BigDecimal.valueOf(quota)).setScale(2, RoundingMode.CEILING).toPlainString(),
                 USD_PER_STAR.multiply(BigDecimal.valueOf(price)).setScale(2, RoundingMode.HALF_UP).toPlainString());
     }
@@ -643,7 +643,7 @@ public class StarsAdminController {
         return ResponseEntity.noContent().build();
     }
 
-    public record PlanChange(int price, int quota, boolean enabled, int revision, String reason) { }
+    public record PlanChange(int price, int quota, boolean enabled, int revision, Integer scheduleLimit, String reason) { }
 
     @PostMapping("/api/stars/plans/{id}")
     @ResponseBody
@@ -658,18 +658,23 @@ public class StarsAdminController {
                 || request.revision() < 1 || !economicsValid(planId, request.price(), request.quota())) {
             throw new IllegalArgumentException("Plan violates limits or reserve policy");
         }
-        List<Map<String, Object>> old = db.queryForList("SELECT price,quota,enabled FROM recap_plans WHERE id=? AND revision=?",
+        List<Map<String, Object>> old = db.queryForList("SELECT price,quota,enabled,schedule_limit FROM recap_plans WHERE id=? AND revision=?",
                 planId, request.revision());
         if (old.isEmpty()) return ResponseEntity.status(HttpStatus.CONFLICT).build();
+        int oldLimit = ((Number) old.getFirst().get("schedule_limit")).intValue();
+        int limit = request.scheduleLimit() == null ? oldLimit : request.scheduleLimit();
+        if (limit < 1 || limit > 100 || ("pro".equals(planId) && request.enabled())) {
+            throw new IllegalArgumentException("Invalid schedule limit or retired plan");
+        }
         int oldQuota = ((Number) old.getFirst().get("quota")).intValue();
         int oldPrice = ((Number) old.getFirst().get("price")).intValue();
         boolean oldEnabled = ((Number) old.getFirst().get("enabled")).intValue() != 0;
         int changed = db.update("""
-                UPDATE recap_plans SET price=?,quota=?,enabled=?,revision=revision+1
+                UPDATE recap_plans SET price=?,quota=?,enabled=?,schedule_limit=?,revision=revision+1
                 WHERE id=? AND revision=?
-                """, request.price(), request.quota(), request.enabled() ? 1 : 0, planId, request.revision());
+                """, request.price(), request.quota(), request.enabled() ? 1 : 0, limit, planId, request.revision());
         if (changed != 1) return ResponseEntity.status(HttpStatus.CONFLICT).build();
-        String details = "price " + oldPrice + "->" + request.price() + "; quota " + oldQuota + "->"
+        String details = "schedules " + oldLimit + "->" + limit + "; price " + oldPrice + "->" + request.price() + "; quota " + oldQuota + "->"
                 + request.quota() + "; enabled " + oldEnabled + "->" + request.enabled() + "; " + why;
         if (!request.enabled() && !"free".equals(planId) && !hasPaidPlans()) {
             db.update("UPDATE recap_sales SET paused=1 WHERE id=1");

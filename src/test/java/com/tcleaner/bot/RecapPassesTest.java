@@ -47,7 +47,8 @@ class RecapPassesTest {
                 new ClassPathResource("db/changelog/recap-quota.sql"),
                 new ClassPathResource("db/changelog/recap-recurring.sql"),
                 new ClassPathResource("db/changelog/export-premium.sql"),
-                new ClassPathResource("db/changelog/god-mode.sql")).execute(source);
+                new ClassPathResource("db/changelog/god-mode.sql"),
+                new ClassPathResource("db/changelog/schedule-limits.sql")).execute(source);
         return new JdbcTemplate(source);
     }
 

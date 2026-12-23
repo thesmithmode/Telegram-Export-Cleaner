@@ -83,7 +83,7 @@
             + " · " + labels.quota + " " + number.format(plan.quota));
         free.onclick = () => ask(labels.freetitle + " · " + (plan.enabled ? labels.disabled : labels.enabled),
             labels.freehelp, api + "/plans/free", {
-                price: 0, quota: plan.quota, enabled: !plan.enabled, revision: plan.revision
+                price: 0, quota: plan.quota, scheduleLimit: plan.scheduleLimit, enabled: !plan.enabled, revision: plan.revision
             });
     }
 
@@ -343,6 +343,11 @@
         quota.required = true; quota.type = "number"; quota.min = "1"; quota.max = "10000"; quota.value = plan.quota;
         quota.setAttribute("aria-label", plan.id + " · " + (isFree ? labels.calls : labels.points));
         cell(row, "").append(quota);
+        const limit = document.createElement("input");
+        limit.type = "number"; limit.min = "1"; limit.max = "100"; limit.required = true;
+        limit.value = plan.scheduleLimit;
+        limit.setAttribute("aria-label", plan.id + " · " + labels.schedules);
+        cell(row, "").appendChild(limit);
         cell(row, plan.reserveUsd);
         cell(row, plan.revenueUsd);
         const enabled = document.createElement("input");
@@ -352,7 +357,7 @@
         const save = document.createElement("button");
         save.type = "button"; save.className = "btn btn--sm"; save.textContent = labels.save;
         save.addEventListener("click", () => {
-            if (!quota.reportValidity() || !price.reportValidity()) return;
+            if (!limit.reportValidity() || !quota.reportValidity() || !price.reportValidity()) return;
             if (!isFree && Number(price.value) * 9945 < Number(quota.value) * 8448) {
                 notice(labels.invalidplan, true);
                 return;
@@ -360,9 +365,9 @@
             const units = isFree ? labels.calls : labels.points;
             ask(labels.save, planName(plan.id) + " · " + (enabled.checked ? labels.enabled : labels.disabled)
                 + (isFree ? "" : "\nStars · " + plan.price + " → " + price.value)
-                + "\n" + units + " · " + plan.quota + " → " + quota.value,
+                + "\n" + units + " · " + plan.quota + " → " + quota.value + "\n" + labels.schedules + " · " + plan.scheduleLimit + " → " + limit.value,
                 api + "/plans/" + encodeURIComponent(plan.id), {
-                    price: Number(price.value), quota: Number(quota.value), enabled: enabled.checked,
+                    price: Number(price.value), quota: Number(quota.value), scheduleLimit: Number(limit.value), enabled: enabled.checked,
                     revision: plan.revision
                 });
         });

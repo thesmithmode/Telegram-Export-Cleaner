@@ -221,11 +221,11 @@ class BotStars {
                     if (state == null) {
                         action = "ai:plan:" + plan.id();
                         suffix = "";
-                    } else if (plan.id().equals(state.plan())) {
+                    } else if (plan.id().equals(state.plan()) && plan.price() >= state.paidPrice()) {
                         continue;
                     } else if (plan.price() < state.paidPrice()) {
                         action = "ai:plan:downgrade:" + plan.id();
-                        suffix = " · " + text(owner,"sub_downgrade_action");
+                        suffix = " · " + text(owner,"sub_switch");
                     } else if (plan.price() == state.paidPrice()) {
                         continue;
                     } else {
@@ -257,6 +257,14 @@ class BotStars {
                     }
                     if (renewal) heading += "\n" + renewalNotice(owner);
                     if (!salesOpen) heading += "\n" + text(owner, "sales_paused");
+                }
+                for (var offer : plans) {
+                    if (offer.id().equals(state == null ? null : state.plan()) && !restart && offer.price() >= state.paidPrice()) continue;
+                    if (upgrades && !afterRefund && !isUpgrade(state, offer)) continue;
+                    if (!canReplace && isUpgrade(state, offer)) continue;
+                    heading += "\n\n" + displayPlan(offer.id()) + " · " + scheduleText(owner, offer);
+                    if ("plus".equals(offer.id())) heading += "\n" + text(owner, "sub_recommended");
+                    if ("max".equals(offer.id())) heading += "\n" + text(owner, "sub_value");
                 }
                 var keyboard = InlineKeyboardMarkup.builder().keyboard(rows).build();
                 if (upgrades && screenId <= 0) {
@@ -335,7 +343,7 @@ class BotStars {
                         InlineKeyboardButton.builder().text(text(owner,"sub_confirm_downgrade",target.id()))
                                 .callbackData(planAction(DOWNGRADE, state, target)).build())).keyboardRow(helpRow(owner))
                         .keyboardRow(back(owner, "ai:plans")).build();
-                panel(owner, screenId,text(owner,"sub_downgrade_consent",target.id(),"/terms","/paysupport"),keyboard);
+                panel(owner, screenId,text(owner,"sub_downgrade_consent",target.id(),"/terms","/paysupport") + "\n" + state.paidPrice() + " ⭐ → " + target.price() + " ⭐ · " + scheduleText(owner, target),keyboard);
                 return true;
             }
             if (data.startsWith(UPGRADE) || data.startsWith(REPLACE)) {
@@ -365,7 +373,7 @@ class BotStars {
                 String consent = restart ? text(owner, "sub_replace", displayPlan(target.id()), estimate.points(),
                         date(owner, now), date(owner, now + 2592000), estimate.amount())
                         : text(owner,"sub_upgrade_consent",target.id(),estimate.amount(),estimate.points(),"/terms","/paysupport");
-                panel(owner, screenId, consent, keyboard);
+                panel(owner, screenId, consent + "\n" + scheduleText(owner, target), keyboard);
                 return true;
             }
             if (data.startsWith("ai:plan:upgrade:")) {
@@ -383,7 +391,7 @@ class BotStars {
                                 .callbackData(planAction(UPGRADE, state, target)).build()))
                         .keyboardRow(helpRow(owner))
                         .keyboardRow(back(owner, upgradeBack(owner, screenId))).build();
-                panel(owner, screenId,text(owner,"sub_upgrade_confirm",target.id(),estimate.amount(),estimate.points(),"/terms"),keyboard);
+                panel(owner, screenId,text(owner,"sub_upgrade_confirm",target.id(),estimate.amount(),estimate.points(),"/terms") + "\n" + scheduleText(owner, target),keyboard);
                 return true;
             }
             if (data.startsWith("ai:plan:")) {
@@ -398,7 +406,7 @@ class BotStars {
                 var keyboard=InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
                         InlineKeyboardButton.builder().text(text(owner,"pass_accept",plan.price())).url(link).build())).keyboardRow(helpRow(owner))
                         .keyboardRow(back(owner, "ai:plans")).build();
-                panel(owner, screenId,text(owner,"sub_consent",plan.id(),plan.offeredQuota()),keyboard);
+                panel(owner, screenId,text(owner,"sub_consent",plan.id(),plan.offeredQuota()) + "\n" + scheduleText(owner, plan),keyboard);
                 return true;
             }
             return false;
@@ -424,6 +432,10 @@ class BotStars {
         return new InlineKeyboardRow(InlineKeyboardButton.builder()
                 .text(i18n.msg(users.resolveLanguage(owner), "bot.button.back"))
                 .callbackData(action).build());
+    }
+
+    private String scheduleText(long owner, RecapSubscriptions.Plan plan) {
+        return text(owner, "sub_schedules", plan.scheduleLimit());
     }
 
     private String text(long owner, String key, Object... args) {

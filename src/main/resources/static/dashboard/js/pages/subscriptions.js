@@ -278,11 +278,13 @@
         _inFlight = true;
         const mySeq = ++_seqNext;
         try {
-            const params = ROLE === "ADMIN" ? { page, size: 100 } : undefined;
+            const params = { page, size: 100 };
             const data = await fetchJson("/dashboard/api/subscriptions", params);
             if (mySeq !== _seqNext) return;
             const rows = Array.isArray(data) ? data : data.content;
             const pages = data.totalPages ?? 1;
+            const usage = document.getElementById("schedule-usage");
+            if (usage && data.scheduleLimit != null) usage.textContent = I18N.statusActive + " · " + data.activeCount + "/" + data.scheduleLimit;
             // Deleting the final row can remove the current page.
             if (page > 0 && page >= pages) {
                 _inFlight = false;
@@ -337,7 +339,7 @@
         }
         if (!res.ok) {
             const body = await res.json().catch(() => ({}));
-            throw new Error(body.message || `HTTP ${res.status}`);
+            throw new Error(body.message === "SCHEDULE_LIMIT" ? I18N.conflict : body.message || `HTTP ${res.status}`);
         }
         return res;
     }
