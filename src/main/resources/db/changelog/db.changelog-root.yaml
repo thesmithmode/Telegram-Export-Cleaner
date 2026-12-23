@@ -91,3 +91,6 @@ databaseChangeLog:
   - include:
       file: schedule-indexes.sql
       relativeToChangelogFile: true
+  - include:
+      file: support-messages.sql
+      relativeToChangelogFile: true

@@ -127,6 +127,8 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private BotAiFlow aiFlow;
     @org.springframework.beans.factory.annotation.Autowired
+    private SupportDialog supportDialog;
+    @org.springframework.beans.factory.annotation.Autowired
     private BotStars stars;
     @org.springframework.beans.factory.annotation.Autowired
     private BotSubscriptionCommands subscriptionCommands;
@@ -506,6 +508,17 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
                     messenger.answerCallback(update.getCallbackQuery().getId());
                 }
                 return;
+            }
+            if (supportDialog != null) {
+                var callback = update.getCallbackQuery();
+                if (callback != null && isPrivateChatCallback(callback)
+                        && supportDialog.action(userId, callback.getMessage().getMessageId(), callback.getData())) {
+                    messenger.answerCallback(callback.getId());
+                    return;
+                }
+                if (update.hasMessage() && isOwnersPrivateChat(update.getMessage(), userId)
+                        && !containsPrivateCredential(update, userId)
+                        && supportDialog.reply(userId, update.getMessage())) return;
             }
             if (((update.hasMessage() && isOwnersPrivateChat(update.getMessage(), userId))
                     || (update.hasCallbackQuery() && isPrivateChatCallback(update.getCallbackQuery())))

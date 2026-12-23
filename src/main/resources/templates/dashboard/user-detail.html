@@ -12,6 +12,33 @@
      th:attr="data-bot-user-id=${botUserId}">
     <h1 th:text="#{userDetail.heading}">Пользователь</h1>
     <p id="user-identity" th:text="${botUserId}"></p>
+    <th:block sec:authorize="hasRole('ADMIN')">
+        <button type="button" class="btn" id="support-open">Написать пользователю</button>
+        <button type="button" class="btn" id="support-history">Переписка</button>
+        <dialog id="support" aria-labelledby="support-title">
+            <div class="support-actions">
+                <h2 id="support-title">Переписка</h2>
+                <button class="btn" id="support-close" type="button">Закрыть</button>
+            </div>
+            <p id="support-target"></p>
+            <label for="support-body">Сообщение от имени бота</label>
+            <textarea id="support-body" maxlength="4096" autocomplete="off" rows="4"></textarea>
+            <div class="support-actions">
+                <span class="tec-caption" id="support-count"></span>
+                <button class="btn" id="support-edit" type="button" hidden>Изменить</button>
+                <button class="btn" id="support-next" type="button">Проверить</button>
+            </div>
+            <p id="support-result" role="status"></p>
+            <div class="support-actions">
+                <h3>История</h3>
+                <button class="btn" id="support-refresh" type="button">Обновить</button>
+            </div>
+            <div id="support-list"></div>
+            <p id="support-info" role="status"></p>
+            <button type="button" class="btn" id="support-more" hidden>Показать ещё</button>
+        </dialog>
+        <script th:src="@{/dashboard/js/pages/support.js}" defer></script>
+    </th:block>
     <a sec:authorize="hasRole('ADMIN')" class="btn"
        href="#owner-detail" th:text="#{stars.rights}">Access and tokens</a>
 

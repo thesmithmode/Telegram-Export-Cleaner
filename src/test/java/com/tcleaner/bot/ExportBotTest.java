@@ -112,6 +112,31 @@ class ExportBotTest {
     }
 
     @Test
+    void privateSupportRemainsAvailableDuringExportMaintenance() {
+        var dialog = mock(SupportDialog.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(bot, "supportDialog", dialog);
+        when(jobProducerMock.maintenanceSeconds()).thenReturn(55L);
+        when(dialog.action(51,777,"contact:reply")).thenReturn(true);
+        var response = createTextMessageUpdate(51,"response");
+        when(dialog.reply(51,response.getMessage())).thenReturn(true);
+        bot.consume(createCallbackUpdate(51,"contact:reply"));
+        bot.consume(response);
+        verify(messengerMock).answerCallback("cb_contact:reply");
+        verify(jobProducerMock, never()).maintenanceSeconds();
+        bot.consume(createCallbackUpdate(51,-100,"supergroup","contact:reply"));
+        verify(dialog).action(51,777,"contact:reply");
+        bot.consume(createTextMessageUpdate(51,"@example"));
+        bot.consume(createCallbackUpdate(51,"unknown"));
+        verify(messengerMock,org.mockito.Mockito.times(2)).send(eq(51L),contains("00:00:55"));
+        var group = createTextMessageUpdate(51,"response");
+        group.getMessage().setChat(Chat.builder().id(-100L).type("supergroup").build());
+        bot.consume(group);
+        verify(dialog,never()).reply(51,group.getMessage());
+        bot.consume(createTextMessageUpdate(51,"sk-proj-synthetic_not_a_real_key1234"));
+        verify(messengerMock).deleteSensitiveMessage(51,1);
+    }
+
+    @Test
     void discardedKeysAreCleanedUpWithoutProcessingTheCommandOrTouchingOtherChats() {
         String key = "sk-proj-synthetic_not_a_real_key1234";
         when(securityGateMock.isFlooded(51L)).thenReturn(true);

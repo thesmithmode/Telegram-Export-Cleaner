@@ -44,6 +44,7 @@ public class FeedbackService {
     private final Cache rateLimit;
     private final long adminTelegramId;
     private final BotI18n i18n;
+    @Autowired(required = false) private com.tcleaner.bot.SupportMessages history;
 
     // Optional BotMessenger: без токена бота сервис живёт и отдаёт 503,
     // вместо отказа всего application context.
@@ -142,6 +143,13 @@ public class FeedbackService {
             return Result.SEND_FAILED;
         }
 
+        if (history != null) {
+            try {
+                history.incoming(botUserId, rawMessage.trim());
+            } catch (RuntimeException unavailable) {
+                log.warn("Delivered feedback could not be archived");
+            }
+        }
         log.info("Feedback SENT админу: botUserId={} chars={}", botUserId, text.length());
         return Result.SENT;
     }

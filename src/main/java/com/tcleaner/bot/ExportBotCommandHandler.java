@@ -195,7 +195,7 @@ public class ExportBotCommandHandler {
         return feedbackStatus(feedback.submit(userId, message));
     }
 
-    private String feedbackStatus(FeedbackService.Result result) {
+    static String feedbackStatus(FeedbackService.Result result) {
         return switch (result) {
             case SENT -> "sent";
             case RATE_LIMITED -> "rate_limited";

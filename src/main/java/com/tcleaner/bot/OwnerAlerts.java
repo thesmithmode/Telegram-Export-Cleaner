@@ -136,10 +136,10 @@ class OwnerAlerts {
             });
         }
         due.forEach(retry -> deliver(retry.message, false));
-        payments.forEach(p -> send(p.user, () -> payment(p)));
+        payments.forEach(p -> send(p.user, false, () -> payment(p)));
         errors.forEach((fault, incident) -> {
             Long user = incident.users.size() == 1 ? incident.users.iterator().next() : null;
-            send(user, () -> failure(user, fault, incident));
+            send(user, true, () -> failure(user, fault, incident));
         });
     }
 
@@ -178,29 +178,37 @@ class OwnerAlerts {
                       AND refunded=0 AND expires>unixepoch() AND created<=unixepoch()
                     ORDER BY created DESC,rowid DESC LIMIT 1
                     """, rs -> rs.next() ? rs.getString(1) : "—", user);
-            who = identity(user) + "\n💎 Тариф — " + HtmlUtils.htmlEscape(plan);
+            who = identity(user) + "\n💎 Тариф — " + ("—".equals(plan) ? plan : HtmlUtils.htmlEscape(plan));
         }
         return "<b>⚠️ " + title + "</b>\n\n" + who + "\n\n📋 Операция — " + fault.operation
                 + "\n❌ Причина — " + fault.reason + (fault.released ? "\n🔹 Токены не списаны" : "")
                 + "\n📅 " + TIME.format(incident.first) + " МСК";
     }
 
-    private void send(Long user, java.util.function.Supplier<String> body) {
+    private void send(Long user, boolean incident, java.util.function.Supplier<String> body) {
         try {
             String text = body.get();
             if (text == null) return;
             var message = SendMessage.builder().chatId(Long.toString(admin)).text(text).parseMode("HTML");
+            var keyboard = InlineKeyboardMarkup.builder();
+            boolean hasButtons = incident && user != null;
+            if (hasButtons) {
+                keyboard.keyboardRow(new InlineKeyboardRow(InlineKeyboardButton.builder()
+                        .text("Написать пользователю").callbackData("contact:write:" + user).build()));
+            }
             if (user != null && url != null && url.startsWith("https://")) {
                 try {
                     var target = URI.create(url).resolve("/dashboard/user/" + user);
                     if (target.getHost() != null && !"localhost".equals(target.getHost())) {
                         var button = InlineKeyboardButton.builder().text("Открыть пользователя").url(target.toString()).build();
-                        message.replyMarkup(InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(button)).build());
+                        keyboard.keyboardRow(new InlineKeyboardRow(button));
+                        hasButtons = true;
                     }
                 } catch (IllegalArgumentException ignored) {
                     // A broken dashboard URL must not suppress the alert itself.
                 }
             }
+            if (hasButtons) message.replyMarkup(keyboard.build());
             deliver(message.build(), true);
         } catch (Exception failure) {
             LoggerFactory.getLogger(OwnerAlerts.class).warn("Owner notification unavailable ({})",

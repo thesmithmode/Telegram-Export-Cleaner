@@ -336,16 +336,15 @@ public class BotMessenger {
             if (e instanceof TelegramApiRequestException requestException) {
                 Integer status = requestException.getErrorCode();
                 if (Integer.valueOf(403).equals(status)) {
-                    log.warn("Telegram отклонил отправку в чат {} (получатель недоступен): {}",
-                            chatId, e.getMessage());
+                    log.warn("Telegram отклонил отправку, получатель недоступен");
                     return SendOutcome.RECIPIENT_UNREACHABLE;
                 }
                 if (status != null && status >= 400 && status < 500 && status != 429) {
-                    log.warn("Telegram отклонил отправку в чат {}: {}", chatId, e.getMessage());
+                    log.warn("Telegram отклонил отправку, статус {}", status);
                     return SendOutcome.PERMANENT_FAILURE;
                 }
             }
-            log.error("Не удалось отправить сообщение в чат {}: {}", chatId, e.getMessage());
+            log.error("Не удалось отправить сообщение ({})", e.getClass().getSimpleName());
             return SendOutcome.RETRYABLE_FAILURE;
         }
     }

@@ -66,10 +66,13 @@ class FeedbackServiceTest {
     @Test
     @DisplayName("отправляет сформированное сообщение админу и возвращает SENT")
     void sendsMessageToAdmin() {
+        var history = org.mockito.Mockito.mock(com.tcleaner.bot.SupportMessages.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "history", history);
         when(botUsers.findById(USER_TG_ID)).thenReturn(Optional.of(user(USER_TG_ID, "alice", "Alice Doe")));
         when(botMessenger.trySendWithKeyboard(anyLong(), anyString(), any())).thenReturn(true);
 
         FeedbackService.Result result = service.submit(USER_TG_ID, "Привет!");
+        verify(history).incoming(USER_TG_ID, "Привет!");
 
         assertThat(result).isEqualTo(FeedbackService.Result.SENT);
         ArgumentCaptor<String> text = ArgumentCaptor.forClass(String.class);

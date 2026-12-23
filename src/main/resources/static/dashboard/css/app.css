@@ -1109,3 +1109,16 @@ th[data-sort-key].is-sort-asc::after  { content: "▲"; opacity: 1; }
     min-width: 0;
 }
 #owner-detail-content li { overflow-wrap: anywhere; }
+
+#support { width: min(580px, 94vw); max-height: 90dvh; border-radius: 16px; padding: 20px;
+    background: var(--surface); color: var(--text); border: 1px solid var(--border); overflow-wrap: anywhere; }
+#support::backdrop { background: #10233c88; }
+#support [hidden] { display: none; }
+.support-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.support-actions > :first-child { margin: 0 auto 0 0; }
+#support-body { width: 100%; box-sizing: border-box; resize: vertical; margin: 8px 0; font: inherit;
+    border: 1px solid var(--border); border-radius: 10px; padding: 12px; color: inherit; background: var(--bg); }
+#support-body:read-only { border-color: var(--accent); }
+#support-list article { border-top: 1px solid var(--border); padding: 12px 0; }
+#support-list p { white-space: pre-wrap; margin: 4px 0; }
+#support-list small { color: var(--tec-muted); }
