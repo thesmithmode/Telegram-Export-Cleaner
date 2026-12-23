@@ -1062,10 +1062,12 @@ class RecurringTelegramTest {
         assertThat(passes.recordUpgrade(42,plus,"XTR",100,"charge1")).isTrue();
         var pro = legacyUpgrade("pro");
         assertThat(passes.recordUpgrade(42,pro,"XTR",100,"charge2")).isTrue();
+        assertThat(db.queryForObject("SELECT schedule_limit FROM recap_orders WHERE owner=42", Integer.class)).isEqualTo(50);
         assertThat(passes.refundSubscription(42,plus,"XTR",100,"charge1")).isTrue();
         assertThat(subscriptions.state(42).plan()).isEqualTo("pro");
         assertThat(passes.refundSubscription(42,pro,"XTR",100,"charge2")).isTrue();
         assertThat(subscriptions.state(42).plan()).isEqualTo("start");
+        assertThat(db.queryForObject("SELECT schedule_limit FROM recap_orders WHERE owner=42", Integer.class)).isEqualTo(5);
         assertThat(passes.active(42).orElseThrow().remaining()).isEqualTo(100);
     }
 

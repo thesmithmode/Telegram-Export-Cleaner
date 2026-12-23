@@ -704,7 +704,7 @@ class BotSubscriptionCommands {
 
     private void addListActions(List<List<Choice>> rows, Flow flow, BotLanguage lang) {
         if (flow.activeCount < flow.scheduleLimit) rows.add(List.of(button(lang, "new", "new")));
-        else rows.add(List.of(button(lang, "plans", "plans")));
+        else if (flow.scheduleLimit < 100) rows.add(List.of(button(lang, "plans", "plans")));
     }
 
     private Choice button(BotLanguage lang, String key, String action) {
@@ -727,7 +727,9 @@ class BotSubscriptionCommands {
 
     private void reportError(long chatId, long owner, BotLanguage lang, RuntimeException error) {
         String key = TEXT + "conflict";
-        if (error instanceof NoSuchElementException) {
+        if ("SCHEDULE_LIMIT".equals(error.getMessage())) {
+            key = TEXT + "limit";
+        } else if (error instanceof NoSuchElementException) {
             key = "bot.subscription.not_found";
         } else if (error instanceof IllegalArgumentException || error instanceof DateTimeParseException) {
             key = "bot.subscription.manage_usage";

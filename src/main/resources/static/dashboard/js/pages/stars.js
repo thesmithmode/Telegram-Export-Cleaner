@@ -351,7 +351,7 @@
         cell(row, plan.reserveUsd);
         cell(row, plan.revenueUsd);
         const enabled = document.createElement("input");
-        enabled.type = "checkbox"; enabled.checked = plan.enabled; enabled.setAttribute("aria-label", labels.enabled);
+        enabled.type = "checkbox"; enabled.disabled = plan.id === "pro"; enabled.checked = plan.enabled; enabled.setAttribute("aria-label", labels.enabled);
         if (isFree) cell(row, plan.enabled ? labels.enabled : labels.disabled);
         else cell(row, "").append(enabled);
         const save = document.createElement("button");

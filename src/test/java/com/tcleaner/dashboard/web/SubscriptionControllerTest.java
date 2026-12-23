@@ -658,12 +658,16 @@ class SubscriptionControllerTest {
     void pagedUserFilterRespectsScopeAndLimitsPageSize() throws Exception {
         var request = org.springframework.data.domain.PageRequest.of(0, 500,
                 org.springframework.data.domain.Sort.by(org.springframework.data.domain.Sort.Direction.DESC, "id"));
+        when(subscriptionService.activeCount(1L)).thenReturn(3L);
+        when(subscriptionService.scheduleLimit(1L)).thenReturn(5);
         when(subscriptionService.listForUser(1L, request))
                 .thenReturn(new PageImpl<>(List.of(stubSubscription(1L, 1L)), request, 1));
         mockMvc.perform(get("/dashboard/api/subscriptions").param("userId", "999").param("page", "0")
                         .param("size", "2000").with(DashboardTestUsers.controllerPrincipal(USER_1)))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.content[0].botUserId").value(1));
+                .andExpect(jsonPath("$.content[0].botUserId").value(1))
+                .andExpect(jsonPath("$.activeCount").value(3))
+                .andExpect(jsonPath("$.scheduleLimit").value(5));
         verify(subscriptionService).listForUser(1L, request);
     }
 

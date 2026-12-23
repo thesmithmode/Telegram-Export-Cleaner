@@ -96,9 +96,14 @@ public class SubscriptionService {
         return repository.scheduleLimit(owner);
     }
 
+    @Transactional(readOnly = true)
+    public long activeCount(long owner) {
+        return repository.countByBotUserIdAndStatus(owner, SubscriptionStatus.ACTIVE);
+    }
+
     // The caller reserves the SQLite writer before checking the allowance and changing rows.
     private void requireAvailableSlot(long owner) {
-        if (repository.countByBotUserIdAndStatus(owner, SubscriptionStatus.ACTIVE) >= repository.scheduleLimit(owner)) {
+        if (activeCount(owner) >= scheduleLimit(owner)) {
             throw new IllegalStateException("SCHEDULE_LIMIT");
         }
     }
@@ -107,9 +112,7 @@ public class SubscriptionService {
     @Transactional
     public void reconcileScheduleLimits() {
         repository.reserveWriter();
-        var byOwner = repository.findAllByStatus(SubscriptionStatus.ACTIVE).stream()
-                .collect(java.util.stream.Collectors.groupingBy(ChatSubscription::getBotUserId));
-        byOwner.forEach(this::reconcileOwner);
+        repository.ownersWithMultipleSchedules().forEach(this::reconcileOwner);
     }
 
     private void reconcileOwner(Long owner, List<ChatSubscription> active) {

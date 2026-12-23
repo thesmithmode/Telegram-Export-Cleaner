@@ -168,7 +168,7 @@ class RecapSubscriptionsTest {
         assertThat(passes.recordSubscription(42,upgrade,"XTR",250,"new",end,true,true)).isTrue();
         assertThat(passes.recordSubscription(42,upgrade,"XTR",250,"new",end,true,true)).isFalse();
         var balance=passes.active(42).orElseThrow();
-        assertThat(balance.remaining()).isEqualTo(360);
+        assertThat(balance.remaining()).isEqualTo(320);
         assertThat(balance.buckets()).containsExactly(new RecapPasses.Bucket(expires,40),new RecapPasses.Bucket(end,280));
         assertThat(service.state(42).plan()).isEqualTo("plus");
         assertThat(service.state(42).pending()).isNull();
@@ -195,7 +195,7 @@ class RecapSubscriptionsTest {
         verify(messenger).trySendWithKeyboardOutcome(eq(42L),anyString(),menus.capture());
         assertThat(menus.getValue().getKeyboard().stream().flatMap(java.util.Collection::stream)
                 .map(b->b.getCallbackData())).contains("ai:plan:start","ai:plan:plus","ai:plan:max")
-                .doesNotContain("ai:plan:startstart");
+                .doesNotContain("ai:plan:pro","ai:plan:startstart");
         assertThat(stars.subscription(42,"ai:plan:start")).isTrue();
         var invoice = ArgumentCaptor.forClass(CreateInvoiceLink.class);
         verify(client).execute(invoice.capture());

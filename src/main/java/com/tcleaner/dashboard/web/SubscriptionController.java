@@ -93,8 +93,7 @@ public class SubscriptionController {
                 : subscriptionService.listForUser(userId, request);
         return new SubscriptionPage(toDtoList(result.getContent()), result.getNumber(),
                 result.getTotalPages(), result.getTotalElements(),
-                userId == null ? null : subscriptionService.listForUser(userId).stream()
-                        .filter(s -> s.getStatus() == com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE).count(),
+                userId == null ? null : subscriptionService.activeCount(userId),
                 userId == null ? null : subscriptionService.scheduleLimit(userId));
     }
 

@@ -818,6 +818,57 @@ class SubscriptionServiceTest {
     }
 
     @Test
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.NOT_SUPPORTED)
+    void simultaneousCreatesAndResumesCannotExceedTheFreeLimit() throws Exception {
+        var workers = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            var start = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.Callable<Boolean> create = () -> {
+                start.await();
+                try {
+                    subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null);
+                    return true;
+                } catch (IllegalStateException e) {
+                    assertThat(e).hasMessage("SCHEDULE_LIMIT");
+                    return false;
+                }
+            };
+            var a = workers.submit(create);
+            var b = workers.submit(create);
+            start.countDown();
+            assertThat(List.of(a.get(15, java.util.concurrent.TimeUnit.SECONDS),
+                    b.get(15, java.util.concurrent.TimeUnit.SECONDS))).containsExactlyInAnyOrder(true, false);
+            var first = subscriptionRepo.findAllByBotUserIdAndStatus(BOT_USER_ID, SubscriptionStatus.ACTIVE).getFirst();
+            subscriptionService.pause(first.getId());
+            var second = subscriptionService.create(BOT_USER_ID, chatRefId, 48, "10:00", null);
+            subscriptionService.pause(second.getId());
+            var resumeStart = new java.util.concurrent.CountDownLatch(1);
+            java.util.function.Function<Long, java.util.concurrent.Callable<Boolean>> resume = id -> () -> {
+                resumeStart.await();
+                try {
+                    subscriptionService.resume(id);
+                    return true;
+                } catch (IllegalStateException e) {
+                    assertThat(e).hasMessage("SCHEDULE_LIMIT");
+                    return false;
+                }
+            };
+            var c = workers.submit(resume.apply(first.getId()));
+            var d = workers.submit(resume.apply(second.getId()));
+            resumeStart.countDown();
+            assertThat(List.of(c.get(15, java.util.concurrent.TimeUnit.SECONDS),
+                    d.get(15, java.util.concurrent.TimeUnit.SECONDS))).containsExactlyInAnyOrder(true, false);
+            assertThat(subscriptionRepo.countByBotUserIdAndStatus(BOT_USER_ID, SubscriptionStatus.ACTIVE)).isEqualTo(1);
+        } finally {
+            workers.shutdownNow();
+            workers.awaitTermination(15, java.util.concurrent.TimeUnit.SECONDS);
+            subscriptionRepo.deleteAll(subscriptionRepo.findAllByBotUserId(BOT_USER_ID));
+            chatRepo.deleteById(chatRefId);
+            botUserRepo.deleteById(BOT_USER_ID);
+        }
+    }
+
+    @Test
     void pendingDispatchRechecksExpiredAllowanceBeforeSending() {
         paidOrder("pending-upgrade", 2, 1000, false, true);
         subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null);

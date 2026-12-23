@@ -12,7 +12,6 @@ import org.springframework.stereotype.Repository;
 
 import java.time.Instant;
 import java.util.List;
-import java.util.Optional;
 
 @Repository
 public interface ChatSubscriptionRepository extends JpaRepository<ChatSubscription, Long> {
@@ -34,7 +33,11 @@ public interface ChatSubscriptionRepository extends JpaRepository<ChatSubscripti
 
     long countByBotUserIdAndStatus(Long botUserId, SubscriptionStatus status);
 
-    Optional<ChatSubscription> findByBotUserIdAndStatus(Long botUserId, SubscriptionStatus status);
+    @Query(value = """
+            SELECT bot_user_id FROM chat_subscriptions WHERE status='ACTIVE'
+            GROUP BY bot_user_id HAVING COUNT(*) > 1
+            """, nativeQuery = true)
+    List<Long> ownersWithMultipleSchedules();
 
     List<ChatSubscription> findAllByBotUserIdAndStatus(Long botUserId, SubscriptionStatus status);
 
