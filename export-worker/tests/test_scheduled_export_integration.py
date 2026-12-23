@@ -445,7 +445,7 @@ async def test_terminal_notice_requires_a_current_schedule_at_send(monkeypatch, 
         assert request.url.path.endswith("/sendMessage")
         sent.append(request)
         if pause == "retry" and len(sent) == 1:
-            return httpx.Response(429, json={"ok": False, "parameters": {"retry_after": 1}})
+            return httpx.Response(429, json={"ok": False, "error_code": 429, "parameters": {"retry_after": 1}})
         return httpx.Response(200, json={"ok": True, "result": {"message_id": 4}})
 
     async def change_at_slot(*_):

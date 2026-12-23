@@ -46,7 +46,7 @@ def chunks(text, limit=4096):
         yield text[start:start + limit]
 
 
-def short_retry_after(response, *, require_rejection=False):
+def short_retry_after(response, *, require_rejection=True):
     if getattr(response, 'status_code', None) != 429:
         return None
     try:
@@ -104,7 +104,7 @@ async def deliver(client, journal, run_key, chat_id, files, text=None, check_cur
         nonlocal state
         for attempt in range(3):
             response = await request()
-            delay = short_retry_after(response, require_rejection=True)
+            delay = short_retry_after(response)
             if not delay or state != 'new':
                 return response
             # The Bot API explicitly refused this part; it did not reach the chat.

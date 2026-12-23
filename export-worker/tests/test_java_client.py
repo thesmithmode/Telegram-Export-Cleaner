@@ -2891,6 +2891,28 @@ async def test_invalid_bot_api_notice_receipt_is_not_accepted_or_replayed(kind):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["document", "notice"])
+@pytest.mark.parametrize("envelope", [{}, {"ok": True}, {"ok": False, "error_code": 500},
+                                    {"ok": False, "error_code": 429, "result": {"message_id": 23}}])
+async def test_ambiguous_429_never_resends_a_manual_document_or_terminal_notice(kind, envelope):
+    import io
+    import httpx
+
+    response = httpx.Response(429, json={**envelope, "parameters": {"retry_after": 1}})
+    client = JavaBotClient()
+    try:
+        with patch.object(client._http_client, "post", AsyncMock(return_value=response)) as post, \
+                patch("java_client.asyncio.sleep", new_callable=AsyncMock):
+            if kind == "document":
+                assert not await client._send_single_file(42, "job", io.BytesIO(b"export"), "export.txt", "")
+            else:
+                assert not await client.notify_empty_export(42, "job", None, None)
+            post.assert_awaited_once()
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("retry_after,retries", [(2, 1), (600, 0), ("bad", 0)])
 async def test_send_document_retries_only_explicit_short_telegram_rate_limit(retry_after, retries, monkeypatch):
     import io
@@ -2898,7 +2920,7 @@ async def test_send_document_retries_only_explicit_short_telegram_rate_limit(ret
 
     client = JavaBotClient()
     monkeypatch.setattr("java_client.time", MagicMock(monotonic=lambda: 42.0))
-    responses = [httpx.Response(429, json={"parameters": {"retry_after": retry_after}})]
+    responses = [httpx.Response(429, json={"ok": False, "error_code": 429, "parameters": {"retry_after": retry_after}})]
     if retries:
         responses.append(httpx.Response(200, json={"ok": True, "result": {"message_id": 321}}))
     post = AsyncMock(side_effect=responses)
@@ -3007,7 +3029,7 @@ async def test_document_upload_does_not_repeat_an_ambiguous_or_exhausted_request
     if kind == "read_timeout":
         post.side_effect = httpx.ReadTimeout("The response may have been lost")
     else:
-        response = {} if kind == "missing_delay" else {"parameters": {"retry_after": 1}}
+        response = {} if kind == "missing_delay" else {"ok": False, "error_code": 429, "parameters": {"retry_after": 1}}
         post.return_value = httpx.Response(429, json=response)
     try:
         with patch.object(client._http_client, "post", post), patch("java_client.asyncio.sleep", new_callable=AsyncMock) as sleep:
@@ -3169,7 +3191,7 @@ async def test_terminal_send_message_retries_explicit_429_once_after_readmission
     client.bot_rate_redis = AsyncMock()
     client.bot_rate_redis.eval.return_value = 0
     throttled = MagicMock(status_code=429)
-    throttled.json.return_value = {"parameters": {"retry_after": 60}}
+    throttled.json.return_value = {"ok": False, "error_code": 429, "parameters": {"retry_after": 60}}
     delivered = MagicMock(status_code=200)
     client._http_client.post.side_effect = [throttled, delivered]
     try:
@@ -3196,7 +3218,7 @@ async def test_terminal_send_message_does_not_retry_unusable_rate_limit_delay(bo
         if body is None:
             response.json.side_effect = ValueError("not a JSON response")
         else:
-            response.json.return_value = body
+            response.json.return_value = {"ok": False, "error_code": 429, **body}
         client._http_client.post.return_value = response
         assert await client._post(
             "https://api.telegram.org/botsynthetic/sendMessage",
