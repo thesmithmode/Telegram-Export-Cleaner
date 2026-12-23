@@ -81,9 +81,10 @@
         const run     = sub.lastRunAt     ? new Date(sub.lastRunAt).getTime()     : null;
         const failure = sub.lastFailureAt ? new Date(sub.lastFailureAt).getTime() : null;
 
+        // Отозванный запуск остаётся якорем расписания, но больше не выполняется.
         // Запуск начат, но terminal-событие не пришло → "Выполняется…"
         // Таймаут 4ч: если lastRunAt слишком давно — terminal событие потеряно, не зависаем.
-        if (run && (!success || run > success) && (!failure || run > failure)
+        if (!sub.dispatchRevoked && run && (!success || run > success) && (!failure || run > failure)
                 && (Date.now() - run) < MAX_JOB_MS) {
             return I18N.inProgress;
         }
@@ -94,11 +95,20 @@
         // Match the five-minute polling cadence and the overnight window.
         const minute = 60 * 1000;
         const tick = 5 * minute;
-        const earliest = anchor + sub.periodHours * 60 * minute - tick;
+        const scheduled = anchor + sub.periodHours * 60 * minute;
+        const earliest = scheduled - tick;
         const next = Math.ceil(Math.max(earliest, Date.now()) / tick) * tick;
         const [hour, min] = sub.desiredTimeMsk.split(":").map(Number);
         const desired = hour * 60 + min;
         const start = (desired + 1440 - 5) % 1440;
+        if (start > desired) {
+            // A 00:00–00:04 recurring slot opens on the previous Moscow date.
+            // Once open, an overdue run can catch up at the very next poll, even at noon.
+            const [sh, sm] = formatMsk(scheduled).split(":").map(Number);
+            const minutesSinceOpening = (sh * 60 + sm - start + 1440) % 1440;
+            const opening = scheduled - (scheduled % minute) - minutesSinceOpening * minute;
+            return formatDateMsk(Math.max(next, Math.ceil(opening / tick) * tick));
+        }
         const end = (desired + 360) % 1440;
         const [h, m] = formatMsk(next).split(":").map(Number);
         const current = h * 60 + m;

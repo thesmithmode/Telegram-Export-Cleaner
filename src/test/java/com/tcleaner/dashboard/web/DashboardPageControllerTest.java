@@ -119,6 +119,8 @@ class DashboardPageControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(content().contentTypeCompatibleWith("text/html"))
                 .andExpect(content().string(containsString("Обзор")))
+                .andExpect(content().string(containsString("id=\"overview-errors\"")))
+                .andExpect(content().string(containsString("data-users=\"Пользователей\"")))
                 // KPI-grid со всеми четырьмя метриками
                 .andExpect(content().string(containsString("kpi-grid")))
                 .andExpect(content().string(containsString("kpi-exports")))
@@ -130,6 +132,9 @@ class DashboardPageControllerTest {
                 .andExpect(content().string(containsString("data-period=\"all\"")))
                 .andExpect(content().string(containsString("data-period=\"month\"")))
                 .andExpect(content().string(containsString("data-period=\"day\"")))
+                .andExpect(content().string(containsString("aria-label=\"Активные пользователи за период\"")))
+                .andExpect(content().string(containsString("aria-label=\"Динамика экспортов\"")))
+                .andExpect(content().string(containsString("Типы среди крупнейших чатов и тем в кэше")))
                 // Chart.js canvas'ы
                 .andExpect(content().string(containsString("id=\"chart-timeseries\"")))
                 .andExpect(content().string(containsString("id=\"chart-status\"")))
@@ -188,6 +193,9 @@ class DashboardPageControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(content().contentTypeCompatibleWith("text/html"))
                 .andExpect(content().string(containsString("kpi-grid")))
+                .andExpect(content().string(containsString("id=\"retry-user-totals\"")))
+                .andExpect(content().string(containsString("id=\"retry-user-timeseries\"")))
+                .andExpect(content().string(containsString("id=\"retry-user-chats\"")))
                 .andExpect(content().string(containsString("dashboard/js/pages/user-detail.js")));
     }
 
@@ -264,6 +272,9 @@ class DashboardPageControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(content().contentTypeCompatibleWith("text/html"))
                 .andExpect(content().string(containsString("data-table")))
+                .andExpect(content().string(containsString("id=\"events-retry\"")))
+                .andExpect(content().string(containsString("data-loading=\"")))
+                .andExpect(content().string(containsString("data-error=\"")))
                 .andExpect(content().string(containsString("dashboard/js/pages/events.js")));
     }
 

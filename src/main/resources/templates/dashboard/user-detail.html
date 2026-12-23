@@ -5,7 +5,7 @@
 <body>
 
 <!--
-  Карточка пользователя. botUserId передаётся из контроллера и читается overview.js
+  Карточка пользователя. botUserId передаётся из контроллера и читается user-detail.js
   через data-атрибут. RBAC на данные — в /dashboard/api/stats/user/{id}.
 -->
 <div th:fragment="user-detail-content" class="user-detail"
@@ -40,12 +40,16 @@
         </div>
     </div>
 
+    <div th:replace="~{dashboard/fragments/section-retry :: retry('totals', #{stats.delivered})}"></div>
+
     <p class="tec-caption" th:text="#{stats.processed}"></p>
     <div th:replace="~{dashboard/fragments/chart-block :: chart(
             id='chart-timeseries', title=#{userDetail.chart.timeseries}, height=260)}"></div>
+    <div th:replace="~{dashboard/fragments/section-retry :: retry('timeseries', #{userDetail.chart.timeseries})}"></div>
 
     <div th:replace="~{dashboard/fragments/chart-block :: chart(
             id='chart-top-chats', title=#{userDetail.chart.topChats}, height=260)}"></div>
+    <div th:replace="~{dashboard/fragments/section-retry :: retry('chats', #{userDetail.chart.topChats})}"></div>
 
     <script th:src="@{/dashboard/vendor/chart/chart.umd.js}" defer></script>
     <script th:src="@{/dashboard/js/pages/user-detail.js}" defer></script>

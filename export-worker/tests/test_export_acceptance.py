@@ -4,6 +4,7 @@ import asyncio
 import errno
 import json
 import os
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -18,6 +19,7 @@ from java_client import JavaBotClient
 from main import ExportWorker
 from message_cache import MessageCache
 from models import ExportedMessage, ExportRequest
+from pyrogram_client import ExportCancelled
 from queue_consumer import QueueConsumer, _CLAIM_JOB_SCRIPT
 
 
@@ -37,41 +39,52 @@ async def client(monkeypatch, tmp_path):
 
 
 @pytest.fixture
-async def cached_worker(client, tmp_path, monkeypatch):
+async def open_cached_worker(client, tmp_path, monkeypatch):
     if os.environ.get("GITHUB_ACTIONS") != "true":
         pytest.skip("requires a disposable Redis service in CI")
     monkeypatch.setattr(settings, "WORKER_DIRECT_CACHE_EXPORT", True)
     monkeypatch.setattr(settings, "CACHE_DB_PATH", str(tmp_path / "cache.db"))
     monkeypatch.setenv("AI_ANALYSIS_ENABLED", "false")
-    cache = MessageCache(db_path=settings.CACHE_DB_PATH, artifact_enabled=False)
-    await cache.initialize()
     redis = aioredis.from_url("redis://localhost:6379/13", decode_responses=True)
     async with redis:
         await redis.flushdb()
-        queue = QueueConsumer()
-        queue.redis_client = redis
-        worker = ExportWorker()
-        worker.initialize = AsyncMock(return_value=True)
-        worker.cleanup = AsyncMock()
-        worker._LIVENESS_FILE = tmp_path / "liveness"
-        worker.queue_consumer = queue
-        worker.control_redis = redis
-        worker.message_cache = cache
-        worker.java_client = client
-        worker._delivery_journal = DeliveryJournal(tmp_path / "finalizations.db")
-        worker._verify_and_normalize_chat = AsyncMock(side_effect=lambda job: (True, job, {}, None))
-        worker._create_tracker = AsyncMock(return_value=None)
-        worker._covers_history = AsyncMock(return_value=False)
-        worker._update_all_queue_positions = AsyncMock()
-        worker._cache_stats_loop = AsyncMock()
-        worker._retry_scheduled_acks = AsyncMock()
-        worker._retire_scheduled_deliveries = AsyncMock()
-        client.delivery_receipt = worker._record_delivery_receipt
-        client.notify_user_failure = AsyncMock()
-        try:
-            yield worker
-        finally:
-            await cache.close()
+
+        @asynccontextmanager
+        async def open_worker():
+            cache = MessageCache(db_path=settings.CACHE_DB_PATH, artifact_enabled=False)
+            await cache.initialize()
+            queue = QueueConsumer()
+            queue.redis_client = redis
+            worker = ExportWorker()
+            worker.initialize = AsyncMock(return_value=True)
+            worker.cleanup = AsyncMock()
+            worker._LIVENESS_FILE = tmp_path / "liveness"
+            worker.queue_consumer = queue
+            worker.control_redis = redis
+            worker.message_cache = cache
+            worker.java_client = client
+            worker._delivery_journal = DeliveryJournal(tmp_path / "finalizations.db")
+            worker._verify_and_normalize_chat = AsyncMock(side_effect=lambda job: (True, job, {}, None))
+            worker._create_tracker = AsyncMock(return_value=None)
+            worker._covers_history = AsyncMock(return_value=False)
+            worker._update_all_queue_positions = AsyncMock()
+            worker._cache_stats_loop = AsyncMock()
+            worker._retry_scheduled_acks = AsyncMock()
+            worker._retire_scheduled_deliveries = AsyncMock()
+            client.delivery_receipt = worker._record_delivery_receipt
+            client.notify_user_failure = AsyncMock()
+            try:
+                yield worker
+            finally:
+                await cache.close()
+
+        yield open_worker
+
+
+@pytest.fixture
+async def cached_worker(open_cached_worker):
+    async with open_cached_worker() as worker:
+        yield worker
 
 
 @pytest.fixture
@@ -93,6 +106,181 @@ async def cached_pair(cached_worker):
         await redis.rpush(queue.queue_name, job.model_dump_json())
         await redis.set(f"active_export:{user}", job.task_id)
     return worker
+
+
+async def test_new_manual_export_after_mid_history_cancel_fills_gap_and_sends_once(cached_worker, client):
+    """A replacement may already be reserved when the old cancellation settles."""
+    worker = cached_worker
+    queue, cache, redis = worker.queue_consumer, worker.message_cache, worker.control_redis
+    old = ExportRequest(task_id="manual_first", user_id=41, user_chat_id=41, chat_id=-100)
+    new = old.model_copy(update={"task_id": "manual_again"})
+
+    def item(number):
+        return ExportedMessage(id=number, date="2026-03-01T12:00:00", text=f"fixture-line-{number}")
+
+    await cache.store_messages(old.chat_id, [item(1)])
+    await redis.rpush(queue.queue_name, old.model_dump_json())
+    await redis.set("active_export:41", old.task_id)
+    phase = "first"
+    fetches = []
+
+    async def history(**kwargs):
+        fetches.append((phase, kwargs["min_id"], kwargs["offset_id"]))
+        if phase == "first":
+            yield item(3)
+            # Model an accepted /cancel, then an immediate new request by the same owner.
+            await redis.set("cancel_export:" + old.task_id, "1")
+            await redis.set("active_export:41", new.task_id)
+            await redis.rpush(queue.queue_name, new.model_dump_json())
+            assert await kwargs["is_cancelled_fn"]()
+            raise ExportCancelled("fixture: cancelled after first partial batch")
+        for number in (3, 2, 1):
+            if number > kwargs["min_id"] and (not kwargs["offset_id"] or number < kwargs["offset_id"]):
+                yield item(number)
+
+    worker.telegram_client = SimpleNamespace(get_messages_count=AsyncMock(return_value=3), get_chat_history=history)
+    assert await queue.get_job() == old
+    await asyncio.wait_for(worker._process_job_with_deadline(old), 5)
+    assert await queue.is_job_cancelled(old.task_id)
+    assert await redis.get("active_export:41") == new.task_id
+    assert not await redis.exists("job:delivery-receipts:" + old.task_id)
+    client._http_client.post.assert_not_awaited()
+
+    bodies = []
+    async def post(url, **kwargs):
+        assert url.endswith("/sendDocument") and int(kwargs["data"]["chat_id"]) == 41
+        bodies.append(kwargs["files"]["document"][1].read().decode())
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 71}})
+    client._http_client.post.side_effect = post
+    phase = "second"
+    assert await queue.get_job() == new
+    await asyncio.wait_for(worker._process_job_with_deadline(new), 5)
+    assert await redis.get("job:completed:" + new.task_id)
+    assert not await redis.exists("active_export:41", "job:cancelled_event:" + new.task_id)
+    assert await redis.hget("job:delivery-receipts:" + new.task_id, "export_history.txt") == "71"
+    assert len(bodies) == 1
+    assert [bodies[0].count(f"fixture-line-{n}") for n in (1, 2, 3)] == [1, 1, 1]
+    assert ("second", 1, 3) in fetches  # re-read the gap, not the whole original history
+
+
+async def test_fresh_worker_resumes_same_interrupted_manual_export(open_cached_worker, client):
+    """Shutdown before delivery is retryable; a new process must not lose or duplicate the file."""
+    job = ExportRequest(task_id="restart_mid_history", user_id=41, user_chat_id=41, chat_id=-100)
+    def item(n):
+        return ExportedMessage(id=n, date="2026-03-01T12:00:00", text=f"row-{n}.")
+
+    reached = asyncio.Event()
+    async def interrupted(**kwargs):
+        assert kwargs["min_id"] == 1
+        yield item(6)
+        yield item(5)  # this pair reaches disk; no successful range/end-of-history yet
+        reached.set()
+        await asyncio.Event().wait()
+
+    async with open_cached_worker() as worker:
+        queue = worker.queue_consumer
+        redis = worker.control_redis
+        worker._CACHE_BATCH_SIZE = 2
+        await worker.message_cache.store_messages(job.chat_id, [item(1)])
+        await redis.rpush(queue.queue_name, job.model_dump_json())
+        await redis.set("active_export:41", job.task_id)
+        worker.telegram_client = SimpleNamespace(get_chat_history=interrupted, get_messages_count=AsyncMock(return_value=6))
+        assert await queue.get_job() == job
+        task = asyncio.create_task(worker._process_job_with_deadline(job))
+        try:
+            await asyncio.wait_for(reached.wait(), 5)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        assert task.cancelled()
+        assert not await redis.exists("job:completed:" + job.task_id, "job:failed:" + job.task_id,
+                                      "job:delivery-started:" + job.task_id)
+        assert await redis.llen(queue.staging_name) == 1
+        assert await worker.message_cache.count_messages(job.chat_id, 1, 6) == 3
+        client._http_client.post.assert_not_awaited()
+
+    requests, uploads = [], []
+    async def resume(**kw):
+        requests.append((kw["min_id"], kw["offset_id"]))
+        for n in range(6, 0, -1):
+            if n > kw["min_id"] and (not kw["offset_id"] or n < kw["offset_id"]):
+                yield item(n)
+    async def upload(url, **kw):
+        assert url.endswith("/sendDocument") and int(kw["data"]["chat_id"]) == 41
+        uploads.append(kw["files"]["document"][1].read().decode())
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 89}})
+    client._http_client.post.side_effect = upload
+
+    async with open_cached_worker() as worker:
+        queue = worker.queue_consumer
+        redis = worker.control_redis
+        worker.telegram_client = SimpleNamespace(get_chat_history=resume, get_messages_count=AsyncMock(return_value=6))
+        assert await queue.recover_staging_jobs() == 1
+        assert await queue.get_job() == job
+        await asyncio.wait_for(worker._process_job_with_deadline(job), 5)
+        assert (1, 5) in requests  # missing range exactly 2..4; rows 5 and 6 were already durable
+        assert len(uploads) == 1
+        assert [uploads[0].count(f"row-{n}.") for n in range(1, 7)] == [1] * 6
+        assert await redis.get("job:completed:" + job.task_id)
+        assert await redis.hget("job:delivery-receipts:" + job.task_id, "export_history.txt") == "89"
+        assert not await redis.exists("active_export:41", "staging:jobs")
+        assert await queue.recover_staging_jobs() == 0
+        assert await redis.llen(queue.queue_name) == await redis.llen(queue.staging_name) == 0
+        client.notify_user_failure.assert_not_awaited()
+
+
+@pytest.mark.parametrize("case", ["access_denied", "private_chat", "unexpected", "recovery"])
+@pytest.mark.parametrize("decision", ["stopped_during_admission", "unavailable", "active"])
+async def test_only_current_schedule_can_send_failure_notice(cached_worker, client, monkeypatch, case, decision):
+    worker = cached_worker
+    queue, redis = worker.queue_consumer, worker.control_redis
+    job = ExportRequest(task_id="scheduled_fail", source="subscription", subscription_id=81,
+                        user_id=41, user_chat_id=41, chat_id=-100, language="ru")
+    await redis.rpush(queue.subscription_queue_name, job.model_dump_json())
+    assert await queue.get_job() == job
+    # Keep the real localized notification code, but no request leaves this test.
+    monkeypatch.setattr(client, "notify_user_failure", JavaBotClient.notify_user_failure.__get__(client))
+    checks = []
+    unavailable = decision == "unavailable"
+    async def current(url, *, params, headers, timeout):
+        assert url.endswith("/scheduled-recaps/scheduled_fail/current")
+        assert params == {"owner": 41, "subscriptionId": 81}
+        checks.append(url)
+        return httpx.Response(503 if unavailable else 200, request=httpx.Request("GET", url),
+                              json={"current": decision != "stopped_during_admission" or len(checks) == 1})
+    monkeypatch.setattr(client._http_client, "get", current)
+    if case in ("access_denied", "private_chat"):
+        info = (False, None, "CHANNEL_PRIVATE") if case == "access_denied" else (True, {"type": "private"}, None)
+        worker.telegram_client = SimpleNamespace(verify_and_get_info=AsyncMock(return_value=info))
+        access, *_ = await ExportWorker._verify_and_normalize_chat(worker, job)
+        assert not access
+    elif case == "unexpected":
+        await worker._handle_unexpected_error(job, TimeoutError("fixture"))
+    else:
+        for _ in range(2):
+            assert await queue.recover_staging_jobs() == 1
+            assert await queue.get_job() == job
+        assert await queue.recover_staging_jobs() == 0
+        await worker._notify_recovery_review_failures()
+    assert await redis.exists("job:failed:" + job.task_id)
+    assert len(checks) == (1 if unavailable else 2)
+    if decision == "active":
+        assert client._http_client.post.await_count == 1
+        call = client._http_client.post.await_args
+        assert call.args[0].endswith("/sendMessage") and int(call.kwargs["data"]["chat_id"]) == 41
+    else:
+        client._http_client.post.assert_not_awaited()
+    if case == "recovery":
+        marker = "recovery:review:notified:" + job.task_id
+        assert await redis.get(marker) == ("finalized" if unavailable else "1")
+        if unavailable:
+            unavailable = False
+            # Recheck only the failed job's notice, without finalizing or exporting again.
+            await worker._notify_recovery_review_failures()
+            client._http_client.post.assert_awaited_once()
+            assert await redis.get(marker) == "1"
+        await worker._notify_recovery_review_failures()
+        assert client._http_client.post.await_count == (0 if decision == "stopped_during_admission" else 1)
 
 
 async def test_cached_uploads_finish_out_of_order_without_crossing_receipts(cached_pair, client):

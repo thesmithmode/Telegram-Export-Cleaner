@@ -81,6 +81,12 @@ class ScheduledResultStoreTest {
         store.create(1, "fail", 2, "r", 100, "fail-export");
         store.failed(1, "fail", "timeout");
         assertThat(store.retire(1, "fail", 2, 101)).isFalse();
+        store.terminal(1, 2, "removed", "file_only");
+        db.update("DELETE FROM chat_subscriptions");
+        assertThat(store.retire(1, "removed", 2, 101)).isTrue();
+        assertThat(store.retire(1, "removed", 2, 101)).isTrue();
+        assertThat(store.terminal(1, "removed")).isEmpty();
+        assertThat(store.retire(1, "fail", 2, 101)).isFalse();
         db.update("UPDATE scheduled_results SET created_at=100");
         assertThat(store.retire(1, "task", 2, 101)).isFalse();
         store.ready(1, "task", "d");

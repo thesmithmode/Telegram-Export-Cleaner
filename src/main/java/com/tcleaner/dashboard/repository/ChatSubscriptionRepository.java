@@ -17,6 +17,11 @@ import java.util.Optional;
 @Repository
 public interface ChatSubscriptionRepository extends JpaRepository<ChatSubscription, Long> {
 
+    // Reserve the SQLite writer before reading a snapshot that will be updated.
+    @Modifying
+    @Query(value = "UPDATE chat_subscriptions SET id=id WHERE 0", nativeQuery = true)
+    void reserveWriter();
+
     Optional<ChatSubscription> findByBotUserIdAndStatus(Long botUserId, SubscriptionStatus status);
 
     List<ChatSubscription> findAllByBotUserIdAndStatus(Long botUserId, SubscriptionStatus status);
@@ -43,7 +48,7 @@ public interface ChatSubscriptionRepository extends JpaRepository<ChatSubscripti
     List<ChatSubscription> findDueForArchive(@Param("archiveCutoff") Instant archiveCutoff);
 
     @Modifying(clearAutomatically = true, flushAutomatically = true)
-    @Query("UPDATE ChatSubscription s SET s.lastRunAt = :startedAt, s.dispatchPending = true, s.updatedAt = :startedAt, "
+    @Query("UPDATE ChatSubscription s SET s.lastRunAt = :startedAt, s.dispatchPending = true, s.dispatchRevoked = false, s.updatedAt = :startedAt, "
             + "s.dispatchFromAt = :fromAt, s.dispatchPeriodHours = s.periodHours, s.dispatchPreserveLinks = s.preserveLinks, "
             + "s.version = s.version + 1 WHERE s.id = :id AND s.version = :expectedVersion AND s.dispatchPending = false "
             + "AND s.status = com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE")

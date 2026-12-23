@@ -87,6 +87,25 @@ public class MarkdownParser {
         return parseEntityArray(entities);
     }
 
+    /** Text as seen in Telegram, without Markdown punctuation, hidden URLs or metadata. */
+    public static String textForKeywordFilter(JsonNode node) {
+        if (node == null || !node.isArray()) {
+            return node != null && node.isTextual() ? node.asText() : "";
+        }
+
+        StringBuilder visible = new StringBuilder();
+        for (JsonNode part : node) {
+            if (part.isTextual()) {
+                visible.append(part.asText());
+            } else if (part.isObject()) {
+                // A masked entity must stay masked even when tested through keywords.
+                visible.append("bank_card".equals(part.path("type").asText())
+                        ? "[CARD]" : part.path("text").asText(""));
+            }
+        }
+        return visible.toString();
+    }
+
     public static String parseText(JsonNode node) {
         if (node == null || node.isNull()) {
             return "";

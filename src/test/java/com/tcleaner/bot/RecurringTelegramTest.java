@@ -88,6 +88,29 @@ class RecurringTelegramTest {
                 .filter(button -> button.getText().contains(caption)).findFirst().orElseThrow();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void currentSubscriberStillSeesPurchasedBalanceWhenNoPlansAreForSale(boolean paused) throws Exception {
+        activate();
+        db.update("UPDATE recap_orders SET remaining=37 WHERE charge='initial'");
+        if (paused) db.update("UPDATE recap_sales SET paused=1");
+        else db.update("UPDATE recap_plans SET enabled=0 WHERE price>0");
+        var old = subscriptions.state(42);
+        assertThat(subscriptions.plans(42L)).isEmpty();
+        assertThat(bot.subscription(42, "ai:plans", 99)).isTrue();
+        var heading = ArgumentCaptor.forClass(String.class);
+        var keys = ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
+        verify(messenger).editMessage(eq(42L),eq(99),heading.capture(),keys.capture());
+        assertThat(heading.getValue()).contains("Start", "Действует до", "37 из 100", "покупки")
+                .doesNotContain("скоро появятся");
+        assertThat(keys.getValue().getKeyboard().stream().flatMap(java.util.Collection::stream)
+                .map(InlineKeyboardButton::getCallbackData))
+                .contains(BotStars.renewalAction(old, true), "billing:terms", "billing:support")
+                .noneMatch(action -> action.startsWith("ai:plan:"));
+        assertThat(subscriptions.state(42)).isEqualTo(old);
+        verify(client, never()).execute(any(CreateInvoiceLink.class));
+    }
+
     @Test
     void pausedSalesExplainOldPlanButtonsAndKeepManagementAvailable() throws Exception {
         activate();

@@ -32,9 +32,10 @@ public class BotConfig {
             @Override
             public void afterPropertiesSet() {
                 try {
-                    application.registerBot(bot.getBotToken(),
+                    var session = application.registerBot(bot.getBotToken(),
                             () -> telegramUrl.getIfAvailable(() -> TelegramUrl.DEFAULT_URL),
                             bot::nextUpdatesRequest, bot.getUpdatesConsumer());
+                    bot.bindPollingCursor(session.getLastReceivedUpdate());
                 } catch (TelegramApiException failure) {
                     throw new IllegalStateException("Could not register Telegram long polling", failure);
                 }

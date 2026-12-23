@@ -6,7 +6,7 @@
     <div class="section-header"><h1 th:text="#{users.heading}">Пользователи</h1>
         <span class="count-badge" data-count-target="users"></span></div>
     <div th:replace="~{dashboard/fragments/period-filter :: period-filter}"></div>
-    <p class="tec-caption" id="owner-metric-note" th:attr="data-all=#{stats.delivered},data-period=#{stats.processed}"></p>
+    <p class="tec-caption" id="owner-metric-note" th:attr="data-all=#{stats.delivered},data-period=#{stats.processed},data-error=#{stars.error}"></p>
     <label for="owner-sort">Сортировка</label>
     <select id="owner-sort">
         <option value="status">Статус</option><option value="name">Имя</option><option value="username">@username</option>
@@ -20,7 +20,8 @@
         <th data-owner-sort="exports" th:text="#{users.col.exports}">Экспортов</th><th data-owner-sort="messages" th:text="#{users.col.messages}">Сообщений</th><th data-owner-sort="bytes" th:text="#{users.col.bytes}">Объём</th><th data-owner-sort="lastSeen" th:text="#{users.col.lastSeen}">Последний визит</th>
     </tr></thead><tbody id="owner-users"><tr><td colspan="11">Загрузка…</td></tr></tbody></table></div>
     <nav aria-label="Страницы пользователей"><button type="button" class="btn" id="owner-prev">Назад</button>
-        <span id="owner-page"></span> <button type="button" class="btn" id="owner-next">Далее</button></nav>
+        <span id="owner-page"></span> <button type="button" class="btn" id="owner-next">Далее</button>
+        <button type="button" class="btn" id="owner-retry" hidden th:text="#{stars.refresh}">Обновить</button></nav>
     <script th:src="@{/dashboard/js/pages/users.js}" defer></script>
     <script th:src="@{/dashboard/js/pages/owner-users.js}" defer></script>
   </div>

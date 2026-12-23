@@ -9,8 +9,13 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.StringWriter;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDate;
@@ -31,6 +36,33 @@ class TelegramExporterFilterTest {
         ObjectMapper mapper = new ObjectMapper();
         mapper.registerModule(new JavaTimeModule());
         exporter = new TelegramExporter(mapper, new MessageProcessor());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void streamedRichExportFiltersVisibleWordsNotFormattingOrHiddenDestinations(boolean preserveLinks) throws IOException {
+        String json = """
+                {"messages":[
+                  {"date":"2026-12-22T09:00:00","text":["рас",{"type":"bold","text":"писание"}," ",
+                    {"type":"text_link","text":"встреч","href":"https://example.test/hidden-token"}]},
+                  {"date":"2026-12-22T09:01:00","text":["Адрес: ",{"type":"link","text":"https://example.test/visible-token"}]},
+                  {"date":"2026-12-22T09:02:00","text":[{"type":"bank_card","text":"synthetic-redacted-number"}]}
+                ]}
+                """;
+        // The word crosses a formatting boundary and the displayed link owns no hidden keyword.
+        assertThat(stream(json, preserveLinks, new MessageFilter().withKeyword("РАСПИСАНИЕ ВСТРЕЧ").withExcludeKeyword("hidden-token")))
+                .isEqualTo("20261222 рас**писание** [встреч](https://example.test/hidden-token)\n");
+        assertThat(stream(json, preserveLinks, new MessageFilter().withKeyword("hidden-token"))).isEmpty();
+        assertThat(stream(json, preserveLinks, new MessageFilter().withKeyword("visible-token"))).contains("Адрес: https://example.test/visible-token");
+        assertThat(stream(json, preserveLinks, new MessageFilter().withKeyword("synthetic-redacted-number"))).isEmpty();
+    }
+
+    private String stream(String json, boolean preserveLinks, MessageFilter filter) throws IOException {
+        var out = new StringWriter();
+        try (var source = new ByteArrayInputStream(json.getBytes(StandardCharsets.UTF_8))) {
+            exporter.processStream(source, filter, out, preserveLinks);
+        }
+        return out.toString();
     }
 
     @Test

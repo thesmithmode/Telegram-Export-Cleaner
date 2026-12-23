@@ -433,6 +433,25 @@ class SubscriptionSchedulerTest {
     }
 
     @Test
+    void actualSchedulerAgreesWithDisplayedSubscriptionPollingSlots() throws Exception {
+        var fixture = java.nio.file.Path.of("src/test/resources/dashboard/subscription-next-run.json");
+        var examples = new com.fasterxml.jackson.databind.ObjectMapper().readTree(fixture.toFile());
+        for (var sample : examples) {
+            Instant last = Instant.parse(sample.get(2).asText());
+            Instant now = Instant.parse(sample.get(3).asText());
+            Instant expected = Instant.parse(sample.get(4).asText());
+            var sub = activeSub(1L, 1L, 1L, sample.get(1).asInt(), sample.get(0).asText(), last, last);
+            sub.setLastRunAt(last);
+            Instant tick = Instant.ofEpochSecond(Math.ceilDiv(now.getEpochSecond(), 300) * 300);
+            while (tick.isBefore(expected) && !(scheduler.isInDesiredWindow(sub, tick) && scheduler.isPeriodElapsed(sub, tick))) {
+                tick = tick.plusSeconds(300);
+            }
+            assertThat(tick).as("first eligible poll %s", sample).isEqualTo(expected);
+            assertThat(scheduler.isInDesiredWindow(sub, tick) && scheduler.isPeriodElapsed(sub, tick)).isTrue();
+        }
+    }
+
+    @Test
     void earlyMidnightDispatchCannotDriftEarlierEachDay() {
         Instant first = ZonedDateTime.of(2026, 1, 15, 23, 58, 0, 0, MSK).toInstant();
         ChatSubscription sub = activeSub(204L, 1L, 1L, 24, "00:03", first.minusSeconds(86400), first);

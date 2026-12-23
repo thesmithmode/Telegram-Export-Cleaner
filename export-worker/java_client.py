@@ -1,4 +1,5 @@
 
+from inspect import isawaitable
 import json
 import logging
 import asyncio
@@ -23,10 +24,11 @@ from worker_i18n import msg
 from config import settings
 from export_timing import measure, record_upload
 from models import ExportedMessage, SendResponsePayload
-from linked_workspace import current_linked_workspace
-from scheduled_delivery import DeliveryCheckUnavailable, ScheduleCancelled, check_current_run, confirmed_ids
-from delivery_journal import DeliveryJournal
+from linked_workspace import current_export_workspace
+from scheduled_delivery import DeliveryCheckUnavailable, ScheduleCancelled, check_current_run, confirmed_ids, short_retry_after as _short_retry_after
+from delivery_journal import DeliveryJournal, complete_checkpoint
 from text_format import (
+    for_export,
     format_cached_message_line,
     format_linked_message_line,
     format_java_export_date,
@@ -39,6 +41,8 @@ logger = logging.getLogger(__name__)
 TELEGRAM_MAX_FILE_SIZE_BYTES = 45 * 1024 * 1024
 _MAX_EXPORT_PARTS = 20
 _DISK_FREE_CHECK_INTERVAL_BYTES = 16 * 1024 * 1024
+# A local spool/list can satisfy every __anext__ without yielding to the event loop.
+_YIELD_EVERY_ROWS = 128
 _CONVERT_SENTINEL = b"\n##OK##"
 _NEWLINE_RE = re.compile(r"\r\n|\r|\n")
 
@@ -103,18 +107,26 @@ _BOT_API_SLOT = _script_path.read_text(encoding="utf-8")
 
 # The callback belongs to one export, never a shared HTTP client. Record the
 # final acknowledgement before any cancellable post-delivery work.
-_document_confirmation: ContextVar[Optional[Callable[[int], None]]] = ContextVar(
+DocumentConfirmation = Callable[[int], Awaitable[None] | None]
+_document_confirmation: ContextVar[Optional[DocumentConfirmation]] = ContextVar(
     "document_confirmation", default=None,
 )
 
 
 @contextmanager
-def on_document_confirmed(callback: Callable[[int], None]):
+def on_document_confirmed(callback: DocumentConfirmation):
     token = _document_confirmation.set(callback)
     try:
         yield
     finally:
         _document_confirmation.reset(token)
+
+
+async def _confirm_document(confirm: Optional[DocumentConfirmation], size: int) -> None:
+    if confirm is not None:
+        result = confirm(size)
+        if isawaitable(result):
+            await result
 
 
 def _remove_temporary_file(path: str) -> None:
@@ -124,16 +136,6 @@ def _remove_temporary_file(path: str) -> None:
         pass
     except OSError as exc:
         logger.warning("Temporary export cleanup failed: %s", _safe_err(exc))
-
-
-def _short_retry_after(response) -> Optional[int]:
-    if response.status_code != 429:
-        return None
-    try:
-        seconds = response.json()["parameters"]["retry_after"]
-    except (ValueError, KeyError, TypeError):
-        return None
-    return seconds if type(seconds) is int and 1 <= seconds <= 60 else None
 
 
 class JavaBotClient:
@@ -176,10 +178,12 @@ class JavaBotClient:
 
     async def _post(self, url: str, **kwargs):
         terminal_message = kwargs.pop("_terminal_message", False)
+        before_terminal = kwargs.pop("_before_terminal", None)
         background = kwargs.pop("_background", False)
         wait_for_progress_slot = kwargs.pop("_wait_for_progress_slot", False)
         abort_if = kwargs.pop("_abort_if", None)
         before_upload = kwargs.pop("_before_upload", None)
+        abort_upload = kwargs.pop("_abort_upload", None)
 
         async def admit_bot_api_call() -> None:
             if self.bot_rate_redis is None or not url.startswith("https://api.telegram.org/"):
@@ -217,24 +221,33 @@ class JavaBotClient:
 
         is_upload = url.startswith("https://api.telegram.org/") and url.endswith(("/sendDocument", "/sendMediaGroup"))
         if is_upload:
-            while True:
-                with measure("upload_wait"):
-                    await self._wait_upload_pause()
-                    deadline = self._uploads_after
-                    await admit_bot_api_call()
-                if deadline != self._uploads_after:
-                    continue
-                # Check the schedule and claim the journal after admission.
-                # A concurrent rejection during that check requires a fresh
-                # slot and a fresh check, but never a second journal claim.
-                if before_upload is not None and not await before_upload():
-                    return None
-                if deadline == self._uploads_after:
-                    break
+            try:
+                while True:
+                    with measure("upload_wait"):
+                        await self._wait_upload_pause()
+                        deadline = self._uploads_after
+                        await admit_bot_api_call()
+                    if deadline != self._uploads_after:
+                        continue
+                    # Check the schedule and claim the journal after admission.
+                    # A concurrent rejection during that check requires a fresh
+                    # slot and a fresh check, but never a second journal claim.
+                    if before_upload is not None and not await before_upload():
+                        return None
+                    if deadline == self._uploads_after:
+                        break
+            except (Exception, asyncio.CancelledError):
+                # Admission can repeat after the journal claim. Only here is it
+                # certain that no upload request has reached the transport.
+                if abort_upload is not None:
+                    await abort_upload()
+                raise
         else:
             await admit_bot_api_call()
         if abort_if and await abort_if():
             return None
+        if before_terminal is not None:
+            await before_terminal()
         if wait_for_progress_slot:
             async with asyncio.timeout(_PROGRESS_REQUEST_TIMEOUT):
                 return await self._http_client.post(url, **kwargs)
@@ -244,7 +257,8 @@ class JavaBotClient:
             count = len(kwargs.get("files", {}))
             if response.status_code == 429:
                 record_upload(0, throttled=True)
-                if delay := _short_retry_after(response):
+                # A delay hint can pace other uploads, never authorize replay.
+                if delay := _short_retry_after(response, require_rejection=False):
                     self._uploads_after = max(self._uploads_after, time.monotonic() + delay)
             elif count and confirmed_ids(response, count):
                 record_upload(count)
@@ -256,6 +270,8 @@ class JavaBotClient:
                 return response
             await asyncio.sleep(retry_after)
             await admit_bot_api_call()
+            if before_terminal is not None:
+                await before_terminal()
             # Only Telegram's explicit rejection is safe to replay. Transport
             # failures from either request propagate without another attempt.
             return await self._http_client.post(url, **kwargs)
@@ -264,6 +280,12 @@ class JavaBotClient:
     async def send_response(self, payload: SendResponsePayload) -> bool:
         if payload.status == "failed":
             if payload.error and payload.user_chat_id and self.bot_token:
+                if payload.source == "subscription":
+                    try:
+                        return await self.notify_scheduled_failure(payload, payload.error, payload.error_code)
+                    except (ScheduleCancelled, DeliveryCheckUnavailable):
+                        # The failed outcome was recorded. Never send without a current schedule.
+                        return False
                 return await self.notify_user_failure(
                     payload.user_chat_id, payload.task_id, payload.error, payload.error_code,
                     **({"language": payload.language} if payload.language else {}),
@@ -329,9 +351,9 @@ class JavaBotClient:
             logger.error(f"❌ Java API processing failed for task {payload.task_id}")
             if payload.user_chat_id and self.bot_token:
                 # Cancellation may have been accepted while Java was converting.
-                async with self._notification(payload):
+                async with self._notification(payload) as guard:
                     await self.notify_user_failure(
-                        payload.user_chat_id, payload.task_id, "Processing service unavailable", "UNAVAILABLE",
+                        payload.user_chat_id, payload.task_id, "Processing service unavailable", "UNAVAILABLE", **guard,
                         **({"language": payload.language} if payload.language else {}),
                     )
             return False
@@ -588,7 +610,13 @@ class JavaBotClient:
                 # Reserve the entire known copy plus one unchecked write window.
                 if not self._has_free_disk_for_write(output_path, artifact_size + _DISK_FREE_CHECK_INTERVAL_BYTES):
                     raise OSError("Not enough free disk space to extend export")
-                shutil.copyfileobj(src, out, length=1024 * 1024)
+                # Both files are owned by this task: stop between blocks, not
+                # in a background writer that might outlive their cleanup.
+                copy_block = 1024 * 1024
+                while block := src.read(copy_block):
+                    out.write(block)
+                    if len(block) == copy_block:
+                        await asyncio.sleep(0)
                 bytes_since_disk_check = 0
                 if artifact_size > 0:
                     src.seek(-1, os.SEEK_END)
@@ -601,7 +629,11 @@ class JavaBotClient:
                     current_max_id,
                     topic_id=cache_context.get("topic_id", 0),
                 )
+                scanned = 0
                 async for line in lines_iter:
+                    scanned += 1
+                    if scanned % _YIELD_EVERY_ROWS == 0:
+                        await asyncio.sleep(0)
                     if line is None:
                         continue
                     encoded = line.encode("utf-8") + b"\n"
@@ -652,7 +684,12 @@ class JavaBotClient:
                 first = True
                 msgs_iter = messages if not isinstance(messages, list) else self._iter_list(messages)
 
+                scanned = 0
                 async for message in msgs_iter:
+                    scanned += 1
+                    if scanned % _YIELD_EVERY_ROWS == 0:
+                        await asyncio.sleep(0)
+                    message = for_export(message)
                     m_dict = message.model_dump(exclude_none=True)
                     if preserve_links:
                         rendered = render_message_links(message.text, message.text_entities)
@@ -747,7 +784,12 @@ class JavaBotClient:
                 )
             with os.fdopen(fd, "w", encoding="utf-8", newline="") as out:
                 source_iter = lines_iter if lines_iter is not None else (linked_messages_iter or msgs_iter)
+                scanned = 0
                 async for item in source_iter:
+                    # Count input (not written lines) so an all-filtered export stays cancellable.
+                    scanned += 1
+                    if scanned % _YIELD_EVERY_ROWS == 0:
+                        await asyncio.sleep(0)
                     if lines_iter is not None:
                         line = item
                     elif payload.preserve_links:
@@ -822,7 +864,7 @@ class JavaBotClient:
         return parse_keywords(raw)
 
     def _mkstemp(self, suffix: str, prefix: str) -> tuple[int, str]:
-        temp_dir = current_linked_workspace() or settings.EXPORT_TEMP_DIR
+        temp_dir = current_export_workspace() or settings.EXPORT_TEMP_DIR
         if temp_dir:
             os.makedirs(temp_dir, exist_ok=True)
         return tempfile.mkstemp(suffix=suffix, prefix=prefix, dir=temp_dir or None)
@@ -1052,6 +1094,30 @@ class JavaBotClient:
         from delivery_journal import ScheduledDeliveryJournal
         return ScheduledDeliveryJournal(Path(settings.CACHE_DB_PATH).with_name("scheduled-delivery.db"))
 
+    async def _checkpoint_scheduled_delivery(self, payload, delivery_id, size, confirm):
+        # Telegram has accepted every part. A shutdown may wait for this one
+        # bounded SQLite write, but unrelated exports and their leases must not.
+        journal = self.scheduled_ack_journal
+        if journal is None:
+            raise DeliveryCheckUnavailable("Scheduled acknowledgement journal is unavailable")
+
+        async def checkpoint():
+            try:
+                await asyncio.to_thread(journal.store_scheduled_ack, payload.task_id, payload.user_id, delivery_id)
+            except Exception as exc:
+                # The worker can persist the missing ACK with the success receipt.
+                # Never turn an accepted document into a delivery failure.
+                if confirm is None:
+                    raise DeliveryCheckUnavailable("Scheduled acknowledgement not saved") from exc
+                logger.exception("Deferring scheduled acknowledgement for %s", payload.task_id)
+                payload._pending_ack_id = delivery_id
+                await _confirm_document(confirm, size)
+                return False
+            await _confirm_document(confirm, size)
+            return True
+
+        return await complete_checkpoint(checkpoint())
+
     async def _record_completion(self, payload, journal=None, *, cancelled=False):
         def record():
             (journal or self._scheduled_journal()).completed(
@@ -1082,15 +1148,19 @@ class JavaBotClient:
         """Retry durable acknowledgements independently of Telegram delivery."""
         if self.scheduled_ack_journal is None:
             return
-        for task_id, owner, delivery_id in self.scheduled_ack_journal.pending_scheduled_acks(due_only=True):
+        # SQLite may wait for the retirement writer (or another connection).
+        # Waiting on the event loop would stall every export and heartbeat.
+        pending = await asyncio.to_thread(self.scheduled_ack_journal.pending_scheduled_acks, due_only=True)
+        for task_id, owner, delivery_id in pending:
             await self._ack_scheduled_delivery(task_id, owner, delivery_id)
 
     async def _ack_scheduled_delivery(self, task_id, owner, delivery_id):
         from urllib.parse import quote
+        journal = self.scheduled_ack_journal
         try:
             url = f"{self.base_url}/api/internal/scheduled-recaps/{quote(task_id, safe='')}/ack"
             body = {"owner": owner, "deliveryId": delivery_id}
-            stage = self.scheduled_ack_journal.claim_scheduled_ack(task_id, owner, delivery_id)
+            stage = await asyncio.to_thread(journal.claim_scheduled_ack, task_id, owner, delivery_id)
             if stage is None:
                 return
             if stage == 2:
@@ -1104,20 +1174,20 @@ class JavaBotClient:
                     response.raise_for_status()
             except Exception:
                 if stage == 0:
-                    self.scheduled_ack_journal.release_first_ack(task_id)
+                    await asyncio.to_thread(journal.release_first_ack, task_id)
                 raise
             # Java returns 404 for an absent/mismatched delivery and 409 for
             # an invalid state. A proxy or a transient state can also cause
             # these responses. Keep the durable receipt and retry slowly.
             if response.status_code in (404, 409):
-                self.scheduled_ack_journal.defer_scheduled_ack(task_id, owner, delivery_id)
+                await asyncio.to_thread(journal.defer_scheduled_ack, task_id, owner, delivery_id)
                 logger.warning("Scheduled acknowledgement deferred for %s (HTTP %s)", task_id, response.status_code)
                 return
             if response.status_code != 200:
-                self.scheduled_ack_journal.delay_uncommitted_ack(task_id)
+                await asyncio.to_thread(journal.delay_uncommitted_ack, task_id)
                 logger.warning("Scheduled acknowledgement uncommitted for %s (HTTP %s)", task_id, response.status_code)
                 return
-            self.scheduled_ack_journal.remove_scheduled_ack(task_id, owner, delivery_id)
+            await asyncio.to_thread(journal.remove_scheduled_ack, task_id, owner, delivery_id)
         except Exception as exc:
             logger.warning("Scheduled acknowledgement pending for %s: %s", task_id, _safe_err(exc))
 
@@ -1136,21 +1206,33 @@ class JavaBotClient:
             return await self._deliver_export(payload, path, filename)
 
     @asynccontextmanager
-    async def _notification(self, payload):
-        async with self._recipient_lock(payload.user_chat_id):
+    async def _notification(self, payload, *, begin_delivery=True):
+        async def current():
             await check_current_run(lambda: self.check_schedule(payload))
-            await payload.begin_delivery()
-            yield
+
+        async with self._recipient_lock(payload.user_chat_id):
+            await current()
+            if begin_delivery:
+                await payload.begin_delivery()
+            yield {"check_schedule": current} if payload.source == "subscription" else {}
+
+    async def notify_scheduled_failure(self, job, error, code):
+        # Failure was already finalized; check both sides of rate admission, without claiming file delivery.
+        async with self._notification(job, begin_delivery=False) as guard:
+            return await self.notify_user_failure(
+                job.user_chat_id, job.task_id, error, code,
+                **({"language": job.language} if job.language else {}), **guard,
+            )
 
     async def send_empty_export(self, payload, *, subscription_title=None):
-        async with self._notification(payload):
+        async with self._notification(payload) as guard:
             language = {"language": payload.language} if payload.language else {}
             if subscription_title is not None:
                 return await self.notify_subscription_empty(
-                    payload.user_chat_id, subscription_title, payload.from_date, payload.to_date, **language
+                    payload.user_chat_id, subscription_title, payload.from_date, payload.to_date, **guard, **language
                 )
             return await self.notify_empty_export(
-                payload.user_chat_id, payload.task_id, payload.from_date, payload.to_date, **language
+                payload.user_chat_id, payload.task_id, payload.from_date, payload.to_date, **guard, **language
             )
 
     async def check_schedule(self, payload):
@@ -1278,22 +1360,19 @@ class JavaBotClient:
                 raise ScheduleCancelled()
             if outcome != "confirmed":
                 return False
-            if state == "ready":
-                if self.scheduled_ack_journal is None:
-                    raise RuntimeError("Scheduled acknowledgement journal is unavailable")
-                self.scheduled_ack_journal.store_scheduled_ack(payload.task_id, owner, result["deliveryId"])
             confirm = _document_confirmation.get()
-            if confirm is not None:
-                confirm(size)
             if state == "ready":
-                await self._ack_scheduled_delivery(payload.task_id, owner, result["deliveryId"])
+                if await self._checkpoint_scheduled_delivery(payload, result["deliveryId"], size, confirm):
+                    await self._ack_scheduled_delivery(payload.task_id, owner, result["deliveryId"])
+            else:
+                await _confirm_document(confirm, size)
             # Persist the final outcome before any cancellable receipt writes.
             if self.delivery_receipt:
                 offset = 0
                 batches = [1] if len(files) == 1 else groups(len(files))
                 for index, count in enumerate(batches):
                     try:
-                        ids = journal.message_ids(f"{payload.task_id}:files:{index}")
+                        ids = await asyncio.to_thread(journal.message_ids, f"{payload.task_id}:files:{index}")
                         for (_, name), message_id in zip(files[offset:offset + count], ids, strict=True):
                             await self.delivery_receipt(payload.task_id, name, message_id)
                     except Exception:
@@ -1491,7 +1570,9 @@ class JavaBotClient:
                 # A UTF-8 cut can leave up to three bytes unused per boundary.
                 # Only spend spare capacity on keeping links in a single part.
                 spare = _MAX_EXPORT_PARTS * (max_bytes - 3) - os.fstat(src.fileno()).st_size if preserve_links else 0
-                for line in src:
+                for row, line in enumerate(src, 1):
+                    if row % _YIELD_EVERY_ROWS == 0:
+                        await asyncio.sleep(0)
                     start = 0
                     while start < len(line):
                         remaining = max_bytes - current_size
@@ -1585,7 +1666,7 @@ class JavaBotClient:
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         with open(file_path, "rb") as f:
             while True:
-                chunk = f.read(1024 * 1024)
+                chunk = f.read(64 * 1024)
                 if not chunk:
                     break
                 text = decoder.decode(chunk)
@@ -1594,6 +1675,7 @@ class JavaBotClient:
                     for c in text
                 ):
                     return False
+                await asyncio.sleep(0)
 
         tail = decoder.decode(b"", final=True)
         return not any(
@@ -1605,17 +1687,8 @@ class JavaBotClient:
     @staticmethod
     def _confirmed_message_id(response: httpx.Response) -> Optional[int]:
         """Only an accepted Telegram Message confirms a terminal delivery."""
-        if response.status_code != 200:
-            return None
-        try:
-            body = response.json()
-        except ValueError:
-            return None
-        if not isinstance(body, dict) or body.get("ok") is not True:
-            return None
-        result = body.get("result")
-        message_id = result.get("message_id") if isinstance(result, dict) else None
-        return message_id if type(message_id) is int and message_id > 0 else None
+        ids = confirmed_ids(response, 1)
+        return ids[0] if ids else None
 
     async def _send_single_file(
         self, chat_id, task_id, document, filename, caption, sent_messages=None, *, complete_bytes=None, reply_markup=None,
@@ -1627,7 +1700,7 @@ class JavaBotClient:
                 confirmed_id = await self.delivery_receipt_lookup(task_id, filename)
                 if confirmed_id is not None:
                     if confirm:
-                        confirm(complete_bytes)
+                        await _confirm_document(confirm, complete_bytes)
                     if sent_messages is not None:
                         sent_messages[:] = [confirmed_id]
                     return True
@@ -1649,7 +1722,7 @@ class JavaBotClient:
                     sent_messages.clear()
                 return False
             if confirm:
-                confirm(complete_bytes)
+                await _confirm_document(confirm, complete_bytes)
             if sent_messages is not None:
                 sent_messages[:] = [message_id]
             if self.delivery_receipt:
@@ -1670,7 +1743,22 @@ class JavaBotClient:
             logger.debug("Java API connectivity check failed: %s", e)
             return False
 
-    async def notify_user_failure(self, chat_id, task_id, error, error_code=None, language=None) -> bool:
+    @staticmethod
+    def _notice_data(chat_id, task_id, text, language):
+        data = {"chat_id": chat_id, "text": text}
+        if is_interactive_export_task(task_id):
+            data["reply_markup"] = json.dumps({"inline_keyboard": [[{
+                "text": msg(language, "choose_period"), "callback_data": f"range_again:{task_id}",
+            }]]})
+        return data
+
+    async def _post_notice(self, url, data, check_schedule):
+        # Recheck after admission, and again if Telegram explicitly asks for a delayed retry.
+        guard = {"_before_terminal": check_schedule} if check_schedule is not None else {}
+        return await self._post(url, data=data, timeout=self._tg_timeout, _terminal_message=True, **guard)
+
+    async def notify_user_failure(self, chat_id, task_id, error, error_code=None, language=None,
+                                  *, check_schedule=None) -> bool:
         url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
         # Provider details are diagnostic data, often untranslated or sensitive.
         # Map the known codes to localized public explanations instead of echoing the failure.
@@ -1686,15 +1774,9 @@ class JavaBotClient:
         }.get(error_code, "failure")
         text = msg(language, key, task_id)
         manual = is_interactive_export_task(task_id)
-        data = {"chat_id": chat_id, "text": text}
-        if manual:
-            data["reply_markup"] = json.dumps({"inline_keyboard": [[{
-                "text": msg(language, "choose_period"), "callback_data": f"range_again:{task_id}",
-            }]]})
+        data = self._notice_data(chat_id, task_id, text, language)
         try:
-            response = await self._post(
-                url, data=data, timeout=self._tg_timeout, _terminal_message=True,
-            )
+            response = await self._post_notice(url, data, check_schedule)
             if self._confirmed_message_id(response) is not None:
                 if manual and self.bot_rate_redis is not None:
                     try:
@@ -1703,12 +1785,15 @@ class JavaBotClient:
                         logger.debug("Could not reconcile export failure notice")
                 return True
             logger.warning("Failure notice not delivered (Bot API status %s)", response.status_code)
+        except (DeliveryCheckUnavailable, ScheduleCancelled):
+            raise
         except Exception as e:
             logger.warning(f"Failed to notify user {chat_id} about failure: {_safe_err(e)}")
         return False
 
     async def notify_subscription_empty(
         self, chat_id: int, chat_label: str, from_date: Optional[str], to_date: Optional[str], language=None,
+        *, check_schedule=None,
     ) -> bool:
         """Return whether Telegram accepted the empty-subscription notification."""
         url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
@@ -1716,10 +1801,7 @@ class JavaBotClient:
         to_str = self._format_date_human(to_date)
         text = msg(language, "subscription_empty", chat_label, from_str, to_str)
         try:
-            response = await self._post(
-                url, data={"chat_id": chat_id, "text": text}, timeout=self._tg_timeout,
-                _terminal_message=True,
-            )
+            response = await self._post_notice(url, {"chat_id": chat_id, "text": text}, check_schedule)
             if self._confirmed_message_id(response) is not None:
                 return True
             logger.warning(
@@ -1743,21 +1825,22 @@ class JavaBotClient:
                 continue
         return date_str
 
-    async def notify_empty_export(self, chat_id, task_id, from_date, to_date, language=None) -> bool:
+    async def notify_empty_export(self, chat_id, task_id, from_date, to_date, language=None,
+                                  *, check_schedule=None) -> bool:
         url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
         period = self._format_period(from_date, to_date, language)
         text = msg(language, "empty_with_dates", period) if period else msg(language, "empty")
         try:
-            response = await self._post(
-                url, data={"chat_id": chat_id, "text": text}, timeout=self._tg_timeout,
-                _terminal_message=True,
-            )
+            response = await self._post_notice(url, self._notice_data(chat_id, task_id, text, language),
+                                               check_schedule)
             if self._confirmed_message_id(response) is not None:
                 return True
             logger.warning(
                 "Bot API rejected empty-export notification for %s: HTTP %s",
                 chat_id, response.status_code,
             )
+        except (DeliveryCheckUnavailable, ScheduleCancelled):
+            raise
         except Exception as e:
             logger.warning(f"Failed to notify user {chat_id} about empty export: {_safe_err(e)}")
         return False

@@ -170,6 +170,23 @@ class StarsAdminControllerTest {
     }
 
     @Test
+    void retryAfterAnUnknownGiftResponseCannotGrantTheSameIntentTwice() throws Exception {
+        var request = new StarsAdminController.Gift(88, "plus", 5, 7, "gift", false);
+        String key = "sample-gift-intent";
+        // The durable guarantee cannot depend on the filter's 24h Redis reservation.
+        assertThat(controller.gift(DashboardTestUsers.admin(), request, key).getStatusCode().value()).isEqualTo(204);
+        String payload = "{\"owner\":88,\"planId\":\"plus\",\"quota\":5,\"days\":7,\"reason\":\"gift\"}";
+        mvc.perform(post(API + "/gift").with(csrf()).with(user(DashboardTestUsers.admin()))
+                        .header("Idempotency-Key", key).contentType(MediaType.APPLICATION_JSON).content(payload))
+                .andExpect(status().isConflict());
+        assertThat(controller.gift(DashboardTestUsers.admin(), request, key + "-new").getStatusCode().value()).isEqualTo(204);
+        assertThat(db.queryForObject("SELECT SUM(remaining) FROM recap_grants WHERE owner=88", Integer.class))
+                .isEqualTo(10);
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM recap_usage WHERE owner=88 AND kind='gift'", Integer.class))
+                .isEqualTo(2);
+    }
+
+    @Test
     void godModeIsOwnerControlledAndIndependentOfHistoryGrant() throws Exception {
         String grant = "{\"owner\":88,\"enabled\":true}";
         String revoke = "{\"owner\":88,\"enabled\":false}";
@@ -469,6 +486,30 @@ class StarsAdminControllerTest {
     }
 
     @Test
+    void paidBalanceTargetsOneOrderEvenWhenPeriodsCoincide() throws Exception {
+        long expiry = db.queryForObject("SELECT expires FROM recap_orders WHERE admin_ref=?", Long.class, ACTIVE);
+        db.update("UPDATE recap_orders SET owner=42,expires=?,remaining=1 WHERE admin_ref=?", expiry, EXPIRED);
+        String change = """
+                {"owner":42,"source":"paid","planId":"legacy","expires":%d,"operation":"add",
+                 "amount":3,"expectedRemaining":1,"reason":"correction","orderRef":%s}
+                """;
+        postJson(API + "/balance", change.formatted(expiry, "null")).andExpect(status().isConflict());
+        assertThat(db.queryForList("SELECT remaining FROM recap_orders WHERE owner=42", Integer.class))
+                .containsExactly(1, 1);
+        for (int page = 0; page < 2; page++) {
+            mvc.perform(get(API + "/rights").param("owner", "42").param("size", "1")
+                            .param("page", Integer.toString(page)).with(user(DashboardTestUsers.admin())))
+                    .andExpect(jsonPath("$.content[0].orderRef").value(page == 0 ? ACTIVE : EXPIRED));
+        }
+        String targeted = change.formatted(expiry, "\"" + EXPIRED + "\"");
+        postJson(API + "/balance", targeted).andExpect(status().isNoContent());
+        postJson(API + "/balance", targeted).andExpect(status().isConflict());
+        assertThat(db.queryForList("SELECT remaining FROM recap_orders WHERE owner=42 ORDER BY admin_ref", Integer.class))
+                .containsExactly(1, 4);
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM recap_usage WHERE reason='correction'", Integer.class)).isOne();
+    }
+
+    @Test
     void freePaidAndGiftBalancesAreVersionedAndAudited() throws Exception {
         postJson(API + "/balance", "{\"owner\":42,\"source\":\"free\",\"planId\":\"free\",\"expires\":0,\"operation\":\"add\",\"amount\":4,\"expectedRemaining\":0,\"reason\":\"initial grant\"}")
                 .andExpect(status().isNoContent());
@@ -722,7 +763,7 @@ class StarsAdminControllerTest {
     @Test
     void addingBalanceDoesNotRepricePaidPeriod() {
         long expires = db.queryForObject("SELECT expires FROM recap_orders WHERE admin_ref=?", Long.class, ACTIVE);
-        var change = new StarsAdminController.BalanceChange(42, "paid", "legacy", expires, null, "add", 100, 1, "extra");
+        var change = new StarsAdminController.BalanceChange(42, "paid", "legacy", expires, null, ACTIVE, "add", 100, 1, "extra");
         assertThat(controller.balance(DashboardTestUsers.admin(), change).getStatusCode().value()).isEqualTo(204);
         assertThat(db.queryForObject("SELECT quota FROM recap_orders WHERE admin_ref=?", Integer.class, ACTIVE)).isEqualTo(6);
     }
@@ -732,6 +773,36 @@ class StarsAdminControllerTest {
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("{\"remaining\":" + remaining + ",\"version\":" + version + "}"))
                 .andExpect(status().is(expected));
+    }
+
+    @Test
+    void overrideReservesWriterBeforeReadingPlan(@TempDir Path temp) {
+        String url = "jdbc:sqlite:" + temp.resolve("override.db") + "?busy_timeout=0";
+        var source = new DriverManagerDataSource(url);
+        var other = new JdbcTemplate(new DriverManagerDataSource(url));
+        other.execute("PRAGMA journal_mode=WAL");
+        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/recap-quota.sql")).execute(source);
+        var local = new JdbcTemplate(source) {
+            @Override
+            public <T> T queryForObject(String sql, Class<T> type, Object... args) {
+                T value = super.queryForObject(sql, type, args);
+                try {
+                    other.update("UPDATE recap_plans SET quota=42 WHERE id='free'");
+                } catch (org.springframework.dao.DataAccessException busy) {
+                    assertThat(busy.getMostSpecificCause()).hasMessageContaining("SQLITE_BUSY");
+                }
+                return value;
+            }
+        };
+        var vault = new AiVault(local, Base64.getEncoder().encodeToString(new byte[32]), "");
+        var admin = new StarsAdminController(local, vault, "configured", 999L);
+        var tx = new org.springframework.transaction.support.TransactionTemplate(
+                new org.springframework.jdbc.datasource.DataSourceTransactionManager(source));
+        var request = new StarsAdminController.OverrideChange(42, "free", 20, false, "test");
+        tx.executeWithoutResult(status -> assertThat(admin.override(DashboardTestUsers.admin(), request)
+                .getStatusCode().value()).isEqualTo(204));
+        assertThat(other.queryForObject("SELECT quota FROM recap_plans WHERE id='free'", Integer.class)).isEqualTo(10);
+        assertThat(other.queryForObject("SELECT quota FROM recap_overrides WHERE owner=42", Integer.class)).isEqualTo(20);
     }
 
     @Test

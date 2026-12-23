@@ -1627,6 +1627,61 @@ class BotAiFlowTest {
     }
 
     @Test
+    void terminalRefreshesCoalesceWhileWaitingForEachRetry() throws Exception {
+        vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
+        var started = new CountDownLatch(1);
+        var finish = new CountDownLatch(1);
+        when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT))).thenAnswer(call -> {
+            started.countDown();
+            assertThat(finish.await(5, TimeUnit.SECONDS)).isTrue();
+            throw new AiProviders.Failure(AiProviders.Error.CONTEXT);
+        });
+        var old = (java.util.concurrent.ScheduledThreadPoolExecutor)
+                org.springframework.test.util.ReflectionTestUtils.getField(flow, "deadlines");
+        var timer = mock(java.util.concurrent.ScheduledThreadPoolExecutor.class);
+        var retries = new java.util.concurrent.LinkedBlockingQueue<Runnable>();
+        org.mockito.Mockito.doAnswer(call -> {
+            retries.add(call.getArgument(0, Runnable.class));
+            return mock(java.util.concurrent.ScheduledFuture.class);
+        }).when(timer).schedule(any(Runnable.class), org.mockito.ArgumentMatchers.anyLong(), eq(TimeUnit.SECONDS));
+        org.springframework.test.util.ReflectionTestUtils.setField(flow, "deadlines", timer);
+        var edits = (java.util.concurrent.ExecutorService)
+                org.springframework.test.util.ReflectionTestUtils.getField(flow, "recapNotices");
+        try {
+            callback(OWNER, "ai:export:" + register(EXPORT));
+            callback(OWNER, lastButton("ai:summary:"), 731);
+            assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+            var jobs = (java.util.Map<?, ?>) org.springframework.test.util.ReflectionTestUtils.getField(flow, "jobs");
+            Object job = jobs.get(OWNER);
+            assertThat(job).isNotNull();
+            finish.countDown();
+            awaitAnalysisWorkers();
+            var retry = retries.poll(5, TimeUnit.SECONDS);
+            assertThat(retry).isNotNull();
+            for (int i = 0; i < 3; i++) {
+                // Stage completion and status refresh may target the same already-visible card.
+                org.springframework.test.util.ReflectionTestUtils.invokeMethod(flow, "requestRecapStatus", OWNER, job);
+                edits.submit(() -> {}).get(5, TimeUnit.SECONDS);
+                assertThat(retries).isEmpty();
+                retry.run();
+                edits.submit(() -> {}).get(5, TimeUnit.SECONDS);
+                if (i < 2) {
+                    retry = retries.poll(5, TimeUnit.SECONDS);
+                    assertThat(retry).isNotNull();
+                }
+            }
+            verify(messenger, timeout(2000)).sendSensitive(eq(OWNER),
+                    org.mockito.ArgumentMatchers.startsWith("This export does not fit"), any(InlineKeyboardMarkup.class));
+            verify(messenger, org.mockito.Mockito.times(4)).tryEditMessage(eq(OWNER), eq(731),
+                    org.mockito.ArgumentMatchers.startsWith("This export does not fit"), any());
+            verify(adapter).generateRecap(any(), any(), anyString(), eq(EXPORT));
+        } finally {
+            finish.countDown();
+            org.springframework.test.util.ReflectionTestUtils.setField(flow, "deadlines", old);
+        }
+    }
+
+    @Test
     void briefRecapRequestsNaturalLanguageAndPreservesFactsAndLinksWithoutMarkdownNoise() throws Exception {
         vault.saveProfile(OWNER, "openai", bytes(FAKE), MODEL);
         when(adapter.generateRecap(any(), any(), anyString(), eq(EXPORT)))
@@ -4446,6 +4501,11 @@ class BotAiFlowTest {
         } finally {
             release.countDown();
         }
+        // Releasing the barriers does not make the executors idle synchronously.
+        // The next pump uses the pool's actual capacity to decide admission.
+        org.awaitility.Awaitility.await().pollDelay(java.time.Duration.ZERO)
+                .pollInterval(java.time.Duration.ofMillis(2)).atMost(5, TimeUnit.SECONDS)
+                .until(() -> requests.getActiveCount() == 0 && requests.getQueue().isEmpty());
     }
 
     private static boolean cancelFlow(BotAiFlow flow, long owner) {
@@ -6112,10 +6172,10 @@ class BotAiFlowTest {
     @org.junit.jupiter.params.provider.ValueSource(strings = {"active", "disabled", "changed", "paused", "newer", "counting"})
     void automaticRecapBindsOnceAndDoesNotWaitForPersonalRequests(String state) throws Exception {
         var quota = serviceAccess();
-        jdbc.execute("CREATE TABLE chat_subscriptions(id INTEGER PRIMARY KEY,bot_user_id INTEGER,status TEXT,last_run_at TEXT)");
+        jdbc.execute("CREATE TABLE chat_subscriptions(id INTEGER PRIMARY KEY,bot_user_id INTEGER,status TEXT,last_run_at TEXT,dispatch_revoked BOOLEAN NOT NULL DEFAULT FALSE)");
         var service = mock(com.tcleaner.dashboard.service.subscription.SubscriptionService.class);
         var run = java.time.Instant.parse("2026-03-01T04:30:00Z");
-        jdbc.update("INSERT INTO chat_subscriptions VALUES (7,42,'ACTIVE',datetime(?,'unixepoch'))", run.getEpochSecond());
+        jdbc.update("INSERT INTO chat_subscriptions(id,bot_user_id,status,last_run_at) VALUES (7,42,'ACTIVE',datetime(?,'unixepoch'))", run.getEpochSecond());
         var row = com.tcleaner.dashboard.domain.ChatSubscription.builder().id(7L).botUserId(OWNER)
                 .status(com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE).lastRunAt(run).build();
         when(service.findOwned(OWNER, 7L)).thenReturn(Optional.of(row));

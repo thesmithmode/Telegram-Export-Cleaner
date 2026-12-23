@@ -50,10 +50,10 @@ from java_client import (
     is_interactive_export_task, on_document_confirmed,
 )
 from message_cache import MessageCache
-from delivery_journal import DeliveryJournal
+from delivery_journal import DeliveryJournal, complete_checkpoint
 from scheduled_delivery import DeliveryCheckUnavailable
 from models import ExportRequest, ExportedMessage, SendResponsePayload
-from linked_workspace import linked_export_workspace
+from linked_workspace import current_export_workspace, export_workspace_scope
 from cache_stats import build_snapshot, publish_snapshot
 
 logging.basicConfig(
@@ -142,6 +142,7 @@ class ExportWorker:
         self.control_redis: Optional[aioredis.Redis] = None
         self._redis_pool: Optional[aioredis.ConnectionPool] = None
         self.running = False
+        self._shutdown_requested = False
         self.session_invalid = False
         self._review_scan_offset = 0
         self._current: ContextVar[_JobState] = ContextVar("current_export", default=_JobState())
@@ -885,15 +886,7 @@ class ExportWorker:
             async with self._failure_notice_guard(job) as notify:
                 if await self._record_delivery_failure(job, error, count_failure=False, defer=not notify):
                     await self.java_client.send_response(
-                        SendResponsePayload(
-                            language=job.language,
-                            task_id=job.task_id,
-                            status="failed",
-                            messages=[],
-                            error=error,
-                            error_code=error_code,
-                            user_chat_id=job.user_chat_id,
-                        )
+                        self._failure_payload(job, error, error_code)
                     )
             # SESSION_INVALID means the configured MTProto session is no longer valid.
             # Do not recover from Redis: MTProto session strings are bearer credentials
@@ -943,15 +936,7 @@ class ExportWorker:
                 async with self._failure_notice_guard(job) as notify:
                     if await self._record_delivery_failure(job, error, count_failure=False, defer=not notify):
                         await self.java_client.send_response(
-                            SendResponsePayload(
-                                language=job.language,
-                                task_id=job.task_id,
-                                status="failed",
-                                messages=[],
-                                error=error,
-                                error_code=error_code,
-                                user_chat_id=job.user_chat_id,
-                            )
+                            self._failure_payload(job, error, error_code)
                         )
                 return False, job, None, None
 
@@ -1098,14 +1083,16 @@ class ExportWorker:
         except Exception:
             return False
 
-    def _remember_confirmed_delivery(
+    async def _remember_confirmed_delivery(
         self, job: ExportRequest, messages_count: int, bytes_count: Optional[int],
+        pending_ack_id: Optional[str] = None,
     ) -> dict:
-        return self._remember_terminal_result(
-            job, {"messages_count": messages_count, "bytes_count": bytes_count},
-        )
+        receipt = {"messages_count": messages_count, "bytes_count": bytes_count}
+        if pending_ack_id is not None:
+            receipt["pending_ack_id"] = pending_ack_id
+        return await self._remember_terminal_result(job, receipt)
 
-    def _remember_terminal_result(
+    async def _remember_terminal_result(
         self, job: ExportRequest, receipt: dict, *, notify_on_recovery: bool = False, denied: bool = False,
     ) -> dict:
         receipt["job"] = job.model_dump(include={
@@ -1134,7 +1121,7 @@ class ExportWorker:
                             "Telegram did not confirm the empty subscription notification": "EMPTY_FAILED",
                         }.get(receipt["error"], "EXPORT_FAILED"),
                     }
-                self._delivery_journal.store(job.task_id, durable)
+                await complete_checkpoint(asyncio.to_thread(self._delivery_journal.store, job.task_id, durable))
             except Exception:
                 logger.exception("Could not persist terminal result %s locally", job.task_id)
         return receipt
@@ -1158,10 +1145,22 @@ class ExportWorker:
                     # Staging and cancel_export still own the task. Retire the
                     # superseded failure before a cancellation ACK can be lost.
                     if self._delivery_journal:
-                        self._delivery_journal.remove(job.task_id)
+                        await complete_checkpoint(asyncio.to_thread(self._delivery_journal.remove, job.task_id))
                     self._pending_deliveries.pop(job.task_id, None)
                     return await self._finalize_cancelled_job(job)
             else:
+                if "pending_ack_id" in receipt:
+                    if not self._delivery_journal:
+                        return False
+
+                    async def restore_ack():
+                        await asyncio.to_thread(
+                            self._delivery_journal.store_scheduled_ack,
+                            job.task_id, job.user_id, receipt["pending_ack_id"], receipt=receipt,
+                        )
+                        del receipt["pending_ack_id"]
+
+                    await complete_checkpoint(restore_ack())
                 finalized = await self.queue_consumer.mark_job_completed(
                     job.task_id, bot_user_id=job.user_id, subscription_id=job.subscription_id,
                     messages_count=receipt["messages_count"], bytes_count=receipt["bytes_count"],
@@ -1172,7 +1171,7 @@ class ExportWorker:
                 return False
             await self._cleanup_job(job)
             if self._delivery_journal:
-                self._delivery_journal.remove(job.task_id)
+                await complete_checkpoint(asyncio.to_thread(self._delivery_journal.remove, job.task_id))
         except Exception:
             logger.exception("Could not finalize terminal result %s", job.task_id)
             return False
@@ -1301,10 +1300,10 @@ class ExportWorker:
             )
             await self.heartbeat(job.task_id, stage="send")
 
-        def confirm_document(size: int) -> None:
+        async def confirm_document(size: int) -> None:
             nonlocal receipt
             if receipt is None:
-                receipt = self._remember_confirmed_delivery(job, msg_count, size)
+                receipt = await self._remember_confirmed_delivery(job, msg_count, size, payload._pending_ack_id)
 
         payload._before_scheduled_wait = before_scheduled_wait
         payload._before_delivery = before_delivery
@@ -1312,11 +1311,7 @@ class ExportWorker:
             self._keep_result_send_claim_alive(job.task_id), name=f"export-leases-{job.task_id}"
         ) if self.control_redis else None
         try:
-            workspace = (
-                linked_export_workspace(settings.EXPORT_TEMP_DIR)
-                if job.preserve_links else nullcontext()
-            )
-            with workspace, on_document_confirmed(confirm_document):
+            with on_document_confirmed(confirm_document):
                 if empty_subscription:
                     success = bool(job.user_chat_id) and await self.java_client.send_empty_export(
                         payload, subscription_title=chat_title or chat_username or str(job.chat_id),
@@ -1331,7 +1326,7 @@ class ExportWorker:
                 else:
                     success = await self.java_client.send_response(payload)
                 if success and receipt is None:
-                    receipt = self._remember_confirmed_delivery(
+                    receipt = await self._remember_confirmed_delivery(
                         job, msg_count,
                         direct_bytes_count if direct_cache_export else payload.converted_bytes,
                     )
@@ -1422,7 +1417,7 @@ class ExportWorker:
         notify_on_recovery: bool = True, defer: bool = False,
     ) -> bool:
         logger.error("Export %s: %s", job.task_id, error)
-        receipt = self._remember_terminal_result(job, {"error": error}, notify_on_recovery=notify_on_recovery,
+        receipt = await self._remember_terminal_result(job, {"error": error}, notify_on_recovery=notify_on_recovery,
                                                  denied=not count_failure)
         # Without a fence there may be no card to update. Let recovery choose
         # the notification path before committing and removing the receipt.
@@ -1453,6 +1448,13 @@ class ExportWorker:
                 return
             await self._send_unexpected_failure(job, e, error_text)
 
+    @staticmethod
+    def _failure_payload(job: ExportRequest, error: str, code: Optional[str]) -> SendResponsePayload:
+        # The same owner and schedule used for export must guard its failure notice.
+        return SendResponsePayload(task_id=job.task_id, status="failed", messages=[], error=error,
+                                   error_code=code, language=job.language, user_chat_id=job.user_chat_id,
+                                   user_id=job.user_id, source=job.source, subscription_id=job.subscription_id)
+
     async def _send_unexpected_failure(self, job: ExportRequest, e: Exception, error_text: str) -> None:
         # Preferred path: send_response умеет нотифицировать юзера и cleanup.
         # Fallback к notify_user_failure если send_response сам упал (OOM/сеть/баг).
@@ -1460,19 +1462,15 @@ class ExportWorker:
         if self.java_client:
             try:
                 await self.java_client.send_response(
-                    SendResponsePayload(
-                        language=job.language,
-                        task_id=job.task_id,
-                        status="failed",
-                        messages=[],
-                        error=error_text,
-                        error_code="TIMEOUT" if isinstance(e, TimeoutError) else None,
-                        user_chat_id=job.user_chat_id,
-                    )
+                    self._failure_payload(job, error_text, "TIMEOUT" if isinstance(e, TimeoutError) else None)
                 )
                 # A False result can mean a lost Telegram acknowledgement. Do not send twice.
                 notification_attempted = True
             except Exception as notify_err:
+                if job.source == "subscription":
+                    # The call may have reached Telegram. Never retry a schedule as an unguarded private notice.
+                    logger.warning("Scheduled failure notice unconfirmed for %s", job.task_id, exc_info=True)
+                    return
                 logger.error(
                     f"send_response failed during error handling for "
                     f"{job.task_id}: {notify_err}. Falling back to direct "
@@ -1622,16 +1620,23 @@ class ExportWorker:
                     if has_card is None:
                         continue
                     notify = not (has_card and state == "finalized")
-                    if notify and job.user_chat_id and not await self.java_client.notify_user_failure(
-                        job.user_chat_id,
-                        job.task_id,
-                        reason,
-                        "RECOVERY_EXHAUSTED",
-                        **({"language": job.language} if job.language else {}),
-                    ):
-                        if not has_card:
+                    if notify and job.user_chat_id:
+                        if job.source == "subscription":
+                            try:
+                                sent = await self.java_client.notify_scheduled_failure(job, reason, "RECOVERY_EXHAUSTED")
+                            except ScheduleCancelled:
+                                # This run no longer owns a notice. Retire it; never replay after resume.
+                                sent = True
+                            except DeliveryCheckUnavailable:
+                                continue  # retry only the notice after the schedule service recovers
+                        else:
+                            sent = await self.java_client.notify_user_failure(
+                                job.user_chat_id, job.task_id, reason, "RECOVERY_EXHAUSTED",
+                                **({"language": job.language} if job.language else {}),
+                            )
+                        if not sent and not has_card:
                             continue
-                        # The card will provide the fallback after the fence is released.
+                        # A pending card will provide a fallback after the fence is released.
                     await redis_client.set(marker, "1", ex=RECOVERY_REVIEW_TTL_SECONDS)
             except Exception as exc:
                 logger.warning("Could not notify recovery review job: %s", exc)
@@ -1642,6 +1647,11 @@ class ExportWorker:
             await asyncio.sleep(60)
 
     async def process_job(self, job: ExportRequest) -> bool:
+        # Independent of cache_scope: the read lease can end before upload does.
+        with export_workspace_scope(settings.EXPORT_TEMP_DIR):
+            return await self._process_job(job)
+
+    async def _process_job(self, job: ExportRequest) -> bool:
         try:
             logger.info(f"📝 Processing job {job.task_id} (chat {job.chat_id})")
             self.log_memory_usage("JOB_START")
@@ -2164,7 +2174,7 @@ class ExportWorker:
         spool_path = None
         spool_file = None
         if not use_cache:
-            spool_dir = Path(settings.EXPORT_TEMP_DIR or tempfile.gettempdir())
+            spool_dir = Path(current_export_workspace() or settings.EXPORT_TEMP_DIR or tempfile.gettempdir())
             spool_dir.mkdir(parents=True, exist_ok=True)
             reserve = settings.EXPORT_MIN_FREE_DISK_MB * 1024 * 1024
             if shutil.disk_usage(spool_dir).free < reserve:
@@ -2589,13 +2599,21 @@ class ExportWorker:
 
     async def run(self):
         self._LIVENESS_FILE.unlink(missing_ok=True)
-        if not await self.initialize():
+        try:
+            initialized = await self.initialize()
+            if initialized and not self._shutdown_requested and not self.session_invalid:
+                await self._redis_ops.safe_delete("worker:session_invalid")
+        except asyncio.CancelledError:
+            # The shutdown deadline can expire with only some clients connected.
             await self.cleanup()
-            sys.exit(1)
+            raise
+        if not initialized or self._shutdown_requested:
+            await self.cleanup()
+            if not initialized and not self._shutdown_requested:
+                sys.exit(1)
+            return
 
         self.running = True
-        if not self.session_invalid:
-            await self._redis_ops.safe_delete("worker:session_invalid")
         logger.info("🔄 Worker ready, waiting for jobs...")
 
         if self.message_cache and self.message_cache.enabled and self.control_redis:
@@ -2825,6 +2843,7 @@ class ExportWorker:
 
     def handle_signal(self, signum, frame):
         logger.info(f"Received signal {signum}")
+        self._shutdown_requested = True
         self.running = False
 
 async def main():  # pragma: no cover
@@ -2848,17 +2867,16 @@ async def main():  # pragma: no cover
     run_task = asyncio.current_task()
     stop_timer = None
 
-    def _on_signal():
+    def _on_signal(sig):
         nonlocal stop_timer
-        logger.info("Shutdown signal received")
-        worker.running = False
+        worker.handle_signal(sig, None)
         # Finish a short in-flight job, then unwind and leave its staging
         # record intact for restart recovery. Compose allows 60s in total.
         if run_task is not None and stop_timer is None:
             stop_timer = loop.call_later(45, run_task.cancel)
 
     for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, _on_signal)
+        loop.add_signal_handler(sig, _on_signal, sig)
 
     try:
         await worker.run()

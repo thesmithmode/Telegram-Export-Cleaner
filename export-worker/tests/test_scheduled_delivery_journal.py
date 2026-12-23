@@ -14,7 +14,7 @@ async def test_claim_survives_restart_and_confirmation(tmp_path):
     restarted = ScheduledDeliveryJournal(path)
     assert await restarted.claim('run:files:0') == 'unknown'
     await restarted.confirm('run:files:0', [21, 22])
-    await restarted.discard_unsubmitted('run:files:0')
+    await restarted.release_unsent('run:files:0')
     assert await journal.claim('run:files:0') == 'confirmed'
     assert journal.message_ids('run:files:0') == [21, 22]
     await journal.confirm('run:files:0', [21, 22])

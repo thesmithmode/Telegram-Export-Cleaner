@@ -13,13 +13,23 @@
         return el("div", null, el("h3", { text: title }),
             el("ul", null, ...(items.length ? items.map(line) : [line("Нет записей")])));
     }
+    async function loadRights() {
+        const url = "/dashboard/api/stars/rights";
+        const first = await fetchJson(url, { owner, size: 100, page: 0 });
+        const rows = first.content;
+        for (let page = 1; page < first.totalPages; page++) {
+            const next = await fetchJson(url, { owner, size: 100, page });
+            rows.push(...next.content);
+        }
+        return rows;
+    }
     async function load() {
         const status = document.getElementById("owner-detail-status");
         const content = document.getElementById("owner-detail-content");
         try {
             const [detail, rights, usage, plans, overrides, account] = await Promise.all([
                 fetchJson(`/dashboard/api/stars/users/${encodeURIComponent(owner)}`),
-                fetchJson("/dashboard/api/stars/rights", { owner, size: 100 }),
+                loadRights(),
                 fetchJson("/dashboard/api/stars/usage", { owner, size: 100 }),
                 fetchJson("/dashboard/api/stars/plans"),
                 fetchJson("/dashboard/api/stars/overrides", { owner }),
@@ -31,15 +41,22 @@
             if (identity) identity.textContent = [detail.user.displayName, recipient].filter(Boolean).join(" · ");
 
             // Freeze the values shown in the dialog before waiting for the owner's decision.
-            async function change(title, details, endpoint, payload) {
+            async function change(title, details, endpoint, payload, options) {
                 if (content.inert || !await window.confirmStarsAction(title, recipient + "\n" + details)) return;
                 content.inert = true;
                 try {
-                    const response = await fetchPost("/dashboard/api/stars/" + endpoint, payload);
-                    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                    const response = await fetchPost("/dashboard/api/stars/" + endpoint, payload, options);
+                    if (!response.ok) {
+                        status.textContent = endpoint === "gift" && (response.status === 409 || response.status >= 500)
+                            ? "Выдача не подтверждена. Проверьте историю подарков перед новой выдачей."
+                            : `Ошибка: HTTP ${response.status}`;
+                        return;
+                    }
                     await load();
                 } catch (error) {
-                    status.textContent = `Ошибка: ${error.message}`;
+                    status.textContent = endpoint === "gift"
+                        ? "Выдача не подтверждена. Проверьте историю подарков перед новой выдачей."
+                        : `Ошибка: ${error.message}`;
                 } finally {
                     content.inert = false;
                 }
@@ -70,12 +87,20 @@
             history.disabled = !detail.modernRights;
             const submit = el("button", { type: "submit", class: "btn", text: "Выдать подарок" });
             form.append(select, quota, days, reason, el("label", null, history, document.createTextNode(" Вся история")), submit);
+            // One intent per displayed form, even if the response is lost and the owner retries.
+            const giftKey = window.crypto?.getRandomValues
+                ? Array.from(window.crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, "0")).join("")
+                : null;
             form.onsubmit = event => {
                 event.preventDefault();
+                if (!giftKey) {
+                    status.textContent = "Не удалось создать номер операции. Обновите браузер перед выдачей подарка.";
+                    return;
+                }
                 const gift = { owner: Number(owner), planId: select.value, quota: Number(quota.value), days: Number(days.value),
                     reason: reason.value.trim(), fullHistory: history.checked };
                 return change("Выдать подарок", `${gift.planId} · Токенов: ${gift.quota} · Дней: ${gift.days}\n`
-                    + `Вся история: ${gift.fullHistory ? "да" : "нет"}\n${gift.reason}`, "gift", gift);
+                    + `Вся история: ${gift.fullHistory ? "да" : "нет"}\n${gift.reason}`, "gift", gift, { idempotencyKey: giftKey });
             };
             const personal = el("form");
             const personalPlan = el("select", { "aria-label": "Тариф для персонального лимита" });
@@ -110,13 +135,13 @@
                 const balances = el("div", null, el("h3", { text: "Действующие права и остатки" }));
                 balances.append(el("p", { text: `Доступно: ${account.remainingCredits} токенов · ${account.remainingFree} бесплатных вызовов` }));
                 const freeEnabled = plans.some(p => p.id === "free" && p.enabled);
-                for (const r of rights.content) {
+                for (const r of rights) {
                     const source = { free: "Бесплатный", paid: "Покупка", gift: "Подарок", compensation: "Компенсация", premium: "Вся история" }[r.source] || r.source;
                     const unavailable = (r.source === "free" && !freeEnabled) ||
                         (account.legacyBlocksOtherCredits && (r.source === "gift" || r.source === "compensation" || (r.source === "paid" && r.planId !== "legacy")));
                     const state = r.status === "QUEUED" ? "будущий, пока недоступен" : unavailable ? "сейчас недоступен" : "доступен";
                     const description = r.source === "premium" ? "Вся история · бессрочно" :
-                        `${source} · ${r.planId} · ${r.remaining} / ${r.quota} · ${state}${r.expires ? ` · до ${date(r.expires)}` : ""}${r.source === "gift" ? ` · полная история: ${r.temporaryPremium ? "да" : "нет"}` : ""}`;
+                        `${source}${r.orderRef ? " #" + r.orderRef.slice(0, 8) : ""} · ${r.planId} · ${r.remaining} / ${r.quota} · ${state}${r.expires ? ` · до ${date(r.expires)}` : ""}${r.source === "gift" ? ` · полная история: ${r.temporaryPremium ? "да" : "нет"}` : ""}`;
                     const entry = el("div", null, el("p", { text: description }));
                     if (["free", "paid", "gift"].includes(r.source)) {
                         const edit = el("form");
@@ -131,7 +156,7 @@
                         edit.onsubmit = event => {
                             event.preventDefault();
                             const request = { owner: Number(owner), source: r.source, planId: r.planId, expires: r.expires,
-                                grantId: r.grantId, operation: operation.value, amount: Number(amount.value),
+                                grantId: r.grantId, orderRef: r.orderRef, operation: operation.value, amount: Number(amount.value),
                                 expectedRemaining: r.remaining, reason: why.value.trim() };
                             const next = request.operation === "set" ? request.amount :
                                 r.remaining + (request.operation === "add" ? request.amount : -request.amount);

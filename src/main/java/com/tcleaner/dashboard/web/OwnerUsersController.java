@@ -65,6 +65,10 @@ public class OwnerUsersController {
               FROM owners LEFT JOIN bot_users b ON b.bot_user_id=owners.owner %s
             )
             """;
+    // SQLite writes UTC without a zone. Normalize only the returned projection;
+    // the indexed source times and the existing ledger/period sort remain unchanged.
+    private static final String SELECT_USERS =
+            " SELECT *,strftime('%Y-%m-%dT%H:%M:%fZ',last_seen) AS last_seen_utc FROM summary";
     private boolean hasGodMode() {
         return Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name='god_mode')", Boolean.class));
     }
@@ -88,7 +92,7 @@ public class OwnerUsersController {
         Long firstPurchase = rs.wasNull() ? null : first;
         return new User(rs.getLong("owner"), rs.getString("username"), rs.getString("display_name"),
                 rs.getString("status"), firstPurchase, rs.getLong("renewals"), rs.getLong("purchases"), rs.getLong("gifts"),
-                rs.getLong("total_exports"), rs.getLong("total_messages"), rs.getLong("total_bytes"), rs.getString("last_seen"));
+                rs.getLong("total_exports"), rs.getLong("total_messages"), rs.getLong("total_bytes"), rs.getString("last_seen_utc"));
     }
     @GetMapping
     @Transactional(readOnly = true)
@@ -118,7 +122,7 @@ public class OwnerUsersController {
         boolean god = hasGodMode();
         long count = db.queryForObject("SELECT COUNT(*) FROM (" + owners(god) + ")", Long.class);
         List<User> rows = db.query(base(god, "all".equalsIgnoreCase(period) ? null : periods.resolve(period, from, to))
-                + " SELECT * FROM summary ORDER BY " + column + " "
+                + SELECT_USERS + " ORDER BY " + column + " "
                 + direction + ", owner ASC LIMIT ? OFFSET ?", OwnerUsersController::user, size, (long) page * size);
         return new Page(rows, page, size, count, (count + size - 1) / size);
     }
@@ -128,7 +132,7 @@ public class OwnerUsersController {
         requireOwner(principal);
         if (owner <= 0) throw new IllegalArgumentException("Invalid Telegram ID");
         boolean modernRights = hasGodMode();
-        List<User> users = db.query(base(modernRights, null) + " SELECT * FROM summary WHERE owner=?", OwnerUsersController::user, owner);
+        List<User> users = db.query(base(modernRights, null) + SELECT_USERS + " WHERE owner=?", OwnerUsersController::user, owner);
         User user = users.isEmpty() ? new User(owner, null, null, "free", null, 0, 0, 0, 0, 0, 0, null) : users.get(0);
         Counts counts = db.queryForObject("""
                 WITH payments AS (

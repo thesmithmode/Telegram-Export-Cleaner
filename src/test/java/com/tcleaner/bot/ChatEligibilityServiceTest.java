@@ -40,7 +40,10 @@ class ChatEligibilityServiceTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"https://t.me/channel_new/371/", "HTTPS://T.ME/channel_new/371?single",
-            "Please export (https://t.me/channel_new/371/998).", "https://t.me/channel_new/371#post"})
+            "Please export (https://t.me/channel_new/371/998).", "https://t.me/channel_new/371#post",
+            "https://t.me/channel_new/998?thread=371", "t.me/channel_new/998?single&thread=371&t=12",
+            "Please export (https://t.me/channel_new/998?thread=371).", "t.me/channel_new/371/998?thread=371",
+            "t.me/channel_new/371?single#thread=998", "t.me/channel_new/371?label=thread=998"})
     void pastedTopicOrPostWithinTopicKeepsItsCompleteIdentity(String input) {
         var target = eligibility.check(input);
         assertThat(target.eligible()).isTrue();
@@ -51,7 +54,11 @@ class ChatEligibilityServiceTest {
     @ParameterizedTest
     @ValueSource(strings = {"https://t.me/channel_new/371/0", "https://t.me/channel_new/371/title",
             "https://t.me/channel_new//123", "https://t.me/channel_new/371/12/45",
-            "note https://t.me/joinchat/invite", "https://t.me/channel_new/+123"})
+            "note https://t.me/joinchat/invite", "https://t.me/channel_new/+123",
+            "t.me/channel_new/998?thread=0", "t.me/channel_new/998?thread", "t.me/channel_new/998?thread=",
+            "t.me/channel_new/998?thread=oops", "t.me/channel_new/998?thread=2147483648",
+            "t.me/channel_new/998?thread=371&thread=999", "t.me/channel_new/371/998?thread=999",
+            "t.me/channel_new?thread=371", "t.me/channel_new/title?thread=371"})
     void invalidSuffixDoesNotFallBackToAValidPrefix(String input) {
         assertThat(eligibility.check(input).eligible()).isFalse();
     }

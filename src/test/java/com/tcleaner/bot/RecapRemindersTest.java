@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
 
@@ -100,6 +101,36 @@ class RecapRemindersTest {
         worker(1800).sendNext();
         verify(messenger, times(2)).trySendWithKeyboardOutcome(eq(42L), contains("start"),
                 argThat(m -> "ai:plan:start".equals(m.getKeyboard().getFirst().getFirst().getCallbackData())));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"price", "quota", "paused", "alreadyPaid"})
+    void staleDowngradeInvitationCannotMisquoteOrInviteAnAlreadyPaidUser(String change) {
+        when(passes.recurringEnabled()).thenReturn(true);
+        db.update("""
+                INSERT INTO recap_recurring(owner,plan_id,charge,expires,cancelled,pending_plan)
+                VALUES(42,'plus','charge',?,1,'start')
+                """, NOW.getEpochSecond());
+        when(users.resolveLanguage(42L)).thenAnswer(call -> {
+            switch (change) {
+                case "price" -> db.update("UPDATE recap_plans SET price=127 WHERE id='start'");
+                case "quota" -> db.update("INSERT INTO recap_overrides VALUES(42,'start',63)");
+                case "paused" -> db.update("UPDATE recap_sales SET paused=1 WHERE id=1");
+                case "alreadyPaid" -> order(42, 8 * 86_400);
+            }
+            return BotLanguage.EN;
+        }).thenReturn(BotLanguage.EN);
+        worker(0).sendNext();
+        verifyNoInteractions(messenger);
+        assertThat(db.queryForObject("SELECT notice_after FROM recap_recurring WHERE owner=42", Long.class)).isZero();
+        worker(1).sendNext();
+        if (change.equals("price") || change.equals("quota")) {
+            var plan = new RecapSubscriptions(db).plan(42L, "start");
+            verify(messenger).trySendWithKeyboardOutcome(eq(42L),
+                    eq(i18n.msg(BotLanguage.EN, "bot.ai.sub_invoice", "start", plan.offeredQuota())),
+                    argThat(k -> k.getKeyboard().getFirst().getFirst().getText().equals(
+                            i18n.msg(BotLanguage.EN, "bot.ai.sub_pay", plan.price()))));
+        } else verifyNoInteractions(messenger);
     }
 
     @ParameterizedTest

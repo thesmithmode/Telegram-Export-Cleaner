@@ -1,4 +1,5 @@
 import re
+from bisect import bisect_right
 from datetime import datetime
 from typing import Optional
 from urllib.parse import quote
@@ -6,7 +7,8 @@ from urllib.parse import quote
 from models import ExportedMessage, MessageEntity
 
 
-EXPORT_TEXT_FORMAT_VERSION = 1
+EXPORT_TEXT_FORMAT_VERSION = 2
+_CARD_TYPES = frozenset({"bank_card", "bank_card_number"})
 _NEWLINE_RE = re.compile(r"\r\n|\r|\n")
 _URL_SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*):")
 _ALLOWED_LINK_SCHEMES = {"http", "https", "ftp", "ftps", "mailto", "tel", "tg", "geo", "magnet"}
@@ -43,6 +45,50 @@ def _utf16_slice_map(text: str) -> list[Optional[int]]:
             offsets.append(None)  # UTF-16 offset inside a surrogate pair is not a character boundary.
         offsets.append(index + 1)
     return offsets
+
+
+def for_export(msg: ExportedMessage) -> ExportedMessage:
+    """Apply Telegram's explicit bank-card spans to output, without changing the canonical message."""
+    entities = msg.text_entities
+    if not entities:
+        return msg
+    ranges = sorted((e.offset, e.offset + e.length) for e in entities if e.type in _CARD_TYPES)
+    if not ranges:
+        return msg
+
+    value = msg.text or ""
+    offsets = _utf16_slice_map(value)
+    merged: list[tuple[int, int]] = []
+    for start, end in ranges:
+        if start < 0 or end <= start or end >= len(offsets) or offsets[start] is None or offsets[end] is None:
+            # An explicit marker without trustworthy boundaries cannot be safely expanded.
+            return msg.model_copy(update={"text": "[CARD]", "text_entities": None})
+        if merged and start < merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+
+    parts = []
+    ends = []
+    shifts = [0]
+    cursor = 0
+    for start, end in merged:
+        parts.extend((value[cursor:offsets[start]], "[CARD]"))
+        cursor = offsets[end]
+        ends.append(end)
+        shifts.append(shifts[-1] + len("[CARD]") - (end - start))
+    parts.append(value[cursor:])
+
+    adjusted = []
+    for entity in entities:
+        if entity.type in _CARD_TYPES:
+            continue
+        before = bisect_right(ends, entity.offset)
+        if before < len(merged) and merged[before][0] < entity.offset + entity.length:
+            # Do not retain a link target or formatting overlapping the masked span.
+            continue
+        adjusted.append(entity.model_copy(update={"offset": entity.offset + shifts[before]}))
+    return msg.model_copy(update={"text": "".join(parts), "text_entities": adjusted or None})
 
 
 def _markdown_link_escape(value: str) -> str:
@@ -99,6 +145,7 @@ def format_linked_message_line(msg: ExportedMessage, include_keywords=None, excl
     date = format_java_export_date(msg.date)
     if not date:
         return None
+    msg = for_export(msg)
     visible_text = msg.text or ""
     if not line_matches_keywords(visible_text.lower(), include_keywords, exclude_keywords):
         return None
@@ -113,7 +160,7 @@ def build_export_cache_fields(msg: ExportedMessage) -> tuple[Optional[str], Opti
     date = format_java_export_date(msg.date)
     if not date:
         return None, None, EXPORT_TEXT_FORMAT_VERSION
-    text = msg.text or ""
+    text = for_export(msg).text or ""
     if not text.strip():
         return None, text.lower(), EXPORT_TEXT_FORMAT_VERSION
     normalized = normalize_export_text(text)

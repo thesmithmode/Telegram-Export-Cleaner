@@ -67,6 +67,7 @@ public class SubscriptionService {
         if (sinceDate.isBefore(now.minusSeconds((long) periodHours * 3600L))) {
             throw new IllegalArgumentException("since_date cannot be earlier than period window");
         }
+        repository.reserveWriter();
         if (repository.findByBotUserIdAndStatus(botUserId, SubscriptionStatus.ACTIVE).isPresent()) {
             throw new IllegalStateException("user already has an active subscription");
         }
@@ -116,6 +117,7 @@ public class SubscriptionService {
 
     @Transactional
     public ChatSubscription updateSchedule(long botUserId, long id, int periodHours, String desiredTimeMsk) {
+        repository.reserveWriter();
         ChatSubscription subscription = findOwned(botUserId, id)
                 .filter(row -> row.getStatus() != SubscriptionStatus.ARCHIVED)
                 .orElseThrow();
@@ -128,6 +130,7 @@ public class SubscriptionService {
 
     @Transactional
     public ChatSubscription updateLinks(long botUserId, long id, boolean preserveLinks) {
+        repository.reserveWriter();
         ChatSubscription subscription = findOwned(botUserId, id)
                 .filter(row -> row.getStatus() != SubscriptionStatus.ARCHIVED)
                 .orElseThrow();
@@ -172,6 +175,7 @@ public class SubscriptionService {
         }
         Instant now = Instant.now();
         subscription.setStatus(SubscriptionStatus.ACTIVE);
+        subscription.setDispatchRevoked(subscription.getLastRunAt() != null);
         subscription.setConfirmSentAt(null);
         subscription.setConfirmToken(null);
         subscription.setLastConfirmAt(now);
@@ -221,6 +225,7 @@ public class SubscriptionService {
         return mutate(id, s -> {
             requireActive(s);
             s.setLastRunAt(Instant.now());
+            s.setDispatchRevoked(false);
         });
     }
 
@@ -317,6 +322,7 @@ public class SubscriptionService {
     }
 
     private ChatSubscription findExistingById(long id) {
+        repository.reserveWriter();
         return repository.findById(id)
                 .orElseThrow(() -> new NoSuchElementException("ChatSubscription not found: id=" + id));
     }
@@ -335,12 +341,13 @@ public class SubscriptionService {
     // где подписка могла исчезнуть между enqueue и завершением (расовое условие).
     // RuntimeException там → rollback → infinite-retry. Возвращает null + warn.
     private ChatSubscription mutateIfPresent(long id, String op, Consumer<ChatSubscription> mutator) {
+        repository.reserveWriter();
         ChatSubscription subscription = repository.findById(id).orElse(null);
         if (subscription == null) {
             log.warn("{}: subscription not found: id={}", op, id);
             return null;
         }
-        if (subscription.getStatus() == SubscriptionStatus.ARCHIVED) {
+        if (subscription.getStatus() == SubscriptionStatus.ARCHIVED || subscription.isDispatchRevoked()) {
             return subscription;
         }
         mutator.accept(subscription);

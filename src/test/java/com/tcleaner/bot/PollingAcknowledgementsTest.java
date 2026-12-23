@@ -55,6 +55,12 @@ class PollingAcknowledgementsTest {
         tracker.register(List.of(update(50), update(51)));
         tracker.finished(51);
 
+        var session = org.mockito.Mockito.mock(org.telegram.telegrambots.longpolling.BotSession.class);
+        var transportCursor = new java.util.concurrent.atomic.AtomicInteger(51);
+        org.mockito.Mockito.when(session.getLastReceivedUpdate()).thenReturn(transportCursor);
+        org.mockito.Mockito.when(application.registerBot(org.mockito.ArgumentMatchers.eq("synthetic"),
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.same(bot))).thenReturn(session);
         org.mockito.Mockito.when(bot.getBotToken()).thenReturn("synthetic");
         org.mockito.Mockito.when(bot.getUpdatesConsumer()).thenReturn(bot);
         org.mockito.Mockito.when(bot.nextUpdatesRequest(51)).thenAnswer(x -> tracker.nextRequest(51));
@@ -67,6 +73,7 @@ class PollingAcknowledgementsTest {
                 org.mockito.ArgumentCaptor.forClass(java.util.function.Function.class);
         org.mockito.Mockito.verify(application).registerBot(org.mockito.ArgumentMatchers.eq("synthetic"),
                 org.mockito.ArgumentMatchers.any(), generator.capture(), org.mockito.ArgumentMatchers.same(bot));
+        org.mockito.Mockito.verify(bot).bindPollingCursor(transportCursor);
         assertThat(generator.getValue().apply(51).getOffset()).isEqualTo(1);
         tracker.finished(50);
         assertThat(generator.getValue().apply(51).getOffset()).isEqualTo(52);

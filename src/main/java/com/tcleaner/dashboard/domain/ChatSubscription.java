@@ -65,6 +65,10 @@ public class ChatSubscription {
     @Column(name = "dispatch_pending", nullable = false)
     private boolean dispatchPending;
 
+    /** A resumed schedule keeps its period anchor but cannot authorize the stopped run. */
+    @Column(name = "dispatch_revoked", nullable = false)
+    private boolean dispatchRevoked;
+
     @Column(name = "dispatch_from_at")
     private Instant dispatchFromAt;
 

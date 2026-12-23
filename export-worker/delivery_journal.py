@@ -1,11 +1,27 @@
 """Local durable handoff from confirmed delivery or export failure to Redis finalization."""
 
+import asyncio
 import hashlib
 import json
 import sqlite3
 import time
 from contextlib import closing
 from pathlib import Path
+
+
+async def complete_checkpoint(operation):
+    """Finish a bounded local receipt transaction before propagating (even repeated) task cancellation."""
+    task = asyncio.create_task(operation)
+    cancelled = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    result = task.result()
+    if cancelled is not None:
+        raise cancelled
+    return result
 
 
 class DeliveryJournal:
@@ -33,7 +49,9 @@ class DeliveryJournal:
     def valid_delivery_id(value) -> bool:
         return isinstance(value, str) and bool(value.strip())
 
-    def store_scheduled_ack(self, task_id: str, owner: int, delivery_id: str) -> None:
+    def store_scheduled_ack(
+        self, task_id: str, owner: int, delivery_id: str, *, receipt: dict | None = None,
+    ) -> None:
         ScheduledDeliveryJournal._validate_key(task_id)
         if type(owner) is not int or owner <= 0 or not self.valid_delivery_id(delivery_id):
             raise ValueError("invalid scheduled acknowledgement")
@@ -43,6 +61,12 @@ class DeliveryJournal:
             row = db.execute("SELECT owner, delivery_id FROM scheduled_delivery_acks WHERE task_id=?", (task_id,)).fetchone()
             if row != (owner, delivery_id):
                 raise RuntimeError("scheduled acknowledgement conflicts with journal")
+            if receipt is not None:
+                # Move the fallback into the ACK queue atomically. A restart
+                # after Java accepts it must not recreate it from the receipt.
+                restored = {k: v for k, v in receipt.items() if k != "pending_ack_id"}
+                db.execute("INSERT OR REPLACE INTO confirmed_deliveries VALUES (?, ?)",
+                           (task_id, json.dumps(restored)))
 
     def pending_scheduled_acks(self, *, due_only: bool = False) -> list[tuple[str, int, str]]:
         with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
@@ -123,7 +147,7 @@ class ScheduledDeliveryJournal:
     """Durable, fail-closed Telegram part journal in the worker's local SQLite DB.
 
     Keys are opaque run/part identifiers, never message text or filenames.
-    An unconfirmed claim is permanently unknown until external reconciliation.
+    An interrupted claim is unknown until external reconciliation. Only its owner may release a proven unsent part.
     """
 
     def __init__(self, path: Path):
@@ -226,8 +250,8 @@ class ScheduledDeliveryJournal:
         import asyncio
         return await asyncio.to_thread(self._claim, key)
 
-    async def discard_unsubmitted(self, key):
-        """Only for the owner of a fresh claim, before entering the HTTP transport."""
+    async def release_unsent(self, key):
+        """Only the fresh claimant may release: no request left, or the Bot API explicitly rejected it."""
         import asyncio
         self._validate_key(key)
 

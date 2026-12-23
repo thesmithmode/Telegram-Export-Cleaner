@@ -31,7 +31,7 @@
     }
 
     function chip(status) {
-        const cls = STATUS_CLASS[status] || "";
+        const cls = STATUS_CLASS[String(status ?? "").toLowerCase()] || "";
         return el("span", { class: `status-chip ${cls}`, text: String(status ?? "") });
     }
 
@@ -60,11 +60,11 @@
 
     function emptyRow(text) {
         return el("tr", null,
-            el("td", { colSpan: 6, class: "dashboard-table-note", text }));
+            el("td", { colSpan: 6, class: "dashboard-table-note", role: "status", text }));
     }
 
     function render(tbody, rows) {
-        tbody.replaceChildren(...(rows.length ? rows.map(row) : [emptyRow("Нет данных")]));
+        tbody.replaceChildren(...(rows.length ? rows.map(row) : [emptyRow(tbody.dataset.empty)]));
     }
 
     function sortValue(e, key) {
@@ -81,23 +81,29 @@
         const signal = _loadAbort.signal;
         const tbody = document.getElementById("events-tbody");
         if (!tbody) { return; }
+        const retry = document.getElementById("events-retry");
+        if (retry) retry.hidden = true;
+        setCountBadge("events", null);
+        tbody.replaceChildren(emptyRow(tbody.dataset.loading));
         const params = { limit: 100 };
         if (status) { params.status = status; }
         try {
             const events = await fetchJson("/dashboard/api/stats/recent", params, signal);
+            if (signal.aborted) return;
             render(tbody, events);
             setCountBadge("events", events.length);
             if (initSortableTable) {
                 initSortableTable(document.getElementById("events-table"), {
-                    rows: events,
+                    rows: events, signal,
                     rerender: (sorted) => render(tbody, sorted),
                     getValue: sortValue,
                 });
             }
         } catch (e) {
-            if (e.name === "AbortError") { return; }
+            if (signal.aborted || e.name === "AbortError") return;
+            if (retry) retry.hidden = false;
             tbody.replaceChildren(el("tr", null,
-                el("td", { colSpan: 6, class: "dashboard-text-danger", text: `Ошибка: ${e.message}` })));
+                el("td", { colSpan: 6, class: "dashboard-text-danger", role: "status", text: tbody.dataset.error })));
         }
     }
 
@@ -106,7 +112,9 @@
         if (select) {
             select.addEventListener("change", () => load(select.value));
         }
-        load(select ? select.value : "");
+        const retry = document.getElementById("events-retry");
+        retry?.addEventListener("click", () => { if (!retry.hidden) load(select?.value || ""); });
+        load(select?.value || "");
     }
 
     onReady(init);
