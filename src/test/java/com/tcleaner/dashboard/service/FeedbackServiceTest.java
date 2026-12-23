@@ -85,6 +85,19 @@ class FeedbackServiceTest {
     }
 
     @Test
+    void archiveFailureDoesNotSendAnUnrecordedMessageOrUseTheRateLimit() {
+        var history = org.mockito.Mockito.mock(com.tcleaner.bot.SupportMessages.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "history", history);
+        org.mockito.Mockito.doThrow(new org.springframework.dao.DataAccessResourceFailureException("offline"))
+                .doNothing().when(history).incoming(USER_TG_ID,"hello");
+        when(botMessenger.trySendWithKeyboard(anyLong(), anyString(), any())).thenReturn(true);
+        assertThat(service.submit(USER_TG_ID,"hello")).isEqualTo(FeedbackService.Result.SEND_FAILED);
+        verify(botMessenger,never()).trySendWithKeyboard(anyLong(), anyString(), any());
+        assertThat(service.submit(USER_TG_ID,"hello")).isEqualTo(FeedbackService.Result.SENT);
+        verify(botMessenger).trySendWithKeyboard(anyLong(), anyString(), any());
+    }
+
+    @Test
     void moderationUsesTheRecipientsLanguageNotTheSenders() {
         var sender = user(USER_TG_ID, null, "Alice");
         sender.setLanguage("ru");

@@ -13,7 +13,7 @@ from pyrogram.storage import Storage
 from account_router import AccountRouter, fallback_configured
 from config import settings
 from main import ExportWorker
-from pyrogram_client import TelegramClient
+from pyrogram_client import InvalidTelegramSession, TelegramClient
 from queue_consumer import QueueConsumer
 
 
@@ -152,7 +152,7 @@ async def test_warmup_single_connection_per_account(router, monkeypatch, reserve
         client.client.is_connected = False
         client.connect.return_value = True
     if reserve == "invalid":
-        backup.connect.return_value = False
+        backup.connect.side_effect = InvalidTelegramSession("revoked")
     if reserve == "wait":
         backup.connect.side_effect = FloodWait(60)
     factory = MagicMock(side_effect=[primary, backup])
@@ -315,3 +315,145 @@ async def test_healthy_and_paused_accounts_retain_independent_peer_hashes(tmp_pa
     finally:
         await first.close()
         await second.close()
+
+
+async def test_reserve_timeout_recovers_without_restart(router, monkeypatch):
+    primary, backup = router.clients
+    router.clients[1] = None
+    backup._install_global_floodwait_guard = MagicMock()
+    backup.client.is_connected = False
+    backup.connect.side_effect = [TimeoutError(), True]
+    monkeypatch.setattr("account_router.TelegramClient", MagicMock(return_value=backup))
+    await router.prepare()
+    assert (await router.select())[0] is primary
+    await router.pause(0, 120)
+    assert 0 < (await router.select())[1] <= 5000
+    backup.connect.assert_awaited_once()
+    router.retry_at = 0
+    await asyncio.gather(router.prepare(), router.prepare())
+    assert (await router.select())[0] is backup
+    assert backup.connect.await_count == 2
+    assert not await router.redis.exists("tg:maintenance_until")
+    await router.close()
+
+
+@pytest.mark.parametrize("limit", [0, 4])
+async def test_history_keeps_cursor_when_reader_changes(router, sample_export_request, limit):
+    worker = ExportWorker()
+    worker.router = router
+    primary, reserve = router.clients
+    worker._job.reader = primary
+    job = sample_export_request
+    worker._verify_and_normalize_chat = AsyncMock(return_value=(True, job, {}, None))
+
+    async def initial(**kwargs):
+        yield MagicMock(id=12)
+        yield MagicMock(id=9)
+        raise FloodWait(60)
+
+    async def continued(**kwargs):
+        assert kwargs["offset_id"] == 9
+        assert kwargs["limit"] == (2 if limit else 0)
+        assert kwargs["min_id"] == 3 and kwargs["topic_id"] == 2
+        for mid in (9, 8, 5):
+            yield MagicMock(id=mid)
+
+    primary.get_chat_history = initial
+    reserve.get_chat_history = continued
+    rows = worker._read_history(job, chat_id=job.chat_id, limit=limit, offset_id=14, min_id=3, topic_id=2)
+    assert [m.id async for m in rows] == [12, 9, 8, 5]
+    worker._verify_and_normalize_chat.assert_awaited_once_with(job)
+    await router.close()
+
+
+async def test_background_retry_respects_backoff_and_primary_preference(router, monkeypatch):
+    primary, backup = router.clients
+    router.clients[1] = None
+    backup._install_global_floodwait_guard = MagicMock()
+    backup.client.is_connected = False
+    backup.connect.side_effect = [False, TimeoutError(), True]
+    monkeypatch.setattr("account_router.TelegramClient", MagicMock(return_value=backup))
+    await router.prepare()
+    router.rewarm()
+    assert router.reconnecting is None
+    for expected in (20, 5):
+        router.retry_at = 0.001
+        router.rewarm()
+        router.rewarm()
+        await router.reconnecting
+        assert router.retry_delay == expected
+        assert (await router.select())[0] is primary
+    assert backup.connect.await_count == 3
+    assert router.clients[1] is backup
+    await router.close()
+
+
+@pytest.mark.parametrize("stage", ["blocked", "cancel", "denied", "changed"])
+async def test_partial_history_never_delivered_after_failed_switch(router, sample_export_request, stage):
+    worker = ExportWorker()
+    worker.router = router
+    worker._setup_processing = AsyncMock(return_value=False)
+    worker._maintenance = AsyncMock(return_value=True)
+    worker._finalize_cancelled_job = AsyncMock()
+    worker._handle_unexpected_error = AsyncMock()
+    worker._send_completed_result = AsyncMock()
+    worker.is_cancelled = AsyncMock(return_value=stage == "cancel")
+    job = sample_export_request
+    valid = (True, job, {}, None)
+    changed = job.model_copy(update={"chat_id": -1001111111111})
+    worker._verify_and_normalize_chat = AsyncMock(side_effect=[
+        valid, (stage != "denied", changed if stage == "changed" else job, {}, None)])
+
+    async def partial(**params):
+        yield MagicMock(id=10)
+        raise FloodWait(20)
+
+    async def fetch(job, topic):
+        rows = worker._read_history(job, chat_id=job.chat_id, limit=0, offset_id=0)
+        return 1, [msg async for msg in rows]
+
+    router.clients[0].get_chat_history = partial
+    router.clients[1].get_chat_history = partial
+    worker._run_cache_aware_export = fetch
+    assert await worker.process_job(job)
+    worker._send_completed_result.assert_not_awaited()
+    assert worker._maintenance.await_count == int(stage == "blocked")
+    assert worker._finalize_cancelled_job.await_count == int(stage == "cancel")
+    assert worker._handle_unexpected_error.await_count == int(stage == "changed")
+    await router.close()
+
+
+async def test_spooled_export_after_flood_keeps_first_batch_and_does_not_repeat_count(
+        router, sample_export_request, tmp_path, monkeypatch):
+    from models import ExportedMessage
+    monkeypatch.setattr(settings, "EXPORT_TEMP_DIR", str(tmp_path))
+    worker = ExportWorker()
+    worker.router = router
+    primary, backup = router.clients
+    job = sample_export_request.model_copy(update={"limit": 3})
+    worker._job.reader = primary
+    worker._create_tracker = AsyncMock(return_value=None)
+    worker.heartbeat = AsyncMock()
+    worker._verify_and_normalize_chat = AsyncMock(return_value=(True, job, {}, None))
+    primary.get_messages_count.return_value = 3
+    rows = [ExportedMessage(id=i, date="2025-05-01T00:00:00", text=str(i)) for i in (10, 7, 5)]
+
+    async def initial(**params):
+        yield rows[0]
+        yield rows[1]
+        raise FloodWait(30)
+
+    async def rest(**params):
+        assert params["offset_id"] == 7 and params["limit"] == 1
+        assert params["from_date"] and params["to_date"]
+        yield rows[2]
+
+    primary.get_chat_history = initial
+    backup.get_chat_history = rest
+    count, iterator = await worker._fetch_all_messages(job)
+    assert count == 3
+    assert [row async for row in iterator] == rows
+    assert not iterator.path.exists()
+    primary.get_messages_count.assert_awaited_once()
+    backup.get_messages_count.assert_not_called()
+    await router.close()

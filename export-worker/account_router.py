@@ -10,7 +10,7 @@ from pyrogram.errors import FloodWait
 
 from config import settings
 from pyrogram_client import (
-    TelegramClient, _FLOOD_WAIT_ERRORS, _flood_seconds,
+    InvalidTelegramSession, TelegramClient, _FLOOD_WAIT_ERRORS, _flood_seconds,
 )
 
 logger = logging.getLogger(__name__)
@@ -30,7 +30,8 @@ local function deadline(i, minimum)
 end
 local legacy = tonumber(redis.call('GET',KEYS[3]) or '0')
 local a = deadline(1,math.max(legacy,now+tonumber(ARGV[1])))
-local b = deadline(2,now+tonumber(ARGV[2]))
+-- A local connection backoff must never overwrite Telegram's own deadline.
+local b = math.max(deadline(2,now+tonumber(ARGV[2])),tonumber(ARGV[4]))
 local available = ARGV[3]=='1'
 local wait = available and math.min(a,b) or a
 local mode = wait>0 and 'maintenance' or (a>0 and 'fallback' or 'primary')
@@ -77,13 +78,17 @@ class AccountRouter:
         self.lock = asyncio.Lock()
         self.connect_lock = asyncio.Lock()
         self.alerts = set()
+        self.retry_at = 0.0
+        self.retry_delay = 5
+        self.reconnecting = None
 
     async def status(self):
         async with self.lock:
             now = time.monotonic()
             remaining = [max(0, round((end - now) * 1000)) for end in self.local]
             a, b, wait, mode, changed = await self.redis.eval(
-                _STATUS, len(_KEYS), *_KEYS, *remaining, int(self.enabled))
+                _STATUS, len(_KEYS), *_KEYS, *remaining, int(self.enabled),
+                max(0, round((self.retry_at - now) * 1000)))
             if changed:
                 mode = mode.decode() if isinstance(mode, bytes) else mode
                 task = asyncio.create_task(self.alert(mode, a, b))
@@ -105,10 +110,12 @@ class AccountRouter:
         async with self.connect_lock:
             await self._connect_available()
 
-    async def _connect_available(self):
+    async def _connect_available(self, *, reserve_only=False):
         # Do not even start an MTProto connection during a persisted wait.
         a, b, _ = await self.status()
         for index, delay in enumerate((a, b)):
+            if reserve_only and not index:
+                continue
             if delay or self.clients[index] or (index and not self.enabled):
                 continue
             client = None
@@ -121,6 +128,9 @@ class AccountRouter:
                     if not await client.connect():
                         raise RuntimeError("Telegram connection unavailable")
                 self.clients[index] = client
+                if index:
+                    self.retry_at = 0.0
+                    self.retry_delay = 5
             except BaseException as exc:
                 if client is not None and client.client.is_connected:
                     try:
@@ -133,12 +143,33 @@ class AccountRouter:
                 if isinstance(exc, _FLOOD_WAIT_ERRORS):
                     if not (await self.status())[index]:
                         await self.pause(index, _flood_seconds(exc))
+                    if index:
+                        self.retry_at = self.local[1]
                 elif not index or not isinstance(exc, Exception):
                     raise
                 else:
                     logger.warning("Reserve unavailable (%s)", type(exc).__name__)
-                    self.enabled = False
+                    if isinstance(exc, InvalidTelegramSession):
+                        self.enabled = False
+                        self.retry_at = 0.0
+                    else:
+                        self.retry_at = time.monotonic() + self.retry_delay
+                        self.retry_delay = min(60, 2 * self.retry_delay)
                     await self.status()
+
+    def rewarm(self):
+        # Called by the queue loop. Never block healthy primary reads on a reconnect.
+        if (self.enabled and self.retry_at and self.retry_at <= time.monotonic()
+                and (self.reconnecting is None or self.reconnecting.done())):
+            self.reconnecting = asyncio.create_task(self._rewarm())
+
+    async def _rewarm(self):
+        try:
+            async with self.connect_lock:
+                if self.clients[1] is None and self.enabled:
+                    await self._connect_available(reserve_only=True)
+        except Exception as exc:
+            logger.warning("Reserve reconnect deferred (%s)", type(exc).__name__)
 
     async def select(self):
         while True:
@@ -151,6 +182,9 @@ class AccountRouter:
             await self.prepare()
 
     async def close(self):
+        if self.reconnecting is not None:
+            self.reconnecting.cancel()
+            await asyncio.gather(self.reconnecting, return_exceptions=True)
         for client in self.clients:
             if client:
                 await client.disconnect()

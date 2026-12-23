@@ -24,6 +24,7 @@ import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMa
 
 class SupportMessagesTest {
     private final SingleConnectionDataSource source = new SingleConnectionDataSource("jdbc:sqlite::memory:", true);
+    private final BotI18n i18n = mock(BotI18n.class);
     private final BotMessenger bot = mock(BotMessenger.class);
     private final FeedbackService feedback = mock(FeedbackService.class);
     private final ObjectProvider<BotMessenger> provider = mock(ObjectProvider.class);
@@ -39,7 +40,6 @@ class SupportMessagesTest {
         db.execute("INSERT INTO bot_users VALUES(1,'alice','ru'),(2,null,null),(3,' ','en')");
         when(provider.getIfAvailable()).thenReturn(bot);
         when(bot.trySendWithKeyboardOutcome(anyLong(), anyString(), any())).thenReturn(BotMessenger.SendOutcome.DELIVERED);
-        var i18n = mock(BotI18n.class);
         when(i18n.msg(any(BotLanguage.class), anyString())).thenReturn("Reply");
         var users = mock(BotUserUpserter.class);
         when(users.resolveLanguage(anyLong())).thenReturn(BotLanguage.EN);
@@ -49,6 +49,48 @@ class SupportMessagesTest {
     }
 
     @AfterEach void close() { source.destroy(); }
+
+    private SupportDialog restart() {
+        var fresh = new SupportMessages(new JdbcTemplate(source), provider, i18n, 99);
+        return new SupportDialog(fresh, bot, feedback, mock(BotUserUpserter.class), i18n, 99);
+    }
+
+    @Test void promptsAndDraftsSurviveRestartAndCanOnlyBeUsedOnce() {
+        when(bot.askSensitiveReply(eq(99L),anyString())).thenReturn(16);
+        when(bot.sendSensitive(anyLong(),anyString(),any())).thenReturn(true);
+        dialog.action(99,31,"contact:write:1");
+        dialog = restart();
+        String action = preview(16,"after restart");
+        restart().action(99,41,action);
+        restart().action(99,41,action);
+        verify(bot).trySendWithKeyboardOutcome(eq(1L),eq("after restart"),any());
+        assertThat(service.history(1,99).getFirst().report()).isEqualTo(31);
+    }
+
+    @Test void expiredDraftCannotBeTakenEvenBeforeCleanup() {
+        service.remember(99,"draft:test",1,null,"temporary");
+        var db = new JdbcTemplate(source);
+        db.update("UPDATE support_prompts SET expires=unixepoch()");
+        assertThat(service.take(99,"draft:test")).isNull();
+        service.purgeExpired();
+        assertThat(db.queryForObject("SELECT count(*) FROM support_prompts",Integer.class)).isZero();
+    }
+
+    @Test void retryAfterAmbiguousArchiveCommitDoesNotDuplicateText() {
+        var flaky = new JdbcTemplate(source) {
+            boolean first = true;
+            @Override public int update(String sql, Object... args) {
+                int result = super.update(sql,args);
+                if (first) {
+                    first = false;
+                    throw new org.springframework.dao.CannotAcquireLockException("busy");
+                }
+                return result;
+            }
+        };
+        new SupportMessages(flaky,provider,mock(BotI18n.class),99).incoming(1,"only once");
+        assertThat(service.history(1,99)).extracting(SupportMessages.Entry::text).containsExactly("only once");
+    }
 
     @Test void dashboardRequiresAdminAndOnlySendsOnce() {
         var draft = new SupportController.Draft(UUID.randomUUID(), "<b>test</b>");

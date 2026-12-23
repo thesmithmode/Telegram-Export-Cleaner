@@ -1,11 +1,8 @@
 package com.tcleaner.bot;
 
-import com.github.benmanes.caffeine.cache.Cache;
-import com.github.benmanes.caffeine.cache.Caffeine;
 import com.tcleaner.dashboard.dto.FeedbackRequest;
 import com.tcleaner.dashboard.service.FeedbackService;
 import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
-import java.time.Duration;
 import java.util.UUID;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
@@ -18,13 +15,7 @@ import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKe
 @Component
 @ConditionalOnExpression("'${telegram.bot.token:}' != ''")
 class SupportDialog {
-    private record Prompt(long actor, int message) {}
     private record Target(long owner, Integer report) {}
-    private record Draft(Target target, String text) {}
-    private final Cache<Prompt,Target> prompts = Caffeine.newBuilder()
-            .maximumSize(2000).expireAfterWrite(Duration.ofMinutes(20)).build();
-    private final Cache<String,Draft> drafts = Caffeine.newBuilder()
-            .maximumSize(500).expireAfterWrite(Duration.ofMinutes(20)).build();
     private final SupportMessages messages;
     private final BotMessenger bot;
     private final FeedbackService feedback;
@@ -67,14 +58,14 @@ class SupportDialog {
                 ? "Ответьте на это сообщение. Получатель — " + messages.recipient(target.owner())
                 : i18n.msg(users.resolveLanguage(actor), "bot.feedback.reply");
         int id = bot.askSensitiveReply(actor, text);
-        if (id > 0) prompts.put(new Prompt(actor, id), target);
+        if (id > 0) messages.remember(actor, "prompt:" + id, target.owner(), target.report(), null);
     }
 
     boolean reply(long actor, Message message) {
         if (!message.hasText() || message.getReplyToMessage() == null) return false;
-        Prompt key = new Prompt(actor, message.getReplyToMessage().getMessageId());
-        Target target = prompts.asMap().remove(key);
-        if (target == null) return false;
+        var pending = messages.take(actor, "prompt:" + message.getReplyToMessage().getMessageId());
+        if (pending == null) return false;
+        Target target = new Target(pending.owner(), pending.report());
         String text = message.getText();
         if (text.isBlank() || text.length() > (actor == admin ? 4096 : FeedbackRequest.MAX_LENGTH)) {
             prompt(actor, target);
@@ -86,12 +77,12 @@ class SupportDialog {
                 if (!bot.sendSensitive(admin, text, null)) return true;
                 preview = title;
             }
-            drafts.put(token, new Draft(target, text));
+            messages.remember(admin, "draft:" + token, target.owner(), target.report(), text);
             var buttons = InlineKeyboardMarkup.builder()
                     .keyboardRow(new InlineKeyboardRow(button("Отправить", "send", token)))
                     .keyboardRow(new InlineKeyboardRow(button("Изменить", "edit", token),
                             button("Отмена", "cancel", token))).build();
-            if (!bot.sendSensitive(admin, preview, buttons)) drafts.invalidate(token);
+            if (!bot.sendSensitive(admin, preview, buttons)) messages.take(admin, "draft:" + token);
         } else {
             String result = ExportBotCommandHandler.feedbackStatus(feedback.submit(actor, text));
             bot.sendSensitive(actor, i18n.msg(users.resolveLanguage(actor), "bot.feedback." + result), null);
@@ -106,12 +97,12 @@ class SupportDialog {
     private void confirm(int panel, String data) {
         String[] parts = data.split(":", 3);
         if (parts.length != 3) return;
-        Draft draft = drafts.asMap().remove(parts[2]);
+        var draft = messages.take(admin, "draft:" + parts[2]);
         if (draft == null) {
             bot.sendSensitive(admin, "Черновик устарел или уже обработан.", null);
             return;
         }
-        Target target = draft.target();
+        Target target = new Target(draft.owner(), draft.report());
         String status;
         if ("send".equals(parts[1])) {
             String result = messages.send(target.owner(), UUID.fromString(parts[2]), draft.text(),

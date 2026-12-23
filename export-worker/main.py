@@ -22,6 +22,13 @@ from typing import AsyncGenerator, AsyncIterator, Awaitable, Callable, Literal, 
 StageType = Literal["start", "count", "fetch", "convert", "send"]
 
 
+class _ReadStopped(Exception):
+    """Unwind iterator, spool and cache leases before handling an unavailable reader."""
+
+    def __init__(self, wait_ms=0):
+        self.wait_ms = wait_ms
+
+
 class _ExportCancellationDeferred(Exception):
     """The count RPC ignored task cancellation; finalization waits in background."""
 
@@ -1700,6 +1707,54 @@ class ExportWorker:
                     self._failure_payload(job, str((wait_ms + 999) // 1000), "MAINTENANCE"))
         return True
 
+    async def _pause_reader(self, job, error):
+        index = self._reader.account_index
+        # A guarded invoke already recorded the original wait. A synthetic
+        # exception from the guard must not extend it on every concurrent read.
+        if not (await self.router.status())[index]:
+            await self.router.pause(index, _flood_seconds(error))
+        if await self.is_cancelled(job.task_id):
+            raise ExportCancelled("cancelled during failover")
+
+    async def _read_history(self, job, **params):
+        """Keep the active cache batch or spool and resume below the last emitted ID."""
+        remaining = params["limit"]
+        cursor = None
+        resume_before = None
+        verify = False
+        while True:
+            try:
+                if verify:
+                    allowed, normalized, _, _ = await self._verify_and_normalize_chat(job)
+                    if not allowed:
+                        raise _ReadStopped()
+                    if normalized.chat_id != job.chat_id:
+                        raise RuntimeError("Chat changed during history resume")
+                    verify = False
+                async for message in self._reader.get_chat_history(**params):
+                    if resume_before is not None and message.id >= resume_before:
+                        continue
+                    yield message
+                    if self.router:
+                        cursor = message.id
+                        if remaining:
+                            remaining -= 1
+                            if remaining == 0:
+                                return
+                return
+            except _FLOOD_WAIT_ERRORS as exc:
+                if not self.router:
+                    raise
+                await self._pause_reader(job, exc)
+                reader, wait = await self.router.select()
+                if wait:
+                    raise _ReadStopped(wait) from None
+                self._job.reader = reader
+                verify = True
+                if cursor is not None:
+                    resume_before = cursor
+                    params.update(offset_id=cursor, limit=remaining)
+
     async def _process_job(self, job: ExportRequest) -> bool:
         try:
             logger.info(f"📝 Processing job {job.task_id} (chat {job.chat_id})")
@@ -1745,15 +1800,14 @@ class ExportWorker:
                                 await messages_for_send.aclose()
                         return True
 
+                except _ReadStopped as stopped:
+                    if stopped.wait_ms:
+                        return await self._maintenance(job, stopped.wait_ms)
+                    return True
                 except _FLOOD_WAIT_ERRORS as exc:
                     if sending or not self.router:
                         raise
-                    index = self._reader.account_index
-                    # Direct library calls can surface a wait outside guarded_invoke.
-                    if not (await self.router.status())[index]:
-                        await self.router.pause(index, _flood_seconds(exc))
-                    if await self.is_cancelled(job.task_id):
-                        raise ExportCancelled("cancelled during failover")
+                    await self._pause_reader(job, exc)
                     self._job.cache_scope = AsyncExitStack()
 
         except _ExportCancellationDeferred:
@@ -1916,8 +1970,8 @@ class ExportWorker:
             if exact:
                 gap_from_dt = max(gap_from_dt, exact[0])
                 gap_to_dt = min(gap_to_dt, exact[1])
-            iter_msgs = self._reader.get_chat_history(
-                chat_id=job.chat_id,
+            iter_msgs = self._read_history(
+                job, chat_id=job.chat_id,
                 limit=0,
                 offset_id=0,
                 min_id=0,
@@ -2057,8 +2111,8 @@ class ExportWorker:
             if msg.id > latest_new_id:
                 latest_new_id = msg.id
 
-        iter_step1 = self._reader.get_chat_history(
-            chat_id=job.chat_id,
+        iter_step1 = self._read_history(
+            job, chat_id=job.chat_id,
             limit=job.limit,
             offset_id=0,
             min_id=cache_max_id,
@@ -2094,8 +2148,8 @@ class ExportWorker:
         logger.info(f"    Found {len(missing)} gaps: {missing}")
 
         for gap_low, gap_high in missing:
-            iter_gap = self._reader.get_chat_history(
-                chat_id=job.chat_id,
+            iter_gap = self._read_history(
+                job, chat_id=job.chat_id,
                 limit=0,
                 offset_id=gap_high + 1,
                 min_id=gap_low - 1,
@@ -2134,8 +2188,8 @@ class ExportWorker:
             cache_min_id = min(r[0] for r in (refreshed_coverage or effective_ranges))
             logger.info(f"    Cache min ID: {cache_min_id}")
             if cache_min_id > 1:
-                iter_older = self._reader.get_chat_history(
-                    chat_id=job.chat_id,
+                iter_older = self._read_history(
+                    job, chat_id=job.chat_id,
                     limit=0,
                     offset_id=cache_min_id,
                     min_id=0,
@@ -2279,8 +2333,8 @@ class ExportWorker:
         # перевалит за total и прогресс-бар зафиксируется на 100% раньше времени.
 
         try:
-            async for message in self._reader.get_chat_history(
-                chat_id=job.chat_id,
+            async for message in self._read_history(
+                job, chat_id=job.chat_id,
                 limit=job.limit,
                 offset_id=job.offset_id,
                 min_id=0,
@@ -2737,6 +2791,7 @@ class ExportWorker:
                         continue
 
                     if self.router:
+                        self.router.rewarm()
                         _, _, wait = await self.router.status()
                         if wait:
                             await asyncio.sleep(min(2, wait / 1000))

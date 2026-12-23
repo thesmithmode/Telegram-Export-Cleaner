@@ -39,10 +39,43 @@ public class SupportMessages {
     }
 
     public void incoming(long owner, String text) {
+        String request = UUID.randomUUID().toString();
+        // Retry a transient SQLite failure once with the same key, including an ambiguous commit.
+        try {
+            recordIncoming(owner, text, request);
+        } catch (org.springframework.dao.TransientDataAccessException busy) {
+            recordIncoming(owner, text, request);
+        }
+    }
+
+    private void recordIncoming(long owner, String text, String request) {
         db.update("""
                 INSERT INTO support_messages(request_id,owner,source,body,status)
-                VALUES(?,?,'user',?,'RECEIVED')
-                """, UUID.randomUUID().toString(), owner, text);
+                VALUES(?,?,'user',?,'RECEIVED') ON CONFLICT(request_id) DO NOTHING
+                """, request, owner, text);
+    }
+
+    record Pending(long owner, Integer report, String text) {}
+
+    void remember(long actor, String token, long owner, Integer report, String body) {
+        db.update("""
+                INSERT INTO support_prompts(actor,token,owner,report_id,body)
+                VALUES(?,?,?,?,?)
+                """, actor, token, owner, report, body);
+    }
+
+    Pending take(long actor, String token) {
+        // SQLite serializes the claim, including across restarts and duplicate callbacks.
+        return db.query("""
+                DELETE FROM support_prompts WHERE actor=? AND token=? AND expires>unixepoch()
+                RETURNING owner,report_id,body
+                """, r -> r.next() ? new Pending(r.getLong(1), (Integer) r.getObject(2), r.getString(3)) : null,
+                actor, token);
+    }
+
+    @org.springframework.scheduling.annotation.Scheduled(fixedDelay = 60000)
+    void purgeExpired() {
+        db.update("DELETE FROM support_prompts WHERE expires<=unixepoch()");
     }
 
     String recipient(long owner) {
