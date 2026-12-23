@@ -138,7 +138,9 @@ class RecapReminders {
                 LEFT JOIN recap_overrides personal ON personal.owner=r.owner AND personal.plan_id=p.id
                 WHERE r.cancelled=1 AND r.pending_plan IS NOT NULL
                   AND r.expires<=? AND r.expires>? AND r.notice_after<=?
-                  AND p.enabled=1 AND p.price>0 AND (SELECT paused FROM recap_sales WHERE id=1)=0
+                  AND (p.enabled=1 OR (p.id='pro' AND EXISTS (
+                      SELECT 1 FROM recap_plans WHERE enabled=1 AND price>0)))
+                  AND p.price>0 AND (SELECT paused FROM recap_sales WHERE id=1)=0
                   AND NOT EXISTS(SELECT 1 FROM recap_orders o WHERE o.owner=r.owner AND o.refunded=0
                       AND o.charge IS NOT NULL AND o.expires>?)
                 """;
@@ -151,8 +153,11 @@ class RecapReminders {
         if (due.isEmpty()) return;
         var invite = due.getFirst();
         var language = users.resolveLanguage(invite.owner());
-        var button = InlineKeyboardButton.builder().text(i18n.msg(language, "bot.ai.sub_pay", invite.price()))
-                .callbackData("ai:plan:" + invite.plan()).build();
+        boolean retired = "pro".equals(invite.plan());
+        var button = InlineKeyboardButton.builder()
+                .text(retired ? i18n.msg(language, "bot.subui.plans")
+                        : i18n.msg(language, "bot.ai.sub_pay", invite.price()))
+                .callbackData(retired ? "ai:plans" : "ai:plan:" + invite.plan()).build();
         var menu = InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(button)).build();
         // Settings, price, allowance or a new payment may change while preparing
         // the message. A stale offer must not consume the week-long notice slot.
@@ -165,7 +170,8 @@ class RecapReminders {
                 """, now + RETRY_DELAY, invite.owner(), invite.expires(), invite.plan(),
                 now, now - 7 * DAY, now, now, invite.price(), invite.quota()) != 1) return;
         var outcome = messenger.trySendWithKeyboardOutcome(invite.owner(),
-                i18n.msg(language, "bot.ai.sub_invoice", invite.plan(), invite.quota()), menu);
+                retired ? i18n.msg(language, "bot.ai.sub_retired")
+                        : i18n.msg(language, "bot.ai.sub_invoice", invite.plan(), invite.quota()), menu);
         if (outcome != BotMessenger.SendOutcome.RETRYABLE_FAILURE) {
             db.update("""
                     UPDATE recap_recurring SET notice_after=? WHERE owner=? AND expires=?

@@ -11,7 +11,10 @@ import java.util.UUID;
 /** Persistence for Telegram Stars recurring billing and the owner's selected plan. */
 @Service
 class RecapSubscriptions {
-    record Plan(String id, int price, int quota, int revision, int quotaDelta) {
+    record Plan(String id, int price, int quota, int revision, int quotaDelta, int scheduleLimit) {
+        Plan(String id, int price, int quota, int revision, int quotaDelta) {
+            this(id, price, quota, revision, quotaDelta, 1);
+        }
         Plan(String id, int price, int quota, int revision) {
             this(id, price, quota, revision, 0);
         }
@@ -43,12 +46,12 @@ class RecapSubscriptions {
     RecapSubscriptions(JdbcTemplate db) { this.db = db; }
 
     private static final String CATALOG = """
-            SELECT p.id,p.price,p.quota,p.revision,COALESCE(o.quota-p.quota,0)
+            SELECT p.id,p.price,p.quota,p.revision,COALESCE(o.quota-p.quota,0),p.schedule_limit
             FROM recap_plans p LEFT JOIN recap_overrides o ON o.owner=? AND o.plan_id=p.id
             WHERE p.enabled=1 AND p.price>0
             """;
     private static final org.springframework.jdbc.core.RowMapper<Plan> PLAN =
-            (rs,n) -> new Plan(rs.getString(1),rs.getInt(2),rs.getInt(3),rs.getInt(4),rs.getInt(5));
+            (rs,n) -> new Plan(rs.getString(1),rs.getInt(2),rs.getInt(3),rs.getInt(4),rs.getInt(5),rs.getInt(6));
 
     java.util.List<Plan> plans() { return plans(null); }
     java.util.List<Plan> plans(Long owner) {
@@ -139,14 +142,14 @@ class RecapSubscriptions {
     String checkout(long owner, Plan plan) {
         String payload = "rs." + UUID.randomUUID();
         int created = db.update("""
-                INSERT INTO recap_checkouts(payload,owner,plan_id,price,quota,revision,plan_price,quota_delta)
-                SELECT ?,buyer,id,price,quota,revision,price,? FROM recap_plans CROSS JOIN (SELECT ? AS buyer)
-                WHERE id=? AND revision=? AND enabled=1 AND price>0
+                INSERT INTO recap_checkouts(payload,owner,plan_id,price,quota,revision,plan_price,quota_delta,schedule_limit)
+                SELECT ?,buyer,id,price,quota,revision,price,?,schedule_limit FROM recap_plans CROSS JOIN (SELECT ? AS buyer)
+                WHERE id=? AND revision=? AND enabled=1 AND price>0 AND price=? AND quota=? AND schedule_limit=?
                     AND (SELECT paused FROM recap_sales WHERE id=1)=0
                     AND %s
                     AND NOT EXISTS(SELECT 1 FROM recap_checkouts WHERE owner=buyer AND reserved_until>unixepoch())
                 """.formatted(initialAllowed("buyer")), payload, plan.quotaDelta(),
-                owner, plan.id(), plan.revision());
+                owner, plan.id(), plan.revision(), plan.price(), plan.quota(), plan.scheduleLimit());
         if (created != 1) throw new AiVault.Unavailable();
         return payload;
     }
@@ -179,20 +182,20 @@ class RecapSubscriptions {
     private String replace(long owner, Plan target, State active, boolean restart) {
         String payload = (restart ? "rs.refresh." : "rs.") + UUID.randomUUID();
         int created = db.update("""
-                INSERT INTO recap_checkouts(payload,owner,plan_id,price,quota,revision,plan_price,order_id,replaces_charge,quota_delta)
-                SELECT ?,r.owner,?,?,?,?,?,o.id,r.charge,?
+                INSERT INTO recap_checkouts(payload,owner,plan_id,price,quota,revision,plan_price,order_id,replaces_charge,quota_delta,schedule_limit)
+                SELECT ?,r.owner,?,?,?,?,?,o.id,r.charge,?,?
                 FROM recap_recurring r JOIN recap_orders o ON o.owner=r.owner AND r.expires=o.expires
                   AND o.plan_id=r.plan_id AND o.refunded=0 AND o.charge IS NOT NULL
                   AND (o.contract_charge IS NULL OR o.contract_charge=r.charge)
                 WHERE r.owner=? AND r.expires>unixepoch() AND r.expires<=unixepoch()+2592000
                   AND r.charge=? AND r.expires=? AND r.updated=? AND %s
-                  AND EXISTS(SELECT 1 FROM recap_plans WHERE id=? AND enabled=1 AND revision=?)
+                  AND EXISTS(SELECT 1 FROM recap_plans WHERE id=? AND enabled=1 AND revision=? AND price=? AND quota=? AND schedule_limit=?)
                   AND CASE WHEN ? THEN (%s) ELSE r.plan_id<>? AND COALESCE(o.plan_price,o.price)<? END
                   AND (SELECT paused FROM recap_sales WHERE id=1)=0 AND NOT EXISTS(
                     SELECT 1 FROM recap_checkouts WHERE owner=r.owner AND reserved_until>unixepoch())
                 LIMIT 1
-                """.formatted(REPLACEMENT_SAFE, EXHAUSTED), payload, target.id(), target.price(), target.quota(), target.revision(), target.price(), target.quotaDelta(),
-                owner, active.charge(), active.expires(), active.updated(), target.id(), target.revision(),
+                """.formatted(REPLACEMENT_SAFE, EXHAUSTED), payload, target.id(), target.price(), target.quota(), target.revision(), target.price(), target.quotaDelta(), target.scheduleLimit(),
+                owner, active.charge(), active.expires(), active.updated(), target.id(), target.revision(), target.price(), target.quota(), target.scheduleLimit(),
                 restart, target.id(), target.price());
         if (created != 1) throw new AiVault.Unavailable();
         return payload;

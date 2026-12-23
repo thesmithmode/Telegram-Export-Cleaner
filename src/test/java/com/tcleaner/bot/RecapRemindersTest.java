@@ -85,6 +85,18 @@ class RecapRemindersTest {
     }
 
     @Test
+    void retiredProOpensTheCatalogWithoutCreatingAnInvoice() {
+        when(passes.recurringEnabled()).thenReturn(true);
+        db.update("""
+                INSERT INTO recap_recurring(owner,plan_id,charge,expires,cancelled,pending_plan)
+                VALUES(42,'max','charge',?,1,'pro')
+                """, NOW.getEpochSecond());
+        worker(0).sendNext();
+        verify(messenger).trySendWithKeyboardOutcome(eq(42L), contains("Pro"),
+                argThat(menu -> "ai:plans".equals(menu.getKeyboard().getFirst().getFirst().getCallbackData())));
+    }
+
+    @Test
     void changedPriceNeedsNewConsentAtExpiryAndRetriesOnlyUndeliveredNotice() {
         when(passes.recurringEnabled()).thenReturn(true);
         db.update("""

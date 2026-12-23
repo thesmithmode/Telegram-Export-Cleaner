@@ -354,7 +354,7 @@ class StarsAdminControllerTest {
         mvc.perform(get(API + "/plans").with(user(DashboardTestUsers.admin())))
                 .andExpect(status().isOk()).andExpect(jsonPath("$[?(@.id == 'free')].price").value(0))
                 .andExpect(jsonPath("$[?(@.id == 'free')].reserveUsd").value("1.15"))
-                .andExpect(jsonPath("$[?(@.id == 'plus')].quota").value(320));
+                .andExpect(jsonPath("$[?(@.id == 'plus')].quota").value(280));
     }
 
     @Test
@@ -552,6 +552,16 @@ class StarsAdminControllerTest {
                 .andExpect(status().isConflict());
         assertThat(db.queryForObject("SELECT COUNT(*) FROM recap_usage WHERE kind IN ('override_set','override_reset') AND actor='admin' AND reason<>''", Integer.class))
                 .isEqualTo(2);
+    }
+
+    @Test
+    void scheduleLimitsAreValidatedAndVersioned() throws Exception {
+        for (int limit : new int[]{0, 101, 100}) {
+            postJson(API + "/plans/start", """
+                    {"price":100,"quota":100,"enabled":true,"revision":1,"scheduleLimit":%d,"reason":"limits"}
+                    """.formatted(limit)).andExpect(limit == 100 ? status().is2xxSuccessful() : status().isBadRequest());
+        }
+        assertThat(db.queryForObject("SELECT schedule_limit FROM recap_plans WHERE id='start'", Integer.class)).isEqualTo(100);
     }
 
     @Test

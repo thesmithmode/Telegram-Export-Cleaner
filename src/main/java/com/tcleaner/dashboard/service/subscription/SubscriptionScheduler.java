@@ -65,6 +65,7 @@ public class SubscriptionScheduler {
         MDC.put("scheduler", "subscription");
         cyclesCounter.increment();
         try {
+            subscriptionService.reconcileScheduleLimits();
             long budget = 100 - jobProducer.getSubscriptionQueueLength();
             if (budget <= 0) {
                 log.debug("Subscription backlog full; deferring new subscriptions");
@@ -112,8 +113,7 @@ public class SubscriptionScheduler {
             Instant from;
             if (sub.isDispatchPending()) {
                 // Recreate exactly the same interval after a crash or a lost Redis reply.
-                if (!repository.existsByIdAndVersionAndStatusAndDispatchPendingTrue(sub.getId(), sub.getVersion(),
-                        com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE)) {
+                if (!subscriptionService.mayDispatchPending(sub.getId(), sub.getVersion())) {
                     return false;
                 }
                 startedAt = sub.getLastRunAt();

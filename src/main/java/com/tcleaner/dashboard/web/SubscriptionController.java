@@ -72,7 +72,12 @@ public class SubscriptionController {
         this.eligibility = eligibility;
     }
 
-    public record SubscriptionPage(List<SubscriptionDto> content, int number, int totalPages, long totalElements) {}
+    @org.springframework.web.bind.annotation.ExceptionHandler(SubscriptionService.ScheduleLimitReached.class)
+    public ResponseEntity<Map<String, String>> limitReached() {
+        return ResponseEntity.status(CONFLICT).body(Map.of("code", "SCHEDULE_LIMIT"));
+    }
+
+    public record SubscriptionPage(List<SubscriptionDto> content, int number, int totalPages, long totalElements, Long activeCount, Integer scheduleLimit) {}
 
     @GetMapping(params = "page")
     public SubscriptionPage listPage(
@@ -92,7 +97,9 @@ public class SubscriptionController {
         var result = userId == null ? subscriptionService.listAll(request)
                 : subscriptionService.listForUser(userId, request);
         return new SubscriptionPage(toDtoList(result.getContent()), result.getNumber(),
-                result.getTotalPages(), result.getTotalElements());
+                result.getTotalPages(), result.getTotalElements(),
+                userId == null ? null : subscriptionService.activeCount(userId),
+                userId == null ? null : subscriptionService.scheduleLimit(userId));
     }
 
     @GetMapping(params = "!page")
@@ -163,10 +170,12 @@ public class SubscriptionController {
                     request.sinceDate());
         } catch (IllegalArgumentException e) {
             throw new ResponseStatusException(BAD_REQUEST, e.getMessage());
+        } catch (SubscriptionService.ScheduleLimitReached e) {
+            throw e;
         } catch (IllegalStateException e) {
             throw new ResponseStatusException(CONFLICT, e.getMessage());
         } catch (org.springframework.dao.DataIntegrityViolationException e) {
-            throw new ResponseStatusException(CONFLICT, "user already has an active subscription");
+            throw new ResponseStatusException(CONFLICT, "Subscription conflict");
         }
         String display = formatChatDisplay(chat);
         SubscriptionDto dto = SubscriptionDto.fromEntity(created, display);
@@ -198,6 +207,8 @@ public class SubscriptionController {
         try {
             ChatSubscription resumed = subscriptionService.resume(sub.getId());
             return SubscriptionDto.fromEntity(resumed, getChatDisplay(resumed.getChatRefId()));
+        } catch (SubscriptionService.ScheduleLimitReached e) {
+            throw e;
         } catch (IllegalStateException e) {
             throw new ResponseStatusException(CONFLICT, e.getMessage());
         } catch (NoSuchElementException e) {

@@ -28,7 +28,7 @@
               data-edit=#{stars.edit},data-no-rights=#{stars.noRights},data-reason=#{stars.reason},
               data-reserve=#{stars.reserve},data-revenue=#{stars.revenue},data-enabled=#{stars.enabled},
               data-disabled=#{stars.disabled},data-owner=#{stars.owner},data-plan=#{stars.plan},
-              data-until=#{stars.until},data-remaining=#{stars.remaining},data-quota=#{stars.quota},
+              data-until=#{stars.until},data-remaining=#{stars.remaining},data-schedules=#{dashboard.subscriptions.title},data-quota=#{stars.quota},
               data-kind=#{stars.kind},data-delta=#{stars.delta},data-date=#{stars.date},data-actor=#{stars.actor},
               data-refresh=#{stars.refresh},data-search=#{stars.search},data-gift-title=#{stars.giftTitle},
               data-operation=#{stars.operation},data-days=#{stars.days},data-ready=#{stars.ready},
@@ -138,7 +138,7 @@
         <h2><span th:text="#{stars.plans}">Plans</span> <button class="stars-hint" type="button" aria-expanded="false" th:attr="aria-label=#{stars.planHelp}">?</button><span class="stars-tip" role="tooltip" hidden th:text="#{stars.planHelp}"></span></h2>
         <div class="stars-ledger" id="stars-plans-ledger" hidden>
             <table id="stars-plans-table"><thead><tr><th th:text="#{stars.plan}">Plan</th>
-                <th th:text="#{stars.price}">Price (Stars)</th><th th:text="#{stars.quota}">Tokens</th>
+                <th th:text="#{stars.price}">Price (Stars)</th><th th:text="#{stars.quota}">Tokens</th><th th:text="#{dashboard.subscriptions.title}">Schedules</th>
                 <th th:text="#{stars.reserve} + ' (USD)'">Reserve (USD)</th><th th:text="#{stars.revenue}">Revenue (USD)</th>
                 <th th:text="#{stars.enabled}">Enabled</th><th></th></tr></thead>
                 <tbody id="stars-plans-body"></tbody></table>

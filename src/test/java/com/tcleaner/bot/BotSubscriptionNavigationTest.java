@@ -58,6 +58,7 @@ class BotSubscriptionNavigationTest {
     @BeforeEach
     void configureTelegram() {
         ReflectionTestUtils.setField(commands, "sessions", sessions);
+        when(subscriptions.scheduleLimit(OWNER)).thenReturn(5);
         when(users.resolveLanguage(OWNER)).thenReturn(BotLanguage.RU);
         when(messenger.tryEditMessage(anyLong(), anyInt(), anyString(), any())).thenAnswer(invocation -> {
             text = invocation.getArgument(2);
@@ -118,7 +119,7 @@ class BotSubscriptionNavigationTest {
     }
 
     @Test
-    void replacingPausedSubscriptionExplainsWhatWillHappenAndCanBeCancelled() {
+    void pausedSubscriptionRemainsAvailableAndNewScheduleCanBeCancelled() {
         var paused = saved(SubscriptionStatus.PAUSED);
         when(subscriptions.listForUser(OWNER)).thenReturn(List.of(paused));
         when(subscriptions.findOwned(OWNER, paused.getId())).thenReturn(Optional.of(paused));
@@ -141,7 +142,7 @@ class BotSubscriptionNavigationTest {
         click("00–09");
         click("10:05");
         click("🔗 Сохранять ссылки");
-        assertThat(text).contains("10:05 МСК", "Приостановленное расписание будет архивировано.");
+        assertThat(text).contains("10:05 МСК").doesNotContain("будет архивировано");
 
         click("❌ Отмена");
         click("⏸ @older_chat");
@@ -163,6 +164,7 @@ class BotSubscriptionNavigationTest {
 
     @Test
     void aStatusChangeBetweenShowingAndClickingTheCardDoesNotRepeatTheOldAction() {
+        when(subscriptions.scheduleLimit(OWNER)).thenReturn(1);
         var active = saved(SubscriptionStatus.ACTIVE);
         when(subscriptions.listForUser(OWNER)).thenReturn(List.of(active));
         when(subscriptions.findOwned(OWNER, active.getId()))
@@ -171,7 +173,7 @@ class BotSubscriptionNavigationTest {
                 Chat.builder().chatIdRaw("@older_chat").build()));
 
         push(BotSubscriptionCommands.OPEN);
-        assertThat(labels()).containsExactly("🟢 @older_chat", "🏠 Главное меню");
+        assertThat(labels()).containsExactly("🟢 @older_chat", i18n.msg(BotLanguage.RU, "bot.subui.plans"), "🏠 Главное меню");
         click("🟢 @older_chat");
         click("⏸ На паузу");
 
@@ -266,7 +268,7 @@ class BotSubscriptionNavigationTest {
     }
 
     @Test
-    void listsPausedAndActiveWithoutOfferingAnotherSubscription() {
+    void listsPausedAndActiveAndOffersAnotherSubscriptionBelowLimit() {
         var paused = saved(SubscriptionStatus.PAUSED);
         var active = com.tcleaner.dashboard.domain.ChatSubscription.builder()
                 .id(4L).chatRefId(9L).botUserId(OWNER)
@@ -275,7 +277,39 @@ class BotSubscriptionNavigationTest {
 
         push(BotSubscriptionCommands.OPEN);
 
-        assertThat(labels()).containsExactly("⏸ 8", "🟢 9", "🏠 Главное меню");
+        assertThat(labels()).containsExactly("⏸ 8", "🟢 9", "➕ Добавить расписание", "🏠 Главное меню");
+    }
+
+    @Test
+    void listPaginatesAndCountsOnlyActiveSchedules() {
+        var rows = java.util.stream.IntStream.range(0, 12).mapToObj(i ->
+                ChatSubscription.builder().id((long) i + 1).chatRefId((long) i + 100)
+                        .botUserId(OWNER).periodHours(24).desiredTimeMsk("09:00")
+                        .status(i == 0 ? SubscriptionStatus.ACTIVE : SubscriptionStatus.PAUSED).build()).toList();
+        when(subscriptions.listForUser(OWNER)).thenReturn(rows);
+        push(BotSubscriptionCommands.OPEN);
+        assertThat(text).contains(i18n.msg(BotLanguage.RU, "bot.subui.usage", 1, 5));
+        assertThat(labels()).contains("➕ Добавить расписание",
+                i18n.msg(BotLanguage.RU, "bot.subui.next"));
+        click(i18n.msg(BotLanguage.RU, "bot.subui.next"));
+        assertThat(labels()).contains("⏸ 110", "⏸ 111", i18n.msg(BotLanguage.RU, "bot.subui.previous"))
+                .doesNotContain("⏸ 109");
+        click(i18n.msg(BotLanguage.RU, "bot.subui.previous"));
+        assertThat(labels()).contains("⏸ 109");
+    }
+
+    @Test
+    void fullLimitOffersPlansAndBlocksDirectCreation() {
+        when(subscriptions.scheduleLimit(OWNER)).thenReturn(1);
+        when(subscriptions.listForUser(OWNER)).thenReturn(List.of(saved(SubscriptionStatus.ACTIVE)));
+        push(BotSubscriptionCommands.OPEN);
+        assertThat(text).contains(i18n.msg(BotLanguage.RU, "bot.subui.usage", 1, 1));
+        assertThat(labels()).doesNotContain("➕ Добавить расписание");
+        var plan = markup.getKeyboard().stream().flatMap(List::stream)
+                .filter(button -> "ai:plans".equals(button.getCallbackData())).findFirst();
+        assertThat(plan).isPresent();
+        assertThat(commands.handle(message("/subscribe @channel_new 24 09:00", OWNER))).isTrue();
+        verify(chats, never()).upsert(anyString(), anyString(), any(), any(), any());
     }
 
     @Test
@@ -285,7 +319,7 @@ class BotSubscriptionNavigationTest {
         when(subscriptions.findOwned(OWNER, archived.getId())).thenReturn(Optional.of(archived));
 
         push(BotSubscriptionCommands.OPEN);
-        assertThat(text).isEqualTo("У вас пока нет выгрузок по расписанию.");
+        assertThat(text).contains("У вас пока нет выгрузок по расписанию.");
         push(BotSubscriptionCommands.OPEN);
         click("🟢 8");
         verify(messenger).send(OWNER, "Расписание не найдено.");
@@ -435,19 +469,19 @@ class BotSubscriptionNavigationTest {
     }
 
     @Test
-    void replacementConfirmationIdentifiesExactlyThePausedSubscriptionOnTheReview() {
+    void creatingWithAPausedSubscriptionDoesNotReplaceIt() {
         var paused = saved(SubscriptionStatus.PAUSED);
         when(subscriptions.listForUser(OWNER)).thenReturn(List.of(paused));
         when(chats.upsert(anyString(), anyString(), any(), any(), any()))
                 .thenReturn(Chat.builder().id(90L).build());
-        when(subscriptions.createReviewed(OWNER, 90L, 24, "09:00", false, paused.getId()))
+        when(subscriptions.createReviewed(OWNER, 90L, 24, "09:00", false, null))
                 .thenReturn(saved(SubscriptionStatus.ACTIVE));
 
         assertThat(commands.handle(message("/subscribe @channel_new 24 09:00", OWNER))).isTrue();
         click("📄 Без ссылок");
-        assertThat(text).contains("Приостановленное расписание будет архивировано.");
+        assertThat(text).doesNotContain("будет архивировано");
         click("✅ Добавить расписание");
-        verify(subscriptions).createReviewed(OWNER, 90L, 24, "09:00", false, paused.getId());
+        verify(subscriptions).createReviewed(OWNER, 90L, 24, "09:00", false, null);
     }
 
     @Test

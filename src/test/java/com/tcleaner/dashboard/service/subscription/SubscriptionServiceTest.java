@@ -60,6 +60,9 @@ class SubscriptionServiceTest {
     private EntityManager entityManager;
 
     @Autowired
+    private org.springframework.jdbc.core.JdbcTemplate jdbc;
+
+    @Autowired
     private BotUserUpserter botUsers;
 
     @MockitoBean
@@ -497,14 +500,12 @@ class SubscriptionServiceTest {
 
         assertThatThrownBy(() -> subscriptionService.create(BOT_USER_ID, chatRefId, 48, "10:00", sinceDate))
                 .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("active subscription");
+                .hasMessage("SCHEDULE_LIMIT");
     }
 
-    // ─── Behavior: PAUSED auto-архивируется при create новой ────────────────
-
     @Test
-    @DisplayName("create когда у юзера есть PAUSED → старая ARCHIVED, новая ACTIVE (auto-archive)")
-    void createWhenPausedExists_archivesAndCreates() {
+    @DisplayName("create сохраняет предыдущую PAUSED-подписку")
+    void createWhenPausedExists_preservesAndCreates() {
         Instant sinceDate = Instant.now().minusSeconds(3600);
         ChatSubscription oldSub = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", sinceDate);
         subscriptionService.pause(oldSub.getId());
@@ -514,7 +515,7 @@ class SubscriptionServiceTest {
         assertThat(newSub.getId()).isNotEqualTo(oldSub.getId());
         assertThat(newSub.getStatus()).isEqualTo(SubscriptionStatus.ACTIVE);
         ChatSubscription reloadedOld = subscriptionRepo.findById(oldSub.getId()).orElseThrow();
-        assertThat(reloadedOld.getStatus()).isEqualTo(SubscriptionStatus.ARCHIVED);
+        assertThat(reloadedOld.getStatus()).isEqualTo(SubscriptionStatus.PAUSED);
     }
 
     @Test
@@ -588,7 +589,7 @@ class SubscriptionServiceTest {
         // Теперь пытаемся восстановить вторую — но первая уже ACTIVE
         assertThatThrownBy(() -> subscriptionService.resume(savedSecond.getId()))
                 .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("active subscription");
+                .hasMessage("SCHEDULE_LIMIT");
     }
 
     @Test
@@ -758,19 +759,155 @@ class SubscriptionServiceTest {
     }
 
     @Test
-    void reviewedCreationOnlyReplacesTheExactPausedSubscription() {
+    void reviewedCreationPreservesPausedSchedulesEvenWithStaleReview() {
         var old = subscriptionService.createReviewed(BOT_USER_ID, chatRefId, 24, "10:00", false, null);
         subscriptionService.pause(old.getId());
         var next = subscriptionService.createReviewed(BOT_USER_ID, chatRefId, 48, "11:00", true, old.getId());
         assertThat(next.isPreserveLinks()).isTrue();
         assertThat(subscriptionService.findById(old.getId()).orElseThrow().getStatus())
-                .isEqualTo(SubscriptionStatus.ARCHIVED);
-        subscriptionService.pause(next.getId());
-        assertThatThrownBy(() -> subscriptionService.createReviewed(
-                BOT_USER_ID, chatRefId, 24, "12:00", false, old.getId()))
-                .isInstanceOf(IllegalStateException.class);
-        assertThat(subscriptionService.findById(next.getId()).orElseThrow().getStatus())
                 .isEqualTo(SubscriptionStatus.PAUSED);
+        subscriptionService.pause(next.getId());
+        var third = subscriptionService.createReviewed(BOT_USER_ID, chatRefId, 24, "12:00", false, old.getId());
+        assertThat(third.getStatus()).isEqualTo(SubscriptionStatus.ACTIVE);
+        assertThat(subscriptionRepo.findAllByBotUserIdAndStatus(BOT_USER_ID, SubscriptionStatus.PAUSED))
+                .extracting(ChatSubscription::getId).containsExactlyInAnyOrder(old.getId(), next.getId());
+    }
+
+    private void paidOrder(String id, int limit, long expiresOffset, boolean refunded, boolean paid) {
+        jdbc.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,refunded,schedule_limit)
+                VALUES(?,?,10,10,1024,unixepoch(),10,?,unixepoch()+?,?,?)
+                """, id, BOT_USER_ID, paid ? id : null, expiresOffset, refunded ? 1 : 0, limit);
+    }
+
+    @Test
+    void limitUsesOnlySettledCurrentNonRefundedPeriods() {
+        assertThat(subscriptionService.scheduleLimit(BOT_USER_ID)).isEqualTo(1);
+        paidOrder("unpaid-schedule", 9, 1000, false, false);
+        paidOrder("refunded-schedule", 8, 1000, true, true);
+        paidOrder("expired-schedule", 7, 0, false, true);
+        paidOrder("queued-schedule", 6, 2595600, false, true);
+        assertThat(subscriptionService.scheduleLimit(BOT_USER_ID)).isEqualTo(1);
+        paidOrder("current-schedule", 3, 2591999, false, true);
+        paidOrder("other-current-schedule", 2, 1000, false, true);
+        assertThat(subscriptionService.scheduleLimit(BOT_USER_ID)).isEqualTo(3);
+        jdbc.update("UPDATE recap_orders SET refunded=1 WHERE id='current-schedule'");
+        assertThat(subscriptionService.scheduleLimit(BOT_USER_ID)).isEqualTo(2);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {1, 5, 20, 100})
+    void activeScheduleBoundaryAndRelease(int limit) {
+        if (limit > 1) paidOrder("paid-" + limit, limit, 3600, false, true);
+        var first = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null);
+        for (int i = 1; i < limit; i++) {
+            subscriptionService.create(BOT_USER_ID, chatRefId, 24, "10:00", null);
+        }
+        assertThat(subscriptionService.activeCount(BOT_USER_ID)).isEqualTo(limit);
+        assertThatThrownBy(() -> subscriptionService.create(BOT_USER_ID, chatRefId, 24, "11:00", null))
+                .isInstanceOf(SubscriptionService.ScheduleLimitReached.class);
+        subscriptionService.pause(first.getId());
+        var replacement = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "12:00", null);
+        assertThatThrownBy(() -> subscriptionService.resume(first.getId()))
+                .isInstanceOf(SubscriptionService.ScheduleLimitReached.class);
+        subscriptionService.pause(replacement.getId());
+        subscriptionService.resume(first.getId());
+        assertThat(subscriptionService.activeCount(BOT_USER_ID)).isEqualTo(limit);
+        if (limit > 1) {
+            jdbc.update("UPDATE recap_orders SET refunded=1 WHERE owner=?", BOT_USER_ID);
+            subscriptionService.reconcileScheduleLimits();
+            subscriptionService.reconcileScheduleLimits();
+            assertThat(subscriptionService.activeCount(BOT_USER_ID)).isOne();
+            assertThat(subscriptionService.listForUser(BOT_USER_ID)).hasSize(limit + 1);
+        }
+    }
+
+    @Test
+    void createResumeAndExpiryRespectAllowanceWithoutDeletingSchedules() {
+        paidOrder("schedule-upgrade", 2, 1000, false, true);
+        var first = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null);
+        var second = subscriptionService.create(BOT_USER_ID, chatRefId, 48, "10:00", null);
+        assertThatThrownBy(() -> subscriptionService.create(BOT_USER_ID, chatRefId, 72, "11:00", null))
+                .isInstanceOf(IllegalStateException.class).hasMessage("SCHEDULE_LIMIT");
+        subscriptionService.pause(second.getId());
+        subscriptionService.resume(second.getId());
+        // The scheduler reads the committed version after the resume transaction.
+        entityManager.flush();
+        entityManager.clear();
+        var current = subscriptionRepo.findById(second.getId()).orElseThrow();
+        assertThat(subscriptionService.claimRun(current.getId(), current.getVersion(), Instant.now(), null)).isTrue();
+        jdbc.update("UPDATE recap_orders SET expires=unixepoch() WHERE id='schedule-upgrade'");
+        subscriptionService.reconcileScheduleLimits();
+        assertThat(subscriptionRepo.findById(first.getId()).orElseThrow().getStatus()).isEqualTo(SubscriptionStatus.ACTIVE);
+        var paused = subscriptionRepo.findById(second.getId()).orElseThrow();
+        assertThat(paused.getStatus()).isEqualTo(SubscriptionStatus.PAUSED);
+        assertThat(paused.isDispatchPending()).isFalse();
+        assertThat(paused.isDispatchRevoked()).isTrue();
+        assertThatThrownBy(() -> subscriptionService.resume(second.getId()))
+                .isInstanceOf(IllegalStateException.class).hasMessage("SCHEDULE_LIMIT");
+    }
+
+    @Test
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.NOT_SUPPORTED)
+    void simultaneousCreatesAndResumesCannotExceedTheFreeLimit() throws Exception {
+        var workers = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            var start = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.Callable<Boolean> create = () -> {
+                start.await();
+                try {
+                    subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null);
+                    return true;
+                } catch (IllegalStateException e) {
+                    assertThat(e).hasMessage("SCHEDULE_LIMIT");
+                    return false;
+                }
+            };
+            var a = workers.submit(create);
+            var b = workers.submit(create);
+            start.countDown();
+            assertThat(List.of(a.get(15, java.util.concurrent.TimeUnit.SECONDS),
+                    b.get(15, java.util.concurrent.TimeUnit.SECONDS))).containsExactlyInAnyOrder(true, false);
+            var first = subscriptionRepo.findAllByBotUserIdAndStatus(BOT_USER_ID, SubscriptionStatus.ACTIVE).getFirst();
+            subscriptionService.pause(first.getId());
+            var second = subscriptionService.create(BOT_USER_ID, chatRefId, 48, "10:00", null);
+            subscriptionService.pause(second.getId());
+            var resumeStart = new java.util.concurrent.CountDownLatch(1);
+            java.util.function.Function<Long, java.util.concurrent.Callable<Boolean>> resume = id -> () -> {
+                resumeStart.await();
+                try {
+                    subscriptionService.resume(id);
+                    return true;
+                } catch (IllegalStateException e) {
+                    assertThat(e).hasMessage("SCHEDULE_LIMIT");
+                    return false;
+                }
+            };
+            var c = workers.submit(resume.apply(first.getId()));
+            var d = workers.submit(resume.apply(second.getId()));
+            resumeStart.countDown();
+            assertThat(List.of(c.get(15, java.util.concurrent.TimeUnit.SECONDS),
+                    d.get(15, java.util.concurrent.TimeUnit.SECONDS))).containsExactlyInAnyOrder(true, false);
+            assertThat(subscriptionRepo.countByBotUserIdAndStatus(BOT_USER_ID, SubscriptionStatus.ACTIVE)).isEqualTo(1);
+        } finally {
+            workers.shutdownNow();
+            workers.awaitTermination(15, java.util.concurrent.TimeUnit.SECONDS);
+            subscriptionRepo.deleteAll(subscriptionRepo.findAllByBotUserId(BOT_USER_ID));
+            chatRepo.deleteById(chatRefId);
+            botUserRepo.deleteById(BOT_USER_ID);
+        }
+    }
+
+    @Test
+    void pendingDispatchRechecksExpiredAllowanceBeforeSending() {
+        paidOrder("pending-upgrade", 2, 1000, false, true);
+        subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null);
+        var second = subscriptionService.create(BOT_USER_ID, chatRefId, 48, "10:00", null);
+        assertThat(subscriptionService.claimRun(second.getId(), second.getVersion(), Instant.now(), null)).isTrue();
+        var pending = subscriptionRepo.findById(second.getId()).orElseThrow();
+        jdbc.update("UPDATE recap_orders SET refunded=1 WHERE id='pending-upgrade'");
+        assertThat(subscriptionService.mayDispatchPending(second.getId(), pending.getVersion())).isFalse();
+        assertThat(subscriptionRepo.findById(second.getId()).orElseThrow().getStatus()).isEqualTo(SubscriptionStatus.PAUSED);
     }
 
     @Test
