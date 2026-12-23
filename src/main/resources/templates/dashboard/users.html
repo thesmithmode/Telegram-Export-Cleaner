@@ -1,10 +1,44 @@
 <!DOCTYPE html>
-<html lang="ru" xmlns:th="http://www.thymeleaf.org"
+<html lang="ru" xmlns:sec="http://www.thymeleaf.org/extras/spring-security" xmlns:th="http://www.thymeleaf.org"
       th:replace="~{dashboard/layout :: layout(title=#{users.title}, content=~{::users-content})}">
 <body>
 <div th:fragment="users-content" class="users">
     <div class="section-header"><h1 th:text="#{users.heading}">Пользователи</h1>
         <span class="count-badge" data-count-target="users"></span></div>
+    <th:block sec:authorize="hasRole('ADMIN')">
+        <button type="button" class="btn btn--primary" id="news-open">Объявления</button>
+        <dialog id="news" aria-labelledby="news-title">
+            <div class="support-actions">
+                <h2 id="news-title">Объявления</h2>
+                <button type="button" class="btn" id="news-close">Закрыть</button>
+            </div>
+            <p>Сообщение получат все зарегистрированные пользователи бота, кроме администратора.
+                Фильтры таблицы на рассылку не влияют.</p>
+            <label for="news-body">Текст от имени бота</label>
+            <textarea id="news-body" maxlength="4096" autocomplete="off" rows="5"></textarea>
+            <div class="support-actions">
+                <span class="tec-caption" id="news-count"></span>
+                <button type="button" class="btn" id="news-preview" disabled>Предпросмотр</button>
+            </div>
+            <section id="news-confirm" hidden>
+                <h3>Так увидят получатели</h3>
+                <p id="news-copy" dir="auto"></p>
+                <label><input type="checkbox" id="news-check" autocomplete="off"> <span id="news-audience"></span></label>
+                <div class="support-actions">
+                    <button type="button" class="btn" id="news-edit">Изменить</button>
+                    <button type="button" class="btn btn--primary" id="news-send" disabled>Отправить всем</button>
+                </div>
+            </section>
+            <p role="status" id="news-result"></p>
+            <div class="support-actions">
+                <h3>Последние рассылки</h3>
+                <button type="button" class="btn" id="news-refresh">Обновить</button>
+            </div>
+            <p class="tec-caption">Остановка отменяет оставшиеся отправки. Уже отправленные сообщения останутся в чатах.</p>
+            <div id="news-list"></div>
+        </dialog>
+        <script th:src="@{/dashboard/js/pages/announcements.js}" defer></script>
+    </th:block>
     <div th:replace="~{dashboard/fragments/period-filter :: period-filter}"></div>
     <p class="tec-caption" id="owner-metric-note" th:attr="data-all=#{stats.delivered},data-period=#{stats.processed},data-error=#{stars.error}"></p>
     <label for="owner-sort">Сортировка</label>

@@ -68,7 +68,8 @@
             const controls = el("div");
             function action(label, endpoint, enabled) {
                 const button = el("button", { type: "button", class: "btn", text: label });
-                const scope = endpoint === "god-mode" ? "Безлимитные пересказы и экспорт" : "Экспорт за всю историю";
+                const scope = endpoint === "god-mode" ? "Безлимитные пересказы и экспорт"
+                    : "Экспорт за всю историю без ограничения срока. Баланс токенов не меняется. Бот не отправит уведомление.";
                 button.onclick = () => change(label, scope, endpoint, { owner: Number(owner), enabled });
                 controls.append(button);
             }
@@ -100,7 +101,7 @@
                 const gift = { owner: Number(owner), planId: select.value, quota: Number(quota.value), days: Number(days.value),
                     reason: reason.value.trim(), fullHistory: history.checked };
                 return change("Выдать подарок", `${gift.planId} · Токенов: ${gift.quota} · Дней: ${gift.days}\n`
-                    + `Вся история: ${gift.fullHistory ? "да" : "нет"}\n${gift.reason}`, "gift", gift, { idempotencyKey: giftKey });
+                    + `Вся история: ${gift.fullHistory ? "да" : "нет"}\n${gift.reason}\nБот не отправит уведомление.`, "gift", gift, { idempotencyKey: giftKey });
             };
             const personal = el("form");
             const personalPlan = el("select", { "aria-label": "Тариф для персонального лимита" });
