@@ -442,6 +442,7 @@ public class StarsAdminController {
         String source = request.source();
         String planId = source.equals("free") ? "free" : request.planId();
         if (planId == null || planId.isBlank() || planId.length() > 40) throw new IllegalArgumentException("Invalid plan");
+        reserveWriter();
         String orderId = null;
         Integer quota;
         if (source.equals("free")) {
@@ -519,6 +520,7 @@ public class StarsAdminController {
                                          @RequestBody OverrideChange request) {
         requireOwner(principal);
         long user = owner(request.owner());
+        reserveWriter();
         String planId = validPlan(request.planId());
         String why = reason(request.reason());
         Integer previous = db.query("SELECT quota FROM recap_overrides WHERE owner=? AND plan_id=?",
@@ -595,6 +597,7 @@ public class StarsAdminController {
                                      @RequestHeader(name = "Idempotency-Key", required = false) String requestId) {
         requireOwner(principal);
         long user = owner(request.owner());
+        reserveWriter();
         String planId = validPlan(request.planId());
         if ("free".equals(planId) || request.quota() < 1 || request.quota() > 10000 || request.days() < 1 || request.days() > 3650) {
             throw new IllegalArgumentException("Invalid gift quota or duration");
@@ -627,6 +630,7 @@ public class StarsAdminController {
         if (request.grantId() == null || request.grantId().isBlank() || request.grantId().length() > 100) {
             throw new IllegalArgumentException("Invalid grant");
         }
+        reserveWriter();
         List<String> plans = db.query("SELECT plan_id FROM recap_grants WHERE id=? AND owner=?",
                 (rs, row) -> rs.getString(1), request.grantId(), user);
         int changed = db.update("""
@@ -647,6 +651,7 @@ public class StarsAdminController {
     public ResponseEntity<Void> updatePlan(@AuthenticationPrincipal DashboardUserDetails principal,
                                            @PathVariable String id, @RequestBody PlanChange request) {
         requireOwner(principal);
+        reserveWriter();
         String planId = validPlan(id);
         String why = request.reason() == null || request.reason().isBlank() ? "" : reason(request.reason());
         if (request.price() < 0 || request.price() > 10000 || request.quota() < 1 || request.quota() > 10000
@@ -681,6 +686,11 @@ public class StarsAdminController {
         return revenue.compareTo(reserve.multiply(BigDecimal.valueOf(2))) >= 0;
     }
 
+    // A WAL snapshot cannot be upgraded if another connection commits after our first read.
+    private void reserveWriter() {
+        db.update("UPDATE recap_plans SET quota=quota WHERE 0");
+    }
+
     private String validPlan(String id) {
         if (id == null || id.isBlank() || id.length() > 40
                 || !Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM recap_plans WHERE id=?)",
@@ -709,6 +719,7 @@ public class StarsAdminController {
         if (input.size() != 1 || !(input.get("paused") instanceof Boolean paused)) {
             return ResponseEntity.badRequest().build();
         }
+        reserveWriter();
         if (!paused && (!missing.isEmpty() || !hasPaidPlans())) {
             return ResponseEntity.status(HttpStatus.CONFLICT).build();
         }

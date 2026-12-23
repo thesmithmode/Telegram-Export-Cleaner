@@ -93,6 +93,7 @@ public class ExportEventIngestionService {
             return;
         }
         Instant now = Instant.now();
+        eventRepository.reserveWriter();
         ExportEvent existing = eventRepository.findByTaskId(payload.getTaskId()).orElse(null);
 
         if (existing == null) {

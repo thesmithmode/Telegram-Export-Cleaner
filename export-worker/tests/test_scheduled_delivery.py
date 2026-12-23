@@ -142,7 +142,7 @@ async def test_failure_after_export(tmp_path, count, retry):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('count,text_size', [(1, 100), (1, 5000), (2, 100), (2, 5000)])
+@pytest.mark.parametrize('count,text_size', [(1, 100), (1, 5000), (2, 100), (2, 5000), (11, 1024)])
 async def test_another_question_button(tmp_path, count, text_size):
     paths = []
     for i in range(count):
@@ -153,21 +153,17 @@ async def test_another_question_button(tmp_path, count, text_size):
     async def post(url, **kwargs):
         calls.append((url, kwargs))
         if url.endswith('sendMediaGroup'):
-            return response(messages(count))
+            return response(messages(len(kwargs["files"])))
         return response({'message_id': len(calls)})
     client = make_client(post)
     journal = Journal()
     kwargs = dict(another_data='ai:another:1', another_label='Ещё вопрос')
     assert await deliver(client, journal, 'run', 1, paths, 'a' * text_size, **kwargs) == 'confirmed'
     buttons = [(url, json.loads(data['data']['reply_markup'])) for url, data in calls if 'reply_markup' in data['data']]
-    if count == 2 and text_size == 100:
-        assert buttons == []
-    else:
-        assert len(buttons) == 1
-        assert buttons[0][1]['inline_keyboard'][0][0]['callback_data'] == 'ai:another:1'
-        assert buttons[0][0].endswith('sendDocument' if text_size == 100 else 'sendMessage')
-        if text_size > 4096:
-            assert 'reply_markup' in calls[-1][1]['data']
+    assert len(buttons) == 1
+    assert buttons[0][1]['inline_keyboard'][0][0]['callback_data'] == 'ai:another:1'
+    assert buttons[0][0].endswith('sendDocument' if count == 1 and text_size <= 1024 else 'sendMessage')
+    assert 'reply_markup' in calls[-1][1]['data']
     previous_calls = len(calls)
     assert await deliver(client, journal, 'run', 1, paths, 'a' * text_size, **kwargs) == 'confirmed'
     assert len(calls) == previous_calls
