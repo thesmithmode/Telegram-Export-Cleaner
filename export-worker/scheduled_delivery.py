@@ -120,35 +120,42 @@ async def deliver(client, journal, run_key, chat_id, files, text=None, check_cur
             if not upload:
                 await asyncio.sleep(delay)
 
+    async def release_claim():
+        nonlocal state
+        if state == 'new':
+            # Cancellation may re-enter this cleanup after the delete commits.
+            state = None
+            await complete_checkpoint(journal.release_unsent(key))
+
+    async def claim_part():
+        async def record():
+            nonlocal state
+            state = await journal.claim(key)
+
+        # A cancelled await cannot stop the SQLite thread. Learn who owns
+        # the claim before releasing a part that never reached HTTP.
+        try:
+            await complete_checkpoint(record())
+        except asyncio.CancelledError:
+            await release_claim()
+            raise
+
     offset = 0
     for index, size in enumerate(batches):
         key = f'{run_key}:files:{index}'
         state = None
 
-        async def abort_upload():
-            nonlocal state
-            if state == 'new':
-                # Cancellation may re-enter this cleanup after the delete commits.
-                state = None
-                await complete_checkpoint(journal.release_unsent(key))
-
-        async def claim_upload():
-            nonlocal state
-            state = await journal.claim(key)
-
         async def before_upload():
             nonlocal state, began_delivery
             if not await check_current_run(check_current):
-                await abort_upload()
+                await release_claim()
                 state = 'cancelled'
                 return False
             if state is None:
                 if index == 0 and not began_delivery and before_send is not None:
                     await before_send()
                     began_delivery = True
-                # Cancellation cannot stop a SQLite write in a worker thread.
-                # Learn whether we own the claim before abort_upload runs.
-                await complete_checkpoint(claim_upload())
+                await claim_part()
             return state == 'new'
 
         async def post_files():
@@ -163,7 +170,7 @@ async def deliver(client, journal, run_key, chat_id, files, text=None, check_cur
                     return await client._post(
                         f'https://api.telegram.org/bot{client.bot_token}/sendDocument',
                         data=data, files={'document': (uploads[0][0], uploads[0][1], 'text/plain')},
-                        timeout=client._tg_timeout, _before_upload=before_upload, _abort_upload=abort_upload)
+                        timeout=client._tg_timeout, _before_upload=before_upload, _abort_upload=release_claim)
                 else:
                     media = [{'type': 'document', 'media': f'attach://file{i}'} for i in range(size)]
                     if index == 0 and caption:
@@ -172,7 +179,7 @@ async def deliver(client, journal, run_key, chat_id, files, text=None, check_cur
                         f'https://api.telegram.org/bot{client.bot_token}/sendMediaGroup',
                         data={'chat_id': chat_id, 'media': json.dumps(media, ensure_ascii=False)},
                         files={f'file{i}': (name, stream, 'text/plain') for i, (name, stream) in enumerate(uploads)},
-                        timeout=client._tg_timeout, _before_upload=before_upload, _abort_upload=abort_upload)
+                        timeout=client._tg_timeout, _before_upload=before_upload, _abort_upload=release_claim)
         try:
             response = await submit_part(post_files, upload=True)
         except (ScheduleCancelled, DeliveryCheckUnavailable):
@@ -206,7 +213,7 @@ async def deliver(client, journal, run_key, chat_id, files, text=None, check_cur
                 if not await check_current_run(check_current):
                     state = 'cancelled'
                 else:
-                    state = await journal.claim(key)
+                    await claim_part()
                 return state != 'new'
 
             try:

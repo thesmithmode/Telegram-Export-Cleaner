@@ -507,3 +507,36 @@ async def test_cancellation_during_unsent_release_does_not_release_twice(tmp_pat
         await task
     client._http_client.post.assert_not_awaited()
     journal.release_unsent.assert_awaited_once_with("job:files:0")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing", [False, True])
+async def test_cancel_during_text_claim_releases_only_own_unsent_part(tmp_path, existing):
+    path = tmp_path / "export.txt"
+    path.write_text("export")
+    journal = ScheduledDeliveryJournal(tmp_path / "parts.db")
+    key = "job:text:0"
+    if existing:
+        assert await journal.claim(key) == "new"
+    claim = journal.claim
+    committed = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def delayed_claim(part):
+        result = await claim(part)
+        if part == key:
+            committed.set()
+            await resume.wait()
+        return result
+
+    journal.claim = delayed_claim
+    post = AsyncMock(return_value=response({"message_id": 123}))
+    task = asyncio.create_task(deliver(make_client(post), journal, "job", 42, [(path, path.name)], "x" * 1025))
+    await asyncio.wait_for(committed.wait(), 3)
+    task.cancel()
+    resume.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert post.await_count == 1
+    assert journal.message_ids("job:files:0") == [123]
+    assert await claim(key) == ("unknown" if existing else "new")
