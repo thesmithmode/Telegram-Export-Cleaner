@@ -3422,12 +3422,22 @@ async def test_queue_position_updater_coalesces_to_latest_claim():
 
 
 @pytest.mark.asyncio
-async def test_queue_position_requests_are_spaced_and_same_task_is_cooled_down():
+async def test_queue_position_requests_are_spaced_and_same_task_is_cooled_down(monkeypatch):
     worker = _queue_position_worker([])
     sent_at = []
+    now = 1000.0
+
+    async def advance(delay):
+        nonlocal now
+        now += delay
+
+    # Measure the dispatch budget independently of CPU scheduling and mock overhead.
+    monkeypatch.setattr("main.time", MagicMock(monotonic=lambda: now))
+    monkeypatch.setattr("main.asyncio.sleep", advance)
 
     async def record(*args, **kwargs):
-        sent_at.append(time.monotonic())
+        sent_at.append(now)
+        await advance(0.05)
 
     worker.java_client.update_queue_position.side_effect = record
     first = _queue_position_job("rate-1")
