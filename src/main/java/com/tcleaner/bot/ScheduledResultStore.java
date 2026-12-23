@@ -111,12 +111,14 @@ public class ScheduledResultStore {
     }
 
     // Called in a transaction after the worker has checked its durable ACK and part journals.
-    // A paused schedule may resume the same dispatch. Require a later run or permanent archive.
+    // A paused schedule may resume the same dispatch. Require a later run, archive or deletion.
     boolean retire(long owner, String task, long scheduleId, long completedAt) {
+        if (owner <= 0 || scheduleId <= 0 || task == null || task.isBlank()) return false;
         boolean safe = db.queryForObject("""
                 SELECT ? > 0 AND ? <= unixepoch()-30*86400
-                  AND EXISTS (SELECT 1 FROM chat_subscriptions
-                    WHERE id=? AND bot_user_id=? AND (status='ARCHIVED' OR unixepoch(last_run_at)>?))
+                  AND (NOT EXISTS (SELECT 1 FROM chat_subscriptions WHERE id=?)
+                    OR EXISTS (SELECT 1 FROM chat_subscriptions
+                    WHERE id=? AND bot_user_id=? AND (status='ARCHIVED' OR unixepoch(last_run_at)>?)))
                   AND NOT EXISTS (SELECT 1 FROM scheduled_terminal
                     WHERE owner=? AND task=? AND schedule_id<>?)
                   AND NOT EXISTS (SELECT 1 FROM scheduled_results r WHERE r.owner=? AND r.task=? AND (
@@ -125,7 +127,7 @@ public class ScheduledResultStore {
                     OR EXISTS (SELECT 1 FROM recap_jobs WHERE owner=r.owner AND export_id=r.export_id)
                     OR EXISTS (SELECT 1 FROM ai_recap_recovery WHERE owner=r.owner AND export_id=r.export_id
                                AND (unsent IS NOT NULL OR expires_at>unixepoch()))))
-                """, Boolean.class, completedAt, completedAt, scheduleId, owner, completedAt,
+                """, Boolean.class, completedAt, completedAt, scheduleId, scheduleId, owner, completedAt,
                 owner, task, scheduleId, owner, task, scheduleId, completedAt);
         if (!safe) return false;
         db.update("DELETE FROM scheduled_results WHERE owner=? AND task=? AND schedule_id=?", owner, task, scheduleId);

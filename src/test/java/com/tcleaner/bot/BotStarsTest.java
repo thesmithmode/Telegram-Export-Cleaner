@@ -166,6 +166,8 @@ class BotStarsTest {
     void repeatedPaymentButtonDoesNotFloodTheChatWithInvoices() throws Exception {
         for (int i=0; i<10; i++) stars.invoice(42);
         stars.invoice(43);
+        verify(messenger).awaitBotApiSlot("42");
+        verify(messenger).awaitBotApiSlot("43");
         var issued = ArgumentCaptor.forClass(SendInvoice.class);
         verify(client, times(2)).execute(issued.capture());
         assertThat(issued.getAllValues()).extracting(SendInvoice::getChatId).containsExactly("42", "43");
@@ -468,6 +470,7 @@ class BotStarsTest {
         when(subscriptions.upgrade(42, pro, state)).thenReturn("payload");
         assertThat(bot.subscription(42, confirmation, 7)).isTrue();
         verify(subscriptions).upgrade(42, pro, state);
+        verify(messenger).awaitBotApiSlot(null);
         when(subscriptions.state(42)).thenReturn(new RecapSubscriptions.State("basic", "charge", 1, false, null, false, 25, 1));
         assertThat(bot.subscription(42, "ai:plan:upgrade:pro", 7)).isTrue();
         verify(subscriptions, times(1)).upgrade(42, pro, state);

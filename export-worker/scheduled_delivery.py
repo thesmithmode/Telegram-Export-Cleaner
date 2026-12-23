@@ -88,7 +88,6 @@ async def deliver(client, journal, run_key, chat_id, files, text=None, check_cur
     """
     if not files:
         raise ValueError('at least one file required')
-    caption = text if text and len(text) <= 1024 and not (failed and len(files) > 1) else None
     markup = {}
     if failed and retry_data:
         markup['reply_markup'] = json.dumps({'inline_keyboard': [[
@@ -99,6 +98,9 @@ async def deliver(client, journal, run_key, chat_id, files, text=None, check_cur
         another_markup['reply_markup'] = json.dumps({'inline_keyboard': [[
             {'text': another_label, 'callback_data': another_data}
         ]]}, ensure_ascii=False)
+    # Telegram albums cannot carry an inline keyboard.
+    separate = len(files) > 1 and (failed or another_markup)
+    caption = text if text and len(text) <= 1024 and not separate else None
     batches = [1] if len(files) == 1 else list(groups(len(files)))
     began_delivery = False
 

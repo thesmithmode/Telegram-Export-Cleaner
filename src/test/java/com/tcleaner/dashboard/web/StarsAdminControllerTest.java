@@ -776,6 +776,36 @@ class StarsAdminControllerTest {
     }
 
     @Test
+    void overrideReservesWriterBeforeReadingPlan(@TempDir Path temp) {
+        String url = "jdbc:sqlite:" + temp.resolve("override.db") + "?busy_timeout=0";
+        var source = new DriverManagerDataSource(url);
+        var other = new JdbcTemplate(new DriverManagerDataSource(url));
+        other.execute("PRAGMA journal_mode=WAL");
+        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/recap-quota.sql")).execute(source);
+        var local = new JdbcTemplate(source) {
+            @Override
+            public <T> T queryForObject(String sql, Class<T> type, Object... args) {
+                T value = super.queryForObject(sql, type, args);
+                try {
+                    other.update("UPDATE recap_plans SET quota=42 WHERE id='free'");
+                } catch (org.springframework.dao.DataAccessException busy) {
+                    assertThat(busy.getMostSpecificCause()).hasMessageContaining("SQLITE_BUSY");
+                }
+                return value;
+            }
+        };
+        var vault = new AiVault(local, Base64.getEncoder().encodeToString(new byte[32]), "");
+        var admin = new StarsAdminController(local, vault, "configured", 999L);
+        var tx = new org.springframework.transaction.support.TransactionTemplate(
+                new org.springframework.jdbc.datasource.DataSourceTransactionManager(source));
+        var request = new StarsAdminController.OverrideChange(42, "free", 20, false, "test");
+        tx.executeWithoutResult(status -> assertThat(admin.override(DashboardTestUsers.admin(), request)
+                .getStatusCode().value()).isEqualTo(204));
+        assertThat(other.queryForObject("SELECT quota FROM recap_plans WHERE id='free'", Integer.class)).isEqualTo(10);
+        assertThat(other.queryForObject("SELECT quota FROM recap_overrides WHERE owner=42", Integer.class)).isEqualTo(20);
+    }
+
+    @Test
     void upgradesPriorPurchaseWithoutLosingAccessOrExposingItsPayload(@TempDir Path temp) {
         var source = new DriverManagerDataSource("jdbc:sqlite:" + temp.resolve("prior.db"));
         var prior = new JdbcTemplate(source);

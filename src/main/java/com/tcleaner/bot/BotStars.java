@@ -295,6 +295,7 @@ class BotStars {
                     notice(owner, screenId, text(owner,"unavailable"));
                     return true;
                 }
+                messenger.awaitBotApiSlot(null);
                 Boolean ok=client.execute(EditUserStarSubscription.builder().userId(owner)
                         .telegramPaymentChargeId(state.charge()).isCanceled(cancel).build());
                 if (Boolean.TRUE.equals(ok) && subscriptions.setCancelled(owner, state.charge(), cancel)) {
@@ -352,6 +353,7 @@ class BotStars {
                 String payload = restart ? subscriptions.restart(owner, target, state)
                         : subscriptions.upgrade(owner, target, state);
                 var estimate=new RecapSubscriptions.Estimate(target.price(),target.offeredQuota());
+                messenger.awaitBotApiSlot(null);
                 String link=client.execute(CreateInvoiceLink.builder().title(text(owner,"sub_invoice_title"))
                         .description(text(owner,"sub_upgrade_invoice",target.id(),estimate.amount(),estimate.points()))
                         .payload(payload).providerToken("").currency("XTR")
@@ -388,6 +390,7 @@ class BotStars {
                 var plan=subscriptions.plan(owner, data.substring("ai:plan:".length()));
                 if (plan==null) { notice(owner, screenId, text(owner,"unavailable")); return true; }
                 String payload=subscriptions.checkout(owner,plan);
+                messenger.awaitBotApiSlot(null);
                 String link=client.execute(CreateInvoiceLink.builder().title(text(owner,"sub_invoice_title"))
                         .description(text(owner,"sub_invoice",plan.id(),plan.offeredQuota())).payload(payload)
                         .providerToken("").currency("XTR").price(new org.telegram.telegrambots.meta.api.objects.payments.LabeledPrice(
@@ -408,6 +411,7 @@ class BotStars {
     private boolean stopRenewal(long owner, RecapSubscriptions.State state) {
         if (state.cancelled()) return true;
         try {
+            messenger.awaitBotApiSlot(null);
             return Boolean.TRUE.equals(client.execute(EditUserStarSubscription.builder()
                     .userId(owner).telegramPaymentChargeId(state.charge()).isCanceled(true).build()));
         } catch (TelegramApiException failure) {
@@ -435,6 +439,7 @@ class BotStars {
                 .payload(order.get()).currency("XTR").providerToken("").startParameter("recap")
                 .price(LabeledPrice.builder().label(title).amount(passes.price).build()).build();
         try {
+            messenger.awaitBotApiSlot(Long.toString(owner));
             client.execute(invoice);
         } catch (TelegramApiException failure) {
             messenger.sendSensitive(owner, text(owner, "unavailable"), null);

@@ -17,6 +17,11 @@ import java.util.Optional;
 @Repository
 public interface ChatSubscriptionRepository extends JpaRepository<ChatSubscription, Long> {
 
+    // Reserve the SQLite writer before reading a snapshot that will be updated.
+    @Modifying
+    @Query(value = "UPDATE chat_subscriptions SET id=id WHERE 0", nativeQuery = true)
+    void reserveWriter();
+
     Optional<ChatSubscription> findByBotUserIdAndStatus(Long botUserId, SubscriptionStatus status);
 
     List<ChatSubscription> findAllByBotUserIdAndStatus(Long botUserId, SubscriptionStatus status);
