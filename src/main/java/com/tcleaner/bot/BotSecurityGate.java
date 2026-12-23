@@ -73,6 +73,19 @@ public class BotSecurityGate {
             .maximumSize(20_000)
             .build();
 
+    private record ConfirmationCard(long owner, int message) {}
+
+    private final Cache<ConfirmationCard, AtomicInteger> confirmationCounters = Caffeine.newBuilder()
+            .expireAfterWrite(FLOOD_WINDOW)
+            .maximumSize(20_000)
+            .build();
+
+    boolean isConfirmationFlooded(long owner, int message) {
+        // Leave room for accidental double taps without spending the ordinary command budget.
+        return confirmationCounters.get(new ConfirmationCard(owner, message), ignored -> new AtomicInteger())
+                .incrementAndGet() > BotKeyboards.CONFIRMATION_CARD_SIZE + 4;
+    }
+
     private final Cache<Long, AtomicInteger> subscriptionFloodCounters = Caffeine.newBuilder()
             .expireAfterWrite(FLOOD_WINDOW)
             .maximumSize(20_000)

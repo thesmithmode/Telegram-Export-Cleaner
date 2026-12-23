@@ -50,7 +50,6 @@ public class ConfirmationScheduler {
 
     private static final Logger log = LoggerFactory.getLogger(ConfirmationScheduler.class);
 
-    private static final int CARD_SIZE = 20;
     private static final Duration CONFIRM_THRESHOLD = Duration.ofDays(7);
     private static final Duration ARCHIVE_THRESHOLD = Duration.ofHours(48);
 
@@ -124,7 +123,7 @@ public class ConfirmationScheduler {
                 LinkedHashMap::new, Collectors.toList()));
         groups.forEach((owner, rows) -> {
             try {
-                sendCard(owner, rows.stream().limit(CARD_SIZE).toList());
+                sendCard(owner, rows.stream().limit(BotKeyboards.CONFIRMATION_CARD_SIZE).toList());
             } catch (Exception e) {
                 errorsCounter.increment();
                 log.error("Failed to prepare a confirmation card", e);

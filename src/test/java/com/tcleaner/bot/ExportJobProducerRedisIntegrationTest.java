@@ -117,6 +117,7 @@ class ExportJobProducerRedisIntegrationTest {
             ownedKeys.add(queueName + "_express");
             ownedKeys.add(queueName + "_processing");
             ownedKeys.add(queueName + "_subscription");
+            ownedKeys.add(queueName + "_subscription_processing");
             ownedKeys.add(statsStreamKey);
             redis.delete(ownedKeys);
         }
@@ -599,5 +600,24 @@ class ExportJobProducerRedisIntegrationTest {
                         "2026-01-02T10:00:00", 123L, false)))
                 .isInstanceOf(java.util.concurrent.RejectedExecutionException.class);
         assertThat(redis.opsForList().size(queueName + "_subscription")).isEqualTo(100);
+    }
+
+    @Test
+    void stagedScheduleKeepsItsSlotUntilCompletionOrFloodWaitReturn() {
+        String queue = queueName + "_subscription";
+        String staging = queue + "_processing";
+        redis.opsForList().rightPushAll(queue, java.util.Collections.nCopies(99, "test"));
+        redis.opsForList().rightPush(staging, "running");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                taskIds.add(producer.enqueueSubscription(userId, userId, "@fixture", 42, "2026-01-01T10:00:00",
+                        "2026-01-02T10:00:00", 123L, false)))
+                .isInstanceOf(java.util.concurrent.RejectedExecutionException.class);
+        assertThat(producer.getSubscriptionQueueLength()).isEqualTo(100);
+        redis.opsForList().rightPopAndLeftPush(staging, queue);
+        assertThat(redis.opsForList().size(queue)).isEqualTo(100);
+        assertThat(redis.opsForList().leftPop(queue)).isEqualTo("running");
+        taskIds.add(producer.enqueueSubscription(userId, userId, "@fixture", 42, "2026-01-01T10:00:00",
+                "2026-01-02T10:00:00", 123L, false));
+        assertThat(producer.getSubscriptionQueueLength()).isEqualTo(100);
     }
 }

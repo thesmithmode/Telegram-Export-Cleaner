@@ -573,6 +573,7 @@ class StarsAdminControllerTest {
 
     @Test
     void scheduleLimitsAreValidatedAndVersioned() throws Exception {
+        db.update("UPDATE recap_plans SET schedule_limit=100 WHERE price>100");
         for (int limit : new int[]{0, 101, 100}) {
             postJson(API + "/plans/start", """
                     {"price":100,"quota":100,"enabled":true,"revision":1,"scheduleLimit":%d,"reason":"limits"}
@@ -1005,5 +1006,24 @@ class StarsAdminControllerTest {
         postJson(API + "/plans/start", """
                 {"price":100,"quota":100,"enabled":true,"revision":1,"scheduleLimit":3,"reason":"limits"}
                 """).andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void enabledScheduleLimitsFollowEditedPricesInBothDirections() throws Exception {
+        for (String change : new String[]{"100,21", "300,5"}) {
+            String[] fields = change.split(",");
+            postJson(API + "/plans/start", """
+                    {"price":%s,"quota":100,"enabled":true,"revision":1,"scheduleLimit":%s}
+                    """.formatted(fields[0], fields[1])).andExpect(status().isBadRequest());
+        }
+        postJson(API + "/plans/start", """
+                {"price":300,"quota":100,"enabled":false,"revision":1,"scheduleLimit":5}
+                """).andExpect(status().isNoContent());
+        postJson(API + "/plans/start", """
+                {"price":300,"quota":100,"enabled":true,"revision":2,"scheduleLimit":5}
+                """).andExpect(status().isBadRequest());
+        postJson(API + "/plans/start", """
+                {"price":300,"quota":100,"enabled":true,"revision":2,"scheduleLimit":20}
+                """).andExpect(status().isNoContent());
     }
 }

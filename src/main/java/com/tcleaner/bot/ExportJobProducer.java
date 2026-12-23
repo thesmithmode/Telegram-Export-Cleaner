@@ -140,6 +140,9 @@ public class ExportJobProducer {
                     return 1
                     """,
             Long.class);
+    // A worker can return an undelivered job to the queue at any time. Count both lists atomically.
+    private static final DefaultRedisScript<Long> SUBSCRIPTION_BACKLOG = new DefaultRedisScript<>(
+            "return redis.call('LLEN', KEYS[1]) + redis.call('LLEN', KEYS[2])", Long.class);
     private static final DefaultRedisScript<Long> ENQUEUE_SUBSCRIPTION = new DefaultRedisScript<>(
             ENQUEUE_HEADROOM + """
                     -- Keep this receipt beyond the scheduler's seven-day retry horizon.
@@ -151,7 +154,7 @@ public class ExportJobProducer {
                     if queue_type ~= 'none' and queue_type ~= 'list' then
                         return redis.error_reply('WRONGTYPE subscription queue ' .. KEYS[3])
                     end
-                    if redis.call('LLEN', KEYS[3]) >= 100 then return -5 end
+                    if redis.call('LLEN', KEYS[3]) + redis.call('LLEN', KEYS[6]) >= 100 then return -5 end
                     for i = 1, 2 do
                         local value_type = redis.call('TYPE', KEYS[i])
                         if type(value_type) == 'table' then value_type = value_type.ok end
@@ -460,7 +463,8 @@ public class ExportJobProducer {
     }
 
     public long getSubscriptionQueueLength() {
-        Long size = redis.opsForList().size(queueName + SUBSCRIPTION_QUEUE_SUFFIX);
+        String queue = queueName + SUBSCRIPTION_QUEUE_SUFFIX;
+        Long size = redis.execute(SUBSCRIPTION_BACKLOG, List.of(queue, queue + "_processing"));
         return size == null ? 0 : size;
     }
 
@@ -889,7 +893,7 @@ public class ExportJobProducer {
         String targetQueue = queueName + SUBSCRIPTION_QUEUE_SUFFIX;
         Long enqueued = redis.execute(ENQUEUE_SUBSCRIPTION,
                 List.of(JOB_JSON_PREFIX + taskId, "job_queue:" + taskId, targetQueue,
-                        "subscription:accepted:" + taskId, MAINTENANCE_KEY),
+                        "subscription:accepted:" + taskId, MAINTENANCE_KEY, targetQueue + "_processing"),
                 json, Long.toString(TimeUnit.MINUTES.toSeconds(ACTIVE_EXPORT_TTL_MINUTES)));
         if (Long.valueOf(2L).equals(enqueued)) {
             return taskId;

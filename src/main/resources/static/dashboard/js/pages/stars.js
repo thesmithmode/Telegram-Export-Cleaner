@@ -345,8 +345,6 @@
         cell(row, "").append(quota);
         const limit = document.createElement("input");
         limit.type = "number";
-        limit.min = String(isFree ? 1 : pageData.plans.find(p => p.id === "free")?.scheduleLimit || 1);
-        limit.max = String(isFree ? Math.min(100, ...pageData.plans.filter(p => p.price > 0 && p.enabled).map(p => p.scheduleLimit)) : 100);
         limit.required = true;
         limit.value = plan.scheduleLimit;
         limit.setAttribute("aria-label", plan.id + " · " + labels.schedules);
@@ -355,11 +353,22 @@
         cell(row, plan.revenueUsd);
         const enabled = document.createElement("input");
         enabled.type = "checkbox"; enabled.disabled = plan.id === "pro"; enabled.checked = plan.enabled; enabled.setAttribute("aria-label", labels.enabled);
+        function updateBounds() {
+            const amount = Number(price.value);
+            const others = pageData.plans.filter(p => p.id !== plan.id && (p.id === "free" || p.enabled));
+            const active = isFree || enabled.checked;
+            limit.min = String(active ? Math.max(1, ...others.filter(p => p.price < amount).map(p => p.scheduleLimit)) : 1);
+            limit.max = String(active ? Math.min(100, ...others.filter(p => p.price > amount).map(p => p.scheduleLimit)) : 100);
+        }
+        price.addEventListener("input", updateBounds);
+        enabled.addEventListener("change", updateBounds);
+        updateBounds();
         if (isFree) cell(row, plan.enabled ? labels.enabled : labels.disabled);
         else cell(row, "").append(enabled);
         const save = document.createElement("button");
         save.type = "button"; save.className = "btn btn--sm"; save.textContent = labels.save;
         save.addEventListener("click", () => {
+            updateBounds();
             if (!limit.reportValidity() || !quota.reportValidity() || !price.reportValidity()) return;
             if (!isFree && Number(price.value) * 9945 < Number(quota.value) * 8448) {
                 notice(labels.invalidplan, true);

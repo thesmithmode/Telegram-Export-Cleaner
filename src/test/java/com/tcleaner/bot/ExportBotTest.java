@@ -2632,4 +2632,38 @@ class ExportBotTest {
         verify(messengerMock).answerCallback(anyString());
         verify(jobProducerMock, never()).getActiveExport(anyLong());
     }
+
+    @Test
+    void privateScheduleConfirmationsSurviveMaintenanceFloodAndQueueSaturation() throws Exception {
+        when(jobProducerMock.maintenanceSeconds()).thenReturn(300L);
+        when(securityGateMock.isFlooded(51L)).thenReturn(true);
+        var started = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(subscriptionServiceMock.findById(1L)).thenAnswer(call -> {
+            started.countDown();
+            assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+            return Optional.empty();
+        });
+        var batch = new java.util.ArrayList<Update>();
+        for (int i = 1; i <= 20; i++) {
+            var click = createCallbackUpdate(51, "sub_confirm:" + i + ":g" + "a".repeat(24));
+            click.setUpdateId(i);
+            batch.add(click);
+        }
+        try {
+            bot.consume(batch);
+            assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(bot.nextUpdatesRequest(20).getOffset()).isEqualTo(1);
+        } finally {
+            release.countDown();
+        }
+        org.awaitility.Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                .until(() -> bot.nextUpdatesRequest(20).getOffset() == 21);
+        for (long i = 1; i <= 20; i++) verify(subscriptionServiceMock).findById(i);
+        bot.consume(createCallbackUpdate(51, "sub_confirm:21:single"));
+        verify(subscriptionServiceMock).findById(21L);
+        bot.consume(createCallbackUpdate(51, -100, "supergroup", "sub_confirm:22:token"));
+        verify(subscriptionServiceMock, never()).findById(22L);
+        verify(jobProducerMock, never()).maintenanceSeconds();
+    }
 }

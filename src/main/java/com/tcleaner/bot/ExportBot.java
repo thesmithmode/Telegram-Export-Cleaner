@@ -214,7 +214,7 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
 
     private void admitUpdate(Update update) {
         try {
-            boolean confirmation = isAnalysisConfirmation(update);
+            boolean confirmation = isAnalysisConfirmation(update) || isScheduleConfirmation(update);
             var completion = stars != null && stars.handle(update)
                     ? CompletableFuture.<Void>completedFuture(null) : enqueueUpdate(update, confirmation);
             if (completion == null) {
@@ -222,7 +222,7 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
                 return;
             }
             retryWrites.remove(update.getUpdateId());
-            // A recap confirmation is acknowledged only after the handler has had a chance to persist it.
+            // A recap or schedule confirmation is acknowledged only after the handler has had a chance to persist it.
             // Other slow UI callbacks must not keep Telegram pinned to the first polling page.
             Integer id = update.getUpdateId();
             if (confirmation) completion.whenComplete((unused, failure) -> pollingAcknowledgements.finished(id));
@@ -425,6 +425,12 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
                 && Long.valueOf(owner).equals(message.getChatId());
     }
 
+    private static boolean isScheduleConfirmation(Update update) {
+        var callback = update.getCallbackQuery();
+        return isPrivateChatCallback(callback) && callback.getData() != null
+                && callback.getData().startsWith(CB_SUB_CONFIRM_PREFIX);
+    }
+
     private static boolean isAnalysisConfirmation(Update update) {
         if (update.hasCallbackQuery()) {
             String data = update.getCallbackQuery().getData();
@@ -509,6 +515,11 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
                 }
                 return;
             }
+            // Confirmations only update SQLite. Keep the 48-hour deadline actionable during FloodWait.
+            if (isScheduleConfirmation(update)) {
+                callbackHandler.handleCallbackSafe(update.getCallbackQuery(), admission);
+                return;
+            }
             if (supportDialog != null) {
                 var callback = update.getCallbackQuery();
                 if (callback != null && isPrivateChatCallback(callback)
@@ -547,6 +558,9 @@ public class ExportBot implements SpringLongPollingBot, LongPollingUpdateConsume
     }
 
     private boolean isRateLimited(Update update, long owner) {
+        if (isScheduleConfirmation(update)) {
+            return securityGate.isConfirmationFlooded(owner, update.getCallbackQuery().getMessage().getMessageId());
+        }
         if (update.hasCallbackQuery()
                 && BotSubscriptionCommands.isSubscriptionCallback(update.getCallbackQuery().getData())) {
             return securityGate.isSubscriptionFlooded(owner);

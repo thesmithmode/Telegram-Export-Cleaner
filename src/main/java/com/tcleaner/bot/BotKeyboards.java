@@ -19,6 +19,7 @@ import java.util.function.BooleanSupplier;
  */
 @Component
 public class BotKeyboards {
+    public static final int CONFIRMATION_CARD_SIZE = 20;
 
     static final String SETTINGS_LINKS_ENABLE = "settings:links:on";
     static final String SETTINGS_LINKS_DISABLE = "settings:links:off";
