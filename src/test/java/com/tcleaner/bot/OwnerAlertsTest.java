@@ -14,6 +14,7 @@ import static org.mockito.Mockito.*;
 
 class OwnerAlertsTest {
     private final TelegramClient client = mock(TelegramClient.class);
+    private BotMessenger messenger;
     private JdbcTemplate db;
     private OwnerAlerts alerts;
 
@@ -74,15 +75,35 @@ class OwnerAlertsTest {
     }
 
     @Test
+    void retriesTransientServerFailureOnceThroughSharedMessenger() throws Exception {
+        var serverError = rejected(503, null);
+        when(client.execute(any(SendMessage.class)))
+                .thenThrow(serverError).thenReturn(new org.telegram.telegrambots.meta.api.objects.message.Message());
+        alerts.failed(7, OwnerAlerts.Fault.PAYMENT);
+        alerts.flush();
+        alerts.flush(java.time.Instant.MAX);
+        verify(client, times(2)).execute(any(SendMessage.class));
+    }
+
+    @Test
     void neverRetriesAmbiguousOrUnboundedFailures() throws Exception {
-        for (Exception failure : new Exception[]{rejected(500, 1), rejected(429, null), rejected(429, 61),
-                new org.telegram.telegrambots.meta.exceptions.TelegramApiException("timeout"), new IllegalStateException("network")}) {
+        for (Exception failure : new Exception[]{rejected(429, null), rejected(429, 61)}) {
             reset(client);
             when(client.execute(any(SendMessage.class))).thenThrow(failure);
             alerts.failed(7, OwnerAlerts.Fault.PAYMENT);
             alerts.flush();
             alerts.flush(java.time.Instant.MAX);
             verify(client, times(1)).execute(any(SendMessage.class));
+        }
+        for (Exception failure : new Exception[]{
+                new org.telegram.telegrambots.meta.exceptions.TelegramApiException("timeout"),
+                new IllegalStateException("network")}) {
+            reset(client);
+            when(client.execute(any(SendMessage.class))).thenThrow(failure);
+            alerts.failed(7, OwnerAlerts.Fault.PAYMENT);
+            alerts.flush();
+            alerts.flush(java.time.Instant.MAX);
+            verify(client, times(2)).execute(any(SendMessage.class));
         }
     }
 
@@ -111,7 +132,8 @@ class OwnerAlertsTest {
         db = RecapPassesTest.database(temp);
         db.execute("CREATE TABLE bot_users(bot_user_id INTEGER PRIMARY KEY,username TEXT)");
         db.update("INSERT INTO bot_users VALUES(7,'buyer')");
-        alerts = new OwnerAlerts(client, db, 42, "https://panel.example/dashboard/mini-app");
+        messenger = new BotMessenger(client, "synthetic");
+        alerts = new OwnerAlerts(messenger, db, 42, "https://panel.example/dashboard/mini-app");
     }
 
     @Test
@@ -157,7 +179,7 @@ class OwnerAlertsTest {
 
     @Test
     void disabledAndFailingTransportDoNotRedirectOrRecurse() throws Exception {
-        var disabled = new OwnerAlerts(client,db,0,"");
+        var disabled = new OwnerAlerts(messenger,db,0,"");
         disabled.failed(7,OwnerAlerts.Fault.PAYMENT);
         disabled.paid(7,"unknown");
         disabled.flush();
@@ -232,7 +254,7 @@ class OwnerAlertsTest {
     }
     @Test void unsafeAndMalformedUrlsDoNotProduceLinksOrEscapeFailures() throws Exception {
         for (String url : new String[]{null, "http://panel.example", "https://localhost/", "https://", "https://bad host"}) {
-            var candidate = new OwnerAlerts(client, db, 42, url);
+            var candidate = new OwnerAlerts(messenger, db, 42, url);
             candidate.failed(8, OwnerAlerts.Fault.PAYMENT);
             candidate.flush();
         }

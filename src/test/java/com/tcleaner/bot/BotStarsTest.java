@@ -97,7 +97,8 @@ class BotStarsTest {
     }
 
     @BeforeEach
-    void init(@TempDir Path temp) {
+    @SuppressWarnings("unchecked")
+    void init(@TempDir Path temp) throws Exception {
         db = RecapPassesTest.database(temp);
         var providers = mock(AiProviders.class);
         var adapter = mock(AiProviders.Adapter.class);
@@ -106,6 +107,10 @@ class BotStarsTest {
         passes = new RecapPasses(db, RecapPassesTest.vault(db), providers, json, RecapPassesTest.CONFIG, "", true, 999L);
         when(users.resolveLanguage(anyLong())).thenReturn(BotLanguage.EN);
         stars = new BotStars(client, passes, i18n, users, messenger, gate);
+        org.mockito.Mockito.doAnswer(call -> client.execute((org.telegram.telegrambots.meta.api.methods.botapimethods.BotApiMethod<java.io.Serializable>) call.getArgument(0)))
+                .when(messenger).executeInteractive(org.mockito.ArgumentMatchers.any(
+                        org.telegram.telegrambots.meta.api.methods.botapimethods.BotApiMethod.class),
+                        org.mockito.ArgumentMatchers.any(java.time.Duration.class));
     }
 
     private Update checkout(long user, String id) throws Exception {
@@ -166,8 +171,8 @@ class BotStarsTest {
     void repeatedPaymentButtonDoesNotFloodTheChatWithInvoices() throws Exception {
         for (int i=0; i<10; i++) stars.invoice(42);
         stars.invoice(43);
-        verify(messenger).awaitBotApiSlot("42");
-        verify(messenger).awaitBotApiSlot("43");
+        verify(messenger, times(2)).executeInteractive(any(
+                org.telegram.telegrambots.meta.api.methods.botapimethods.BotApiMethod.class), any(java.time.Duration.class));
         var issued = ArgumentCaptor.forClass(SendInvoice.class);
         verify(client, times(2)).execute(issued.capture());
         assertThat(issued.getAllValues()).extracting(SendInvoice::getChatId).containsExactly("42", "43");
@@ -203,6 +208,12 @@ class BotStarsTest {
         var answer = ArgumentCaptor.forClass(AnswerPreCheckoutQuery.class);
         verify(client).execute(answer.capture());
         assertThat(json.valueToTree(answer.getValue()).path("ok").asBoolean()).isTrue();
+        var methods = ArgumentCaptor.forClass(org.telegram.telegrambots.meta.api.methods.botapimethods.BotApiMethod.class);
+        var budgets = ArgumentCaptor.forClass(java.time.Duration.class);
+        verify(messenger, times(2)).executeInteractive(methods.capture(), budgets.capture());
+        assertThat(methods.getAllValues()).anySatisfy(method -> assertThat(method).isInstanceOf(AnswerPreCheckoutQuery.class));
+        assertThat(budgets.getAllValues()).anySatisfy(budget ->
+                assertThat(budget).isPositive().isLessThanOrEqualTo(java.time.Duration.ofSeconds(10)));
         assertThat(passes.active(42)).isEmpty();
 
         when(gate.isBlocked(42)).thenReturn(true);
@@ -241,6 +252,9 @@ class BotStarsTest {
             assertThat(json.valueToTree(answer).path("ok").asBoolean(true)).isFalse();
             assertThat(answer.getErrorMessage()).isEqualTo(i18n.msg(BotLanguage.EN, "bot.ai.pass_rejected"));
         }
+        var methods = ArgumentCaptor.forClass(org.telegram.telegrambots.meta.api.methods.botapimethods.BotApiMethod.class);
+        verify(messenger, times(2)).executeInteractive(methods.capture(), any(java.time.Duration.class));
+        assertThat(methods.getAllValues()).allSatisfy(method -> assertThat(method).isInstanceOf(AnswerPreCheckoutQuery.class));
         assertThat(passes.record(42, id, "XTR", 25, "receipt", false)).isFalse();
     }
 
@@ -449,6 +463,7 @@ class BotStarsTest {
         assertThat(bot.subscription(42, confirmation, 7)).isTrue();
         verify(subscriptions).clearPending(42, "charge", "basic");
         verify(subscriptions, never()).setCancelled(anyLong(), anyString(), org.mockito.ArgumentMatchers.anyBoolean());
+        verify(messenger).awaitBotApiSlot(null);
     }
 
     @Test
@@ -472,7 +487,8 @@ class BotStarsTest {
         when(subscriptions.upgrade(42, pro, state)).thenReturn("payload");
         assertThat(bot.subscription(42, confirmation, 7)).isTrue();
         verify(subscriptions).upgrade(42, pro, state);
-        verify(messenger).awaitBotApiSlot(null);
+        verify(messenger).executeInteractive(any(
+                org.telegram.telegrambots.meta.api.methods.botapimethods.BotApiMethod.class), any(java.time.Duration.class));
         when(subscriptions.state(42)).thenReturn(new RecapSubscriptions.State("basic", "charge", 1, false, null, false, 25, 1));
         assertThat(bot.subscription(42, "ai:plan:upgrade:pro", 7)).isTrue();
         verify(subscriptions, times(1)).upgrade(42, pro, state);

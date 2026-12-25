@@ -13,6 +13,8 @@ import org.telegram.telegrambots.meta.api.methods.commands.SetMyCommands;
 import org.telegram.telegrambots.meta.api.methods.groupadministration.GetChat;
 import org.telegram.telegrambots.meta.api.methods.menubutton.SetChatMenuButton;
 import org.telegram.telegrambots.meta.api.methods.send.SendMessage;
+import org.telegram.telegrambots.meta.api.methods.invoices.CreateInvoiceLink;
+import org.telegram.telegrambots.meta.api.methods.invoices.SendInvoice;
 import org.telegram.telegrambots.meta.api.methods.updatingmessages.EditMessageText;
 import org.telegram.telegrambots.meta.api.objects.ApiResponse;
 import org.telegram.telegrambots.meta.api.objects.chat.ChatFullInfo;
@@ -30,6 +32,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -48,12 +51,122 @@ class BotMessengerTest {
         botMessenger = new BotMessenger(mockTelegramClient, "synthetic");
     }
 
+    @Test
+    void announcementsTreatServerErrorsAsUncertainAndClientErrorsAsRejected() throws Exception {
+        setupMessenger();
+        var serverError = telegramRequestException(502, "bad gateway");
+        var forbidden = telegramRequestException(403, "blocked");
+        when(mockTelegramClient.execute(any(SendMessage.class)))
+                .thenThrow(serverError).thenThrow(forbidden);
+        assertEquals("UNKNOWN", botMessenger.announce(42, "fixture").status());
+        assertEquals("REJECTED", botMessenger.announce(43, "fixture").status());
+        verify(mockTelegramClient, times(2)).execute(any(SendMessage.class));
+    }
+
+    @Test
+    void preCheckout429RetryCannotOutliveItsRemainingWindow() throws Exception {
+        setupMessenger();
+        var limited = telegramRequestExceptionWithRetry(429, 1);
+        when(mockTelegramClient.execute(any(org.telegram.telegrambots.meta.api.methods.AnswerPreCheckoutQuery.class)))
+                .thenThrow(limited);
+        var answer = org.telegram.telegrambots.meta.api.methods.AnswerPreCheckoutQuery.builder()
+                .preCheckoutQueryId("query").ok(true).build();
+        org.junit.jupiter.api.Assertions.assertThrows(org.telegram.telegrambots.meta.exceptions.TelegramApiException.class,
+                () -> botMessenger.executeInteractive(answer, java.time.Duration.ofMillis(2800)));
+        verify(mockTelegramClient).execute(any(org.telegram.telegrambots.meta.api.methods.AnswerPreCheckoutQuery.class));
+    }
+
+    @Test
+    void preCheckoutRetriesOnlyAnExplicit429WhileBudgetRemains() throws Exception {
+        setupMessenger();
+        var limited = telegramRequestExceptionWithRetry(429, 1);
+        when(mockTelegramClient.execute(any(org.telegram.telegrambots.meta.api.methods.AnswerPreCheckoutQuery.class)))
+                .thenThrow(limited).thenReturn(true);
+        var answer = org.telegram.telegrambots.meta.api.methods.AnswerPreCheckoutQuery.builder()
+                .preCheckoutQueryId("query").ok(true).build();
+        assertTrue(botMessenger.executeInteractive(answer, java.time.Duration.ofSeconds(10)));
+        verify(mockTelegramClient, times(2)).execute(any(org.telegram.telegrambots.meta.api.methods.AnswerPreCheckoutQuery.class));
+    }
+
+    @Test
+    void interactiveInvoicesUseChatLimiterAndLinksAndPreCheckoutUseGlobalLimiter() throws Exception {
+        var redis = org.mockito.Mockito.mock(org.springframework.data.redis.core.StringRedisTemplate.class);
+        var globalKey = List.of("{tec-bot-api}:global");
+        var invoiceKeys = List.of("{tec-bot-api}:global", "{tec-bot-api}:chat:42");
+        when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class),
+                org.mockito.ArgumentMatchers.eq(invoiceKeys))).thenReturn(0L);
+        when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class),
+                org.mockito.ArgumentMatchers.eq(globalKey))).thenReturn(0L, 0L);
+        var outbound = new BotMessenger(mockTelegramClient, "synthetic", redis);
+        when(mockTelegramClient.execute(any(SendInvoice.class))).thenReturn(new Message());
+        when(mockTelegramClient.execute(any(CreateInvoiceLink.class))).thenReturn("https://t.me/invoice");
+        when(mockTelegramClient.execute(any(org.telegram.telegrambots.meta.api.methods.AnswerPreCheckoutQuery.class)))
+                .thenReturn(true);
+
+        var invoice = SendInvoice.builder().chatId("42").title("title").description("description")
+                .payload("payload").currency("XTR").providerToken("")
+                .price(org.telegram.telegrambots.meta.api.objects.payments.LabeledPrice.builder()
+                        .label("fixture").amount(1).build()).build();
+        var link = CreateInvoiceLink.builder().title("title").description("description").payload("payload")
+                .providerToken("").currency("XTR").price(new org.telegram.telegrambots.meta.api.objects.payments.LabeledPrice(
+                        "fixture", 1)).build();
+        var answer = org.telegram.telegrambots.meta.api.methods.AnswerPreCheckoutQuery.builder()
+                .preCheckoutQueryId("query").ok(true).build();
+        outbound.executeInteractive(invoice, java.time.Duration.ofSeconds(3));
+        outbound.executeInteractive(link, java.time.Duration.ofSeconds(3));
+        outbound.executeInteractive(answer, java.time.Duration.ofSeconds(3));
+
+        verify(redis).execute(any(org.springframework.data.redis.core.script.RedisScript.class), eq(invoiceKeys));
+        verify(redis, times(2)).execute(any(org.springframework.data.redis.core.script.RedisScript.class), eq(globalKey));
+        verify(mockTelegramClient).execute(any(SendInvoice.class));
+        verify(mockTelegramClient).execute(any(CreateInvoiceLink.class));
+        verify(mockTelegramClient).execute(any(org.telegram.telegrambots.meta.api.methods.AnswerPreCheckoutQuery.class));
+    }
+
+    @Test
+    void preCheckoutRejectsRateLimitDelayAboveTwoSecondsWithoutRetry() throws Exception {
+        setupMessenger();
+        var limited = telegramRequestExceptionWithRetry(429, 3);
+        when(mockTelegramClient.execute(any(org.telegram.telegrambots.meta.api.methods.AnswerPreCheckoutQuery.class)))
+                .thenThrow(limited);
+        var answer = org.telegram.telegrambots.meta.api.methods.AnswerPreCheckoutQuery.builder()
+                .preCheckoutQueryId("query").ok(true).build();
+        org.junit.jupiter.api.Assertions.assertThrows(org.telegram.telegrambots.meta.exceptions.TelegramApiRequestException.class,
+                () -> botMessenger.executeInteractive(answer, java.time.Duration.ofSeconds(10)));
+        verify(mockTelegramClient).execute(any(org.telegram.telegrambots.meta.api.methods.AnswerPreCheckoutQuery.class));
+    }
+
+    @Test
+    void preCheckoutAdmissionKeepsNetworkMarginInsideRemainingWindow() throws Exception {
+        var redis = org.mockito.Mockito.mock(org.springframework.data.redis.core.StringRedisTemplate.class);
+        when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class),
+                org.mockito.ArgumentMatchers.eq(List.of("{tec-bot-api}:global")))).thenReturn(600L);
+        var outbound = new BotMessenger(mockTelegramClient, "synthetic", redis);
+        var answer = org.telegram.telegrambots.meta.api.methods.AnswerPreCheckoutQuery.builder()
+                .preCheckoutQueryId("query").ok(true).build();
+        org.junit.jupiter.api.Assertions.assertThrows(org.telegram.telegrambots.meta.exceptions.TelegramApiException.class,
+                () -> outbound.executeInteractive(answer, java.time.Duration.ofMillis(2500)));
+        verify(redis).execute(any(org.springframework.data.redis.core.script.RedisScript.class),
+                org.mockito.ArgumentMatchers.eq(List.of("{tec-bot-api}:global")));
+        org.mockito.Mockito.verifyNoInteractions(mockTelegramClient);
+    }
+
     @SuppressWarnings("unchecked")
     private static TelegramApiRequestException telegramRequestException(Integer errorCode, String description) {
         ApiResponse<?> response = mock(ApiResponse.class);
         when(response.getErrorCode()).thenReturn(errorCode);
         when(response.getErrorDescription()).thenReturn(description);
         return new TelegramApiRequestException("editMessageText failed", response);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static TelegramApiRequestException telegramRequestExceptionWithRetry(Integer errorCode, Integer delay) {
+        ApiResponse<?> response = mock(ApiResponse.class);
+        var parameters = org.mockito.Mockito.mock(org.telegram.telegrambots.meta.api.objects.ResponseParameters.class);
+        when(response.getErrorCode()).thenReturn(errorCode);
+        when(response.getParameters()).thenReturn(parameters);
+        when(parameters.getRetryAfter()).thenReturn(delay);
+        return new TelegramApiRequestException("preCheckout failed", response);
     }
 
     @Test

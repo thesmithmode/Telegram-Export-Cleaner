@@ -22,7 +22,6 @@ import org.telegram.telegrambots.meta.api.methods.send.SendMessage;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKeyboardButton;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKeyboardRow;
-import org.telegram.telegrambots.meta.generics.TelegramClient;
 import org.telegram.telegrambots.meta.exceptions.TelegramApiRequestException;
 
 /** Best effort. Only committed payments enter this queue. Never send raw diagnostics to Telegram. */
@@ -59,18 +58,19 @@ class OwnerAlerts {
             .withZone(ZoneId.of("Europe/Moscow"));
     private record Incident(Instant first, Set<Long> users) {}
     private record Payment(long user, String charge) {}
-    private record Retry(SendMessage message, Instant due) {}
+    private record Retry(SendMessage message, Instant due, int attempts) {}
     private final Map<Fault, Incident> incidents = new EnumMap<>(Fault.class);
     private final Map<Payment, Boolean> receipts = new LinkedHashMap<>();
     private final ArrayList<Retry> retries = new ArrayList<>();
-    private final TelegramClient client;
+    private final BotMessenger messenger;
     private final JdbcTemplate db;
     private final long admin;
     private final String url;
 
-    OwnerAlerts(TelegramClient client, JdbcTemplate db, @Value("${dashboard.auth.admin.telegram-id:0}") long admin,
+    OwnerAlerts(BotMessenger messenger, JdbcTemplate db,
+                @Value("${dashboard.auth.admin.telegram-id:0}") long admin,
                 @Value("${dashboard.mini-app.url:}") String url) {
-        this.client = client;
+        this.messenger = messenger;
         this.db = db;
         this.admin = admin;
         this.url = url;
@@ -135,7 +135,7 @@ class OwnerAlerts {
                 return true;
             });
         }
-        due.forEach(retry -> deliver(retry.message, false));
+        due.forEach(retry -> deliver(retry.message, retry.attempts < 1, retry.attempts));
         payments.forEach(p -> send(p.user, false, () -> payment(p)));
         errors.forEach((fault, incident) -> {
             Long user = incident.users.size() == 1 ? incident.users.iterator().next() : null;
@@ -209,30 +209,50 @@ class OwnerAlerts {
                 }
             }
             if (hasButtons) message.replyMarkup(keyboard.build());
-            deliver(message.build(), true);
+            deliver(message.build(), true, 0);
         } catch (Exception failure) {
             LoggerFactory.getLogger(OwnerAlerts.class).warn("Owner notification unavailable ({})",
                     failure.getClass().getSimpleName());
         }
     }
 
-    private void deliver(SendMessage message, boolean allowRetry) {
+    private void deliver(SendMessage message, boolean allowRetry, int attempts) {
         try {
-            if (client.execute(message) == null) {
+            if (messenger.sendOwnerAlert(message) == null) {
                 LoggerFactory.getLogger(OwnerAlerts.class).warn("Owner notification unavailable: empty Telegram response");
             }
         } catch (TelegramApiRequestException rejected) {
             var parameters = rejected.getParameters();
             Integer delay = parameters == null ? null : parameters.getRetryAfter();
-            if (allowRetry && Integer.valueOf(429).equals(rejected.getErrorCode()) && delay != null && delay >= 1 && delay <= 60) {
+            Integer status = rejected.getErrorCode();
+            if (allowRetry && Integer.valueOf(429).equals(rejected.getErrorCode())
+                    && delay != null && delay >= 1 && delay <= 60) {
                 synchronized (this) {
-                    retries.add(new Retry(message, Instant.now().plusSeconds(delay)));
+                    retries.add(new Retry(message, Instant.now().plusSeconds(delay), attempts + 1));
                 }
+                LoggerFactory.getLogger(OwnerAlerts.class).warn(
+                        "Owner notification hit Telegram status {}; retry scheduled after {}s", status, delay);
                 return;
             }
-            LoggerFactory.getLogger(OwnerAlerts.class).warn("Owner notification unavailable ({})", rejected.getClass().getSimpleName());
+            if (allowRetry && status != null && status >= 500 && status < 600) {
+                scheduleRetry(message, attempts);
+                LoggerFactory.getLogger(OwnerAlerts.class).warn(
+                        "Owner notification hit Telegram status {}; one bounded retry scheduled", status);
+                return;
+            }
+            LoggerFactory.getLogger(OwnerAlerts.class).warn("Owner notification unavailable (Telegram status {})", status);
         } catch (Exception failure) {
+            if (allowRetry) {
+                scheduleRetry(message, attempts);
+                LoggerFactory.getLogger(OwnerAlerts.class).warn("Owner notification unavailable; one bounded retry scheduled ({})",
+                        failure.getClass().getSimpleName());
+                return;
+            }
             LoggerFactory.getLogger(OwnerAlerts.class).warn("Owner notification unavailable ({})", failure.getClass().getSimpleName());
         }
+    }
+
+    private synchronized void scheduleRetry(SendMessage message, int attempts) {
+        retries.add(new Retry(message, Instant.now().plusSeconds(2), attempts + 1));
     }
 }
