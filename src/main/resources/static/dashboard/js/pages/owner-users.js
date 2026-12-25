@@ -20,15 +20,18 @@
             add(label + " до " + clock.format(end * 1000) + (soon ? " · ≤ 3 дн." : ""), soon);
         }
         const status = user.status === "free" && user.compensationUntil ? "compensation" : user.status;
-        const soon = user.nextExpiry && user.nextExpiry * 1000 - Date.now() <= 72 * 3600000;
+        // nextExpiry is the earliest of all rights, which may belong to a different badge.
+        const end = { paid: user.paidUntil, gift: user.giftUntil, compensation: user.compensationUntil }[status];
+        const soon = end && end * 1000 - Date.now() <= 72 * 3600000;
         const badge = el("span", {
             class: "access-badge access-badge--" + status + (soon ? " is-expiring" : ""),
             text: labels[status] || status,
         });
-        if (user.nextExpiry) {
+        if (end) {
+            const expiry = new Date(end * 1000);
             badge.append(el("time", {
-                datetime: new Date(user.nextExpiry * 1000).toISOString(),
-                text: new Date(user.nextExpiry * 1000).toLocaleDateString(document.documentElement.lang,
+                datetime: expiry.toISOString(),
+                text: expiry.toLocaleDateString(document.documentElement.lang,
                     {day: "2-digit", month: "2-digit", timeZone: "Europe/Moscow"}),
             }));
         }
