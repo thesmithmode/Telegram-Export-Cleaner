@@ -29,10 +29,10 @@
         resume:         i18nEl?.dataset.actionResume   || "Возобновить",
         irreversible:   i18nEl?.dataset.irreversible   || "Это действие нельзя отменить.",
         delete:         i18nEl?.dataset.actionDelete   || "Удалить",
-        period1d:       i18nEl?.dataset.period1d       || "Every day",
-        period2d:       i18nEl?.dataset.period2d       || "Every 2 days",
-        period3d:       i18nEl?.dataset.period3d       || "Every 3 days",
-        period7d:       i18nEl?.dataset.period7d       || "Every week",
+        period1d:       i18nEl?.dataset["period-1d"]  || "Every day",
+        period2d:       i18nEl?.dataset["period-2d"]  || "Every 2 days",
+        period3d:       i18nEl?.dataset["period-3d"]  || "Every 3 days",
+        period7d:       i18nEl?.dataset["period-7d"]  || "Every week",
     };
 
     const PAGE_ROOT = document.querySelector(".subscriptions-page");
@@ -185,12 +185,12 @@
         actCell.className = "actions-cell";
 
         if (sub.status === "ACTIVE") {
-            actCell.appendChild(makeActionBtn(I18N.pause, "btn btn--sm", () => changeSubscription(sub.id, "pause", I18N.pause)));
+            actCell.appendChild(makeActionBtn(I18N.pause, "btn btn--sm", () => changeSubscription(sub, "pause", I18N.pause)));
         }
         if (sub.status === "PAUSED") {
-            actCell.appendChild(makeActionBtn(I18N.resume, "btn btn--sm btn--primary", () => changeSubscription(sub.id, "resume", I18N.resume)));
+            actCell.appendChild(makeActionBtn(I18N.resume, "btn btn--sm btn--primary", () => changeSubscription(sub, "resume", I18N.resume)));
         }
-        actCell.appendChild(makeActionBtn(I18N.delete, "btn btn--sm btn--danger", () => changeSubscription(sub.id, "delete", I18N.delete)));
+        actCell.appendChild(makeActionBtn(I18N.delete, "btn btn--sm btn--danger", () => changeSubscription(sub, "delete", I18N.delete)));
 
         actionCells.set(sub.id, actCell);
         syncActions(sub.id);
@@ -352,7 +352,8 @@
         return res;
     }
 
-    async function changeSubscription(id, action, title) {
+    async function changeSubscription(sub, action, title) {
+        const id = sub.id;
         if (pendingActions.has(id)) return;
         pendingActions.add(id);
         syncActions(id);
@@ -360,7 +361,9 @@
         error.hidden = true;
         try {
             const remove = action === "delete";
-            const message = title + " · #" + id + "?" + (remove ? " " + I18N.irreversible : "");
+            const target = [sub.userDisplay || sub.botUserId, sub.chatDisplay || sub.chatRefId]
+                .filter(Boolean).map(value => String(value).replace(/[\r\n]+/g, " ").slice(0, 72)).join(" · ");
+            const message = [title + " · #" + id + "?", target, remove && I18N.irreversible].filter(Boolean).join("\n");
             if (!await confirmSubscription(title, message, remove)) return;
             const path = `/dashboard/api/subscriptions/${id}`;
             await mutate(remove ? "DELETE" : "PATCH", remove ? path : path + "/" + action);

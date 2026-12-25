@@ -80,10 +80,11 @@
         <div class="section-header">
             <h2 th:text="#{dashboard.subscriptions.title}">Подписки</h2>
             <span class="count-badge" data-count-target="subscriptions"></span>
+            <select th:replace="~{dashboard/fragments/mobile-sort :: sort('subscriptions-table')}"></select>
         </div>
         <p class="dashboard-text-danger" role="alert" hidden id="subscription-error"></p>
         <div class="table-wrap">
-            <table class="data-table" id="subscriptions-table">
+            <table class="data-table compact-table" id="subscriptions-table">
                 <thead>
                 <tr>
                     <th data-sort-key="userDisplay" data-sort-type="string" th:text="#{dashboard.subscriptions.table.user}">Пользователь</th>
@@ -117,6 +118,7 @@
                   data-action-pause=#{dashboard.subscriptions.action.pause},
                   data-action-resume=#{dashboard.subscriptions.action.resume},
                   data-action-delete=#{dashboard.subscriptions.action.delete},
+                  data-irreversible=#{dashboard.subscriptions.irreversible},
                   data-period-1d=#{dashboard.subscriptions.period.1d},
                   data-period-2d=#{dashboard.subscriptions.period.2d},
                   data-period-3d=#{dashboard.subscriptions.period.3d},

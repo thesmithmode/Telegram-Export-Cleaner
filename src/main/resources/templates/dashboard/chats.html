@@ -18,8 +18,9 @@
     <div th:replace="~{dashboard/fragments/chart-block :: chart(
             id='chart-top-chats', title=#{chats.chart.topChats}, height=320)}"></div>
 
+    <select th:replace="~{dashboard/fragments/mobile-sort :: sort('chats-table')}"></select>
     <div class="table-wrap">
-        <table class="data-table" id="chats-table">
+        <table class="data-table compact-table" id="chats-table">
             <thead>
             <tr>
                 <th data-sort-key="chat" data-sort-type="string" th:text="#{chats.col.chat}">Чат</th>

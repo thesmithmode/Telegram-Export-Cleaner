@@ -8,11 +8,6 @@ body { direction: rtl; text-align: right; }
 
 .dashboard-header__brand-link { flex-direction: row-reverse; }
 
-.dashboard-nav a {
-    margin-left: 0;
-    margin-right: 0.5rem;
-}
-
 .dashboard-header__user {
     flex-direction: row-reverse;
 }

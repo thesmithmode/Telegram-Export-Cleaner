@@ -14,21 +14,34 @@ function harness(status, telegram = true) {
         removeChild(child) { this.children.splice(this.children.indexOf(child), 1); },
     });
     const body = node(), error = node(), confirmations = [], requests = [];
-    const rows = [{id: 73, status}, {id: 74, status}];
+    const rows = [24, 48, 72, 168].map((periodHours, i) => ({
+        id: 73 + i, status, periodHours, userDisplay: "@demo", chatDisplay: "Книжный клуб",
+    }));
+    const copy = {dataset: {"period-1d":"Каждый день", "period-2d":"Два дня", "period-3d":"Три дня", "period-7d":"Неделя"}};
+    const prompts = [];
     const document = {createElement: node, addEventListener() {},
         querySelector: sel => !sel.startsWith('meta') ? null : sel.includes('_csrf_header') ? {content: 'X-CSRF'} : {content:'test-token'},
-        getElementById: id => ({'subscriptions-body': body, 'subscription-error': error})[id]};
+        getElementById: id => ({'subscriptions-body': body, 'subscription-error': error, 'subs-i18n': copy})[id]};
     const window = {
         confirm() { assert.fail('native confirm may be blocked'); },
-        Telegram: telegram ? {WebApp:{initData: 'synthetic', showConfirm: (_, cb) => confirmations.push(cb)}} : undefined,
+        Telegram: telegram ? {WebApp:{initData: 'synthetic', showConfirm: (message, cb) => {
+            prompts.push(message);
+            confirmations.push(cb);
+        }}} : undefined,
         confirmStarsAction: () => new Promise(resolve => confirmations.push(resolve)),
         Dashboard: {onReady: fn => fn(), fetchJson: async () => rows, setCountBadge() {},
             initSortableTable: (_, config) => {body.redraw = () => config.rerender(rows);}},
     };
     const fetch = (url, opts) => new Promise(resolve => requests.push({url, opts, resolve}));
     vm.runInNewContext(source, {window, document, fetch, clearTimeout, setTimeout});
-    return {body, buttons: (i = 0) => body.children[i].children[7].children, error, requests, confirmations};
+    return {body, buttons: (i = 0) => body.children[i].children[7].children, error, requests, confirmations, prompts};
 }
+
+test('all four periods read data attributes containing a hyphen before a digit', async () => {
+    const h = harness('ACTIVE');
+    await tick();
+    assert.deepEqual(h.body.children.map(row => row.children[2].textContent), ["Каждый день","Два дня","Три дня","Неделя"]);
+});
 
 for (const [status, index, path, method] of [
     ['ACTIVE', 0, '/pause', 'PATCH'], ['PAUSED', 0, '/resume', 'PATCH'], ['ACTIVE', 1, '', 'DELETE'],
@@ -40,6 +53,7 @@ for (const [status, index, path, method] of [
         const first = action.click();
         action.click();
         assert.equal(h.confirmations.length, 1);
+        assert.match(h.prompts[0], /@demo.*Книжный клуб/s);
         assert.ok(h.buttons().every(b => b.disabled));
         assert.ok(h.buttons(1).every(b => !b.disabled));
         h.confirmations[0](true);

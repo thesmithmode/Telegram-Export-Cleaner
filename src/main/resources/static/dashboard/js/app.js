@@ -423,6 +423,16 @@
             ? opts.getValue
             : (row, key) => (row == null ? null : row[key]);
         const state = { key: null, dir: null };
+        const mobile = document.getElementById(tableEl.id + "-sort");
+        // Use the same translated column names for the compact row labels and sort menu.
+        function labelRows() {
+            if (!mobile) return;
+            const labels = Array.from(tableEl.tHead.rows[0].cells, cell => cell.textContent.trim());
+            for (const row of tableEl.tBodies[0].rows) {
+                if (row.cells.length !== labels.length) continue;
+                labels.forEach((name, index) => { row.cells[index].dataset.label = name; });
+            }
+        }
 
         function compare(a, b, key, type) {
             const va = getValue(a, key);
@@ -447,6 +457,7 @@
         }
 
         function applyIndicators() {
+            if (mobile) mobile.value = state.key ? state.key + ":" + state.dir : "";
             headers.forEach(th => {
                 const key = th.dataset.sortKey;
                 th.classList.remove("is-sort-asc", "is-sort-desc");
@@ -462,6 +473,7 @@
         function render() {
             if (!state.key || !state.dir) {
                 opts.rerender(original.slice());
+                labelRows();
                 return;
             }
             const type = (Array.from(headers).find(th => th.dataset.sortKey === state.key) || {})
@@ -471,15 +483,48 @@
                 return state.dir === "asc" ? c : -c;
             });
             opts.rerender(sorted);
+            labelRows();
         }
 
+        if (mobile) {
+            const options = [createElement("option", { value: "", text: mobile.getAttribute("aria-label") })];
+            headers.forEach(th => {
+                for (const [dir, symbol] of [["desc", "↓"], ["asc", "↑"]]) {
+                    options.push(createElement("option", {
+                        value: th.dataset.sortKey + ":" + dir, text: th.textContent.trim() + " " + symbol,
+                        "aria-label": th.textContent.trim() + " · " + mobile.dataset[dir],
+                    }));
+                }
+            });
+            mobile.replaceChildren(...options);
+            mobile.disabled = original.length < 2;
+            mobile.onchange = () => {
+                const [key, dir] = mobile.value.split(":");
+                state.key = key || null;
+                state.dir = dir || null;
+                applyIndicators();
+                render();
+            };
+            labelRows();
+        }
         applyIndicators();
         opts.signal?.addEventListener("abort", () => {
+            if (mobile) {
+                mobile.disabled = true;
+                mobile.onchange = null;
+            }
             state.key = null;
             state.dir = null;
             applyIndicators();
         }, { once: true });
         headers.forEach(th => {
+            th.tabIndex = 0;
+            th.addEventListener("keydown", event => {
+                if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    th.click();
+                }
+            }, opts.signal ? { signal: opts.signal } : undefined);
             th.addEventListener("click", () => {
                 const key = th.dataset.sortKey;
                 if (state.key !== key) {

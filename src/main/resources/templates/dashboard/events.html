@@ -13,22 +13,23 @@
         <span class="count-badge" data-count-target="events"></span>
     </div>
 
-    <div class="period-filter period-filter--center">
+    <div class="event-filters">
         <label>
             <span th:text="#{events.filter.status}">Фильтр: статус</span>
             <select id="status-filter" class="auto-width">
-                <option value="">Все</option>
-                <option value="completed">completed</option>
-                <option value="failed">failed</option>
-                <option value="processing">processing</option>
-                <option value="queued">queued</option>
-                <option value="cancelled">cancelled</option>
+                <option value="" th:text="#{events.status.all}">All statuses</option>
+                <option value="completed" th:text="#{events.status.completed}">Completed</option>
+                <option value="failed" th:text="#{events.status.failed}">Failed</option>
+                <option value="processing" th:text="#{events.status.processing}">Processing</option>
+                <option value="queued" th:text="#{events.status.queued}">Queued</option>
+                <option value="cancelled" th:text="#{events.status.cancelled}">Cancelled</option>
             </select>
         </label>
+        <select th:replace="~{dashboard/fragments/mobile-sort :: sort('events-table')}"></select>
     </div>
 
     <div class="table-wrap">
-        <table class="data-table" id="events-table">
+        <table class="data-table compact-table" id="events-table">
             <thead>
             <tr>
                 <th data-sort-key="user" data-sort-type="string" th:text="#{events.col.user}">Пользователь</th>

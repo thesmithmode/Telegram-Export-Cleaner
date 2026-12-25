@@ -8,7 +8,7 @@
     let direction = "asc";
     let query = "";
     const clock = new Intl.DateTimeFormat("ru-RU", { dateStyle: "short", timeStyle: "short", timeZone: "Europe/Moscow" });
-    function terms(user) {
+    function terms(user, labels) {
         const cell = el("td", { class: "access-terms" });
         const add = (text, urgent) => cell.append(el("div", { class: urgent ? "access-soon" : "access-term", text }));
         if (user.status === "god") add("God mode · бессрочно");
@@ -19,6 +19,20 @@
             const soon = end * 1000 - Date.now() <= 72 * 3600000;
             add(label + " до " + clock.format(end * 1000) + (soon ? " · ≤ 3 дн." : ""), soon);
         }
+        const status = user.status === "free" && user.compensationUntil ? "compensation" : user.status;
+        const soon = user.nextExpiry && user.nextExpiry * 1000 - Date.now() <= 72 * 3600000;
+        const badge = el("span", {
+            class: "access-badge access-badge--" + status + (soon ? " is-expiring" : ""),
+            text: labels[status] || status,
+        });
+        if (user.nextExpiry) {
+            badge.append(el("time", {
+                datetime: new Date(user.nextExpiry * 1000).toISOString(),
+                text: new Date(user.nextExpiry * 1000).toLocaleDateString(document.documentElement.lang,
+                    {day: "2-digit", month: "2-digit", timeZone: "Europe/Moscow"}),
+            }));
+        }
+        cell.append(badge);
         return cell;
     }
     function date(value) {
@@ -54,10 +68,12 @@
                 const username = u.username ? "@" + u.username.replace(/^@+/, "") : "—";
                 const href = `/dashboard/user/${encodeURIComponent(u.owner)}`;
                 const id = `ID ${u.owner}`;
-                const link = el("a", { href, text: u.displayName || id });
-                const more = el("button", { type: "button", class: "access-more", text: "Статистика", "aria-expanded": "false" });
-                const row = el("tr", null, el("td", null, link, u.displayName && el("div", { class: "tec-caption", text: id }), more),
-                    terms(u), el("td", null, u.username ? el("a", { href, text: username }) : "—"),
+                const name = u.displayName || (u.username ? username : id);
+                const link = el("a", { href, text: name, dir: "auto" });
+                const more = el("button", { type: "button", class: "access-more", "aria-expanded": "false",
+                    "aria-label": body.dataset.details + " · " + id });
+                const row = el("tr", null, el("td", null, link, name !== id && el("div", { class: "tec-caption", text: id }), more),
+                    terms(u, body.dataset), el("td", null, u.username ? el("a", { href, text: username }) : "—"),
                     el("td", { class: "telegram-user-cell" }, window.Dashboard.telegramAction({ username: u.username, botUserId: u.owner })),
                     el("td", { text: date(u.firstPurchase) }),
                     el("td", { text: age(u.firstPurchase) }), el("td", { text: String(u.renewals) }),
@@ -66,7 +82,6 @@
                 more.onclick = () => {
                     const open = row.classList.toggle("show-stats");
                     more.setAttribute("aria-expanded", String(open));
-                    more.textContent = open ? "Свернуть" : "Статистика";
                 };
                 headers.forEach((name, index) => row.children[index].dataset.label = name);
                 return row;

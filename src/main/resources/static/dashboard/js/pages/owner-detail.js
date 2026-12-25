@@ -138,7 +138,13 @@
                     (Number(quota.value) > 10000 ? " · Превышен лимит в 10 000 токенов" : "")
                     : "";
             }
-            days.oninput = quota.oninput = history.onchange = select.onchange = proportional.onchange = recalculate;
+            let manualQuota;
+            proportional.onchange = () => {
+                if (proportional.checked) manualQuota = quota.value;
+                else if (manualQuota !== undefined && manualQuota !== "") quota.value = manualQuota;
+                recalculate();
+            };
+            days.oninput = quota.oninput = history.onchange = select.onchange = recalculate;
             const presets = el("div", { class: "access-presets" });
             for (const n of [1, 3, 7, 14, 30]) {
                 const quick = el("button", { type: "button", text: n + " дн." });

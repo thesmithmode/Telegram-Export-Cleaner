@@ -6,7 +6,11 @@ const resources = "src/main/resources/";
 const html = fs.readFileSync(resources + "templates/dashboard/users.html", "utf8");
 const script = fs.readFileSync(resources + "static/dashboard/js/pages/owner-users.js", "utf8");
 class Element {
-    constructor(tag) { this.tag = tag; this.children = []; this.options = []; this.dataset = {}; }
+    constructor(tag) {
+        this.tag = tag; this.children = []; this.options = []; this.dataset = {};
+        this.classList = {toggle: () => this.open = !this.open};
+    }
+    setAttribute(key, value) { this[key] = value; }
     replaceChildren(...items) { this.children = items; }
     append(...items) { this.children.push(...items); }
 }
@@ -15,6 +19,7 @@ const nodes = new Map([...html.matchAll(/id="(owner-[\w-]+)"/g)].map(m => [m[1],
 const id = key => nodes.get("owner-" + key);
 id("sort").options = [...html.matchAll(/<option value="([^"]+)"/g)].map(m => ({value: m[1]}));
 id("metric-note").dataset = {all: "all", period: "period", error: "Load failed. Select Refresh."};
+id("users").dataset = {gift:"Gift", details:"Access and statistics"};
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const pending = [];
 const doc = {documentElement: {lang: "en"}, getElementById: key => nodes.get(key), querySelectorAll: () => []};
@@ -54,6 +59,17 @@ const win = {history: {replaceState() {}}, location: {href: "https://tec.test/da
     const terms = id("users").children[0].children[1].children;
     assert.match(terms[0].text, /бессрочно/);
     assert.match(terms[1].text, /Подарок до .*3 дн/);
+    assert.equal(terms.at(-1).text,"Gift");
+    const row = id("users").children[0];
+    assert.equal(row.children[0].children[0].href,"/dashboard/user/42");
+    const more = row.children[0].children.find(item => item?.class === "access-more");
+    assert.equal(more["aria-expanded"],"false");
+    assert.match(more["aria-label"],/42/);
+    more.onclick();
+    assert.equal(more["aria-expanded"],"true");
+    assert.equal(row.children.length,11, "the expanded row retains every stat, username and Telegram action");
+    more.onclick();
+    assert.equal(more["aria-expanded"],"false");
     id("query").value = "";
     id("query").oninput();
     assert.equal(pending[7].params.q, undefined);
