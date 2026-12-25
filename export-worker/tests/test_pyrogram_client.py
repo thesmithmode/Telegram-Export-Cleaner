@@ -129,16 +129,13 @@ class TestTelegramClientVerifyAccess:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("error_type", [AuthKeyUnregistered, SessionRevoked, Unauthorized])
-    async def test_verify_rethrows_real_session_errors_as_invalid_session(self, error_type):
-        from pyrogram_client import InvalidTelegramSession
-
+    async def test_verify_maps_real_session_errors_to_session_invalid(self, error_type):
         client = TelegramClient()
         client.is_connected = True
         client.client = AsyncMock()
         client.client.get_chat.side_effect = error_type("revoked")
 
-        with pytest.raises(InvalidTelegramSession, match="authorization is invalid"):
-            await client.verify_and_get_info(123)
+        assert await client.verify_and_get_info(123) == (False, None, "SESSION_INVALID")
 
     @pytest.mark.asyncio
     async def test_verify_and_get_info_success(self):
@@ -3374,4 +3371,45 @@ async def test_numeric_export_cannot_follow_a_reassigned_public_username(route):
 
     client.client.get_chat.assert_awaited_once_with("former_public_name")
     assert result == (False, None, "CHAT_NOT_ACCESSIBLE")
+    client.redis_client.set.assert_not_awaited()
+
+
+@pytest.mark.parametrize("operation", [
+    "date_count", "topic_count", "topic_name", "dialog", "raw", "canonical", "article", "refetch",
+])
+async def test_guarded_revocation_escapes_optional_rpc(operation):
+    from pyrogram_client import InvalidTelegramSession
+
+    client = TelegramClient()
+    client.client = AsyncMock()
+    client.client.invoke.side_effect = SessionRevoked("test")
+    client._install_global_floodwait_guard()
+    client.client.get_chat = client.client.get_messages = client.client.invoke
+    chat_id = -1001234567890
+    client.redis_client = AsyncMock()
+    client.redis_client.get.return_value = b"public"
+    client.router = AsyncMock()
+
+    with pytest.raises(InvalidTelegramSession):
+        if operation == "date_count":
+            await client.get_messages_count(chat_id, from_date=datetime.now(timezone.utc))
+        elif operation == "topic_count":
+            await client.get_messages_count(chat_id, topic_id=42)
+        elif operation == "topic_name":
+            await client.get_topic_name(chat_id, 42)
+        elif operation == "dialog":
+            client.client.get_dialogs = MagicMock(return_value=AsyncMock())
+            await client._resolve_numeric_chat_id(chat_id)
+        elif operation == "raw":
+            await client._resolve_via_raw_channel(chat_id, None)
+        elif operation == "canonical":
+            client._reserve_dialog_sync = lambda: False
+            await client._resolve_numeric_chat_id(123)
+        elif operation == "article":
+            message = SimpleNamespace(id=1, web_page=SimpleNamespace(url="https://example.org"))
+            await client._convert_history_batch_with_refetch(chat_id, [message], [0], None)
+        else:
+            client._convert_message = AsyncMock(side_effect=ValueError("failed conversion"))
+            await client._convert_history_batch_with_refetch(chat_id, [SimpleNamespace(id=1)], [0], None)
+    client.router.check.assert_awaited_once()
     client.redis_client.set.assert_not_awaited()

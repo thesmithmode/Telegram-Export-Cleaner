@@ -1123,6 +1123,13 @@ class ExportWorker:
             ) is True
         except _FLOOD_WAIT_ERRORS:
             raise
+        except InvalidTelegramSession:
+            if not self.router or self._reader.account_index != 1:
+                raise
+            # This probe runs during delivery. Keep the collected messages
+            # without claiming that the selected period covers all history.
+            await self.router.invalidate(1)
+            return False
         except Exception:
             return False
 

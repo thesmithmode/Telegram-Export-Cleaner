@@ -63,6 +63,11 @@ class InvalidTelegramSession(RuntimeError):
     """The configured Telegram authorization is revoked or invalid."""
 
 
+# Best-effort reads must leave cancellation, cooldown and account switching
+# to the job handler instead of treating these as missing data.
+_READ_INTERRUPTS = (ExportCancelled, InvalidTelegramSession, *_FLOOD_WAIT_ERRORS)
+
+
 CancelCheck = Callable[[], Awaitable[bool]]
 FloodWaitCallback = Callable[[int], Awaitable[None]]
 
@@ -756,7 +761,7 @@ class TelegramClient:
                 if len(cache) > self._RICH_PAGE_CACHE_MAX:
                     cache.popitem(last=False)
             return text
-        except (ExportCancelled, *_FLOOD_WAIT_ERRORS):
+        except _READ_INTERRUPTS:
             # Never turn rate limiting or cancellation into a missing article.
             raise
         except Exception as exc:
@@ -810,9 +815,7 @@ class TelegramClient:
             try:
                 with _cancel_check_scope(is_cancelled_fn):
                     converted[index] = await self._convert_message(message)
-            except ExportCancelled:
-                raise
-            except _FLOOD_WAIT_ERRORS:
+            except _READ_INTERRUPTS:
                 raise
             except Exception as exc:
                 errors[index] = exc
@@ -827,7 +830,7 @@ class TelegramClient:
             try:
                 with _cancel_check_scope(is_cancelled_fn):
                     refreshed = await self.client.get_messages(chat_id, ids)
-            except (ExportCancelled, *_FLOOD_WAIT_ERRORS):
+            except _READ_INTERRUPTS:
                 raise
             except Exception:
                 refreshed = []
@@ -848,9 +851,7 @@ class TelegramClient:
                     with _cancel_check_scope(is_cancelled_fn):
                         converted[index] = await self._convert_message(replacement)
                     errors[index] = None
-                except ExportCancelled:
-                    raise
-                except _FLOOD_WAIT_ERRORS:
+                except _READ_INTERRUPTS:
                     raise
                 except Exception:
                     # Preserve the first conversion failure for strict callers.
@@ -1052,9 +1053,7 @@ class TelegramClient:
                                     async for exported in flush_pending():
                                         yield exported
 
-                            except ExportCancelled:
-                                raise
-                            except _FLOOD_WAIT_ERRORS:
+                            except _READ_INTERRUPTS:
                                 raise
                             except Exception as e:
                                 skipped_messages += 1
@@ -1064,7 +1063,7 @@ class TelegramClient:
                                 # Non-cache exports preserve best-effort behavior.
                                 continue
 
-                    except (ExportCancelled, *_FLOOD_WAIT_ERRORS):
+                    except _READ_INTERRUPTS:
                         # Do not start conversion/refetch work after cancellation
                         # or before the outer FloodWait handler has waited. The
                         # retry re-reads this unfinalized window from last_offset_id.
@@ -1258,7 +1257,7 @@ class TelegramClient:
                                 raise parse_error
                             if parsed is None:
                                 raise ValueError("Topic history message could not be parsed")
-                        except _FLOOD_WAIT_ERRORS:
+                        except _READ_INTERRUPTS:
                             raise
                         except Exception as e:
                             skipped_messages += 1
@@ -1418,9 +1417,7 @@ class TelegramClient:
                 parsed[index] = await pyrogram_types.Message._parse(
                     self.client, raw_message, users, chats, replies=0
                 )
-            except ExportCancelled:
-                raise
-            except _FLOOD_WAIT_ERRORS:
+            except _READ_INTERRUPTS:
                 raise
             except Exception as exc:
                 errors[index] = exc
@@ -1435,9 +1432,7 @@ class TelegramClient:
             refetch_batches[0] += 1
             try:
                 refreshed = await self.client.get_messages(chat_id, ids)
-            except ExportCancelled:
-                raise
-            except _FLOOD_WAIT_ERRORS:
+            except _READ_INTERRUPTS:
                 raise
             except Exception:
                 refreshed = []
@@ -1463,6 +1458,8 @@ class TelegramClient:
         try:
             count = await self.client.get_chat_history_count(chat_id)
             return count if count > 0 else None
+        except InvalidTelegramSession:
+            raise
         except _FLOOD_WAIT_ERRORS:
             if self.router:
                 raise
@@ -1540,6 +1537,8 @@ class TelegramClient:
 
             date_range_count = count_to - count_from
             return max(date_range_count, 0) if date_range_count is not None else None
+        except InvalidTelegramSession:
+            raise
         except _FLOOD_WAIT_ERRORS:
             if self.router:
                 raise
@@ -1597,6 +1596,8 @@ class TelegramClient:
                 return max(count, 0)
             # Для маленьких чатов count может отсутствовать — считаем по messages
             return len(result.messages) if result.messages else 0
+        except InvalidTelegramSession:
+            raise
         except _FLOOD_WAIT_ERRORS:
             if self.router:
                 raise
@@ -1628,6 +1629,8 @@ class TelegramClient:
             if len(self._topic_name_cache) > self._TOPIC_NAME_CACHE_MAX:
                 self._topic_name_cache.popitem(last=False)
             return name
+        except InvalidTelegramSession:
+            raise
         except _FLOOD_WAIT_ERRORS:
             if self.router:
                 raise
@@ -1793,7 +1796,7 @@ class TelegramClient:
         # Fallback 3: Redis canonical reverse mapping (username → numeric_id)
         try:
             result = await self._resolve_via_canonical_mapping(chat_id, propagate_errors=True)
-        except (ExportCancelled, *_FLOOD_WAIT_ERRORS):
+        except _READ_INTERRUPTS:
             raise
         except Exception:
             result, definitive = None, False
@@ -1840,7 +1843,7 @@ class TelegramClient:
             await self._sleep_for_resolve_floodwait(
                 "fallback 1 (get_dialogs)", chat_id, fw, is_cancelled_fn
             )
-        except ExportCancelled:
+        except (ExportCancelled, InvalidTelegramSession):
             raise
         except (PeerIdInvalid, ValueError) as miss:
             return None, scanned and not resolved and (
@@ -1910,7 +1913,7 @@ class TelegramClient:
                 await self._sleep_for_resolve_floodwait(
                     "fallback 2 (GetChannels)", chat_id, fw, is_cancelled_fn
                 )
-            except ExportCancelled:
+            except (ExportCancelled, InvalidTelegramSession):
                 raise
             except Exception as raw_error:
                 logger.error(
@@ -1941,6 +1944,8 @@ class TelegramClient:
             if rejection:
                 return (False, None, rejection)
             return (True, chat_info, None)
+        except InvalidTelegramSession:
+            raise
         except Exception as e:
             logger.warning(
                 f"Canonical mapping fallback failed for {chat_id}: {e}"
@@ -1953,6 +1958,15 @@ class TelegramClient:
         self,
         chat_id: Union[int, str],
         is_cancelled_fn: Optional[CancelCheck] = None,
+    ) -> tuple[bool, Optional[dict], Optional[str]]:
+        try:
+            return await self._verify_chat(chat_id, is_cancelled_fn)
+        except (InvalidTelegramSession, *_SESSION_INVALID_ERRORS) as exc:
+            logger.error("Session/auth error for chat %s: %s", chat_id, type(exc).__name__)
+            return (False, None, "SESSION_INVALID")
+
+    async def _verify_chat(
+        self, chat_id: Union[int, str], is_cancelled_fn: Optional[CancelCheck],
     ) -> tuple[bool, Optional[dict], Optional[str]]:
         if not self.is_connected:
             return (False, None, "UNKNOWN")
@@ -1990,7 +2004,7 @@ class TelegramClient:
                 return (False, None, rejection)
             return (True, chat_info, None)
 
-        except (ExportCancelled, *_FLOOD_WAIT_ERRORS):
+        except (*_READ_INTERRUPTS, *_SESSION_INVALID_ERRORS):
             raise
 
         except ChatAdminRequired:
@@ -2033,17 +2047,6 @@ class TelegramClient:
                 return await self._resolve_numeric_chat_id(chat_id, is_cancelled_fn)
             logger.error(f"ValueError accessing chat {chat_id}: {error_str}")
             return (False, None, "UNKNOWN")
-
-        except InvalidTelegramSession:
-            raise
-        except _SESSION_INVALID_ERRORS as e:
-            logger.error(
-                "❌ Session/auth error for chat %s: %s",
-                chat_id, type(e).__name__,
-            )
-            raise InvalidTelegramSession(
-                "Telegram session authorization is invalid"
-            ) from None
 
         except Exception as e:
             logger.error(

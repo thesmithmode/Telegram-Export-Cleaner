@@ -701,3 +701,73 @@ async def test_spooled_export_after_flood_keeps_first_batch_and_does_not_repeat_
     primary.get_messages_count.assert_awaited_once()
     backup.get_messages_count.assert_not_called()
     await router.close()
+
+
+@pytest.fixture
+def revoked_reserve(router):
+    reserve = TelegramClient()
+    reserve.account_index = 1
+    reserve.router = router
+    reserve.client = AsyncMock()
+    reserve.is_connected = reserve.client.is_connected = True
+    reserve.client.invoke.side_effect = AuthKeyUnregistered("test")
+    reserve._install_global_floodwait_guard()
+    reserve.client.get_chat_history_count = reserve.client.invoke
+    router.clients[1] = reserve
+    router.status = AsyncMock(return_value=(0, 0, 0))
+    return reserve
+
+
+@pytest.mark.parametrize("stage", ["count", "numeric_lookup", "history"])
+async def test_guarded_revocation_restarts_read_only(router, revoked_reserve, sample_export_request, stage):
+    worker = ExportWorker()
+    worker.router = router
+    primary = router.clients[0]
+    router.select = AsyncMock(side_effect=[(revoked_reserve, 0), (primary, 0)])
+    worker._setup_processing = AsyncMock(return_value=False)
+    primary.verify_and_get_info.return_value = (True, {}, None)
+    if stage == "numeric_lookup":
+        revoked_reserve.client.get_chat = AsyncMock(side_effect=ValueError("Peer id invalid"))
+        revoked_reserve._reserve_dialog_sync = lambda: False
+    else:
+        revoked_reserve.verify_and_get_info = AsyncMock(return_value=(True, {}, None))
+
+    if stage == "history":
+        revoked_reserve.client.get_chat_history_count = AsyncMock(return_value=1)
+
+        async def history(*args, **kwargs):
+            yield await revoked_reserve.client.invoke("history")
+
+        revoked_reserve.client.get_chat_history = history
+
+    async def read(job, topic):
+        await worker._reader.get_messages_count(job.chat_id)
+        if stage == "history" and worker._reader is revoked_reserve:
+            async for _ in worker._reader.get_chat_history(job.chat_id):
+                pytest.fail("Revoked history must not produce messages")
+        return 1, []
+
+    worker._run_cache_aware_export = read
+    worker._send_completed_result = AsyncMock()
+    assert await worker.process_job(sample_export_request)
+    primary.get_messages_count.assert_awaited_once()
+    primary.verify_and_get_info.assert_awaited_once()
+    if stage == "numeric_lookup":
+        revoked_reserve.client.get_chat.assert_awaited_once()
+    worker._setup_processing.assert_awaited_once()
+    worker._send_completed_result.assert_awaited_once()
+    assert router.clients == [primary, None] and not router.enabled
+    revoked_reserve.client.stop.assert_awaited_once()
+    router.alert.assert_awaited_once_with("fallback_invalid", 0, 0)
+    assert not worker.session_invalid
+
+
+async def test_guarded_boundary_probe_revocation_keeps_completed_export(router, revoked_reserve, sample_export_request):
+    worker = ExportWorker()
+    worker.router = router
+    worker._job.reader = revoked_reserve
+    job = sample_export_request.model_copy(update={"limit": 0, "source": "bot"})
+    assert await worker._covers_history(job) is False
+    assert router.clients[1] is None and not router.enabled
+    router.alert.assert_awaited_once_with("fallback_invalid", 0, 0)
+    assert not worker.session_invalid
