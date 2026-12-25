@@ -108,6 +108,7 @@ public class AiVault {
      */
     @Transactional
     public RotationResult rewrapStoredData() {
+        reserveWriter();
         if (!rotationConfigured()) {
             throw new Unavailable();
         }
@@ -267,6 +268,7 @@ public class AiVault {
 
     @Transactional
     public void save(long owner, String provider, byte[] key, boolean verified) {
+        reserveWriter();
         store(owner, provider, key, verified, firstRevision(owner, provider));
     }
 
@@ -361,6 +363,7 @@ public class AiVault {
     @Transactional
     public boolean saveConnection(long owner, String provider, String expectedRevision, byte[] key,
                                   AiProviders.Model model) {
+        reserveWriter();
         if (expectedRevision == null) {
             var existing = credentials(owner);
             if (existing.size() >= 19) return false; // Keep the entire keyboard within Telegram limits.
@@ -379,12 +382,14 @@ public class AiVault {
 
     @Transactional
     public void saveProfile(long owner, String provider, byte[] key, AiProviders.Model model) {
+        reserveWriter();
         updateProfile(owner, provider, firstRevision(owner, provider), key, model);
     }
 
     @Transactional
     public boolean updateProfile(long owner, String provider, String expectedRevision, byte[] key,
                                  AiProviders.Model model) {
+        reserveWriter();
         // A legacy credential has no connection until its first model is configured.
         // Reconfiguring the sole existing connection must preserve an explicit service default.
         boolean firstConnection = Boolean.FALSE.equals(db.queryForObject(
@@ -415,6 +420,7 @@ public class AiVault {
 
     @Transactional
     public boolean delete(long owner, String provider, String revision) {
+        reserveWriter();
         boolean removed = db.update("DELETE FROM ai_credentials WHERE owner = ? AND provider = ? AND revision = ?",
                 owner, provider, revision) == 1;
         if (removed) {
@@ -427,6 +433,11 @@ public class AiVault {
     public void markVerified(long owner, Credential key) {
         db.update("UPDATE ai_credentials SET verified = 1 WHERE owner = ? AND provider = ? AND revision = ?",
                 owner, key.provider(), key.revision());
+    }
+
+    // BEGIN DEFERRED snapshots cannot be upgraded after another WAL writer commits.
+    private void reserveWriter() {
+        db.update("UPDATE ai_credentials SET owner=owner WHERE 0");
     }
 
     public byte[] openKey(long owner, Credential key) {

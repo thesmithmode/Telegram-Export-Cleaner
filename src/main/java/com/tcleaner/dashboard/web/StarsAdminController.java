@@ -258,6 +258,7 @@ public class StarsAdminController {
         if (request.price() <= 0 || request.charge() == null || request.charge().isBlank()) {
             return ResponseEntity.badRequest().build();
         }
+        reserveWriter();
         int queued = db.update("""
                 INSERT INTO recap_refund_approvals(charge,owner,price,payload,kind,actor)
                 SELECT charge,owner,price,payload,kind,? FROM recap_refundable
@@ -555,6 +556,7 @@ public class StarsAdminController {
         if (user > (1L << 52) - 1 || request.enabled() == null) {
             throw new IllegalArgumentException("Invalid Telegram ID or premium state");
         }
+        reserveWriter();
         int changed = request.enabled()
                 ? db.update("INSERT INTO export_premium(owner,actor) VALUES (?,?) ON CONFLICT(owner) DO UPDATE SET history_access=1 WHERE history_access=0",
                         user, actor(principal))
@@ -574,6 +576,7 @@ public class StarsAdminController {
         if (user > (1L << 52) - 1 || request.enabled() == null) {
             throw new IllegalArgumentException("Invalid Telegram ID or god mode state");
         }
+        reserveWriter();
         int changed = request.enabled()
                 ? db.update("INSERT INTO export_premium(owner,actor,god_mode,history_access) VALUES (?,?,1,0) ON CONFLICT(owner) DO UPDATE SET god_mode=1 WHERE god_mode=0",
                         user, actor(principal))

@@ -101,6 +101,9 @@ public class MassCompensationService {
     public Preview issue(Request request, Preview expected, String actor) {
         validate(request);
         if (actor == null || actor.isBlank()) throw new IllegalArgumentException("Actor required");
+        // preview() reads the ledger before issue writes grants; reserve the WAL writer
+        // before taking that snapshot so a concurrent admin action cannot stale it.
+        db.update("UPDATE recap_compensation_incidents SET id=id WHERE 0");
         Preview result = preview(request);
         if (!result.equals(expected)) throw new IllegalStateException("Preview changed; review it again");
         db.update("INSERT INTO recap_compensation_incidents(id,starts,ends,actor) VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING",

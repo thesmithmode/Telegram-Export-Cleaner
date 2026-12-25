@@ -75,6 +75,9 @@ class RecapQuota {
                    boolean question, boolean bonus, int ceiling, int screen, ScheduledRecaps.Dispatch schedule,
                    boolean followup) {
         return tx.execute(status -> {
+            // Take the WAL writer reservation before vault.rememberRecap reads and writes
+            // several tables. A deferred read snapshot cannot be upgraded after a commit.
+            db.update("UPDATE recap_jobs SET id=id WHERE 0");
             String id = vault.rememberRecap(owner, export, new AiVault.Credential("managed", pass.id(), true),
                     instruction, true, model);
             String plan = RecapPasses.GOD.equals(pass.id()) ? "god" : FREE.equals(pass.id()) ? "free" : pass.id().startsWith("grant:") ? "gift" :

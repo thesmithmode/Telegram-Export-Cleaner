@@ -273,6 +273,7 @@ class RecapPasses {
         if (!"XTR".equals(currency)||charge==null||charge.isBlank()||!recurring||expiration==null) return false;
         return new org.springframework.transaction.support.TransactionTemplate(
                 new org.springframework.jdbc.datasource.DataSourceTransactionManager(db.getDataSource())).execute(status -> {
+            db.update("UPDATE recap_checkouts SET payload=payload WHERE 0");
             record Contract(String plan, int quota, int revision, int delta, String firstCharge, String previous, int scheduleLimit) {}
             Contract contract = db.query("""
                     SELECT plan_id,quota,revision,quota_delta,first_charge,replaces_charge,schedule_limit FROM recap_checkouts
@@ -348,6 +349,7 @@ class RecapPasses {
         if(!"XTR".equals(currency)||charge==null||charge.isBlank()) return false;
         return new org.springframework.transaction.support.TransactionTemplate(
                 new org.springframework.jdbc.datasource.DataSourceTransactionManager(db.getDataSource())).execute(status -> {
+            db.update("UPDATE recap_checkouts SET payload=payload WHERE 0");
             record Change(String order, String plan, int price, int quota, int delta,
                           String oldPlan, int oldPrice, int oldQuota, long expires, int scheduleLimit, int oldScheduleLimit) {}
             Change change = db.query("""

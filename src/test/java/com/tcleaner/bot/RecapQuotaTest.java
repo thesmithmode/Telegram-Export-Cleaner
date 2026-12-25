@@ -8,8 +8,13 @@ import org.junit.jupiter.api.io.TempDir;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
+import com.zaxxer.hikari.HikariConfig;
+import com.zaxxer.hikari.HikariDataSource;
 
 import java.nio.file.Path;
+import java.util.concurrent.Executors;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -20,6 +25,58 @@ class RecapQuotaTest {
     private RecapQuota quota;
     private String export;
     private final AiProviders.Model model = new AiProviders.Model("managed", 1024, null, null);
+
+    @Test
+    void concurrentQueueWritesReserveTheWalWriterAcrossTheRealConnectionPool(@TempDir Path folder) throws Exception {
+        JdbcTemplate bootstrap = RecapPassesTest.database(folder);
+        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/ai-analysis.sql")).execute(bootstrap.getDataSource());
+        HikariConfig config = new HikariConfig();
+        config.setJdbcUrl("jdbc:sqlite:" + folder.resolve("orders.db") + "?journal_mode=WAL&busy_timeout=5000");
+        config.setMaximumPoolSize(10);
+        try (HikariDataSource pool = new HikariDataSource(config)) {
+            JdbcTemplate pooledDb = new JdbcTemplate(pool);
+            AiVault pooledVault = RecapPassesTest.vault(pooledDb);
+            RecapQuota pooledQuota = new RecapQuota(pooledDb, pooledVault);
+            var exports = new java.util.ArrayList<String>();
+            for (int owner = 100; owner < 108; owner++) exports.add(pooledVault.register(owner, ("data" + owner).getBytes()));
+            CountDownLatch ready = new CountDownLatch(8);
+            CountDownLatch start = new CountDownLatch(1);
+            try (var executor = Executors.newFixedThreadPool(8)) {
+                var tasks = new java.util.ArrayList<java.util.concurrent.Future<String>>();
+                for (int i = 0; i < 8; i++) {
+                    final int owner = 100 + i;
+                    final String exportId = exports.get(i);
+                    tasks.add(executor.submit(() -> {
+                        ready.countDown();
+                        if (!start.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("start timed out");
+                        return pooledQuota.enqueue(owner, pooledQuota.free(owner), exportId, "question", model,
+                                false, false, 12, 0);
+                    }));
+                }
+                assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+                start.countDown();
+                for (var task : tasks) assertThat(task.get(15, TimeUnit.SECONDS)).isNotBlank();
+            }
+            assertThat(pooledDb.queryForObject("SELECT COUNT(*) FROM recap_jobs", Integer.class)).isEqualTo(8);
+            CountDownLatch profileReady = new CountDownLatch(8);
+            CountDownLatch profileStart = new CountDownLatch(1);
+            try (var executor = Executors.newFixedThreadPool(8)) {
+                var tasks = new java.util.ArrayList<java.util.concurrent.Future<Boolean>>();
+                for (int i = 0; i < 8; i++) {
+                    final byte[] key = new byte[]{(byte) i, 42};
+                    tasks.add(executor.submit(() -> {
+                        profileReady.countDown();
+                        if (!profileStart.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("start timed out");
+                        return pooledVault.saveConnection(500, "openai", null, key, model);
+                    }));
+                }
+                assertThat(profileReady.await(5, TimeUnit.SECONDS)).isTrue();
+                profileStart.countDown();
+                for (var task : tasks) assertThat(task.get(15, TimeUnit.SECONDS)).isTrue();
+            }
+            assertThat(pooledDb.queryForObject("PRAGMA journal_mode", String.class)).isEqualToIgnoringCase("wal");
+        }
+    }
 
     @BeforeEach
     void init(@TempDir Path temp) {
