@@ -53,6 +53,8 @@ class SystemHealthControllerTest {
         long now = Instant.now().getEpochSecond();
         when(redis.opsForValue()).thenReturn(values);
         for (var invalid : new String[]{null, "not JSON", "null", "{}", "x".repeat(1025),
+                "{\"generatedAt\":" + now + ",\"fallback\":\"ready\"}",
+                "{\"generatedAt\":" + now + ",\"primary\":\"active\"}",
                 snapshot(now - 40, "active", "ready", 0), snapshot(now + 180, "active", "ready", 0),
                 snapshot(now, "not-an-account-state", "ready", 0), snapshot(now, "active", "private", 0),
                 snapshot(now, "active", "ready", -1), snapshot(now, "active", "ready", 0).replace("fallbackWait\":0", "fallbackWait\":-1")}) {
