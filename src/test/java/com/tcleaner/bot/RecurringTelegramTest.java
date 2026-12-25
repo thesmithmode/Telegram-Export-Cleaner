@@ -54,7 +54,7 @@ class RecurringTelegramTest {
         var users = mock(BotUserUpserter.class);
         when(users.resolveLanguage(42)).thenReturn(BotLanguage.RU);
         subscriptions = new RecapSubscriptions(db);
-        messenger = mock(BotMessenger.class);
+        messenger = BotStarsTest.messengerWithInteractiveApi(client);
         gate = mock(BotSecurityGate.class);
         bot = new BotStars(client, passes, new BotI18n(new BotI18nConfig().botMessageSource()), users,
                 messenger, gate, subscriptions);
@@ -1444,7 +1444,8 @@ class RecurringTelegramTest {
         var reversal = refund("","invalid",100);
         assertThat(bot.handle(reversal)).isTrue();
         assertThat(subscriptions.state(42)).isNull();
-        verifyNoInteractions(messenger);
+        verify(messenger).executeInteractive(same(answer.getValue()), any(java.time.Duration.class));
+        verifyNoMoreInteractions(messenger);
     }
 
     @ParameterizedTest

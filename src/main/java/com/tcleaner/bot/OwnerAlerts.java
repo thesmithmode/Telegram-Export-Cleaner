@@ -11,6 +11,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 
+import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
@@ -58,7 +59,8 @@ class OwnerAlerts {
             .withZone(ZoneId.of("Europe/Moscow"));
     private record Incident(Instant first, Set<Long> users) {}
     private record Payment(long user, String charge) {}
-    private record Retry(SendMessage message, Instant due, int attempts) {}
+    private record Retry(SendMessage message, Instant due) {}
+    private static final Logger log = LoggerFactory.getLogger(OwnerAlerts.class);
     private final Map<Fault, Incident> incidents = new EnumMap<>(Fault.class);
     private final Map<Payment, Boolean> receipts = new LinkedHashMap<>();
     private final ArrayList<Retry> retries = new ArrayList<>();
@@ -135,7 +137,7 @@ class OwnerAlerts {
                 return true;
             });
         }
-        due.forEach(retry -> deliver(retry.message, retry.attempts < 1, retry.attempts));
+        due.forEach(retry -> deliver(retry.message, false));
         payments.forEach(p -> send(p.user, false, () -> payment(p)));
         errors.forEach((fault, incident) -> {
             Long user = incident.users.size() == 1 ? incident.users.iterator().next() : null;
@@ -209,50 +211,40 @@ class OwnerAlerts {
                 }
             }
             if (hasButtons) message.replyMarkup(keyboard.build());
-            deliver(message.build(), true, 0);
+            deliver(message.build(), true);
         } catch (Exception failure) {
-            LoggerFactory.getLogger(OwnerAlerts.class).warn("Owner notification unavailable ({})",
-                    failure.getClass().getSimpleName());
+            log.warn("Owner notification unavailable ({})", failure.getClass().getSimpleName());
         }
     }
 
-    private void deliver(SendMessage message, boolean allowRetry, int attempts) {
+    private void deliver(SendMessage message, boolean allowRetry) {
         try {
             if (messenger.sendOwnerAlert(message) == null) {
-                LoggerFactory.getLogger(OwnerAlerts.class).warn("Owner notification unavailable: empty Telegram response");
+                log.warn("Owner notification unavailable: empty Telegram response");
             }
         } catch (TelegramApiRequestException rejected) {
             var parameters = rejected.getParameters();
             Integer delay = parameters == null ? null : parameters.getRetryAfter();
             Integer status = rejected.getErrorCode();
-            if (allowRetry && Integer.valueOf(429).equals(rejected.getErrorCode())
-                    && delay != null && delay >= 1 && delay <= 60) {
-                synchronized (this) {
-                    retries.add(new Retry(message, Instant.now().plusSeconds(delay), attempts + 1));
-                }
-                LoggerFactory.getLogger(OwnerAlerts.class).warn(
-                        "Owner notification hit Telegram status {}; retry scheduled after {}s", status, delay);
-                return;
+            if (allowRetry && Integer.valueOf(429).equals(status) && delay != null && delay >= 1 && delay <= 60) {
+                scheduleRetry(message, delay);
+                log.warn("Owner notification hit Telegram status {}. Retry scheduled after {}s", status, delay);
+            } else if (allowRetry && status != null && status >= 500 && status < 600) {
+                scheduleRetry(message, 2);
+                log.warn("Owner notification hit Telegram status {}. One retry scheduled", status);
+            } else {
+                log.warn("Owner notification unavailable (Telegram status {})", status);
             }
-            if (allowRetry && status != null && status >= 500 && status < 600) {
-                scheduleRetry(message, attempts);
-                LoggerFactory.getLogger(OwnerAlerts.class).warn(
-                        "Owner notification hit Telegram status {}; one bounded retry scheduled", status);
-                return;
-            }
-            LoggerFactory.getLogger(OwnerAlerts.class).warn("Owner notification unavailable (Telegram status {})", status);
         } catch (Exception failure) {
             if (allowRetry) {
-                scheduleRetry(message, attempts);
-                LoggerFactory.getLogger(OwnerAlerts.class).warn("Owner notification unavailable; one bounded retry scheduled ({})",
-                        failure.getClass().getSimpleName());
-                return;
+                scheduleRetry(message, 2);
             }
-            LoggerFactory.getLogger(OwnerAlerts.class).warn("Owner notification unavailable ({})", failure.getClass().getSimpleName());
+            log.warn("Owner notification unavailable ({}). Retry scheduled: {}",
+                    failure.getClass().getSimpleName(), allowRetry);
         }
     }
 
-    private synchronized void scheduleRetry(SendMessage message, int attempts) {
-        retries.add(new Retry(message, Instant.now().plusSeconds(2), attempts + 1));
+    private synchronized void scheduleRetry(SendMessage message, int delaySeconds) {
+        retries.add(new Retry(message, Instant.now().plusSeconds(delaySeconds)));
     }
 }

@@ -24,6 +24,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -32,7 +33,7 @@ import static org.mockito.Mockito.when;
 
 class BotStarsTest {
     private final TelegramClient client = mock(TelegramClient.class);
-    private final BotMessenger messenger = mock(BotMessenger.class);
+    private BotMessenger messenger;
     private final BotUserUpserter users = mock(BotUserUpserter.class);
     private final BotSecurityGate gate = mock(BotSecurityGate.class);
     private final BotI18n i18n = new BotI18n(new BotI18nConfig().botMessageSource());
@@ -96,8 +97,16 @@ class BotStarsTest {
         assertThat(stars.backAction(42, 8, "fallback")).isEqualTo("ai:pass");
     }
 
+    // Capture menus separately, but let invoices and pre-checkout exercise the real delivery policy.
+    static BotMessenger messengerWithInteractiveApi(TelegramClient client) throws TelegramApiException {
+        var messenger = mock(BotMessenger.class);
+        var delivery = new BotMessenger(client, "synthetic");
+        doAnswer(call -> delivery.executeInteractive(call.getArgument(0), call.getArgument(1)))
+                .when(messenger).executeInteractive(any(), any());
+        return messenger;
+    }
+
     @BeforeEach
-    @SuppressWarnings("unchecked")
     void init(@TempDir Path temp) throws Exception {
         db = RecapPassesTest.database(temp);
         var providers = mock(AiProviders.class);
@@ -106,11 +115,8 @@ class BotStarsTest {
         when(providers.get("openai")).thenReturn(adapter);
         passes = new RecapPasses(db, RecapPassesTest.vault(db), providers, json, RecapPassesTest.CONFIG, "", true, 999L);
         when(users.resolveLanguage(anyLong())).thenReturn(BotLanguage.EN);
+        messenger = messengerWithInteractiveApi(client);
         stars = new BotStars(client, passes, i18n, users, messenger, gate);
-        org.mockito.Mockito.doAnswer(call -> client.execute((org.telegram.telegrambots.meta.api.methods.botapimethods.BotApiMethod<java.io.Serializable>) call.getArgument(0)))
-                .when(messenger).executeInteractive(org.mockito.ArgumentMatchers.any(
-                        org.telegram.telegrambots.meta.api.methods.botapimethods.BotApiMethod.class),
-                        org.mockito.ArgumentMatchers.any(java.time.Duration.class));
     }
 
     private Update checkout(long user, String id) throws Exception {

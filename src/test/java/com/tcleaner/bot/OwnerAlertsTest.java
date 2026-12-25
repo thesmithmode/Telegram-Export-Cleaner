@@ -31,7 +31,8 @@ class OwnerAlertsTest {
     void rateLimitWithoutUsableDelayNeverSchedulesAnotherSend() throws Exception {
         var noParameters = mock(org.telegram.telegrambots.meta.exceptions.TelegramApiRequestException.class);
         when(noParameters.getErrorCode()).thenReturn(429);
-        for (var failure : new Exception[]{noParameters, rejected(429, 0), rejected(429, -1), rejected(400, 1)}) {
+        for (var failure : new Exception[]{noParameters, rejected(429, null), rejected(429, 0),
+                rejected(429, -1), rejected(429, 61), rejected(400, 1), rejected(403, null)}) {
             reset(client);
             when(client.execute(any(SendMessage.class))).thenThrow(failure);
             alerts.failed(7, OwnerAlerts.Fault.EXPORT);
@@ -86,22 +87,18 @@ class OwnerAlertsTest {
     }
 
     @Test
-    void neverRetriesAmbiguousOrUnboundedFailures() throws Exception {
-        for (Exception failure : new Exception[]{rejected(429, null), rejected(429, 61)}) {
-            reset(client);
-            when(client.execute(any(SendMessage.class))).thenThrow(failure);
-            alerts.failed(7, OwnerAlerts.Fault.PAYMENT);
-            alerts.flush();
-            alerts.flush(java.time.Instant.MAX);
-            verify(client, times(1)).execute(any(SendMessage.class));
-        }
+    void persistentServerOrTransportFailuresStopAfterOneDelayedRetry() throws Exception {
         for (Exception failure : new Exception[]{
+                rejected(503, null),
                 new org.telegram.telegrambots.meta.exceptions.TelegramApiException("timeout"),
                 new IllegalStateException("network")}) {
             reset(client);
             when(client.execute(any(SendMessage.class))).thenThrow(failure);
             alerts.failed(7, OwnerAlerts.Fault.PAYMENT);
             alerts.flush();
+            alerts.flush(java.time.Instant.EPOCH);
+            verify(client).execute(any(SendMessage.class));
+            alerts.flush(java.time.Instant.MAX);
             alerts.flush(java.time.Instant.MAX);
             verify(client, times(2)).execute(any(SendMessage.class));
         }
@@ -193,7 +190,7 @@ class OwnerAlertsTest {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
-    void unconfirmedSendIsLoggedWithoutRetry(boolean rejected) throws Exception {
+    void unconfirmedSendIsLoggedWithoutImmediateRetryOrSensitiveData(boolean rejected) throws Exception {
         var logger = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(OwnerAlerts.class);
         var logs = new ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>();
         logs.start();
@@ -202,7 +199,7 @@ class OwnerAlertsTest {
             if (rejected) when(client.execute(any(SendMessage.class))).thenThrow(new IllegalStateException("SECRET"));
             alerts.failed(7, OwnerAlerts.Fault.PAYMENT);
             alerts.flush();
-            alerts.flush();
+            alerts.flush(java.time.Instant.EPOCH);
             verify(client).execute(any(SendMessage.class));
             assertThat(logs.list).anySatisfy(event -> {
                 assertThat(event.getFormattedMessage()).contains("Owner notification unavailable",

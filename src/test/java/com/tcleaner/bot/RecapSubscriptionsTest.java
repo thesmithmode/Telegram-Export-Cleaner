@@ -218,7 +218,7 @@ class RecapSubscriptionsTest {
         TelegramClient client=mock(TelegramClient.class);
         doReturn("https://t.me/$test_invoice").when(client).execute(any(CreateInvoiceLink.class));
         var users=mock(BotUserUpserter.class); when(users.resolveLanguage(anyLong())).thenReturn(BotLanguage.EN);
-        var messenger=mock(BotMessenger.class);
+        var messenger=BotStarsTest.messengerWithInteractiveApi(client);
         var stars=new BotStars(client,passes,new BotI18n(new BotI18nConfig().botMessageSource()),users,messenger,
                 mock(BotSecurityGate.class),new RecapSubscriptions(db));
         db.update("INSERT INTO recap_overrides VALUES(42,'start',137)");
