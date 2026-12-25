@@ -5,6 +5,38 @@ const vm = require('node:vm');
 const path = require('node:path');
 const source = fs.readFileSync(path.join(__dirname, '../../main/resources/static/dashboard/js/pages/announcements.js'), 'utf8');
 
+test('stop uses the shared dialog, can be cancelled and submits just once for a double tap', async () => {
+    const node = () => ({children: [], value: '', append(...nodes) { this.children.push(...nodes); }});
+    const ids = new Map();
+    const get = id => {
+        if (!ids.has(id)) ids.set(id, node());
+        return ids.get(id);
+    };
+    const calls = [], confirmations = [];
+    const Dashboard = {
+        fetchJson: async () => [{id:'broadcast-7', text:'Announcement', queued:12, started:1}],
+        fetchPost: async url => { calls.push(url); return {ok:true}; },
+    };
+    const window = {Dashboard, confirm: () => assert.fail('native confirm is unavailable'),
+        confirmStarsAction: (title, details) => new Promise(resolve => confirmations.push({title, details, resolve}))};
+    vm.runInNewContext(source, {window, document:{getElementById:get, createElement:node}});
+    await get('news-refresh').onclick();
+    const stop = get('news-list').children[0].children.at(-1);
+    const cancelled = stop.onclick();
+    assert.equal(stop.disabled, true);
+    assert.match(confirmations[0].details, /12/);
+    confirmations[0].resolve(false);
+    await cancelled;
+    assert.equal(stop.disabled, false);
+    assert.deepEqual(calls, []);
+    const accepted = stop.onclick();
+    await stop.onclick();
+    assert.equal(confirmations.length, 2);
+    confirmations[1].resolve(true);
+    await accepted;
+    assert.deepEqual(calls, ['/dashboard/api/announcements/broadcast-7/cancel']);
+});
+
 test('broadcast requires a fresh confirmation after editing and sends only the reviewed snapshot', async () => {
     const elements = new Map();
     const get = id => {

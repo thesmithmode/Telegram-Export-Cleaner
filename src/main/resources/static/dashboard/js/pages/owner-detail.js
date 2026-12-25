@@ -42,7 +42,12 @@
 
             // Freeze the values shown in the dialog before waiting for the owner's decision.
             async function change(title, details, endpoint, payload, options) {
-                if (content.inert || !await window.confirmStarsAction(title, recipient + "\n" + details)) return;
+                if (content.inert) return;
+                const revoke = endpoint === "gift/revoke";
+                const answer = await window.confirmStarsAction(title, recipient + "\n" + details,
+                    { requireReason: revoke, destructive: revoke });
+                if (!answer) return;
+                if (revoke) payload = { ...payload, reason: answer };
                 content.inert = true;
                 try {
                     const response = await fetchPost("/dashboard/api/stars/" + endpoint, payload, options);
@@ -250,11 +255,9 @@
                         entry.append(el("details", null, el("summary", { text: "Изменить остаток" }), edit));
                         if (r.source === "gift" && r.grantId) {
                             const revoke = el("button", { type: "button", class: "btn", text: "Отозвать подарок" });
-                            revoke.onclick = () => {
-                                const reason = window.prompt("Причина отзыва подарка:")?.trim();
-                                if (reason) return change("Отозвать подарок", description + "\nЭкспорт после отзыва: " + after(r.grantId) + "\n" + reason,
-                                    "gift/revoke", { owner: Number(owner), grantId: r.grantId, reason });
-                            };
+                            revoke.onclick = () => change("Отозвать подарок",
+                                description + "\nЭкспорт после отзыва: " + after(r.grantId),
+                                "gift/revoke", { owner: Number(owner), grantId: r.grantId });
                             entry.append(revoke);
                         }
                     }

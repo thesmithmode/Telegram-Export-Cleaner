@@ -219,6 +219,14 @@ class DashboardFrontendAssetsTest {
     }
 
     @Test
+    void webViewActionsKeepConfirmationAndBlockDuplicateRequests() throws Exception {
+        assumeNodeAvailable();
+        ProcessResult result = run("node", "--test", "src/test/js/announcements.test.cjs",
+                "src/test/js/subscription-actions.test.cjs", "src/test/js/support.test.cjs");
+        assertThat(result.exitCode()).as("%s %s", result.stdout(), result.stderr()).isZero();
+    }
+
+    @Test
     void starsActionsRequireConfirmationAndRecoverAfterConflict() throws Exception {
         ProcessResult result = run("node", "src/test/resources/dashboard/stars.cjs");
         assertThat(result.exitCode()).as("Stars frontend: %s", result.stderr()).isZero();

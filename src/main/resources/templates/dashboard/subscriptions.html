@@ -81,6 +81,7 @@
             <h2 th:text="#{dashboard.subscriptions.title}">Подписки</h2>
             <span class="count-badge" data-count-target="subscriptions"></span>
         </div>
+        <p class="dashboard-text-danger" role="alert" hidden id="subscription-error"></p>
         <div class="table-wrap">
             <table class="data-table" id="subscriptions-table">
                 <thead>
@@ -122,6 +123,7 @@
                   data-period-7d=#{dashboard.subscriptions.period.7d}">
     </div>
 
+    <div th:replace="~{dashboard/fragments/stars-confirmation :: confirmation}"></div>
     <script th:src="@{/dashboard/js/pages/subscriptions.js}" defer></script>
 </div>
 

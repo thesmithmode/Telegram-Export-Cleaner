@@ -36,6 +36,7 @@
             <p class="tec-caption">Остановка отменит оставшиеся отправки.</p>
             <div id="news-list"></div>
         </dialog>
+        <div th:replace="~{dashboard/fragments/stars-confirmation :: confirmation}"></div>
         <script th:src="@{/dashboard/js/pages/announcements.js}" defer></script>
     </th:block>
     <div th:replace="~{dashboard/fragments/period-filter :: period-filter}"></div>

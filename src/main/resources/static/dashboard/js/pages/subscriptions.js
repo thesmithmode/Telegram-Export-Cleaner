@@ -9,7 +9,7 @@
 (function () {
     "use strict";
 
-    const { fetchJson, escapeHtml, setCountBadge, initSortableTable, onReady } = window.Dashboard || {};
+    const { fetchJson, setCountBadge, initSortableTable, onReady } = window.Dashboard || {};
     if (!fetchJson) { return; }
 
     const csrfToken  = document.querySelector('meta[name="_csrf"]')?.content;
@@ -27,6 +27,7 @@
         statusArchived: i18nEl?.dataset.statusArchived || "Архивирована",
         pause:          i18nEl?.dataset.actionPause    || "Пауза",
         resume:         i18nEl?.dataset.actionResume   || "Возобновить",
+        irreversible:   i18nEl?.dataset.irreversible   || "Это действие нельзя отменить.",
         delete:         i18nEl?.dataset.actionDelete   || "Удалить",
         period1d:       i18nEl?.dataset.period1d       || "Every day",
         period2d:       i18nEl?.dataset.period2d       || "Every 2 days",
@@ -149,6 +150,15 @@
         return cell;
     }
 
+    // A sort or a polling response can replace the row while confirmation is open.
+    const pendingActions = new Set();
+    const actionCells = new Map();
+    function syncActions(id) {
+        for (const button of actionCells.get(id)?.children || []) {
+            button.disabled = pendingActions.has(id);
+        }
+    }
+
     /** Строит строку таблицы через DOM API. */
     function buildRow(sub) {
         const tr = document.createElement("tr");
@@ -175,13 +185,15 @@
         actCell.className = "actions-cell";
 
         if (sub.status === "ACTIVE") {
-            actCell.appendChild(makeActionBtn(I18N.pause, "btn btn--sm", () => pauseSubscription(sub.id)));
+            actCell.appendChild(makeActionBtn(I18N.pause, "btn btn--sm", () => changeSubscription(sub.id, "pause", I18N.pause)));
         }
         if (sub.status === "PAUSED") {
-            actCell.appendChild(makeActionBtn(I18N.resume, "btn btn--sm btn--primary", () => resumeSubscription(sub.id)));
+            actCell.appendChild(makeActionBtn(I18N.resume, "btn btn--sm btn--primary", () => changeSubscription(sub.id, "resume", I18N.resume)));
         }
-        actCell.appendChild(makeActionBtn(I18N.delete, "btn btn--sm btn--danger", () => deleteSubscription(sub.id)));
+        actCell.appendChild(makeActionBtn(I18N.delete, "btn btn--sm btn--danger", () => changeSubscription(sub.id, "delete", I18N.delete)));
 
+        actionCells.set(sub.id, actCell);
+        syncActions(sub.id);
         tr.appendChild(actCell);
         return tr;
     }
@@ -189,6 +201,7 @@
     // ── Render ─────────────────────────────────────────────────────────────────
 
     function renderRows(tbody, rows) {
+        actionCells.clear();
         while (tbody.firstChild) { tbody.removeChild(tbody.firstChild); }
         if (!rows || rows.length === 0) {
             const emptyRow = document.createElement("tr");
@@ -312,21 +325,16 @@
         }
     }
 
-    function tgConfirm(msg) {
+    async function confirmSubscription(title, message, destructive) {
         const twa = window.Telegram?.WebApp;
-        if (twa?.showConfirm) {
-            return new Promise(resolve => twa.showConfirm(msg, ok => resolve(ok)));
+        if (twa?.initData && twa.showConfirm) {
+            try {
+                return await new Promise(resolve => twa.showConfirm(message, resolve));
+            } catch {
+                // Older SDKs expose showConfirm but throw when called.
+            }
         }
-        return Promise.resolve(window.confirm(msg));
-    }
-
-    function tgAlert(msg) {
-        const twa = window.Telegram?.WebApp;
-        if (twa?.showAlert) {
-            return new Promise(resolve => twa.showAlert(msg, resolve));
-        }
-        window.alert(msg);
-        return Promise.resolve();
+        return window.confirmStarsAction(title, message, { destructive });
     }
 
     async function mutate(method, url) {
@@ -344,33 +352,24 @@
         return res;
     }
 
-    async function pauseSubscription(id) {
-        if (!await tgConfirm(`Приостановить подписку #${id}?`)) { return; }
+    async function changeSubscription(id, action, title) {
+        if (pendingActions.has(id)) return;
+        pendingActions.add(id);
+        syncActions(id);
+        const error = document.getElementById("subscription-error");
+        error.hidden = true;
         try {
-            await mutate("PATCH", `/dashboard/api/subscriptions/${id}/pause`);
+            const remove = action === "delete";
+            const message = title + " · #" + id + "?" + (remove ? " " + I18N.irreversible : "");
+            if (!await confirmSubscription(title, message, remove)) return;
+            const path = `/dashboard/api/subscriptions/${id}`;
+            await mutate(remove ? "DELETE" : "PATCH", remove ? path : path + "/" + action);
             await forceReload();
         } catch (e) {
-            await tgAlert(`Ошибка: ${e.message}`);
-        }
-    }
-
-    async function resumeSubscription(id) {
-        if (!await tgConfirm(`Возобновить подписку #${id}?`)) { return; }
-        try {
-            await mutate("PATCH", `/dashboard/api/subscriptions/${id}/resume`);
-            await forceReload();
-        } catch (e) {
-            await tgAlert(`Ошибка: ${e.message}`);
-        }
-    }
-
-    async function deleteSubscription(id) {
-        if (!await tgConfirm(`Удалить подписку #${id}? Это действие нельзя отменить.`)) { return; }
-        try {
-            await mutate("DELETE", `/dashboard/api/subscriptions/${id}`);
-            await forceReload();
-        } catch (e) {
-            await tgAlert(`Ошибка: ${e.message}`);
+            showError(error, e.message);
+        } finally {
+            pendingActions.delete(id);
+            syncActions(id);
         }
     }
 
