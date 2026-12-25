@@ -53,6 +53,7 @@ from queue_consumer import (
     create_queue_consumer,
 )
 from redis_ops import RedisKeys, RedisOps
+from worker_status import publish_worker_status
 from java_client import (
     JavaBotClient, ScheduleCancelled, ProgressTracker, _safe_err, create_java_client,
     is_interactive_export_task, on_document_confirmed,
@@ -2697,6 +2698,7 @@ class ExportWorker:
                 await self._redis_ops.safe_set("worker:session_invalid", "1", ex=60)
             else:
                 self._LIVENESS_FILE.touch()
+            await publish_worker_status(self.control_redis, self.router, self.telegram_client, self.session_invalid)
             await asyncio.sleep(10)
 
     async def _check_queue_memory(self) -> None:

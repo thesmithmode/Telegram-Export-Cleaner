@@ -6,7 +6,10 @@
 """
 
 import asyncio
+import json
 import os
+import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -208,6 +211,74 @@ async def test_worker_liveness_tracks_session_state(tmp_path, monkeypatch, inval
         worker.control_redis.set.assert_awaited_once_with("worker:session_invalid", "1", ex=60)
     else:
         worker.control_redis.set.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disabled,revoked,primary_ms,reserve_ms,maintenance,primary,fallback", [
+    (False, False, 0, 0, False, "active", "ready"),
+    (False, False, 50000, 0, False, "waiting", "active"),
+    (False, False, 50000, 65000, True, "waiting", "waiting"),
+    (True, False, 3000, 0, False, "waiting", "disabled"),
+    (True, True, 0, 0, False, "active", "invalid"),
+])
+async def test_dashboard_heartbeat_is_fresh_read_only_and_anonymous(
+        tmp_path, monkeypatch, disabled, revoked, primary_ms, reserve_ms, maintenance, primary, fallback):
+    worker = ExportWorker()
+    worker._LIVENESS_FILE = tmp_path / "heartbeat"
+    worker.running = True
+    worker.control_redis = AsyncMock()
+    connected = SimpleNamespace(client=SimpleNamespace(is_connected=True), account="never expose")
+    worker.router = SimpleNamespace(clients=[connected, None if disabled else connected],
+                                    enabled=not disabled, fallback_invalid=revoked, local=[0, 0], retry_at=0)
+    now = int(time.time() * 1000)
+    worker.control_redis.mget.return_value = [
+        str(now + primary_ms) if primary_ms else None, str(now + reserve_ms) if reserve_ms else None,
+        None, str(now + primary_ms) if maintenance else None,
+    ]
+
+    async def stop(seconds):
+        assert seconds == 10
+        worker.running = False
+
+    monkeypatch.setattr("main.asyncio.sleep", stop)
+    with patch("time.time", return_value=now / 1000):
+        await worker._publish_liveness()
+    worker.control_redis.set.assert_awaited_once()
+    key, value = worker.control_redis.set.await_args.args
+    assert key == "worker:status:snapshot"
+    assert worker.control_redis.set.await_args.kwargs == {"ex": 35}
+    data = json.loads(value)
+    assert now // 1000 <= data.pop("generatedAt") <= int(time.time())
+    assert data == {"primary": primary, "fallback": fallback, "maintenance": maintenance,
+                    "primaryWait": primary_ms // 1000, "fallbackWait": reserve_ms // 1000}
+    assert worker._LIVENESS_FILE.exists()
+
+
+@pytest.mark.asyncio
+async def test_dashboard_heartbeat_handles_reconnect_legacy_sessions_and_unavailable_redis():
+    from worker_status import publish_worker_status
+
+    redis = AsyncMock()
+    redis.mget.return_value = [None] * 4
+    reader = SimpleNamespace(client=SimpleNamespace(is_connected=True))
+    now = time.monotonic()
+    router = SimpleNamespace(clients=[reader, None], enabled=True, local=[now + 12, 0], retry_at=now + 15)
+    await publish_worker_status(redis, router, None, False)
+    signal = json.loads(redis.set.await_args.args[1])
+    assert (signal["primary"], signal["primaryWait"]) == ("waiting", 12)
+    assert (signal["fallback"], signal["fallbackWait"]) == ("reconnecting", 15)
+    for invalid, connected, expected in ((False, True, "active"), (True, True, "invalid"), (False, False, "offline")):
+        reader.client.is_connected = connected
+        await publish_worker_status(redis, None, reader, invalid)
+        signal = json.loads(redis.set.await_args.args[1])
+        assert (signal["primary"], signal["fallback"]) == (expected, "disabled")
+    redis.set.reset_mock()
+    redis.mget.side_effect = ConnectionError("unavailable")
+    await publish_worker_status(redis, router, None, False)
+    redis.set.assert_not_awaited()
+    redis.mget.side_effect = asyncio.CancelledError()
+    with pytest.raises(asyncio.CancelledError):
+        await publish_worker_status(redis, router, None, False)
 
 
 @pytest.mark.asyncio
