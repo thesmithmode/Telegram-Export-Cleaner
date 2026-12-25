@@ -31,10 +31,10 @@ class DashboardMobileLayoutTest {
     void renderedOwnerTablesFitPhonesAndKeepAllActions(@TempDir Path pages) throws Exception {
         assumeTrue(System.getenv("CHROME_BIN") != null || Files.isExecutable(Path.of("/usr/bin/google-chrome"))
                 || "true".equals(System.getenv("GITHUB_ACTIONS")), "Set CHROME_BIN to run the Chrome layout test");
-        for (String page : List.of("events", "users", "chats", "subscriptions")) {
+        for (String page : List.of("events", "users", "chats", "subscriptions", "overview", "user/42")) {
             var response = mvc.perform(get("/dashboard/" + page).locale(Locale.forLanguageTag("ru"))
                     .with(user(DashboardTestUsers.admin()))).andExpect(status().isOk()).andReturn().getResponse();
-            Files.write(pages.resolve(page + ".html"), response.getContentAsByteArray());
+            Files.write(pages.resolve(page.replace('/', '-') + ".html"), response.getContentAsByteArray());
         }
         var log = pages.resolve("layout.log");
         var process = new ProcessBuilder("node", "src/test/resources/dashboard/mobile-layout.cjs", pages.toString())

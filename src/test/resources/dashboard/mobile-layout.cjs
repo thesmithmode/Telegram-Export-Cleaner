@@ -13,10 +13,26 @@ const user = {owner:42, username:"demo_long_telegram_username", displayName:"Т�
     renewals:2, paidUntil:2000100000, giftUntil:2000150000, compensationUntil:2000300000};
 const page = content => ({content,number:0,totalPages:1,totalElements:content.length});
 const data = {
+    "stats/overview": {...user, totalUsers:157, statusBreakdown:{COMPLETED:12}},
+    "stats/timeseries": [{period:"2026-12-17", value:12}],
+    "admin/system-health": {available:true, primary:"active", fallback:"ready"},
+    "admin/cache-metrics": {available:true, pct:20, usedBytes:2000000000, limitBytes:10000000000,
+        totalChats:2345, totalMessages:210098763, generatedAt:1700000000,
+        heatmap:["hot","warm","cold"].map((bucket,n)=>({bucket,chatCount:n+1,sizeBytes:[1e9,7e8,3e8][n]})),
+        topChats:[1,2].map(topicId=>({title,topicId,chatType:"supergroup",msgCount:412356,sizeBytes:5e8,
+            pct:25,lastAccessed:1700000000}))},
     "stats/recent": ["PROCESSING","COMPLETED"].map((status,i)=>({botUserId:42+i, username:user.username,
         chatTitle:title, topicId:173, status, messagesCount:156001+i, bytesCount:800000, startedAt:"2026-01-02T08:34:00Z"})),
     "stats/chats": [{chatTitle:title, topicId:173, ...user, exportCount:123}],
     "stars/users": page([user, {...user, owner:99, username:null, displayName:null, status:"free"}]),
+    "stats/user/42": user,
+    "stars/users/42": {user:{...user,historyUntil:user.giftUntil,nextExpiry:user.paidUntil},
+        counts:{},modernRights:true,purchases:[],gifts:[],compensations:[]},
+    "stars/rights": page([{owner:42,source:"gift",planId:"plus",grantId:"gift",quota:100,
+        remaining:80,expires:2000100000,status:"ACTIVE"}]),
+    "stars/plans": [{id:"free",enabled:true,quota:10},{id:"plus",enabled:true,quota:100}],
+    "stars/account": {remainingCredits:80,remainingFree:10},
+    "stars/usage": page([]), "stars/overrides": [],
     subscriptions: page([{id:1,userDisplay:user.username,chatDisplay:title,status:"PAUSED",periodHours:24,
         desiredTimeMsk:"14:00",sinceDate:"2026-01-02"}]),
 };
@@ -27,8 +43,9 @@ function prepare(name) {
             ? "window.Dashboard.fetchJson = async path => ("+JSON.stringify(data)+")[path.split('/api/')[1]];" : "";
         return "<script>"+asset(match[1])+"\n"+load+"</script>";
     });
+    const css = Array.from(template.matchAll(/<link[^>]*href="\/dashboard\/(css\/[\w.-]+\.css)"/g), m=>asset(m[1]));
     const page = template.replace(/<script\b[^>]*><\/script>|<link\b[^>]*>|<img\b[^>]*>/g,"")
-        .replace("</head>", () => "<style>"+asset("css/app.css")+"</style></head>")
+        .replace("</head>", () => "<style>"+css.join("\n")+"</style></head>")
         .replace("</body>", () => js.join("")+"</body>");
     return page.replaceAll("&","&amp;").replaceAll('"',"&quot;");
 }
@@ -39,11 +56,62 @@ function checkFrames() {
         const check = (ok, what) => { if(!ok) errors.push(frame.title+" "+frame.width+"px "+what); };
         const visible = el => el && el.getBoundingClientRect().height > 0;
         try {
+            if(frame.title === "user-42") {
+                const shortcuts = ["support-open", "support-history", "open-balances"].map(id=>d.getElementById(id));
+                check(shortcuts.every(visible), "missing support or balance shortcut");
+                const form = d.querySelector("#access-grant form");
+                check(visible(form) && form.querySelectorAll('input[type="checkbox"]').length === 2,
+                    "history or proration option missing");
+                const presets = [...form.querySelectorAll(".access-presets button")];
+                check(presets.length === 5, "missing grant period");
+                if(frame.width <= 700) {
+                    check([...presets,...shortcuts].every(node=>node && node.offsetHeight >= 40), "small action button");
+                    const label = d.querySelector(".access-metric span");
+                    check(label.offsetHeight < 22,"split access label");
+                }
+                presets[2].click();
+                const days = form.querySelector('input[type="number"]');
+                check(days.value === "7","7 day preset");
+                shortcuts[2].click();
+                const balances = d.querySelector("#owner-balances");
+                check(balances.open && visible(balances.querySelector("button")), "gift revocation unavailable");
+                balances.querySelector("details").open = true;
+                check(visible(balances.querySelector("select")) && days.value === "7", "editing balance loses grant");
+                check(d.documentElement.scrollWidth <= d.documentElement.clientWidth,"profile overflows");
+                continue;
+            }
+            if (frame.title === "overview") {
+                check(visible(d.querySelector('[data-primary][data-state="active"]')), "primary status missing");
+                check(visible(d.querySelector('[data-fallback][data-state="ready"]')), "reserve missing");
+                check(visible(d.querySelector("#analytics")) && !visible(d.querySelector("#cache-panel")), "initial view");
+                check(d.querySelectorAll("#analytics .chart-block").length === 5, "analytics chart lost");
+                check(d.documentElement.scrollWidth <= d.documentElement.clientWidth, "analytics overflows");
+                const kpis = d.querySelectorAll("#analytics .kpi");
+                check(kpis.length === 4 && kpis[0].offsetTop === kpis[1].offsetTop, "expected two KPIs per row");
+                d.querySelector('[aria-controls="cache-panel"]').click();
+                check(!visible(d.querySelector("#analytics")) && visible(d.querySelector("#cache-panel")), "cache switch failed");
+                const details = d.querySelector(".cache-panel details");
+                details.open = true;
+                check(d.querySelectorAll("#cache-panel .chart-block").length === 2, "cache chart lost");
+                for(const [key, pct] of Object.entries({hot:50,warm:35,cold:15})) {
+                    const bucket = d.querySelector('[data-bucket="'+key+'"]');
+                    check(visible(bucket) && bucket.querySelector("[data-size]").textContent.trim() !== "—", key+" size");
+                    check(bucket.scrollWidth <= bucket.clientWidth, key+" bucket overflows");
+                    check(parseFloat(d.querySelector('[data-segment="'+key+'"]').style.width) === pct, key+" percent");
+                }
+            }
             const wrap = d.querySelector(".table-wrap");
             const row = wrap.querySelector("tbody tr");
             check(d.documentElement.scrollWidth <= d.documentElement.clientWidth, "page overflows");
             check(wrap.scrollWidth <= wrap.clientWidth, "table overflows by "+(wrap.scrollWidth-wrap.clientWidth));
             check(row.cells.length > 1, "missing data");
+            if(frame.title === "overview") {
+                check(row.cells.length === 7 && Array.from(row.cells).every(visible), "cache data lost");
+                if(frame.width <= 700) check(d.querySelector(".mobile-sort").options.length === 13, "cache sorting lost");
+                d.querySelector('[aria-controls="analytics"]').click();
+                check(visible(d.querySelector("#analytics")), "cannot return to analytics");
+                continue;
+            }
             for (const chip of d.querySelectorAll(".status-chip")) {
                 check(chip.clientHeight < 30 && chip.scrollWidth <= chip.clientWidth, "broken status "+chip.textContent);
             }
@@ -83,7 +151,7 @@ function checkFrames() {
 }
 const dir = mkdtempSync(join(tmpdir(),"tec-layout-"));
 try {
-    const frames = ["events","users","chats","subscriptions"].flatMap(name=>{
+    const frames = ["events","users","chats","subscriptions","overview","user-42"].flatMap(name=>{
         const html = prepare(name);
         return [320,390,1440].map(width=>'<iframe title="'+name+'" width="'+width+'" height="844" srcdoc="'+html+'"></iframe>');
     });

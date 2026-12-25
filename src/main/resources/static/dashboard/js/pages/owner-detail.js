@@ -220,10 +220,19 @@
                 form, controls);
             const fold = (label, ...items) => el("details", { class: "access-card" }, el("summary", { text: label }), ...items);
             const children = [overview, grant, fold("Персональный лимит", personal)];
+            const shortcut = document.getElementById("open-balances");
+            shortcut.hidden = god;
+            shortcut.onclick = null;
             const ledger = [el("p", { text: `Первые покупки · ${c.firstPurchases}   Повторные · ${c.repeatPurchases}   Продления · ${c.renewals}   Подарки · ${c.gifts}` })];
             if (c.unknownPayments) ledger.push(el("p", { text: `Платежи без данных о договоре: ${c.unknownPayments}` }));
             if (!god) {
                 const balances = fold("Доступ и остатки · " + rights.length);
+                balances.id = "owner-balances";
+                shortcut.onclick = () => {
+                    balances.open = true;
+                    balances.querySelector("summary").focus({preventScroll: true});
+                    balances.scrollIntoView({block: "start"});
+                };
                 const freeEnabled = plans.some(p => p.id === "free" && p.enabled);
                 for (const r of rights) {
                     const source = { free: "Бесплатный", paid: "Покупка", gift: "Подарок", compensation: "Компенсация", premium: "Вся история" }[r.source] || r.source;

@@ -13,8 +13,12 @@
     <h1 th:text="#{userDetail.heading}">Пользователь</h1>
     <p id="user-identity" th:text="${botUserId}"></p>
     <th:block sec:authorize="hasRole('ADMIN')">
-        <button type="button" class="btn" id="support-open">Написать</button>
-        <button type="button" class="btn" id="support-history">Переписка</button>
+        <div class="profile-actions">
+            <button type="button" class="btn" id="support-open" th:text="#{userDetail.write}"></button>
+            <button type="button" class="btn" id="support-history" th:text="#{userDetail.dialog}"></button>
+            <button type="button" class="btn" id="open-balances" aria-controls="owner-balances"
+                    th:text="#{userDetail.balance}" hidden></button>
+        </div>
         <dialog id="support" aria-labelledby="support-title">
             <div class="support-actions">
                 <h2 id="support-title">Переписка</h2>
@@ -47,7 +51,6 @@
         <div th:replace="~{dashboard/fragments/stars-confirmation :: confirmation}"></div>
     </section>
     <script sec:authorize="hasRole('ADMIN')" th:src="@{/dashboard/js/pages/owner-detail.js}" defer></script>
-    <div th:replace="~{dashboard/fragments/period-filter :: period-filter}"></div>
     <p class="tec-caption" th:text="#{stats.delivered}"></p>
 
     <div class="kpi-grid">
@@ -67,6 +70,7 @@
 
     <div th:replace="~{dashboard/fragments/section-retry :: retry('totals', #{stats.delivered})}"></div>
 
+    <div th:replace="~{dashboard/fragments/period-filter :: period-filter}"></div>
     <p class="tec-caption" th:text="#{stats.processed}"></p>
     <div th:replace="~{dashboard/fragments/chart-block :: chart(
             id='chart-timeseries', title=#{userDetail.chart.timeseries}, height=260)}"></div>

@@ -13,10 +13,14 @@
     <h3 class="chart-block__title" th:text="${title}">Chart</h3>
     <div class="chart-block__canvas-wrap">
         <canvas th:id="${id}"
-                role="img" th:attr="data-height=${height ?: 300},aria-label=${title}"
+                role="img" th:attr="data-height=${height ?: 300},aria-label=${title},
+                    data-completed=#{events.status.completed},data-processing=#{events.status.processing},
+                    data-queued=#{events.status.queued},data-cancelled=#{events.status.cancelled},data-failed=#{events.status.failed}"
                 class="chart-block__canvas"></canvas>
     </div>
-    <div class="chart-stats" th:id="'stats-' + ${id}"></div>
+    <div class="chart-stats" th:id="'stats-' + ${id}"
+         th:attr="data-sum=#{overview.sum},data-average=#{overview.average},data-median=#{overview.median},
+                  data-peak=#{overview.peak},data-minimum=#{overview.minimum},data-points=#{overview.points}"></div>
 </section>
 
 </body>

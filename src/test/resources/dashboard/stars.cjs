@@ -201,7 +201,7 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
     await accept();
     assert.deepEqual(posts[2], ["/dashboard/api/stars/sales", {paused: true}]);
     // The controls now live in the user card.
-    for (const id of ["owner-detail", "owner-detail-content", "owner-detail-status", "user-identity"])
+    for (const id of ["owner-detail", "owner-detail-content", "owner-detail-status", "user-identity", "open-balances"])
         elements.set(id, new Element(id));
     document.querySelector = () => ({dataset: {botUserId: "42"}});
     document.createTextNode = text => Object.assign(new Element("text"), {textContent: text});
@@ -349,6 +349,13 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
         expectedRemaining: 3, reason: "manual correction"}]);
 
     const mass = name => byId("mass-compensation-" + name);
+    const labels = new Map([...fs.readFileSync(path + "messages_ru.properties", "utf8")
+        .matchAll(/^([\w.]+)=(.*)$/gm)].map(m => [m[1], m[2]]));
+    const panel = html.match(/<section [^>]*id="mass-compensation"[^>]+>/)[0];
+    for (const [, name, key] of panel.matchAll(/data-(\w+)=#\{([\w.]+)}/g)) {
+        assert.ok(labels.has(key), key);
+        byId("mass-compensation").dataset[name] = labels.get(key);
+    }
     const expected = {awards: [{owner: 42, amount: 107}, {owner: 8, amount: 43}], warnings: []};
     window.Dashboard.fetchJson = async () => [];
     window.Dashboard.fetchPost = async (url, body) => {

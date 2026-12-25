@@ -1,7 +1,6 @@
 /**
  * overview.js — наполняет KPI (значение + delta + sparkline + meta),
- * таблицы, 4 Chart.js-графика и stats-bar на /dashboard/overview.
- * Данные: /dashboard/api/stats/overview + /timeseries (×3 метрики).
+ * таблицу кэша и графики на /dashboard/overview.
  */
 (function () {
     "use strict";
@@ -13,11 +12,46 @@
     if (!fetchJson) { return; }
 
     const METRICS = ["exports", "messages", "bytes", "users"];
+    const locale = document.documentElement?.lang || "en";
+    const percent = new Intl.NumberFormat(locale, {style: "percent", maximumFractionDigits: 1});
+    const percentage = value => percent.format(value / 100);
+
+    function initViews() {
+        const group = document.getElementById("overview-switch");
+        if (!group) return;
+        const buttons = group.querySelectorAll("button");
+        const cacheCharts = document.getElementById("cache-charts");
+        function resize(panel) {
+            for (const canvas of panel.querySelectorAll("canvas")) {
+                if (canvas.offsetWidth) window.Chart?.getChart?.(canvas)?.resize();
+            }
+        }
+        function select(id) {
+            for (const button of buttons) {
+                const panel = document.getElementById(button.getAttribute("aria-controls"));
+                panel.hidden = panel.id !== id;
+                button.setAttribute("aria-pressed", String(!panel.hidden));
+                if (!panel.hidden) resize(panel);
+            }
+        }
+        for (const button of buttons) {
+            button.addEventListener("click", () => {
+                const id = button.getAttribute("aria-controls");
+                select(id);
+                window.history.replaceState(window.history.state, "", "#" + id);
+            });
+        }
+        const fromUrl = () => select(window.location.hash === "#cache-panel" ? "cache-panel" : "analytics");
+        window.addEventListener("hashchange", fromUrl);
+        cacheCharts.addEventListener("toggle", () => { if (cacheCharts.open) resize(cacheCharts); });
+        fromUrl();
+    }
 
     function load() {
         const period = readPeriodFromUrl();
         const params = { period: period.period, from: period.from, to: period.to };
         const errors = document.getElementById("overview-errors");
+        const labels = document.getElementById("analytics")?.dataset || {};
         const names = errors?.querySelector("[data-failed-sections]");
         const retry = errors?.querySelector("button");
         const failed = new Map(), busy = new Set();
@@ -50,7 +84,7 @@
             if (metric === "exports") {
                 const peak = points.length
                     ? Math.max(...points.map(p => Number(p.value) || 0)) : null;
-                setKpiMeta("exports", peak !== null ? [{ value: formatNumber(peak), label: "пик" }] : null);
+                setKpiMeta("exports", peak !== null ? [{ value: formatNumber(peak), label: labels.peak }] : null);
                 renderTimeseries("chart-timeseries", points);
                 renderStatsBar("stats-chart-timeseries", points);
             } else if (metric === "users") {
@@ -71,10 +105,10 @@
 
             const exportsCount = overview.totalExports || 1;
             setKpiMeta("messages", [
-                { value: formatNumber(Math.round((overview.totalMessages || 0) / exportsCount)), label: "/эксп" },
+                { value: formatNumber(Math.round((overview.totalMessages || 0) / exportsCount)), label: labels.perExport },
             ]);
             setKpiMeta("bytes", [
-                { value: formatBytes(Math.round((overview.totalBytes || 0) / exportsCount)), label: "/эксп" },
+                { value: formatBytes(Math.round((overview.totalBytes || 0) / exportsCount)), label: labels.perExport },
             ]);
 
             renderStatusDoughnut("chart-status", overview.statusBreakdown || {});
@@ -82,7 +116,7 @@
             renderBarChart("chart-top-users", overview.topUsers || [], {
                 labelFn: r => r.username || `id ${r.botUserId}`,
                 valueFn: r => r.totalExports,
-                label: "exports", color: "#2563eb",
+                label: labels.exports, color: "#2563eb",
             });
             setCountBadge("top-users", (overview.topUsers || []).length);
 
@@ -90,21 +124,46 @@
             renderBarChart("chart-top-chats", overview.topChats || [], {
                 labelFn: chatLabel,
                 valueFn: r => totalBytes > 0 ? (Number(r.totalBytes) || 0) / totalBytes * 100 : 0,
-                label: "% от общего", color: "#1e50c8", tickFn: v => v.toFixed(1) + "%",
+                label: labels.share, color: "#1e50c8", tickFn: percentage,
             });
             setCountBadge("top-chats", (overview.topChats || []).length);
         });
     }
 
-    function renderCachePanel(data) {
-        const statusEl = document.querySelector("[data-cache-status]");
-        const msgEl = document.querySelector("[data-cache-status-msg]");
-        if (!data || !data.available) {
-            if (statusEl) statusEl.hidden = false;
-            if (msgEl && data?.message) msgEl.textContent = data.message;
-            return;
+    function renderBuckets(data, labels) {
+        const heat = document.getElementById("cache-heat");
+        if (!heat) return;
+        const byName = new Map((data.heatmap || []).map(bucket => [bucket.bucket, bucket]));
+        const used = Number(data.usedBytes);
+        const rows = [];
+        for (const item of heat.querySelectorAll("[data-bucket]")) {
+            const key = item.dataset.bucket;
+            const bucket = byName.get(key);
+            const bytes = Number(bucket?.sizeBytes) || 0;
+            const value = used > 0 ? bytes / used * 100 : 0;
+            item.querySelector("[data-size]").textContent = formatBytes(bytes);
+            item.querySelector("[data-count]").textContent = formatNumber(bucket?.chatCount || 0);
+            item.querySelector("[data-pct]").textContent = percentage(value);
+            heat.querySelector(`[data-segment="${key}"]`).style.width = value + "%";
+            rows.push({label: item.querySelector("strong").textContent, value});
         }
-        if (statusEl) statusEl.hidden = true;
+        heat.hidden = !byName.size;
+        renderBarChart("chart-cache-heatmap", heat.hidden ? [] : rows, {
+            labelFn: r => r.label, valueFn: r => r.value,
+            label: labels.share, color: "#b7791f", tickFn: percentage,
+        });
+    }
+
+    function renderCachePanel(data, failed = false) {
+        const labels = document.getElementById("cache-panel")?.dataset || {};
+        const statusEl = document.querySelector("[data-cache-status]");
+        const panel = document.getElementById("cache-data");
+        if (panel) panel.hidden = !data?.available;
+        if (statusEl) {
+            statusEl.hidden = !!data?.available;
+            statusEl.textContent = failed ? labels.error : labels.missing;
+        }
+        if (!data?.available) return;
 
         const pctRaw = Number(data.pct) || 0;
         const pct = Math.max(0, Math.min(100, pctRaw));
@@ -114,7 +173,7 @@
             if (el) el.textContent = text;
         };
 
-        setElementText("[data-cache-kpi='usage']", pct.toFixed(1) + "%");
+        setElementText("[data-cache-kpi='usage']", percentage(pctRaw));
         setElementText("[data-cache-kpi-meta='usage']",
             formatBytes(data.usedBytes) + " / " + formatBytes(data.limitBytes));
         setElementText("[data-cache-kpi='chats']", formatNumber(data.totalChats));
@@ -130,25 +189,16 @@
         if (progress) progress.setAttribute("aria-valuenow", String(Math.round(pct)));
 
         const genEl = document.querySelector("[data-cache-kpi='generated']");
-        if (genEl && data.generatedAt) {
-            const ageSec = Math.max(0, Math.floor(Date.now() / 1000 - data.generatedAt));
-            genEl.textContent = ageSec < 90 ? ageSec + "s назад" : Math.floor(ageSec / 60) + "мин назад";
+        if (genEl) {
+            const updated = data.generatedAt && new Date(data.generatedAt * 1000);
+            genEl.dateTime = updated ? updated.toISOString() : "";
+            genEl.textContent = updated ? updated.toLocaleString(locale, {
+                timeZone: "Europe/Moscow", day:"2-digit", month:"2-digit", hour:"2-digit", minute:"2-digit",
+                timeZoneName:"short", hour12:false,
+            }) : "—";
         }
 
-        const used = Number(data.usedBytes) || 0;
-        const heatmap = (data.heatmap || []).reduce((acc, h) => {
-            acc[h.bucket] = h.sizeBytes;
-            return acc;
-        }, {});
-        const pctOf = (b) => used > 0 ? (b / used * 100) : 0;
-        renderBarChart("chart-cache-heatmap", [
-            { label: "Hot <7д", value: pctOf(heatmap.hot || 0) },
-            { label: "Warm 7–30д", value: pctOf(heatmap.warm || 0) },
-            { label: "Cold >30д", value: pctOf(heatmap.cold || 0) },
-        ], {
-            labelFn: r => r.label, valueFn: r => r.value,
-            label: "% кэша", color: "#b7791f", tickFn: v => v.toFixed(1) + "%",
-        });
+        renderBuckets(data, labels);
 
         const segEntries = Object.entries(data.chatTypeSegmentation || {})
             .map(([type, seg]) => ({
@@ -160,7 +210,7 @@
         renderBarChart("chart-cache-types", segEntries, {
             labelFn: r => r.type + " · " + r.chatCount,
             valueFn: r => r.sizeBytes,
-            label: "bytes", color: "#2b8a3e", tickFn: v => formatBytes(v),
+            label: labels.bytes, color: "#2b8a3e", tickFn: v => formatBytes(v),
         });
 
         const tbody = document.querySelector("#table-cache-top tbody");
@@ -208,7 +258,7 @@
                 c.chatType || "—",
                 formatNumber(c.msgCount),
                 formatBytes(c.sizeBytes),
-                (Number(c.pct) || 0).toFixed(1) + "%",
+                percentage(Number(c.pct) || 0),
                 lastAccess,
             ];
             cells.forEach(v => {
@@ -221,14 +271,23 @@
     }
 
     async function loadCachePanel() {
+        const button = document.getElementById("cache-refresh");
+        if (button?.disabled) return;
+        if (button) button.disabled = true;
         try {
             const data = await fetchJson("/dashboard/api/admin/cache-metrics");
             renderCachePanel(data);
-        } catch (e) {
-            console.error("cache-metrics load failed:", e);
-            renderCachePanel({ available: false, message: "Ошибка загрузки: " + (e.message || e) });
+        } catch (_) {
+            renderCachePanel(null, true);
+        } finally {
+            if (button) button.disabled = false;
         }
     }
 
-    onReady(() => { load(); loadCachePanel(); });
+    onReady(() => {
+        initViews();
+        document.getElementById("cache-refresh")?.addEventListener("click", loadCachePanel);
+        load();
+        loadCachePanel();
+    });
 })();

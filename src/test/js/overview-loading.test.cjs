@@ -111,3 +111,49 @@ test('a failed trend or totals endpoint is named and retried without losing heal
         assert.deepEqual(failures,[]);
     }
 });
+
+test('cache errors and zero usage stay distinct, and a retry never duplicates a request', async () => {
+    const button = {addEventListener(_, fn) { this.click = fn; }};
+    const box = {hidden:true}, status = {};
+    const labels = {error:"Unavailable", missing:"No snapshot"};
+    const make = () => ({style:{}});
+    const fields = {strong:{textContent:"Archive"}};
+    const row = {dataset:{bucket:"cold"}, querySelector:key=>fields[key] ??= make()};
+    const track = make(), heat = {querySelectorAll:()=>[row], querySelector:()=>track};
+    const nodes = {"cache-refresh":button, "cache-data":box, "cache-panel":{dataset:labels}, "cache-heat":heat};
+    const document = {getElementById:id=>nodes[id], documentElement:{lang:"en"},
+        querySelector:key=>key === "[data-cache-status]" ? status : null};
+    let requests = 0, reply;
+    const dashboard = {
+        fetchJson(url) {
+            if(!url.endsWith("/cache-metrics")) return new Promise(()=>{});
+            requests++;
+            if(requests === 1) return Promise.reject(Error("raw server message"));
+            return new Promise(resolve=>{reply=resolve;});
+        },
+        onReady:fn=>fn(), readPeriodFromUrl:()=>({}), formatBytes:String,formatNumber:String,renderBarChart(){},
+    };
+    vm.runInNewContext(source,{window:{Dashboard:dashboard},document});
+    await tick();
+    assert.equal(status.textContent,"Unavailable");
+    assert.equal(box.hidden,true);
+    button.click(); button.click();
+    assert.equal(requests,2);
+    reply({available:false});
+    await tick();
+    assert.equal(status.textContent,"No snapshot");
+    assert.equal(box.hidden,true);
+    button.click();
+    reply({available:true,usedBytes:0,heatmap:[{bucket:"cold",sizeBytes:0,chatCount:0}]});
+    await tick();
+    assert.equal(status.hidden,true);
+    assert.equal(box.hidden,false);
+    assert.equal(track.style.width,"0%");
+    assert.equal(fields["[data-pct]"].textContent,"0%");
+    assert.equal(fields["[data-count]"].textContent,"0");
+    button.click();
+    reply({available:false});
+    await tick();
+    assert.equal(box.hidden,true);
+    assert.equal(button.disabled,false);
+});

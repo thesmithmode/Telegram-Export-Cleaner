@@ -214,7 +214,8 @@ class DashboardFrontendAssetsTest {
 
     @Test
     void overviewShowsTotalsBeforeChartsFinish() throws Exception {
-        ProcessResult result = run("node", "src/test/js/overview-loading.test.cjs");
+        ProcessResult result = run("node", "--test", "src/test/js/overview-loading.test.cjs",
+                "src/test/js/dashboard-locale.test.cjs", "src/test/js/worker-status.test.cjs");
         assertThat(result.exitCode()).as("%s %s", result.stdout(), result.stderr()).isZero();
     }
 
