@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import fakeredis.aioredis
 import pytest
-from pyrogram.errors import FloodWait
+from pyrogram.errors import AuthKeyUnregistered, FloodWait
 from pyrogram.storage import Storage
 
 from account_router import AccountRouter, fallback_configured
@@ -221,6 +221,73 @@ async def test_check_uses_local_deadline_when_redis_key_is_missing(router, monke
     assert error.value.value >= 4
 
 
+async def test_expired_maintenance_mode_does_not_turn_a_new_short_wait_into_an_outage(router):
+    # The mode key outlives both deadlines if the worker was stopped.
+    router.enabled = False
+    await router.redis.set("tg:account:mode", "maintenance")
+    await router.pause(0, 2)
+    assert not await router.redis.exists("tg:maintenance_until")
+    assert await router.redis.get("tg:account:mode") == b"primary"
+    await router.close()
+
+
+async def test_revocation_during_guarded_fallback_start_is_not_a_network_backoff(router, monkeypatch):
+    client = TelegramClient()
+    client.account_index = 1
+    client.client = AsyncMock()
+    client.client.is_connected = False
+    client.client.invoke.side_effect = AuthKeyUnregistered("test")
+
+    async def verify_identity():
+        return await client.client.invoke("me")
+
+    client.client.get_me = verify_identity
+    router.clients[1] = None
+    monkeypatch.setattr("account_router.TelegramClient", MagicMock(return_value=client))
+    await router.prepare()
+    assert not router.enabled and router.fallback_invalid
+    assert router.retry_at == 0 and router.clients[1] is None
+    assert not client.is_connected
+    router.alert.assert_awaited_once_with("fallback_invalid", 0, 0)
+    await router.close()
+
+
+async def test_shorter_wait_switches_to_the_first_available_reader_before_resuming(
+        router, sample_export_request, monkeypatch):
+    worker = ExportWorker()
+    worker.router = router
+    primary, backup = router.clients
+    worker._job.reader = primary
+    worker.is_cancelled = AsyncMock(return_value=False)
+    worker._verify_and_normalize_chat = AsyncMock(return_value=(True, sample_export_request, {}, None))
+    await router.pause(1, 3)
+    calls = 0
+
+    async def initial(**kwargs):
+        nonlocal calls
+        calls += 1
+        assert calls == 1, "primary must not be used while still blocked"
+        yield MagicMock(id=15)
+        raise FloodWait(120)
+
+    async def continued(**kwargs):
+        assert kwargs["offset_id"] == 15 and kwargs["limit"] == 1
+        yield MagicMock(id=14)
+
+    async def expire_reserve(delay, **kwargs):
+        assert 3 <= delay <= 4
+        router.local[1] = 0
+        await router.redis.delete("tg:account:fallback:flood_until")
+
+    monkeypatch.setattr("main.cancellable_floodwait_sleep", expire_reserve)
+    primary.get_chat_history = initial
+    backup.get_chat_history = continued
+    rows = worker._read_history(sample_export_request, chat_id=sample_export_request.chat_id, limit=2)
+    assert [row.id async for row in rows] == [15, 14]
+    worker._verify_and_normalize_chat.assert_awaited_once()
+    await router.close()
+
+
 async def test_invalidate_connected_fallback_closes_disables_and_alerts(router):
     backup = router.clients[1]
     router.status = AsyncMock(return_value=(0, 0, 0))
@@ -246,7 +313,11 @@ async def test_short_floodwait_resumes_without_global_maintenance(router, sample
     worker.router = router
     worker._job.reader = router.clients[0]
     worker.is_cancelled = AsyncMock(return_value=False)
-    monkeypatch.setattr("main.cancellable_floodwait_sleep", AsyncMock(), raising=False)
+    async def expire_primary(*args, **kwargs):
+        router.local[0] = 0
+        await router.redis.delete("tg:account:primary:flood_until")
+
+    monkeypatch.setattr("main.cancellable_floodwait_sleep", AsyncMock(side_effect=expire_primary))
     calls = 0
 
     async def history(**params):

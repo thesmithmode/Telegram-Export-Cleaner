@@ -216,7 +216,7 @@ class TestStoreAndRetrieve:
             await final.close()
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("version", ["2", "3", "4"])
+    @pytest.mark.parametrize("version", ["2", "3"])
     async def test_optional_metadata_preserves_text_and_checked_gaps(self, tmp_path, version):
         db_path = str(tmp_path / "metadata.db")
         first = MessageCache(db_path=db_path)
@@ -245,7 +245,7 @@ class TestStoreAndRetrieve:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("version,keep", [
-        ("1", False), ("2", True), ("3", True), ("4", True),
+        ("1", False), ("2", True), ("3", True),
     ])
     async def test_version_migration_handles_artifact_only_partial_state(self, tmp_path, version, keep):
         from pathlib import Path

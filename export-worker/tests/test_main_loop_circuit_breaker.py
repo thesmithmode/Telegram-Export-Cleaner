@@ -267,6 +267,9 @@ async def test_dashboard_heartbeat_handles_reconnect_legacy_sessions_and_unavail
     signal = json.loads(redis.set.await_args.args[1])
     assert (signal["primary"], signal["primaryWait"]) == ("waiting", 12)
     assert (signal["fallback"], signal["fallbackWait"]) == ("reconnecting", 15)
+    await publish_worker_status(redis, None, None, True)
+    signal = json.loads(redis.set.await_args.args[1])
+    assert (signal["primary"], signal["fallback"]) == ("invalid", "disabled")
     for invalid, connected, expected in ((False, True, "active"), (True, True, "invalid"), (False, False, "offline")):
         reader.client.is_connected = connected
         await publish_worker_status(redis, None, reader, invalid)

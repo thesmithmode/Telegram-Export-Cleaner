@@ -40,11 +40,10 @@ local previous = redis.call('GET',KEYS[5])
 -- FloodWait is recorded with one extra second. A fresh cooldown of 31s
 -- therefore represents Telegram's short 30s boundary. Once maintenance has
 -- begun, keep it until the earliest real account deadline has expired.
-local keep_maintenance = wait>tonumber(ARGV[5]) or (previous=='maintenance' and wait>0)
+local keep_maintenance = wait>tonumber(ARGV[5]) or (wait>0 and redis.call('EXISTS',KEYS[4])==1)
 local maintenance_wait = keep_maintenance and wait or 0
 local mode = maintenance_wait>0 and 'maintenance' or
-    (a>0 and available and b==0 and 'fallback' or
-    (a==0 and 'primary' or (previous or 'primary')))
+    (a>0 and available and (b==0 or previous=='fallback') and 'fallback' or 'primary')
 if maintenance_wait>0 then
     redis.call('SET',KEYS[4],now+maintenance_wait,'PX',maintenance_wait)
 else

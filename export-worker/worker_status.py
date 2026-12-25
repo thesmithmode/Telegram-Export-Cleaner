@@ -6,7 +6,7 @@ import logging
 import math
 import time
 
-from account_router import _KEYS
+from account_router import ACCOUNT_STATUS_KEYS
 
 logger = logging.getLogger(__name__)
 
@@ -17,11 +17,11 @@ def _connected(reader):
 
 async def publish_worker_status(redis, router, telegram_client, session_invalid):
     """Never invoke the router's mutating status script or wait for a reconnect."""
-    if redis is None or (router is None and telegram_client is None):
+    if redis is None or (not session_invalid and router is None and telegram_client is None):
         return
     try:
         async with asyncio.timeout(1):
-            primary, fallback, legacy, maintenance = await redis.mget(*_KEYS[:4])
+            primary, fallback, legacy, maintenance = await redis.mget(*ACCOUNT_STATUS_KEYS)
             now, mono = time.time(), time.monotonic()
             clients = router.clients if router else (telegram_client, None)
             local = router.local if router else (0.0, 0.0)
@@ -31,6 +31,7 @@ async def publish_worker_status(redis, router, telegram_client, session_invalid)
             fallback_wait = math.ceil(max(0, local[1] - mono, int(fallback or 0) / 1000 - now))
             if session_invalid:
                 main = "invalid"
+                primary_wait = 0
             elif primary_wait:
                 main = "waiting"
             else:

@@ -581,7 +581,7 @@ class TelegramClient:
             if self.router:
                 raise
             return False
-        except _SESSION_INVALID_ERRORS as e:
+        except (InvalidTelegramSession, *_SESSION_INVALID_ERRORS) as e:
             self.is_connected = False
             logger.error("Telegram authorization is invalid (%s)", type(e).__name__)
             raise InvalidTelegramSession("Telegram session authorization is invalid") from None

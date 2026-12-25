@@ -429,7 +429,7 @@ class MessageCache:
         ) as cur:
             row = await cur.fetchone()
         current = int(row[0]) if row and str(row[0]).isdigit() else 0
-        if current in (3, 4):  # Development builds added only optional metadata.
+        if current == 3:  # Development builds added only optional metadata.
             current = 2
         if current == _CANONICAL_CONTENT_VERSION:
             return
