@@ -4,10 +4,14 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.telegram.telegrambots.meta.api.methods.AnswerCallbackQuery;
+import org.telegram.telegrambots.meta.api.methods.AnswerPreCheckoutQuery;
 import org.telegram.telegrambots.meta.api.methods.updatingmessages.DeleteMessage;
 import org.telegram.telegrambots.meta.api.methods.commands.SetMyCommands;
 import org.telegram.telegrambots.meta.api.methods.groupadministration.GetChat;
@@ -25,11 +29,14 @@ import org.telegram.telegrambots.meta.exceptions.TelegramApiException;
 import org.telegram.telegrambots.meta.exceptions.TelegramApiRequestException;
 import org.telegram.telegrambots.meta.generics.TelegramClient;
 
+import java.time.Duration;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -61,6 +68,111 @@ class BotMessengerTest {
         assertEquals("UNKNOWN", botMessenger.announce(42, "fixture").status());
         assertEquals("REJECTED", botMessenger.announce(43, "fixture").status());
         verify(mockTelegramClient, times(2)).execute(any(SendMessage.class));
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(ints = {302, 399})
+    void announcementsKeepUnconfirmedDeliveryUnknown(Integer status) throws TelegramApiException {
+        setupMessenger();
+        var failure = telegramRequestException(status, "unconfirmed");
+        when(mockTelegramClient.execute(any(SendMessage.class))).thenThrow(failure);
+
+        assertEquals(new BotMessenger.AnnouncementResult("UNKNOWN", 0), botMessenger.announce(42, "fixture"));
+        verify(mockTelegramClient).execute(any(SendMessage.class));
+    }
+
+    private static AnswerPreCheckoutQuery checkoutAnswer() {
+        return AnswerPreCheckoutQuery.builder().preCheckoutQueryId("query").ok(true).build();
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {400, 429, 503})
+    void preCheckoutDoesNotReplayARejectionWithoutParameters(int status) throws TelegramApiException {
+        setupMessenger();
+        var answer = checkoutAnswer();
+        var failure = telegramRequestException(status, "request failed");
+        when(mockTelegramClient.execute(answer)).thenThrow(failure);
+
+        assertSame(failure, assertThrows(TelegramApiRequestException.class,
+                () -> botMessenger.executeInteractive(answer, Duration.ofSeconds(10))));
+        verify(mockTelegramClient).execute(answer);
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(ints = {0, -1})
+    void preCheckoutRequiresPositiveRetryAfter(Integer delay) throws TelegramApiException {
+        setupMessenger();
+        var answer = checkoutAnswer();
+        var failure = telegramRequestExceptionWithRetry(429, delay);
+        when(mockTelegramClient.execute(answer)).thenThrow(failure);
+
+        assertSame(failure, assertThrows(TelegramApiRequestException.class,
+                () -> botMessenger.executeInteractive(answer, Duration.ofSeconds(10))));
+        verify(mockTelegramClient).execute(answer);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {-1, 0, 2})
+    void preCheckoutSkipsAdmissionWhenOnlyNetworkMarginRemains(int seconds) {
+        var redis = mock(org.springframework.data.redis.core.StringRedisTemplate.class);
+        var outbound = new BotMessenger(mockTelegramClient, "synthetic", redis);
+
+        assertThrows(TelegramApiException.class,
+                () -> outbound.executeInteractive(checkoutAnswer(), Duration.ofSeconds(seconds)));
+        org.mockito.Mockito.verifyNoInteractions(redis, mockTelegramClient);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {429, 502})
+    void preCheckoutPropagatesSecondRejectionWithoutAThirdAttempt(int status) throws TelegramApiException {
+        setupMessenger();
+        var answer = checkoutAnswer();
+        var limited = telegramRequestExceptionWithRetry(429, 1);
+        var second = telegramRequestException(status, "retry failed");
+        when(mockTelegramClient.execute(answer)).thenThrow(limited).thenThrow(second);
+
+        assertSame(second, assertThrows(TelegramApiRequestException.class,
+                () -> botMessenger.executeInteractive(answer, Duration.ofSeconds(10))));
+        verify(mockTelegramClient, times(2)).execute(answer);
+    }
+
+    @Test
+    void preCheckoutKeepsOriginal429WhenRetrySlotIsTooLate() throws TelegramApiException {
+        var redis = mock(org.springframework.data.redis.core.StringRedisTemplate.class);
+        when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class),
+                eq(List.of("{tec-bot-api}:global")))).thenReturn(0L, 15_000L);
+        var outbound = new BotMessenger(mockTelegramClient, "synthetic", redis);
+        var answer = checkoutAnswer();
+        var limited = telegramRequestExceptionWithRetry(429, 1);
+        when(mockTelegramClient.execute(answer)).thenThrow(limited);
+
+        assertSame(limited, assertThrows(TelegramApiRequestException.class,
+                () -> outbound.executeInteractive(answer, Duration.ofSeconds(10))));
+        verify(redis, times(2)).execute(any(org.springframework.data.redis.core.script.RedisScript.class),
+                eq(List.of("{tec-bot-api}:global")));
+        verify(mockTelegramClient).execute(answer);
+    }
+
+    @Test
+    void interruptedPreCheckoutWaitPreservesInterruptAndOriginalRejection() throws TelegramApiException {
+        setupMessenger();
+        var answer = checkoutAnswer();
+        var limited = telegramRequestExceptionWithRetry(429, 1);
+        when(mockTelegramClient.execute(answer)).thenAnswer(call -> {
+            Thread.currentThread().interrupt();
+            throw limited;
+        });
+
+        try {
+            assertSame(limited, assertThrows(TelegramApiRequestException.class,
+                    () -> botMessenger.executeInteractive(answer, Duration.ofSeconds(10))));
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        verify(mockTelegramClient).execute(answer);
     }
 
     @Test
