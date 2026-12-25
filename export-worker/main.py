@@ -35,7 +35,7 @@ class _ExportCancellationDeferred(Exception):
 import redis.asyncio as aioredis
 
 from config import settings
-from account_router import AccountRouter
+from account_router import AccountRouter, SHORT_FLOOD_WAIT_THRESHOLD_MS
 from export_timing import measure_export
 from pyrogram_client import (
     TelegramClient, _FLOOD_WAIT_ERRORS, _flood_seconds,
@@ -44,6 +44,7 @@ from pyrogram_client import (
     ExportCancelled,
     history_refetch_budget,
     InvalidTelegramSession,
+    cancellable_floodwait_sleep,
 )
 from queue_consumer import (
     CancellationRequested,
@@ -805,7 +806,8 @@ class ExportWorker:
         import httpx
         title = {"primary": "🟢 Основной аккаунт снова доступен",
                  "fallback": "🟡 Экспорт переведён на резервный аккаунт",
-                 "maintenance": "🔴 Экспорт временно приостановлен"}[mode]
+                 "maintenance": "🔴 Экспорт временно приостановлен",
+                 "fallback_invalid": "⚠️ Резервная Telegram-сессия отозвана"}[mode]
         lines = [title]
         for name, delay in (("Основной", primary), ("Резерв", fallback)):
             if delay:
@@ -887,6 +889,9 @@ class ExportWorker:
             is_cancelled_fn=self._make_cancel_checker(job.task_id),
         )
         if not accessible:
+            if (error_reason == "SESSION_INVALID" and self.router
+                    and getattr(self._reader, "account_index", 0) == 1):
+                raise InvalidTelegramSession("fallback Telegram authorization is invalid")
             error_messages = {
                 "CHANNEL_PRIVATE": f"Канал {job.chat_id} приватный. Аккаунт worker-а должен быть участником.",
                 "USERNAME_NOT_FOUND": f"Username {job.chat_id} не найден. Проверьте правильность.",
@@ -927,10 +932,7 @@ class ExportWorker:
             # SESSION_INVALID means the configured MTProto session is no longer valid.
             # Do not recover from Redis: MTProto session strings are bearer credentials
             # and must not be read from the shared queue/status database.
-            if error_reason == "SESSION_INVALID" and self.router and self._reader.account_index:
-                self.router.enabled = False
-                await self.router.status()
-            elif error_reason == "SESSION_INVALID":
+            if error_reason == "SESSION_INVALID":
                 self.session_invalid = True
                 await self._redis_ops.safe_set("worker:session_invalid", "1", ex=60)
                 await self._alert_admin_session_invalid()
@@ -1717,6 +1719,15 @@ class ExportWorker:
         if await self.is_cancelled(job.task_id):
             raise ExportCancelled("cancelled during failover")
 
+    async def _wait_for_short_router_cooldown(self, job, wait_ms):
+        if wait_ms > SHORT_FLOOD_WAIT_THRESHOLD_MS:
+            return False
+        await cancellable_floodwait_sleep(
+            wait_ms / 1000,
+            is_cancelled_fn=lambda: self.is_cancelled(job.task_id),
+        )
+        return True
+
     async def _read_history(self, job, **params):
         """Keep the active cache batch or spool and resume below the last emitted ID."""
         remaining = params["limit"]
@@ -1749,6 +1760,11 @@ class ExportWorker:
                 await self._pause_reader(job, exc)
                 reader, wait = await self.router.select()
                 if wait:
+                    if await self._wait_for_short_router_cooldown(job, wait):
+                        if cursor is not None:
+                            resume_before = cursor
+                            params.update(offset_id=cursor, limit=remaining)
+                        continue
                     raise _ReadStopped(wait) from None
                 self._job.reader = reader
                 verify = True
@@ -1769,6 +1785,8 @@ class ExportWorker:
                 if self.router:
                     self._job.reader, wait = await self.router.select()
                     if wait:
+                        if await self._wait_for_short_router_cooldown(job, wait):
+                            continue
                         return await self._maintenance(job, wait)
                 sending = False
                 try:
@@ -1809,7 +1827,19 @@ class ExportWorker:
                     if sending or not self.router:
                         raise
                     await self._pause_reader(job, exc)
+                    reader, wait = await self.router.select()
+                    if wait:
+                        await self._wait_for_short_router_cooldown(job, wait)
+                    elif not wait and reader is not self._reader:
+                        self._job.reader = reader
                     self._job.cache_scope = AsyncExitStack()
+                except InvalidTelegramSession:
+                    if sending or not self.router or getattr(self._reader, "account_index", 0) != 1:
+                        raise
+                    await self.router.invalidate(1)
+                    self._job.reader = None
+                    self._job.cache_scope = AsyncExitStack()
+                    continue
 
         except _ExportCancellationDeferred:
             logger.warning(
@@ -1825,6 +1855,13 @@ class ExportWorker:
                 f"cleanly finalizing"
             )
             await self._finalize_cancelled_job(job)
+            return True
+
+        except InvalidTelegramSession as exc:
+            self.session_invalid = True
+            await self._redis_ops.safe_set("worker:session_invalid", "1", ex=60)
+            await self._alert_admin_session_invalid()
+            await self._handle_unexpected_error(job, exc)
             return True
 
         except Exception as e:
@@ -2935,7 +2972,10 @@ class ExportWorker:
             self._cancel_finalization_retry_task = None
 
         if self.router:
-            await self.router.close()
+            try:
+                await self.router.close()
+            except Exception as e:
+                logger.warning("router.close failed during cleanup: %s", type(e).__name__)
         if self.telegram_client:
             try:
                 await self.telegram_client.disconnect()

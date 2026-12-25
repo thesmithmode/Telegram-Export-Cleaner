@@ -53,6 +53,29 @@ class TestUserDisplayName:
 
 class TestEntityConversion:
 
+    def test_pre_language_and_custom_emoji_id_reach_delivery_json(self):
+        from java_client import JavaBotClient
+        from pyrogram import enums, types
+
+        pre = types.MessageEntity(type=enums.MessageEntityType.PRE, offset=0,
+                                  length=4, language="python")
+        emoji = types.MessageEntity(type=enums.MessageEntityType.CUSTOM_EMOJI, offset=4,
+                                    length=2, custom_emoji_id=987654321)
+        entities = MessageConverter.convert_entities([pre, emoji])
+        assert entities[0].language == "python"
+        assert entities[1].custom_emoji_id == 987654321
+        cached = ExportedMessage(id=1, type="message", date="2026-01-01T00:00:00",
+                                 text="code🙂", text_entities=entities)
+        restored = ExportedMessage.model_validate_json(cached.model_dump_json())
+        transformed = JavaBotClient._transform_entities(
+            restored.text,
+            [entity.model_dump(exclude_none=True) for entity in restored.text_entities],
+        )
+        assert transformed == [
+            {"type": "pre", "text": "code", "language": "python"},
+            {"type": "custom_emoji", "text": "🙂", "document_id": 987654321},
+        ]
+
     def test_single_bold_entity(self):
         entity = Mock()
         entity.type = "bold"

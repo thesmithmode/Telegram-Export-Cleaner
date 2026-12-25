@@ -149,6 +149,8 @@ class MessageEntity(BaseModel):
     )
     url: Optional[str] = Field(None, description="URL for text_url/custom_emoji")
     user_id: Optional[int] = Field(None, description="User ID for text_mention")
+    language: Optional[str] = Field(None, description="Language identifier for pre entities")
+    custom_emoji_id: Optional[int] = Field(None, description="Telegram custom emoji document ID")
 
 class ExportedMessage(BaseModel):
 

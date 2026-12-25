@@ -20,7 +20,7 @@ from pyrogram.storage.sqlite_storage import get_input_peer
 from pyrogram.raw import functions, types as raw_types
 from pyrogram.errors import (
     FloodWait, Unauthorized, BadRequest, ChannelPrivate, ChatAdminRequired,
-    UserDeactivated, AuthKeyUnregistered, SessionExpired, PeerFlood, PeerIdInvalid,
+    UserDeactivated, AuthKeyUnregistered, SessionExpired, SessionRevoked, PeerFlood, PeerIdInvalid,
 )
 
 from config import settings
@@ -39,6 +39,9 @@ except ImportError:  # Older Pyrogram installs only expose FloodWait.
     FloodPremiumWait = FloodWait
 
 _FLOOD_WAIT_ERRORS = (FloodWait, FloodPremiumWait)
+_SESSION_INVALID_ERRORS = (
+    Unauthorized, UserDeactivated, AuthKeyUnregistered, SessionExpired, SessionRevoked,
+)
 
 
 def _flood_seconds(error: FloodWait | FloodPremiumWait) -> int:
@@ -578,7 +581,7 @@ class TelegramClient:
             if self.router:
                 raise
             return False
-        except (Unauthorized, UserDeactivated, AuthKeyUnregistered, SessionExpired) as e:
+        except _SESSION_INVALID_ERRORS as e:
             self.is_connected = False
             logger.error("Telegram authorization is invalid (%s)", type(e).__name__)
             raise InvalidTelegramSession("Telegram session authorization is invalid") from None
@@ -627,6 +630,8 @@ class TelegramClient:
                 else:
                     await self._record_global_floodwait(seconds)
                 raise
+            except _SESSION_INVALID_ERRORS:
+                raise InvalidTelegramSession("Telegram session authorization is invalid") from None
 
         self.client.invoke = guarded_invoke
         self._invoke_wrapped = True
@@ -2029,9 +2034,16 @@ class TelegramClient:
             logger.error(f"ValueError accessing chat {chat_id}: {error_str}")
             return (False, None, "UNKNOWN")
 
-        except (Unauthorized, UserDeactivated, AuthKeyUnregistered, SessionExpired) as e:
-            logger.error(f"❌ Session/auth error for chat {chat_id}: {type(e).__name__}: {e}")
-            return (False, None, "SESSION_INVALID")
+        except InvalidTelegramSession:
+            raise
+        except _SESSION_INVALID_ERRORS as e:
+            logger.error(
+                "❌ Session/auth error for chat %s: %s",
+                chat_id, type(e).__name__,
+            )
+            raise InvalidTelegramSession(
+                "Telegram session authorization is invalid"
+            ) from None
 
         except Exception as e:
             logger.error(

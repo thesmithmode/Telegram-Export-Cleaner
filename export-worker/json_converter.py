@@ -107,6 +107,12 @@ class MessageConverter:
                 if entity_type == "text_mention" and hasattr(entity, 'user') and entity.user:
                     model.user_id = entity.user.id
 
+                if entity_type == "pre" and getattr(entity, "language", None):
+                    model.language = entity.language
+
+                if entity_type == "custom_emoji" and getattr(entity, "custom_emoji_id", None) is not None:
+                    model.custom_emoji_id = entity.custom_emoji_id
+
                 result.append(model)
 
         except Exception as e:

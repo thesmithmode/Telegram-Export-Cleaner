@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from datetime import datetime, timezone
 from pyrogram.errors import (
     Unauthorized, BadRequest, PeerIdInvalid, FloodWait,
-    UserDeactivated, AuthKeyUnregistered, SessionExpired,
+    UserDeactivated, AuthKeyUnregistered, SessionExpired, SessionRevoked,
 )
 
 from pyrogram_client import TelegramClient
@@ -126,6 +126,19 @@ class TestTelegramClientConnection:
         mock_pyrogram.stop.assert_not_called()
 
 class TestTelegramClientVerifyAccess:
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("error_type", [AuthKeyUnregistered, SessionRevoked, Unauthorized])
+    async def test_verify_rethrows_real_session_errors_as_invalid_session(self, error_type):
+        from pyrogram_client import InvalidTelegramSession
+
+        client = TelegramClient()
+        client.is_connected = True
+        client.client = AsyncMock()
+        client.client.get_chat.side_effect = error_type("revoked")
+
+        with pytest.raises(InvalidTelegramSession, match="authorization is invalid"):
+            await client.verify_and_get_info(123)
 
     @pytest.mark.asyncio
     async def test_verify_and_get_info_success(self):
@@ -3118,6 +3131,24 @@ class TestGlobalCooldownCoverage:
         assert await client.client.invoke("request") == "ok"
         client._wait_for_global_floodwait.assert_awaited_once()
         original_invoke.assert_awaited_once_with("request", sleep_threshold=0)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("error_type", [
+        Unauthorized, UserDeactivated, AuthKeyUnregistered, SessionExpired, SessionRevoked,
+    ])
+    async def test_invoke_guard_converts_real_kurigram_session_errors(self, error_type):
+        from pyrogram_client import InvalidTelegramSession
+
+        client = TelegramClient.__new__(TelegramClient)
+        client.client = AsyncMock()
+        client.client.invoke.side_effect = error_type("revoked")
+        client.router = None
+        client._invoke_wrapped = False
+        client._wait_for_global_floodwait = AsyncMock()
+        client._install_global_floodwait_guard()
+
+        with pytest.raises(InvalidTelegramSession, match="authorization is invalid"):
+            await client.client.invoke("request")
 
 
 class TestCoverageEdges:

@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import logging
+import math
 import struct
 import time
 
@@ -14,6 +15,7 @@ from pyrogram_client import (
 )
 
 logger = logging.getLogger(__name__)
+SHORT_FLOOD_WAIT_THRESHOLD_MS = 31_000
 
 # Redis TIME is shared with the admission gate. Publish both the account deadline
 # and the earliest possible recovery in one transaction, including on restart.
@@ -34,18 +36,26 @@ local a = deadline(1,math.max(legacy,now+tonumber(ARGV[1])))
 local b = math.max(deadline(2,now+tonumber(ARGV[2])),tonumber(ARGV[4]))
 local available = ARGV[3]=='1'
 local wait = available and math.min(a,b) or a
-local mode = wait>0 and 'maintenance' or (a>0 and 'fallback' or 'primary')
-if wait>0 then
-    redis.call('SET',KEYS[4],now+wait,'PX',wait)
+local previous = redis.call('GET',KEYS[5])
+-- FloodWait is recorded with one extra second. A fresh cooldown of 31s
+-- therefore represents Telegram's short 30s boundary. Once maintenance has
+-- begun, keep it until the earliest real account deadline has expired.
+local keep_maintenance = wait>tonumber(ARGV[5]) or (previous=='maintenance' and wait>0)
+local maintenance_wait = keep_maintenance and wait or 0
+local mode = maintenance_wait>0 and 'maintenance' or
+    (a>0 and available and b==0 and 'fallback' or
+    (a==0 and 'primary' or (previous or 'primary')))
+if maintenance_wait>0 then
+    redis.call('SET',KEYS[4],now+maintenance_wait,'PX',maintenance_wait)
 else
     redis.call('DEL',KEYS[4])
 end
-local previous = redis.call('GET',KEYS[5])
 if previous~=mode then redis.call('SET',KEYS[5],mode) end
 return {a,b,wait,mode,(previous or 'primary')~=mode and 1 or 0}
 """
 _KEYS = ('tg:account:primary:flood_until', 'tg:account:fallback:flood_until',
          'tg:flood_until', 'tg:maintenance_until', 'tg:account:mode')
+ACCOUNT_STATUS_KEYS = _KEYS[:4]
 
 
 def fallback_configured():
@@ -74,6 +84,7 @@ class AccountRouter:
         self.alert = alert
         self.clients = [None, None]
         self.enabled = fallback_configured()
+        self.fallback_invalid = False
         self.local = [0.0, 0.0]
         self.lock = asyncio.Lock()
         self.connect_lock = asyncio.Lock()
@@ -88,7 +99,8 @@ class AccountRouter:
             remaining = [max(0, round((end - now) * 1000)) for end in self.local]
             a, b, wait, mode, changed = await self.redis.eval(
                 _STATUS, len(_KEYS), *_KEYS, *remaining, int(self.enabled),
-                max(0, round((self.retry_at - now) * 1000)))
+                max(0, round((self.retry_at - now) * 1000)),
+                SHORT_FLOOD_WAIT_THRESHOLD_MS)
             if changed:
                 mode = mode.decode() if isinstance(mode, bytes) else mode
                 task = asyncio.create_task(self.alert(mode, a, b))
@@ -99,8 +111,10 @@ class AccountRouter:
     async def check(self, index):
         # Fail closed on Redis errors. No sleeping inside a Pyrogram iterator.
         remaining = await self.redis.pttl(_KEYS[index])
-        if remaining > 0 or self.local[index] > time.monotonic():
-            raise FloodWait(value=max(1, (remaining + 999) // 1000))
+        local_ms = max(0, math.ceil((self.local[index] - time.monotonic()) * 1000))
+        remaining_ms = max(max(0, remaining), local_ms)
+        if remaining_ms:
+            raise FloodWait(value=max(1, math.ceil(remaining_ms / 1000)))
 
     async def pause(self, index, seconds):
         self.local[index] = max(self.local[index], time.monotonic() + seconds + 1)
@@ -150,8 +164,12 @@ class AccountRouter:
                 else:
                     logger.warning("Reserve unavailable (%s)", type(exc).__name__)
                     if isinstance(exc, InvalidTelegramSession):
+                        should_alert = not self.fallback_invalid
                         self.enabled = False
+                        self.fallback_invalid = True
                         self.retry_at = 0.0
+                        if should_alert:
+                            await self._alert_invalid_fallback()
                     else:
                         self.retry_at = time.monotonic() + self.retry_delay
                         self.retry_delay = min(60, 2 * self.retry_delay)
@@ -187,6 +205,38 @@ class AccountRouter:
             await asyncio.gather(self.reconnecting, return_exceptions=True)
         for client in self.clients:
             if client:
-                await client.disconnect()
+                try:
+                    await client.disconnect()
+                except Exception as exc:
+                    logger.warning("Telegram client disconnect failed (%s)", type(exc).__name__)
         if self.alerts:
             await asyncio.gather(*tuple(self.alerts), return_exceptions=True)
+
+    async def invalidate(self, index):
+        """Drop a revoked connected account so future jobs cannot select it."""
+        if index not in (0, 1):
+            raise ValueError("account index must be 0 or 1")
+        client, self.clients[index] = self.clients[index], None
+        should_alert = False
+        if index == 1:
+            should_alert = not self.fallback_invalid
+            self.enabled = False
+            self.fallback_invalid = True
+            self.retry_at = 0.0
+        if client is not None:
+            try:
+                await client.disconnect()
+            except Exception as exc:
+                logger.warning("Invalid Telegram client disconnect failed (%s)", type(exc).__name__)
+        try:
+            await self.status()
+        except Exception as exc:
+            logger.warning("Account status update after session invalidation failed (%s)", type(exc).__name__)
+        if should_alert:
+            await self._alert_invalid_fallback()
+
+    async def _alert_invalid_fallback(self):
+        try:
+            await self.alert("fallback_invalid", 0, 0)
+        except Exception as exc:
+            logger.warning("Fallback session alert failed (%s)", type(exc).__name__)
