@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
@@ -35,8 +36,40 @@ class RecapQuotaTest {
         config.setMaximumPoolSize(10);
         try (HikariDataSource pool = new HikariDataSource(config)) {
             JdbcTemplate pooledDb = new JdbcTemplate(pool);
-            AiVault pooledVault = RecapPassesTest.vault(pooledDb);
+            pooledDb.update("INSERT INTO ai_credentials(owner,provider,revision,verified,secret,key_id) "
+                    + "VALUES(999,'openai','sentinel',0,zeroblob(16),'sentinel')");
+            JdbcTemplate competingDb = new JdbcTemplate(new DriverManagerDataSource(
+                    "jdbc:sqlite:" + folder.resolve("orders.db") + "?busy_timeout=0"));
+            competingDb.execute("PRAGMA journal_mode=WAL");
+            var competed = new java.util.concurrent.atomic.AtomicBoolean();
+            var competingWriteBlocked = new java.util.concurrent.atomic.AtomicBoolean();
+            JdbcTemplate vaultDb = new JdbcTemplate(pool) {
+                @Override
+                public <T> java.util.List<T> query(String sql, org.springframework.jdbc.core.RowMapper<T> mapper,
+                                                   Object... args) {
+                    var rows = super.query(sql, mapper, args);
+                    if (!competed.get() && sql.startsWith("SELECT provider, revision, verified FROM ai_credentials")
+                            && args.length == 1 && ((Number) args[0]).longValue() == 500) {
+                        competed.set(true);
+                        try {
+                            competingDb.update("UPDATE ai_credentials SET verified=1-verified WHERE owner=999");
+                        } catch (org.springframework.dao.DataAccessException busy) {
+                            assertThat(busy.getMostSpecificCause()).hasMessageContaining("SQLITE_BUSY");
+                            competingWriteBlocked.set(true);
+                        }
+                    }
+                    return rows;
+                }
+            };
+            AiVault pooledVault = RecapPassesTest.vault(vaultDb);
             RecapQuota pooledQuota = new RecapQuota(pooledDb, pooledVault);
+            var profileTx = new org.springframework.transaction.support.TransactionTemplate(
+                    new org.springframework.jdbc.datasource.DataSourceTransactionManager(pool));
+            boolean saved = Boolean.TRUE.equals(profileTx.execute(status -> pooledVault.saveConnection(500, "openai", null,
+                    new byte[]{17, 42}, model)));
+            assertThat(saved).isTrue();
+            assertThat(competed).isTrue();
+            assertThat(competingWriteBlocked).isTrue();
             var exports = new java.util.ArrayList<String>();
             for (int owner = 100; owner < 108; owner++) exports.add(pooledVault.register(owner, ("data" + owner).getBytes()));
             CountDownLatch ready = new CountDownLatch(8);
@@ -67,7 +100,7 @@ class RecapQuotaTest {
                     tasks.add(executor.submit(() -> {
                         profileReady.countDown();
                         if (!profileStart.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("start timed out");
-                        return pooledVault.saveConnection(500, "openai", null, key, model);
+                        return profileTx.execute(status -> pooledVault.saveConnection(501, "openai", null, key, model));
                     }));
                 }
                 assertThat(profileReady.await(5, TimeUnit.SECONDS)).isTrue();

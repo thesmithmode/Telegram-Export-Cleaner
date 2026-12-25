@@ -377,19 +377,24 @@ public class AiVault {
                 }
             }
         }
-        return updateProfile(owner, provider, expectedRevision, key, model);
+        return updateProfileReserved(owner, provider, expectedRevision, key, model);
     }
 
     @Transactional
     public void saveProfile(long owner, String provider, byte[] key, AiProviders.Model model) {
         reserveWriter();
-        updateProfile(owner, provider, firstRevision(owner, provider), key, model);
+        updateProfileReserved(owner, provider, firstRevision(owner, provider), key, model);
     }
 
     @Transactional
     public boolean updateProfile(long owner, String provider, String expectedRevision, byte[] key,
                                  AiProviders.Model model) {
         reserveWriter();
+        return updateProfileReserved(owner, provider, expectedRevision, key, model);
+    }
+
+    private boolean updateProfileReserved(long owner, String provider, String expectedRevision, byte[] key,
+                                          AiProviders.Model model) {
         // A legacy credential has no connection until its first model is configured.
         // Reconfiguring the sole existing connection must preserve an explicit service default.
         boolean firstConnection = Boolean.FALSE.equals(db.queryForObject(
@@ -420,7 +425,6 @@ public class AiVault {
 
     @Transactional
     public boolean delete(long owner, String provider, String revision) {
-        reserveWriter();
         boolean removed = db.update("DELETE FROM ai_credentials WHERE owner = ? AND provider = ? AND revision = ?",
                 owner, provider, revision) == 1;
         if (removed) {
