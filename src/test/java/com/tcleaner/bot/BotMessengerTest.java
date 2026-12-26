@@ -59,6 +59,78 @@ class BotMessengerTest {
     }
 
     @Test
+    void realClientStopsSlowPreCheckoutWithinBudgetWithoutReplaying() throws Exception {
+        var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        var requests = new java.util.concurrent.atomic.AtomicInteger();
+        server.createContext("/", exchange -> {
+            requests.incrementAndGet();
+            try {
+                Thread.sleep(4000);
+                byte[] body = "{\"ok\":true,\"result\":true}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                exchange.getResponseBody().write(body);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            } catch (java.io.IOException ignored) {
+                // The client may have closed the timed-out request.
+            } finally { exchange.close(); }
+        });
+        server.start();
+        try {
+            var url = new org.telegram.telegrambots.meta.TelegramUrl("http", "127.0.0.1", server.getAddress().getPort(), false);
+            var client = new DeadlineTelegramClient(new okhttp3.OkHttpClient(), "synthetic", url);
+            var outbound = new BotMessenger(client, "synthetic");
+            long started = System.nanoTime();
+            assertThrows(TelegramApiException.class, () -> outbound.executeInteractive(checkoutAnswer(), Duration.ofMillis(2500)));
+            assertTrue(Duration.ofNanos(System.nanoTime() - started).compareTo(Duration.ofMillis(3500)) < 0);
+            assertEquals(1, requests.get());
+        } finally { server.stop(0); }
+    }
+
+    @Test
+    void interactiveRequestDoesNotWaitBehindOccupiedHttpDispatcher() throws Exception {
+        var held = new java.util.concurrent.CountDownLatch(1);
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        var serverPool = java.util.concurrent.Executors.newCachedThreadPool();
+        server.setExecutor(serverPool);
+        server.createContext("/", exchange -> {
+            try {
+                if (exchange.getRequestURI().getPath().equals("/held")) {
+                    entered.countDown();
+                    held.await();
+                }
+                byte[] body = "{\"ok\":true,\"result\":true}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                exchange.getResponseBody().write(body);
+            } catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+            finally { exchange.close(); }
+        });
+        server.start();
+        var dispatcher = new okhttp3.Dispatcher();
+        dispatcher.setMaxRequests(1);
+        var http = new okhttp3.OkHttpClient.Builder().dispatcher(dispatcher).build();
+        try (var pool = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+            String base = "http://127.0.0.1:" + server.getAddress().getPort();
+            http.newCall(new okhttp3.Request.Builder().url(base + "/held").build()).enqueue(new okhttp3.Callback() {
+                public void onFailure(okhttp3.Call call, java.io.IOException error) { }
+                public void onResponse(okhttp3.Call call, okhttp3.Response response) { response.close(); }
+            });
+            assertTrue(entered.await(3, java.util.concurrent.TimeUnit.SECONDS));
+            var url = new org.telegram.telegrambots.meta.TelegramUrl("http", "127.0.0.1", server.getAddress().getPort(), false);
+            var outbound = new BotMessenger(new DeadlineTelegramClient(http, "synthetic", url), "synthetic");
+            var result = pool.submit(() -> outbound.executeInteractive(checkoutAnswer(), Duration.ofMillis(2500)));
+            try { assertTrue(result.get(3, java.util.concurrent.TimeUnit.SECONDS)); }
+            finally { held.countDown(); }
+        } finally {
+            held.countDown();
+            server.stop(0);
+            serverPool.shutdownNow();
+            dispatcher.executorService().shutdownNow();
+        }
+    }
+
+    @Test
     void announcementsTreatServerErrorsAsUncertainAndClientErrorsAsRejected() throws Exception {
         setupMessenger();
         var serverError = telegramRequestException(502, "bad gateway");

@@ -342,7 +342,7 @@ public class BotMessenger {
         Duration margin = Duration.ofSeconds(2);
         admitInteractive(method, deadline, margin);
         try {
-            return telegramClient.execute(method);
+            return executeInteractiveRequest(method, deadline);
         } catch (TelegramApiRequestException rejected) {
             Integer status = rejected.getErrorCode();
             log.warn("Interactive Telegram request failed with status {}", status);
@@ -366,12 +366,22 @@ public class BotMessenger {
                 throw rejected;
             }
             try {
-                return telegramClient.execute(method);
+                return executeInteractiveRequest(method, deadline);
             } catch (TelegramApiRequestException retryFailure) {
                 log.warn("Interactive Telegram retry failed with status {}", retryFailure.getErrorCode());
                 throw retryFailure;
             }
         }
+    }
+
+    private <T extends Serializable> T executeInteractiveRequest(BotApiMethod<T> method, long deadline)
+            throws TelegramApiException {
+        long remaining = deadline - System.nanoTime();
+        if (remaining <= 0) throw new TelegramApiException("Interactive Bot API deadline expired");
+        if (telegramClient instanceof DeadlineTelegramClient bounded) {
+            return bounded.executeWithin(method, Duration.ofNanos(remaining));
+        }
+        return telegramClient.execute(method);
     }
 
     private void admitInteractive(BotApiMethod<?> method, long deadline, Duration margin)
