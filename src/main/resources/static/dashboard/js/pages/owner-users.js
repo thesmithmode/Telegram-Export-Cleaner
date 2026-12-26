@@ -73,6 +73,7 @@
                 const id = `ID ${u.owner}`;
                 const name = u.displayName || (u.username ? username : id);
                 const link = el("a", { href, text: name, dir: "auto" });
+                if (name === username || name === id) link.className = "access-identity";
                 const more = el("button", { type: "button", class: "access-more", "aria-expanded": "false",
                     "aria-label": body.dataset.details + " · " + id });
                 const identity = [u.username && name !== username ? username : null, name !== id ? id : null].filter(Boolean).join(" · ");

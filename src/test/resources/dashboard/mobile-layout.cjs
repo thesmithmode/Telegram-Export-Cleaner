@@ -24,7 +24,8 @@ const data = {
     "stats/recent": ["PROCESSING","COMPLETED"].map((status,i)=>({botUserId:42+i, username:user.username,
         chatTitle:title, topicId:173, status, messagesCount:156001+i, bytesCount:800000, startedAt:"2026-01-02T08:34:00Z"})),
     "stats/chats": [{chatTitle:title, topicId:173, ...user, exportCount:123}],
-    "stars/users": page([user, {...user, owner:99, username:null, displayName:null, status:"free"}]),
+    "stars/users": page([user, {...user, owner:99, username:null, displayName:null, status:"free"},
+        {...user, owner:101, displayName:null}, {...user, owner:1234567890123, username:null, displayName:null}]),
     "stats/user/42": user,
     "stars/users/42": {user:{...user,historyUntil:user.giftUntil,nextExpiry:user.paidUntil},
         counts:{},modernRights:true,purchases:[],gifts:[],compensations:[]},
@@ -116,6 +117,11 @@ function checkFrames() {
                 check(chip.clientHeight < 30 && chip.scrollWidth <= chip.clientWidth, "broken status "+chip.textContent);
             }
             if(frame.title === "users") {
+                const closedHeight = row.offsetHeight;
+                for (const owner of [101, 1234567890123]) {
+                    const fallback = wrap.querySelector("tbody a[href='/dashboard/user/"+owner+"']");
+                    check(visible(fallback) && fallback.scrollWidth <= fallback.clientWidth, "fallback identity clipped "+owner);
+                }
                 const identity = row.cells[0];
                 const identityText = identity.innerText;
                 check(identityText.includes("@demo_long_telegram_username") && identityText.includes("ID 42"),
@@ -134,6 +140,8 @@ function checkFrames() {
                     check(Array.from(row.cells).every(visible), "a field was lost");
                     check(wrap.scrollWidth <= wrap.clientWidth, "expanded row overflows");
                     toggle.click();
+                    check(toggle.getAttribute("aria-expanded") === "false" && row.offsetHeight === closedHeight
+                        && !visible(row.cells[2]), "collapse failed");
                     check(visible(identity.querySelector(".tec-caption")), "identity details lost after collapse");
                 }
             } else if(frame.width <= 700) {

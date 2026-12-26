@@ -1343,17 +1343,19 @@ div.access-card { display: flex; flex-direction: column; align-items: flex-start
 #owner-detail-content > details { margin: 0; padding-block: 13px; }
 #owner-detail-content > details[open] > summary { margin-bottom: 14px; }
 .access-preview { font-size: 13px; font-weight: 500; }
-/* Owner directory. The closed row has a single line at every width. */
+/* Owner directory. Keep identifiers readable even when the statistics are hidden. */
 .users .section-header { align-items: center; gap: 6px; }
 .users #news-open { margin-inline-start: auto; padding-inline: 10px; min-height: 40px; }
 .access-table td { padding-block: 6px; }
 .access-table td:first-child { position: relative; padding-inline-end: 40px; font-weight: 600; }
-.access-table td:first-child .tec-caption { font-weight: 400; }
+.access-table td:first-child .tec-caption { font-weight: 400; overflow-wrap: anywhere; white-space: normal; }
 .access-table tr:not(.show-stats) .access-terms > :not(.access-badge),
 .access-table .show-stats .access-badge { display: none; }
-.access-table td:first-child .tec-caption { overflow-wrap: anywhere; white-space: normal; }
 .access-table tr:not(.show-stats) td a:not(.telegram-user-link) {
     display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+}
+.access-table tr:not(.show-stats) td:first-child a.access-identity {
+    white-space: normal; overflow-wrap: anywhere;
 }
 .access-table .access-more {
     display: grid; place-items: center; position: absolute; top: 0; inset-inline-end: 0;
