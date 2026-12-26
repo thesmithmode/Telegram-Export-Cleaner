@@ -34,6 +34,28 @@ async def cache(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_slow_redis_publish_does_not_block_another_write_to_same_chat(cache, monkeypatch):
+    publishing = asyncio.Event()
+    release = asyncio.Event()
+
+    async def publish(chat_id):
+        if not publishing.is_set():
+            publishing.set()
+            await release.wait()
+
+    monkeypatch.setattr(cache, "_publish_cache_ranges_to_redis", publish)
+    first = asyncio.create_task(cache.store_messages(123, _make_messages([1])))
+    try:
+        await asyncio.wait_for(publishing.wait(), timeout=3)
+        assert await asyncio.wait_for(cache.store_messages(123, _make_messages([2])), timeout=3) == 1
+        assert [m.id for m in await cache.get_messages(123, 1, 2)] == [1, 2]
+        assert not first.done()
+    finally:
+        release.set()
+        await first
+
+
+@pytest.mark.asyncio
 async def test_writer_and_read_pool_have_30_second_busy_timeout(tmp_path, monkeypatch):
     monkeypatch.setattr("message_cache.settings.CACHE_READ_POOL_SIZE", 2)
     monkeypatch.setattr("message_cache.settings.CACHE_VACUUM_PAGE_SIZE_ON_START", False)
