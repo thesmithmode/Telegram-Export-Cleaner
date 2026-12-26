@@ -367,11 +367,10 @@ class BotStars {
                 String payload = restart ? subscriptions.restart(owner, target, state)
                         : subscriptions.upgrade(owner, target, state);
                 var estimate=new RecapSubscriptions.Estimate(target.price(),target.offeredQuota());
-                messenger.awaitBotApiSlot(null);
-                String link=client.execute(CreateInvoiceLink.builder().title(text(owner,"sub_invoice_title"))
+                String link=messenger.executeInteractive(CreateInvoiceLink.builder().title(text(owner,"sub_invoice_title"))
                         .description(text(owner,"sub_upgrade_invoice",target.id(),estimate.amount(),estimate.points()))
                         .payload(payload).providerToken("").currency("XTR")
-                        .price(new org.telegram.telegrambots.meta.api.objects.payments.LabeledPrice(target.id(),estimate.amount())).subscriptionPeriod(2592000).build());
+                        .price(new org.telegram.telegrambots.meta.api.objects.payments.LabeledPrice(target.id(),estimate.amount())).subscriptionPeriod(2592000).build(), java.time.Duration.ofSeconds(8));
                 var keyboard=InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
                         InlineKeyboardButton.builder().text(text(owner,restart ? "sub_replace_pay" : "pass_accept",estimate.amount())).url(link).build())).keyboardRow(helpRow(owner))
                         .keyboardRow(back(owner, upgradeBack(owner, screenId))).build();
@@ -404,11 +403,10 @@ class BotStars {
                 var plan=subscriptions.plan(owner, data.substring("ai:plan:".length()));
                 if (plan==null) { notice(owner, screenId, text(owner,"unavailable")); return true; }
                 String payload=subscriptions.checkout(owner,plan);
-                messenger.awaitBotApiSlot(null);
-                String link=client.execute(CreateInvoiceLink.builder().title(text(owner,"sub_invoice_title"))
+                String link=messenger.executeInteractive(CreateInvoiceLink.builder().title(text(owner,"sub_invoice_title"))
                         .description(text(owner,"sub_invoice",plan.id(),plan.offeredQuota())).payload(payload)
                         .providerToken("").currency("XTR").price(new org.telegram.telegrambots.meta.api.objects.payments.LabeledPrice(
-                                plan.id(),plan.price())).subscriptionPeriod(2592000).build());
+                                plan.id(),plan.price())).subscriptionPeriod(2592000).build(), java.time.Duration.ofSeconds(8));
                 var keyboard=InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(
                         InlineKeyboardButton.builder().text(text(owner,"pass_accept",plan.price())).url(link).build())).keyboardRow(helpRow(owner))
                         .keyboardRow(back(owner, "ai:plans")).build();
@@ -457,8 +455,7 @@ class BotStars {
                 .payload(order.get()).currency("XTR").providerToken("").startParameter("recap")
                 .price(LabeledPrice.builder().label(title).amount(passes.price).build()).build();
         try {
-            messenger.awaitBotApiSlot(Long.toString(owner));
-            client.execute(invoice);
+            messenger.executeInteractive(invoice, java.time.Duration.ofSeconds(8));
         } catch (TelegramApiException failure) {
             messenger.sendSensitive(owner, text(owner, "unavailable"), null);
         }
@@ -521,6 +518,7 @@ class BotStars {
     boolean handle(Update update) {
         var query = update.getPreCheckoutQuery();
         if (query != null) {
+            long deadline = System.nanoTime() + java.time.Duration.ofSeconds(10).toNanos();
             long owner = query.getFrom().getId();
             boolean ok = !gate.isBlocked(owner) && (query.getInvoicePayload()!=null && query.getInvoicePayload().startsWith("rs.")
                     ? passes.approveSubscription(owner,query.getInvoicePayload(),query.getId(),query.getCurrency(),query.getTotalAmount())
@@ -528,7 +526,8 @@ class BotStars {
             var answer = AnswerPreCheckoutQuery.builder().preCheckoutQueryId(query.getId()).ok(ok);
             if (!ok) answer.errorMessage(text(owner, "pass_rejected"));
             try {
-                client.execute(answer.build());
+                long remaining = deadline - System.nanoTime();
+                if (remaining > 0) messenger.executeInteractive(answer.build(), java.time.Duration.ofNanos(remaining));
             } catch (TelegramApiException ignored) {
                 // Telegram expires unanswered checkouts. Never grant access here.
             }

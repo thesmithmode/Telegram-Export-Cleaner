@@ -31,15 +31,22 @@
     }
 
     function chip(status) {
-        const cls = STATUS_CLASS[String(status ?? "").toLowerCase()] || "";
-        return el("span", { class: `status-chip ${cls}`, text: String(status ?? "") });
+        const code = String(status ?? "");
+        const key = code.toLowerCase();
+        const cls = STATUS_CLASS[key] || "";
+        const label = Array.from(document.getElementById("status-filter")?.options || [])
+            .find(option => key && option.value === key)?.textContent;
+        return el("span", { class: `status-chip ${cls}`, text: label || code, title: code });
     }
 
     function userCell(e) {
-        if (e.username) return el("td", null, el("code", { text: "@" + e.username }));
-        if (e.displayName) return el("td", null, el("code", { text: e.displayName }));
-        if (e.botUserId) return el("td", null, el("code", { text: String(e.botUserId) }));
-        return el("td", { text: "—" });
+        const id = String(e.botUserId ?? "");
+        const valid = /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id));
+        const username = String(e.username || "").replace(/^@+/, "");
+        const text = username ? "@" + username : e.displayName || (valid ? id : "—");
+        return el("td", null, valid
+            ? el("a", { href: "/dashboard/user/" + id, text, dir: "auto" })
+            : el("span", { text, dir: "auto" }));
     }
 
     function chatCell(e) {

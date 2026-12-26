@@ -2,6 +2,7 @@ package com.tcleaner.dashboard.web;
 
 import com.tcleaner.core.TelegramExporter;
 import com.tcleaner.dashboard.DashboardTestUsers;
+import com.tcleaner.dashboard.service.stats.PeriodResolver;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -11,9 +12,14 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.LocalDate;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
+
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+import static org.assertj.core.api.Assertions.assertThat;
 
 @SpringBootTest
 @AutoConfigureMockMvc
@@ -22,6 +28,33 @@ class OwnerUsersControllerTest {
     @Autowired MockMvc mvc;
     @Autowired JdbcTemplate db;
     @MockitoBean TelegramExporter exporter;
+
+    @Test
+    void bindsBothLimitedPeriodBoundsAndNoPeriodBoundsForAll() {
+        var capturedSql = new AtomicReference<String>();
+        var capturedArgs = new AtomicReference<Object[]>();
+        JdbcTemplate capturingDb = new JdbcTemplate(db.getDataSource()) {
+            @Override
+            public <T> List<T> query(String sql, org.springframework.jdbc.core.RowMapper<T> mapper, Object... args) {
+                if (sql.contains("last_seen_utc FROM summary")) {
+                    capturedSql.set(sql);
+                    capturedArgs.set(args.clone());
+                }
+                return super.query(sql, mapper, args);
+            }
+        };
+        var controller = new OwnerUsersController(capturingDb, new PeriodResolver());
+        var admin = DashboardTestUsers.admin();
+        controller.users(admin, 0, 50, "status", "asc", "custom", "",
+                LocalDate.parse("2026-04-14"), LocalDate.parse("2026-04-15"));
+        assertThat(capturedSql.get()).contains("started_at >= ? AND started_at <= ?");
+        assertThat(capturedSql.get()).doesNotContain("started_at >= '2026-04-14'");
+        assertThat(capturedArgs.get()).containsExactly("2026-04-14", "2026-04-15T23:59:59Z", "", "", 50, 0L);
+
+        controller.users(admin, 0, 50, "status", "asc", "all", "", null, null);
+        assertThat(capturedSql.get()).doesNotContain("started_at >= ?").doesNotContain("started_at <= ?");
+        assertThat(capturedArgs.get()).containsExactly("", "", 50, 0L);
+    }
 
     @Test
     void showsConcurrentRightsAndSortsByFirstActiveExpiryBeforePaging() throws Exception {

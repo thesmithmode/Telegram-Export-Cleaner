@@ -118,6 +118,38 @@ class RecapSubscriptionsTest {
         assertThat(other.queryForObject("SELECT count(*) FROM recap_orders WHERE charge='receipt'", Integer.class)).isOne();
     }
 
+    @Test void directSubscriptionRecordReservesWriterBeforeReadingItsContract(@TempDir Path temp) {
+        var source = database(temp).getDataSource();
+        var other = new JdbcTemplate(new DriverManagerDataSource(
+                "jdbc:sqlite:" + temp.resolve("subscriptions.db") + "?busy_timeout=0"));
+        other.execute("PRAGMA journal_mode=WAL");
+        var db = new JdbcTemplate(source) {
+            boolean competed;
+            @Override
+            public <T> List<T> query(String sql, org.springframework.jdbc.core.RowMapper<T> mapper, Object... args) {
+                var rows = super.query(sql, mapper, args);
+                if (!competed && sql.contains("FROM recap_checkouts") && sql.contains("first_charge")) {
+                    competed = true;
+                    try {
+                        other.update("UPDATE recap_sales SET paused=1");
+                    } catch (org.springframework.dao.DataAccessException busy) {
+                        assertThat(busy.getMostSpecificCause()).hasMessageContaining("SQLITE_BUSY");
+                    }
+                }
+                return rows;
+            }
+        };
+        var service = new RecapSubscriptions(db);
+        var passes = new RecapPasses(db, RecapPassesTest.vault(db), mock(AiProviders.class),
+                new ObjectMapper(), "", "synthetic-test-key", true, 999L);
+        String payload = service.checkout(42, service.plan("plus"));
+        assertThat(passes.approveSubscription(42, payload, "query", "XTR", 250)).isTrue();
+        int expires = (int) (java.time.Instant.now().getEpochSecond() + 2592000);
+        assertThat(passes.recordSubscription(42, payload, "XTR", 250, "direct-receipt", expires, true, true)).isTrue();
+        assertThat(db.competed).isTrue();
+        assertThat(other.queryForObject("SELECT count(*) FROM recap_orders WHERE charge='direct-receipt'", Integer.class)).isOne();
+    }
+
     @Test void catalogCheckoutRecurringReceiptsAreIdempotentAndRefundRevokesPeriod(@TempDir Path temp) {
         JdbcTemplate db=database(temp);
         var service=new RecapSubscriptions(db);
@@ -186,7 +218,7 @@ class RecapSubscriptionsTest {
         TelegramClient client=mock(TelegramClient.class);
         doReturn("https://t.me/$test_invoice").when(client).execute(any(CreateInvoiceLink.class));
         var users=mock(BotUserUpserter.class); when(users.resolveLanguage(anyLong())).thenReturn(BotLanguage.EN);
-        var messenger=mock(BotMessenger.class);
+        var messenger=BotStarsTest.messengerWithInteractiveApi(client);
         var stars=new BotStars(client,passes,new BotI18n(new BotI18nConfig().botMessageSource()),users,messenger,
                 mock(BotSecurityGate.class),new RecapSubscriptions(db));
         db.update("INSERT INTO recap_overrides VALUES(42,'start',137)");
@@ -280,5 +312,96 @@ class RecapSubscriptionsTest {
         assertThat(service.scheduleDowngrade(42, service.state(42), "missing")).isFalse();
         db.update("UPDATE recap_sales SET paused=1");
         assertThatThrownBy(() -> service.upgrade(42,service.plan("max"))).isInstanceOf(AiVault.Unavailable.class);
+    }
+
+    @Test void invalidReceiptsLeaveApprovedSubscriptionAvailableForOnePayment(@TempDir Path temp) {
+        var db = database(temp);
+        db.execute("PRAGMA journal_mode=WAL");
+        var service = new RecapSubscriptions(db);
+        var passes = new RecapPasses(db, RecapPassesTest.vault(db), mock(AiProviders.class),
+                new ObjectMapper(), "", "synthetic-test-key", true, 999L);
+        String payload = service.checkout(42, service.plan("start"));
+        assertThat(passes.approveSubscription(42, payload, "approved", "XTR", 100)).isTrue();
+        int end = db.queryForObject("SELECT unixepoch()+2592000", Integer.class);
+        var checkout = db.queryForMap("SELECT * FROM recap_checkouts WHERE payload=?", payload);
+
+        for (String charge : new String[]{null, " "}) {
+            assertThat(passes.settle(42, payload, "XTR", 100, charge, end, true, true))
+                    .isEqualTo(RecapPasses.Settlement.IGNORED);
+        }
+        assertThat(passes.settle(42, payload, "USD", 100, "wrong-currency", end, true, true))
+                .isEqualTo(RecapPasses.Settlement.IGNORED);
+        assertThat(passes.recordSubscription(43, payload, "XTR", 100, "foreign", end, true, true)).isFalse();
+        assertThat(passes.recordSubscription(42, payload, "XTR", 99, "underpaid", end, true, true)).isFalse();
+        assertThat(db.queryForList("SELECT charge FROM recap_payment_review")).isEmpty();
+        assertThat(passes.settle(42, payload, "XTR", 100, "no-period", null, true, true))
+                .isEqualTo(RecapPasses.Settlement.REVIEW);
+        assertThat(db.queryForList("SELECT charge FROM recap_payment_review", String.class)).containsExactly("no-period");
+        assertThat(db.queryForMap("SELECT * FROM recap_checkouts WHERE payload=?", payload)).isEqualTo(checkout);
+        assertThat(db.queryForList("SELECT charge FROM recap_orders")).isEmpty();
+        assertThat(service.state(42)).isNull();
+
+        assertThat(passes.recordSubscription(42, payload, "XTR", 100, "paid", end, true, true)).isTrue();
+        assertThat(passes.recordSubscription(42, payload, "XTR", 100, "paid", end + 2592000, true, false)).isFalse();
+        assertThat(passes.settle(42, payload, "XTR", 100, "paid", end, true, true))
+                .isEqualTo(RecapPasses.Settlement.IGNORED);
+        assertThat(db.queryForList("SELECT charge FROM recap_orders", String.class)).containsExactly("paid");
+        assertThat(service.state(42).expires()).isEqualTo(end);
+        assertThat(passes.active(42).orElseThrow().remaining()).isEqualTo(100);
+        assertThat(db.queryForList("SELECT charge FROM recap_payment_review", String.class)).containsExactly("no-period");
+    }
+
+    @Test void legacyUpgradeCreditsOnlyOneProratedDeltaAcrossConcurrentReceipts(@TempDir Path temp) throws Exception {
+        var db = database(temp);
+        db.execute("PRAGMA journal_mode=WAL");
+        var service = new RecapSubscriptions(db);
+        var passes = new RecapPasses(db, RecapPassesTest.vault(db), mock(AiProviders.class),
+                new ObjectMapper(), "", "synthetic-test-key", true, 999L);
+        String payload = service.checkout(42, service.plan("start"));
+        assertThat(passes.approveSubscription(42, payload, "approved", "XTR", 100)).isTrue();
+        int end = db.queryForObject("SELECT unixepoch()+2592000", Integer.class);
+        assertThat(passes.recordSubscription(42, payload, "XTR", 100, "base", end, true, true)).isTrue();
+        db.update("UPDATE recap_orders SET remaining=17 WHERE charge='base'");
+
+        // Previously approved one-off invoice for half a billing period.
+        String upgrade = service.upgrade(42, service.plan("plus"));
+        db.update("""
+                UPDATE recap_checkouts SET purpose='upgrade', price=100, pre_checkout='legacy',
+                    quota_delta=quota-100, period_seconds=1296000 WHERE payload=?
+                """, upgrade);
+        var before = service.state(42);
+        for (String charge : new String[]{null, " ", "base"}) {
+            assertThat(passes.settle(42, upgrade, "XTR", 100, charge, null, false, false))
+                    .isEqualTo(RecapPasses.Settlement.IGNORED);
+        }
+        assertThat(passes.settle(42, upgrade, "USD", 100, "wrong-currency", null, false, false))
+                .isEqualTo(RecapPasses.Settlement.IGNORED);
+        assertThat(passes.recordUpgrade(42, upgrade, "XTR", 100, "base")).isFalse();
+        assertThat(passes.recordUpgrade(43, upgrade, "XTR", 100, "foreign")).isFalse();
+        assertThat(passes.recordUpgrade(42, upgrade, "XTR", 99, "underpaid")).isFalse();
+        assertThat(service.state(42)).isEqualTo(before);
+        assertThat(passes.active(42).orElseThrow().remaining()).isEqualTo(17);
+        assertThat(db.queryForList("SELECT charge FROM recap_adjustments")).isEmpty();
+
+        // Each transaction gets its own SQLite connection from DriverManagerDataSource.
+        var start = new java.util.concurrent.CyclicBarrier(2);
+        java.util.concurrent.Callable<Boolean> receipt = () -> {
+            start.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            return passes.recordUpgrade(42, upgrade, "XTR", 100, "paid-upgrade");
+        };
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+            var first = pool.submit(receipt);
+            var replay = pool.submit(receipt);
+            assertThat(List.of(first.get(), replay.get())).containsExactlyInAnyOrder(true, false);
+        }
+        assertThat(passes.recordUpgrade(42, upgrade, "XTR", 100, "different-charge")).isFalse();
+        assertThat(passes.settle(42, upgrade, "XTR", 100, "paid-upgrade", null, false, false))
+                .isEqualTo(RecapPasses.Settlement.IGNORED);
+        assertThat(db.queryForList("SELECT charge FROM recap_payment_review")).isEmpty();
+        assertThat(db.queryForList("SELECT charge FROM recap_adjustments", String.class)).containsExactly("paid-upgrade");
+        assertThat(db.queryForList("SELECT delta FROM recap_usage WHERE kind='upgrade'", Integer.class)).containsExactly(90);
+        assertThat(db.queryForList("SELECT remaining FROM recap_orders", Integer.class)).containsExactly(107);
+        assertThat(service.state(42).plan()).isEqualTo("plus");
+        assertThat(service.state(42).expires()).isEqualTo(end);
     }
 }

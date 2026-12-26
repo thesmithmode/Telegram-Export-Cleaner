@@ -4,12 +4,14 @@
 <body>
 <div th:fragment="users-content" class="users">
     <div class="section-header"><h1 th:text="#{users.heading}">Пользователи</h1>
-        <span class="count-badge" data-count-target="users"></span></div>
+        <span class="count-badge" data-count-target="users"></span>
+        <button sec:authorize="hasRole('ADMIN')" type="button" class="btn btn--primary" id="news-open"
+                th:text="#{users.announcements}">Объявления</button>
+    </div>
     <th:block sec:authorize="hasRole('ADMIN')">
-        <button type="button" class="btn btn--primary" id="news-open">Объявления</button>
         <dialog id="news" aria-labelledby="news-title">
             <div class="support-actions">
-                <h2 id="news-title">Объявления</h2>
+                <h2 id="news-title" th:text="#{users.announcements}">Объявления</h2>
                 <button type="button" class="btn" id="news-close">Закрыть</button>
             </div>
             <p>Всем пользователям, кроме администратора. Фильтры не учитываются.</p>
@@ -36,15 +38,17 @@
             <p class="tec-caption">Остановка отменит оставшиеся отправки.</p>
             <div id="news-list"></div>
         </dialog>
+        <div th:replace="~{dashboard/fragments/stars-confirmation :: confirmation}"></div>
         <script th:src="@{/dashboard/js/pages/announcements.js}" defer></script>
     </th:block>
     <div th:replace="~{dashboard/fragments/period-filter :: period-filter}"></div>
     <p class="tec-caption" id="owner-metric-note" th:attr="data-all=#{stats.delivered},data-period=#{stats.processed},data-error=#{stars.error}"></p>
     <form class="access-search" id="owner-search">
-    <input id="owner-query" type="search" placeholder="@username или Telegram ID" aria-label="Поиск пользователя" maxlength="64">
-    <button class="btn" type="submit">Найти</button>
+    <input id="owner-query" type="search" th:placeholder="#{users.search.placeholder}"
+           th:attr="aria-label=#{users.search.placeholder}" maxlength="64">
+    <button class="btn" type="submit" th:text="#{users.search}">Найти</button>
 
-    <select id="owner-sort" aria-label="Сортировка">
+    <select id="owner-sort" th:attr="aria-label=#{dashboard.sort}">
         <option value="status">Статус</option><option value="expiry">Скоро истекает</option><option value="name">Имя</option><option value="username">@username</option>
         <option value="start">Первая покупка</option><option value="renewals">Продления</option>
         <option value="owner">ID</option><option value="exports">Экспорты</option>
@@ -55,7 +59,11 @@
     <div class="table-wrap"><table class="data-table access-table"><thead><tr>
         <th data-owner-sort="name" th:text="#{users.col.user}">Пользователь</th><th data-owner-sort="expiry">Доступ и сроки · МСК</th><th data-owner-sort="username" th:text="#{users.col.username}">@username</th><th th:text="#{users.col.telegram}">Telegram</th><th data-owner-sort="start" title="Для старых заказов дата оплаты неизвестна">Первая покупка</th><th title="Рассчитан от известной даты оплаты">Стаж</th><th data-owner-sort="renewals">Продления</th>
         <th data-owner-sort="exports" th:text="#{users.col.exports}">Экспортов</th><th data-owner-sort="messages" th:text="#{users.col.messages}">Сообщений</th><th data-owner-sort="bytes" th:text="#{users.col.bytes}">Объём</th><th data-owner-sort="lastSeen" th:text="#{users.col.lastSeen}">Последний визит</th>
-    </tr></thead><tbody id="owner-users"><tr><td colspan="11">Загрузка…</td></tr></tbody></table></div>
+    </tr></thead><tbody id="owner-users"
+        th:attr="data-god=#{users.access.god},data-paid=#{users.access.paid},data-gift=#{users.access.gift},
+                 data-history=#{users.access.history},data-free=#{users.access.free},
+                 data-compensation=#{users.access.compensation},data-details=#{users.details}">
+        <tr><td colspan="11" th:text="#{overview.loading}">Загрузка…</td></tr></tbody></table></div>
     <nav aria-label="Страницы пользователей"><button type="button" class="btn" id="owner-prev">Назад</button>
         <span id="owner-page"></span> <button type="button" class="btn" id="owner-next">Далее</button>
         <button type="button" class="btn" id="owner-retry" hidden th:text="#{stars.refresh}">Обновить</button></nav>

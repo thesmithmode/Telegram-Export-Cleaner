@@ -1,23 +1,27 @@
 <!DOCTYPE html>
 <html xmlns:th="http://www.thymeleaf.org">
 <body>
-<section th:fragment="mass-compensation" id="mass-compensation" class="stars-card">
-    <h2>Массовая компенсация</h2>
-    <p>Укажите уникальное название сбоя и точное время его начала и окончания в вашем часовом поясе.</p>
+<section th:fragment="mass-compensation" id="mass-compensation" class="stars-card"
+         th:attr="data-recipients=#{compensation.recipients},data-tokens=#{compensation.tokens},
+                  data-calculating=#{compensation.calculating},data-issue=#{compensation.issue},
+                  data-validity=#{compensation.validity},data-saving=#{compensation.saving},
+                  data-done=#{compensation.done},data-check=#{compensation.check},data-error=#{compensation.error}">
+    <h2 th:text="#{compensation.title}"></h2>
+    <p th:text="#{compensation.help}"></p>
     <form id="mass-compensation-form">
-        <label for="mass-compensation-incident">Название сбоя</label>
+        <label for="mass-compensation-incident" th:text="#{compensation.incident}"></label>
         <input id="mass-compensation-incident" maxlength="100" required>
-        <label for="mass-compensation-start">Начало</label>
+        <label for="mass-compensation-start" th:text="#{compensation.start}"></label>
         <input id="mass-compensation-start" type="datetime-local" step="1" required>
-        <label for="mass-compensation-end">Окончание</label>
+        <label for="mass-compensation-end" th:text="#{compensation.end}"></label>
         <input id="mass-compensation-end" type="datetime-local" step="1" required>
-        <button class="btn" type="submit">Предпросмотр</button>
+        <button class="btn" type="submit" th:text="#{compensation.preview}"></button>
     </form>
     <p id="mass-compensation-status" role="status" aria-live="polite"></p>
     <ul id="mass-compensation-results"></ul>
-    <button id="mass-compensation-issue" class="btn btn--primary" type="button" disabled>Начислить</button>
+    <button id="mass-compensation-issue" class="btn btn--primary" type="button" disabled th:text="#{stars.add}"></button>
     <p id="mass-compensation-outcome" role="status" aria-live="polite"></p>
-    <h3>Журнал начислений</h3>
+    <h3 th:text="#{compensation.history}"></h3>
     <ul id="mass-compensation-history"></ul>
     <script th:src="@{/dashboard/js/pages/mass-compensation.js}" defer></script>
 </section>

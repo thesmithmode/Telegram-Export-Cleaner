@@ -165,10 +165,9 @@ public class TelegramAuthController {
      *       и сравнивает с {@code Telegram.WebApp.initDataUnsafe.user.id}.
      *       Mismatch → форс re-login. Закрывает переиспользование WebView Telegram
      *       attachment menu (JSESSIONID старого user'а попадает в сессию нового).</li>
-     *   <li><b>SameSite=Lax</b>: нужно для отправки cookie при top-level navigation
-     *       из Telegram iframe. Strict ломает first-load. Безопасность держится
-     *       на том, что все state-changing endpoints — POST + CSRF (см. DashboardSecurityConfig).
-     *       Если введёте GET, изменяющий состояние — Lax недостаточно.</li>
+     *   <li><b>SameSite=Lax</b> при обычном переходе. Для HTTPS-iframe Telegram Web
+     *       DashboardSecurityConfig задаёт SameSite=None и Partitioned вместе с JSESSIONID.
+     *       Запросы, меняющие состояние, защищены CSRF.</li>
      *   <li><b>Path=/dashboard</b>: cookie не нужен на /api/**.</li>
      *   <li><b>Secure</b>: HTTPS-only в проде (за Traefik request.isSecure()=true).</li>
      * </ul>

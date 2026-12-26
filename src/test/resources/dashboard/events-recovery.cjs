@@ -42,6 +42,23 @@ function harness() {
         filter(key) {select.value=key;select.listeners.change();}};
 }
 const event = (status,username=status) => ({status,username,messagesCount:3,bytesCount:15});
+test("events link to the internal profile by verified numeric ID, never by the display text",async()=>{
+    const h=harness();
+    h.pending[0].resolve([
+        {botUserId:42,username:"@anna_demo"}, {botUserId:"10051",displayName:"<b>Person</b>"},
+        {botUserId:501}, {username:"old_user"}, {botUserId:0}, {}, {botUserId:"../stars",displayName:"Elsewhere"},
+    ]); await flush();
+    const users=h.body.children.map(row=>row.children[0]);
+    for(const [index,id,name] of [[0,42,"@anna_demo"],[1,10051,"<b>Person</b>"],[2,501,"501"]]){
+        const link=users[index].children[0];
+        assert.equal(link.name,"a");
+        assert.equal(link.attrs.href,"/dashboard/user/"+id);
+        assert.equal(link.textContent,name);
+    }
+    for (const cell of users.slice(3)) assert.equal(cell.children.some(item=>item.name==="a"),false);
+    assert.equal(users[3].text().trim(),"@old_user");
+    assert.equal(users[5].text().trim(),"—");
+});
 test("actual uppercase database statuses keep all five visual states and the raw label", async()=>{
     const h=harness();
     h.pending[0].resolve(["QUEUED","PROCESSING","COMPLETED","FAILED","CANCELLED","UNKNOWN"]

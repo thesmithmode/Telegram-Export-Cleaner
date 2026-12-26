@@ -14,6 +14,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.cookie;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
@@ -68,6 +69,20 @@ class DashboardSecurityIntegrationTest {
         mockMvc.perform(get("/dashboard/api/stats/users").with(
                 org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors
                         .user(DashboardTestUsers.admin()))).andExpect(status().isOk());
+    }
+
+    @Test
+    void exportAccountSnapshotIsOwnerOnlyEvenWhenTelemetryIsUnavailable() throws Exception {
+        var endpoint = "/dashboard/api/admin/system-health";
+        mockMvc.perform(get(endpoint)).andExpect(status().is3xxRedirection());
+        mockMvc.perform(get(endpoint).with(
+                org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors
+                        .user(DashboardTestUsers.admin(1001L)))).andExpect(status().isForbidden());
+        mockMvc.perform(get(endpoint).with(
+                org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors
+                        .user(DashboardTestUsers.admin())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.available").isBoolean())
+                .andExpect(header().string("Cache-Control", org.hamcrest.Matchers.containsString("no-store")));
     }
 
     @Test

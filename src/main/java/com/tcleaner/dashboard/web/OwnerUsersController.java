@@ -96,8 +96,8 @@ public class OwnerUsersController {
                     + "COALESCE(m.total_bytes,0) total_bytes,m.last_seen";
         String join = period == null ? "" : "LEFT JOIN (SELECT bot_user_id,COUNT(*) total_exports, "
                 + "COALESCE(SUM(messages_count),0) total_messages,COALESCE(SUM(bytes_count),0) total_bytes, "
-                + "MAX(started_at) last_seen FROM export_events WHERE started_at >= '" + period.fromSql()
-                + "' AND started_at <= '" + period.toSql() + "' GROUP BY bot_user_id) m ON m.bot_user_id=owners.owner";
+                + "MAX(started_at) last_seen FROM export_events WHERE started_at >= ?"
+                + " AND started_at <= ? GROUP BY bot_user_id) m ON m.bot_user_id=owners.owner";
         return BASE.formatted(owners(god), fields,
                 god ? "EXISTS (SELECT 1 FROM god_mode gm WHERE gm.owner=owners.owner)" : "0",
                 god ? "AND p.history_access=1" : "", join);
@@ -152,10 +152,20 @@ public class OwnerUsersController {
         String filter = " WHERE (?='' OR " + match + ")";
         long count = db.queryForObject("SELECT COUNT(*) FROM (" + owners(god)
                 + ") LEFT JOIN bot_users b ON b.bot_user_id=owner" + filter, Long.class, search, search);
-        List<User> rows = db.query(base(god, "all".equalsIgnoreCase(period) ? null : periods.resolve(period, from, to))
+        StatsPeriod resolved = "all".equalsIgnoreCase(period) ? null : periods.resolve(period, from, to);
+        List<Object> args = new java.util.ArrayList<>();
+        if (resolved != null) {
+            args.add(resolved.fromSql());
+            args.add(resolved.toSql());
+        }
+        args.add(search);
+        args.add(search);
+        args.add(size);
+        args.add((long) page * size);
+        List<User> rows = db.query(base(god, resolved)
                 + SELECT_USERS + filter + " ORDER BY " + column + " "
                 + direction + ", owner ASC LIMIT ? OFFSET ?", OwnerUsersController::user,
-                search, search, size,(long) page * size);
+                args.toArray());
         return new Page(rows, page, size, count, (count + size - 1) / size);
     }
     @GetMapping("/{owner}")

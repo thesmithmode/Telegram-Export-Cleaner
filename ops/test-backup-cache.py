@@ -104,6 +104,31 @@ class BackupCacheTest(unittest.TestCase):
                 self.assertIn("backup cycle complete", out)
                 self.assertEqual(len(list(self.backups.glob("dashboard-*.db.gz"))), 1)
 
+    def test_snapshot_waits_for_exclusive_lock_and_includes_committed_change(self):
+        # A RESERVED lock (BEGIN IMMEDIATE) still permits a reader. Use the
+        # rollback journal's exclusive phase to actually block sqlite3 .backup.
+        db = sqlite3.connect(self.cache)
+        self.addCleanup(db.close)
+        db.execute("BEGIN EXCLUSIVE")
+        db.execute("UPDATE fixture SET value = 'committed'")
+        env = os.environ | {"TELEGRAM_CLEANER_BASE": str(self.base), "REQUIRE_DASHBOARD_DB": "0",
+                            "BACKUP_LOCKFILE": str(self.root / "lock"), "BACKUP_KEEP": "1"}
+        with subprocess.Popen(["bash", str(SCRIPT)], env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as backup:
+            try:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    backup.wait(timeout=0.5)
+                self.assertTrue(self.previous.is_file())
+            finally:
+                db.commit()
+            _, err = backup.communicate(timeout=10)
+            self.assertEqual(backup.returncode, 0, err)
+        self.assertFalse(self.previous.exists())
+        restored = self.root / "restored.db"
+        restored.write_bytes(gzip.decompress(next(self.backups.glob("messages-*.db.gz")).read_bytes()))
+        with sqlite3.connect(restored) as snapshot:
+            self.assertEqual(snapshot.execute("SELECT value FROM fixture").fetchone(), ("committed",))
+
     def test_legacy_user_repair_is_rehearsed_without_changing_archive(self):
         dashboard = self.base / "dashboard/dashboard.db"
         dashboard.parent.mkdir()

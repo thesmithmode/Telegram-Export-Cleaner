@@ -5,6 +5,10 @@
     <dialog id="stars-dialog" aria-labelledby="stars-question" aria-describedby="stars-detail">
         <h2 id="stars-question"></h2>
         <p id="stars-detail"></p>
+        <label id="stars-revoke-field" hidden>
+            <span th:text="#{stars.reason}">Reason</span>
+            <input id="stars-revoke-reason" type="text" maxlength="500" autocomplete="off" required>
+        </label>
         <div class="stars-buttons">
             <button type="button" id="stars-cancel" class="btn" autofocus th:text="#{stars.cancel}">Cancel</button>
             <button type="button" id="stars-confirm" class="btn btn--primary" disabled></button>

@@ -132,7 +132,7 @@ backup_db() (
     local start=$SECONDS
 
     # A fixed target avoids interpolating filesystem paths into SQLite commands.
-    if ! (cd "$work" && sqlite3 "$src" ".backup 'snapshot.db'") || [[ ! -s "$tmp" ]]; then
+    if ! (cd "$work" && sqlite3 -cmd ".timeout 30000" "$src" ".backup 'snapshot.db'") || [[ ! -s "$tmp" ]]; then
         echo "[$(date -u +%FT%TZ)] ERROR: SQLite backup failed for $name" >&2
         return 1
     fi

@@ -11,120 +11,175 @@
 <div th:fragment="overview-content" class="overview">
     <div class="page-heading">
         <h1 th:text="#{overview.heading}">Обзор</h1>
+        <div class="overview-switch" id="overview-switch" role="group" th:attr="aria-label=#{overview.heading}">
+            <button type="button" aria-controls="analytics" aria-pressed="true" th:text="#{overview.analytics}"></button>
+            <button type="button" aria-controls="cache-panel" aria-pressed="false" th:text="#{overview.cache.title}"></button>
+        </div>
+    </div>
+    <section id="worker-status" class="worker-status" th:attr="aria-label=#{workers.title},
+             data-active=#{workers.active},data-ready=#{workers.ready},data-waiting=#{workers.waiting},
+             data-invalid=#{workers.invalid},data-offline=#{workers.offline},data-disabled=#{workers.disabled},
+             data-reconnecting=#{workers.reconnecting},data-unknown=#{workers.unknown}">
+        <div><span th:text="#{workers.primary}"></span> <strong data-primary th:text="#{workers.unknown}"></strong></div>
+        <div><span th:text="#{workers.fallback}"></span> <strong data-fallback th:text="#{workers.unknown}"></strong></div>
+        <p data-maintenance role="status" hidden th:text="#{workers.maintenance}"></p>
+    </section>
+
+    <section id="analytics" th:attr="aria-label=#{overview.analytics},data-peak=#{overview.peak},
+             data-per-export=#{overview.perExport},data-share=#{overview.share},data-exports=#{overview.metric.exports}">
         <div th:replace="~{dashboard/fragments/period-filter :: period-filter}"></div>
-    </div>
-    <p class="tec-caption" th:text="#{stats.processed}"></p>
+        <p class="tec-caption" th:text="#{stats.processed}"></p>
 
-    <div id="overview-errors" hidden
-         th:attr="data-overview=#{overview.heading},data-exports=#{overview.kpi.exports},data-messages=#{overview.kpi.messages},data-bytes=#{overview.kpi.bytes},data-users=#{overview.kpi.users}">
-        <span role="status"><span th:text="#{stars.error}">Could not load data.</span> <strong data-failed-sections></strong></span>
-        <button type="button" class="btn" th:text="#{stars.refresh}">Refresh</button>
-    </div>
-
-    <div class="kpi-grid">
-        <div class="kpi" id="kpi-exports">
-            <div class="kpi__label" th:text="#{overview.kpi.exports}">Экспортов</div>
-            <div class="kpi__delta" data-kpi-delta="exports"></div>
-            <div class="kpi__value" data-kpi="totalExports">—</div>
-            <svg class="kpi__spark" data-kpi-spark="exports" viewBox="0 0 60 22" preserveAspectRatio="none"></svg>
-            <div class="kpi__meta" data-kpi-meta="exports"></div>
+        <div id="overview-errors" hidden
+             th:attr="data-overview=#{overview.heading},data-exports=#{overview.kpi.exports},data-messages=#{overview.kpi.messages},data-bytes=#{overview.kpi.bytes},data-users=#{overview.kpi.users}">
+            <span role="status"><span th:text="#{stars.error}">Could not load data.</span> <strong data-failed-sections></strong></span>
+            <button type="button" class="btn" th:text="#{stars.refresh}">Refresh</button>
         </div>
-        <div class="kpi info" id="kpi-messages">
-            <div class="kpi__label" th:text="#{overview.kpi.messages}">Сообщений</div>
-            <div class="kpi__delta" data-kpi-delta="messages"></div>
-            <div class="kpi__value" data-kpi="totalMessages">—</div>
-            <svg class="kpi__spark" data-kpi-spark="messages" viewBox="0 0 60 22" preserveAspectRatio="none"></svg>
-            <div class="kpi__meta" data-kpi-meta="messages"></div>
-        </div>
-        <div class="kpi warn" id="kpi-bytes">
-            <div class="kpi__label" th:text="#{overview.kpi.bytes}">Объём</div>
-            <div class="kpi__delta" data-kpi-delta="bytes"></div>
-            <div class="kpi__value" data-kpi="totalBytes">—</div>
-            <svg class="kpi__spark" data-kpi-spark="bytes" viewBox="0 0 60 22" preserveAspectRatio="none"></svg>
-            <div class="kpi__meta" data-kpi-meta="bytes"></div>
-        </div>
-        <div class="kpi ok" id="kpi-users">
-            <div class="kpi__label" th:text="#{overview.kpi.users}">Пользователей</div>
-            <div class="kpi__delta" data-kpi-delta="users"></div>
-            <div class="kpi__value" data-kpi="totalUsers">—</div>
-            <svg class="kpi__spark" data-kpi-spark="users" viewBox="0 0 60 22" preserveAspectRatio="none"></svg>
-            <div class="kpi__meta" data-kpi-meta="users"></div>
-        </div>
-    </div>
 
-    <div class="overview-charts">
-        <div th:replace="~{dashboard/fragments/chart-block :: chart(
-                id='chart-timeseries', title=#{overview.chart.timeseries}, height=260)}"></div>
-
-        <div th:replace="~{dashboard/fragments/chart-block :: chart(
-                id='chart-status', title=#{overview.chart.status}, height=240)}"></div>
-
-        <div th:replace="~{dashboard/fragments/chart-block :: chart(
-                id='chart-users', title=#{overview.chart.activeUsers}, height=220)}"></div>
-
-        <div th:replace="~{dashboard/fragments/chart-block :: chart(
-                id='chart-top-users', title=#{overview.chart.topUsers}, height=260)}"></div>
-
-        <div th:replace="~{dashboard/fragments/chart-block :: chart(
-                id='chart-top-chats', title=#{overview.chart.topChats}, height=260)}"></div>
-    </div>
-
-    <!-- Кэш сервера (только на ADMIN-странице, URL-guard в security config) -->
-    <section class="cache-panel" id="cache-panel" aria-labelledby="cache-panel-heading">
-        <h2 id="cache-panel-heading">Кэш сервера</h2>
-        <div class="cache-panel__status" data-cache-status hidden>
-            <em data-cache-status-msg>Снапшот ещё не опубликован worker'ом.</em>
-        </div>
-        <div class="cache-panel__kpis">
-            <div class="kpi" id="kpi-cache-usage">
-                <div class="kpi__label">Использовано</div>
-                <div class="kpi__value" data-cache-kpi="usage">—</div>
-                <div class="kpi__meta" data-cache-kpi-meta="usage"></div>
-                <div class="progress" role="progressbar"
-                     aria-label="Заполненность кэша"
-                     aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"
-                     data-cache-progress>
-                    <div class="progress__bar" data-cache-bar></div>
-                </div>
+        <div class="kpi-grid">
+            <div class="kpi" id="kpi-exports">
+                <div class="kpi__label" th:text="#{overview.kpi.exports}">Экспортов</div>
+                <div class="kpi__delta" data-kpi-delta="exports"></div>
+                <div class="kpi__value" data-kpi="totalExports">—</div>
+                <svg class="kpi__spark" data-kpi-spark="exports" viewBox="0 0 60 22" preserveAspectRatio="none"></svg>
+                <div class="kpi__meta" data-kpi-meta="exports"></div>
             </div>
-            <div class="kpi info" id="kpi-cache-chats">
-                <div class="kpi__label">Чатов в кэше</div>
-                <div class="kpi__value" data-cache-kpi="chats">—</div>
+            <div class="kpi info" id="kpi-messages">
+                <div class="kpi__label" th:text="#{overview.kpi.messages}">Сообщений</div>
+                <div class="kpi__delta" data-kpi-delta="messages"></div>
+                <div class="kpi__value" data-kpi="totalMessages">—</div>
+                <svg class="kpi__spark" data-kpi-spark="messages" viewBox="0 0 60 22" preserveAspectRatio="none"></svg>
+                <div class="kpi__meta" data-kpi-meta="messages"></div>
             </div>
-            <div class="kpi info" id="kpi-cache-messages">
-                <div class="kpi__label">Сообщений всего</div>
-                <div class="kpi__value" data-cache-kpi="messages">—</div>
+            <div class="kpi warn" id="kpi-bytes">
+                <div class="kpi__label" th:text="#{overview.kpi.bytes}">Объём</div>
+                <div class="kpi__delta" data-kpi-delta="bytes"></div>
+                <div class="kpi__value" data-kpi="totalBytes">—</div>
+                <svg class="kpi__spark" data-kpi-spark="bytes" viewBox="0 0 60 22" preserveAspectRatio="none"></svg>
+                <div class="kpi__meta" data-kpi-meta="bytes"></div>
             </div>
-            <div class="kpi warn" id="kpi-cache-generated">
-                <div class="kpi__label">Обновлено</div>
-                <div class="kpi__value" data-cache-kpi="generated">—</div>
+            <div class="kpi ok" id="kpi-users">
+                <div class="kpi__label" th:text="#{overview.kpi.users}">Пользователей</div>
+                <div class="kpi__delta" data-kpi-delta="users"></div>
+                <div class="kpi__value" data-kpi="totalUsers">—</div>
+                <svg class="kpi__spark" data-kpi-spark="users" viewBox="0 0 60 22" preserveAspectRatio="none"></svg>
+                <div class="kpi__meta" data-kpi-meta="users"></div>
             </div>
         </div>
-        <div class="cache-panel__charts">
+
+        <div class="overview-charts">
             <div th:replace="~{dashboard/fragments/chart-block :: chart(
-                    id='chart-cache-heatmap', title='LRU-температура', height=220)}"></div>
+                    id='chart-timeseries', title=#{overview.chart.timeseries}, height=260)}"></div>
+
             <div th:replace="~{dashboard/fragments/chart-block :: chart(
-                    id='chart-cache-types', title=#{overview.cache.topTypes}, height=220)}"></div>
-        </div>
-        <div class="cache-panel__table">
-            <h3 th:text="#{overview.cache.topRows}">Largest cached chats and topics</h3>
-            <table class="table" id="table-cache-top" data-cache-top>
-                <thead>
-                    <tr>
-                        <th scope="col">#</th>
-                        <th scope="col" data-sort-key="chat" data-sort-type="string">Чат</th>
-                        <th scope="col" data-sort-key="chatType" data-sort-type="string">Тип</th>
-                        <th scope="col" data-sort-key="msgCount" data-sort-type="number">Сообщений</th>
-                        <th scope="col" data-sort-key="sizeBytes" data-sort-type="number">Размер</th>
-                        <th scope="col" data-sort-key="pct" data-sort-type="number">% кэша</th>
-                        <th scope="col" data-sort-key="lastAccessed" data-sort-type="number">Last access</th>
-                    </tr>
-                </thead>
-                <tbody></tbody>
-            </table>
+                    id='chart-status', title=#{overview.chart.status}, height=240)}"></div>
+
+            <div th:replace="~{dashboard/fragments/chart-block :: chart(
+                    id='chart-users', title=#{overview.chart.activeUsers}, height=220)}"></div>
+
+            <div th:replace="~{dashboard/fragments/chart-block :: chart(
+                    id='chart-top-users', title=#{overview.chart.topUsers}, height=260)}"></div>
+
+            <div th:replace="~{dashboard/fragments/chart-block :: chart(
+                    id='chart-top-chats', title=#{overview.chart.topChats}, height=260)}"></div>
         </div>
     </section>
 
+    <section id="cache-panel" class="cache-panel" aria-labelledby="cache-panel-heading" hidden
+             th:attr="data-share=#{overview.cache.share},data-bytes=#{overview.metric.bytes},data-error=#{stars.error},
+                      data-missing=#{overview.cache.missing}">
+        <div class="cache-heading">
+            <h2 id="cache-panel-heading" th:text="#{overview.cache.title}"></h2>
+            <button type="button" class="btn" id="cache-refresh" th:text="#{stars.refresh}"></button>
+        </div>
+        <div class="cache-panel__status" data-cache-status role="status" th:text="#{overview.loading}"></div>
+        <div id="cache-data" hidden>
+            <div class="cache-panel__kpis">
+                <div class="kpi" id="kpi-cache-usage">
+                    <div class="kpi__label" th:text="#{overview.cache.usage}"></div>
+                    <div class="kpi__value" data-cache-kpi="usage">—</div>
+                    <div class="kpi__meta" data-cache-kpi-meta="usage"></div>
+                    <div class="progress" role="progressbar" th:attr="aria-label=#{overview.cache.fill}"
+                         aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" data-cache-progress>
+                        <div class="progress__bar" data-cache-bar></div>
+                    </div>
+                </div>
+                <div class="kpi info" id="kpi-cache-chats">
+                    <div class="kpi__label" th:text="#{overview.cache.chats}"></div>
+                    <div class="kpi__value" data-cache-kpi="chats">—</div>
+                </div>
+                <div class="kpi info" id="kpi-cache-messages">
+                    <div class="kpi__label" th:text="#{overview.kpi.messages}"></div>
+                    <div class="kpi__value" data-cache-kpi="messages">—</div>
+                </div>
+                <div class="kpi warn" id="kpi-cache-generated">
+                    <div class="kpi__label" th:text="#{overview.cache.updated}"></div>
+                    <time class="kpi__value" data-cache-kpi="generated">—</time>
+                </div>
+            </div>
+            <section class="cache-heat" id="cache-heat" hidden>
+                <h3 th:text="#{overview.cache.heat}"></h3>
+                <div class="cache-track" aria-hidden="true">
+                    <span data-segment="hot"></span><span data-segment="warm"></span><span data-segment="cold"></span>
+                </div>
+                <div class="cache-heat__labels">
+                    <span th:text="#{overview.cache.type}"></span>
+                    <span th:text="#{overview.cache.rows}"></span>
+                    <span th:text="#{overview.cache.size}"></span>
+                </div>
+                <ul>
+                    <li data-bucket="hot">
+                        <div><strong th:text="#{overview.cache.hot}"></strong><small th:text="#{overview.cache.recent}"></small></div>
+                        <span data-count>—</span>
+                        <div><strong data-size>—</strong><small data-pct>—</small></div>
+                    </li>
+                    <li data-bucket="warm">
+                        <div><strong th:text="#{overview.cache.warm}"></strong><small th:text="#{overview.cache.older}"></small></div>
+                        <span data-count>—</span>
+                        <div><strong data-size>—</strong><small data-pct>—</small></div>
+                    </li>
+                    <li data-bucket="cold">
+                        <div><strong th:text="#{overview.cache.cold}"></strong><small th:text="#{overview.cache.oldest}"></small></div>
+                        <span data-count>—</span>
+                        <div><strong data-size>—</strong><small data-pct>—</small></div>
+                    </li>
+                </ul>
+            </section>
+            <details id="cache-charts">
+                <summary th:text="#{overview.cache.charts}"></summary>
+                <div class="cache-panel__charts">
+                    <div th:replace="~{dashboard/fragments/chart-block :: chart(
+                            id='chart-cache-heatmap', title=#{overview.cache.heat}, height=220)}"></div>
+                    <div th:replace="~{dashboard/fragments/chart-block :: chart(
+                            id='chart-cache-types', title=#{overview.cache.topTypes}, height=220)}"></div>
+                </div>
+            </details>
+            <div class="cache-panel__table">
+                <div class="cache-heading">
+                    <h3 th:text="#{overview.cache.topRows}"></h3>
+                    <select th:replace="~{dashboard/fragments/mobile-sort :: sort('table-cache-top')}"></select>
+                </div>
+                <div class="table-wrap">
+                    <table class="data-table compact-table" id="table-cache-top" data-cache-top>
+                        <thead>
+                            <tr>
+                                <th scope="col">#</th>
+                                <th scope="col" data-sort-key="chat" data-sort-type="string" th:text="#{chats.col.chat}"></th>
+                                <th scope="col" data-sort-key="chatType" data-sort-type="string" th:text="#{overview.cache.type}"></th>
+                                <th scope="col" data-sort-key="msgCount" data-sort-type="number" th:text="#{overview.kpi.messages}"></th>
+                                <th scope="col" data-sort-key="sizeBytes" data-sort-type="number" th:text="#{overview.cache.size}"></th>
+                                <th scope="col" data-sort-key="pct" data-sort-type="number" th:text="#{overview.cache.share}"></th>
+                                <th scope="col" data-sort-key="lastAccessed" data-sort-type="number" th:text="#{overview.cache.access}"></th>
+                            </tr>
+                        </thead>
+                        <tbody></tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <script th:src="@{/dashboard/js/pages/worker-status.js}" defer></script>
     <script th:src="@{/dashboard/vendor/chart/chart.umd.js}" defer></script>
     <script th:src="@{/dashboard/js/pages/overview.js}" defer></script>
 </div>

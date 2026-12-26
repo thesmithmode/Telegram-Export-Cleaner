@@ -3,8 +3,11 @@ package com.tcleaner.bot;
 import com.tcleaner.ai.AiProviders;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -21,6 +24,8 @@ public class Announcements {
     private final JdbcTemplate db;
     private final ObjectProvider<BotMessenger> bots;
     private final long admin;
+    private final AtomicBoolean hasActiveAnnouncement = new AtomicBoolean();
+    private final Object dispatchStateLock = new Object();
 
     Announcements(JdbcTemplate db, ObjectProvider<BotMessenger> bots,
                   @Value("${dashboard.auth.admin.telegram-id:0}") long admin) {
@@ -42,16 +47,26 @@ public class Announcements {
         return new Preview(id, text, count);
     }
 
+    @EventListener(ApplicationReadyEvent.class)
+    void initializeDispatchState() {
+        synchronized (dispatchStateLock) {
+            hasActiveAnnouncement.set(hasQueuedTargets());
+        }
+    }
+
     public void start(UUID id) {
         if (bots.getIfAvailable() == null) throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
-        int started = db.update("""
-                UPDATE announcements SET started=unixepoch()
-                WHERE id=? AND started IS NULL AND cancelled IS NULL AND created>unixepoch()-600
-                AND EXISTS(SELECT 1 FROM announcement_targets WHERE announcement=announcements.id)
-                AND NOT EXISTS(SELECT 1 FROM announcements a WHERE a.started IS NOT NULL AND a.cancelled IS NULL
-                    AND EXISTS(SELECT 1 FROM announcement_targets t WHERE t.announcement=a.id AND t.status='QUEUED'))
-                """, id.toString());
-        if (started != 1) throw new ResponseStatusException(HttpStatus.CONFLICT);
+        synchronized (dispatchStateLock) {
+            int started = db.update("""
+                    UPDATE announcements SET started=unixepoch()
+                    WHERE id=? AND started IS NULL AND cancelled IS NULL AND created>unixepoch()-600
+                    AND EXISTS(SELECT 1 FROM announcement_targets WHERE announcement=announcements.id)
+                    AND NOT EXISTS(SELECT 1 FROM announcements a WHERE a.started IS NOT NULL AND a.cancelled IS NULL
+                        AND EXISTS(SELECT 1 FROM announcement_targets t WHERE t.announcement=a.id AND t.status='QUEUED'))
+                    """, id.toString());
+            if (started != 1) throw new ResponseStatusException(HttpStatus.CONFLICT);
+            hasActiveAnnouncement.set(true);
+        }
     }
 
     public void cancel(UUID id) {
@@ -78,6 +93,7 @@ public class Announcements {
     // One recipient at a time. A crash after claiming leaves UNKNOWN and never replays a send.
     @Scheduled(fixedDelay = 300)
     void dispatch() {
+        if (!hasActiveAnnouncement.get()) return;
         BotMessenger bot = bots.getIfAvailable();
         if (bot == null) return;
         Target target = db.query("""
@@ -89,7 +105,12 @@ public class Announcements {
                   AND NOT EXISTS(SELECT 1 FROM announcements WHERE pause_until>unixepoch())
                 LIMIT 1
                 """, r -> r.next() ? new Target(r.getString(1),r.getLong(2),r.getString(3),r.getInt(4)) : null);
-        if (target == null) return;
+        if (target == null) {
+            synchronized (dispatchStateLock) {
+                hasActiveAnnouncement.set(hasQueuedTargets());
+            }
+            return;
+        }
         if (db.update("""
                 UPDATE announcement_targets SET status='UNKNOWN',attempts=attempts+1
                 WHERE announcement=? AND owner=? AND status='QUEUED'
@@ -103,5 +124,13 @@ public class Announcements {
         }
         db.update("UPDATE announcement_targets SET status=? WHERE announcement=? AND owner=?",
                 status,target.id(),target.owner());
+    }
+
+    private boolean hasQueuedTargets() {
+        Boolean queued = db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM announcements a JOIN announcement_targets t ON t.announcement=a.id
+                    WHERE a.started IS NOT NULL AND a.cancelled IS NULL AND t.status='QUEUED')
+                """, Boolean.class);
+        return Boolean.TRUE.equals(queued);
     }
 }

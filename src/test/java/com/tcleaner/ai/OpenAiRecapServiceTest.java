@@ -387,6 +387,16 @@ class OpenAiRecapServiceTest {
         }
     }
 
+    @Test
+    void mapsHttpTimeoutToTimeout() {
+        var service = service(new ObjectMapper(), request -> {
+            throw new java.net.http.HttpTimeoutException("synthetic timeout");
+        }, new SimpleMeterRegistry(), KEY, millis -> {}, () -> 0);
+        assertThatThrownBy(() -> service.count(INSTRUCTION, EXPORT))
+                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                        error -> assertThat(error.error()).isEqualTo(AiProviders.Error.TIMEOUT));
+    }
+
     private static OpenAiRecapService service(ObjectMapper json, OpenAiRecapService.Transport transport,
                                                SimpleMeterRegistry meters, String key,
                                                OpenAiRecapService.Sleeper sleeper,

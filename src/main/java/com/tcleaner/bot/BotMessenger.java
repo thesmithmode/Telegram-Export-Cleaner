@@ -16,8 +16,10 @@ import org.springframework.dao.DataAccessException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.telegram.telegrambots.meta.api.methods.AnswerCallbackQuery;
+import org.telegram.telegrambots.meta.api.methods.AnswerPreCheckoutQuery;
 import org.telegram.telegrambots.meta.api.methods.GetFile;
 import org.telegram.telegrambots.meta.api.methods.botapimethods.BotApiMethod;
+import org.telegram.telegrambots.meta.api.methods.invoices.SendInvoice;
 import org.telegram.telegrambots.meta.api.methods.send.SendMessage;
 import org.telegram.telegrambots.meta.api.methods.commands.SetMyCommands;
 import org.telegram.telegrambots.meta.api.methods.groupadministration.GetChat;
@@ -155,6 +157,7 @@ public class BotMessenger {
     private static String outgoingChat(BotApiMethod<?> method) {
         return switch (method) {
             case SendMessage send -> send.getChatId();
+            case SendInvoice invoice -> invoice.getChatId();
             case EditMessageText edit -> edit.getChatId();
             case EditMessageReplyMarkup edit -> edit.getChatId();
             default -> null;
@@ -176,9 +179,8 @@ public class BotMessenger {
     private <T extends Serializable> T executeWithRateLimitRetry(BotApiMethod<T> method, boolean terminalMessage)
             throws TelegramApiException {
         Duration admissionTimeout = terminalMessage ? Duration.ofSeconds(30) : Duration.ofSeconds(8);
-        awaitBotApiSlot(outgoingChat(method), admissionTimeout);
         try {
-            return telegramClient.execute(method);
+            return executeAdmitted(method, admissionTimeout);
         } catch (TelegramApiRequestException rejected) {
             var parameters = rejected.getParameters();
             Integer seconds = parameters == null ? null : parameters.getRetryAfter();
@@ -195,9 +197,14 @@ public class BotMessenger {
             }
             // Only a definitive 429 permits replay. Never replay a timeout
             // or another ambiguous outcome for a non-idempotent send.
-            awaitBotApiSlot(outgoingChat(method), admissionTimeout);
-            return telegramClient.execute(method);
+            return executeAdmitted(method, admissionTimeout);
         }
+    }
+
+    private <T extends Serializable> T executeAdmitted(BotApiMethod<T> method, Duration admissionTimeout)
+            throws TelegramApiException {
+        awaitBotApiSlot(outgoingChat(method), admissionTimeout);
+        return telegramClient.execute(method);
     }
 
     // Все Telegram API вызовы из этого класса — best-effort: ошибка не должна
@@ -324,6 +331,79 @@ public class BotMessenger {
 
     record AnnouncementResult(String status, int retryAfter) {}
 
+    Message sendOwnerAlert(SendMessage message) throws TelegramApiException {
+        awaitBotApiSlot(outgoingChat(message));
+        if (telegramClient instanceof DeadlineTelegramClient bounded) return bounded.executeOnce(message);
+        return telegramClient.execute(message);
+    }
+
+    <T extends Serializable> T executeInteractive(BotApiMethod<T> method, Duration budget)
+            throws TelegramApiException {
+        long deadline = System.nanoTime() + Math.max(0, budget.toNanos());
+        Duration margin = Duration.ofSeconds(2);
+        admitInteractive(method, deadline, margin);
+        try {
+            return executeInteractiveRequest(method, deadline);
+        } catch (TelegramApiRequestException rejected) {
+            Integer status = rejected.getErrorCode();
+            log.warn("Interactive Telegram request failed with status {}", status);
+            var parameters = rejected.getParameters();
+            Integer seconds = parameters == null ? null : parameters.getRetryAfter();
+            int maxRetryAfter = method instanceof AnswerPreCheckoutQuery ? 2 : 5;
+            long left = deadline - System.nanoTime();
+            if (!Integer.valueOf(429).equals(status) || seconds == null || seconds < 1
+                    || seconds > maxRetryAfter || left <= Duration.ofSeconds(seconds).plus(margin).toNanos()) {
+                throw rejected;
+            }
+            try {
+                Thread.sleep(Duration.ofSeconds(seconds));
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw rejected;
+            }
+            try {
+                admitInteractive(method, deadline, margin);
+            } catch (TelegramApiException admissionFailure) {
+                throw rejected;
+            }
+            try {
+                return executeInteractiveRequest(method, deadline);
+            } catch (TelegramApiRequestException retryFailure) {
+                log.warn("Interactive Telegram retry failed with status {}", retryFailure.getErrorCode());
+                throw retryFailure;
+            }
+        }
+    }
+
+    private <T extends Serializable> T executeInteractiveRequest(BotApiMethod<T> method, long deadline)
+            throws TelegramApiException {
+        long remaining = deadline - System.nanoTime();
+        if (remaining <= 0) throw new TelegramApiException("Interactive Bot API deadline expired");
+        if (telegramClient instanceof DeadlineTelegramClient bounded) {
+            return bounded.executeWithin(method, deadline);
+        }
+        return telegramClient.execute(method);
+    }
+
+    private void admitInteractive(BotApiMethod<?> method, long deadline, Duration margin)
+            throws TelegramApiException {
+        long left = deadline - System.nanoTime();
+        if (left <= margin.toNanos()) throw new TelegramApiException("Interactive Bot API deadline expired");
+        // Only the Redis admission runs off-thread. A late slot can never send a payment request.
+        if (botRateRedis != null) {
+            long admissionDeadline = deadline - margin.toNanos();
+            var admission = new java.util.concurrent.FutureTask<Void>(() -> {
+                awaitBotApiSlot(outgoingChat(method), Duration.ofNanos(admissionDeadline - System.nanoTime()));
+                return null;
+            });
+            Thread.startVirtualThread(admission);
+            DeadlineTelegramClient.awaitUntil(admission, admissionDeadline);
+        }
+        if (deadline - System.nanoTime() <= margin.toNanos()) {
+            throw new TelegramApiException("Interactive Bot API deadline expired");
+        }
+    }
+
     AnnouncementResult announce(long owner, String body) {
         try {
             awaitBotApiSlot(Long.toString(owner));
@@ -335,7 +415,9 @@ public class BotMessenger {
                 Integer delay = params == null ? null : params.getRetryAfter();
                 return new AnnouncementResult("QUEUED", delay == null ? 60 : Math.max(1, delay));
             }
-            return new AnnouncementResult("REJECTED", 0);
+            Integer status = rejected.getErrorCode();
+            return new AnnouncementResult(status != null && status >= 400 && status < 500
+                    ? "REJECTED" : "UNKNOWN", 0);
         } catch (TelegramApiException | RuntimeException uncertain) {
             return new AnnouncementResult("UNKNOWN", 0);
         }

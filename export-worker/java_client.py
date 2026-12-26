@@ -1061,6 +1061,9 @@ class JavaBotClient:
                 }
                 if "url" in e: new_e["href"] = e["url"]
                 if "user_id" in e: new_e["user_id"] = e["user_id"]
+                if e.get("language") is not None: new_e["language"] = e["language"]
+                if e.get("custom_emoji_id") is not None:
+                    new_e["document_id"] = e["custom_emoji_id"]
                 res.append(new_e)
             return res
         except Exception as e:

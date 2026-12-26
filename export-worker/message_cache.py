@@ -35,8 +35,7 @@ from config import settings
 # в Java логике. Не привязано к SQLite TTL (там диапазоны хранятся вечно до evict).
 _CACHE_RANGES_REDIS_TTL_SECONDS = 30 * 86400
 # Version of the canonical ExportedMessage payload stored in ``messages.data``.
-# Unlike EXPORT_TEXT_FORMAT_VERSION, this cannot be backfilled from old data:
-# v1 lost CachedPage text. Optional attribution and media do not affect TXT.
+# Optional entity metadata is additive and does not change canonical content.
 _CANONICAL_CONTENT_VERSION = 2
 _CHAT_META_SIZE_SELECT_SQL = """
     SELECT COUNT(*), COALESCE(SUM(
@@ -80,6 +79,19 @@ def _serialized_write(method):
         async with self._write_transaction():
             return await method(self, *args, **kwargs)
     return wrapped
+
+
+async def _connect_cache_db(path: str) -> aiosqlite.Connection:
+    conn = await aiosqlite.connect(path, timeout=30)
+    try:
+        await conn.execute("PRAGMA busy_timeout=30000")
+    except BaseException:
+        try:
+            await conn.close()
+        except BaseException as close_error:
+            logger.warning("SQLite connection cleanup failed (%s)", type(close_error).__name__)
+        raise
+    return conn
 
 
 class MessageCache:
@@ -153,7 +165,7 @@ class MessageCache:
         if db_dir:
             os.makedirs(db_dir, exist_ok=True)
         new_db = not os.path.exists(self.db_path) or os.path.getsize(self.db_path) == 0
-        self._db = await aiosqlite.connect(self.db_path)
+        self._db = await _connect_cache_db(self.db_path)
         if new_db:
             await self._db.execute("PRAGMA auto_vacuum=INCREMENTAL")
 
@@ -496,7 +508,7 @@ class MessageCache:
             return
         self._read_pool = asyncio.Queue(maxsize=self._read_pool_size)
         for _ in range(self._read_pool_size):
-            rc = await aiosqlite.connect(self.db_path)
+            rc = await _connect_cache_db(self.db_path)
             await rc.execute("PRAGMA query_only=1")
             await rc.execute("PRAGMA mmap_size=67108864")
             await rc.execute("PRAGMA cache_size=-8000")

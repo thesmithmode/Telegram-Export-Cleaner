@@ -215,6 +215,8 @@ public class OpenAiRecapService {
             } catch (InterruptedException ex) {
                 Thread.currentThread().interrupt();
                 throw new AiProviders.Failure(AiProviders.Error.TIMEOUT);
+            } catch (java.net.http.HttpTimeoutException ex) {
+                throw new AiProviders.Failure(AiProviders.Error.TIMEOUT);
             } catch (Exception ex) {
                 throw new AiProviders.Failure(AiProviders.Error.NETWORK);
             }

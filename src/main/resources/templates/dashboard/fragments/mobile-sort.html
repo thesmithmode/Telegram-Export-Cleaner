@@ -1,0 +1,10 @@
+<!DOCTYPE html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org">
+<body>
+<select th:fragment="sort(table)" class="mobile-sort" disabled
+        th:id="${table + '-sort'}"
+        th:attr="aria-controls=${table},aria-label=#{dashboard.sort},data-asc=#{dashboard.sort.asc},data-desc=#{dashboard.sort.desc}">
+    <option value="" th:text="#{dashboard.sort}">Sort</option>
+</select>
+</body>
+</html>

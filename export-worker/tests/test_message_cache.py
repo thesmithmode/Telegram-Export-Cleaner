@@ -1,5 +1,6 @@
 
 import os
+import sqlite3
 import time
 import pytest
 import asyncio
@@ -7,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 
 import aiosqlite
 
-from models import ExportedMessage
+from models import ExportedMessage, MessageEntity
 from message_cache import MessageCache, _CHAT_META_SIZE_SELECT_SQL
 from text_format import EXPORT_TEXT_FORMAT_VERSION
 
@@ -25,9 +26,116 @@ async def cache(tmp_path):
         max_messages_per_chat=1000,
         ttl_seconds=3600,
     )
+
+
     await c.initialize()
     yield c
     await c.close()
+
+
+@pytest.mark.asyncio
+async def test_slow_redis_publish_does_not_block_another_write_to_same_chat(cache, monkeypatch):
+    publishing = asyncio.Event()
+    release = asyncio.Event()
+
+    async def publish(chat_id):
+        if not publishing.is_set():
+            publishing.set()
+            await release.wait()
+
+    monkeypatch.setattr(cache, "_publish_cache_ranges_to_redis", publish)
+    first = asyncio.create_task(cache.store_messages(123, _make_messages([1])))
+    try:
+        await asyncio.wait_for(publishing.wait(), timeout=3)
+        assert await asyncio.wait_for(cache.store_messages(123, _make_messages([2])), timeout=3) == 1
+        assert [m.id for m in await cache.get_messages(123, 1, 2)] == [1, 2]
+        assert not first.done()
+    finally:
+        release.set()
+        await first
+
+
+@pytest.mark.asyncio
+async def test_writer_and_read_pool_have_30_second_busy_timeout(tmp_path, monkeypatch):
+    monkeypatch.setattr("message_cache.settings.CACHE_READ_POOL_SIZE", 2)
+    monkeypatch.setattr("message_cache.settings.CACHE_VACUUM_PAGE_SIZE_ON_START", False)
+    cache = MessageCache(db_path=str(tmp_path / "busy-timeout.db"))
+    await cache.initialize()
+    try:
+        async with cache._db.execute("PRAGMA busy_timeout") as cursor:
+            assert (await cursor.fetchone())[0] >= 30000
+        assert len(cache._read_conns) == 2
+        for conn in cache._read_conns:
+            async with conn.execute("PRAGMA busy_timeout") as cursor:
+                assert (await cursor.fetchone())[0] >= 30000
+    finally:
+        await cache.close()
+
+
+@pytest.mark.asyncio
+async def test_cache_connection_closes_when_busy_timeout_setup_fails(monkeypatch):
+    import message_cache as cache_module
+    conn = AsyncMock()
+    conn.execute.side_effect = sqlite3.OperationalError("synthetic pragma failure")
+    monkeypatch.setattr(cache_module.aiosqlite, "connect", AsyncMock(return_value=conn))
+    with pytest.raises(sqlite3.OperationalError, match="synthetic pragma failure"):
+        await cache_module._connect_cache_db("synthetic.db")
+    conn.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_cache_round_trip_preserves_pre_and_custom_emoji_metadata(tmp_path, monkeypatch):
+    monkeypatch.setattr("message_cache.settings.CACHE_VACUUM_PAGE_SIZE_ON_START", False)
+    cache = MessageCache(db_path=str(tmp_path / "entity-metadata.db"))
+    await cache.initialize()
+    try:
+        message = _make_msg(1, text="code🙂")
+        message.text_entities = [
+            MessageEntity(type="pre", offset=0, length=4, language="python"),
+            MessageEntity(type="custom_emoji", offset=4, length=2, custom_emoji_id=987654321),
+        ]
+        await cache.store_messages(123, [message])
+        restored = (await cache.get_messages(123, 1, 1))[0]
+        assert restored.text_entities[0].language == "python"
+        assert restored.text_entities[1].custom_emoji_id == 987654321
+    finally:
+        await cache.close()
+
+
+@pytest.mark.asyncio
+async def test_old_entity_rows_remain_readable_and_normal_update_adds_metadata(tmp_path, monkeypatch):
+    monkeypatch.setattr("message_cache.settings.CACHE_VACUUM_PAGE_SIZE_ON_START", False)
+    db_path = str(tmp_path / "old-entity-metadata.db")
+    first = MessageCache(db_path=db_path)
+    await first.initialize()
+    try:
+        legacy = _make_msg(1, text="code🙂")
+        legacy.text_entities = [
+            MessageEntity(type="pre", offset=0, length=4),
+            MessageEntity(type="custom_emoji", offset=4, length=2),
+        ]
+        await first.store_messages(123, [legacy])
+    finally:
+        await first.close()
+
+    reopened = MessageCache(db_path=db_path)
+    await reopened.initialize()
+    try:
+        old_row = (await reopened.get_messages(123, 1, 1))[0]
+        assert old_row.text_entities[0].language is None
+        assert old_row.text_entities[1].custom_emoji_id is None
+
+        updated = _make_msg(1, text="code🙂")
+        updated.text_entities = [
+            MessageEntity(type="pre", offset=0, length=4, language="python"),
+            MessageEntity(type="custom_emoji", offset=4, length=2, custom_emoji_id=987654321),
+        ]
+        await reopened.store_messages(123, [updated])
+        current = (await reopened.get_messages(123, 1, 1))[0]
+        assert current.text_entities[0].language == "python"
+        assert current.text_entities[1].custom_emoji_id == 987654321
+    finally:
+        await reopened.close()
 
 class TestStoreAndRetrieve:
 
@@ -132,7 +240,7 @@ class TestStoreAndRetrieve:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("version", ["2", "3"])
     async def test_optional_metadata_preserves_text_and_checked_gaps(self, tmp_path, version):
-        db_path = str(tmp_path / "compatible.db")
+        db_path = str(tmp_path / "metadata.db")
         first = MessageCache(db_path=db_path)
         await first.initialize()
         try:
@@ -146,18 +254,21 @@ class TestStoreAndRetrieve:
             await first.close()
 
         reopened = MessageCache(db_path=db_path)
-        reopened.redis_client = AsyncMock()
+        redis = AsyncMock()
+        reopened.redis_client = redis
         await reopened.initialize()
         try:
             assert [msg.text for msg in await reopened.get_messages(123, 1, 5)] == ["cached"]
             assert await reopened.get_cached_ranges(123) == [[1, 1]]
             assert await reopened.get_missing_ranges(123, 1, 5) == []
-            reopened.redis_client.delete.assert_not_awaited()
+            redis.delete.assert_not_awaited()
         finally:
             await reopened.close()
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("version,keep", [("1", False), ("2", True), ("3", True)])
+    @pytest.mark.parametrize("version,keep", [
+        ("1", False), ("2", True), ("3", True),
+    ])
     async def test_version_migration_handles_artifact_only_partial_state(self, tmp_path, version, keep):
         from pathlib import Path
 

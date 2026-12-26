@@ -201,7 +201,7 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
     await accept();
     assert.deepEqual(posts[2], ["/dashboard/api/stars/sales", {paused: true}]);
     // The controls now live in the user card.
-    for (const id of ["owner-detail", "owner-detail-content", "owner-detail-status", "user-identity"])
+    for (const id of ["owner-detail", "owner-detail-content", "owner-detail-status", "user-identity", "open-balances"])
         elements.set(id, new Element(id));
     document.querySelector = () => ({dataset: {botUserId: "42"}});
     document.createTextNode = text => Object.assign(new Element("text"), {textContent: text});
@@ -255,10 +255,31 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
     await accept();
     assert.deepEqual(posts.pop(), ["/dashboard/api/stars/" + "b".repeat(32) + "/compensate",
         {remaining: 3, version: 2}]);
-    window.prompt = () => "mistake";
-    await decline(() => card.all("button").find(b => b.text === "Отозвать подарок").click(), /ID 42.*Подарок.*mistake/s);
+    window.prompt = () => assert.fail("Telegram WebViews may suppress prompt");
+    await decline(() => choose("Отозвать подарок"), /ID 42.*Подарок.*Экспорт после отзыва/s);
+    const reason = byId("stars-revoke-reason");
+    const beforeRevoke = posts.length;
+    choose("Отозвать подарок");
+    assert.equal(byId("stars-revoke-field").hidden, false);
+    enableConfirm();
+    reason.value = "   ";
+    reason.oninput();
+    approve.click();
+    assert.equal(dialog.open, true);
+    assert.equal(posts.length, beforeRevoke);
+    reason.value = "cancelled";
+    reason.oninput();
+    assert.equal(approve.disabled, false);
+    dialog.close();
+    await flush();
+    assert.equal(posts.length, beforeRevoke);
     card.all("button").filter(b => b.text === "Отозвать подарок").at(-1).click();
+    assert.equal(reason.value, "");
+    reason.value = " mistake ";
+    reason.oninput();
     await accept();
+    assert.equal(reason.value, "");
+    assert.equal(posts.length, beforeRevoke + 1);
     assert.deepEqual(posts.pop(), ["/dashboard/api/stars/gift/revoke",
         {owner: 42, grantId: "gift-100", reason: "mistake"}]);
     const personal = card.all("form")[1];
@@ -273,6 +294,7 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
         const [days, tokens, why, full, proportional] = form.all("input");
         form.all("select")[0].value = "plus";
         days.value = "9";
+        tokens.value = "120";
         proportional.checked = true;
         proportional.onchange();
         assert.equal(tokens.value, 84);
@@ -283,6 +305,8 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
         assert.equal(tokens.min, 1);
         full.checked = true;
         proportional.checked = false;
+        proportional.onchange();
+        assert.equal(tokens.value, "120", "turning off the daily calculation restores the owner's manual token limit");
         days.value = "30";
         days.oninput();
         tokens.value = "320";
@@ -325,6 +349,13 @@ require(process.cwd() + "/" + path + "static/dashboard/js/pages/stars.js");
         expectedRemaining: 3, reason: "manual correction"}]);
 
     const mass = name => byId("mass-compensation-" + name);
+    const labels = new Map([...fs.readFileSync(path + "messages_ru.properties", "utf8")
+        .matchAll(/^([\w.]+)=(.*)$/gm)].map(m => [m[1], m[2]]));
+    const panel = html.match(/<section [^>]*id="mass-compensation"[^>]+>/)[0];
+    for (const [, name, key] of panel.matchAll(/data-(\w+)=#\{([\w.]+)}/g)) {
+        assert.ok(labels.has(key), key);
+        byId("mass-compensation").dataset[name] = labels.get(key);
+    }
     const expected = {awards: [{owner: 42, amount: 107}, {owner: 8, amount: 43}], warnings: []};
     window.Dashboard.fetchJson = async () => [];
     window.Dashboard.fetchPost = async (url, body) => {

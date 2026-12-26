@@ -2,12 +2,13 @@ import asyncio
 import base64
 import json
 import struct
+import time
 from contextlib import nullcontext
 from unittest.mock import AsyncMock, MagicMock
 
 import fakeredis.aioredis
 import pytest
-from pyrogram.errors import FloodWait
+from pyrogram.errors import AuthKeyUnregistered, FloodWait
 from pyrogram.storage import Storage
 
 from account_router import AccountRouter, fallback_configured
@@ -52,8 +53,8 @@ async def test_deadlines_restart_concurrent_extension_and_recovery(router):
     assert await router.select() == (router.clients[1], 0)
     await router.pause(1, 20)
     first, second, wait = await router.status()
-    assert first > 119000 and 19000 < second == wait <= 21000
-    assert await router.redis.pttl("tg:maintenance_until") > 19000
+    assert first > 119000 and 20000 < second == wait <= 22000
+    assert not await router.redis.exists("tg:maintenance_until")
     restarted = AccountRouter(router.redis, router.alert)
     restarted.enabled = True
     assert (await restarted.select())[0] is None
@@ -64,8 +65,7 @@ async def test_deadlines_restart_concurrent_extension_and_recovery(router):
     await restarted.redis.delete("tg:account:primary:flood_until")
     assert await restarted.select() == (router.clients[0], 0)
     await restarted.close()
-    assert [c.args[0] for c in router.alert.await_args_list] == [
-        "fallback", "maintenance", "fallback", "primary"]
+    assert [c.args[0] for c in router.alert.await_args_list] == ["fallback", "primary"]
 
 
 async def test_legacy_wait_without_reserve_blocks_startup(router):
@@ -111,19 +111,17 @@ async def test_one_admission_one_delivery_or_one_notice(router, sample_export_re
     worker._run_cache_aware_export = AsyncMock(return_value=(1, []))
     if stage in ("verify", "cancel", "both"):
         worker._verify_and_normalize_chat.side_effect = [
-            FloodWait(6), FloodWait(10) if stage == "both" else valid]
+            FloodWait(6), FloodWait(10), valid] if stage == "both" else [FloodWait(6), valid]
     elif stage == "history":
         worker._run_cache_aware_export.side_effect = [FloodWait(60), (1, [])]
     else:
         worker._send_completed_result.side_effect = FloodWait(10)
     await worker.process_job(job)
     worker._setup_processing.assert_awaited_once()
-    assert worker._send_completed_result.await_count == int(stage not in ("cancel", "both"))
+    assert worker._send_completed_result.await_count == int(stage != "cancel")
     assert worker._handle_unexpected_error.await_count == int(stage == "send")
     assert worker._finalize_cancelled_job.await_count == int(stage == "cancel")
-    assert worker.java_client.send_response.await_count == int(stage == "both")
-    if stage == "both":
-        assert worker.java_client.send_response.await_args.args[0].error_code == "MAINTENANCE"
+    assert worker.java_client.send_response.await_count == 0
     if stage in ("verify", "history"):
         assert worker._reader is router.clients[1]
     await router.close()
@@ -213,6 +211,272 @@ async def test_localized_maintenance_notice():
         assert "01:01:02" in text and "технические работы" in text
     finally:
         await client.aclose()
+
+
+async def test_check_uses_local_deadline_when_redis_key_is_missing(router, monkeypatch):
+    router.local[0] = time.monotonic() + 4.2
+    await router.redis.delete("tg:account:primary:flood_until")
+    with pytest.raises(FloodWait) as error:
+        await router.check(0)
+    assert error.value.value >= 4
+
+
+async def test_expired_maintenance_mode_does_not_turn_a_new_short_wait_into_an_outage(router):
+    # The mode key outlives both deadlines if the worker was stopped.
+    router.enabled = False
+    await router.redis.set("tg:account:mode", "maintenance")
+    await router.pause(0, 2)
+    assert not await router.redis.exists("tg:maintenance_until")
+    assert await router.redis.get("tg:account:mode") == b"primary"
+    await router.close()
+
+
+async def test_revocation_during_guarded_fallback_start_is_not_a_network_backoff(router, monkeypatch):
+    client = TelegramClient()
+    client.account_index = 1
+    client.client = AsyncMock()
+    client.client.is_connected = False
+    client.client.invoke.side_effect = AuthKeyUnregistered("test")
+
+    async def verify_identity():
+        return await client.client.invoke("me")
+
+    client.client.get_me = verify_identity
+    router.clients[1] = None
+    monkeypatch.setattr("account_router.TelegramClient", MagicMock(return_value=client))
+    await router.prepare()
+    assert not router.enabled and router.fallback_invalid
+    assert router.retry_at == 0 and router.clients[1] is None
+    assert not client.is_connected
+    router.alert.assert_awaited_once_with("fallback_invalid", 0, 0)
+    await router.close()
+
+
+async def test_shorter_wait_switches_to_the_first_available_reader_before_resuming(
+        router, sample_export_request, monkeypatch):
+    worker = ExportWorker()
+    worker.router = router
+    primary, backup = router.clients
+    worker._job.reader = primary
+    worker.is_cancelled = AsyncMock(return_value=False)
+    worker._verify_and_normalize_chat = AsyncMock(return_value=(True, sample_export_request, {}, None))
+    await router.pause(1, 3)
+    calls = 0
+
+    async def initial(**kwargs):
+        nonlocal calls
+        calls += 1
+        assert calls == 1, "primary must not be used while still blocked"
+        yield MagicMock(id=15)
+        raise FloodWait(120)
+
+    async def continued(**kwargs):
+        assert kwargs["offset_id"] == 15 and kwargs["limit"] == 1
+        yield MagicMock(id=14)
+
+    async def expire_reserve(delay, **kwargs):
+        assert 3 <= delay <= 4
+        router.local[1] = 0
+        await router.redis.delete("tg:account:fallback:flood_until")
+
+    monkeypatch.setattr("main.cancellable_floodwait_sleep", expire_reserve)
+    primary.get_chat_history = initial
+    backup.get_chat_history = continued
+    rows = worker._read_history(sample_export_request, chat_id=sample_export_request.chat_id, limit=2)
+    assert [row.id async for row in rows] == [15, 14]
+    worker._verify_and_normalize_chat.assert_awaited_once()
+    await router.close()
+
+
+async def test_invalidate_connected_fallback_closes_disables_and_alerts(router):
+    backup = router.clients[1]
+    router.status = AsyncMock(return_value=(0, 0, 0))
+    await router.invalidate(1)
+    assert router.clients[1] is None
+    assert router.enabled is False
+    backup.disconnect.assert_awaited_once()
+    router.alert.assert_awaited()
+
+
+async def test_invalid_fallback_does_not_report_primary_recovery_before_cooldown(router):
+    await router.status()
+    await router.pause(0, 5)
+    await asyncio.sleep(0)
+    await router.invalidate(1)
+    await asyncio.sleep(0)
+    assert [call.args[0] for call in router.alert.await_args_list] == [
+        "fallback", "fallback_invalid"
+    ]
+    assert await router.redis.get("tg:account:mode") == b"fallback"
+
+    router.local[0] = 0
+    await router.redis.delete("tg:account:primary:flood_until")
+    await router.status()
+    await router.close()
+    assert [call.args[0] for call in router.alert.await_args_list] == [
+        "fallback", "fallback_invalid", "primary"
+    ]
+
+
+async def test_close_continues_after_one_client_disconnect_fails(router):
+    first, second = router.clients
+    first.disconnect.side_effect = RuntimeError("dead socket")
+    await router.close()
+    first.disconnect.assert_awaited_once()
+    second.disconnect.assert_awaited_once()
+
+
+async def test_short_floodwait_resumes_without_global_maintenance(router, sample_export_request, monkeypatch):
+    router.enabled = False
+    router.clients[1] = None
+    worker = ExportWorker()
+    worker.router = router
+    worker._job.reader = router.clients[0]
+    worker.is_cancelled = AsyncMock(return_value=False)
+    async def expire_primary(*args, **kwargs):
+        router.local[0] = 0
+        await router.redis.delete("tg:account:primary:flood_until")
+
+    monkeypatch.setattr("main.cancellable_floodwait_sleep", AsyncMock(side_effect=expire_primary))
+    calls = 0
+
+    async def history(**params):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield MagicMock(id=15)
+            raise FloodWait(3)
+        assert params["offset_id"] == 15
+        yield MagicMock(id=12)
+
+    router.clients[0].get_chat_history = history
+    rows = worker._read_history(sample_export_request, chat_id=sample_export_request.chat_id,
+                                limit=0, offset_id=20)
+    assert [row.id async for row in rows] == [15, 12]
+    assert calls == 2
+    sleep = __import__("main").cancellable_floodwait_sleep
+    sleep.assert_awaited_once()
+    assert 3.9 <= sleep.await_args.args[0] <= 4
+    assert callable(sleep.await_args.kwargs["is_cancelled_fn"])
+    assert not await router.redis.exists("tg:maintenance_until")
+    assert [call.args[0] for call in worker.router.alert.await_args_list] == []
+    await router.close()
+
+
+async def test_short_floodwait_wait_is_cancelled_with_export(router, sample_export_request):
+    from pyrogram_client import ExportCancelled
+
+    router.enabled = False
+    router.clients[1] = None
+    worker = ExportWorker()
+    worker.router = router
+    worker._job.reader = router.clients[0]
+    worker.is_cancelled = AsyncMock(side_effect=[False, True])
+
+    async def history(**_params):
+        raise FloodWait(5)
+        yield  # Make this an async generator.
+
+    router.clients[0].get_chat_history = history
+    rows = worker._read_history(sample_export_request, chat_id=sample_export_request.chat_id, limit=0)
+    with pytest.raises(ExportCancelled):
+        await anext(rows)
+    assert worker.is_cancelled.await_count == 2
+    assert not await router.redis.exists("tg:maintenance_until")
+    await router.close()
+
+
+@pytest.mark.parametrize("seconds,expected_wait,maintenance", [
+    (3, 4, False), (30, 31, False), (31, 32, True),
+])
+async def test_lua_floodwait_boundary_includes_router_extra_second(
+        router, seconds, expected_wait, maintenance):
+    router.enabled = False
+    router.clients = [None, None]
+    await router.pause(0, seconds)
+    _, _, wait = await router.status()
+    assert expected_wait * 1000 - 250 <= wait <= expected_wait * 1000 + 250
+    assert bool(await router.redis.exists("tg:maintenance_until")) is maintenance
+    await router.close()
+    maintenance_alerts = [call for call in router.alert.await_args_list
+                          if call.args[0] == "maintenance"]
+    assert bool(maintenance_alerts) is maintenance
+
+
+async def test_lua_uses_earliest_account_and_keeps_existing_maintenance_until_expiry(router):
+    await router.pause(0, 120)
+    await router.pause(1, 3)
+    primary, fallback, wait = await router.status()
+    assert primary > 120000 and 3000 < fallback == wait <= 5000
+    assert not await router.redis.exists("tg:maintenance_until")
+    selected, wait = await router.select()
+    assert selected is None and wait <= 5000
+
+    router.local = [0.0, 0.0]
+    seconds, micros = await router.redis.time()
+    now_ms = seconds * 1000 + micros // 1000
+    await router.redis.set("tg:account:primary:flood_until", now_ms + 32000, px=32000)
+    await router.redis.set("tg:account:fallback:flood_until", now_ms + 32000, px=32000)
+    await router.redis.set("tg:maintenance_until", now_ms + 32000, px=32000)
+    await router.redis.set("tg:account:mode", "maintenance")
+    _, _, wait = await router.status()
+    assert 31000 < wait <= 32000
+    assert await router.redis.pttl("tg:maintenance_until") > 31000
+
+    await router.redis.delete("tg:account:primary:flood_until", "tg:account:fallback:flood_until")
+    assert (await router.status())[2] == 0
+    assert not await router.redis.exists("tg:maintenance_until")
+    assert await router.redis.get("tg:account:mode") == b"primary"
+    await router.close()
+
+
+async def test_invalid_fallback_retries_export_with_healthy_primary(router, sample_export_request):
+    worker = ExportWorker()
+    worker.router = router
+    worker._setup_processing = AsyncMock(return_value=False)
+    worker._verify_and_normalize_chat = AsyncMock(side_effect=[
+        InvalidTelegramSession("revoked"),
+        (True, sample_export_request, {}, None),
+    ])
+    worker._run_cache_aware_export = AsyncMock(return_value=(1, []))
+    worker._send_completed_result = AsyncMock()
+    router.status = AsyncMock(return_value=(0, 0, 0))
+    primary, reserve = router.clients
+    router.select = AsyncMock(side_effect=[(reserve, 0), (primary, 0)])
+
+    assert await worker.process_job(sample_export_request)
+    assert router.fallback_invalid is True
+    assert router.enabled is False
+    reserve.disconnect.assert_awaited_once()
+    primary.disconnect.assert_not_awaited()
+    assert worker._verify_and_normalize_chat.await_count == 2
+    worker._send_completed_result.assert_awaited_once()
+    router.alert.assert_awaited_with("fallback_invalid", 0, 0)
+
+
+async def test_revoked_fallback_is_never_selected_after_primary_wait(router):
+    primary, reserve = router.clients
+    router.status = AsyncMock(return_value=(60000, 0, 60000))
+    await router.invalidate(1)
+
+    selected, wait = await AccountRouter.select(router)
+    assert selected is None and wait == 60000
+    reserve.disconnect.assert_awaited_once()
+    assert router.clients == [primary, None]
+
+
+async def test_concurrent_fallback_invalidation_sends_one_invalid_session_alert(router):
+    reserve = router.clients[1]
+    router.status = AsyncMock(return_value=(0, 0, 0))
+
+    await asyncio.gather(router.invalidate(1), router.invalidate(1))
+
+    assert router.fallback_invalid is True
+    assert router.clients[1] is None
+    reserve.disconnect.assert_awaited_once()
+    invalid_alerts = [call for call in router.alert.await_args_list
+                      if call.args[0] == "fallback_invalid"]
+    assert len(invalid_alerts) == 1
 
 
 async def test_notice_does_not_expose_secret_or_suppress_recovery(monkeypatch):
@@ -406,7 +670,7 @@ async def test_partial_history_never_delivered_after_failed_switch(router, sampl
 
     async def partial(**params):
         yield MagicMock(id=10)
-        raise FloodWait(20)
+        raise FloodWait(60 if stage == "blocked" else 20)
 
     async def fetch(job, topic):
         rows = worker._read_history(job, chat_id=job.chat_id, limit=0, offset_id=0)
@@ -457,3 +721,73 @@ async def test_spooled_export_after_flood_keeps_first_batch_and_does_not_repeat_
     primary.get_messages_count.assert_awaited_once()
     backup.get_messages_count.assert_not_called()
     await router.close()
+
+
+@pytest.fixture
+def revoked_reserve(router):
+    reserve = TelegramClient()
+    reserve.account_index = 1
+    reserve.router = router
+    reserve.client = AsyncMock()
+    reserve.is_connected = reserve.client.is_connected = True
+    reserve.client.invoke.side_effect = AuthKeyUnregistered("test")
+    reserve._install_global_floodwait_guard()
+    reserve.client.get_chat_history_count = reserve.client.invoke
+    router.clients[1] = reserve
+    router.status = AsyncMock(return_value=(0, 0, 0))
+    return reserve
+
+
+@pytest.mark.parametrize("stage", ["count", "numeric_lookup", "history"])
+async def test_guarded_revocation_restarts_read_only(router, revoked_reserve, sample_export_request, stage):
+    worker = ExportWorker()
+    worker.router = router
+    primary = router.clients[0]
+    router.select = AsyncMock(side_effect=[(revoked_reserve, 0), (primary, 0)])
+    worker._setup_processing = AsyncMock(return_value=False)
+    primary.verify_and_get_info.return_value = (True, {}, None)
+    if stage == "numeric_lookup":
+        revoked_reserve.client.get_chat = AsyncMock(side_effect=ValueError("Peer id invalid"))
+        revoked_reserve._reserve_dialog_sync = lambda: False
+    else:
+        revoked_reserve.verify_and_get_info = AsyncMock(return_value=(True, {}, None))
+
+    if stage == "history":
+        revoked_reserve.client.get_chat_history_count = AsyncMock(return_value=1)
+
+        async def history(*args, **kwargs):
+            yield await revoked_reserve.client.invoke("history")
+
+        revoked_reserve.client.get_chat_history = history
+
+    async def read(job, topic):
+        await worker._reader.get_messages_count(job.chat_id)
+        if stage == "history" and worker._reader is revoked_reserve:
+            async for _ in worker._reader.get_chat_history(job.chat_id):
+                pytest.fail("Revoked history must not produce messages")
+        return 1, []
+
+    worker._run_cache_aware_export = read
+    worker._send_completed_result = AsyncMock()
+    assert await worker.process_job(sample_export_request)
+    primary.get_messages_count.assert_awaited_once()
+    primary.verify_and_get_info.assert_awaited_once()
+    if stage == "numeric_lookup":
+        revoked_reserve.client.get_chat.assert_awaited_once()
+    worker._setup_processing.assert_awaited_once()
+    worker._send_completed_result.assert_awaited_once()
+    assert router.clients == [primary, None] and not router.enabled
+    revoked_reserve.client.stop.assert_awaited_once()
+    router.alert.assert_awaited_once_with("fallback_invalid", 0, 0)
+    assert not worker.session_invalid
+
+
+async def test_guarded_boundary_probe_revocation_keeps_completed_export(router, revoked_reserve, sample_export_request):
+    worker = ExportWorker()
+    worker.router = router
+    worker._job.reader = revoked_reserve
+    job = sample_export_request.model_copy(update={"limit": 0, "source": "bot"})
+    assert await worker._covers_history(job) is False
+    assert router.clients[1] is None and not router.enabled
+    router.alert.assert_awaited_once_with("fallback_invalid", 0, 0)
+    assert not worker.session_invalid

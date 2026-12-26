@@ -72,7 +72,11 @@ class AnnouncementsTest {
         when(rejection.getErrorCode()).thenReturn(403);
         when(telegram.execute(any(SendMessage.class))).thenReturn(new Message())
                 .thenThrow(new TelegramApiException("timeout")).thenThrow(rejection);
-        for (int i=0;i<5;i++) new Announcements(db,bots,99).dispatch();
+        for (int i=0;i<5;i++) {
+            var restarted = new Announcements(db,bots,99);
+            restarted.initializeDispatchState();
+            restarted.dispatch();
+        }
         var result = api.history(owner).getFirst();
         assertThat(result.sent()).isEqualTo(1);
         assertThat(result.unknown()).isEqualTo(1);
@@ -116,6 +120,24 @@ class AnnouncementsTest {
         db.update("UPDATE announcement_targets SET status='UNKNOWN' WHERE owner=1");
         announcements.dispatch();
         assertThat(api.history(owner).getFirst().unknown()).isEqualTo(2);
+        verify(telegram).execute(any(SendMessage.class));
+    }
+
+    @Test void idleDispatchesDoNotQuerySqlite() {
+        var idleDb = mock(JdbcTemplate.class);
+        var idle = new Announcements(idleDb, bots, 99);
+        idle.dispatch();
+        idle.dispatch();
+        idle.dispatch();
+        verifyNoInteractions(idleDb);
+    }
+
+    @Test void startupReconcilesPersistedAnnouncementBeforeDispatch() throws Exception {
+        var id = UUID.fromString(announcements.preview("restart").id());
+        announcements.start(id);
+        var restarted = new Announcements(db, bots, 99);
+        restarted.initializeDispatchState();
+        restarted.dispatch();
         verify(telegram).execute(any(SendMessage.class));
     }
 }

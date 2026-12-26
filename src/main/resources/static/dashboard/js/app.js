@@ -10,6 +10,28 @@
 
     const csrfToken = document.querySelector('meta[name="_csrf"]')?.content;
     const csrfHeader = document.querySelector('meta[name="_csrf_header"]')?.content;
+    const locale = document.documentElement?.lang || "ru-RU";
+    const telegram = window.Telegram?.WebApp;
+
+    // The Telegram SDK supplies CSS variables even in an ordinary browser.
+    // Only opt in when opened as a Mini App with an actual theme.
+    function syncTheme() {
+        document.documentElement.dataset.telegramTheme = telegram.colorScheme;
+        syncChartTheme();
+        for (const chart of Object.values(window.Chart?.instances || {})) chart.update("none");
+    }
+
+    function syncChartTheme() {
+        if (!window.Chart?.defaults || !document.documentElement?.dataset.telegramTheme) return;
+        const styles = getComputedStyle(document.documentElement);
+        Chart.defaults.color = styles.getPropertyValue("--tec-muted").trim();
+        Chart.defaults.borderColor = styles.getPropertyValue("--tec-border").trim();
+    }
+
+    if (telegram?.initData && Object.keys(telegram.themeParams || {}).length) {
+        syncTheme();
+        telegram.onEvent?.("themeChanged", syncTheme);
+    }
 
     /** Строит URL с query-параметрами, фильтрует null/undefined. */
     function buildUrl(path, params) {
@@ -67,7 +89,7 @@
 
     function formatNumber(n) {
         if (n === null || n === undefined) return "—";
-        return Number(n).toLocaleString("ru-RU");
+        return Number(n).toLocaleString(locale);
     }
 
     function formatBytes(bytes) {
@@ -89,7 +111,7 @@
         const d = new Date(iso);
         if (Number.isNaN(d.getTime())) return iso;
         // Фиксированная МСК (UTC+3) независимо от зоны браузера — дашборд админа ожидает МСК.
-        return d.toLocaleString("ru-RU", {
+        return d.toLocaleString(locale, {
             year: "numeric", month: "2-digit", day: "2-digit",
             hour: "2-digit", minute: "2-digit",
             timeZone: "Europe/Moscow",
@@ -138,6 +160,8 @@
     function makeCanvas(id) {
         const el = document.getElementById(id);
         if (!el) { return null; }
+        syncChartTheme();
+        window.Chart?.getChart?.(el)?.destroy();
         const h = Number(el.dataset.height) || 300;
         const wrap = el.closest('.chart-block__canvas-wrap');
         if (wrap) { wrap.style.height = `${h}px`; }
@@ -261,12 +285,12 @@
         const low = Math.min(...values);
         const med = median(values);
         const items = [
-            { label: "Σ всего", value: fmt(sum) },
-            { label: "среднее", value: fmt(Math.round(avg)) },
-            { label: "медиана", value: fmt(Math.round(med)) },
-            { label: "пик", value: fmt(peak) },
-            { label: "мин", value: fmt(low) },
-            { label: "точек", value: formatNumber(values.length) },
+            { label: el.dataset.sum, value: fmt(sum) },
+            { label: el.dataset.average, value: fmt(Math.round(avg)) },
+            { label: el.dataset.median, value: fmt(Math.round(med)) },
+            { label: el.dataset.peak, value: fmt(peak) },
+            { label: el.dataset.minimum, value: fmt(low) },
+            { label: el.dataset.points, value: formatNumber(values.length) },
         ];
         for (const it of items) {
             const wrap = document.createElement("div");
@@ -307,7 +331,17 @@
                 }],
             },
             options: { responsive: true, maintainAspectRatio: false,
-                scales: { y: { beginAtZero: true, ticks: { precision: 0 } } } },
+                plugins: { legend: { display: false } },
+                scales: {
+                    x: { ticks: {
+                        maxRotation: 0, maxTicksLimit: 6,
+                        callback(value) {
+                            const period = String(this.getLabelForValue(value));
+                            return period.replace(/^\d{4}-(\d\d)-(\d\d)$/, "$2.$1");
+                        },
+                    }},
+                    y: { beginAtZero: true, ticks: { precision: 0 } },
+                } },
         });
     }
 
@@ -332,9 +366,16 @@
             },
             options: {
                 responsive: true, maintainAspectRatio: false, indexAxis: "y",
+                plugins: { legend: { display: false } },
                 scales: {
-                    x: { beginAtZero: true, ticks: tickFn ? { callback: tickFn } : { precision: 0 } },
-                    y: { ticks: { autoSkip: false } },
+                    x: { beginAtZero: true, ticks: { maxTicksLimit: 5, maxRotation: 0,
+                        ...(tickFn ? { callback: tickFn } : { precision: 0 }) } },
+                    y: { ticks: { autoSkip: false, callback(value) {
+                        const label = String(this.getLabelForValue(value));
+                        const limit = this.chart.width < 420 ? 13 : 28;
+                        const chars = Array.from(label);
+                        return chars.length > limit ? chars.slice(0, limit - 1).join("") + "…" : label;
+                    }} },
                 },
             },
         });
@@ -380,7 +421,7 @@
         new Chart(ctx, {
             type: "doughnut",
             data: {
-                labels,
+                labels: labels.map(k => ctx.canvas.dataset[String(k).toLowerCase()] || k),
                 datasets: [{
                     data: labels.map(k => breakdown[k]),
                     backgroundColor: labels.map(k => STATUS_COLORS[String(k).toLowerCase()] || "#888"),
@@ -423,6 +464,16 @@
             ? opts.getValue
             : (row, key) => (row == null ? null : row[key]);
         const state = { key: null, dir: null };
+        const mobile = document.getElementById(tableEl.id + "-sort");
+        // Use the same translated column names for the compact row labels and sort menu.
+        function labelRows() {
+            if (!mobile) return;
+            const labels = Array.from(tableEl.tHead.rows[0].cells, cell => cell.textContent.trim());
+            for (const row of tableEl.tBodies[0].rows) {
+                if (row.cells.length !== labels.length) continue;
+                labels.forEach((name, index) => { row.cells[index].dataset.label = name; });
+            }
+        }
 
         function compare(a, b, key, type) {
             const va = getValue(a, key);
@@ -447,6 +498,7 @@
         }
 
         function applyIndicators() {
+            if (mobile) mobile.value = state.key ? state.key + ":" + state.dir : "";
             headers.forEach(th => {
                 const key = th.dataset.sortKey;
                 th.classList.remove("is-sort-asc", "is-sort-desc");
@@ -462,6 +514,7 @@
         function render() {
             if (!state.key || !state.dir) {
                 opts.rerender(original.slice());
+                labelRows();
                 return;
             }
             const type = (Array.from(headers).find(th => th.dataset.sortKey === state.key) || {})
@@ -471,15 +524,48 @@
                 return state.dir === "asc" ? c : -c;
             });
             opts.rerender(sorted);
+            labelRows();
         }
 
+        if (mobile) {
+            const options = [createElement("option", { value: "", text: mobile.getAttribute("aria-label") })];
+            headers.forEach(th => {
+                for (const [dir, symbol] of [["desc", "↓"], ["asc", "↑"]]) {
+                    options.push(createElement("option", {
+                        value: th.dataset.sortKey + ":" + dir, text: th.textContent.trim() + " " + symbol,
+                        "aria-label": th.textContent.trim() + " · " + mobile.dataset[dir],
+                    }));
+                }
+            });
+            mobile.replaceChildren(...options);
+            mobile.disabled = original.length < 2;
+            mobile.onchange = () => {
+                const [key, dir] = mobile.value.split(":");
+                state.key = key || null;
+                state.dir = dir || null;
+                applyIndicators();
+                render();
+            };
+            labelRows();
+        }
         applyIndicators();
         opts.signal?.addEventListener("abort", () => {
+            if (mobile) {
+                mobile.disabled = true;
+                mobile.onchange = null;
+            }
             state.key = null;
             state.dir = null;
             applyIndicators();
         }, { once: true });
         headers.forEach(th => {
+            th.tabIndex = 0;
+            th.addEventListener("keydown", event => {
+                if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    th.click();
+                }
+            }, opts.signal ? { signal: opts.signal } : undefined);
             th.addEventListener("click", () => {
                 const key = th.dataset.sortKey;
                 if (state.key !== key) {

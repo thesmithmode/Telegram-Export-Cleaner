@@ -6,7 +6,7 @@ import pytest
 from unittest.mock import AsyncMock, patch, MagicMock
 
 import java_client
-from models import ExportedMessage, SendResponsePayload
+from models import ExportedMessage, MessageEntity, SendResponsePayload
 from java_client import JavaBotClient, ProgressTracker, _safe_err
 
 # ---------- helpers -----------------------------------------------------
@@ -179,6 +179,34 @@ class TestStreamToTempJson:
                 msg = data["messages"][0]
                 assert "from_user" not in msg
                 assert msg["text"] == "Only text"
+            finally:
+                os.unlink(path)
+        finally:
+            p.stop()
+
+    async def test_entity_wire_omits_null_language_and_custom_emoji_id(self):
+        client, p = _make_client()
+        try:
+            message = ExportedMessage(
+                id=1,
+                type="message",
+                date="2025-01-01T10:00:00",
+                text="code🙂",
+                text_entities=[
+                    MessageEntity(type="pre", offset=0, length=4),
+                    MessageEntity(type="custom_emoji", offset=4, length=2),
+                ],
+            )
+            path = await client._stream_to_temp_json([message], count=1)
+            try:
+                with open(path, "rb") as f:
+                    data = json.loads(f.read())
+                entities = data["messages"][0]["text_entities"]
+                assert entities == [
+                    {"type": "pre", "text": "code"},
+                    {"type": "custom_emoji", "text": "🙂"},
+                ]
+                assert all("language" not in entity and "document_id" not in entity for entity in entities)
             finally:
                 os.unlink(path)
         finally:
@@ -1638,13 +1666,13 @@ class TestEntityTransformation:
         assert result[0]["type"] == "bold"
         assert result[0]["text"] == ""
 
-    def test_transform_drops_unknown_fields(self):
+    def test_transform_preserves_supported_entity_metadata(self):
         text = "code block"
         entities = [{"type": "pre", "offset": 0, "length": 10, "language": "python"}]
         result = JavaBotClient._transform_entities(text, entities)
         assert result[0]["type"] == "pre"
         assert result[0]["text"] == "code block"
-        assert "language" not in result[0]
+        assert result[0]["language"] == "python"
 
 # ---------- _build_filename ---------------------------------------------
 

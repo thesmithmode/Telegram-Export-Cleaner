@@ -62,10 +62,20 @@
                     stop.className = "btn btn--danger";
                     stop.textContent = "Остановить рассылку";
                     stop.onclick = async () => {
-                        if (!window.confirm("Остановить оставшиеся отправки этого объявления?")) return;
+                        if (stop.disabled) return;
                         stop.disabled = true;
-                        try { await post("/" + row.id + "/cancel"); }
-                        catch { result.textContent = "Остановка не подтверждена. Проверьте статус."; }
+                        try {
+                            const confirmed = await window.confirmStarsAction(stop.textContent,
+                                "Оставшиеся отправки будут отменены · " + row.queued + "\n" + row.text,
+                                { destructive: true });
+                            if (!confirmed) return;
+                            await post("/" + row.id + "/cancel");
+                            result.textContent = "Рассылка остановлена.";
+                        } catch {
+                            result.textContent = "Остановка не подтверждена. Проверьте статус.";
+                        } finally {
+                            stop.disabled = false;
+                        }
                         await history();
                     };
                     item.append(document.createElement("br"), stop);

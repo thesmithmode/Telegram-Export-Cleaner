@@ -3,7 +3,13 @@ package com.tcleaner.dashboard.config;
 import com.tcleaner.dashboard.auth.DashboardUserDetails;
 import com.tcleaner.dashboard.domain.DashboardRole;
 import jakarta.servlet.http.Cookie;
+import jakarta.servlet.http.HttpServletRequest;
+import org.apache.tomcat.util.http.CookieProcessor;
+import org.apache.tomcat.util.http.MimeHeaders;
+import org.apache.tomcat.util.http.Rfc6265CookieProcessor;
+import org.apache.tomcat.util.http.ServerCookies;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.tomcat.TomcatContextCustomizer;
 import org.springframework.security.authorization.AuthorizationDecision;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -16,8 +22,48 @@ import org.springframework.security.web.authentication.LoginUrlAuthenticationEnt
 import org.springframework.security.web.context.HttpSessionSecurityContextRepository;
 import org.springframework.security.web.context.SecurityContextRepository;
 
+import java.nio.charset.Charset;
+
 @Configuration
 public class DashboardSecurityConfig {
+    private static final String TELEGRAM_FRAME = "frame-ancestors 'self' https://web.telegram.org";
+
+    private static boolean embedded(HttpServletRequest request) {
+        return request != null && request.isSecure() && "iframe".equals(request.getHeader("Sec-Fetch-Dest"));
+    }
+
+    // Tomcat writes JSESSIONID itself, bypassing servlet response wrappers. Keep Boot's
+    // cookie policy for every other request, including top-level mobile WebViews.
+    @Bean
+    TomcatContextCustomizer dashboardFrameCookies() {
+        return context -> {
+            var processor = context.getCookieProcessor();
+            context.setCookieProcessor(new FrameCookies(processor == null ? new Rfc6265CookieProcessor() : processor));
+        };
+    }
+
+    private record FrameCookies(CookieProcessor delegate) implements CookieProcessor {
+        @Override
+        public String generateHeader(Cookie cookie, HttpServletRequest request) {
+            if (embedded(request) && cookie.getSecure() && "/dashboard".equals(cookie.getPath())
+                    && ("JSESSIONID".equals(cookie.getName()) || "tg_uid".equals(cookie.getName()))) {
+                // Cross-site iframe. Partition both cookies by top-level site, also on logout.
+                cookie.setAttribute("SameSite", "None");
+                cookie.setAttribute("Partitioned", "");
+            }
+            return delegate.generateHeader(cookie, request);
+        }
+
+        @Override
+        public void parseCookieHeader(MimeHeaders headers, ServerCookies cookies) {
+            delegate.parseCookieHeader(headers, cookies);
+        }
+
+        @Override
+        public Charset getCharset() {
+            return delegate.getCharset();
+        }
+    }
 
     @Bean
     public SecurityContextRepository securityContextRepository() {
@@ -31,12 +77,10 @@ public class DashboardSecurityConfig {
             .securityMatcher("/dashboard/mini-app", "/dashboard/login/telegram")
             .headers(headers -> headers
                 // X-Frame-Options не поддерживает allowlist — только DENY или SAMEORIGIN.
-                // Ослабляем framing только для Telegram Mini App entry/auth routes, где
-                // iframe внутри web.telegram.org является частью ожидаемого login flow.
+                // На входе и после редиректа действует один список допустимых родителей.
                 .frameOptions(frame -> frame.disable())
                 .cacheControl(Customizer.withDefaults())
-                .contentSecurityPolicy(csp -> csp.policyDirectives(dashboardCsp(
-                    "frame-ancestors 'self' https://web.telegram.org")))
+                .contentSecurityPolicy(csp -> csp.policyDirectives(dashboardCsp(TELEGRAM_FRAME)))
             )
             .sessionManagement(session -> session
                 .sessionCreationPolicy(SessionCreationPolicy.IF_REQUIRED))
@@ -76,10 +120,19 @@ public class DashboardSecurityConfig {
         http
             .securityMatcher("/dashboard/**")
             .headers(headers -> headers
-                .frameOptions(frame -> frame.deny())
+                .frameOptions(frame -> frame.disable())
                 // no-store для HTML дашборда — см. DashboardAccessIsolationIntegrationTest#htmlPagesAreNoStore
                 .cacheControl(Customizer.withDefaults())
-                .contentSecurityPolicy(csp -> csp.policyDirectives(dashboardCsp("frame-ancestors 'none'")))
+                .addHeaderWriter((request, response) -> {
+                    String type = response.getContentType();
+                    // Fetch metadata selects the response variant. CSP enforces the parent origin.
+                    boolean inFrame = embedded(request) && type != null && type.startsWith("text/html");
+                    response.setHeader("Content-Security-Policy",
+                            dashboardCsp(inFrame ? TELEGRAM_FRAME : "frame-ancestors 'none'"));
+                    if (!inFrame) {
+                        response.setHeader("X-Frame-Options", "DENY");
+                    }
+                })
             )
             .sessionManagement(session -> session
                 .sessionCreationPolicy(SessionCreationPolicy.IF_REQUIRED))

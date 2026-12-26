@@ -2474,6 +2474,17 @@ class TestExportWorkerProgressReporting:
 class TestExportWorkerCleanup:
 
     @pytest.mark.asyncio
+    async def test_router_close_failure_does_not_skip_other_resources(self):
+        worker = ExportWorker()
+        worker.router = AsyncMock()
+        worker.router.close.side_effect = RuntimeError("disconnect failed")
+        worker.message_cache = AsyncMock()
+        worker.control_redis = AsyncMock()
+        await worker.cleanup()
+        worker.message_cache.close.assert_awaited_once()
+        worker.control_redis.aclose.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_cleanup_disconnects_all(self):
         worker = ExportWorker()
         worker.running = True

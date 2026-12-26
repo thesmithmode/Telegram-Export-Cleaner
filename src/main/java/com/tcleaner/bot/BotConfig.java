@@ -6,7 +6,6 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
-import org.telegram.telegrambots.client.okhttp.OkHttpTelegramClient;
 import org.telegram.telegrambots.meta.generics.TelegramClient;
 import org.telegram.telegrambots.longpolling.TelegramBotsLongPollingApplication;
 import org.telegram.telegrambots.longpolling.starter.TelegramBotInitializer;
@@ -22,7 +21,7 @@ public class BotConfig {
 
     @Bean
     public TelegramClient telegramClient(@Value("${telegram.bot.token}") String botToken) {
-        return new OkHttpTelegramClient(botToken);
+        return new DeadlineTelegramClient(new okhttp3.OkHttpClient(), botToken, TelegramUrl.DEFAULT_URL);
     }
     @Bean
     @ConditionalOnProperty(prefix = "telegrambots", name = "enabled", havingValue = "true", matchIfMissing = true)
