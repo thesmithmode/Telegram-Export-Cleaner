@@ -1,7 +1,10 @@
 package com.tcleaner.dashboard.web;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.MapperFeature;
+import com.fasterxml.jackson.databind.ObjectReader;
+import com.fasterxml.jackson.databind.json.JsonMapper;
 import org.springframework.dao.DataAccessException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -16,12 +19,18 @@ public class SystemHealthController {
     private static final String SNAPSHOT = "worker:status:snapshot";
     private static final Set<String> PRIMARY = Set.of("active", "waiting", "invalid", "offline");
     private static final Set<String> FALLBACK = Set.of("active", "ready", "waiting", "invalid", "disabled", "reconnecting");
-    private final StringRedisTemplate redis;
-    private final ObjectMapper mapper;
+    private static final ObjectReader SNAPSHOT_READER = JsonMapper.builder()
+            .enable(DeserializationFeature.FAIL_ON_MISSING_CREATOR_PROPERTIES,
+                    DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES,
+                    DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+            .disable(MapperFeature.ALLOW_COERCION_OF_SCALARS)
+            .disable(DeserializationFeature.ACCEPT_FLOAT_AS_INT)
+            .build().readerFor(Snapshot.class);
 
-    public SystemHealthController(StringRedisTemplate redis, ObjectMapper mapper) {
+    private final StringRedisTemplate redis;
+
+    public SystemHealthController(StringRedisTemplate redis) {
         this.redis = redis;
-        this.mapper = mapper;
     }
 
     public record Health(boolean available, long generatedAt, String primary, String fallback,
@@ -37,7 +46,7 @@ public class SystemHealthController {
         try {
             String raw = redis.opsForValue().get(SNAPSHOT);
             if (raw == null || raw.length() > 1024) return Health.UNKNOWN;
-            var status = mapper.readValue(raw, Snapshot.class);
+            Snapshot status = SNAPSHOT_READER.readValue(raw);
             long now = Instant.now().getEpochSecond();
             if (status == null || status.generatedAt() < now - 35 || status.generatedAt() > now + 5
                     || status.primary() == null || !PRIMARY.contains(status.primary())

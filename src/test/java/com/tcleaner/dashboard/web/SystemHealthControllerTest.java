@@ -2,11 +2,14 @@ package com.tcleaner.dashboard.web;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 
 import java.time.Instant;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
@@ -17,12 +20,41 @@ class SystemHealthControllerTest {
     private final StringRedisTemplate redis = mock(StringRedisTemplate.class);
     @SuppressWarnings("unchecked")
     private final ValueOperations<String, String> values = mock(ValueOperations.class);
-    private final SystemHealthController controller = new SystemHealthController(redis, new ObjectMapper());
+    private final SystemHealthController controller = new SystemHealthController(redis);
 
     private static String snapshot(long when, String primary, String fallback, int wait) {
         return """
                 {"generatedAt":%d,"primary":"%s","fallback":"%s","primaryWait":%d,"fallbackWait":0,"maintenance":false}
                 """.formatted(when, primary, fallback, wait);
+    }
+
+    static Stream<String> corruptSnapshots() {
+        String valid = snapshot(Instant.now().getEpochSecond(), "active", "ready", 0);
+        return Stream.of(
+                valid.replace("\"primaryWait\":0,", ""),
+                valid.replace("\"fallbackWait\":0,", ""),
+                valid.replace(",\"maintenance\":false", ""),
+                valid.replace("\"primaryWait\":0", "\"primaryWait\":null"),
+                valid.replace("\"fallbackWait\":0", "\"fallbackWait\":null"),
+                valid.replace("false", "null"),
+                valid.replace("\"primaryWait\":0", "\"primaryWait\":\"0\""),
+                valid.replace("\"fallbackWait\":0", "\"fallbackWait\":0.5"),
+                valid.replace("false", "0"),
+                valid + "{}",
+                valid + "garbage");
+    }
+
+    @ParameterizedTest
+    @MethodSource("corruptSnapshots")
+    void corruptTelemetryCannotMasqueradeAsHealthyZeroValues(String invalid) {
+        long now = Instant.now().getEpochSecond();
+        when(redis.opsForValue()).thenReturn(values);
+        when(values.get(KEY)).thenReturn(invalid, snapshot(now, "active", "ready", 0));
+
+        assertThat(controller.health()).isEqualTo(
+                new SystemHealthController.Health(false, 0, "unknown", "unknown", 0, 0, false));
+        assertThat(controller.health()).isEqualTo(
+                new SystemHealthController.Health(true, now, "active", "ready", 0, 0, false));
     }
 
     @Test
