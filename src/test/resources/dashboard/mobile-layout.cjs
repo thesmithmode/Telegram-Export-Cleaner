@@ -116,7 +116,13 @@ function checkFrames() {
                 check(chip.clientHeight < 30 && chip.scrollWidth <= chip.clientWidth, "broken status "+chip.textContent);
             }
             if(frame.title === "users") {
-                check(row.offsetHeight <= 54, "row is "+row.offsetHeight+"px");
+                const identity = row.cells[0];
+                const identityText = identity.innerText;
+                check(identityText.includes("@demo_long_telegram_username") && identityText.includes("ID 42"),
+                    "username or ID missing from collapsed identity");
+                check(visible(identity.querySelector(".tec-caption")), "identity details hidden");
+                check(identity.scrollWidth <= identity.clientWidth && identity.scrollHeight <= identity.clientHeight,
+                    "identity details clipped");
                 check(visible(row.querySelector("a[href='/dashboard/user/42']")), "profile missing");
                 check(visible(row.querySelector(".telegram-user-link")), "Telegram shortcut missing");
                 if(frame.width <= 700) {
@@ -128,7 +134,7 @@ function checkFrames() {
                     check(Array.from(row.cells).every(visible), "a field was lost");
                     check(wrap.scrollWidth <= wrap.clientWidth, "expanded row overflows");
                     toggle.click();
-                    check(row.offsetHeight <= 54, "collapse failed");
+                    check(visible(identity.querySelector(".tec-caption")), "identity details lost after collapse");
                 }
             } else if(frame.width <= 700) {
                 const sort = d.querySelector(".mobile-sort");

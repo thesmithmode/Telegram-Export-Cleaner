@@ -56,8 +56,8 @@ const win = {history: {replaceState() {}}, location: {href: "https://tec.test/da
     const giftUntil = Math.floor(Date.now() / 1000) + 600;
     const paidUntil = giftUntil + 10 * 86400;
     pending[6].resolve({...page, content: [
-        {owner: 42, status: "gift", lifetimeHistory: true, giftUntil, nextExpiry: giftUntil},
-        {owner: 43, status: "paid", paidUntil, giftUntil, nextExpiry: giftUntil},
+        {owner: 42, displayName: "Alex", username: "alex_demo", status: "gift", lifetimeHistory: true, giftUntil, nextExpiry: giftUntil},
+        {owner: 43, username: "demo", status: "paid", paidUntil, giftUntil, nextExpiry: giftUntil},
         {owner: 44, status: "god", giftUntil, nextExpiry: giftUntil},
     ]});
     await flush();
@@ -75,6 +75,10 @@ const win = {history: {replaceState() {}}, location: {href: "https://tec.test/da
     assert.doesNotMatch(badge(2).class, /is-expiring/);
     const row = id("users").children[0];
     assert.equal(row.children[0].children[0].href,"/dashboard/user/42");
+    assert.equal(row.children[0].children[1].text, "@alex_demo · ID 42");
+    assert.equal(id("users").children[1].children[0].children[0].text, "@demo");
+    assert.equal(id("users").children[1].children[0].children[1].text, "ID 43");
+    assert.equal(id("users").children[2].children[0].children[0].text, "ID 44");
     const more = row.children[0].children.find(item => item?.class === "access-more");
     assert.equal(more["aria-expanded"],"false");
     assert.match(more["aria-label"],/42/);

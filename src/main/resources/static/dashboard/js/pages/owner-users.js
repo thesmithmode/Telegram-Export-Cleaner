@@ -75,7 +75,8 @@
                 const link = el("a", { href, text: name, dir: "auto" });
                 const more = el("button", { type: "button", class: "access-more", "aria-expanded": "false",
                     "aria-label": body.dataset.details + " · " + id });
-                const row = el("tr", null, el("td", null, link, name !== id && el("div", { class: "tec-caption", text: id }), more),
+                const identity = [u.username && name !== username ? username : null, name !== id ? id : null].filter(Boolean).join(" · ");
+                const row = el("tr", null, el("td", null, link, identity && el("div", { class: "tec-caption", text: identity }), more),
                     terms(u, body.dataset), el("td", null, u.username ? el("a", { href, text: username }) : "—"),
                     el("td", { class: "telegram-user-cell" }, window.Dashboard.telegramAction({ username: u.username, botUserId: u.owner })),
                     el("td", { text: date(u.firstPurchase) }),
