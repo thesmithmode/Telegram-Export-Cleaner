@@ -31,6 +31,8 @@ import org.telegram.telegrambots.meta.generics.TelegramClient;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -56,6 +58,175 @@ class BotMessengerTest {
 
     private void setupMessenger() {
         botMessenger = new BotMessenger(mockTelegramClient, "synthetic");
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {408, 503})
+    void telegramHttpLayerDoesNotReplayUnconfirmedPosts(int status) throws Exception {
+        var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        var requests = new java.util.concurrent.atomic.AtomicInteger();
+        server.createContext("/", exchange -> {
+            try (exchange) {
+                exchange.getRequestBody().readAllBytes();
+                requests.incrementAndGet();
+                exchange.getResponseHeaders().add("Retry-After", "0");
+                byte[] body = ("{\"ok\":false,\"error_code\":" + status + ",\"description\":\"unknown\"}")
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(status, body.length);
+                exchange.getResponseBody().write(body);
+            }
+        });
+        server.start();
+        try {
+            var url = new org.telegram.telegrambots.meta.TelegramUrl("http", "127.0.0.1", server.getAddress().getPort(), false);
+            var outbound = new BotMessenger(new DeadlineTelegramClient(new okhttp3.OkHttpClient(), "synthetic", url), "synthetic");
+            assertThrows(TelegramApiException.class, () -> outbound.sendOwnerAlert(
+                    SendMessage.builder().chatId("123").text("synthetic").build()));
+            int ownerRequests = requests.getAndSet(0);
+            assertThrows(TelegramApiException.class, () -> outbound.executeInteractive(checkoutAnswer(), Duration.ofSeconds(5)));
+            assertEquals(List.of(1, 1), List.of(ownerRequests, requests.get()));
+        } finally { server.stop(0); }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void blockedRedisCannotHoldCheckoutOrRetryPastAdmissionDeadline(boolean retry) throws Exception {
+        var redis = mock(org.springframework.data.redis.core.StringRedisTemplate.class);
+        var release = new CountDownLatch(1);
+        var entered = new CountDownLatch(1);
+        var slots = new java.util.concurrent.atomic.AtomicInteger();
+        when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class),
+                eq(List.of("{tec-bot-api}:global")))).thenAnswer(invocation -> {
+            if (retry && slots.getAndIncrement() == 0) return 0L;
+            entered.countDown();
+            release.await(8, TimeUnit.SECONDS);
+            return 0L;
+        });
+        if (retry) {
+            var limited = telegramRequestExceptionWithRetry(429, 1);
+            when(mockTelegramClient.execute(any(AnswerPreCheckoutQuery.class)))
+                    .thenThrow(limited);
+        }
+        var outbound = new BotMessenger(mockTelegramClient, "synthetic", redis);
+        var budget = Duration.ofMillis(retry ? 4000 : 3000);
+        try (var pool = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var result = pool.submit(() -> assertThrows(TelegramApiException.class,
+                    () -> outbound.executeInteractive(checkoutAnswer(), budget)));
+            try {
+                assertTrue(entered.await(5, TimeUnit.SECONDS));
+                result.get(2, TimeUnit.SECONDS);
+            } finally { release.countDown(); }
+        }
+        verify(mockTelegramClient, times(retry ? 1 : 0)).execute(any(AnswerPreCheckoutQuery.class));
+    }
+
+    @Test
+    void blockedDnsCannotHoldCheckoutOrSendAfterExpiry() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var finished = new CountDownLatch(1);
+        var requests = new java.util.concurrent.atomic.AtomicInteger();
+        var http = new okhttp3.OkHttpClient.Builder().proxy(java.net.Proxy.NO_PROXY)
+                .eventListener(new okhttp3.EventListener() {
+                    @Override public void callFailed(okhttp3.Call call, java.io.IOException error) {
+                        finished.countDown();
+                    }
+                    @Override public void requestHeadersStart(okhttp3.Call call) { requests.incrementAndGet(); }
+                }).dns(host -> {
+                    entered.countDown();
+                    try { release.await(8, TimeUnit.SECONDS); }
+                    catch (InterruptedException interrupted) { throw new java.net.UnknownHostException(); }
+                    return List.of(java.net.InetAddress.getLoopbackAddress());
+                }).build();
+        var url = new org.telegram.telegrambots.meta.TelegramUrl("http", "synthetic.invalid", 12345, false);
+        var outbound = new BotMessenger(new DeadlineTelegramClient(http, "synthetic", url), "synthetic");
+        try (var pool = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var result = pool.submit(() -> assertThrows(TelegramApiException.class,
+                    () -> outbound.executeInteractive(checkoutAnswer(), Duration.ofMillis(2500))));
+            try {
+                assertTrue(entered.await(5, TimeUnit.SECONDS));
+                result.get(3500, TimeUnit.MILLISECONDS);
+            } finally { release.countDown(); }
+        }
+        assertTrue(finished.await(3, TimeUnit.SECONDS));
+        assertEquals(0, requests.get());
+    }
+
+    @Test
+    void realClientPreservesExplicitRetryAfterAndOnlyRetriesOnce() throws Exception {
+        var requests = new java.util.concurrent.atomic.AtomicInteger();
+        var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            try (exchange) {
+                exchange.getRequestBody().readAllBytes();
+                requests.incrementAndGet();
+                byte[] body = """
+                        {"ok":false,"error_code":429,"description":"limited","parameters":{"retry_after":1}}
+                        """.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(429, body.length);
+                exchange.getResponseBody().write(body);
+            }
+        });
+        server.start();
+        try {
+            var url = new org.telegram.telegrambots.meta.TelegramUrl("http", "127.0.0.1", server.getAddress().getPort(), false);
+            var client = new DeadlineTelegramClient(new okhttp3.OkHttpClient(), "synthetic", url);
+            var outbound = new BotMessenger(client, "synthetic");
+            var failure = assertThrows(TelegramApiRequestException.class,
+                    () -> outbound.executeInteractive(checkoutAnswer(), Duration.ofSeconds(10)));
+            assertEquals(429, failure.getErrorCode());
+            assertEquals(2, requests.get());
+        } finally { server.stop(0); }
+    }
+
+    @Test
+    void expiredDeadlineDoesNotEvenEnqueueHttpRequest() {
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var http = new okhttp3.OkHttpClient.Builder().eventListener(new okhttp3.EventListener() {
+            @Override public void callStart(okhttp3.Call call) { calls.incrementAndGet(); }
+        }).build();
+        var url = new org.telegram.telegrambots.meta.TelegramUrl("http", "127.0.0.1", 1, false);
+        var client = new DeadlineTelegramClient(http, "synthetic", url);
+        assertThrows(TelegramApiException.class, () -> client.executeWithin(checkoutAnswer(), System.nanoTime() - 1));
+        assertEquals(0, calls.get());
+    }
+
+    @Test
+    void unexpectedSlotFailureRetainsCauseAndDoesNotSend() {
+        var redis = mock(org.springframework.data.redis.core.StringRedisTemplate.class);
+        var failure = new IllegalStateException("slot script failed");
+        when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class),
+                eq(List.of("{tec-bot-api}:global")))).thenThrow(failure);
+        var outbound = new BotMessenger(mockTelegramClient, "synthetic", redis);
+        var error = assertThrows(TelegramApiException.class,
+                () -> outbound.executeInteractive(checkoutAnswer(), Duration.ofSeconds(10)));
+        assertSame(failure, error.getCause());
+        org.mockito.Mockito.verifyNoInteractions(mockTelegramClient);
+    }
+
+    @Test
+    void invoiceLinkRejectsRetryAfterAboveFiveSeconds() throws TelegramApiException {
+        setupMessenger();
+        var link = CreateInvoiceLink.builder().title("title").description("description").payload("payload")
+                .providerToken("").currency("XTR").price(new org.telegram.telegrambots.meta.api.objects.payments.LabeledPrice(
+                        "fixture", 1)).build();
+        var rejected = telegramRequestExceptionWithRetry(429, 6);
+        when(mockTelegramClient.execute(link)).thenThrow(rejected);
+        assertSame(rejected, assertThrows(TelegramApiRequestException.class,
+                () -> botMessenger.executeInteractive(link, Duration.ofSeconds(10))));
+        verify(mockTelegramClient).execute(link);
+    }
+
+    @Test
+    void interruptedWaitCancelsPendingOperationAndKeepsInterrupt() {
+        var pending = new java.util.concurrent.CompletableFuture<Boolean>();
+        Thread.currentThread().interrupt();
+        try {
+            assertThrows(TelegramApiException.class,
+                    () -> DeadlineTelegramClient.awaitUntil(pending, System.nanoTime() + TimeUnit.SECONDS.toNanos(1)));
+            assertTrue(Thread.currentThread().isInterrupted());
+            assertTrue(pending.isCancelled());
+        } finally { Thread.interrupted(); }
     }
 
     @Test

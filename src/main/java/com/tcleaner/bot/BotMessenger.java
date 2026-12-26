@@ -333,6 +333,7 @@ public class BotMessenger {
 
     Message sendOwnerAlert(SendMessage message) throws TelegramApiException {
         awaitBotApiSlot(outgoingChat(message));
+        if (telegramClient instanceof DeadlineTelegramClient bounded) return bounded.executeOnce(message);
         return telegramClient.execute(message);
     }
 
@@ -379,7 +380,7 @@ public class BotMessenger {
         long remaining = deadline - System.nanoTime();
         if (remaining <= 0) throw new TelegramApiException("Interactive Bot API deadline expired");
         if (telegramClient instanceof DeadlineTelegramClient bounded) {
-            return bounded.executeWithin(method, Duration.ofNanos(remaining));
+            return bounded.executeWithin(method, deadline);
         }
         return telegramClient.execute(method);
     }
@@ -388,7 +389,16 @@ public class BotMessenger {
             throws TelegramApiException {
         long left = deadline - System.nanoTime();
         if (left <= margin.toNanos()) throw new TelegramApiException("Interactive Bot API deadline expired");
-        awaitBotApiSlot(outgoingChat(method), Duration.ofNanos(left).minus(margin));
+        // Only the Redis admission runs off-thread. A late slot can never send a payment request.
+        if (botRateRedis != null) {
+            long admissionDeadline = deadline - margin.toNanos();
+            var admission = new java.util.concurrent.FutureTask<Void>(() -> {
+                awaitBotApiSlot(outgoingChat(method), Duration.ofNanos(admissionDeadline - System.nanoTime()));
+                return null;
+            });
+            Thread.startVirtualThread(admission);
+            DeadlineTelegramClient.awaitUntil(admission, admissionDeadline);
+        }
         if (deadline - System.nanoTime() <= margin.toNanos()) {
             throw new TelegramApiException("Interactive Bot API deadline expired");
         }
