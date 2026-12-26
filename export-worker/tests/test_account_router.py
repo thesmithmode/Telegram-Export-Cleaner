@@ -298,6 +298,26 @@ async def test_invalidate_connected_fallback_closes_disables_and_alerts(router):
     router.alert.assert_awaited()
 
 
+async def test_invalid_fallback_does_not_report_primary_recovery_before_cooldown(router):
+    await router.status()
+    await router.pause(0, 5)
+    await asyncio.sleep(0)
+    await router.invalidate(1)
+    await asyncio.sleep(0)
+    assert [call.args[0] for call in router.alert.await_args_list] == [
+        "fallback", "fallback_invalid"
+    ]
+    assert await router.redis.get("tg:account:mode") == b"fallback"
+
+    router.local[0] = 0
+    await router.redis.delete("tg:account:primary:flood_until")
+    await router.status()
+    await router.close()
+    assert [call.args[0] for call in router.alert.await_args_list] == [
+        "fallback", "fallback_invalid", "primary"
+    ]
+
+
 async def test_close_continues_after_one_client_disconnect_fails(router):
     first, second = router.clients
     first.disconnect.side_effect = RuntimeError("dead socket")

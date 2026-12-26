@@ -43,7 +43,7 @@ local previous = redis.call('GET',KEYS[5])
 local keep_maintenance = wait>tonumber(ARGV[5]) or (wait>0 and redis.call('EXISTS',KEYS[4])==1)
 local maintenance_wait = keep_maintenance and wait or 0
 local mode = maintenance_wait>0 and 'maintenance' or
-    (a>0 and available and (b==0 or previous=='fallback') and 'fallback' or 'primary')
+    (a>0 and (previous=='fallback' or (available and b==0)) and 'fallback' or 'primary')
 if maintenance_wait>0 then
     redis.call('SET',KEYS[4],now+maintenance_wait,'PX',maintenance_wait)
 else
