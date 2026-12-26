@@ -76,18 +76,18 @@ class OwnerAlertsTest {
     }
 
     @Test
-    void retriesTransientServerFailureOnceThroughSharedMessenger() throws Exception {
+    void doesNotRetryServerFailureEvenIfNextSendWouldSucceed() throws Exception {
         var serverError = rejected(503, null);
         when(client.execute(any(SendMessage.class)))
                 .thenThrow(serverError).thenReturn(new org.telegram.telegrambots.meta.api.objects.message.Message());
         alerts.failed(7, OwnerAlerts.Fault.PAYMENT);
         alerts.flush();
         alerts.flush(java.time.Instant.MAX);
-        verify(client, times(2)).execute(any(SendMessage.class));
+        verify(client).execute(any(SendMessage.class));
     }
 
     @Test
-    void persistentServerOrTransportFailuresStopAfterOneDelayedRetry() throws Exception {
+    void serverAndTransportFailuresNeverScheduleAnotherSend() throws Exception {
         for (Exception failure : new Exception[]{
                 rejected(503, null),
                 new org.telegram.telegrambots.meta.exceptions.TelegramApiException("timeout"),
@@ -100,7 +100,7 @@ class OwnerAlertsTest {
             verify(client).execute(any(SendMessage.class));
             alerts.flush(java.time.Instant.MAX);
             alerts.flush(java.time.Instant.MAX);
-            verify(client, times(2)).execute(any(SendMessage.class));
+            verify(client).execute(any(SendMessage.class));
         }
     }
 

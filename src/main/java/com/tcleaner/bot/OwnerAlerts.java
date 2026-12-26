@@ -229,18 +229,11 @@ class OwnerAlerts {
             if (allowRetry && Integer.valueOf(429).equals(status) && delay != null && delay >= 1 && delay <= 60) {
                 scheduleRetry(message, delay);
                 log.warn("Owner notification hit Telegram status {}. Retry scheduled after {}s", status, delay);
-            } else if (allowRetry && status != null && status >= 500 && status < 600) {
-                scheduleRetry(message, 2);
-                log.warn("Owner notification hit Telegram status {}. One retry scheduled", status);
             } else {
                 log.warn("Owner notification unavailable (Telegram status {})", status);
             }
         } catch (Exception failure) {
-            if (allowRetry) {
-                scheduleRetry(message, 2);
-            }
-            log.warn("Owner notification unavailable ({}). Retry scheduled: {}",
-                    failure.getClass().getSimpleName(), allowRetry);
+            log.warn("Owner notification unavailable ({})", failure.getClass().getSimpleName());
         }
     }
 
