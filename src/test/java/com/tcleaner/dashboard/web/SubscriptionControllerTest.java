@@ -36,6 +36,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -51,9 +52,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 /**
  * MockMvc-тесты RBAC-матрицы {@code /dashboard/api/subscriptions/**}.
- * Аутентификация моделируется через {@code SecurityMockMvcRequestPostProcessors.user(...)},
- * который кладёт готовый {@link DashboardUserDetails} напрямую в SecurityContext —
- * тот же подход, что в {@link DashboardApiControllerTest}.
+ * Реальный доступ проверяется через {@code user(...)}, область видимости данных
+ * внутри контроллера — через {@link DashboardTestUsers#controllerPrincipal}.
  * {@link SubscriptionService} подменяется {@code @MockitoBean}: поведение задаётся per-test.
  */
 @SpringBootTest
@@ -76,14 +76,53 @@ class SubscriptionControllerTest {
     private static final DashboardUserDetails USER_2  = DashboardTestUsers.user("bob",   2L);
     private static final DashboardUserDetails UNBOUND = DashboardTestUsers.unboundUser();
 
+    private static ChatSubscription archivedSubscription() {
+        var sub = stubSubscription(42, 1);
+        sub.setStatus(SubscriptionStatus.ARCHIVED);
+        sub.setVersion(9007199254740993L);
+        return sub;
+    }
+
+    @Test
+    void archiveRequiresVerifiedDashboardOwner() throws Exception {
+        mockMvc.perform(get("/dashboard/api/subscriptions").with(user(USER_1))
+                        .param("page", "0").param("status", "ARCHIVED"))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(patch("/dashboard/api/subscriptions/42/restore").with(user(USER_1)).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"version\":\"7\"}"))
+                .andExpect(status().isForbidden());
+        verify(subscriptionRepository, never()).findAllByBotUserIdAndStatus(anyLong(), any(), any(Pageable.class));
+        verify(subscriptionService, never()).restore(anyLong(), anyLong(), anyLong());
+    }
+
+    @Test
+    void dashboardOwnerListsAndRestoresArchivedRevision() throws Exception {
+        var archived = archivedSubscription();
+        when(subscriptionRepository.findAllByStatus(eq(SubscriptionStatus.ARCHIVED), any(Pageable.class)))
+                .thenReturn(new PageImpl<>(List.of(archived)));
+        when(subscriptionRepository.countByStatus(SubscriptionStatus.ARCHIVED)).thenReturn(1L);
+        mockMvc.perform(get("/dashboard/api/subscriptions").with(user(ADMIN))
+                        .param("page", "0").param("status", "ARCHIVED"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.counts.ALL").value(1))
+                .andExpect(jsonPath("$.content[0].status").value("ARCHIVED"))
+                .andExpect(jsonPath("$.content[0].version").value("9007199254740993"));
+        when(subscriptionService.findById(42L)).thenReturn(Optional.of(archived));
+        when(subscriptionService.restore(42L, 1L, 9007199254740993L)).thenReturn(stubSubscription(42, 1));
+        mockMvc.perform(patch("/dashboard/api/subscriptions/42/restore").with(user(ADMIN)).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"version\":\"9007199254740993\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("ACTIVE"));
+    }
+
     @Test
     void filtersBeforePaginationAndScopesCountsToUser() throws Exception {
         when(subscriptionRepository.findAllByBotUserIdAndStatus(eq(1L), eq(SubscriptionStatus.ARCHIVED), any(Pageable.class)))
-                .thenReturn(new PageImpl<>(List.of(stubSubscription(42, 1))));
+                .thenReturn(new PageImpl<>(List.of(archivedSubscription())));
         when(subscriptionRepository.countByBotUserIdAndStatus(1L, SubscriptionStatus.ACTIVE)).thenReturn(2L);
         when(subscriptionRepository.countByBotUserIdAndStatus(1L, SubscriptionStatus.PAUSED)).thenReturn(3L);
         when(subscriptionRepository.countByBotUserIdAndStatus(1L, SubscriptionStatus.ARCHIVED)).thenReturn(4L);
-        mockMvc.perform(get("/dashboard/api/subscriptions").with(user(USER_1))
+        mockMvc.perform(get("/dashboard/api/subscriptions").with(DashboardTestUsers.controllerPrincipal(USER_1))
                         .param("page", "0").param("status", "ARCHIVED").param("userId", "2"))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.counts.ALL").value(9))
                 .andExpect(jsonPath("$.counts.ARCHIVED").value(4));
@@ -92,23 +131,23 @@ class SubscriptionControllerTest {
 
     @Test
     void restoreUsesExactVersionAndRejectsOtherOwner() throws Exception {
-        var sub = stubSubscription(42, 1);
+        var sub = archivedSubscription();
         when(subscriptionService.findById(42L)).thenReturn(Optional.of(sub));
-        when(subscriptionService.restore(42L, 1L, 9007199254740993L)).thenReturn(sub);
-        mockMvc.perform(patch("/dashboard/api/subscriptions/42/restore").with(user(USER_1)).with(csrf())
+        when(subscriptionService.restore(42L, 1L, 9007199254740993L)).thenReturn(stubSubscription(42, 1));
+        mockMvc.perform(patch("/dashboard/api/subscriptions/42/restore").with(DashboardTestUsers.controllerPrincipal(USER_1)).with(csrf())
                         .contentType(MediaType.APPLICATION_JSON).content("{\"version\":\"9007199254740993\"}"))
                 .andExpect(status().isOk());
         verify(subscriptionService).restore(42L, 1L, 9007199254740993L);
-        mockMvc.perform(patch("/dashboard/api/subscriptions/42/restore").with(user(USER_2)).with(csrf())
+        mockMvc.perform(patch("/dashboard/api/subscriptions/42/restore").with(DashboardTestUsers.controllerPrincipal(USER_2)).with(csrf())
                         .contentType(MediaType.APPLICATION_JSON).content("{\"version\":\"1\"}"))
                 .andExpect(status().isNotFound());
     }
 
     @Test
     void staleRestoreReturnsConflict() throws Exception {
-        when(subscriptionService.findById(42L)).thenReturn(Optional.of(stubSubscription(42, 1)));
+        when(subscriptionService.findById(42L)).thenReturn(Optional.of(archivedSubscription()));
         when(subscriptionService.restore(42L, 1L, 7L)).thenThrow(new IllegalStateException("stale"));
-        mockMvc.perform(patch("/dashboard/api/subscriptions/42/restore").with(user(USER_1)).with(csrf())
+        mockMvc.perform(patch("/dashboard/api/subscriptions/42/restore").with(user(ADMIN)).with(csrf())
                         .contentType(MediaType.APPLICATION_JSON).content("{\"version\":\"7\"}"))
                 .andExpect(status().isConflict());
     }
