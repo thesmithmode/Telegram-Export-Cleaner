@@ -213,6 +213,7 @@ public class SubscriptionScheduler {
         }
         Instant first = date.atTime(desired).atZone(MSK).toInstant();
         Duration period = Duration.ofHours(sub.getPeriodHours());
+        // Even when an early claim precedes its nominal time, that slot is already taken.
         long intervals = Math.max(1, Duration.between(first, now).dividedBy(period) + 1);
         return first.plus(period.multipliedBy(intervals));
     }

@@ -141,6 +141,22 @@ class SubscriptionSchedulerTest {
     }
 
     @Test
+    void restoreBeforeMidnightDoesNotRepeatAnAlreadyClaimedSlot() {
+        Instant midnight = Instant.parse("2026-03-09T21:00:00Z");
+        var row = ChatSubscription.builder().periodHours(24).desiredTimeMsk("00:00")
+                .lastRunAt(midnight.minusSeconds(300)).build();
+        assertThat(SubscriptionScheduler.nextRestoreSlot(row, midnight.minusSeconds(180)))
+                .isEqualTo(midnight.plus(Duration.ofDays(1)));
+        row.setDesiredTimeMsk("00:04");
+        // 23:55 is outside the early window for 00:04. The next slot is still available.
+        assertThat(SubscriptionScheduler.nextRestoreSlot(row, midnight.minusSeconds(180)))
+                .isEqualTo(midnight.plusSeconds(240));
+        row.setLastRunAt(midnight.minusSeconds(60));
+        assertThat(SubscriptionScheduler.nextRestoreSlot(row, midnight.minusSeconds(30)))
+                .isEqualTo(midnight.plus(Duration.ofDays(1)).plusSeconds(240));
+    }
+
+    @Test
     void midnightEarlyDispatchAndLateEveningDispatchBelongToDifferentDays() {
         Instant previous = Instant.parse("2026-03-09T20:55:00Z");
         var row = ChatSubscription.builder().periodHours(48).desiredTimeMsk("00:00").lastRunAt(previous).build();
