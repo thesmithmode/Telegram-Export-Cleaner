@@ -80,7 +80,7 @@ const node = () => ({children: [], style: {}, addEventListener() {}, appendChild
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(usage.textContent, "Активна · 1/5");
     filter.click(); await new Promise(resolve => setImmediate(resolve));
-    assert.equal(usage.textContent, "Активна · 100");
+    assert.equal(usage.textContent, "Активна · 100/∞");
     filter.click(); await new Promise(resolve => setImmediate(resolve));
     assert.equal(usage.textContent, "");
     filter.click(); await new Promise(resolve => setImmediate(resolve));

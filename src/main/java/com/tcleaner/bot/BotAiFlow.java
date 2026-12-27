@@ -1299,7 +1299,7 @@ public class BotAiFlow implements ScheduledRecapGenerator {
 
     private boolean scheduledBalanceEmpty(long owner, Job job, Flow flow) {
         return job.silent && flow.access != null && !flow.bonus && access(owner).filter(this::emptyBalance)
-                .filter(p -> p.id().equals(flow.access.id())
+                .filter(p -> RecapPasses.GOD.equals(flow.access.id()) || p.id().equals(flow.access.id())
                         || (!p.buckets().isEmpty() && !flow.access.buckets().isEmpty())).isPresent();
     }
 
@@ -1410,7 +1410,9 @@ public class BotAiFlow implements ScheduledRecapGenerator {
                 if (saved.isEmpty() || pass.isEmpty()) {
                     if (quota.cancel(owner, entry.id())) {
                         if (entry.schedule() != null && silentRun(owner, entry.export())) {
-                            scheduledResults.failedByExport(owner, entry.export(), "expired");
+                            boolean depleted = saved.isPresent() && RecapPasses.GOD.equals(entry.order())
+                                    && access(owner).filter(this::emptyBalance).isPresent();
+                            scheduledResults.failedByExport(owner, entry.export(), depleted ? "tokens_exhausted" : "expired");
                         } else screen(owner, entry.screen(), label(owner, "expired"),
                                 saved.isPresent() && RecapPasses.GOD.equals(entry.order())
                                         ? List.of(row(label(owner, "return_export"), "ai:export:" + entry.export()))

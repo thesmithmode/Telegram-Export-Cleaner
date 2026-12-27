@@ -311,8 +311,8 @@
             const pages = data.totalPages ?? 1;
             const usage = document.getElementById("schedule-usage");
             if (usage) {
-                usage.textContent = data.scheduleUnlimited === true ? I18N.statusActive + " · " + data.activeCount
-                    : data.scheduleLimit != null ? I18N.statusActive + " · " + data.activeCount + "/" + data.scheduleLimit : "";
+                const limit = data.scheduleUnlimited === true ? "∞" : data.scheduleLimit;
+                usage.textContent = limit == null ? "" : I18N.statusActive + " · " + data.activeCount + "/" + limit;
             }
             // Deleting the final row can remove the current page.
             if (page > 0 && page >= pages) {

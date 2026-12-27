@@ -191,7 +191,8 @@ class RecapQuota {
                 return FREE;
             }
             boolean legacy = legacyOrder(job.order);
-            int cost = legacy && job.ceiling == 1 ? 1 : points(tokens, 0);
+            int cost = points(tokens, 0);
+            if (legacy && job.ceiling == 1) cost = 1;
             if (cost > job.ceiling) {
                 if (job.followup && !legacy) throw new QuoteIncreased(cost);
                 throw new RecapPasses.Exhausted();
