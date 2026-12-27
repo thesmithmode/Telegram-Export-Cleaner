@@ -25,6 +25,8 @@ class BotTranslationCompletenessTest {
     @Test
     void allLiteralBotKeysArePresentInTheBaseCatalog() throws Exception {
         Properties english = read("");
+        assertThat(english.stringPropertyNames()).contains("bot.subui.archive_button", "bot.subui.archive",
+                "bot.subui.archive_empty", "bot.subui.archived", "bot.subui.resume");
         var key = Pattern.compile("\"(bot\\.[a-z][a-z0-9_]*(?:\\.[a-z0-9_]+)+)\"");
         // These two bot.* strings are metric names, not user-facing copy.
         var metrics = Set.of("bot.consume.errors", "bot.consume.overload.dropped");
@@ -37,6 +39,18 @@ class BotTranslationCompletenessTest {
             }
         }
         assertThat(missing).as("Bot strings missing from all catalogs").isEmpty();
+    }
+
+    @ParameterizedTest
+    @EnumSource(BotLanguage.class)
+    void archiveNoticesPointToTheLocalizedRestoreAction(BotLanguage language) throws Exception {
+        Properties catalog = read(language == BotLanguage.EN ? "" : "_" + language.getLocale());
+        for (String key : Set.of("bot.sub.archived", "bot.sub.archived.batch")) {
+            assertThat(catalog.getProperty(key)).as("%s: %s", language, key)
+                    .containsSubsequence("/subscriptions", catalog.getProperty("bot.subui.archive_button"),
+                            catalog.getProperty("bot.subui.resume"))
+                    .doesNotContain("/subscribe");
+        }
     }
 
     @ParameterizedTest

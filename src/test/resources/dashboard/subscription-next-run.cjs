@@ -9,7 +9,7 @@ const node = () => ({children: [], style: {}, addEventListener() {}, appendChild
         const body = node();
         const rows = [{status: "ACTIVE", desiredTimeMsk, periodHours, lastRunAt, lastSuccessAt: lastRunAt}];
         class Clock extends Date { static now() { return Date.parse(now); } }
-        const document = {createElement: node, addEventListener() {}, querySelector() { return null; },
+        const document = {createElement: node, querySelectorAll: () => [], addEventListener() {}, querySelector() { return null; },
             getElementById: id => id === "subscriptions-body" ? body : null};
         const window = {Dashboard: {onReady: fn => fn(), fetchJson: async () => rows, setCountBadge() {}}};
         vm.runInNewContext(script, {Date: Clock, document, window, setTimeout, clearTimeout});
@@ -28,7 +28,7 @@ const node = () => ({children: [], style: {}, addEventListener() {}, appendChild
         const body = node();
         const timers = [];
         class Clock extends Date { static now() { return Date.parse(now); } }
-        const document = {createElement: node, addEventListener() {}, querySelector() { return null; },
+        const document = {createElement: node, querySelectorAll: () => [], addEventListener() {}, querySelector() { return null; },
             getElementById: id => id === "subscriptions-body" ? body : null};
         const rows = [{status: "ACTIVE", desiredTimeMsk: "14:00", periodHours: 24,
             lastRunAt: run, ...fields}];
@@ -37,6 +37,21 @@ const node = () => ({children: [], style: {}, addEventListener() {}, appendChild
             setTimeout: (fn, delay) => { timers.push(delay); return 1; }, clearTimeout() {}});
         await new Promise(resolve => setImmediate(resolve));
         return {label: body.children[0].children[6].textContent, timers};
+    }
+    const restoreRunAt = "2026-12-24T11:00:00Z";
+    const restored = await render({restoreRunAt, dispatchRevoked: true, lastRunAt: "2025-01-01T11:00:00Z"});
+    assert.equal(restored.label, new Date(restoreRunAt).toLocaleString("ru-RU", {
+        year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", timeZone: "Europe/Moscow"
+    }));
+    for (const [slot, expected] of [
+        ["2026-12-24T06:03:00Z", "2026-12-24T06:05:00Z"],
+        ["2026-12-24T20:59:00Z", "2026-12-24T21:00:00Z"],
+        ["2026-12-23T11:03:00Z", "2026-12-23T11:10:00Z"],
+    ]) {
+        const row = await render({restoreRunAt: slot, dispatchRevoked: true});
+        assert.equal(row.label, new Date(expected).toLocaleString("ru-RU", {
+            year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", timeZone: "Europe/Moscow"
+        }), "first eligible scheduler tick for " + slot);
     }
     const completed = await render({lastSuccessAt: run});
     const revoked = await render({dispatchRevoked: true});

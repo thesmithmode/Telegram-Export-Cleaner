@@ -65,6 +65,10 @@ public class ChatSubscription {
     @Column(name = "limit_pause_order")
     private String limitPauseOrder;
 
+    /** First scheduled slot after archive restoration. Consumed atomically with the run claim. */
+    @Column(name = "restore_run_at")
+    private Instant restoreRunAt;
+
     @Column(name = "last_run_at")
     private Instant lastRunAt;
 

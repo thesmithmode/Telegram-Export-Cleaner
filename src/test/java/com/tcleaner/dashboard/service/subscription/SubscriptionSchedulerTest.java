@@ -97,6 +97,77 @@ class SubscriptionSchedulerTest {
     // ------------------------------------------------------------------ тесты
 
     @Test
+    void restorationSkipsPastSlotsIncludingTheCurrentMinuteAndKeepsTheMoscowPhase() {
+        var row = ChatSubscription.builder().periodHours(24).desiredTimeMsk("09:00").build();
+        Instant nine = Instant.parse("2026-03-10T06:00:00Z");
+        Instant tomorrow = nine.plus(Duration.ofDays(1));
+        assertThat(SubscriptionScheduler.nextRestoreSlot(row, nine.minusSeconds(1))).isEqualTo(nine);
+        assertThat(SubscriptionScheduler.nextRestoreSlot(row, nine)).isEqualTo(tomorrow);
+        assertThat(SubscriptionScheduler.nextRestoreSlot(row, nine.plusSeconds(21600))).isEqualTo(tomorrow);
+        row.setLastRunAt(nine.minus(Duration.ofDays(28)));
+        row.setPeriodHours(168);
+        assertThat(SubscriptionScheduler.nextRestoreSlot(row, nine.plusSeconds(1)))
+                .isEqualTo(nine.plus(Duration.ofDays(7)));
+        row.setPeriodHours(24);
+        row.setRestoreRunAt(tomorrow);
+        assertThat(scheduler.isDue(row, nine.plusSeconds(21600))).isFalse();
+        assertThat(scheduler.isDue(row, tomorrow.minusSeconds(1))).isFalse();
+        assertThat(scheduler.isDue(row, tomorrow)).isTrue();
+        row.setLastRunAt(nine.minus(Duration.ofDays(1)));
+        row.setLastSuccessAt(row.getLastRunAt());
+        assertThat(SubscriptionScheduler.rangeStart(row, tomorrow)).isEqualTo(nine);
+        row.setLastRunAt(nine.plusSeconds(60));
+        row.setLastSuccessAt(row.getLastRunAt());
+        assertThat(SubscriptionScheduler.rangeStart(row, tomorrow)).isEqualTo(nine.plusSeconds(61));
+    }
+
+    @Test
+    void lateClaimAfterMidnightKeepsTheEveningSlotDateOnRestore() {
+        // March 10, 00:00 Moscow. The March 9 export was delayed until the next tick.
+        Instant midnight = Instant.parse("2026-03-09T21:00:00Z");
+        var row = ChatSubscription.builder().periodHours(24).desiredTimeMsk("23:59")
+                .lastRunAt(midnight).build();
+        Instant tonight = Instant.parse("2026-03-10T20:59:00Z");
+        assertThat(SubscriptionScheduler.nextRestoreSlot(row, midnight.plusSeconds(60))).isEqualTo(tonight);
+        assertThat(SubscriptionScheduler.nextRestoreSlot(row, tonight)).isEqualTo(tonight.plus(Duration.ofDays(1)));
+        row.setPeriodHours(48);
+        assertThat(SubscriptionScheduler.nextRestoreSlot(row, midnight.plusSeconds(60)))
+                .isEqualTo(tonight.plus(Duration.ofDays(1)));
+        row.setPeriodHours(168);
+        row.setDesiredTimeMsk("20:00");
+        row.setLastRunAt(midnight.plus(Duration.ofHours(1)));
+        assertThat(SubscriptionScheduler.nextRestoreSlot(row, midnight.plus(Duration.ofDays(10))))
+                .isEqualTo(Instant.parse("2026-03-23T17:00:00Z"));
+    }
+
+    @Test
+    void restoreBeforeMidnightDoesNotRepeatAnAlreadyClaimedSlot() {
+        Instant midnight = Instant.parse("2026-03-09T21:00:00Z");
+        var row = ChatSubscription.builder().periodHours(24).desiredTimeMsk("00:00")
+                .lastRunAt(midnight.minusSeconds(300)).build();
+        assertThat(SubscriptionScheduler.nextRestoreSlot(row, midnight.minusSeconds(180)))
+                .isEqualTo(midnight.plus(Duration.ofDays(1)));
+        row.setDesiredTimeMsk("00:04");
+        // 23:55 is outside the early window for 00:04. The next slot is still available.
+        assertThat(SubscriptionScheduler.nextRestoreSlot(row, midnight.minusSeconds(180)))
+                .isEqualTo(midnight.plusSeconds(240));
+        row.setLastRunAt(midnight.minusSeconds(60));
+        assertThat(SubscriptionScheduler.nextRestoreSlot(row, midnight.minusSeconds(30)))
+                .isEqualTo(midnight.plus(Duration.ofDays(1)).plusSeconds(240));
+    }
+
+    @Test
+    void midnightEarlyDispatchAndLateEveningDispatchBelongToDifferentDays() {
+        Instant previous = Instant.parse("2026-03-09T20:55:00Z");
+        var row = ChatSubscription.builder().periodHours(48).desiredTimeMsk("00:00").lastRunAt(previous).build();
+        assertThat(SubscriptionScheduler.nextRestoreSlot(row, previous.plusSeconds(3600)))
+                .isEqualTo(Instant.parse("2026-03-11T21:00:00Z"));
+        row.setDesiredTimeMsk("23:55");
+        assertThat(SubscriptionScheduler.nextRestoreSlot(row, previous.plusSeconds(3600)))
+                .isEqualTo(Instant.parse("2026-03-11T20:55:00Z"));
+    }
+
+    @Test
     void skipsWhenSubscriptionBacklogIsFull() {
         when(jobProducer.getSubscriptionQueueLength()).thenReturn(100L);
 

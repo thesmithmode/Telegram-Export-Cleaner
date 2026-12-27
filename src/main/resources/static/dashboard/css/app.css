@@ -542,6 +542,8 @@ th[data-sort-key].is-sort-asc::after  { content: "▲"; opacity: 1; }
     flex-wrap: wrap;
     margin: 0 0 var(--tec-space-3);
 }
+#subscription-filters { flex-wrap: nowrap; overflow-x: auto; direction: ltr; }
+#subscription-filters button { flex: none; white-space: nowrap; }
 .section-header h1, .section-header h2 { margin: 0; }
 .section-header .count-badge {
     font-family: var(--tec-font-mono);

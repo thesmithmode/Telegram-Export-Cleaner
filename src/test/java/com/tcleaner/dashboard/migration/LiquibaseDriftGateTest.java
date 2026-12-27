@@ -87,7 +87,7 @@ class LiquibaseDriftGateTest {
             assertThat(db.queryForList(indexDefinitions)).containsAll(indexes);
             assertThat(db.queryForObject("""
                     SELECT count(*) FROM chat_subscriptions WHERE id=17 AND bot_user_id=42 AND status='ACTIVE'
-                    AND confirm_token='pending' AND confirm_sent_at='2026-01-31' AND confirm_reminder_at IS NULL
+                    AND confirm_token='pending' AND confirm_sent_at='2026-01-31' AND confirm_reminder_at IS NULL AND restore_run_at IS NULL
                     """, Integer.class)).isOne();
             assertThat(db.queryForObject("PRAGMA integrity_check", String.class)).isEqualTo("ok");
             assertThat(db.queryForList("PRAGMA foreign_key_check")).isEmpty();

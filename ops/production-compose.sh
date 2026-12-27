@@ -177,6 +177,9 @@ try:
         if any(c[1] == "god_mode" for c in db.execute("PRAGMA table_info(export_premium)")):
             if db.execute("SELECT 1 FROM export_premium WHERE god_mode=0 AND history_access=0 LIMIT 1").fetchone():
                 print("god-mode.sql:god-mode-from-lifetime-premium")
+        if any(c[1] == "restore_run_at" for c in db.execute("PRAGMA table_info(chat_subscriptions)")):
+            if db.execute("SELECT 1 FROM chat_subscriptions WHERE restore_run_at IS NOT NULL AND status IS NOT 'ARCHIVED' LIMIT 1").fetchone():
+                print("subscription-restore-run-at")
         if any(c[1] == "dispatch_revoked" for c in db.execute("PRAGMA table_info(chat_subscriptions)")):
             if db.execute("SELECT 1 FROM chat_subscriptions WHERE dispatch_revoked<>0 AND status IS NOT 'ARCHIVED' LIMIT 1").fetchone():
                 print("subscription-resume-revokes-dispatch")
@@ -201,7 +204,7 @@ PYCODE
         for capability in $1; do
           if [ "$capability" = ReceiptFallback.class ]; then
             unzip -l /app/app.jar | grep -Fq "BOOT-INF/classes/com/tcleaner/ai/$capability"
-          elif [ "$capability" = subscription-resume-revokes-dispatch ]; then
+          elif [ "$capability" = subscription-resume-revokes-dispatch ] || [ "$capability" = subscription-restore-run-at ]; then
             unzip -p /app/app.jar BOOT-INF/classes/db/changelog/db.changelog-root.yaml |
               grep -Eq "^[[:space:]]*id:[[:space:]]*$capability$"
           else

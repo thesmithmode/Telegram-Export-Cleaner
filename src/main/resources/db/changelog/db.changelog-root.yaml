@@ -124,3 +124,12 @@ databaseChangeLog:
       rollback:
         - sql:
             sql: ALTER TABLE chat_subscriptions DROP COLUMN confirm_reminder_at
+  - changeSet:
+      id: subscription-restore-run-at
+      author: app
+      changes:
+        - sql:
+            sql: ALTER TABLE chat_subscriptions ADD COLUMN restore_run_at TEXT
+      rollback:
+        - sql:
+            sql: ALTER TABLE chat_subscriptions DROP COLUMN restore_run_at

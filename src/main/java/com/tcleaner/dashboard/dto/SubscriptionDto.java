@@ -22,7 +22,9 @@ public record SubscriptionDto(
         Instant lastConfirmAt,
         Instant confirmSentAt,
         Instant createdAt,
-        Instant updatedAt
+        Instant updatedAt,
+        String version,
+        Instant restoreRunAt
 ) {
 
     public static SubscriptionDto fromEntity(ChatSubscription s) {
@@ -52,7 +54,9 @@ public record SubscriptionDto(
                 s.getLastConfirmAt(),
                 s.getConfirmSentAt(),
                 s.getCreatedAt(),
-                s.getUpdatedAt()
+                s.getUpdatedAt(),
+                s.getVersion() == null ? null : s.getVersion().toString(),
+                s.getRestoreRunAt()
         );
     }
 }

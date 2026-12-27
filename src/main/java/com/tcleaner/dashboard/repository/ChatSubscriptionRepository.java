@@ -59,6 +59,12 @@ public interface ChatSubscriptionRepository extends JpaRepository<ChatSubscripti
             """, nativeQuery = true)
     List<ChatSubscription> renewedSchedules();
 
+    Page<ChatSubscription> findAllByStatus(SubscriptionStatus status, Pageable pageable);
+
+    Page<ChatSubscription> findAllByBotUserIdAndStatus(Long botUserId, SubscriptionStatus status, Pageable pageable);
+
+    long countByStatus(SubscriptionStatus status);
+
     List<ChatSubscription> findAllByBotUserIdAndStatus(Long botUserId, SubscriptionStatus status);
 
     List<ChatSubscription> findAllByBotUserId(Long botUserId);
@@ -103,7 +109,7 @@ public interface ChatSubscriptionRepository extends JpaRepository<ChatSubscripti
     List<ChatSubscription> findDueForArchive(@Param("archiveCutoff") Instant archiveCutoff);
 
     @Modifying(clearAutomatically = true, flushAutomatically = true)
-    @Query("UPDATE ChatSubscription s SET s.lastRunAt = :startedAt, s.dispatchPending = true, s.dispatchRevoked = false, s.updatedAt = :startedAt, "
+    @Query("UPDATE ChatSubscription s SET s.lastRunAt = :startedAt, s.restoreRunAt = null, s.dispatchPending = true, s.dispatchRevoked = false, s.updatedAt = :startedAt, "
             + "s.dispatchFromAt = :fromAt, s.dispatchPeriodHours = s.periodHours, s.dispatchPreserveLinks = s.preserveLinks, "
             + "s.version = s.version + 1 WHERE s.id = :id AND s.version = :expectedVersion AND s.dispatchPending = false "
             + "AND s.status = com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE")

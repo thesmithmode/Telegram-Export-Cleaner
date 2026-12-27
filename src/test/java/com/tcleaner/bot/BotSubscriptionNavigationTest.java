@@ -129,7 +129,7 @@ class BotSubscriptionNavigationTest {
                 .thenReturn(Chat.builder().id(90L).build());
 
         push(BotSubscriptionCommands.OPEN);
-        assertThat(labels()).containsExactly("⏸ @older_chat", "➕ Добавить расписание", "🏠 Главное меню");
+        assertThat(labels()).containsExactly("⏸ @older_chat", "📦 Архив", "➕ Добавить расписание", "🏠 Главное меню");
         click("➕ Добавить расписание");
         Message answer = reply("@channel_new", OWNER, REPLY_MESSAGE);
         answer.setMessageId(94321);
@@ -173,7 +173,7 @@ class BotSubscriptionNavigationTest {
                 Chat.builder().chatIdRaw("@older_chat").build()));
 
         push(BotSubscriptionCommands.OPEN);
-        assertThat(labels()).containsExactly("🟢 @older_chat", "🏠 Главное меню");
+        assertThat(labels()).containsExactly("🟢 @older_chat", "📦 Архив", "🏠 Главное меню");
         click("🟢 @older_chat");
         click("⏸ На паузу");
 
@@ -277,7 +277,7 @@ class BotSubscriptionNavigationTest {
 
         push(BotSubscriptionCommands.OPEN);
 
-        assertThat(labels()).containsExactly("⏸ 8", "🟢 9", "➕ Добавить расписание", "🏠 Главное меню");
+        assertThat(labels()).containsExactly("⏸ 8", "🟢 9", "📦 Архив", "➕ Добавить расписание", "🏠 Главное меню");
     }
 
     @Test
@@ -335,6 +335,63 @@ class BotSubscriptionNavigationTest {
         push(BotSubscriptionCommands.OPEN);
         click("🟢 8");
         verify(messenger).send(OWNER, "Расписание не найдено.");
+    }
+
+    @Test
+    void emptyArchiveReturnsToSchedules() {
+        when(subscriptions.listForUser(OWNER)).thenReturn(List.of());
+        push(BotSubscriptionCommands.OPEN);
+        click("📦 Архив");
+        assertThat(text).contains("Архив расписаний пуст.");
+        click("◀️ Назад");
+        assertThat(labels()).contains("📦 Архив");
+    }
+
+    @Test
+    void archiveIsAvailableWhenEmptyAndPaginates() {
+        var archived = java.util.stream.IntStream.range(0, 12).mapToObj(i ->
+                ChatSubscription.builder().id((long) i + 1).chatRefId((long) i + 100)
+                        .botUserId(OWNER).periodHours(24).desiredTimeMsk("09:00")
+                        .status(SubscriptionStatus.ARCHIVED).version(1L).build()).toList();
+        when(subscriptions.listForUser(OWNER)).thenReturn(archived);
+        push(BotSubscriptionCommands.OPEN);
+        assertThat(labels()).contains("📦 Архив").doesNotContain("📦 100 · 09:00");
+        click("📦 Архив");
+        assertThat(labels()).contains("📦 100 · 09:00", "📦 109 · 09:00", "Далее →");
+        click("Далее →");
+        assertThat(labels()).contains("📦 110 · 09:00", "📦 111 · 09:00", "← Назад")
+                .doesNotContain("📦 109 · 09:00");
+    }
+
+    @Test
+    void restoringUsesTheVersionShownOnTheArchivedCard() {
+        var archived = ChatSubscription.builder().id(3L).chatRefId(8L).botUserId(OWNER)
+                .periodHours(24).desiredTimeMsk("09:00").status(SubscriptionStatus.ARCHIVED).version(7L).build();
+        var active = saved(SubscriptionStatus.ACTIVE);
+        when(subscriptions.listForUser(OWNER)).thenReturn(List.of(archived));
+        when(subscriptions.findOwned(OWNER, 3L)).thenReturn(Optional.of(archived));
+        when(subscriptions.restore(3L, OWNER, 7L)).thenReturn(active);
+        push(BotSubscriptionCommands.OPEN);
+        click("📦 Архив");
+        click("📦 8 · 09:00");
+        archived.setVersion(8L);
+        click("▶️ Возобновить");
+        verify(subscriptions).restore(3L, OWNER, 7L);
+        assertThat(text).contains("Расписание активно");
+    }
+
+    @Test
+    void staleArchivedCardReportsConflict() {
+        var archived = ChatSubscription.builder().id(3L).chatRefId(8L).botUserId(OWNER)
+                .periodHours(24).desiredTimeMsk("09:00").status(SubscriptionStatus.ARCHIVED).version(7L).build();
+        when(subscriptions.listForUser(OWNER)).thenReturn(List.of(archived));
+        when(subscriptions.findOwned(OWNER, 3L)).thenReturn(Optional.of(archived));
+        when(subscriptions.restore(3L, OWNER, 7L)).thenThrow(new IllegalStateException());
+        push(BotSubscriptionCommands.OPEN);
+        click("📦 Архив");
+        click("📦 8 · 09:00");
+        click("▶️ Возобновить");
+        verify(messenger).send(OWNER, i18n.msg(BotLanguage.RU, "bot.subui.conflict"));
     }
 
     @Test

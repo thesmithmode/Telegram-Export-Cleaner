@@ -38,6 +38,7 @@ public class SubscriptionScheduler {
     // Keep the early-start window short; the 5-minute cron can start a job up to
     // roughly 5 minutes before desired time while the low-priority queue protects manual work.
     private static final Duration EARLY_START_BUFFER = Duration.ofMinutes(5);
+    private static final Duration LATE_START_WINDOW = Duration.ofHours(6);
     private static final DateTimeFormatter HHMM = DateTimeFormatter.ofPattern("HH:mm");
 
     private final ChatSubscriptionRepository repository;
@@ -150,7 +151,7 @@ public class SubscriptionScheduler {
                     return false;
                 }
             } else {
-                if (!isInDesiredWindow(sub, now) || !isPeriodElapsed(sub, now)) {
+                if (!isDue(sub, now)) {
                     return false;
                 }
                 from = rangeStart(sub, startedAt);
@@ -186,6 +187,37 @@ public class SubscriptionScheduler {
         }
     }
 
+    boolean isDue(ChatSubscription sub, Instant now) {
+        if (sub.getRestoreRunAt() != null) {
+            return !now.isBefore(sub.getRestoreRunAt());
+        }
+        return isInDesiredWindow(sub, now) && isPeriodElapsed(sub, now);
+    }
+
+    static Instant nextRestoreSlot(ChatSubscription sub, Instant now) {
+        LocalTime desired = LocalTime.parse(sub.getDesiredTimeMsk(), HHMM);
+        Instant previous = anchor(sub);
+        if (previous == null) {
+            var today = now.atZone(MSK).with(desired);
+            return (today.toInstant().isAfter(now) ? today : today.plusDays(1)).toInstant();
+        }
+        // A claim can cross midnight on either side of the scheduled Moscow date.
+        var claim = previous.atZone(MSK);
+        var date = claim.toLocalDate();
+        LocalTime start = desired.minus(EARLY_START_BUFFER);
+        LocalTime end = desired.plus(LATE_START_WINDOW);
+        if (start.isAfter(desired) && !claim.toLocalTime().isBefore(start)) {
+            date = date.plusDays(1);
+        } else if (end.isBefore(desired) && claim.toLocalTime().isBefore(end)) {
+            date = date.minusDays(1);
+        }
+        Instant first = date.atTime(desired).atZone(MSK).toInstant();
+        Duration period = Duration.ofHours(sub.getPeriodHours());
+        // Even when an early claim precedes its nominal time, that slot is already taken.
+        long intervals = Math.max(1, Duration.between(first, now).dividedBy(period) + 1);
+        return first.plus(period.multipliedBy(intervals));
+    }
+
     boolean isInDesiredWindow(ChatSubscription sub, Instant now) {
         return inWindow(sub, now, false);
     }
@@ -194,7 +226,7 @@ public class SubscriptionScheduler {
         LocalTime desired = LocalTime.parse(sub.getDesiredTimeMsk(), HHMM);
         LocalTime current = now.atZone(MSK).toLocalTime();
         LocalTime start = desired.minus(EARLY_START_BUFFER);
-        LocalTime end = desired.plusHours(6);
+        LocalTime end = desired.plus(LATE_START_WINDOW);
         // At 00:00–00:04 the early buffer opens yesterday. A recurring slot stays
         // open through today, with the elapsed-period check preventing an extra run.
         if (start.isAfter(desired) && !firstRun) {
@@ -248,7 +280,11 @@ public class SubscriptionScheduler {
         if (previous != null && success != null && !success.isBefore(previous)
                 && (failure == null || failure.isBefore(success))
                 && !previous.isBefore(end.minus(period.multipliedBy(2))) && previous.isBefore(end)) {
-            return previous.truncatedTo(ChronoUnit.SECONDS).plusSeconds(1);
+            Instant from = previous.truncatedTo(ChronoUnit.SECONDS).plusSeconds(1);
+            if (sub.getRestoreRunAt() != null && from.isBefore(end.minus(period))) {
+                return end.minus(period);
+            }
+            return from;
         }
         return end.minus(period);
     }

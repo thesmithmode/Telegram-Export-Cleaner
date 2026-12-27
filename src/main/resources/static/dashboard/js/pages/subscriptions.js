@@ -19,6 +19,7 @@
     const i18nEl = document.getElementById("subs-i18n");
     const I18N = {
         empty:          i18nEl?.dataset.empty         || "Подписок нет",
+        stale:          i18nEl?.dataset.stale || "Расписание изменено или удалено.",
         conflict:       i18nEl?.dataset.conflict       || "Достигнут лимит активных расписаний",
         firstRun:       i18nEl?.dataset.firstRun       || "Ожидается первый запуск",
         inProgress:     i18nEl?.dataset.inProgress     || "Выполняется…",
@@ -78,6 +79,12 @@
 
     function computeNextRun(sub) {
         if (sub.status !== "ACTIVE") return "—";
+        const minute = 60 * 1000;
+        const tick = 5 * minute;
+        if (sub.restoreRunAt) {
+            const earliest = Math.max(Date.parse(sub.restoreRunAt), Date.now());
+            return formatDateMsk(Math.ceil(earliest / tick) * tick);
+        }
         const success = sub.lastSuccessAt ? new Date(sub.lastSuccessAt).getTime() : null;
         const run     = sub.lastRunAt     ? new Date(sub.lastRunAt).getTime()     : null;
         const failure = sub.lastFailureAt ? new Date(sub.lastFailureAt).getTime() : null;
@@ -94,8 +101,6 @@
         if (!anchor) { return I18N.firstRun; }
 
         // Match the five-minute polling cadence and the overnight window.
-        const minute = 60 * 1000;
-        const tick = 5 * minute;
         const scheduled = anchor + sub.periodHours * 60 * minute;
         const earliest = scheduled - tick;
         const next = Math.ceil(Math.max(earliest, Date.now()) / tick) * tick;
@@ -187,8 +192,8 @@
         if (sub.status === "ACTIVE") {
             actCell.appendChild(makeActionBtn(I18N.pause, "btn btn--sm", () => changeSubscription(sub, "pause", I18N.pause)));
         }
-        if (sub.status === "PAUSED") {
-            actCell.appendChild(makeActionBtn(I18N.resume, "btn btn--sm btn--primary", () => changeSubscription(sub, "resume", I18N.resume)));
+        if (sub.status === "PAUSED" || sub.status === "ARCHIVED") {
+            actCell.appendChild(makeActionBtn(I18N.resume, "btn btn--sm btn--primary", () => changeSubscription(sub, sub.status === "ARCHIVED" ? "restore" : "resume", I18N.resume)));
         }
         actCell.appendChild(makeActionBtn(I18N.delete, "btn btn--sm btn--danger", () => changeSubscription(sub, "delete", I18N.delete)));
 
@@ -239,6 +244,7 @@
     // и forceReload летят параллельно, stale ответ не затрёт свежий.
     let _seqNext = 0;
     let _page = 0;
+    let _filter = "ACTIVE";
 
     function renderPager(totalPages) {
         const block = document.getElementById("subscriptions-table-block");
@@ -291,10 +297,17 @@
         _inFlight = true;
         const mySeq = ++_seqNext;
         try {
-            const params = { page, size: 100 };
+            const params = { page, size: 100, status: _filter };
             const data = await fetchJson("/dashboard/api/subscriptions", params);
             if (mySeq !== _seqNext) return;
             const rows = Array.isArray(data) ? data : data.content;
+            document.querySelectorAll("#subscription-filters [data-filter]").forEach(button => {
+                const selected = button.dataset.filter === _filter;
+                button.classList.toggle("btn--primary", selected);
+                button.setAttribute("aria-pressed", String(selected));
+                const count = button.querySelector("[data-count]");
+                if (count && data.counts) count.textContent = data.counts[button.dataset.filter];
+            });
             const pages = data.totalPages ?? 1;
             const usage = document.getElementById("schedule-usage");
             if (usage && data.scheduleLimit != null) usage.textContent = I18N.statusActive + " · " + data.activeCount + "/" + data.scheduleLimit;
@@ -337,16 +350,20 @@
         return window.confirmStarsAction(title, message, { destructive });
     }
 
-    async function mutate(method, url) {
+    async function mutate(method, url, body) {
         const headers = { "Content-Type": "application/json", "Accept": "application/json" };
         if (csrfToken && csrfHeader) { headers[csrfHeader] = csrfToken; }
-        const res = await fetch(url, { method, credentials: "same-origin", headers });
+        const res = await fetch(url, { method, credentials: "same-origin", headers, body: body == null ? undefined : JSON.stringify(body) });
         if (res.status === 401 || res.status === 403) {
             window.location.href = "/dashboard/login";
             throw new Error("Unauthorized");
         }
         if (!res.ok) {
             const body = await res.json().catch(() => ({}));
+            if (url.endsWith("/restore") && body.code !== "SCHEDULE_LIMIT" && [404, 409].includes(res.status)) {
+                await forceReload();
+                throw new Error(I18N.stale);
+            }
             throw new Error(body.code === "SCHEDULE_LIMIT" ? I18N.conflict : body.message || `HTTP ${res.status}`);
         }
         return res;
@@ -366,7 +383,8 @@
             const message = [title + " · #" + id + "?", target, remove && I18N.irreversible].filter(Boolean).join("\n");
             if (!await confirmSubscription(title, message, remove)) return;
             const path = `/dashboard/api/subscriptions/${id}`;
-            await mutate(remove ? "DELETE" : "PATCH", remove ? path : path + "/" + action);
+            await mutate(remove ? "DELETE" : "PATCH", remove ? path : path + "/" + action,
+                action === "restore" ? { version: sub.version } : undefined);
             await forceReload();
         } catch (e) {
             showError(error, e.message);
@@ -458,6 +476,14 @@
     }
 
     // ── Init ───────────────────────────────────────────────────────────────────
+
+    document.querySelectorAll("#subscription-filters [data-filter]").forEach(button => {
+        button.addEventListener("click", () => {
+            _filter = button.dataset.filter;
+            _page = 0;
+            forceReload();
+        });
+    });
 
     function init() {
         const form = document.getElementById("create-subscription-form");
