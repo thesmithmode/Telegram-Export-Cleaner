@@ -227,8 +227,40 @@ class RecapQuotaTest {
         assertThat(quota.free(1).remaining()).isEqualTo(10);
         var stale = enqueue(pass, false);
         db.update("UPDATE export_premium SET god_mode=0 WHERE owner=1");
+        db.update("INSERT INTO recap_free VALUES(1,0,10,0)");
         assertThatThrownBy(() -> quota.reserve(stale, 100)).isInstanceOf(RecapPasses.Exhausted.class);
         quota.release(stale);
+        assertThat(quota.free(1).remaining()).isZero();
+    }
+
+    @Test
+    void revokedSummaryReservesAndRestoresOnlyTheFreeHoldEvenWithAStaleSnapshot() {
+        db.update("INSERT INTO export_premium(owner,actor,god_mode) VALUES(1,'fixture',1)");
+        var job = enqueue(new RecapPasses.Pass(RecapPasses.GOD, 0, Integer.MAX_VALUE, AiVault.MAX_BYTES), false);
+        db.update("UPDATE export_premium SET god_mode=0 WHERE owner=1");
+        quota.reserve(job, 100);
+        assertThat(quota.free(1).remaining()).isEqualTo(9);
+        assertThat(quota.pending().getFirst().order()).isEqualTo(RecapPasses.FREE);
+        db.update("UPDATE export_premium SET god_mode=1 WHERE owner=1");
+        quota.release(job);
+        quota.release(job);
+        assertThat(quota.free(1).remaining()).isEqualTo(10);
+    }
+
+    @Test
+    void revokedQuestionMayUseOnlyAnIncludedBonusAndNeverFallsBackToACharge() {
+        var pass = new RecapPasses.Pass(RecapPasses.GOD, 0, Integer.MAX_VALUE, AiVault.MAX_BYTES);
+        quota.enqueue(1, pass, export, "question", model, true, false, 12, 0);
+        var job = quota.pending().getFirst();
+        assertThatThrownBy(() -> quota.reserve(job, 100)).isInstanceOf(RecapPasses.Exhausted.class);
+        assertThat(quota.free(1).remaining()).isEqualTo(10);
+        db.update("INSERT INTO recap_bonus VALUES(1,?,unixepoch()+300,1)", export);
+        quota.reserve(job, 100);
+        assertThat(quota.bonus(1, export)).isFalse();
+        assertThat(quota.pending().getFirst().bonus()).isTrue();
+        quota.release(job);
+        assertThat(quota.bonus(1, export)).isTrue();
+        assertThat(quota.free(1).remaining()).isEqualTo(10);
     }
 
     @Test

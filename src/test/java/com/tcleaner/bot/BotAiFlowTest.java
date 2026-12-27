@@ -6427,6 +6427,32 @@ class BotAiFlowTest {
     }
 
     @Test
+    void grantDuringTokenCountOverridesAnIncreasedQuestionQuote() throws Exception {
+        var quota = serviceAccess();
+        jdbc.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
+                VALUES ('sub',?,100,100,1048575,unixepoch(),100,'receipt',unixepoch()+3600,'start')
+                """, OWNER);
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        var paid = new RecapPasses.Pass("sub", 2000000000, 100, RecapQuota.MAX_BYTES);
+        when(passes.active(OWNER)).thenReturn(Optional.of(paid));
+        quota.enqueue(OWNER, paid, register(EXPORT), "Question", MODEL, true, false, 1, 0, null, true);
+        var luna = (com.tcleaner.ai.OpenAiRecapService)
+                org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
+        org.mockito.Mockito.doAnswer(call -> {
+            jdbc.update("INSERT INTO export_premium(owner,actor,god_mode) VALUES(?,'admin',1)", OWNER);
+            call.getArgument(2, java.util.function.IntConsumer.class).accept(100000);
+            return new com.tcleaner.ai.OpenAiRecapService.Result("Answer", 100000, 0, 1);
+        }).when(luna).generateService(anyString(), anyString(), any());
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("Answer"), any());
+        assertThat(quota.queued(OWNER)).isFalse();
+        assertThat(jdbc.queryForObject("SELECT remaining FROM recap_orders WHERE id='sub'", Integer.class)).isEqualTo(100);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM recap_usage", Integer.class)).isZero();
+    }
+
+    @Test
     void revokedUnlimitedQueuedJobCannotSpendAReplacementPaidPass() {
         var quota = serviceAccess();
         var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");

@@ -168,47 +168,61 @@ class RecapQuota {
         if (changed != 1) throw new RecapPasses.Exhausted();
     }
 
-    void reserve(Entry job, int tokens) {
-        int cost = RecapPasses.GOD.equals(job.order) || job.bonus ? 0 : FREE.equals(job.order) ? 1 : points(tokens, 0);
-        if (job.ceiling == 1 && cost > 1 && Boolean.TRUE.equals(db.queryForObject(
-                "SELECT EXISTS(SELECT 1 FROM recap_jobs WHERE id=? AND plan_id='legacy')", Boolean.class, job.id))) {
-            cost = 1;
-        }
-        reserveCost(job, cost);
+    static final class QuoteIncreased extends RuntimeException {
+        final int cost;
+        QuoteIncreased(int cost) { this.cost = cost; }
     }
 
-    private void reserveCost(Entry job, int cost) {
-        if (cost > job.ceiling) throw new RecapPasses.Exhausted();
-        tx.executeWithoutResult(status -> {
-            require(db.update("UPDATE recap_jobs SET cost=?,stage='running' WHERE id=? AND stage='queued'", cost, job.id));
-            // The grant may have changed since enqueue. Never debit a newly unlimited account.
-            boolean unlimited = Boolean.TRUE.equals(db.queryForObject(
-                    "SELECT EXISTS(SELECT 1 FROM god_mode WHERE owner=?)", Boolean.class, job.owner));
-            if (unlimited != RecapPasses.GOD.equals(job.order)) throw new RecapPasses.Exhausted();
-            if (unlimited) return;
-            if (FREE.equals(job.order)) {
-                if (!freeEnabled()) throw new RecapPasses.Exhausted();
-                if (job.bonus) {
-                    require(db.update("""
-                            UPDATE recap_bonus SET remaining=remaining-1 WHERE owner=? AND export_id=?
-                              AND remaining>0 AND expires>unixepoch()
-                            """, job.owner, job.export));
-                } else {
-                    int available = free(job.owner).remaining();
-                    db.update("""
-                            INSERT INTO recap_free(owner,quota,remaining) VALUES(?,?,?)
-                            ON CONFLICT(owner) DO UPDATE SET quota=excluded.quota,remaining=excluded.remaining,expires=0
-                            WHERE expires>0 AND expires<=unixepoch()
-                            """, job.owner, available, available);
-                    require(db.update("UPDATE recap_free SET remaining=remaining-1 WHERE owner=? AND remaining>0",
-                            job.owner));
-                }
-            } else if (legacyOrder(job.order)) {
-                changePaid(job.owner, job.order, -cost);
-            } else {
-                reserveRecurring(job, cost);
+    String reserve(Entry job, int tokens) {
+        return tx.execute(status -> {
+            // Acquire the SQLite writer before reading rights. The resulting terms belong to this run.
+            require(db.update("UPDATE recap_jobs SET stage='running' WHERE owner=? AND id=? AND stage='queued'",
+                    job.owner, job.id));
+            if (Boolean.TRUE.equals(db.queryForObject(
+                    "SELECT EXISTS(SELECT 1 FROM god_mode WHERE owner=?)", Boolean.class, job.owner))) {
+                require(db.update("""
+                        UPDATE recap_jobs SET order_id=?,plan_id='god',bonus=0,cost=0,period=0,ceiling=0 WHERE id=?
+                        """, RecapPasses.GOD, job.id));
+                return RecapPasses.GOD;
             }
+            if (FREE.equals(job.order) || RecapPasses.GOD.equals(job.order)) {
+                // A God Mode request never approved paid credits or a charge for a question.
+                reserveFree(job, RecapPasses.GOD.equals(job.order) ? job.question : job.bonus);
+                return FREE;
+            }
+            boolean legacy = legacyOrder(job.order);
+            int cost = legacy && job.ceiling == 1 ? 1 : points(tokens, 0);
+            if (cost > job.ceiling) {
+                if (job.followup && !legacy) throw new QuoteIncreased(cost);
+                throw new RecapPasses.Exhausted();
+            }
+            require(db.update("UPDATE recap_jobs SET cost=? WHERE id=?", cost, job.id));
+            if (legacy) changePaid(job.owner, job.order, -cost);
+            else reserveRecurring(job, cost);
+            return job.order;
         });
+    }
+
+    private void reserveFree(Entry job, boolean bonus) {
+        if (!freeEnabled()) throw new RecapPasses.Exhausted();
+        var pass = free(job.owner);
+        if (bonus) {
+            require(db.update("""
+                    UPDATE recap_bonus SET remaining=remaining-1 WHERE owner=? AND export_id=?
+                      AND remaining>0 AND expires>unixepoch()
+                    """, job.owner, job.export));
+        } else {
+            if (FREE.equals(job.order) && job.ceiling < 1) throw new RecapPasses.Exhausted();
+            db.update("""
+                    INSERT INTO recap_free(owner,quota,remaining) VALUES(?,?,?)
+                    ON CONFLICT(owner) DO UPDATE SET quota=excluded.quota,remaining=excluded.remaining,expires=0
+                    WHERE expires>0 AND expires<=unixepoch()
+                    """, job.owner, pass.remaining(), pass.remaining());
+            require(db.update("UPDATE recap_free SET remaining=remaining-1 WHERE owner=? AND remaining>0", job.owner));
+        }
+        require(db.update("""
+                UPDATE recap_jobs SET order_id=?,plan_id='free',bonus=?,cost=?,period=?,ceiling=? WHERE id=?
+                """, FREE, bonus, bonus ? 0 : 1, pass.expires(), bonus ? 0 : 1, job.id));
     }
 
     private boolean legacyOrder(String id) {
@@ -281,18 +295,24 @@ class RecapQuota {
 
     void release(Entry job) {
         tx.executeWithoutResult(status -> {
-            Optional<Integer> held = db.query("DELETE FROM recap_jobs WHERE id=? AND stage='running' RETURNING cost",
-                    (rs, i) -> rs.getInt(1), job.id).stream().findFirst();
+            // The caller can still hold the queued snapshot after a grant or revocation.
+            record Hold(String order, boolean bonus, int cost) {}
+            var held = db.query("""
+                    DELETE FROM recap_jobs WHERE owner=? AND id=? AND stage='running' RETURNING order_id,bonus,cost
+                    """, (rs, i) -> new Hold(rs.getString(1), rs.getBoolean(2), rs.getInt(3)),
+                    job.owner, job.id).stream().findFirst();
             if (held.isEmpty()) {
                 cancel(job.owner, job.id);
-            } else if (RecapPasses.GOD.equals(job.order)) {
-                // No reservation to restore.
-            } else if (job.bonus) {
+                return;
+            }
+            var hold = held.get();
+            if (RecapPasses.GOD.equals(hold.order())) return;
+            if (hold.bonus()) {
                 db.update("UPDATE recap_bonus SET remaining=remaining+1 WHERE owner=? AND export_id=?", job.owner, job.export);
-            } else if (FREE.equals(job.order)) {
+            } else if (FREE.equals(hold.order())) {
                 db.update("UPDATE recap_free SET remaining=remaining+1 WHERE owner=?", job.owner);
             } else {
-                returnPaid(job, held.get());
+                returnPaid(job, hold.cost());
                 db.update("DELETE FROM recap_job_allocations WHERE job_id=?", job.id);
             }
         });
