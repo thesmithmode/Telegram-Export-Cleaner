@@ -705,6 +705,42 @@ class SubscriptionServiceTest {
     }
 
     @Test
+    void reminderInvalidatesOldDispatchSnapshotWithoutCancellingPendingWork() {
+        var sub = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "10:00", null);
+        long id = sub.getId();
+        Instant first = Instant.parse("2026-04-01T10:00:00Z");
+        sub.setConfirmSentAt(first);
+        sub.setConfirmToken("pending");
+        subscriptionRepo.saveAndFlush(sub);
+        assertThat(subscriptionService.mayDispatchPending(id, sub.getVersion())).isFalse();
+        assertThat(subscriptionService.claimRun(id, sub.getVersion())).isTrue();
+        long version = subscriptionRepo.findById(id).orElseThrow().getVersion();
+        assertThat(subscriptionService.mayDispatchPending(id, version)).isTrue();
+
+        Instant now = first.plusSeconds(6 * 3600);
+        assertThat(subscriptionService.claimConfirmationReminder(id, first, now, now.minusSeconds(48 * 3600), first))
+                .isTrue();
+
+        assertThat(subscriptionService.mayDispatchPending(id, version)).isFalse();
+        assertThat(subscriptionService.mayDispatchPending(id, version + 1)).isTrue();
+    }
+
+    @Test
+    void removedScheduleCannotBeClaimedOrDispatchedFromAnOldSnapshot() {
+        var sub = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "10:00", null);
+        long id = sub.getId();
+        subscriptionRepo.flush();
+        assertThat(subscriptionService.claimRun(id, sub.getVersion())).isTrue();
+        var pending = subscriptionRepo.findById(id).orElseThrow();
+        long version = pending.getVersion();
+        subscriptionRepo.delete(pending);
+        subscriptionRepo.flush();
+
+        assertThat(subscriptionService.mayDispatchPending(id, version)).isFalse();
+        assertThat(subscriptionService.claimRun(id, version)).isFalse();
+    }
+
+    @Test
     void onlyOneSchedulerCanClaimTheSameActiveVersion() {
         var sub = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "10:00", null);
         subscriptionRepo.flush();

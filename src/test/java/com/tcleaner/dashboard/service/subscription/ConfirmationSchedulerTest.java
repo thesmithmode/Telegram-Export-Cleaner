@@ -406,6 +406,42 @@ class ConfirmationSchedulerTest {
     }
 
     @Test
+    void failedReminderKeepsOriginalDeadlineAndDoesNotArchiveTheSchedule() {
+        var metrics = new SimpleMeterRegistry();
+        var sender = new ConfirmationScheduler(repository, subscriptionService, messenger,
+                i18n, keyboards, userUpserter, metrics);
+        Instant first = Instant.parse("2026-04-01T10:00:00Z");
+        Instant now = first.plusSeconds(6 * 3600);
+        Instant cutoff = now.minusSeconds(48 * 3600);
+        var row = sub(SUB_ID_1, BOT_USER_ID_1);
+        row.setConfirmSentAt(first);
+        row.setConfirmToken("existing");
+        row.setChatRefId(8L);
+        row.setPeriodHours(24);
+        row.setDesiredTimeMsk("10:30");
+        when(repository.findDueForReminder(cutoff, first)).thenReturn(List.of(row));
+        when(subscriptionService.claimConfirmationReminder(SUB_ID_1, first, now, cutoff, first)).thenReturn(true);
+        when(repository.confirmationChats(any())).thenReturn(List.of(
+                Chat.builder().id(8L).chatIdRaw("x".repeat(100)).topicId(11).build()));
+        when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.EN);
+        when(i18n.msg(BotLanguage.EN, "bot.sub.confirm.reminder")).thenReturn("Reminder");
+        when(i18n.msg(BotLanguage.EN, "bot.subui.period.0")).thenReturn("Daily");
+        var keyboard = mock(InlineKeyboardMarkup.class);
+        when(keyboards.subConfirmKeyboard(BotLanguage.EN, SUB_ID_1, "existing")).thenReturn(keyboard);
+        when(messenger.trySendWithKeyboardOutcome(eq(BOT_USER_ID_1), anyString(), eq(keyboard)))
+                .thenReturn(BotMessenger.SendOutcome.RECIPIENT_UNREACHABLE);
+
+        sender.sendConfirmationReminders(now);
+
+        verify(messenger).trySendWithKeyboardOutcome(BOT_USER_ID_1,
+                "Reminder\n\n" + "x".repeat(95) + "… / 11 · Daily · 10:30 MSK · 2026-04-03 10:00 UTC", keyboard);
+        org.assertj.core.api.Assertions.assertThat(metrics.get("subscription.confirmation.errors").counter().count())
+                .isEqualTo(1.0);
+        verify(subscriptionService).claimConfirmationReminder(SUB_ID_1, first, now, cutoff, first);
+        org.mockito.Mockito.verifyNoMoreInteractions(subscriptionService);
+    }
+
+    @Test
     void aSinglePromptShowsChatTimeAndFrequency() {
         var row = sub(SUB_ID_1, BOT_USER_ID_1);
         row.setChatRefId(8L);
