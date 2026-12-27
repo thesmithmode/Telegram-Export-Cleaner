@@ -15,7 +15,7 @@ REDIS_SUITES = {
     "com.tcleaner.api.IdempotencyKeyFilterIntegrationTest": 6,
 }
 MIGRATION_SUITES = {
-    "com.tcleaner.dashboard.migration.LiquibaseDriftGateTest": 1,
+    "com.tcleaner.dashboard.migration.LiquibaseDriftGateTest": 2,
     "com.tcleaner.dashboard.migration.RecapRedeployTest": 6,
 }
 

@@ -101,16 +101,26 @@ databaseChangeLog:
       file: schedule-renewals.sql
       relativeToChangelogFile: true
   - changeSet:
-      id: subscription-confirm-reminder
+      id: subscription-confirm-reminder-native
       author: app
+      # The retired dev changeset rebuilt the parent and could cascade-delete
+      # schedules. Even an empty child table must still reference the real parent.
+      preConditions:
+        - onFail: HALT
+        - onFailMessage: "Unsafe schedule schema or prior reminder migration. Inspect a backup before upgrading."
+        - sqlCheck:
+            expectedResult: "1"
+            sql: |
+              SELECT count(*) FROM pragma_foreign_key_list('ai_schedules')
+              WHERE "table" = 'chat_subscriptions' AND "from" = 'id' AND "to" = 'id'
+                AND on_delete = 'CASCADE'
+                AND NOT EXISTS (SELECT 1 FROM DATABASECHANGELOG
+                                WHERE ID = 'subscription-confirm-reminder' AND AUTHOR = 'app')
+                AND NOT EXISTS (SELECT 1 FROM pragma_table_info('chat_subscriptions')
+                                WHERE name = 'confirm_reminder_at')
       changes:
-        - addColumn:
-            tableName: chat_subscriptions
-            columns:
-              - column:
-                  name: confirm_reminder_at
-                  type: TEXT
+        - sql:
+            sql: ALTER TABLE chat_subscriptions ADD COLUMN confirm_reminder_at TEXT
       rollback:
-        - dropColumn:
-            tableName: chat_subscriptions
-            columnName: confirm_reminder_at
+        - sql:
+            sql: ALTER TABLE chat_subscriptions DROP COLUMN confirm_reminder_at

@@ -43,11 +43,13 @@ class CiGuards(unittest.TestCase):
         self.assertEqual([p.name for p in tests if f"tests/{p.name}" not in workflow], [])
 
     def test_migration_reports_must_exist_and_have_no_skips(self):
-        for drift, recovery, expected in ((None, 6, 1), (1, 6, 1), (0, 5, 1), (0, 6, 0)):
-            with self.subTest(drift=drift, recovery=recovery), tempfile.TemporaryDirectory() as tmp:
+        for count_drift, drift, recovery, expected in (
+            (2, None, 6, 1), (1, 0, 6, 1), (2, 1, 6, 1), (2, 0, 5, 1), (2, 0, 6, 0)
+        ):
+            with self.subTest(count=count_drift, drift=drift, recovery=recovery), tempfile.TemporaryDirectory() as tmp:
                 reports = Path(tmp, "target", "surefire-reports")
                 reports.mkdir(parents=True)
-                for suite, count, skips in (("LiquibaseDriftGateTest", 1, drift), ("RecapRedeployTest", recovery, 0)):
+                for suite, count, skips in (("LiquibaseDriftGateTest", count_drift, drift), ("RecapRedeployTest", recovery, 0)):
                     if skips is not None:
                         name = f"com.tcleaner.dashboard.migration.{suite}"
                         (reports / f"TEST-{name}.xml").write_text(
