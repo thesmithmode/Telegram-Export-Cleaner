@@ -6587,12 +6587,34 @@ class BotAiFlowTest {
         assertThatThrownBy(() -> startSilent(register(EXPORT))).isInstanceOf(AiVault.Unavailable.class);
     }
 
-    @Test
-    void scheduledBalanceDepletedWhileQueuedFailsWithoutRetryOrCharge() throws Exception {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"free", "revokedInQueue", "revokedDuringCount"})
+    void scheduledBalanceDepletedWhileQueuedFailsWithoutRetryOrCharge(String scenario) throws Exception {
         var quota = serviceAccess();
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        if (!scenario.equals("free")) {
+            jdbc.update("INSERT INTO export_premium(owner,actor,god_mode) VALUES(?,'admin',1)", OWNER);
+            var god = new RecapPasses.Pass(RecapPasses.GOD, 0, Integer.MAX_VALUE, RecapQuota.MAX_BYTES);
+            when(passes.active(OWNER)).thenAnswer(call ->
+                    jdbc.queryForObject("SELECT god_mode FROM export_premium WHERE owner=?", Boolean.class, OWNER)
+                            ? Optional.of(god) : Optional.empty());
+        }
         String export = register(EXPORT);
         var results = startSilent(export);
+        assertThat(quota.pending().getFirst().order())
+                .isEqualTo(scenario.equals("free") ? RecapPasses.FREE : RecapPasses.GOD);
         jdbc.update("INSERT INTO recap_free VALUES(?,0,10,0)", OWNER);
+        if (scenario.equals("revokedInQueue")) {
+            jdbc.update("UPDATE export_premium SET god_mode=0 WHERE owner=?", OWNER);
+        } else if (scenario.equals("revokedDuringCount")) {
+            var luna = (com.tcleaner.ai.OpenAiRecapService)
+                    org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
+            org.mockito.Mockito.doAnswer(call -> {
+                jdbc.update("UPDATE export_premium SET god_mode=0 WHERE owner=?", OWNER);
+                call.getArgument(2, java.util.function.IntConsumer.class).accept(40000);
+                throw new AssertionError("Generation must stop when the reservation fails");
+            }).when(luna).generateService(anyString(), anyString(), any());
+        }
         flow.pumpRecaps();
         awaitAnalysisWorkers();
         var result = results.find(OWNER, "silent").orElseThrow();

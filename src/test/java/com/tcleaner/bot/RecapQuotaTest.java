@@ -408,6 +408,8 @@ class RecapQuotaTest {
         assertThat(quota.legacy(pass)).isTrue();
         quota.enqueue(1,pass,export,"question",model,true,false,1,0);
         var old = quota.pending().getFirst();
+        assertThatThrownBy(() -> quota.reserve(old, 272_001)).isInstanceOf(AiVault.Unavailable.class);
+        assertThat(balance()).isEqualTo(3);
         quota.reserve(old,50_000);
         deliver(old,50_000,0,20);
         assertThat(balance()).isEqualTo(2);
@@ -509,6 +511,26 @@ class RecapQuotaTest {
         quota.release(job);
         assertThat(db.queryForObject("SELECT remaining FROM recap_bonus", Integer.class)).isOne();
         assertThat(quota.free(1).remaining()).isEqualTo(10);
+    }
+
+    @Test
+    void grantingGodModeAfterPaidReservationRefundsAnUndeliveredAnswerExactlyOnce() {
+        db.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
+                VALUES ('sub',1,100,100,1048575,unixepoch(),100,'receipt',unixepoch()+3600,'start')
+                """);
+        var job = enqueue(new RecapPasses.Pass("sub", 2000000000, 100, RecapQuota.MAX_BYTES), false);
+        quota.reserve(job, 100);
+        assertThat(balance()).isEqualTo(99);
+        db.update("INSERT INTO export_premium(owner,actor,god_mode) VALUES(1,'fixture',1)");
+        quota.checkpoint(job, 100, 0, 10, () -> vault.rememberRecap(1, export,
+                new AiVault.Credential("managed", job.order(), true), "question", false, model, "answer"));
+        db.update("UPDATE ai_recap_recovery SET expires_at=1");
+        quota.purge();
+        quota.purge();
+        assertThat(balance()).isEqualTo(100);
+        assertThat(quota.queued(1)).isFalse();
+        assertThat(db.queryForObject("SELECT count(*) FROM recap_usage", Integer.class)).isZero();
     }
 
     @Test
