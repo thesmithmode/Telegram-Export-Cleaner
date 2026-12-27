@@ -467,11 +467,37 @@ class RecapQuotaTest {
     }
 
     @Test
+    void cancellingAPromotedBonusQuestionCannotCreateAnExtraBonus() {
+        db.update("INSERT INTO recap_bonus VALUES(1,?,unixepoch()+300,1)", export);
+        var job = enqueue(quota.free(1), true);
+        db.update("INSERT INTO export_premium(owner,actor,god_mode) VALUES(1,'fixture',1)");
+        quota.reserve(job, 40000);
+        assertThat(db.queryForObject("SELECT bonus FROM recap_jobs", Integer.class)).isZero();
+        quota.release(job);
+        quota.release(job);
+        assertThat(db.queryForObject("SELECT remaining FROM recap_bonus", Integer.class)).isOne();
+        assertThat(quota.free(1).remaining()).isEqualTo(10);
+    }
+
+    @Test
+    void grantingGodModeAfterReservationKeepsTheOriginalFreeCharge() {
+        var job = enqueue(quota.free(1), false);
+        quota.reserve(job, 100);
+        db.update("INSERT INTO export_premium(owner,actor,god_mode) VALUES(1,'fixture',1)");
+        deliver(job, 100, 0, 20);
+        assertThat(quota.free(1).remaining()).isEqualTo(9);
+        assertThat(quota.bonus(1, export)).isTrue();
+        assertThat(db.queryForObject("SELECT delta FROM recap_usage", Integer.class)).isEqualTo(-1);
+    }
+
+    @Test
     void grantedGodModeProtectsFreeAndPaidJobsQueuedBeforeTheGrant() {
         var free = enqueue(quota.free(1), false);
         db.update("INSERT INTO export_premium(owner,actor,god_mode) VALUES(1,'fixture',1)");
-        assertThatThrownBy(() -> quota.reserve(free, 100)).isInstanceOf(RecapPasses.Exhausted.class);
-        quota.release(free);
+        quota.reserve(free, 100);
+        assertThat(db.queryForObject("SELECT order_id FROM recap_jobs", String.class)).isEqualTo(RecapPasses.GOD);
+        deliver(free, 100, 0, 20);
+        assertThat(quota.bonus(1, export)).isFalse();
         assertThat(quota.free(1).remaining()).isEqualTo(10);
         db.update("UPDATE export_premium SET god_mode=0 WHERE owner=1");
         db.update("""
@@ -480,8 +506,11 @@ class RecapQuotaTest {
                 """);
         var paid = enqueue(new RecapPasses.Pass("sub", 2000000000, 100, RecapQuota.MAX_BYTES), false);
         db.update("UPDATE export_premium SET god_mode=1 WHERE owner=1");
-        assertThatThrownBy(() -> quota.reserve(paid, 40000)).isInstanceOf(RecapPasses.Exhausted.class);
-        quota.release(paid);
+        quota.reserve(paid, 40000);
+        assertThat(db.queryForObject("SELECT cost FROM recap_jobs", Integer.class)).isZero();
+        db.update("UPDATE export_premium SET god_mode=0 WHERE owner=1");
+        deliver(paid, 40000, 0, 30);
+        assertThat(db.queryForObject("SELECT count(*) FROM recap_usage", Integer.class)).isZero();
         assertThat(db.queryForObject("SELECT remaining FROM recap_orders WHERE id='sub'", Integer.class)).isEqualTo(100);
         assertThat(db.queryForObject("SELECT count(*) FROM recap_job_allocations", Integer.class)).isZero();
         assertThat(quota.queued(1)).isFalse();

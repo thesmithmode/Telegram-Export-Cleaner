@@ -4044,7 +4044,7 @@ class BotAiFlowTest {
     void zaiCanBeConfiguredAndRecapsTheSelectedExport() {
         var glm = new AiProviders.Model("glm-4.7-flash", 28_000,
                 java.math.BigDecimal.ZERO, java.math.BigDecimal.ZERO);
-        String glmKey = "SyntheticGLM1234567890123456.suffix77";
+        String glmKey = "fixture".repeat(4) + ".sample00";
         var registry = mock(AiProviders.class);
         when(registry.adapters()).thenReturn(List.of(adapter));
         when(registry.get("zai")).thenReturn(adapter);
@@ -6481,6 +6481,49 @@ class BotAiFlowTest {
         org.springframework.test.util.ReflectionTestUtils.setField(flow, "scheduledResults", results);
         flow.start(OWNER, 7, "silent", export, bytes(EXPORT).length, settings);
         return results;
+    }
+
+    @Test
+    void scheduledSummaryGrantedGodModeInQueueStaysFreeThroughDeliveryAfterRevocation() throws Exception {
+        var quota = serviceAccess();
+        String export = register(EXPORT);
+        var results = startSilent(export);
+        assertThat(quota.pending().getFirst().order()).isEqualTo(RecapPasses.FREE);
+        jdbc.update("INSERT INTO export_premium(owner,actor,god_mode) VALUES(?,'admin',1)", OWNER);
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        when(passes.active(OWNER)).thenReturn(Optional.of(
+                new RecapPasses.Pass(RecapPasses.GOD, 0, Integer.MAX_VALUE, RecapQuota.MAX_BYTES)));
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        var ready = results.find(OWNER, "silent").orElseThrow();
+        assertThat(ready.status()).isEqualTo("ready");
+        assertThat(jdbc.queryForObject("SELECT order_id FROM recap_jobs WHERE owner=?", String.class, OWNER))
+                .isEqualTo(RecapPasses.GOD);
+        jdbc.update("UPDATE export_premium SET god_mode=0 WHERE owner=?", OWNER);
+        assertThat(quota.delivered(OWNER, export, ready.deliveryId())).isTrue();
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(10);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM recap_usage", Integer.class)).isZero();
+    }
+
+    @Test
+    void scheduledSummaryLosingGodModeBeforeStartUsesAnAvailableFreeSummary() throws Exception {
+        var quota = serviceAccess();
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        jdbc.update("INSERT INTO export_premium(owner,actor,god_mode) VALUES(?,'admin',1)", OWNER);
+        when(passes.active(OWNER)).thenReturn(Optional.of(
+                new RecapPasses.Pass(RecapPasses.GOD, 0, Integer.MAX_VALUE, RecapQuota.MAX_BYTES)));
+        String export = register(EXPORT);
+        var results = startSilent(export);
+        assertThat(quota.pending().getFirst().order()).isEqualTo(RecapPasses.GOD);
+        jdbc.update("UPDATE export_premium SET god_mode=0 WHERE owner=?", OWNER);
+        when(passes.active(OWNER)).thenReturn(Optional.empty());
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        var ready = results.find(OWNER, "silent").orElseThrow();
+        assertThat(ready.status()).isEqualTo("ready");
+        assertThat(quota.delivered(OWNER, export, ready.deliveryId())).isTrue();
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(9);
+        assertThat(quota.bonus(OWNER, export)).isTrue();
     }
 
     @Test

@@ -3,6 +3,7 @@ package com.tcleaner.dashboard.web;
 import com.tcleaner.ai.AiVault;
 import com.tcleaner.core.TelegramExporter;
 import com.tcleaner.dashboard.DashboardTestUsers;
+import com.tcleaner.dashboard.service.subscription.SubscriptionService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -43,6 +44,7 @@ class StarsAdminControllerTest {
     @Autowired MockMvc mvc;
     @Autowired JdbcTemplate db;
     @Autowired StarsAdminController controller;
+    @Autowired SubscriptionService subscriptions;
     @MockitoBean TelegramExporter exporter;
 
     private static final StarsAdminController.LedgerFilter ALL =
@@ -201,6 +203,29 @@ class StarsAdminControllerTest {
                 .isEqualTo(10);
         assertThat(db.queryForObject("SELECT COUNT(*) FROM recap_usage WHERE owner=88 AND kind='gift'", Integer.class))
                 .isEqualTo(2);
+    }
+
+    @Test
+    void revocationImmediatelyPausesExcessSchedulesWithoutChangingThePaidOrder() throws Exception {
+        db.update("INSERT INTO bot_users(bot_user_id,username,first_seen,last_seen) VALUES(42,'alice','2020','2020')");
+        db.update("""
+                INSERT INTO chats(canonical_chat_id,chat_id_raw,chat_title,first_seen,last_seen,title_seen_at)
+                VALUES('42','42','Current','2026-01-01','2026-01-03','2026-01-03')
+                """);
+        long chat = db.queryForObject("SELECT id FROM chats WHERE canonical_chat_id='42'", Long.class);
+        db.update("UPDATE recap_orders SET schedule_limit=3 WHERE id='invoice-alpha'");
+        for (int i = 0; i < 3; i++) subscriptions.create(42, chat, 24, "09:00", null);
+        db.update("UPDATE recap_orders SET schedule_limit=2 WHERE id='invoice-alpha'");
+        String query = "SELECT * FROM recap_orders WHERE id='invoice-alpha'";
+        var order = db.queryForMap(query);
+        String grant = "{\"owner\":42,\"enabled\":true}";
+        postJson(API + "/god-mode", grant).andExpect(status().isNoContent());
+        assertThat(subscriptions.activeCount(42)).isEqualTo(3);
+        postJson(API + "/god-mode", "{\"owner\":42,\"enabled\":false}").andExpect(status().isNoContent());
+        assertThat(subscriptions.activeCount(42)).isEqualTo(2);
+        postJson(API + "/god-mode", grant).andExpect(status().isNoContent());
+        assertThat(subscriptions.activeCount(42)).isEqualTo(2);
+        assertThat(db.queryForMap(query)).isEqualTo(order);
     }
 
     @Test

@@ -980,6 +980,32 @@ class SubscriptionServiceTest {
     }
 
     @Test
+    void godModeAllowsMoreThanOneHundredSchedulesAndBackgroundDispatch() {
+        jdbc.update("INSERT INTO export_premium(owner,actor,god_mode,history_access) VALUES(?, 'test', 1, 0)", BOT_USER_ID);
+        ChatSubscription last = null;
+        for (int i = 0; i < 101; i++) {
+            last = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null);
+        }
+        subscriptionService.reconcileScheduleLimits();
+        assertThat(subscriptionService.activeCount(BOT_USER_ID)).isEqualTo(101);
+        entityManager.flush();
+        entityManager.clear();
+        var current = subscriptionRepo.findById(last.getId()).orElseThrow();
+        assertThat(subscriptionService.claimRun(current.getId(), current.getVersion())).isTrue();
+        entityManager.clear();
+        current = subscriptionRepo.findById(last.getId()).orElseThrow();
+        assertThat(subscriptionService.mayDispatchPending(current.getId(), current.getVersion())).isTrue();
+        subscriptionService.pause(current.getId());
+        subscriptionService.resume(current.getId());
+        subscriptionService.archive(current.getId());
+        entityManager.flush();
+        entityManager.clear();
+        current = subscriptionRepo.findById(last.getId()).orElseThrow();
+        subscriptionService.restore(current.getId(), BOT_USER_ID, current.getVersion());
+        assertThat(subscriptionService.activeCount(BOT_USER_ID)).isEqualTo(101);
+    }
+
+    @Test
     void limitUsesOnlySettledCurrentNonRefundedPeriods() {
         assertThat(subscriptionService.scheduleLimit(BOT_USER_ID)).isEqualTo(1);
         paidOrder("unpaid-schedule", 9, 1000, false, false);
