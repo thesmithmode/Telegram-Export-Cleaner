@@ -61,3 +61,28 @@ const node = () => ({children: [], style: {}, addEventListener() {}, appendChild
     assert.equal(active.label, "Выполняется…", "new dispatch remains in progress");
     assert.deepEqual(active.timers, [30000], "new dispatch still polls");
 })().catch(error => { console.error(error); process.exitCode = 1; });
+
+// Usage is replaced on every reload, including the administrator's all-user view.
+(async () => {
+    const usage = node();
+    const filter = {dataset: {filter: "ALL"}, classList: {toggle() {}}, setAttribute() {},
+        querySelector() { return null; }, addEventListener(_event, fn) { this.click = fn; }};
+    const replies = [
+        {content: [], totalPages: 1, activeCount: 1, scheduleLimit: 5, scheduleUnlimited: false},
+        {content: [], totalPages: 1, activeCount: 100, scheduleLimit: null, scheduleUnlimited: true},
+        {content: [], totalPages: 1, activeCount: null, scheduleLimit: null, scheduleUnlimited: null},
+        {content: [], totalPages: 1, activeCount: 2, scheduleLimit: 5, scheduleUnlimited: false}
+    ];
+    const document = {createElement: node, querySelectorAll: () => [filter], addEventListener() {},
+        querySelector() { return null; }, getElementById: id => id === "schedule-usage" ? usage : null};
+    const window = {Dashboard: {onReady: fn => fn(), fetchJson: async () => replies.shift(), setCountBadge() {}}};
+    vm.runInNewContext(script, {document, window, setTimeout, clearTimeout});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(usage.textContent, "Активна · 1/5");
+    filter.click(); await new Promise(resolve => setImmediate(resolve));
+    assert.equal(usage.textContent, "Активна · 100");
+    filter.click(); await new Promise(resolve => setImmediate(resolve));
+    assert.equal(usage.textContent, "");
+    filter.click(); await new Promise(resolve => setImmediate(resolve));
+    assert.equal(usage.textContent, "Активна · 2/5");
+})().catch(error => { console.error(error); process.exitCode = 1; });
