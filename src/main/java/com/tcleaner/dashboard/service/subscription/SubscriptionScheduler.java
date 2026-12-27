@@ -38,6 +38,7 @@ public class SubscriptionScheduler {
     // Keep the early-start window short; the 5-minute cron can start a job up to
     // roughly 5 minutes before desired time while the low-priority queue protects manual work.
     private static final Duration EARLY_START_BUFFER = Duration.ofMinutes(5);
+    private static final Duration LATE_START_WINDOW = Duration.ofHours(6);
     private static final DateTimeFormatter HHMM = DateTimeFormatter.ofPattern("HH:mm");
 
     private final ChatSubscriptionRepository repository;
@@ -200,10 +201,15 @@ public class SubscriptionScheduler {
             var today = now.atZone(MSK).with(desired);
             return (today.toInstant().isAfter(now) ? today : today.plusDays(1)).toInstant();
         }
-        // A 23:55 claim for a midnight export belongs to the following Moscow date.
-        var date = previous.atZone(MSK).toLocalDate();
-        if (desired.isBefore(LocalTime.MIDNIGHT.plus(EARLY_START_BUFFER))) {
-            date = previous.plus(EARLY_START_BUFFER).atZone(MSK).toLocalDate();
+        // A claim can cross midnight on either side of the scheduled Moscow date.
+        var claim = previous.atZone(MSK);
+        var date = claim.toLocalDate();
+        LocalTime start = desired.minus(EARLY_START_BUFFER);
+        LocalTime end = desired.plus(LATE_START_WINDOW);
+        if (start.isAfter(desired) && !claim.toLocalTime().isBefore(start)) {
+            date = date.plusDays(1);
+        } else if (end.isBefore(desired) && claim.toLocalTime().isBefore(end)) {
+            date = date.minusDays(1);
         }
         Instant first = date.atTime(desired).atZone(MSK).toInstant();
         Duration period = Duration.ofHours(sub.getPeriodHours());
@@ -219,7 +225,7 @@ public class SubscriptionScheduler {
         LocalTime desired = LocalTime.parse(sub.getDesiredTimeMsk(), HHMM);
         LocalTime current = now.atZone(MSK).toLocalTime();
         LocalTime start = desired.minus(EARLY_START_BUFFER);
-        LocalTime end = desired.plusHours(6);
+        LocalTime end = desired.plus(LATE_START_WINDOW);
         // At 00:00–00:04 the early buffer opens yesterday. A recurring slot stays
         // open through today, with the elapsed-period check preventing an extra run.
         if (start.isAfter(desired) && !firstRun) {

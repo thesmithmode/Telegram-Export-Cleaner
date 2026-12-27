@@ -79,7 +79,12 @@
 
     function computeNextRun(sub) {
         if (sub.status !== "ACTIVE") return "—";
-        if (sub.restoreRunAt) return formatDateMsk(sub.restoreRunAt);
+        const minute = 60 * 1000;
+        const tick = 5 * minute;
+        if (sub.restoreRunAt) {
+            const earliest = Math.max(Date.parse(sub.restoreRunAt), Date.now());
+            return formatDateMsk(Math.ceil(earliest / tick) * tick);
+        }
         const success = sub.lastSuccessAt ? new Date(sub.lastSuccessAt).getTime() : null;
         const run     = sub.lastRunAt     ? new Date(sub.lastRunAt).getTime()     : null;
         const failure = sub.lastFailureAt ? new Date(sub.lastFailureAt).getTime() : null;
@@ -96,8 +101,6 @@
         if (!anchor) { return I18N.firstRun; }
 
         // Match the five-minute polling cadence and the overnight window.
-        const minute = 60 * 1000;
-        const tick = 5 * minute;
         const scheduled = anchor + sub.periodHours * 60 * minute;
         const earliest = scheduled - tick;
         const next = Math.ceil(Math.max(earliest, Date.now()) / tick) * tick;

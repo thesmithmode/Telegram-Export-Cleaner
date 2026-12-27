@@ -43,6 +43,16 @@ const node = () => ({children: [], style: {}, addEventListener() {}, appendChild
     assert.equal(restored.label, new Date(restoreRunAt).toLocaleString("ru-RU", {
         year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", timeZone: "Europe/Moscow"
     }));
+    for (const [slot, expected] of [
+        ["2026-12-24T06:03:00Z", "2026-12-24T06:05:00Z"],
+        ["2026-12-24T20:59:00Z", "2026-12-24T21:00:00Z"],
+        ["2026-12-23T11:03:00Z", "2026-12-23T11:10:00Z"],
+    ]) {
+        const row = await render({restoreRunAt: slot, dispatchRevoked: true});
+        assert.equal(row.label, new Date(expected).toLocaleString("ru-RU", {
+            year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", timeZone: "Europe/Moscow"
+        }), "first eligible scheduler tick for " + slot);
+    }
     const completed = await render({lastSuccessAt: run});
     const revoked = await render({dispatchRevoked: true});
     assert.equal(revoked.label, completed.label, "revoked dispatch must retain the schedule anchor");

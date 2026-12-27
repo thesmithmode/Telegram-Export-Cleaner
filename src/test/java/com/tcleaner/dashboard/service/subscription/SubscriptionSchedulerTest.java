@@ -122,6 +122,25 @@ class SubscriptionSchedulerTest {
     }
 
     @Test
+    void lateClaimAfterMidnightKeepsTheEveningSlotDateOnRestore() {
+        // March 10, 00:00 Moscow. The March 9 export was delayed until the next tick.
+        Instant midnight = Instant.parse("2026-03-09T21:00:00Z");
+        var row = ChatSubscription.builder().periodHours(24).desiredTimeMsk("23:59")
+                .lastRunAt(midnight).build();
+        Instant tonight = Instant.parse("2026-03-10T20:59:00Z");
+        assertThat(SubscriptionScheduler.nextRestoreSlot(row, midnight.plusSeconds(60))).isEqualTo(tonight);
+        assertThat(SubscriptionScheduler.nextRestoreSlot(row, tonight)).isEqualTo(tonight.plus(Duration.ofDays(1)));
+        row.setPeriodHours(48);
+        assertThat(SubscriptionScheduler.nextRestoreSlot(row, midnight.plusSeconds(60)))
+                .isEqualTo(tonight.plus(Duration.ofDays(1)));
+        row.setPeriodHours(168);
+        row.setDesiredTimeMsk("20:00");
+        row.setLastRunAt(midnight.plus(Duration.ofHours(1)));
+        assertThat(SubscriptionScheduler.nextRestoreSlot(row, midnight.plus(Duration.ofDays(10))))
+                .isEqualTo(Instant.parse("2026-03-23T17:00:00Z"));
+    }
+
+    @Test
     void midnightEarlyDispatchAndLateEveningDispatchBelongToDifferentDays() {
         Instant previous = Instant.parse("2026-03-09T20:55:00Z");
         var row = ChatSubscription.builder().periodHours(48).desiredTimeMsk("00:00").lastRunAt(previous).build();
