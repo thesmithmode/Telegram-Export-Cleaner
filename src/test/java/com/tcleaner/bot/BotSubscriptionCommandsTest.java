@@ -6,6 +6,7 @@ import com.tcleaner.dashboard.domain.SubscriptionStatus;
 import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
 import com.tcleaner.dashboard.service.ingestion.ChatUpserter;
 import com.tcleaner.dashboard.repository.ChatRepository;
+import com.tcleaner.dashboard.service.subscription.ScheduleAllowance;
 import com.tcleaner.dashboard.service.subscription.SubscriptionService;
 import org.junit.jupiter.api.Test;
 import org.telegram.telegrambots.meta.api.objects.CallbackQuery;
@@ -28,7 +29,7 @@ class BotSubscriptionCommandsTest {
         var messenger = mock(BotMessenger.class);
         var chats = mock(ChatUpserter.class);
         var subscriptions = mock(SubscriptionService.class);
-        when(subscriptions.scheduleLimit(42L)).thenReturn(5);
+        when(subscriptions.scheduleAllowance(42L)).thenReturn(ScheduleAllowance.limited(5));
         var commands = new BotSubscriptionCommands(subscriptions, chats,
                 mock(ChatRepository.class), users, new ChatEligibilityService(), messenger,
                 new BotI18n(new BotI18nConfig().botMessageSource()), mock(BotKeyboards.class));
@@ -54,7 +55,7 @@ class BotSubscriptionCommandsTest {
         var users = mock(BotUserUpserter.class);
         var messenger = mock(BotMessenger.class);
         var subscriptions = mock(SubscriptionService.class);
-        when(subscriptions.scheduleLimit(42L)).thenReturn(5);
+        when(subscriptions.scheduleAllowance(42L)).thenReturn(ScheduleAllowance.limited(5));
         var commands = new BotSubscriptionCommands(subscriptions, mock(ChatUpserter.class),
                 mock(ChatRepository.class), users, new ChatEligibilityService(), messenger,
                 new BotI18n(new BotI18nConfig().botMessageSource()), mock(BotKeyboards.class));
@@ -70,7 +71,7 @@ class BotSubscriptionCommandsTest {
     @Test
     void commandCreationRequiresLinkChoiceAndReviewConfirmation() {
         var subscriptions = mock(SubscriptionService.class);
-        when(subscriptions.scheduleLimit(42L)).thenReturn(5);
+        when(subscriptions.scheduleAllowance(42L)).thenReturn(ScheduleAllowance.limited(5));
         var chats = mock(ChatUpserter.class);
         var users = mock(BotUserUpserter.class);
         var messenger = mock(BotMessenger.class);
@@ -98,7 +99,7 @@ class BotSubscriptionCommandsTest {
     @Test
     void callbacksAreBoundToOwnerAndCurrentScreenMessage() {
         var subscriptions = mock(SubscriptionService.class);
-        when(subscriptions.scheduleLimit(42L)).thenReturn(5);
+        when(subscriptions.scheduleAllowance(42L)).thenReturn(ScheduleAllowance.limited(5));
         var chats = mock(ChatUpserter.class);
         var users = mock(BotUserUpserter.class);
         var messenger = mock(BotMessenger.class);
@@ -118,7 +119,7 @@ class BotSubscriptionCommandsTest {
     @Test
     void menuCreationWithNoLinksRequiresExplicitReviewAndConfirmation() {
         var subscriptions = mock(SubscriptionService.class);
-        when(subscriptions.scheduleLimit(42L)).thenReturn(5);
+        when(subscriptions.scheduleAllowance(42L)).thenReturn(ScheduleAllowance.limited(5));
         var chats = mock(ChatUpserter.class);
         var users = mock(BotUserUpserter.class);
         var messenger = mock(BotMessenger.class);
@@ -153,7 +154,7 @@ class BotSubscriptionCommandsTest {
     @Test
     void managementCanEditScheduleAndLinksPauseResumeAndConfirmDelete() {
         var subscriptions = mock(SubscriptionService.class);
-        when(subscriptions.scheduleLimit(42L)).thenReturn(5);
+        when(subscriptions.scheduleAllowance(42L)).thenReturn(ScheduleAllowance.limited(5));
         var chats = mock(ChatUpserter.class);
         var users = mock(BotUserUpserter.class);
         var messenger = mock(BotMessenger.class);
@@ -206,7 +207,7 @@ class BotSubscriptionCommandsTest {
     @Test
     void channelPromptIgnoresUnrelatedTextAndHasOneReturnAction() {
         var subscriptions = mock(SubscriptionService.class);
-        when(subscriptions.scheduleLimit(42L)).thenReturn(5);
+        when(subscriptions.scheduleAllowance(42L)).thenReturn(ScheduleAllowance.limited(5));
         var chats = mock(ChatUpserter.class);
         var users = mock(BotUserUpserter.class);
         var messenger = mock(BotMessenger.class);
@@ -233,7 +234,7 @@ class BotSubscriptionCommandsTest {
     @Test
     void invalidChannelReplyCanBeCorrectedAgainstTheRetryPrompt() {
         var subscriptions = mock(SubscriptionService.class);
-        when(subscriptions.scheduleLimit(42L)).thenReturn(5);
+        when(subscriptions.scheduleAllowance(42L)).thenReturn(ScheduleAllowance.limited(5));
         var chats = mock(ChatUpserter.class);
         var users = mock(BotUserUpserter.class);
         var messenger = mock(BotMessenger.class);
@@ -261,7 +262,7 @@ class BotSubscriptionCommandsTest {
     @Test
     void fullScheduleLimitReturnsToTheListWithoutStartingAnotherSchedule() {
         var subscriptions = mock(SubscriptionService.class);
-        when(subscriptions.scheduleLimit(42L)).thenReturn(1);
+        when(subscriptions.scheduleAllowance(42L)).thenReturn(ScheduleAllowance.limited(1));
         var chats = mock(ChatUpserter.class);
         var users = mock(BotUserUpserter.class);
         var messenger = mock(BotMessenger.class);
@@ -282,7 +283,7 @@ class BotSubscriptionCommandsTest {
     @Test
     void unissuedDeleteConfirmationCannotDeleteFromAnEmptyScreen() {
         var subscriptions = mock(SubscriptionService.class);
-        when(subscriptions.scheduleLimit(42L)).thenReturn(5);
+        when(subscriptions.scheduleAllowance(42L)).thenReturn(ScheduleAllowance.limited(5));
         var users = mock(BotUserUpserter.class);
         var messenger = mock(BotMessenger.class);
         var commands = new BotSubscriptionCommands(subscriptions, mock(ChatUpserter.class),
@@ -301,7 +302,7 @@ class BotSubscriptionCommandsTest {
     @Test
     void legacyManagementCommandsStillRouteThroughOwnedScreensAndConfirmDeletion() {
         var subscriptions = mock(SubscriptionService.class);
-        when(subscriptions.scheduleLimit(42L)).thenReturn(5);
+        when(subscriptions.scheduleAllowance(42L)).thenReturn(ScheduleAllowance.limited(5));
         var users = mock(BotUserUpserter.class);
         var messenger = mock(BotMessenger.class);
         var i18n = new BotI18n(new BotI18nConfig().botMessageSource());
@@ -337,7 +338,7 @@ class BotSubscriptionCommandsTest {
     @Test
     void malformedAndForeignSubscriptionTargetsReportErrorsWithoutCreating() {
         var subscriptions = mock(SubscriptionService.class);
-        when(subscriptions.scheduleLimit(42L)).thenReturn(5);
+        when(subscriptions.scheduleAllowance(42L)).thenReturn(ScheduleAllowance.limited(5));
         var chats = mock(ChatUpserter.class);
         var users = mock(BotUserUpserter.class);
         var messenger = mock(BotMessenger.class);
@@ -405,7 +406,7 @@ class BotSubscriptionCommandsTest {
         var users = mock(BotUserUpserter.class);
         var messenger = mock(BotMessenger.class);
         var subscriptions = mock(SubscriptionService.class);
-        when(subscriptions.scheduleLimit(42L)).thenReturn(5);
+        when(subscriptions.scheduleAllowance(42L)).thenReturn(ScheduleAllowance.limited(5));
         var commands = new BotSubscriptionCommands(subscriptions, mock(ChatUpserter.class),
                 mock(ChatRepository.class), users, new ChatEligibilityService(), messenger,
                 new BotI18n(new BotI18nConfig().botMessageSource()), mock(BotKeyboards.class));

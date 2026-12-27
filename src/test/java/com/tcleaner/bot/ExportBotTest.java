@@ -6,6 +6,7 @@ import com.tcleaner.dashboard.events.StatsStreamPublisher;
 import com.tcleaner.dashboard.repository.BotUserRepository;
 import com.tcleaner.dashboard.service.FeedbackService;
 import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
+import com.tcleaner.dashboard.service.subscription.ScheduleAllowance;
 import com.tcleaner.dashboard.service.subscription.SubscriptionService;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
@@ -927,7 +928,7 @@ class ExportBotTest {
 
     @Test
     void subscriptionButtonsReachTheWizardWithoutConsumingOrdinaryExportLinks() {
-        when(subscriptionServiceMock.scheduleLimit(123L)).thenReturn(1);
+        when(subscriptionServiceMock.scheduleAllowance(123L)).thenReturn(ScheduleAllowance.limited(1));
         var chats = mock(com.tcleaner.dashboard.service.ingestion.ChatUpserter.class);
         var chat = com.tcleaner.dashboard.domain.Chat.builder().id(71L).build();
         when(chats.upsert(eq("sample_chat"), eq("@sample_chat"), isNull(), eq("Test Chat"), any()))

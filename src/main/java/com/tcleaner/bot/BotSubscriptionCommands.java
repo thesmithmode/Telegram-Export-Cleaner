@@ -9,6 +9,7 @@ import com.tcleaner.dashboard.domain.SubscriptionStatus;
 import com.tcleaner.dashboard.repository.ChatRepository;
 import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
 import com.tcleaner.dashboard.service.ingestion.ChatUpserter;
+import com.tcleaner.dashboard.service.subscription.ScheduleAllowance;
 import com.tcleaner.dashboard.service.subscription.SubscriptionService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -94,7 +95,7 @@ class BotSubscriptionCommands {
         private long archiveVersion;
         private long activeCount;
         private int listSize;
-        private int scheduleLimit;
+        private ScheduleAllowance scheduleAllowance;
         private String channel;
         private Long subscriptionId;
         private int periodIndex;
@@ -261,7 +262,7 @@ class BotSubscriptionCommands {
 
     private void begin(Flow flow, BotLanguage lang, User user, String[] parts) {
         var visible = visibleSubscriptions(flow.owner);
-        if (activeCount(visible) >= subscriptions.scheduleLimit(flow.owner)) {
+        if (!subscriptions.scheduleAllowance(flow.owner).canAdd(activeCount(visible))) {
             showList(flow, lang);
             return;
         }
@@ -497,7 +498,7 @@ class BotSubscriptionCommands {
         var visible = visibleSubscriptions(flow.owner);
         flow.activeCount = activeCount(visible);
         flow.listSize = visible.size();
-        flow.scheduleLimit = subscriptions.scheduleLimit(flow.owner);
+        flow.scheduleAllowance = subscriptions.scheduleAllowance(flow.owner);
         flow.listPage = Math.max(0, Math.min(flow.listPage, Math.max(0, (visible.size() - 1) / 10)));
         int start = flow.listPage * 10;
         flow.subscriptionId = null;
@@ -640,9 +641,10 @@ class BotSubscriptionCommands {
             case REVIEW_RECAP -> i18n.msg(lang, TEXT + "recap") + recapText(flow, lang, true);
             case REVIEW -> i18n.msg(lang, key, flow.channel, i18n.msg(lang, TEXT + "period." + flow.periodIndex),
                     time(flow), linkValue(lang, flow.links), "") + recapText(flow, lang, true);
-            case EMPTY, LIST -> i18n.msg(lang, key) + "\n" + i18n.msg(lang, TEXT + "usage",
-                    flow.activeCount, flow.scheduleLimit)
-                    + (flow.activeCount >= flow.scheduleLimit ? "\n" + i18n.msg(lang, TEXT + "limit") : "");
+            case EMPTY, LIST -> i18n.msg(lang, key) + "\n" + (flow.scheduleAllowance.unlimited()
+                    ? i18n.msg(lang, TEXT + "usage_unlimited", flow.activeCount)
+                    : i18n.msg(lang, TEXT + "usage", flow.activeCount, flow.scheduleAllowance.limit().orElseThrow()))
+                    + (!flow.scheduleAllowance.canAdd(flow.activeCount) ? "\n" + i18n.msg(lang, TEXT + "limit") : "");
             case REVIEW_SCHEDULE -> i18n.msg(lang, key, i18n.msg(lang, TEXT + "period." + flow.periodIndex), time(flow));
             case DELETE -> i18n.msg(lang, key, chatName(flow, subscription));
             case EDIT_LINKS -> i18n.msg(lang, key, linkValue(lang, subscription.isPreserveLinks()));
@@ -747,8 +749,8 @@ class BotSubscriptionCommands {
 
     private void addListActions(List<List<Choice>> rows, Flow flow, BotLanguage lang) {
         rows.add(List.of(button(lang, "archive_button", "archive")));
-        if (flow.activeCount < flow.scheduleLimit) rows.add(List.of(button(lang, "new", "new")));
-        else if (flow.scheduleLimit < 100 && keyboards.canShowPlans()) rows.add(List.of(button(lang, "plans", "plans")));
+        if (flow.scheduleAllowance.canAdd(flow.activeCount)) rows.add(List.of(button(lang, "new", "new")));
+        else if (flow.scheduleAllowance.limit().orElseThrow() < 100 && keyboards.canShowPlans()) rows.add(List.of(button(lang, "plans", "plans")));
     }
 
     private Choice button(BotLanguage lang, String key, String action) {

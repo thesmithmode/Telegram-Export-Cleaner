@@ -54,11 +54,6 @@ public class BotAiFlow implements ScheduledRecapGenerator {
         RECAP_PROFILE, RECAP_MODEL, EFFORT, SEARCH, REMOVE, RENAME
     }
 
-    private static final class QuoteIncreased extends RuntimeException {
-        final int cost;
-        QuoteIncreased(int cost) { this.cost = cost; }
-    }
-
     private static final class Flow {
         String nonce = UUID.randomUUID().toString();
         final String bindingId = nonce;
@@ -1304,7 +1299,7 @@ public class BotAiFlow implements ScheduledRecapGenerator {
 
     private boolean scheduledBalanceEmpty(long owner, Job job, Flow flow) {
         return job.silent && flow.access != null && !flow.bonus && access(owner).filter(this::emptyBalance)
-                .filter(p -> p.id().equals(flow.access.id())
+                .filter(p -> RecapPasses.GOD.equals(flow.access.id()) || p.id().equals(flow.access.id())
                         || (!p.buckets().isEmpty() && !flow.access.buckets().isEmpty())).isPresent();
     }
 
@@ -1411,16 +1406,17 @@ public class BotAiFlow implements ScheduledRecapGenerator {
                     continue;
                 }
                 var saved = vault.recovery(owner, entry.id());
-                var pass = RecapPasses.FREE.equals(entry.order())
-                        ? java.util.Optional.of(quota.free(owner))
-                        : passes.active(owner).filter(p -> p.id().equals(entry.order())
-                            || (!RecapPasses.GOD.equals(entry.order()) && !p.buckets().isEmpty()
-                                && !quota.legacy(new RecapPasses.Pass(entry.order(), 0, 0, 0))));
+                var pass = queuedPass(entry);
                 if (saved.isEmpty() || pass.isEmpty()) {
                     if (quota.cancel(owner, entry.id())) {
                         if (entry.schedule() != null && silentRun(owner, entry.export())) {
-                            scheduledResults.failedByExport(owner, entry.export(), "expired");
-                        } else screen(owner, entry.screen(), label(owner, "expired"), List.of());
+                            boolean depleted = saved.isPresent() && RecapPasses.GOD.equals(entry.order())
+                                    && access(owner).filter(this::emptyBalance).isPresent();
+                            scheduledResults.failedByExport(owner, entry.export(), depleted ? "tokens_exhausted" : "expired");
+                        } else screen(owner, entry.screen(), label(owner, "expired"),
+                                saved.isPresent() && RecapPasses.GOD.equals(entry.order())
+                                        ? List.of(row(label(owner, "return_export"), "ai:export:" + entry.export()))
+                                        : List.of());
                     }
                     continue;
                 }
@@ -1431,7 +1427,7 @@ public class BotAiFlow implements ScheduledRecapGenerator {
                 flow.screenId = entry.screen();
                 flow.exportId = entry.export();
                 flow.provider = "managed";
-                flow.credential = new AiVault.Credential(flow.provider, entry.order(), true);
+                flow.credential = new AiVault.Credential(flow.provider, pass.get().id(), true);
                 flow.model = saved.get().model();
                 flow.instruction = saved.get().instruction();
                 flow.access = pass.get();
@@ -1452,6 +1448,21 @@ public class BotAiFlow implements ScheduledRecapGenerator {
                 unlockOwner(owner, lock);
             }
         }
+    }
+
+    private java.util.Optional<RecapPasses.Pass> queuedPass(RecapQuota.Entry entry) {
+        long owner = entry.owner();
+        var active = passes.active(owner);
+        if (active.filter(p -> RecapPasses.GOD.equals(p.id())).isPresent()) return active;
+        if (RecapPasses.FREE.equals(entry.order())) return java.util.Optional.of(quota.free(owner));
+        if (RecapPasses.GOD.equals(entry.order())) {
+            var free = quota.free(owner);
+            boolean included = entry.question() ? quota.freeEnabled() && quota.bonus(owner, entry.export())
+                    : free.remaining() > 0;
+            return included ? java.util.Optional.of(free) : java.util.Optional.empty();
+        }
+        return active.filter(p -> p.id().equals(entry.order()) || !p.buckets().isEmpty()
+                && !quota.legacy(new RecapPasses.Pass(entry.order(), 0, 0, 0)));
     }
 
     private void restoreRecap(long owner, int screenId, ResultCard card) {
@@ -2111,9 +2122,12 @@ public class BotAiFlow implements ScheduledRecapGenerator {
 
     private boolean matchesActiveProfile(long owner, Flow flow) {
         if (flow.access != null) {
+            // The queued job's final authorization and any debit happen together in reserve().
+            if (flow.queued != null && RecapPasses.GOD.equals(flow.access.id())) return true;
             if (RecapPasses.FREE.equals(flow.access.id()) && included(owner, flow)) return true;
             return (!managed() || RecapPasses.FREE.equals(flow.access.id()) ? access(owner) : passes.active(owner))
                     .filter(p -> p.remaining() > 0 && (p.id().equals(flow.access.id())
+                            || (flow.queued != null && RecapPasses.GOD.equals(p.id()))
                             || (!flow.access.buckets().isEmpty() && !p.buckets().isEmpty()))).isPresent();
         }
         return availableProfiles(owner).stream().anyMatch(p -> p.credential().equals(flow.credential));
@@ -2486,14 +2500,9 @@ public class BotAiFlow implements ScheduledRecapGenerator {
                         checkActive(job);
                         // Token counting is a separate network request.
                         checkSchedule(owner, job, flow);
-                        if (flow.newQuestion && !flow.bonus && !RecapPasses.GOD.equals(flow.access.id())
-                                && !RecapPasses.FREE.equals(flow.access.id())
-                                && !quota.legacy(flow.access)) {
-                            int actual = RecapQuota.points(tokens, 0);
-                            if (actual > flow.ceiling) throw new QuoteIncreased(actual);
-                        }
                         try {
-                            quota.reserve(flow.queued, tokens);
+                            String source = quota.reserve(flow.queued, tokens);
+                            flow.credential = new AiVault.Credential(flow.provider, source, true);
                         } catch (RecapPasses.Exhausted exhausted) {
                             if (scheduledBalanceEmpty(owner, job, flow)) throw new ScheduledTokensExhausted();
                             throw exhausted;
@@ -2531,7 +2540,7 @@ public class BotAiFlow implements ScheduledRecapGenerator {
                     Arrays.fill(key, (byte) 0);
                 }
             }
-        } catch (QuoteIncreased increased) {
+        } catch (RecapQuota.QuoteIncreased increased) {
             increasedCost = increased.cost;
         } catch (ScheduledTokensExhausted exhausted) {
             reportJob(owner, job, "tokens_exhausted");

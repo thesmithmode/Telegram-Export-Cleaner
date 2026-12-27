@@ -4044,7 +4044,7 @@ class BotAiFlowTest {
     void zaiCanBeConfiguredAndRecapsTheSelectedExport() {
         var glm = new AiProviders.Model("glm-4.7-flash", 28_000,
                 java.math.BigDecimal.ZERO, java.math.BigDecimal.ZERO);
-        String glmKey = "SyntheticGLM1234567890123456.suffix77";
+        String glmKey = "fixture".repeat(4) + ".sample00";
         var registry = mock(AiProviders.class);
         when(registry.adapters()).thenReturn(List.of(adapter));
         when(registry.get("zai")).thenReturn(adapter);
@@ -6427,6 +6427,32 @@ class BotAiFlowTest {
     }
 
     @Test
+    void grantDuringTokenCountOverridesAnIncreasedQuestionQuote() throws Exception {
+        var quota = serviceAccess();
+        jdbc.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires,plan_id)
+                VALUES ('sub',?,100,100,1048575,unixepoch(),100,'receipt',unixepoch()+3600,'start')
+                """, OWNER);
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        var paid = new RecapPasses.Pass("sub", 2000000000, 100, RecapQuota.MAX_BYTES);
+        when(passes.active(OWNER)).thenReturn(Optional.of(paid));
+        quota.enqueue(OWNER, paid, register(EXPORT), "Question", MODEL, true, false, 1, 0, null, true);
+        var luna = (com.tcleaner.ai.OpenAiRecapService)
+                org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
+        org.mockito.Mockito.doAnswer(call -> {
+            jdbc.update("INSERT INTO export_premium(owner,actor,god_mode) VALUES(?,'admin',1)", OWNER);
+            call.getArgument(2, java.util.function.IntConsumer.class).accept(100000);
+            return new com.tcleaner.ai.OpenAiRecapService.Result("Answer", 100000, 0, 1);
+        }).when(luna).generateService(anyString(), anyString(), any());
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        verify(messenger).sendSensitive(eq(OWNER), org.mockito.ArgumentMatchers.contains("Answer"), any());
+        assertThat(quota.queued(OWNER)).isFalse();
+        assertThat(jdbc.queryForObject("SELECT remaining FROM recap_orders WHERE id='sub'", Integer.class)).isEqualTo(100);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM recap_usage", Integer.class)).isZero();
+    }
+
+    @Test
     void revokedUnlimitedQueuedJobCannotSpendAReplacementPaidPass() {
         var quota = serviceAccess();
         var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
@@ -6484,6 +6510,49 @@ class BotAiFlowTest {
     }
 
     @Test
+    void scheduledSummaryGrantedGodModeInQueueStaysFreeThroughDeliveryAfterRevocation() throws Exception {
+        var quota = serviceAccess();
+        String export = register(EXPORT);
+        var results = startSilent(export);
+        assertThat(quota.pending().getFirst().order()).isEqualTo(RecapPasses.FREE);
+        jdbc.update("INSERT INTO export_premium(owner,actor,god_mode) VALUES(?,'admin',1)", OWNER);
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        when(passes.active(OWNER)).thenReturn(Optional.of(
+                new RecapPasses.Pass(RecapPasses.GOD, 0, Integer.MAX_VALUE, RecapQuota.MAX_BYTES)));
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        var ready = results.find(OWNER, "silent").orElseThrow();
+        assertThat(ready.status()).isEqualTo("ready");
+        assertThat(jdbc.queryForObject("SELECT order_id FROM recap_jobs WHERE owner=?", String.class, OWNER))
+                .isEqualTo(RecapPasses.GOD);
+        jdbc.update("UPDATE export_premium SET god_mode=0 WHERE owner=?", OWNER);
+        assertThat(quota.delivered(OWNER, export, ready.deliveryId())).isTrue();
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(10);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM recap_usage", Integer.class)).isZero();
+    }
+
+    @Test
+    void scheduledSummaryLosingGodModeBeforeStartUsesAnAvailableFreeSummary() throws Exception {
+        var quota = serviceAccess();
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        jdbc.update("INSERT INTO export_premium(owner,actor,god_mode) VALUES(?,'admin',1)", OWNER);
+        when(passes.active(OWNER)).thenReturn(Optional.of(
+                new RecapPasses.Pass(RecapPasses.GOD, 0, Integer.MAX_VALUE, RecapQuota.MAX_BYTES)));
+        String export = register(EXPORT);
+        var results = startSilent(export);
+        assertThat(quota.pending().getFirst().order()).isEqualTo(RecapPasses.GOD);
+        jdbc.update("UPDATE export_premium SET god_mode=0 WHERE owner=?", OWNER);
+        when(passes.active(OWNER)).thenReturn(Optional.empty());
+        flow.pumpRecaps();
+        awaitAnalysisWorkers();
+        var ready = results.find(OWNER, "silent").orElseThrow();
+        assertThat(ready.status()).isEqualTo("ready");
+        assertThat(quota.delivered(OWNER, export, ready.deliveryId())).isTrue();
+        assertThat(quota.free(OWNER).remaining()).isEqualTo(9);
+        assertThat(quota.bonus(OWNER, export)).isTrue();
+    }
+
+    @Test
     void scheduledEmptyBalanceFailsWithoutRetryOrCharge() {
         var quota = serviceAccess();
         var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
@@ -6518,12 +6587,34 @@ class BotAiFlowTest {
         assertThatThrownBy(() -> startSilent(register(EXPORT))).isInstanceOf(AiVault.Unavailable.class);
     }
 
-    @Test
-    void scheduledBalanceDepletedWhileQueuedFailsWithoutRetryOrCharge() throws Exception {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"free", "revokedInQueue", "revokedDuringCount"})
+    void scheduledBalanceDepletedWhileQueuedFailsWithoutRetryOrCharge(String scenario) throws Exception {
         var quota = serviceAccess();
+        var passes = (RecapPasses) org.springframework.test.util.ReflectionTestUtils.getField(flow, "passes");
+        if (!scenario.equals("free")) {
+            jdbc.update("INSERT INTO export_premium(owner,actor,god_mode) VALUES(?,'admin',1)", OWNER);
+            var god = new RecapPasses.Pass(RecapPasses.GOD, 0, Integer.MAX_VALUE, RecapQuota.MAX_BYTES);
+            when(passes.active(OWNER)).thenAnswer(call ->
+                    jdbc.queryForObject("SELECT god_mode FROM export_premium WHERE owner=?", Boolean.class, OWNER)
+                            ? Optional.of(god) : Optional.empty());
+        }
         String export = register(EXPORT);
         var results = startSilent(export);
+        assertThat(quota.pending().getFirst().order())
+                .isEqualTo(scenario.equals("free") ? RecapPasses.FREE : RecapPasses.GOD);
         jdbc.update("INSERT INTO recap_free VALUES(?,0,10,0)", OWNER);
+        if (scenario.equals("revokedInQueue")) {
+            jdbc.update("UPDATE export_premium SET god_mode=0 WHERE owner=?", OWNER);
+        } else if (scenario.equals("revokedDuringCount")) {
+            var luna = (com.tcleaner.ai.OpenAiRecapService)
+                    org.springframework.test.util.ReflectionTestUtils.getField(flow, "luna");
+            org.mockito.Mockito.doAnswer(call -> {
+                jdbc.update("UPDATE export_premium SET god_mode=0 WHERE owner=?", OWNER);
+                call.getArgument(2, java.util.function.IntConsumer.class).accept(40000);
+                throw new AssertionError("Generation must stop when the reservation fails");
+            }).when(luna).generateService(anyString(), anyString(), any());
+        }
         flow.pumpRecaps();
         awaitAnalysisWorkers();
         var result = results.find(OWNER, "silent").orElseThrow();
