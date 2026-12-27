@@ -95,8 +95,9 @@ public class SubscriptionService {
     }
 
     @Transactional(readOnly = true)
-    public int scheduleLimit(long owner) {
-        return repository.scheduleLimit(owner);
+    public ScheduleAllowance scheduleAllowance(long owner) {
+        return repository.hasGodMode(owner) ? ScheduleAllowance.unbounded()
+                : ScheduleAllowance.limited(repository.scheduleLimit(owner));
     }
 
     @Transactional(readOnly = true)
@@ -112,7 +113,8 @@ public class SubscriptionService {
 
     // The caller reserves the SQLite writer before checking the allowance and changing rows.
     private void requireAvailableSlot(long owner) {
-        if (activeCount(owner) >= scheduleLimit(owner)) {
+        var allowance = scheduleAllowance(owner);
+        if (!allowance.unlimited() && !allowance.canAdd(activeCount(owner))) {
             throw new ScheduleLimitReached();
         }
     }
@@ -126,10 +128,12 @@ public class SubscriptionService {
         var slots = new java.util.HashMap<Long, Long>();
         for (var row : repository.renewedSchedules()) {
             long owner = row.getBotUserId();
-            long available = slots.computeIfAbsent(owner, id -> scheduleLimit(id) - activeCount(id));
-            if (available > 0) {
+            var allowance = scheduleAllowance(owner);
+            long available = allowance.unlimited() ? 0
+                    : slots.computeIfAbsent(owner, id -> (long) allowance.limit().getAsInt() - activeCount(id));
+            if (allowance.unlimited() || available > 0) {
                 activate(row);
-                slots.put(owner, available - 1);
+                if (!allowance.unlimited()) slots.put(owner, available - 1);
             } else {
                 // A newly chosen schedule has priority, even if a slot opens much later.
                 row.setLimitPauseOrder(null);
@@ -137,8 +141,7 @@ public class SubscriptionService {
         }
     }
 
-    private void reconcileOwner(Long owner, List<ChatSubscription> active) {
-        int limit = repository.scheduleLimit(owner);
+    private void reconcileOwner(Long owner, List<ChatSubscription> active, int limit, String expired) {
         if (active.size() <= limit) {
             return;
         }
@@ -146,7 +149,6 @@ public class SubscriptionService {
                 .comparing(ChatSubscription::getCreatedAt)
                 .thenComparing(ChatSubscription::getId)).toList();
         Instant now = Instant.now();
-        String expired = repository.expiredRenewableOrder(owner);
         for (int i = Math.max(0, limit); i < ordered.size(); i++) {
             var subscription = ordered.get(i);
             subscription.setStatus(SubscriptionStatus.PAUSED);
@@ -159,7 +161,23 @@ public class SubscriptionService {
     }
 
     private void reconcileOwner(long owner) {
-        reconcileOwner(owner, repository.findAllByBotUserIdAndStatus(owner, SubscriptionStatus.ACTIVE));
+        var allowance = scheduleAllowance(owner);
+        if (allowance.unlimited()) return;
+        int limit = allowance.limit().getAsInt();
+        if (activeCount(owner) <= limit) return;
+        reconcileOwner(owner, repository.findAllByBotUserIdAndStatus(owner, SubscriptionStatus.ACTIVE),
+                limit, repository.expiredRenewableOrder(owner));
+    }
+
+    /** Called in the transaction that removes God mode. Ignore stale revocation calls. */
+    @Transactional
+    public void reconcileAfterGodRevocation(long owner) {
+        repository.reserveWriter();
+        var allowance = scheduleAllowance(owner);
+        if (allowance.unlimited()) return;
+        int limit = allowance.limit().getAsInt();
+        if (activeCount(owner) <= limit) return;
+        reconcileOwner(owner, repository.findAllByBotUserIdAndStatus(owner, SubscriptionStatus.ACTIVE), limit, null);
     }
 
     /** Recheck a pending dispatch against the current allowance before sending it. */

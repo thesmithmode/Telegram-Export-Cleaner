@@ -30,6 +30,9 @@ public interface ChatSubscriptionRepository extends JpaRepository<ChatSubscripti
             """, nativeQuery = true)
     int scheduleLimit(@Param("owner") long owner);
 
+    @Query(value = "SELECT EXISTS(SELECT 1 FROM god_mode WHERE owner=:owner)", nativeQuery = true)
+    boolean hasGodMode(@Param("owner") long owner);
+
     long countByBotUserIdAndStatus(Long botUserId, SubscriptionStatus status);
 
     @Query(value = """

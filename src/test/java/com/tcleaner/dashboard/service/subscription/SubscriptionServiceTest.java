@@ -980,18 +980,85 @@ class SubscriptionServiceTest {
     }
 
     @Test
+    void godModeAllowsMoreThanOneHundredSchedulesAndBackgroundDispatch() {
+        jdbc.update("INSERT INTO export_premium(owner,actor,god_mode,history_access) VALUES(?, 'test', 1, 0)", BOT_USER_ID);
+        ChatSubscription last = null;
+        for (int i = 0; i < 101; i++) {
+            last = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null);
+        }
+        subscriptionService.reconcileScheduleLimits();
+        assertThat(subscriptionService.activeCount(BOT_USER_ID)).isEqualTo(101);
+        entityManager.flush();
+        entityManager.clear();
+        var current = subscriptionRepo.findById(last.getId()).orElseThrow();
+        assertThat(subscriptionService.claimRun(current.getId(), current.getVersion())).isTrue();
+        entityManager.clear();
+        current = subscriptionRepo.findById(last.getId()).orElseThrow();
+        assertThat(subscriptionService.mayDispatchPending(current.getId(), current.getVersion())).isTrue();
+        subscriptionService.pause(current.getId());
+        subscriptionService.resume(current.getId());
+        subscriptionService.archive(current.getId());
+        entityManager.flush();
+        entityManager.clear();
+        current = subscriptionRepo.findById(last.getId()).orElseThrow();
+        subscriptionService.restore(current.getId(), BOT_USER_ID, current.getVersion());
+        assertThat(subscriptionService.activeCount(BOT_USER_ID)).isEqualTo(101);
+    }
+
+    @Test
+    void revocationKeepsOldestAndDoesNotTagPausesForRenewal() {
+        jdbc.update("INSERT INTO export_premium(owner,actor,god_mode,history_access) VALUES(?, 'test', 1, 1)", BOT_USER_ID);
+        var first = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null);
+        var second = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null);
+        subscriptionService.reconcileAfterGodRevocation(BOT_USER_ID); // stale invocation
+        assertThat(subscriptionService.activeCount(BOT_USER_ID)).isEqualTo(2);
+        jdbc.update("UPDATE export_premium SET god_mode=0 WHERE owner=?", BOT_USER_ID);
+        subscriptionService.reconcileAfterGodRevocation(BOT_USER_ID);
+        assertThat(subscriptionRepo.findById(first.getId()).orElseThrow().getStatus()).isEqualTo(SubscriptionStatus.ACTIVE);
+        var paused = subscriptionRepo.findById(second.getId()).orElseThrow();
+        assertThat(paused.getStatus()).isEqualTo(SubscriptionStatus.PAUSED);
+        assertThat(paused.getLimitPauseOrder()).isNull();
+        assertThatThrownBy(() -> subscriptionService.resume(second.getId()))
+                .isInstanceOf(SubscriptionService.ScheduleLimitReached.class);
+    }
+
+    @Test
+    void historyOnlyRemainsLimitedAndRevocationUsesPaidAllowance() {
+        jdbc.update("INSERT INTO export_premium(owner,actor,god_mode,history_access) VALUES(?, 'test', 0, 1)", BOT_USER_ID);
+        assertThat(subscriptionService.scheduleAllowance(BOT_USER_ID).unlimited()).isFalse();
+        var first = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null);
+        assertThatThrownBy(() -> subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null))
+                .isInstanceOf(SubscriptionService.ScheduleLimitReached.class);
+        paidOrder("god-paid", 2, 1000, false, true);
+        jdbc.update("UPDATE export_premium SET god_mode=1 WHERE owner=?", BOT_USER_ID);
+        var second = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null);
+        var third = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null);
+        subscriptionService.pause(second.getId());
+        var fourth = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null);
+        subscriptionService.archive(third.getId());
+        var fifth = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null);
+        jdbc.update("UPDATE export_premium SET god_mode=0 WHERE owner=?", BOT_USER_ID);
+        subscriptionService.reconcileAfterGodRevocation(BOT_USER_ID);
+        assertThat(subscriptionRepo.findById(first.getId()).orElseThrow().getStatus()).isEqualTo(SubscriptionStatus.ACTIVE);
+        assertThat(subscriptionRepo.findById(fourth.getId()).orElseThrow().getStatus()).isEqualTo(SubscriptionStatus.ACTIVE);
+        assertThat(subscriptionRepo.findById(fifth.getId()).orElseThrow().getStatus()).isEqualTo(SubscriptionStatus.PAUSED);
+        assertThat(subscriptionRepo.findById(second.getId()).orElseThrow().getStatus()).isEqualTo(SubscriptionStatus.PAUSED);
+        assertThat(subscriptionRepo.findById(third.getId()).orElseThrow().getStatus()).isEqualTo(SubscriptionStatus.ARCHIVED);
+    }
+
+    @Test
     void limitUsesOnlySettledCurrentNonRefundedPeriods() {
-        assertThat(subscriptionService.scheduleLimit(BOT_USER_ID)).isEqualTo(1);
+        assertThat(subscriptionService.scheduleAllowance(BOT_USER_ID).limit().orElseThrow()).isEqualTo(1);
         paidOrder("unpaid-schedule", 9, 1000, false, false);
         paidOrder("refunded-schedule", 8, 1000, true, true);
         paidOrder("expired-schedule", 7, 0, false, true);
         paidOrder("queued-schedule", 6, 2595600, false, true);
-        assertThat(subscriptionService.scheduleLimit(BOT_USER_ID)).isEqualTo(1);
+        assertThat(subscriptionService.scheduleAllowance(BOT_USER_ID).limit().orElseThrow()).isEqualTo(1);
         paidOrder("current-schedule", 3, 2591999, false, true);
         paidOrder("other-current-schedule", 2, 1000, false, true);
-        assertThat(subscriptionService.scheduleLimit(BOT_USER_ID)).isEqualTo(3);
+        assertThat(subscriptionService.scheduleAllowance(BOT_USER_ID).limit().orElseThrow()).isEqualTo(3);
         jdbc.update("UPDATE recap_orders SET refunded=1 WHERE id='current-schedule'");
-        assertThat(subscriptionService.scheduleLimit(BOT_USER_ID)).isEqualTo(2);
+        assertThat(subscriptionService.scheduleAllowance(BOT_USER_ID).limit().orElseThrow()).isEqualTo(2);
     }
 
     @org.junit.jupiter.params.ParameterizedTest
@@ -1183,7 +1250,7 @@ class SubscriptionServiceTest {
     void historicalPaidContractCannotReduceTheFreeAllowance() {
         jdbc.update("UPDATE recap_plans SET schedule_limit=10 WHERE id='free'");
         paidOrder("old", 5, 800, false, true);
-        assertThat(subscriptionService.scheduleLimit(BOT_USER_ID)).isEqualTo(10);
+        assertThat(subscriptionService.scheduleAllowance(BOT_USER_ID).limit().orElseThrow()).isEqualTo(10);
     }
 
     @Test
