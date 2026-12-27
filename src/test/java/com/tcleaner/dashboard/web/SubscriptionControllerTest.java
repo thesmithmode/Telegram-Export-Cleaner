@@ -11,6 +11,7 @@ import com.tcleaner.dashboard.domain.SubscriptionStatus;
 import com.tcleaner.dashboard.dto.CreateSubscriptionRequest;
 import com.tcleaner.dashboard.repository.BotUserRepository;
 import com.tcleaner.dashboard.repository.ChatRepository;
+import com.tcleaner.dashboard.repository.ChatSubscriptionRepository;
 import com.tcleaner.dashboard.service.ingestion.ChatUpserter;
 import com.tcleaner.dashboard.service.subscription.SubscriptionService;
 import org.junit.jupiter.api.DisplayName;
@@ -66,6 +67,7 @@ class SubscriptionControllerTest {
     @MockitoBean private SubscriptionService subscriptionService;
     @MockitoBean private ChatUpserter chatUpserter;
     @MockitoBean private ChatRepository chatRepository;
+    @MockitoBean private ChatSubscriptionRepository subscriptionRepository;
     @MockitoBean private BotUserRepository botUserRepository;
     @MockitoBean private TelegramExporter mockExporter;
 
@@ -73,6 +75,43 @@ class SubscriptionControllerTest {
     private static final DashboardUserDetails USER_1  = DashboardTestUsers.user("alice", 1L);
     private static final DashboardUserDetails USER_2  = DashboardTestUsers.user("bob",   2L);
     private static final DashboardUserDetails UNBOUND = DashboardTestUsers.unboundUser();
+
+    @Test
+    void filtersBeforePaginationAndScopesCountsToUser() throws Exception {
+        when(subscriptionRepository.findAllByBotUserIdAndStatus(eq(1L), eq(SubscriptionStatus.ARCHIVED), any(Pageable.class)))
+                .thenReturn(new PageImpl<>(List.of(stubSubscription(42, 1))));
+        when(subscriptionRepository.countByBotUserIdAndStatus(1L, SubscriptionStatus.ACTIVE)).thenReturn(2L);
+        when(subscriptionRepository.countByBotUserIdAndStatus(1L, SubscriptionStatus.PAUSED)).thenReturn(3L);
+        when(subscriptionRepository.countByBotUserIdAndStatus(1L, SubscriptionStatus.ARCHIVED)).thenReturn(4L);
+        mockMvc.perform(get("/dashboard/api/subscriptions").with(user(USER_1))
+                        .param("page", "0").param("status", "ARCHIVED").param("userId", "2"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.counts.ALL").value(9))
+                .andExpect(jsonPath("$.counts.ARCHIVED").value(4));
+        verify(subscriptionRepository).findAllByBotUserIdAndStatus(eq(1L), eq(SubscriptionStatus.ARCHIVED), any(Pageable.class));
+    }
+
+    @Test
+    void restoreUsesExactVersionAndRejectsOtherOwner() throws Exception {
+        var sub = stubSubscription(42, 1);
+        when(subscriptionService.findById(42L)).thenReturn(Optional.of(sub));
+        when(subscriptionService.restore(42L, 1L, 9007199254740993L)).thenReturn(sub);
+        mockMvc.perform(patch("/dashboard/api/subscriptions/42/restore").with(user(USER_1)).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"version\":\"9007199254740993\"}"))
+                .andExpect(status().isOk());
+        verify(subscriptionService).restore(42L, 1L, 9007199254740993L);
+        mockMvc.perform(patch("/dashboard/api/subscriptions/42/restore").with(user(USER_2)).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"version\":\"1\"}"))
+                .andExpect(status().isNotFound());
+    }
+
+    @Test
+    void staleRestoreReturnsConflict() throws Exception {
+        when(subscriptionService.findById(42L)).thenReturn(Optional.of(stubSubscription(42, 1)));
+        when(subscriptionService.restore(42L, 1L, 7L)).thenThrow(new IllegalStateException("stale"));
+        mockMvc.perform(patch("/dashboard/api/subscriptions/42/restore").with(user(USER_1)).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"version\":\"7\"}"))
+                .andExpect(status().isConflict());
+    }
 
     // ─── Вспомогательные фабрики ────────────────────────────────────────────
 

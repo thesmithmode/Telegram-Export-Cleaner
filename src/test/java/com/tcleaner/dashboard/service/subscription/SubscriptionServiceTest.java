@@ -105,6 +105,8 @@ class SubscriptionServiceTest {
     void restorePreservesSettingsAndConsumesTheSlotOnlyWithTheFirstClaim() {
         var row = subscriptionService.create(BOT_USER_ID, chatRefId, 48, "09:15", null, true);
         long id = row.getId();
+        jdbc.update("INSERT INTO ai_schedules(id,owner,instruction,key_id,revision,enabled_at,last_task) "
+                + "VALUES(?,?,X'0011FF','key','rev',123,'task')", id, BOT_USER_ID);
         Instant previous = Instant.parse("2025-01-03T06:15:00Z");
         row.setLastRunAt(previous);
         row.setDispatchPending(true);
@@ -121,6 +123,9 @@ class SubscriptionServiceTest {
         entityManager.flush();
         entityManager.clear();
         var saved = subscriptionRepo.findById(id).orElseThrow();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM ai_schedules WHERE id=? AND owner=? "
+                + "AND instruction=X'0011FF' AND key_id='key' AND revision='rev' AND enabled_at=123 AND last_task='task'",
+                Integer.class, id, BOT_USER_ID)).isEqualTo(1);
         assertThat(saved.getId()).isEqualTo(restored.getId());
         assertThat(saved.getChatRefId()).isEqualTo(chatRefId);
         assertThat(saved.getStatus()).isEqualTo(SubscriptionStatus.ACTIVE);
@@ -1082,6 +1087,25 @@ class SubscriptionServiceTest {
             resumeStart.countDown();
             assertThat(List.of(c.get(15, java.util.concurrent.TimeUnit.SECONDS),
                     d.get(15, java.util.concurrent.TimeUnit.SECONDS))).containsExactlyInAnyOrder(true, false);
+            var current = subscriptionRepo.findAllByBotUserIdAndStatus(BOT_USER_ID, SubscriptionStatus.ACTIVE).getFirst();
+            subscriptionService.archive(current.getId());
+            long revision = subscriptionRepo.findById(current.getId()).orElseThrow().getVersion();
+            var restoreStart = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.Callable<Boolean> restore = () -> {
+                restoreStart.await();
+                try {
+                    subscriptionService.restore(current.getId(), BOT_USER_ID, revision);
+                    return true;
+                } catch (IllegalStateException e) {
+                    assertThat(e).hasMessage("Archived schedule changed");
+                    return false;
+                }
+            };
+            var bot = workers.submit(restore);
+            var dashboard = workers.submit(restore);
+            restoreStart.countDown();
+            assertThat(List.of(bot.get(15, java.util.concurrent.TimeUnit.SECONDS),
+                    dashboard.get(15, java.util.concurrent.TimeUnit.SECONDS))).containsExactlyInAnyOrder(true, false);
             assertThat(subscriptionRepo.countByBotUserIdAndStatus(BOT_USER_ID, SubscriptionStatus.ACTIVE)).isEqualTo(1);
         } finally {
             workers.shutdownNow();

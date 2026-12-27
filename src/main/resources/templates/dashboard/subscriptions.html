@@ -82,6 +82,12 @@
             <span class="count-badge" data-count-target="subscriptions"></span>
             <select th:replace="~{dashboard/fragments/mobile-sort :: sort('subscriptions-table')}"></select>
         </div>
+        <div id="subscription-filters" class="section-header" role="group" th:attr="aria-label=#{dashboard.subscriptions.filters.label}">
+            <button type="button" class="btn btn--sm" data-filter="ALL"><span th:text="#{dashboard.subscriptions.filters.all}">Все</span> <span data-count="ALL">0</span></button>
+            <button type="button" class="btn btn--sm btn--primary" data-filter="ACTIVE" aria-pressed="true"><span th:text="#{dashboard.subscriptions.filters.active}">Активные</span> <span data-count="ACTIVE">0</span></button>
+            <button type="button" class="btn btn--sm" data-filter="PAUSED"><span th:text="#{dashboard.subscriptions.filters.paused}">На паузе</span> <span data-count="PAUSED">0</span></button>
+            <button type="button" class="btn btn--sm" data-filter="ARCHIVED"><span th:text="#{dashboard.subscriptions.filters.archived}">Архив</span> <span data-count="ARCHIVED">0</span></button>
+        </div>
         <p class="dashboard-text-danger" role="alert" hidden id="subscription-error"></p>
         <div class="table-wrap">
             <table class="data-table compact-table" id="subscriptions-table">
@@ -110,6 +116,7 @@
     <div id="subs-i18n" hidden
          th:attr="data-empty=#{dashboard.subscriptions.empty},
                   data-conflict=#{dashboard.subscriptions.error.conflict},
+                  data-stale=#{dashboard.subscriptions.error.stale},
                   data-first-run=#{dashboard.subscriptions.next_run.first},
                   data-in-progress=#{dashboard.subscriptions.next_run.in_progress},
                   data-status-active=#{dashboard.subscriptions.status.ACTIVE},

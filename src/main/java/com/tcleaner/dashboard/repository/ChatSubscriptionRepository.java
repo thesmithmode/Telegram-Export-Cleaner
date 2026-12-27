@@ -59,6 +59,12 @@ public interface ChatSubscriptionRepository extends JpaRepository<ChatSubscripti
             """, nativeQuery = true)
     List<ChatSubscription> renewedSchedules();
 
+    Page<ChatSubscription> findAllByStatus(SubscriptionStatus status, Pageable pageable);
+
+    Page<ChatSubscription> findAllByBotUserIdAndStatus(Long botUserId, SubscriptionStatus status, Pageable pageable);
+
+    long countByStatus(SubscriptionStatus status);
+
     List<ChatSubscription> findAllByBotUserIdAndStatus(Long botUserId, SubscriptionStatus status);
 
     List<ChatSubscription> findAllByBotUserId(Long botUserId);

@@ -25,6 +25,8 @@ class BotTranslationCompletenessTest {
     @Test
     void allLiteralBotKeysArePresentInTheBaseCatalog() throws Exception {
         Properties english = read("");
+        assertThat(english.stringPropertyNames()).contains("bot.subui.archive_button", "bot.subui.archive",
+                "bot.subui.archive_empty", "bot.subui.archived", "bot.subui.resume");
         var key = Pattern.compile("\"(bot\\.[a-z][a-z0-9_]*(?:\\.[a-z0-9_]+)+)\"");
         // These two bot.* strings are metric names, not user-facing copy.
         var metrics = Set.of("bot.consume.errors", "bot.consume.overload.dropped");

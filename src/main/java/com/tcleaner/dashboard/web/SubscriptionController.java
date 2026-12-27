@@ -6,6 +6,8 @@ import com.tcleaner.dashboard.domain.BotUser;
 import com.tcleaner.dashboard.domain.Chat;
 import com.tcleaner.dashboard.domain.ChatSubscription;
 import com.tcleaner.dashboard.domain.DashboardRole;
+import com.tcleaner.dashboard.domain.SubscriptionStatus;
+import com.tcleaner.dashboard.repository.ChatSubscriptionRepository;
 import com.tcleaner.dashboard.dto.CreateSubscriptionRequest;
 import com.tcleaner.dashboard.dto.SubscriptionDto;
 import com.tcleaner.dashboard.repository.BotUserRepository;
@@ -52,6 +54,7 @@ public class SubscriptionController {
     private static final int ADMIN_LIST_PAGE_SIZE = 500;
 
     private final SubscriptionService subscriptionService;
+    private final ChatSubscriptionRepository subscriptionRepository;
     private final ChatUpserter chatUpserter;
     private final ChatRepository chatRepository;
     private final BotUserRepository botUserRepository;
@@ -59,12 +62,14 @@ public class SubscriptionController {
     private final ChatEligibilityService eligibility;
 
     public SubscriptionController(SubscriptionService subscriptionService,
+                                  ChatSubscriptionRepository subscriptionRepository,
                                   ChatUpserter chatUpserter,
                                   ChatRepository chatRepository,
                                   BotUserRepository botUserRepository,
                                   BotUserAccessPolicy accessPolicy,
                                   ChatEligibilityService eligibility) {
         this.subscriptionService = subscriptionService;
+        this.subscriptionRepository = subscriptionRepository;
         this.chatUpserter = chatUpserter;
         this.chatRepository = chatRepository;
         this.botUserRepository = botUserRepository;
@@ -77,14 +82,15 @@ public class SubscriptionController {
         return ResponseEntity.status(CONFLICT).body(Map.of("code", "SCHEDULE_LIMIT"));
     }
 
-    public record SubscriptionPage(List<SubscriptionDto> content, int number, int totalPages, long totalElements, Long activeCount, Integer scheduleLimit) {}
+    public record SubscriptionPage(List<SubscriptionDto> content, int number, int totalPages, long totalElements, Long activeCount, Integer scheduleLimit, Map<String, Long> counts) {}
 
     @GetMapping(params = "page")
     public SubscriptionPage listPage(
             @AuthenticationPrincipal DashboardUserDetails principal,
             @RequestParam int page,
             @RequestParam(defaultValue = "100") int size,
-            @RequestParam(required = false) Long userId) {
+            @RequestParam(required = false) Long userId,
+            @RequestParam(required = false) String status) {
         if (principal.getDashboardRole() != DashboardRole.ADMIN) {
             requireBoundUser(principal);
             userId = principal.getBotUserId();
@@ -94,12 +100,31 @@ public class SubscriptionController {
             throw new ResponseStatusException(BAD_REQUEST, "Invalid subscription page");
         }
         var request = PageRequest.of(page, pageSize, Sort.by(Sort.Direction.DESC, "id"));
-        var result = userId == null ? subscriptionService.listAll(request)
-                : subscriptionService.listForUser(userId, request);
+        SubscriptionStatus filter = null;
+        if (status != null && !status.equals("ALL")) {
+            try { filter = SubscriptionStatus.valueOf(status); }
+            catch (IllegalArgumentException e) { throw new ResponseStatusException(BAD_REQUEST, "Invalid subscription status"); }
+        }
+        var result = filter == null ? (userId == null ? subscriptionService.listAll(request)
+                : subscriptionService.listForUser(userId, request))
+                : (userId == null ? subscriptionRepository.findAllByStatus(filter, request)
+                : subscriptionRepository.findAllByBotUserIdAndStatus(userId, filter, request));
+        Map<String, Long> counts = null;
+        if (status != null) {
+            long active = count(userId, SubscriptionStatus.ACTIVE);
+            long paused = count(userId, SubscriptionStatus.PAUSED);
+            long archived = count(userId, SubscriptionStatus.ARCHIVED);
+            counts = Map.of("ALL", active + paused + archived, "ACTIVE", active, "PAUSED", paused, "ARCHIVED", archived);
+        }
         return new SubscriptionPage(toDtoList(result.getContent()), result.getNumber(),
                 result.getTotalPages(), result.getTotalElements(),
-                userId == null ? null : subscriptionService.activeCount(userId),
-                userId == null ? null : subscriptionService.scheduleLimit(userId));
+                userId == null ? null : (counts == null ? subscriptionService.activeCount(userId) : counts.get("ACTIVE")),
+                userId == null ? null : subscriptionService.scheduleLimit(userId), counts);
+    }
+
+    private long count(Long userId, SubscriptionStatus status) {
+        return userId == null ? subscriptionRepository.countByStatus(status)
+                : subscriptionRepository.countByBotUserIdAndStatus(userId, status);
     }
 
     @GetMapping(params = "!page")
@@ -207,6 +232,29 @@ public class SubscriptionController {
         try {
             ChatSubscription resumed = subscriptionService.resume(sub.getId());
             return SubscriptionDto.fromEntity(resumed, getChatDisplay(resumed.getChatRefId()));
+        } catch (SubscriptionService.ScheduleLimitReached e) {
+            throw e;
+        } catch (IllegalStateException e) {
+            throw new ResponseStatusException(CONFLICT, e.getMessage());
+        } catch (NoSuchElementException e) {
+            throw new ResponseStatusException(NOT_FOUND, e.getMessage());
+        }
+    }
+
+    public record RestoreRequest(String version) {}
+
+    @PatchMapping("/{id}/restore")
+    public SubscriptionDto restore(@AuthenticationPrincipal DashboardUserDetails principal,
+                                   @PathVariable Long id, @RequestBody RestoreRequest request) {
+        ChatSubscription sub = requireVisible(principal, id);
+        final long version;
+        try { version = Long.parseLong(request.version()); }
+        catch (NumberFormatException | NullPointerException e) {
+            throw new ResponseStatusException(BAD_REQUEST, "Invalid version");
+        }
+        try {
+            ChatSubscription restored = subscriptionService.restore(id, sub.getBotUserId(), version);
+            return SubscriptionDto.fromEntity(restored, getChatDisplay(restored.getChatRefId()));
         } catch (SubscriptionService.ScheduleLimitReached e) {
             throw e;
         } catch (IllegalStateException e) {

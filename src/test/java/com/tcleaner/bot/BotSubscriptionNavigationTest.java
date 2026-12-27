@@ -338,6 +338,16 @@ class BotSubscriptionNavigationTest {
     }
 
     @Test
+    void emptyArchiveReturnsToSchedules() {
+        when(subscriptions.listForUser(OWNER)).thenReturn(List.of());
+        push(BotSubscriptionCommands.OPEN);
+        click("📦 Архив");
+        assertThat(text).contains("Архив расписаний пуст.");
+        click("◀️ Назад");
+        assertThat(labels()).contains("📦 Архив");
+    }
+
+    @Test
     void archiveIsAvailableWhenEmptyAndPaginates() {
         var archived = java.util.stream.IntStream.range(0, 12).mapToObj(i ->
                 ChatSubscription.builder().id((long) i + 1).chatRefId((long) i + 100)
