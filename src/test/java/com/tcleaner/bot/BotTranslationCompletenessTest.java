@@ -43,6 +43,18 @@ class BotTranslationCompletenessTest {
 
     @ParameterizedTest
     @EnumSource(BotLanguage.class)
+    void archiveNoticesPointToTheLocalizedRestoreAction(BotLanguage language) throws Exception {
+        Properties catalog = read(language == BotLanguage.EN ? "" : "_" + language.getLocale());
+        for (String key : Set.of("bot.sub.archived", "bot.sub.archived.batch")) {
+            assertThat(catalog.getProperty(key)).as("%s: %s", language, key)
+                    .containsSubsequence("/subscriptions", catalog.getProperty("bot.subui.archive_button"),
+                            catalog.getProperty("bot.subui.resume"))
+                    .doesNotContain("/subscribe");
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(BotLanguage.class)
     void everySupportedLanguageHasEveryMessageAndButtonWithoutFallback(BotLanguage language) throws Exception {
         Properties english = read("");
         Properties localized = language == BotLanguage.EN ? english : read("_" + language.getLocale());
