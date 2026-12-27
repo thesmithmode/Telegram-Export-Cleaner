@@ -82,7 +82,7 @@ public class SubscriptionController {
         return ResponseEntity.status(CONFLICT).body(Map.of("code", "SCHEDULE_LIMIT"));
     }
 
-    public record SubscriptionPage(List<SubscriptionDto> content, int number, int totalPages, long totalElements, Long activeCount, Integer scheduleLimit, Map<String, Long> counts) {}
+    public record SubscriptionPage(List<SubscriptionDto> content, int number, int totalPages, long totalElements, Long activeCount, Integer scheduleLimit, Boolean scheduleUnlimited, Map<String, Long> counts) {}
 
     @GetMapping(params = "page")
     public SubscriptionPage listPage(
@@ -116,10 +116,12 @@ public class SubscriptionController {
             long archived = count(userId, SubscriptionStatus.ARCHIVED);
             counts = Map.of("ALL", active + paused + archived, "ACTIVE", active, "PAUSED", paused, "ARCHIVED", archived);
         }
+        var allowance = userId == null ? null : subscriptionService.scheduleAllowance(userId);
         return new SubscriptionPage(toDtoList(result.getContent()), result.getNumber(),
                 result.getTotalPages(), result.getTotalElements(),
                 userId == null ? null : (counts == null ? subscriptionService.activeCount(userId) : counts.get("ACTIVE")),
-                userId == null ? null : subscriptionService.scheduleLimit(userId), counts);
+                allowance == null || allowance.unlimited() ? null : allowance.limit().orElseThrow(),
+                allowance == null ? null : allowance.unlimited(), counts);
     }
 
     private long count(Long userId, SubscriptionStatus status) {

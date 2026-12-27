@@ -927,7 +927,7 @@ class ExportBotTest {
 
     @Test
     void subscriptionButtonsReachTheWizardWithoutConsumingOrdinaryExportLinks() {
-        when(subscriptionServiceMock.scheduleLimit(123L)).thenReturn(1);
+        when(subscriptionServiceMock.scheduleAllowance(123L)).thenReturn(SubscriptionService.ScheduleAllowance.limited(1));
         var chats = mock(com.tcleaner.dashboard.service.ingestion.ChatUpserter.class);
         var chat = com.tcleaner.dashboard.domain.Chat.builder().id(71L).build();
         when(chats.upsert(eq("sample_chat"), eq("@sample_chat"), isNull(), eq("Test Chat"), any()))

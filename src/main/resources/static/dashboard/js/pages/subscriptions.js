@@ -310,7 +310,10 @@
             });
             const pages = data.totalPages ?? 1;
             const usage = document.getElementById("schedule-usage");
-            if (usage && data.scheduleLimit != null) usage.textContent = I18N.statusActive + " · " + data.activeCount + "/" + data.scheduleLimit;
+            if (usage) {
+                usage.textContent = data.scheduleUnlimited === true ? I18N.statusActive + " · " + data.activeCount
+                    : data.scheduleLimit != null ? I18N.statusActive + " · " + data.activeCount + "/" + data.scheduleLimit : "";
+            }
             // Deleting the final row can remove the current page.
             if (page > 0 && page >= pages) {
                 _inFlight = false;
