@@ -18,6 +18,7 @@ import java.nio.file.Path;
 import java.sql.DriverManager;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Upgrade the actual main changelog, including every SQL include, then restart on the same WAL database. */
 @EnabledIf("hasBase")
@@ -56,8 +57,38 @@ class LiquibaseDriftGateTest {
             db.update("UPDATE chats SET title_seen_at=last_seen WHERE canonical_chat_id='1'");
         }
 
+        db.update("""
+                INSERT INTO chat_subscriptions(id,bot_user_id,chat_ref_id,period_hours,desired_time_msk,
+                    since_date,last_confirm_at,confirm_sent_at,confirm_token,created_at,updated_at)
+                SELECT 17,42,id,24,'10:00','2026-01-01','2026-01-01','2026-01-31','pending',
+                       '2026-01-01','2026-01-31' FROM chats WHERE canonical_chat_id='1'
+                """);
+        String insertSchedule = """
+                INSERT INTO ai_schedules(id,owner,instruction,key_id,revision,enabled_at,last_task)
+                VALUES(17,42,X'0011FF','key','rev',123,'task')
+                """;
+        db.update(insertSchedule);
+        String schedule = """
+                SELECT id,owner,hex(instruction),key_id,revision,enabled_at,last_task FROM ai_schedules WHERE id=17
+                """;
+        var savedSchedule = db.queryForMap(schedule);
+        String indexDefinitions = """
+                SELECT name,sql FROM sqlite_schema WHERE type='index' AND tbl_name='chat_subscriptions' ORDER BY name
+                """;
+        var indexes = db.queryForList(indexDefinitions);
+
         for (int start = 0; start < 2; start++) {
             applyChangelog(url, candidate);
+            assertThat(db.queryForObject("""
+                    SELECT "table" FROM pragma_foreign_key_list('ai_schedules')
+                    WHERE "from"='id' AND "to"='id' AND on_delete='CASCADE'
+                    """, String.class)).isEqualTo("chat_subscriptions");
+            assertThat(db.queryForMap(schedule)).isEqualTo(savedSchedule);
+            assertThat(db.queryForList(indexDefinitions)).containsAll(indexes);
+            assertThat(db.queryForObject("""
+                    SELECT count(*) FROM chat_subscriptions WHERE id=17 AND bot_user_id=42 AND status='ACTIVE'
+                    AND confirm_token='pending' AND confirm_sent_at='2026-01-31' AND confirm_reminder_at IS NULL
+                    """, Integer.class)).isOne();
             assertThat(db.queryForObject("PRAGMA integrity_check", String.class)).isEqualTo("ok");
             assertThat(db.queryForList("PRAGMA foreign_key_check")).isEmpty();
             assertThat(db.queryForObject("""
@@ -75,6 +106,39 @@ class LiquibaseDriftGateTest {
                     AND profile_seen_at IS NULL AND display_name_seen_at IS NULL
                     """, Integer.class)).isOne();
         }
+        // A rollback of the application keeps the additive column in place.
+        applyChangelog(url, before);
+        assertThat(db.queryForMap(schedule)).isEqualTo(savedSchedule);
+        assertThat(db.update("DELETE FROM ai_schedules WHERE id=17")).isOne();
+        assertThat(db.update(insertSchedule)).isOne();
+        db.update("DELETE FROM chat_subscriptions WHERE id=17");
+        assertThat(db.queryForList("SELECT id FROM chat_subscriptions WHERE id=17")).isEmpty();
+        assertThat(db.queryForList("SELECT id FROM ai_schedules WHERE id=17")).isEmpty();
+    }
+
+    @Test
+    void refuseDanglingScheduleReferenceEvenWithNoChildRows(@TempDir Path tmp) throws Exception {
+        Path before = checkout("HEAD", tmp.resolve("before"));
+        Path root = before.resolve(ROOT);
+        String yaml = Files.readString(root);
+        String marker = "  - changeSet:\n      id: subscription-confirm-reminder-native";
+        Files.writeString(root, yaml.substring(0, yaml.indexOf(marker)));
+        String url = "jdbc:sqlite:" + tmp.resolve("broken.db") + "?foreign_keys=on";
+        applyChangelog(url, before);
+        var db = new JdbcTemplate(new DriverManagerDataSource(url));
+        String parent = db.queryForObject("SELECT sql FROM sqlite_schema WHERE name='chat_subscriptions'", String.class);
+        db.execute("ALTER TABLE chat_subscriptions RENAME TO chat_subscriptions_temporary");
+        db.execute(parent);
+        db.execute("DROP TABLE chat_subscriptions_temporary");
+        assertThat(db.queryForObject("SELECT \"table\" FROM pragma_foreign_key_list('ai_schedules')",
+                String.class)).isEqualTo("chat_subscriptions_temporary");
+
+        Path candidate = checkout("HEAD", tmp.resolve("candidate"));
+        assertThatThrownBy(() -> applyChangelog(url, candidate))
+                .hasStackTraceContaining("Unsafe schedule schema");
+        assertThat(db.queryForList("""
+                SELECT 1 FROM pragma_table_info('chat_subscriptions') WHERE name='confirm_reminder_at'
+                """)).isEmpty();
     }
 
     private static void applyChangelog(String url, Path dir) throws Exception {

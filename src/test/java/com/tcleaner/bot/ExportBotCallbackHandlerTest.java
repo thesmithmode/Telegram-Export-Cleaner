@@ -965,14 +965,15 @@ class ExportBotCallbackHandlerTest {
     }
 
 
-    @Test
-    void confirmationLeavesOtherPendingButtonsIntact() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void confirmationLeavesOtherPendingButtonsIntact(boolean archive) {
         var sub = ChatSubscription.builder().id(5L).botUserId(23L).confirmSentAt(java.time.Instant.now()).confirmToken("gfirst").build();
         var other = ChatSubscription.builder().id(6L).botUserId(23L).confirmSentAt(java.time.Instant.now()).confirmToken("gsecond")
                 .status(com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE).build();
         when(subscriptionServiceMock.findById(5L)).thenReturn(Optional.of(sub));
         when(subscriptionServiceMock.listForUser(23L)).thenReturn(List.of(other));
-        var cb = makeCallback(23L, "sub_confirm:5:gfirst");
+        var cb = makeCallback(23L, BotKeyboards.confirmationAction(5L, "gfirst", archive));
         var keyboard = new BotKeyboards(new BotI18n(newTestMessageSource()));
         var first = keyboard.subConfirmKeyboard(BotLanguage.EN,5L,"gfirst").getKeyboard().getFirst();
         var second = keyboard.subConfirmKeyboard(BotLanguage.EN,6L,"gsecond").getKeyboard().getFirst();
@@ -983,11 +984,32 @@ class ExportBotCallbackHandlerTest {
         both.addAll(second);
         message.setReplyMarkup(InlineKeyboardMarkup.builder().keyboardRow(both).build());
         handler.handleCallbackSafe(cb);
-        verify(subscriptionServiceMock).confirmReceived(5L, "gfirst");
+        if (archive) {
+            verify(subscriptionServiceMock).archiveFromConfirmation(5L, "gfirst");
+        } else {
+            verify(subscriptionServiceMock).confirmReceived(5L, "gfirst");
+        }
         verify(subscriptionServiceMock, never()).confirmReceived(6L, "gsecond");
         var captured = org.mockito.ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
         verify(messengerMock).tryEditMessage(eq(23L), anyInt(), eq(message.getText()), captured.capture());
         assertThat(captured.getValue().getKeyboard()).containsExactly(second);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void singleArchiveButtonChecksOwnershipAndShowsResult(boolean ownSchedule) {
+        var row = ChatSubscription.builder().id(5L).botUserId(ownSchedule ? 23L : 24L)
+                .confirmSentAt(java.time.Instant.now()).confirmToken("current").build();
+        when(subscriptionServiceMock.findById(5L)).thenReturn(Optional.of(row));
+        var cb = makeCallback(23L, BotKeyboards.confirmationAction(5L, "current", true));
+
+        handler.handleCallbackSafe(cb);
+
+        var i18n = new BotI18n(newTestMessageSource());
+        String key = ownSchedule ? "bot.sub.confirm.archived" : "bot.sub.confirm.not_found";
+        verify(messengerMock).editMessage(23L, cb.getMessage().getMessageId(), i18n.msg(BotLanguage.RU, key), null);
+        verify(subscriptionServiceMock, org.mockito.Mockito.times(ownSchedule ? 1 : 0))
+                .archiveFromConfirmation(5L, "current");
     }
 
     @org.junit.jupiter.params.ParameterizedTest

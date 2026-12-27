@@ -24,34 +24,18 @@ import java.util.List;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
-/**
- * Планировщик confirmation-flow для подписок.
- *
- * <p>Ежедневно в 10:00 МСК (07:00 UTC) выполняет два прохода:
- * <ol>
- *   <li><b>sendConfirmationPrompts</b> — находит ACTIVE-подписки, у которых
- *       {@code lastConfirmAt} старше 7 дней и {@code confirmSentAt == NULL},
- *       отправляет пользователю сообщение с inline-кнопкой подтверждения
- *       начинает 48-часовой срок только после доставки; недоступный адресат архивируется
- *       сразу при неизменном состоянии подтверждения. Временные ошибки и ошибки запроса
- *       (например, неверный payload или токен) остаются due для повтора/исправления.</li>
- *   <li><b>archiveUnconfirmed</b> — находит ACTIVE-подписки, у которых
- *       {@code confirmSentAt} старше 48 часов (пользователь не ответил),
- *       переводит в статус ARCHIVED только если тот же запрос всё ещё просрочен,
- *       затем уведомляет пользователя об архивировании.</li>
- * </ol>
- *
- * <p>Ошибка при обработке одной подписки не прерывает обработку остальных —
- * исключение логируется и итерация продолжается.
- */
+/** Sends new confirmation cards and reminders, and archives expired requests. */
 @Service
 @ConditionalOnExpression("'${telegram.bot.token:}' != ''")
 public class ConfirmationScheduler {
 
     private static final Logger log = LoggerFactory.getLogger(ConfirmationScheduler.class);
 
-    private static final Duration CONFIRM_THRESHOLD = Duration.ofDays(7);
-    private static final Duration ARCHIVE_THRESHOLD = Duration.ofHours(48);
+    private static final Duration CONFIRM_THRESHOLD = Duration.ofDays(30);
+    private static final Duration REMINDER_INTERVAL = Duration.ofHours(6);
+    private static final Duration ARCHIVE_THRESHOLD = SubscriptionService.CONFIRMATION_WINDOW;
+    private static final java.time.format.DateTimeFormatter DEADLINE = java.time.format.DateTimeFormatter
+            .ofPattern("uuuu-MM-dd HH:mm 'UTC'", java.util.Locale.ROOT).withZone(java.time.ZoneOffset.UTC);
 
     private final ChatSubscriptionRepository repository;
     private final SubscriptionService subscriptionService;
@@ -79,20 +63,16 @@ public class ConfirmationScheduler {
         this.errorsCounter = Counter.builder("subscription.confirmation.errors").register(meterRegistry);
     }
 
-    /**
-     * Точка входа планировщика. Запускается ежедневно в 10:00 МСК (07:00 UTC).
-     * Cron-выражение конфигурируется через {@code subscription.confirmation.cron},
-     * дефолт — {@code 0 0 7 * * *}.
-     */
-    @Scheduled(cron = "${subscription.confirmation.cron:0 0 7 * * *}")
+    @Scheduled(cron = "${subscription.confirmation.cron:0 * * * * *}")
     public void tick() {
         MDC.put("cycle_id", UUID.randomUUID().toString());
         MDC.put("scheduler", "confirmation");
         cyclesCounter.increment();
         try {
             Instant now = Instant.now();
-            sendConfirmationPrompts(now);
             archiveUnconfirmed(now);
+            sendConfirmationReminders(now);
+            sendConfirmationPrompts(now);
         } catch (Exception e) {
             errorsCounter.increment();
             log.error("Critical error in ConfirmationScheduler: {}", e.getMessage(), e);
@@ -102,28 +82,20 @@ public class ConfirmationScheduler {
         }
     }
 
-    /**
-     * Первый проход: отправляет confirmation-запрос для подписок,
-     * у которых {@code lastConfirmAt} старше 7 дней и запрос ещё не отправлялся.
-     *
-     * <p>Для каждой подходящей подписки:
-     * <ol>
-     *   <li>Резолвит язык пользователя.</li>
-     *   <li>Отправляет сообщение с inline-кнопкой подтверждения.</li>
-     *   <li>После доставки запускает timeout; временные сбои остаются due, а Telegram 403
-     *       архивирует недоступного адресата только при неизменном состоянии строки.</li>
-     * </ol>
-     *
-     * @param now текущий момент времени (передаётся из {@link #tick()})
-     */
     void sendConfirmationPrompts(Instant now) {
-        List<ChatSubscription> due = repository.findDueForConfirmation(now.minus(CONFIRM_THRESHOLD));
-        // A daily tick sends one card per owner. The 48-hour clock never starts for deferred rows.
+        sendCards(repository.findDueForConfirmation(now.minus(CONFIRM_THRESHOLD)), null);
+    }
+
+    void sendConfirmationReminders(Instant now) {
+        sendCards(repository.findDueForReminder(now.minus(ARCHIVE_THRESHOLD), now.minus(REMINDER_INTERVAL)), now);
+    }
+
+    private void sendCards(List<ChatSubscription> due, Instant reminderNow) {
         var groups = due.stream().collect(Collectors.groupingBy(ChatSubscription::getBotUserId,
                 LinkedHashMap::new, Collectors.toList()));
         groups.forEach((owner, rows) -> {
             try {
-                sendCard(owner, rows.stream().limit(BotKeyboards.CONFIRMATION_CARD_SIZE).toList());
+                sendCard(owner, rows.stream().limit(BotKeyboards.CONFIRMATION_CARD_SIZE).toList(), reminderNow);
             } catch (Exception e) {
                 errorsCounter.increment();
                 log.error("Failed to prepare a confirmation card", e);
@@ -131,24 +103,44 @@ public class ConfirmationScheduler {
         });
     }
 
-    private void sendCard(long owner, List<ChatSubscription> rows) {
+    private void sendCard(long owner, List<ChatSubscription> rows, Instant reminderNow) {
+        boolean reminder = reminderNow != null;
+        if (reminder) {
+            rows = rows.stream().filter(row -> subscriptionService.claimConfirmationReminder(row.getId(),
+                    row.getConfirmSentAt(), reminderNow, reminderNow.minus(ARCHIVE_THRESHOLD),
+                    reminderNow.minus(REMINDER_INTERVAL))).toList();
+            if (rows.isEmpty()) return;
+        }
         BotLanguage lang = resolveLang(owner);
         boolean group = rows.size() > 1;
         var chats = repository.confirmationChats(rows.stream().map(ChatSubscription::getChatRefId).distinct().toList())
                 .stream().collect(Collectors.toMap(Chat::getId, c -> c));
         var tokens = new LinkedHashMap<Long, String>();
-        StringBuilder text = new StringBuilder(i18n.msg(lang, group ? "bot.sub.confirm.batch" : "bot.sub.confirm.request"));
+        String key = reminder ? "bot.sub.confirm.reminder"
+                : group ? "bot.sub.confirm.batch" : "bot.sub.confirm.request";
+        StringBuilder text = new StringBuilder(i18n.msg(lang, key));
         for (var row : rows) {
-            String token = (group ? "g" : "") + UUID.randomUUID().toString().replace("-", "").substring(0, 24);
+            String token = reminder ? row.getConfirmToken()
+                    : (group ? "g" : "") + UUID.randomUUID().toString().replace("-", "").substring(0, 24);
             tokens.put(row.getId(), token);
-            if (row.getChatRefId() == null) continue;
+            if (row.getChatRefId() == null && !reminder) continue;
             text.append(group ? "\n" + tokens.size() + ". " : "\n\n");
             text.append(scheduleLabel(row, chats.get(row.getChatRefId()), lang));
+            if (reminder) {
+                text.append(" · ").append(DEADLINE.format(row.getConfirmSentAt().plus(ARCHIVE_THRESHOLD)));
+            }
         }
         long first = rows.getFirst().getId();
-        var keyboard = group ? keyboards.confirmationChoices(tokens)
+        var keyboard = group ? keyboards.confirmationChoices(lang, tokens)
                 : keyboards.subConfirmKeyboard(lang, first, tokens.get(first));
         var outcome = messenger.trySendWithKeyboardOutcome(owner, text.toString(), keyboard);
+        if (reminder) {
+            if (outcome != BotMessenger.SendOutcome.DELIVERED) {
+                errorsCounter.increment();
+                log.warn("Confirmation reminder was not delivered: {}", outcome);
+            }
+            return;
+        }
         for (var row : rows) {
             try {
                 switch (outcome) {
@@ -179,7 +171,7 @@ public class ConfirmationScheduler {
     }
 
     /**
-     * Второй проход: архивирует подписки, в которых пользователь не ответил
+     * Архивирует подписки, в которых пользователь не ответил
      * на запрос подтверждения в течение 48 часов.
      *
      * <p>Для каждой подходящей подписки:

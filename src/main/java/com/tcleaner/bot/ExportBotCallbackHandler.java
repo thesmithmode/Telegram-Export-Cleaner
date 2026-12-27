@@ -397,7 +397,8 @@ public class ExportBotCallbackHandler {
     private void handleSubConfirmCallback(long chatId, long userId, Message message, String idStr) {
         int messageId = message.getMessageId();
         BotLanguage lang = resolveLanguage(userId);
-        String[] parts = idStr.split(":", 2);
+        boolean archive = idStr.startsWith("a:");
+        String[] parts = (archive ? idStr.substring(2) : idStr).split(":", 2);
         String token = parts.length == 2 ? parts[1] : null;
         long subscriptionId;
         try {
@@ -408,8 +409,9 @@ public class ExportBotCallbackHandler {
                     i18n.msg(lang, "bot.sub.confirm.invalid"), null);
             return;
         }
-        if (token != null && token.startsWith("g")) {
-            confirmGrouped(chatId, userId, message, subscriptionId, token, lang);
+        var markup = message.getReplyMarkup();
+        if ((token != null && token.startsWith("g")) || (markup != null && markup.getKeyboard().size() > 1)) {
+            resolveGrouped(chatId, userId, message, subscriptionId, token, lang, archive);
             return;
         }
         try {
@@ -428,27 +430,38 @@ public class ExportBotCallbackHandler {
                 return;
             }
             // The service rechecks the pending request inside the write transaction.
-            if (token == null) {
+            if (archive) {
+                subscriptionService.archiveFromConfirmation(subscriptionId, token);
+            } else if (token == null) {
                 subscriptionService.confirmReceived(subscriptionId);
             } else {
                 subscriptionService.confirmReceived(subscriptionId, token);
             }
             messenger.editMessage(chatId, messageId,
-                    i18n.msg(lang, "bot.sub.confirm.ok"), null);
-            log.info("Пользователь {} подтвердил подписку {}", userId, subscriptionId);
+                    i18n.msg(lang, confirmationResult(archive)), null);
+            log.info("User {} resolved confirmation for subscription {} (archive={})", userId, subscriptionId, archive);
         } catch (java.util.NoSuchElementException ex) {
             messenger.editMessage(chatId, messageId,
                     i18n.msg(lang, "bot.sub.confirm.not_found"), null);
         }
     }
 
-    private void confirmGrouped(long chatId, long userId, Message message, long id, String token, BotLanguage lang) {
+    private String confirmationResult(boolean archive) {
+        return archive ? "bot.sub.confirm.archived" : "bot.sub.confirm.ok";
+    }
+
+    private void resolveGrouped(long chatId, long userId, Message message, long id, String token,
+                                BotLanguage lang, boolean archive) {
         var row = subscriptionService.findById(id);
         if (row.isPresent() && row.get().getBotUserId() != userId) return;
         boolean confirmed = false;
         if (row.isPresent()) {
             try {
-                subscriptionService.confirmReceived(id, token);
+                if (archive) {
+                    subscriptionService.archiveFromConfirmation(id, token);
+                } else {
+                    subscriptionService.confirmReceived(id, token);
+                }
                 confirmed = true;
             } catch (NoSuchElementException stale) {
                 // A stale button must not clear other outstanding confirmations.
@@ -457,7 +470,8 @@ public class ExportBotCallbackHandler {
         var pending = new HashSet<String>();
         for (var sub : subscriptionService.listForUser(userId)) {
             if (sub.getStatus() == SubscriptionStatus.ACTIVE && sub.getConfirmSentAt() != null) {
-                pending.add(ExportBot.CB_SUB_CONFIRM_PREFIX + sub.getId() + ":" + sub.getConfirmToken());
+                pending.add(BotKeyboards.confirmationAction(sub.getId(), sub.getConfirmToken(), false));
+                pending.add(BotKeyboards.confirmationAction(sub.getId(), sub.getConfirmToken(), true));
             }
         }
         var markup = message.getReplyMarkup();
@@ -467,7 +481,7 @@ public class ExportBotCallbackHandler {
                         .filter(button -> pending.contains(button.getCallbackData())).toList()))
                 .filter(buttons -> !buttons.isEmpty()).toList();
         if (remaining.isEmpty()) {
-            String key = confirmed ? "bot.sub.confirm.ok" : "bot.sub.confirm.invalid";
+            String key = confirmed ? confirmationResult(archive) : "bot.sub.confirm.invalid";
             messenger.tryEditMessage(chatId, message.getMessageId(), i18n.msg(lang, key), null);
         } else {
             // Keep the original numbered list. Failed edits must not send duplicate cards.

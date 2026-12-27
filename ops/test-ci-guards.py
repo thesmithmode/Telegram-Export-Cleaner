@@ -43,11 +43,13 @@ class CiGuards(unittest.TestCase):
         self.assertEqual([p.name for p in tests if f"tests/{p.name}" not in workflow], [])
 
     def test_migration_reports_must_exist_and_have_no_skips(self):
-        for drift, recovery, expected in ((None, 6, 1), (1, 6, 1), (0, 5, 1), (0, 6, 0)):
-            with self.subTest(drift=drift, recovery=recovery), tempfile.TemporaryDirectory() as tmp:
+        for count_drift, drift, recovery, expected in (
+            (2, None, 6, 1), (1, 0, 6, 1), (2, 1, 6, 1), (2, 0, 5, 1), (2, 0, 6, 0)
+        ):
+            with self.subTest(count=count_drift, drift=drift, recovery=recovery), tempfile.TemporaryDirectory() as tmp:
                 reports = Path(tmp, "target", "surefire-reports")
                 reports.mkdir(parents=True)
-                for suite, count, skips in (("LiquibaseDriftGateTest", 1, drift), ("RecapRedeployTest", recovery, 0)):
+                for suite, count, skips in (("LiquibaseDriftGateTest", count_drift, drift), ("RecapRedeployTest", recovery, 0)):
                     if skips is not None:
                         name = f"com.tcleaner.dashboard.migration.{suite}"
                         (reports / f"TEST-{name}.xml").write_text(
@@ -114,6 +116,35 @@ exit 1
                 )
                 self.assertEqual(result.returncode, 0 if recover else 1, result.stderr)
                 self.assertEqual(Path(tmp, "calls").read_text().splitlines(), ["-B package -DskipTests -q"] * calls)
+
+    def test_package_requires_translation_report_for_test_builds(self):
+        suite = "com.tcleaner.bot.BotTranslationCompletenessTest"
+        with tempfile.TemporaryDirectory() as tmp:
+            maven = Path(tmp, "mvn")
+            maven.write_text("#!/bin/sh\nexit 0\n")
+            maven.chmod(0o700)
+            reports = Path(tmp, "target", "surefire-reports")
+            reports.mkdir(parents=True)
+            report = reports / f"TEST-{suite}.xml"
+            for skipped, failures, options, expected in (
+                (None, None, [], 1),
+                (None, None, ["-DskipTests"], 0),
+                (1, 0, [], 1),
+                (0, 1, [], 1),
+                (0, 0, [], 0),
+            ):
+                with self.subTest(skipped=skipped, failures=failures, options=options):
+                    if skipped is not None:
+                        report.write_text(
+                            f'<testsuite name="{suite}" tests="21" skipped="{skipped}" '
+                            f'failures="{failures}" errors="0"/>'
+                        )
+                    result = subprocess.run(
+                        ["bash", OPS / "maven-package.sh", *options], cwd=tmp,
+                        env={**os.environ, "PATH": tmp + os.pathsep + os.environ["PATH"]},
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode, expected, result.stderr)
 
 
 if __name__ == "__main__":

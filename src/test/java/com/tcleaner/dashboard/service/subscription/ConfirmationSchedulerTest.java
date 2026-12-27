@@ -34,6 +34,7 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -339,7 +340,7 @@ class ConfirmationSchedulerTest {
     }
 
     @Test
-    void oneDailyCardWithIndependentButtonsForOneHundredSchedules() {
+    void oneCardWithIndependentActionsForTwentyOfOneHundredSchedules() {
         var sender = new ConfirmationScheduler(repository, subscriptionService, messenger,
                 i18n, new BotKeyboards(i18n), userUpserter, new SimpleMeterRegistry());
         var due = new java.util.ArrayList<ChatSubscription>();
@@ -364,11 +365,44 @@ class ConfirmationSchedulerTest {
         var rows = captured.getValue().getKeyboard();
         org.assertj.core.api.Assertions.assertThat(body.getValue()).contains("1. @test / 11 · Каждый день · 10:30 МСК",
                 "20. #20").doesNotContain("21. #21");
-        org.assertj.core.api.Assertions.assertThat(rows).hasSize(4);
-        org.assertj.core.api.Assertions.assertThat(rows.getFirst().getFirst().getText()).isEqualTo("✓ 1");
+        org.assertj.core.api.Assertions.assertThat(rows).hasSize(20);
+        org.assertj.core.api.Assertions.assertThat(rows.getFirst().getFirst().getText()).isEqualTo("1. Каждый день");
         org.assertj.core.api.Assertions.assertThat(rows.stream().flatMap(List::stream).map(b -> b.getCallbackData()).toList())
-                .hasSize(20).doesNotHaveDuplicates().allMatch(v -> v.length() <= 64);
+                .hasSize(40).doesNotHaveDuplicates().allMatch(v -> v.length() <= 64);
         verify(subscriptionService, org.mockito.Mockito.times(20)).markConfirmSentIfUnchanged(anyLong(), any(), anyString());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void reminderUsesOriginalDeadlineAndTokenOnlyAfterClaim(boolean claimed) {
+        var row = sub(SUB_ID_1, BOT_USER_ID_1);
+        Instant first = Instant.parse("2026-04-01T10:00:00Z");
+        Instant now = first.plusSeconds(6 * 3600);
+        Instant archiveCutoff = now.minusSeconds(48 * 3600);
+        row.setConfirmSentAt(first);
+        row.setConfirmToken("existing");
+        row.setChatRefId(5L);
+        row.setPeriodHours(24);
+        when(repository.findDueForReminder(archiveCutoff, first)).thenReturn(List.of(row));
+        when(subscriptionService.claimConfirmationReminder(SUB_ID_1, first, now, archiveCutoff, first))
+                .thenReturn(claimed);
+        if (claimed) {
+            when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.RU);
+            when(i18n.msg(BotLanguage.RU, "bot.sub.confirm.reminder")).thenReturn("Reminder");
+            var keyboard = mock(InlineKeyboardMarkup.class);
+            when(keyboards.subConfirmKeyboard(BotLanguage.RU, SUB_ID_1, "existing")).thenReturn(keyboard);
+            successfulConfirmationSend();
+        }
+
+        scheduler.sendConfirmationReminders(now);
+
+        if (claimed) {
+            verify(messenger).trySendWithKeyboardOutcome(eq(BOT_USER_ID_1),
+                    org.mockito.ArgumentMatchers.contains("2026-04-03 10:00 UTC"), any());
+        } else {
+            verifyNoInteractions(messenger);
+        }
+        verify(subscriptionService, never()).markConfirmSentIfUnchanged(anyLong(), any(), anyString());
     }
 
     @Test
