@@ -150,7 +150,7 @@ public class SubscriptionScheduler {
                     return false;
                 }
             } else {
-                if (!isInDesiredWindow(sub, now) || !isPeriodElapsed(sub, now)) {
+                if (!isDue(sub, now)) {
                     return false;
                 }
                 from = rangeStart(sub, startedAt);
@@ -184,6 +184,31 @@ public class SubscriptionScheduler {
         } finally {
             MDC.remove("subscription_id");
         }
+    }
+
+    boolean isDue(ChatSubscription sub, Instant now) {
+        if (sub.getRestoreRunAt() != null) {
+            return !now.isBefore(sub.getRestoreRunAt());
+        }
+        return isInDesiredWindow(sub, now) && isPeriodElapsed(sub, now);
+    }
+
+    static Instant nextRestoreSlot(ChatSubscription sub, Instant now) {
+        LocalTime desired = LocalTime.parse(sub.getDesiredTimeMsk(), HHMM);
+        Instant previous = anchor(sub);
+        if (previous == null) {
+            var today = now.atZone(MSK).with(desired);
+            return (today.toInstant().isAfter(now) ? today : today.plusDays(1)).toInstant();
+        }
+        // A 23:55 claim for a midnight export belongs to the following Moscow date.
+        var date = previous.atZone(MSK).toLocalDate();
+        if (desired.isBefore(LocalTime.MIDNIGHT.plus(EARLY_START_BUFFER))) {
+            date = previous.plus(EARLY_START_BUFFER).atZone(MSK).toLocalDate();
+        }
+        Instant first = date.atTime(desired).atZone(MSK).toInstant();
+        Duration period = Duration.ofHours(sub.getPeriodHours());
+        long intervals = Math.max(1, Duration.between(first, now).dividedBy(period) + 1);
+        return first.plus(period.multipliedBy(intervals));
     }
 
     boolean isInDesiredWindow(ChatSubscription sub, Instant now) {
@@ -248,7 +273,11 @@ public class SubscriptionScheduler {
         if (previous != null && success != null && !success.isBefore(previous)
                 && (failure == null || failure.isBefore(success))
                 && !previous.isBefore(end.minus(period.multipliedBy(2))) && previous.isBefore(end)) {
-            return previous.truncatedTo(ChronoUnit.SECONDS).plusSeconds(1);
+            Instant from = previous.truncatedTo(ChronoUnit.SECONDS).plusSeconds(1);
+            if (sub.getRestoreRunAt() != null && from.isBefore(end.minus(period))) {
+                return end.minus(period);
+            }
+            return from;
         }
         return end.minus(period);
     }

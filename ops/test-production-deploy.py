@@ -180,6 +180,20 @@ class ProductionComposeTests(unittest.TestCase):
                 conn.commit()
                 self.assertTrue(check("subscription-resume-revokes-dispatch"))
 
+                conn.execute("ALTER TABLE chat_subscriptions ADD COLUMN restore_run_at TEXT")
+                conn.execute("UPDATE chat_subscriptions SET status='ACTIVE', dispatch_revoked=0")
+                conn.commit()
+                self.assertTrue(check("subscription-restore-run-at"))
+                conn.execute("UPDATE chat_subscriptions SET restore_run_at='2026-02-01'")
+                conn.commit()
+                self.assertFalse(check("subscription-restore-run-at"))
+                conn.execute("UPDATE chat_subscriptions SET status='PAUSED'")
+                conn.commit()
+                self.assertFalse(check("subscription-restore-run-at"))
+                conn.execute("UPDATE chat_subscriptions SET status='ARCHIVED'")
+                conn.commit()
+                self.assertTrue(check("subscription-restore-run-at"))
+
     def test_named_connection_guard_covers_deploy_and_stopped_rollback(self):
         workflow = (LIBRARY.parent.parent / ".github/workflows/build.yml").read_text()
         rollback = workflow.split("            rollback() {", 1)[1].split("            # If pull/up fails", 1)[0]

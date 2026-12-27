@@ -102,6 +102,83 @@ class SubscriptionServiceTest {
     // ─── Happy path: create ────────────────────────────────────────────────────
 
     @Test
+    void restorePreservesSettingsAndConsumesTheSlotOnlyWithTheFirstClaim() {
+        var row = subscriptionService.create(BOT_USER_ID, chatRefId, 48, "09:15", null, true);
+        long id = row.getId();
+        Instant previous = Instant.parse("2025-01-03T06:15:00Z");
+        row.setLastRunAt(previous);
+        row.setDispatchPending(true);
+        row.setConsecutiveFailures(1);
+        row.setConfirmToken("expired");
+        row.setConfirmSentAt(previous);
+        row.setConfirmReminderAt(previous);
+        entityManager.flush();
+        assertThat(subscriptionService.archiveIfStillDue(id, previous, Instant.now())).isTrue();
+        var archived = subscriptionRepo.findById(id).orElseThrow();
+        long revision = archived.getVersion();
+        Instant before = Instant.now();
+        var restored = subscriptionService.restore(id, BOT_USER_ID, revision);
+        entityManager.flush();
+        entityManager.clear();
+        var saved = subscriptionRepo.findById(id).orElseThrow();
+        assertThat(saved.getId()).isEqualTo(restored.getId());
+        assertThat(saved.getChatRefId()).isEqualTo(chatRefId);
+        assertThat(saved.getStatus()).isEqualTo(SubscriptionStatus.ACTIVE);
+        assertThat(saved.getPeriodHours()).isEqualTo(48);
+        assertThat(saved.getDesiredTimeMsk()).isEqualTo("09:15");
+        assertThat(saved.isPreserveLinks()).isTrue();
+        assertThat(saved.getLastConfirmAt()).isAfterOrEqualTo(before.truncatedTo(java.time.temporal.ChronoUnit.MILLIS));
+        assertThat(saved.getConfirmSentAt()).isNull();
+        assertThat(saved.getConfirmReminderAt()).isNull();
+        assertThat(saved.getConfirmToken()).isNull();
+        assertThat(saved.getConsecutiveFailures()).isZero();
+        assertThat(saved.getLastRunAt()).isEqualTo(previous);
+        assertThat(saved.isDispatchPending()).isFalse();
+        assertThat(saved.isDispatchRevoked()).isTrue();
+        subscriptionService.recordFailure(id);
+        assertThat(saved.getConsecutiveFailures()).isZero();
+        Instant next = saved.getRestoreRunAt();
+        assertThat(next).isAfter(before);
+        long version = saved.getVersion();
+        assertThat(subscriptionService.claimRun(id, version, next.minusSeconds(1))).isFalse();
+        assertThat(subscriptionService.claimRun(id, revision, next)).isFalse();
+        assertThat(subscriptionService.claimRun(id, version, next)).isTrue();
+        var claimed = subscriptionRepo.findById(id).orElseThrow();
+        assertThat(claimed.getRestoreRunAt()).isNull();
+        assertThat(claimed.isDispatchRevoked()).isFalse();
+        assertThat(claimed.isDispatchPending()).isTrue();
+    }
+
+    @Test
+    void archiveActionIsBoundToOwnerAndRevisionAndRespectsQuota() {
+        var row = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null);
+        long id = row.getId();
+        row.setConfirmToken("button");
+        row.setConfirmSentAt(Instant.now());
+        subscriptionService.archiveFromConfirmation(id, "button");
+        entityManager.flush();
+        long version = row.getVersion();
+        assertThatThrownBy(() -> subscriptionService.restore(id, BOT_USER_ID + 1, version))
+                .isInstanceOf(java.util.NoSuchElementException.class);
+        var other = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "11:00", null);
+        assertThatThrownBy(() -> subscriptionService.restore(id, BOT_USER_ID, version))
+                .isInstanceOf(SubscriptionService.ScheduleLimitReached.class);
+        assertThat(row.getStatus()).isEqualTo(SubscriptionStatus.ARCHIVED);
+        subscriptionService.pause(other.getId());
+        subscriptionService.restore(id, BOT_USER_ID, version);
+        assertThatThrownBy(() -> subscriptionService.restore(id, BOT_USER_ID, version))
+                .isInstanceOf(IllegalStateException.class);
+        subscriptionService.updateSchedule(BOT_USER_ID, id, 72, "17:33");
+        assertThat(row.getRestoreRunAt().atZone(java.time.ZoneId.of("Europe/Moscow")).toLocalTime())
+                .isEqualTo(java.time.LocalTime.of(17, 33));
+        subscriptionService.archive(id);
+        entityManager.flush();
+        assertThatThrownBy(() -> subscriptionService.restore(id, BOT_USER_ID, version))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(row.getStatus()).isEqualTo(SubscriptionStatus.ARCHIVED);
+    }
+
+    @Test
     @DisplayName("create: создаёт ACTIVE-подписку с заполненными полями и consecutiveFailures=0")
     void createSubscriptionHappyPath() {
         Instant before = Instant.now();

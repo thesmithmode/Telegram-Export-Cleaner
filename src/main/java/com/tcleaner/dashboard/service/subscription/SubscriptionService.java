@@ -189,6 +189,9 @@ public class SubscriptionService {
         validateSchedule(periodHours, desiredTimeMsk);
         subscription.setPeriodHours(periodHours);
         subscription.setDesiredTimeMsk(desiredTimeMsk);
+        if (subscription.getRestoreRunAt() != null) {
+            subscription.setRestoreRunAt(SubscriptionScheduler.nextRestoreSlot(subscription, Instant.now()));
+        }
         subscription.setUpdatedAt(Instant.now());
         return repository.save(subscription);
     }
@@ -238,9 +241,29 @@ public class SubscriptionService {
         return activate(subscription);
     }
 
+    /** Only an explicit action on this archived revision can restore it. */
+    @Transactional
+    public ChatSubscription restore(long id, long owner, long expectedVersion) {
+        ChatSubscription subscription = findExistingById(id);
+        if (subscription.getBotUserId() != owner) {
+            throw new NoSuchElementException("ChatSubscription not found");
+        }
+        if (subscription.getStatus() != SubscriptionStatus.ARCHIVED
+                || subscription.getVersion() != expectedVersion) {
+            throw new IllegalStateException("Archived schedule changed");
+        }
+        requireAvailableSlot(owner);
+        subscription.setDispatchPending(false);
+        subscription.setConsecutiveFailures(0);
+        return activate(subscription);
+    }
+
     private ChatSubscription activate(ChatSubscription subscription) {
         subscription.setLimitPauseOrder(null);
         Instant now = Instant.now();
+        if (subscription.getStatus() == SubscriptionStatus.ARCHIVED || subscription.getRestoreRunAt() != null) {
+            subscription.setRestoreRunAt(SubscriptionScheduler.nextRestoreSlot(subscription, now));
+        }
         subscription.setStatus(SubscriptionStatus.ACTIVE);
         subscription.setDispatchRevoked(subscription.getLastRunAt() != null);
         subscription.setConfirmSentAt(null);
@@ -283,7 +306,8 @@ public class SubscriptionService {
     public boolean claimRun(long id, long expectedVersion, Instant startedAt, Instant from) {
         repository.reserveWriter();
         var subscription = repository.findById(id).orElse(null);
-        if (subscription == null) {
+        if (subscription == null || (subscription.getRestoreRunAt() != null
+                && startedAt.isBefore(subscription.getRestoreRunAt()))) {
             return false;
         }
         reconcileOwner(subscription.getBotUserId());
@@ -299,6 +323,7 @@ public class SubscriptionService {
     public ChatSubscription recordRunStarted(long id) {
         return mutate(id, s -> {
             requireActive(s);
+            s.setRestoreRunAt(null);
             s.setLastRunAt(Instant.now());
             s.setDispatchRevoked(false);
         });
