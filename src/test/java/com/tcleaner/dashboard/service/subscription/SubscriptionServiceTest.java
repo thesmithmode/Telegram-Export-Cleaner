@@ -327,12 +327,93 @@ class SubscriptionServiceTest {
                 .isFalse();
     }
 
+    @Test
+    void remindersAreClaimedOnceAtEachSixHourBoundaryBeforeExpiry() {
+        var sub = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null);
+        long id = sub.getId();
+        Instant first = Instant.parse("2026-04-01T10:00:00Z");
+        Instant lastConfirmation = first.minusSeconds(30 * 24 * 3600);
+        sub.setLastConfirmAt(lastConfirmation);
+        subscriptionRepo.saveAndFlush(sub);
+        assertThat(subscriptionRepo.findDueForConfirmation(lastConfirmation.minusSeconds(1))).isEmpty();
+        assertThat(subscriptionRepo.findDueForConfirmation(lastConfirmation)).containsExactly(sub);
+        sub.setConfirmSentAt(first);
+        sub.setConfirmToken("existing");
+        subscriptionRepo.saveAndFlush(sub);
+
+        for (int slot = 1; slot < 8; slot++) {
+            Instant now = first.plusSeconds(slot * 6 * 3600);
+            Instant archiveCutoff = now.minusSeconds(48 * 3600);
+            Instant reminderCutoff = now.minusSeconds(6 * 3600);
+            assertThat(subscriptionRepo.findDueForReminder(archiveCutoff, reminderCutoff.minusSeconds(1))).isEmpty();
+            assertThat(subscriptionRepo.findDueForReminder(archiveCutoff, reminderCutoff))
+                    .extracting(ChatSubscription::getId).containsExactly(id);
+            assertThat(subscriptionService.claimConfirmationReminder(id, first, now, archiveCutoff, reminderCutoff)).isTrue();
+            assertThat(subscriptionService.claimConfirmationReminder(id, first, now, archiveCutoff, reminderCutoff)).isFalse();
+            var pending = subscriptionRepo.findById(id).orElseThrow();
+            assertThat(pending.getConfirmSentAt()).isEqualTo(first);
+            assertThat(pending.getConfirmToken()).isEqualTo("existing");
+            assertThat(pending.getConfirmReminderAt()).isEqualTo(now);
+        }
+        assertThat(subscriptionRepo.findDueForReminder(first, first.plusSeconds(42 * 3600))).isEmpty();
+        assertThat(subscriptionRepo.findDueForArchive(first)).extracting(ChatSubscription::getId).containsExactly(id);
+    }
+
+    @Test
+    void savingAfterReminderStartsANewThirtyDayCycle() {
+        var sub = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null);
+        Instant initial = Instant.now().minusSeconds(7 * 3600);
+        sub.setConfirmSentAt(initial);
+        sub.setConfirmReminderAt(initial.plusSeconds(6 * 3600));
+        sub.setConfirmToken("existing");
+        subscriptionRepo.saveAndFlush(sub);
+
+        var saved = subscriptionService.confirmReceived(sub.getId(), "existing");
+
+        assertThat(saved.getStatus()).isEqualTo(SubscriptionStatus.ACTIVE);
+        assertThat(saved.getConfirmSentAt()).isNull();
+        assertThat(saved.getConfirmReminderAt()).isNull();
+        assertThat(saved.getConfirmToken()).isNull();
+        assertThat(saved.getLastConfirmAt()).isAfter(initial);
+        assertThat(subscriptionRepo.findDueForConfirmation(saved.getLastConfirmAt().minusSeconds(1))).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void archiveActionIsImmediateAndBothActionsRejectExpiredRequests(boolean expired) {
+        var sub = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null);
+        long id = sub.getId();
+        Instant start = Instant.now().minusSeconds(expired ? 48 * 3600 : 7 * 3600);
+        sub.setConfirmSentAt(start);
+        sub.setConfirmReminderAt(start.plusSeconds(6 * 3600));
+        sub.setConfirmToken("existing");
+        sub.setDispatchPending(true);
+        subscriptionRepo.saveAndFlush(sub);
+
+        if (expired) {
+            assertThatThrownBy(() -> subscriptionService.archiveFromConfirmation(id, "existing"))
+                    .isInstanceOf(java.util.NoSuchElementException.class);
+            assertThatThrownBy(() -> subscriptionService.confirmReceived(id, "existing"))
+                    .isInstanceOf(java.util.NoSuchElementException.class);
+            assertThat(subscriptionRepo.findById(id).orElseThrow().getStatus()).isEqualTo(SubscriptionStatus.ACTIVE);
+        } else {
+            var archived = subscriptionService.archiveFromConfirmation(id, "existing");
+            assertThat(archived.getStatus()).isEqualTo(SubscriptionStatus.ARCHIVED);
+            assertThat(archived.isDispatchPending()).isFalse();
+            assertThat(archived.getConfirmSentAt()).isNull();
+            assertThat(archived.getConfirmReminderAt()).isNull();
+            assertThat(archived.getConfirmToken()).isNull();
+            assertThatThrownBy(() -> subscriptionService.confirmReceived(id, "existing"))
+                    .isInstanceOf(java.util.NoSuchElementException.class);
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     @DisplayName("archive scheduler rechecks the confirmation after finding overdue rows")
     void schedulerArchivesOnlyIfConfirmationRemainsOverdue(boolean ownerConfirmed) {
         ChatSubscription sub = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null);
-        Instant sentAt = Instant.now().minusSeconds(72 * 3600);
+        Instant sentAt = Instant.now().minusSeconds(3600);
         sub.setConfirmSentAt(sentAt);
         subscriptionRepo.saveAndFlush(sub);
         long versionBefore = sub.getVersion();
@@ -357,7 +438,7 @@ class SubscriptionServiceTest {
         ConfirmationScheduler scheduler = new ConfirmationScheduler(staleCandidates, subscriptionService,
                 messenger, i18n, keyboards, users, new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
 
-        scheduler.archiveUnconfirmed(Instant.now());
+        scheduler.archiveUnconfirmed(sentAt.plusSeconds(49 * 3600));
 
         ChatSubscription result = subscriptionService.findById(sub.getId()).orElseThrow();
         assertThat(result.getStatus()).isEqualTo(

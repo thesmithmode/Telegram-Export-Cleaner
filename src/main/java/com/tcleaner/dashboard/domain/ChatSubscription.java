@@ -99,6 +99,9 @@ public class ChatSubscription {
     @Column(name = "confirm_sent_at")
     private Instant confirmSentAt;
 
+    @Column(name = "confirm_reminder_at")
+    private Instant confirmReminderAt;
+
     @ToString.Exclude
     @Column(name = "confirm_token")
     private String confirmToken;

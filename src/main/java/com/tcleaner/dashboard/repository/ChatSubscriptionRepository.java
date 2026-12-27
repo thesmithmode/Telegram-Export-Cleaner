@@ -74,15 +74,32 @@ public interface ChatSubscriptionRepository extends JpaRepository<ChatSubscripti
 
     @Query("SELECT s FROM ChatSubscription s "
             + "WHERE s.status = com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE "
-            + "AND s.lastConfirmAt < :confirmCutoff AND s.confirmSentAt IS NULL ORDER BY s.lastConfirmAt,s.id")
+            + "AND s.lastConfirmAt <= :confirmCutoff AND s.confirmSentAt IS NULL ORDER BY s.lastConfirmAt,s.id")
     List<ChatSubscription> findDueForConfirmation(@Param("confirmCutoff") Instant confirmCutoff);
+
+    @Query("SELECT s FROM ChatSubscription s "
+            + "WHERE s.status = com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE "
+            + "AND s.confirmSentAt > :archiveCutoff "
+            + "AND COALESCE(s.confirmReminderAt, s.confirmSentAt) <= :reminderCutoff "
+            + "ORDER BY s.confirmSentAt,s.id")
+    List<ChatSubscription> findDueForReminder(@Param("archiveCutoff") Instant archiveCutoff,
+                                              @Param("reminderCutoff") Instant reminderCutoff);
+
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query("UPDATE ChatSubscription s SET s.confirmReminderAt = :now, s.version = s.version + 1 "
+            + "WHERE s.id = :id AND s.status = com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE "
+            + "AND s.confirmSentAt = :sentAt AND s.confirmSentAt > :archiveCutoff "
+            + "AND COALESCE(s.confirmReminderAt, s.confirmSentAt) <= :reminderCutoff")
+    int claimConfirmationReminder(@Param("id") long id, @Param("sentAt") Instant sentAt,
+                                  @Param("now") Instant now, @Param("archiveCutoff") Instant archiveCutoff,
+                                  @Param("reminderCutoff") Instant reminderCutoff);
 
     @Query("SELECT c FROM Chat c WHERE c.id IN :ids")
     List<com.tcleaner.dashboard.domain.Chat> confirmationChats(@Param("ids") List<Long> ids);
 
     @Query("SELECT s FROM ChatSubscription s "
             + "WHERE s.status = com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE "
-            + "AND s.confirmSentAt IS NOT NULL AND s.confirmSentAt < :archiveCutoff")
+            + "AND s.confirmSentAt IS NOT NULL AND s.confirmSentAt <= :archiveCutoff")
     List<ChatSubscription> findDueForArchive(@Param("archiveCutoff") Instant archiveCutoff);
 
     @Modifying(clearAutomatically = true, flushAutomatically = true)
@@ -101,7 +118,7 @@ public interface ChatSubscriptionRepository extends JpaRepository<ChatSubscripti
     int finishDispatch(@Param("id") long id, @Param("startedAt") Instant startedAt);
 
     @Modifying(clearAutomatically = true, flushAutomatically = true)
-    @Query("UPDATE ChatSubscription s SET s.confirmSentAt = :sentAt, s.confirmToken = :token, s.updatedAt = :sentAt, "
+    @Query("UPDATE ChatSubscription s SET s.confirmSentAt = :sentAt, s.confirmReminderAt = null, s.confirmToken = :token, s.updatedAt = :sentAt, "
             + "s.version = s.version + 1 "
             + "WHERE s.id = :id AND s.status = com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE "
             + "AND s.lastConfirmAt = :expectedLastConfirmAt AND s.confirmSentAt IS NULL")
@@ -122,7 +139,7 @@ public interface ChatSubscriptionRepository extends JpaRepository<ChatSubscripti
     @Query("UPDATE ChatSubscription s SET s.status = com.tcleaner.dashboard.domain.SubscriptionStatus.ARCHIVED, "
             + "s.dispatchPending = false, s.updatedAt = :archivedAt, s.version = s.version + 1 WHERE s.id = :id "
             + "AND s.status = com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE "
-            + "AND s.confirmSentAt = :expectedConfirmSentAt AND s.confirmSentAt < :archiveCutoff")
+            + "AND s.confirmSentAt = :expectedConfirmSentAt AND s.confirmSentAt <= :archiveCutoff")
     int archiveIfStillDue(@Param("id") long id,
                           @Param("expectedConfirmSentAt") Instant expectedConfirmSentAt,
                           @Param("archiveCutoff") Instant archiveCutoff,

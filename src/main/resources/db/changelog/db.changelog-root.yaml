@@ -100,3 +100,17 @@ databaseChangeLog:
   - include:
       file: schedule-renewals.sql
       relativeToChangelogFile: true
+  - changeSet:
+      id: subscription-confirm-reminder
+      author: app
+      changes:
+        - addColumn:
+            tableName: chat_subscriptions
+            columns:
+              - column:
+                  name: confirm_reminder_at
+                  type: TEXT
+      rollback:
+        - dropColumn:
+            tableName: chat_subscriptions
+            columnName: confirm_reminder_at

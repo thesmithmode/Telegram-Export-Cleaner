@@ -196,39 +196,37 @@ public class BotKeyboards {
                 .build();
     }
 
-    /**
-     * Клавиатура с одной кнопкой "Подтвердить подписку" для confirmation-flow.
-     * Callback data: "sub_confirm:{subscriptionId}".
-     */
     public InlineKeyboardMarkup subConfirmKeyboard(BotLanguage lang, long subscriptionId) {
         return subConfirmKeyboard(lang, subscriptionId, null);
     }
 
     public InlineKeyboardMarkup subConfirmKeyboard(BotLanguage lang, long subscriptionId, String token) {
-        String callback = ExportBot.CB_SUB_CONFIRM_PREFIX + subscriptionId + (token == null ? "" : ":" + token);
         return InlineKeyboardMarkup.builder()
-                .keyboardRow(new InlineKeyboardRow(
-                        InlineKeyboardButton.builder()
-                                .text(i18n.msg(lang, "bot.button.sub_confirm"))
-                                .callbackData(callback)
-                                .build()))
+                .keyboardRow(confirmationRow(lang, subscriptionId, token, ""))
                 .build();
     }
 
     /** Numbers refer to the schedule list in the same message and remain stable across edits. */
-    public InlineKeyboardMarkup confirmationChoices(java.util.Map<Long, String> tokens) {
+    public InlineKeyboardMarkup confirmationChoices(BotLanguage lang, java.util.Map<Long, String> tokens) {
         var keyboard = InlineKeyboardMarkup.builder();
-        var row = new InlineKeyboardRow();
         int number = 0;
         for (var entry : tokens.entrySet()) {
-            if (row.size() == 5) {
-                keyboard.keyboardRow(row);
-                row = new InlineKeyboardRow();
-            }
-            row.add(InlineKeyboardButton.builder().text("✓ " + ++number)
-                    .callbackData(ExportBot.CB_SUB_CONFIRM_PREFIX + entry.getKey() + ":" + entry.getValue()).build());
+            keyboard.keyboardRow(confirmationRow(lang, entry.getKey(), entry.getValue(), ++number + ". "));
         }
-        return keyboard.keyboardRow(row).build();
+        return keyboard.build();
+    }
+
+    static String confirmationAction(long id, String token, boolean archive) {
+        return ExportBot.CB_SUB_CONFIRM_PREFIX + (archive ? "a:" : "") + id
+                + (token == null ? "" : ":" + token);
+    }
+
+    private InlineKeyboardRow confirmationRow(BotLanguage lang, long id, String token, String label) {
+        return new InlineKeyboardRow(
+                InlineKeyboardButton.builder().text(label + i18n.msg(lang, "bot.button.sub_confirm"))
+                        .callbackData(confirmationAction(id, token, false)).build(),
+                InlineKeyboardButton.builder().text(label + i18n.msg(lang, "bot.button.sub_archive"))
+                        .callbackData(confirmationAction(id, token, true)).build());
     }
 
     /** Клавиатура выбора языка — 2 кнопки в ряд. Callback {@code lang:<code>}. */

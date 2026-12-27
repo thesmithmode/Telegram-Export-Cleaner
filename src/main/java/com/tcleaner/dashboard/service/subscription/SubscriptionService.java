@@ -10,6 +10,7 @@ import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.NoSuchElementException;
@@ -22,6 +23,8 @@ import java.util.regex.Pattern;
 public class SubscriptionService {
 
     private static final Logger log = LoggerFactory.getLogger(SubscriptionService.class);
+
+    static final Duration CONFIRMATION_WINDOW = Duration.ofHours(48);
 
     private static final Pattern TIME_PATTERN = Pattern.compile("^([01]\\d|2[0-3]):[0-5]\\d$");
     private static final Set<Integer> ALLOWED_PERIODS = Set.of(24, 48, 72, 168);
@@ -241,6 +244,7 @@ public class SubscriptionService {
         subscription.setStatus(SubscriptionStatus.ACTIVE);
         subscription.setDispatchRevoked(subscription.getLastRunAt() != null);
         subscription.setConfirmSentAt(null);
+        subscription.setConfirmReminderAt(null);
         subscription.setConfirmToken(null);
         subscription.setLastConfirmAt(now);
         subscription.setUpdatedAt(now);
@@ -356,15 +360,39 @@ public class SubscriptionService {
 
     @Transactional
     public ChatSubscription confirmReceived(long id, String token) {
+        return resolveConfirmation(id, token, false);
+    }
+
+    @Transactional
+    public ChatSubscription archiveFromConfirmation(long id, String token) {
+        return resolveConfirmation(id, token, true);
+    }
+
+    private ChatSubscription resolveConfirmation(long id, String token, boolean archive) {
         return mutate(id, s -> {
             requireActive(s);
-            if (s.getConfirmSentAt() == null || !java.util.Objects.equals(s.getConfirmToken(), token)) {
+            Instant now = Instant.now();
+            if (s.getConfirmSentAt() == null || !s.getConfirmSentAt().plus(CONFIRMATION_WINDOW).isAfter(now)
+                    || !java.util.Objects.equals(s.getConfirmToken(), token)) {
                 throw new NoSuchElementException("Confirmation is no longer pending");
             }
             s.setConfirmToken(null);
-            s.setLastConfirmAt(Instant.now());
             s.setConfirmSentAt(null);
+            s.setConfirmReminderAt(null);
+            if (archive) {
+                s.setDispatchPending(false);
+                s.setLimitPauseOrder(null);
+                s.setStatus(SubscriptionStatus.ARCHIVED);
+            } else {
+                s.setLastConfirmAt(now);
+            }
         });
+    }
+
+    @Transactional
+    public boolean claimConfirmationReminder(long id, Instant sentAt, Instant now, Instant archiveCutoff,
+                                             Instant reminderCutoff) {
+        return repository.claimConfirmationReminder(id, sentAt, now, archiveCutoff, reminderCutoff) == 1;
     }
 
     @Transactional(readOnly = true)
