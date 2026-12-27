@@ -9,6 +9,7 @@ import com.tcleaner.dashboard.domain.SubscriptionStatus;
 import com.tcleaner.dashboard.repository.ChatRepository;
 import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
 import com.tcleaner.dashboard.service.ingestion.ChatUpserter;
+import com.tcleaner.dashboard.service.subscription.ScheduleAllowance;
 import com.tcleaner.dashboard.service.subscription.SubscriptionService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -94,7 +95,7 @@ class BotSubscriptionCommands {
         private long archiveVersion;
         private long activeCount;
         private int listSize;
-        private SubscriptionService.ScheduleAllowance scheduleAllowance;
+        private ScheduleAllowance scheduleAllowance;
         private String channel;
         private Long subscriptionId;
         private int periodIndex;

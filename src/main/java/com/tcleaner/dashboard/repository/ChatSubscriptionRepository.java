@@ -12,6 +12,7 @@ import org.springframework.stereotype.Repository;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 
 @Repository
 public interface ChatSubscriptionRepository extends JpaRepository<ChatSubscription, Long> {
@@ -21,14 +22,15 @@ public interface ChatSubscriptionRepository extends JpaRepository<ChatSubscripti
     @Query(value = "UPDATE chat_subscriptions SET id=id WHERE 0", nativeQuery = true)
     void reserveWriter();
 
-    /** The current paid period determines the allowance. Future periods do not apply yet. */
+    /** Only God Mode has no limit. Ignore future, unpaid and refunded periods. */
     @Query(value = """
-            SELECT MAX(COALESCE((SELECT schedule_limit FROM recap_plans WHERE id='free'),1),
+            SELECT CASE WHEN EXISTS(SELECT 1 FROM god_mode WHERE owner=:owner) THEN NULL
+                ELSE MAX(COALESCE((SELECT schedule_limit FROM recap_plans WHERE id='free'),1),
                 COALESCE((SELECT MAX(schedule_limit) FROM recap_orders
                  WHERE owner = :owner AND charge IS NOT NULL AND refunded = 0
-                   AND expires > unixepoch() AND expires <= unixepoch() + 2592000), 1))
+                   AND expires > unixepoch() AND expires <= unixepoch() + 2592000), 1)) END
             """, nativeQuery = true)
-    int scheduleLimit(@Param("owner") long owner);
+    Optional<Integer> scheduleLimit(@Param("owner") long owner);
 
     long countByBotUserIdAndStatus(Long botUserId, SubscriptionStatus status);
 

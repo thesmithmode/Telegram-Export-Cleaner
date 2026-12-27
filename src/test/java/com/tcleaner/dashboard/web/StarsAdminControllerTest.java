@@ -848,7 +848,7 @@ class StarsAdminControllerTest {
             }
         };
         var vault = new AiVault(local, Base64.getEncoder().encodeToString(new byte[32]), "");
-        var admin = new StarsAdminController(local, vault, "configured", 999L);
+        var admin = new StarsAdminController(local, vault, subscriptions, "configured", 999L);
         var tx = new org.springframework.transaction.support.TransactionTemplate(
                 new org.springframework.jdbc.datasource.DataSourceTransactionManager(source));
         var request = new StarsAdminController.OverrideChange(42, "free", 20, false, "test");
@@ -872,7 +872,7 @@ class StarsAdminControllerTest {
                 new ClassPathResource("db/changelog/recap-recurring.sql"),
                 new ClassPathResource("db/changelog/export-premium.sql")).execute(source);
         var vault = new AiVault(prior, Base64.getEncoder().encodeToString(new byte[32]), "");
-        var admin = new StarsAdminController(prior, vault, "configured", 999L);
+        var admin = new StarsAdminController(prior, vault, subscriptions, "configured", 999L);
         var page = admin.overview(DashboardTestUsers.admin(), ALL, 0, 20);
         assertThat(page.summary().enabled()).isTrue();
         assertThat(page.summary().salesPaused()).isFalse();
@@ -907,10 +907,10 @@ class StarsAdminControllerTest {
 
         String key = Base64.getEncoder().encodeToString(new byte[32]);
         AiVault disabledVault = new AiVault(db, "", "");
-        var noKey = new StarsAdminController(db, controllerVault(key), "", 999L);
-        var configured = new StarsAdminController(db, controllerVault(key), "configured", 999L);
-        var noSupport = new StarsAdminController(db, controllerVault(key), "configured", 0);
-        var vaultOff = new StarsAdminController(db, disabledVault, "configured", 999L);
+        var noKey = new StarsAdminController(db, controllerVault(key), subscriptions, "", 999L);
+        var configured = new StarsAdminController(db, controllerVault(key), subscriptions, "configured", 999L);
+        var noSupport = new StarsAdminController(db, controllerVault(key), subscriptions, "configured", 0);
+        var vaultOff = new StarsAdminController(db, disabledVault, subscriptions, "configured", 999L);
         assertThat(noKey.overview(DashboardTestUsers.admin(), ALL, 0, 20).summary().enabled()).isFalse();
         assertThat(configured.overview(DashboardTestUsers.admin(), ALL, 0, 20).summary().enabled()).isTrue();
         assertThat(noSupport.overview(DashboardTestUsers.admin(), ALL, 0, 20).summary().enabled()).isFalse();

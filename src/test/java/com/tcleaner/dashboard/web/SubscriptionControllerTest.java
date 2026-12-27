@@ -13,6 +13,7 @@ import com.tcleaner.dashboard.repository.BotUserRepository;
 import com.tcleaner.dashboard.repository.ChatRepository;
 import com.tcleaner.dashboard.repository.ChatSubscriptionRepository;
 import com.tcleaner.dashboard.service.ingestion.ChatUpserter;
+import com.tcleaner.dashboard.service.subscription.ScheduleAllowance;
 import com.tcleaner.dashboard.service.subscription.SubscriptionService;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -750,7 +751,7 @@ class SubscriptionControllerTest {
         var request = org.springframework.data.domain.PageRequest.of(0, 500,
                 org.springframework.data.domain.Sort.by(org.springframework.data.domain.Sort.Direction.DESC, "id"));
         when(subscriptionService.activeCount(1L)).thenReturn(3L);
-        when(subscriptionService.scheduleAllowance(1L)).thenReturn(SubscriptionService.ScheduleAllowance.limited(5));
+        when(subscriptionService.scheduleAllowance(1L)).thenReturn(ScheduleAllowance.limited(5));
         when(subscriptionService.listForUser(1L, request))
                 .thenReturn(new PageImpl<>(List.of(stubSubscription(1L, 1L)), request, 1));
         mockMvc.perform(get("/dashboard/api/subscriptions").param("userId", "999").param("page", "0")
@@ -768,7 +769,7 @@ class SubscriptionControllerTest {
         var request = org.springframework.data.domain.PageRequest.of(0, 100,
                 org.springframework.data.domain.Sort.by(org.springframework.data.domain.Sort.Direction.DESC, "id"));
         when(subscriptionService.listForUser(1L, request)).thenReturn(new PageImpl<>(List.of(), request, 0));
-        when(subscriptionService.scheduleAllowance(1L)).thenReturn(SubscriptionService.ScheduleAllowance.unbounded());
+        when(subscriptionService.scheduleAllowance(1L)).thenReturn(ScheduleAllowance.unbounded());
         mockMvc.perform(get("/dashboard/api/subscriptions").param("page", "0")
                         .with(DashboardTestUsers.controllerPrincipal(USER_1)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.scheduleUnlimited").value(true))

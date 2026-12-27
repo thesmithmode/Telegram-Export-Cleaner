@@ -3,6 +3,7 @@ package com.tcleaner.dashboard.web;
 import com.tcleaner.ai.AiVault;
 import com.tcleaner.dashboard.auth.DashboardUserDetails;
 import com.tcleaner.dashboard.domain.DashboardRole;
+import com.tcleaner.dashboard.service.subscription.SubscriptionService;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -40,11 +41,13 @@ public class StarsAdminController {
     private static final BigDecimal USD_PER_STAR = new BigDecimal("0.009945");
     private final JdbcTemplate db;
     private final String missing;
+    private final SubscriptionService subscriptions;
 
-    public StarsAdminController(JdbcTemplate db, AiVault vault,
+    public StarsAdminController(JdbcTemplate db, AiVault vault, SubscriptionService subscriptions,
             @Value("${RECAP_OPENAI_API_KEY:}") String openAiKey,
             @Value("${dashboard.auth.admin.telegram-id:0}") long adminId) {
         this.db = db;
+        this.subscriptions = subscriptions;
         var requirements = new java.util.StringJoiner(", ");
         if (!vault.enabled()) requirements.add("AI_ANALYSIS_ENABLED / AI_MASTER_KEY");
         if (openAiKey.isBlank()) requirements.add("RECAP_OPENAI_API_KEY");
@@ -579,6 +582,7 @@ public class StarsAdminController {
                         user, actor(principal))
                 : db.update("UPDATE export_premium SET god_mode=0 WHERE owner=? AND god_mode=1", user);
         if (changed != 1) return ResponseEntity.status(HttpStatus.CONFLICT).build();
+        if (!request.enabled()) subscriptions.reconcileAfterGodRevocation(user);
         audit(user, request.enabled() ? "god_grant" : "god_revoke", "god", 0, actor(principal), "");
         return ResponseEntity.noContent().build();
     }

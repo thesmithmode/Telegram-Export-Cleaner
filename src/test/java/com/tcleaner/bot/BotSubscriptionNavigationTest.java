@@ -7,6 +7,7 @@ import com.tcleaner.dashboard.domain.SubscriptionStatus;
 import com.tcleaner.dashboard.repository.ChatRepository;
 import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
 import com.tcleaner.dashboard.service.ingestion.ChatUpserter;
+import com.tcleaner.dashboard.service.subscription.ScheduleAllowance;
 import com.tcleaner.dashboard.service.subscription.SubscriptionService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -58,7 +59,7 @@ class BotSubscriptionNavigationTest {
     @BeforeEach
     void configureTelegram() {
         ReflectionTestUtils.setField(commands, "sessions", sessions);
-        when(subscriptions.scheduleAllowance(OWNER)).thenReturn(SubscriptionService.ScheduleAllowance.limited(5));
+        when(subscriptions.scheduleAllowance(OWNER)).thenReturn(ScheduleAllowance.limited(5));
         when(users.resolveLanguage(OWNER)).thenReturn(BotLanguage.RU);
         when(messenger.tryEditMessage(anyLong(), anyInt(), anyString(), any())).thenAnswer(invocation -> {
             text = invocation.getArgument(2);
@@ -80,7 +81,7 @@ class BotSubscriptionNavigationTest {
 
     @Test
     void unlimitedSchedulesKeepCreationAvailableAtOneAndOneHundred() {
-        when(subscriptions.scheduleAllowance(OWNER)).thenReturn(SubscriptionService.ScheduleAllowance.unbounded());
+        when(subscriptions.scheduleAllowance(OWNER)).thenReturn(ScheduleAllowance.unbounded());
         for (int count : List.of(1, 100)) {
             var active = java.util.stream.LongStream.range(0, count)
                     .mapToObj(id -> ChatSubscription.builder().id(id + 1).chatRefId(id + 1).status(SubscriptionStatus.ACTIVE).build()).toList();
@@ -181,7 +182,7 @@ class BotSubscriptionNavigationTest {
 
     @Test
     void aStatusChangeBetweenShowingAndClickingTheCardDoesNotRepeatTheOldAction() {
-        when(subscriptions.scheduleAllowance(OWNER)).thenReturn(SubscriptionService.ScheduleAllowance.limited(1));
+        when(subscriptions.scheduleAllowance(OWNER)).thenReturn(ScheduleAllowance.limited(1));
         var active = saved(SubscriptionStatus.ACTIVE);
         when(subscriptions.listForUser(OWNER)).thenReturn(List.of(active));
         when(subscriptions.findOwned(OWNER, active.getId()))
@@ -317,7 +318,7 @@ class BotSubscriptionNavigationTest {
 
     @Test
     void fullLimitWithoutRecurringBillingHidesTheOffer() {
-        when(subscriptions.scheduleAllowance(OWNER)).thenReturn(SubscriptionService.ScheduleAllowance.limited(1));
+        when(subscriptions.scheduleAllowance(OWNER)).thenReturn(ScheduleAllowance.limited(1));
         when(subscriptions.listForUser(OWNER)).thenReturn(List.of(saved(SubscriptionStatus.ACTIVE)));
         push(BotSubscriptionCommands.OPEN);
         assertThat(markup.getKeyboard().stream().flatMap(List::stream))
@@ -329,7 +330,7 @@ class BotSubscriptionNavigationTest {
         var passes = mock(RecapPasses.class);
         when(passes.recurringEnabled()).thenReturn(true);
         ReflectionTestUtils.setField(ReflectionTestUtils.getField(commands, "keyboards"), "passes", passes);
-        when(subscriptions.scheduleAllowance(OWNER)).thenReturn(SubscriptionService.ScheduleAllowance.limited(1));
+        when(subscriptions.scheduleAllowance(OWNER)).thenReturn(ScheduleAllowance.limited(1));
         when(subscriptions.listForUser(OWNER)).thenReturn(List.of(saved(SubscriptionStatus.ACTIVE)));
         push(BotSubscriptionCommands.OPEN);
         assertThat(text).contains(i18n.msg(BotLanguage.RU, "bot.subui.usage", 1, 1));
