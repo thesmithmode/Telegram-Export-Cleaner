@@ -75,7 +75,7 @@ class BotSubscriptionCommands {
 
     private enum Screen {
         EMPTY, LIST, CHANNEL, BAD_CHANNEL, PERIOD, HOUR, TENS, MINUTE, LINKS, REVIEW,
-        ACTIVE, PAUSED, REVIEW_SCHEDULE, EDIT_LINKS, RECAP, PROMPT, CONNECTION, REVIEW_RECAP, DELETE
+        ACTIVE, PAUSED, ARCHIVE, ARCHIVED, REVIEW_SCHEDULE, EDIT_LINKS, RECAP, PROMPT, CONNECTION, REVIEW_RECAP, DELETE
     }
 
     private static final class Flow {
@@ -90,6 +90,8 @@ class BotSubscriptionCommands {
         private Set<String> actions = Set.of();
         private Long chatRef;
         private int listPage;
+        private int archivePage;
+        private long archiveVersion;
         private long activeCount;
         private int listSize;
         private int scheduleLimit;
@@ -326,6 +328,20 @@ class BotSubscriptionCommands {
                 flow.listPage = Integer.parseInt(parts[1]);
                 showList(flow, lang);
             }
+            case "archive" -> showArchive(flow, lang);
+            case "archive_page" -> {
+                flow.archivePage = Integer.parseInt(parts[1]);
+                showArchive(flow, lang);
+            }
+            case "archive_show" -> {
+                flow.subscriptionId = Long.parseLong(parts[1]);
+                var archived = subscriptions.findOwned(flow.owner, flow.subscriptionId)
+                        .filter(row -> row.getStatus() == SubscriptionStatus.ARCHIVED).orElseThrow();
+                flow.archiveVersion = archived.getVersion();
+                showCard(flow, lang, archived);
+            }
+            case "restore" -> showCard(flow, lang,
+                    subscriptions.restore(flow.subscriptionId, flow.owner, flow.archiveVersion));
             case "show" -> {
                 flow.subscriptionId = Long.parseLong(parts[1]);
                 showCard(flow, lang, owned(flow));
@@ -415,6 +431,7 @@ class BotSubscriptionCommands {
     private void back(Flow flow, String target, BotLanguage lang) {
         switch (target) {
             case "list" -> showList(flow, lang);
+            case "archive" -> showArchive(flow, lang);
             case "card" -> showCard(flow, lang, owned(flow));
             default -> show(flow, lang, Screen.valueOf(target.toUpperCase(Locale.ROOT)), null);
         }
@@ -488,6 +505,16 @@ class BotSubscriptionCommands {
                 visible.subList(start, Math.min(start + 10, visible.size())));
     }
 
+    private void showArchive(Flow flow, BotLanguage lang) {
+        var archived = subscriptions.listForUser(flow.owner).stream()
+                .filter(row -> row.getStatus() == SubscriptionStatus.ARCHIVED).toList();
+        flow.listSize = archived.size();
+        flow.archivePage = Math.max(0, Math.min(flow.archivePage, Math.max(0, (archived.size() - 1) / 10)));
+        int start = flow.archivePage * 10;
+        flow.subscriptionId = null;
+        show(flow, lang, Screen.ARCHIVE, null, archived.subList(start, Math.min(start + 10, archived.size())));
+    }
+
     private void showCard(Flow flow, BotLanguage lang, ChatSubscription subscription) {
         flow.subscriptionId = subscription.getId();
         flow.draftInstruction = flow.instruction = flow.keyId = flow.recapRevision = null;
@@ -498,7 +525,8 @@ class BotSubscriptionCommands {
             flow.keyId = settings.keyId();
             flow.custom = settings.custom();
         });
-        show(flow, lang, subscription.getStatus() == SubscriptionStatus.PAUSED ? Screen.PAUSED : Screen.ACTIVE,
+        show(flow, lang, subscription.getStatus() == SubscriptionStatus.ARCHIVED ? Screen.ARCHIVED
+                : subscription.getStatus() == SubscriptionStatus.PAUSED ? Screen.PAUSED : Screen.ACTIVE,
                 subscription);
     }
 
@@ -604,10 +632,11 @@ class BotSubscriptionCommands {
         String key = TEXT + flow.screen.name().toLowerCase(Locale.ROOT);
         return switch (flow.screen) {
             case MINUTE -> i18n.msg(lang, key, String.format(Locale.ROOT, "%02d", flow.hour));
-            case ACTIVE, PAUSED -> i18n.msg(lang, key, chatName(flow, subscription),
+            case ACTIVE, PAUSED, ARCHIVED -> i18n.msg(lang, key, chatName(flow, subscription),
                     i18n.msg(lang, TEXT + "period." + PERIODS.indexOf(subscription.getPeriodHours())),
                     subscription.getDesiredTimeMsk(), linkValue(lang, subscription.isPreserveLinks()))
                     + recapText(flow, lang, false);
+            case ARCHIVE -> i18n.msg(lang, TEXT + (flow.listSize == 0 ? "archive_empty" : "archive"));
             case REVIEW_RECAP -> i18n.msg(lang, TEXT + "recap") + recapText(flow, lang, true);
             case REVIEW -> i18n.msg(lang, key, flow.channel, i18n.msg(lang, TEXT + "period." + flow.periodIndex),
                     time(flow), linkValue(lang, flow.links), "") + recapText(flow, lang, true);
@@ -638,6 +667,19 @@ class BotSubscriptionCommands {
                 if (!navigation.isEmpty()) rows.add(navigation);
                 addListActions(rows, flow, lang);
             }
+            case ARCHIVE -> {
+                for (var subscription : listedSubscriptions) {
+                    rows.add(List.of(new Choice("📦 " + chatName(flow, subscription) + " · " + subscription.getDesiredTimeMsk(),
+                            "archive_show:" + subscription.getId())));
+                }
+                var navigation = new ArrayList<Choice>();
+                if (flow.archivePage > 0) navigation.add(button(lang, "previous", "archive_page:" + (flow.archivePage - 1)));
+                if (flow.listSize > (flow.archivePage + 1) * 10) {
+                    navigation.add(button(lang, "next", "archive_page:" + (flow.archivePage + 1)));
+                }
+                if (!navigation.isEmpty()) rows.add(navigation);
+            }
+            case ARCHIVED -> rows.add(List.of(button(lang, "resume", "restore")));
             case PERIOD -> addGrid(rows, 4, 2, i -> button(lang, "period." + i, "period:" + i));
             case HOUR -> addGrid(rows, 24, 4, i -> new Choice(String.format(Locale.ROOT, "%02d:00", i), "hour:" + i));
             case TENS -> addGrid(rows, 6, 3,
@@ -677,7 +719,8 @@ class BotSubscriptionCommands {
         }
         switch (flow.screen) {
             case EMPTY, LIST -> { }
-            case ACTIVE, PAUSED -> rows.add(List.of(button(lang, "back", "back:list")));
+            case ACTIVE, PAUSED, ARCHIVE -> rows.add(List.of(button(lang, "back", "back:list")));
+            case ARCHIVED -> rows.add(List.of(button(lang, "back", "back:archive")));
             case RECAP -> rows.add(List.of(button(lang, "back", flow.subscriptionId == null ? "back:review" : "back:card")));
             case PROMPT, CONNECTION -> rows.add(List.of(button(lang, "back", "back:recap")));
             case REVIEW_RECAP -> rows.add(List.of(button(lang, "back", "back:connection"), button(lang, "cancel", "cancel")));
@@ -703,6 +746,7 @@ class BotSubscriptionCommands {
     }
 
     private void addListActions(List<List<Choice>> rows, Flow flow, BotLanguage lang) {
+        rows.add(List.of(button(lang, "archive_button", "archive")));
         if (flow.activeCount < flow.scheduleLimit) rows.add(List.of(button(lang, "new", "new")));
         else if (flow.scheduleLimit < 100 && keyboards.canShowPlans()) rows.add(List.of(button(lang, "plans", "plans")));
     }
