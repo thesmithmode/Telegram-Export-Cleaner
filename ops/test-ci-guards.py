@@ -16,6 +16,14 @@ TRACE = f'<skipped type="{ABORT}"><![CDATA[{ABORT}: {REASON}\n\tat test()]]></sk
 
 
 class CacheEvidenceTests(unittest.TestCase):
+    def test_rehearsal_uses_release_baseline_and_real_command(self):
+        script = (OPS / "check-cache-image.sh").read_text()
+        self.assertIn("git rev-parse refs/remotes/origin/main", script)
+        self.assertIn("cache_migration.py", script)
+        self.assertIn("--preflight", script)
+        self.assertIn("restore_seconds", script)
+        self.assertIn("peak_extra_bytes", script)
+
     def test_require_exact_completed_phases(self):
         from cache_test_gate import complete
         phases = [["setup", "passed"], ["call", "passed"], ["teardown", "passed"]]

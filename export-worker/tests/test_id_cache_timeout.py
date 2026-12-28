@@ -22,6 +22,7 @@ def make_job() -> ExportRequest:
         ("gap", 155, [(150, 159)], [(100, 100), (160, 200)], (150, 159)),
         ("old", 50, [], [(100, 200)], (1, 99)),
     ],
+    ids=["new", "gap", "old"],
 )
 @pytest.mark.asyncio
 async def test_id_cache_history_timeout_persists_batch_but_never_returns_partial_export(

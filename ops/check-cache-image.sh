@@ -4,7 +4,9 @@ set -euo pipefail
 source ops/cache-deploy.sh
 : "${RUNNER_TEMP:?}" "${WORKER_IMAGE:?}" "${GITHUB_SHA:?}"
 old=$(mktemp -d)
-if [[ ! $OLD_REVISION =~ ^[0-9a-f]{40}$ || $OLD_REVISION =~ ^0+$ ]]; then
+if [[ $GITHUB_REF != refs/heads/main ]]; then
+  OLD_REVISION=$(git rev-parse refs/remotes/origin/main)
+elif [[ ! $OLD_REVISION =~ ^[0-9a-f]{40}$ || $OLD_REVISION =~ ^0+$ ]]; then
   OLD_REVISION=$(git rev-parse HEAD^)
 fi
 git archive "$OLD_REVISION" export-worker src/main/resources/redis | tar -x -C "$old"
@@ -58,16 +60,21 @@ PY
 }
 worker "$PREV_WORKER_ID" 0
 docker run "${flags[@]}" "$WORKER_IMAGE" -B - "$GITHUB_SHA" <<'PY' | tee "$RUNNER_TEMP/cache-rehearsal.jsonl"
-import json, os, sys, time
+import json, os, subprocess, sys, threading, time
 from pathlib import Path
 import cache_migration as m
 os.umask(0o077)
 path = Path("/data/cache/messages.db")
 before = path.stat().st_size
-assert m.preflight(path, False) == "legacy"
+command = [sys.executable, "-B", "cache_migration.py", sys.argv[1], "c"*64, "180"]
+def preflight():
+    return subprocess.check_output([*command, "--preflight"], text=True).strip()
+assert preflight() == "legacy"
 save = m.record
 def fail(state, phase):
+    global restore_start
     if phase == "verified":
+        restore_start = time.monotonic()
         raise RuntimeError("simulate failure before worker")
     save(state, phase)
 m.record = fail
@@ -81,13 +88,37 @@ else:
 assert m.load(path).phase == "restored"
 restored = time.monotonic()
 m.record = save
-assert m.migrate(path, sys.argv[1], "c"*64) == "migrated"
+assert preflight() == "pending"
+# Sample allocated blocks on this bind mount only, including temporary SQLite files.
+def allocated():
+    total = 0
+    for file in path.parent.rglob("*"):
+        try:
+            total += file.stat().st_blocks * 512
+        except FileNotFoundError:
+            pass
+    return total
+baseline = allocated()
+samples = [baseline]
+stop = threading.Event()
+def monitor():
+    while not stop.wait(0.1):
+        samples.append(allocated())
+watcher = threading.Thread(target=monitor, daemon=True)
+watcher.start()
+start_success = time.monotonic()
+output = subprocess.check_output(command, text=True)
 end = time.monotonic()
+stop.set()
+watcher.join()
+print(output, end="")
+assert json.loads(output.splitlines()[-1])["result"] == "migrated"
 assert path.stat().st_size < before / 2
-assert m.preflight(path, False) == "incremental"
-assert m.migrate(path, sys.argv[1], "d"*64) == "incremental"
+assert preflight() == "incremental"
+assert json.loads(subprocess.check_output(command, text=True))["result"] == "incremental"
 print(json.dumps(dict(before=before, after=path.stat().st_size, failed_run_with_restore=restored-start,
-                      migration=end-restored)))
+                      restore_seconds=restored-restore_start, peak_extra_bytes=max(samples)-baseline,
+                      migration=end-start_success)))
 PY
 worker "$WORKER_IMAGE" 1
 cache_previous_compatible installed
