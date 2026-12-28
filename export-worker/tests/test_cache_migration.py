@@ -156,9 +156,11 @@ def test_before_start_failure_restores_verified_source(legacy, monkeypatch):
             raise OSError("failure after replace")
         save(state, phase)
 
-    monkeypatch.setattr(migration, "record", fail)
-    with pytest.raises(OSError):
-        run_migration(legacy)
+    with monkeypatch.context() as fault:
+        fault.setattr(migration, "record", fail)
+        with pytest.raises(OSError, match="failure after replace"):
+            run_migration(legacy)
+    assert migration.load(legacy).phase == "restored"
     assert rows(legacy) == before and mode(legacy) == 0
     assert run_migration(legacy) == "migrated"
 
@@ -337,3 +339,76 @@ def test_header_estimate_never_authorizes_change(legacy, monkeypatch):
     monkeypatch.delenv("CACHE_CHECK_ONLY")
     assert run_migration(legacy) == "migrated"
     assert migration.preflight(legacy, False) == "incremental"
+
+
+async def test_real_row_limit_after_switch(legacy):
+    cache = MessageCache(str(legacy), artifact_enabled=False)
+    await cache.initialize()
+    try:
+        for first in range(1, 100002, 5000):
+            batch = [ExportedMessage(id=i, date="2026-03-01T12:00:00", text="row")
+                     for i in range(first, min(first + 5000, 100002))]
+            await cache.store_messages(42, batch)
+        await cache.mark_id_range_checked(42, 1, 100005)
+        await cache.mark_date_range_checked(42, "2026-03-01", "2026-03-02")
+    finally:
+        await cache.close()
+    assert run_migration(legacy) == "migrated"
+    await cache.initialize()
+    try:
+        assert await cache.count_messages(42, 1, 100005) == 100001
+        assert await cache.evict_if_needed() == 1
+        assert await cache.count_messages(42, 1, 100005) == 100000
+        assert await cache.get_cached_ranges(42) == [[2, 100001]]
+        assert await cache.get_coverage_ranges(42) == [[2, 100005]]
+        assert await cache.get_cached_date_ranges(42) == []
+        assert await cache.get_missing_ranges(42, 1, 100006) == [(1, 1), (100006, 100006)]
+        assert await cache.count_messages(-1, 1, 10, topic_id=7) == 3
+    finally:
+        await cache.close()
+
+
+def test_no_savings_on_bloated_source_blocks_switch(legacy, monkeypatch):
+    import cache_migration as migration
+    before, inode = rows(legacy), legacy.stat().st_ino
+    rebuild = migration.rebuild
+
+    def bloat(path):
+        rebuild(path)
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript("CREATE TABLE tmp(b); INSERT INTO tmp VALUES(zeroblob(2097152)); DROP TABLE tmp;")
+
+    monkeypatch.setattr(migration, "rebuild", bloat)
+    with pytest.raises(ValueError, match="no savings"):
+        run_migration(legacy)
+    assert rows(legacy) == before and legacy.stat().st_ino == inode
+
+
+@pytest.mark.parametrize("decision", ["approved", "denied"])
+def test_offline_command_requires_host_approval(legacy, monkeypatch, capsys, decision):
+    import cache_migration as migration
+    from cache_snapshot import DEADLINE
+    token = DEADLINE.set(float("inf"))
+    previous = os.umask(0o077)
+    monkeypatch.setenv("CACHE_APPROVAL", "1")
+    args = ["cache_migration.py", "a" * 40, "b" * 64, "90"]
+    monkeypatch.setattr(sys, "argv", args)
+    monkeypatch.setattr(migration, "APPROVAL_DIR", legacy.parent)
+    (legacy.parent / decision).touch()
+    try:
+        args.append("--preflight")
+        assert migration.main(legacy) == 0
+        assert capsys.readouterr().out.strip() == "legacy"
+        args.pop()
+        assert migration.main(legacy) == int(decision == "denied")
+        log = capsys.readouterr().out
+        assert '"step": "await_host"' in log and '"saved_percent":' in log
+        if decision == "denied":
+            assert mode(legacy) == 0 and "approval denied" in log
+            args.append("--confirm-previous")
+            assert migration.main(legacy) == 0 and migration.load(legacy).phase == "released"
+        else:
+            assert mode(legacy) == 2 and migration.load(legacy).phase == "armed"
+    finally:
+        DEADLINE.reset(token)
+        os.umask(previous)

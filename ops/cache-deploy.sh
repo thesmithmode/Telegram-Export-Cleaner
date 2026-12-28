@@ -7,9 +7,9 @@ cache_now() {
 
 cache_time_left() {
   local now ttl
-  now=$(cache_now) || return 1
   ttl=$("$RELEASE_GUARD" --cache-ttl) || return 1
-  deployment_cache_budget "$((CACHE_END - now))" "$ttl" "$1"
+  now=$(cache_now) || return 1
+  deployment_cache_budget "$((CACHE_END - now))" "$ttl" "$1" "$((now - ${CACHE_COPY_START:-now}))"
 }
 
 cache_calibrate() {
@@ -152,6 +152,7 @@ cache_authorize() {
         docker exec telegram-export-cache-migration touch /tmp/approved || return 1
       else
         echo "Cache switch withheld. Waiting for the offline command to exit."
+        docker exec telegram-export-cache-migration touch /tmp/denied || return 1
       fi
     fi
   done
@@ -162,7 +163,15 @@ deployment_cache_migrate() {
   status=$(docker inspect --format '{{.Image}} {{.State.Status}} {{.State.StartedAt}}' "$CANDIDATE_WORKER_ID") || return 1
   [[ $status == "$CACHE_IMAGE created 0001-01-01T00:00:00Z" ]] || return 1
   cache_no_owners || return 1
-  if [[ $CACHE_MODE == legacy || $CACHE_MODE == pending ]]; then cache_time_left 0 || return 1; fi
+  if [[ $CACHE_MODE == legacy || $CACHE_MODE == pending ]]; then
+    if ! cache_time_left 0; then
+      if [[ $CACHE_MODE == legacy ]] && deployment_cache_idle && cache_previous_compatible installed; then
+        CACHE_START_BLOCKED=0
+      fi
+      return 1
+    fi
+    CACHE_COPY_START=$(cache_now) || return 1
+  fi
   if docker run "${CACHE_FLAGS[@]}" "$CACHE_IMAGE" -B cache_migration.py \
       "$CACHE_SHA" "$CANDIDATE_WORKER_ID" "$CACHE_MIGRATION_SECONDS" "${CACHE_FRESH[@]}" | cache_authorize; then
     deployment_cache_idle || return 1

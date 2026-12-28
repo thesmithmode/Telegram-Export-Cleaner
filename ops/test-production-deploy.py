@@ -27,6 +27,9 @@ class CacheDeployTests(unittest.TestCase):
             source {LIBRARY}
             CACHE_MIGRATION_SECONDS=120 CACHE_RESTORE_SECONDS=30
             deployment_cache_budget 1500 2000 0
+            deployment_cache_budget 1090 2000 0 80
+            if deployment_cache_budget 1089 2000 0 80; then exit 1; fi
+            if deployment_cache_budget 1500 2000 0 120; then exit 1; fi
             if deployment_cache_budget 900 2000 0; then exit 1; fi
             if deployment_cache_budget 1500 120 0; then exit 1; fi
             if deployment_cache_budget 1150 2000 180; then exit 1; fi

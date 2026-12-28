@@ -225,11 +225,11 @@ deployment_cache_idle() {
 }
 
 deployment_cache_budget() {
-  local available=$1 ttl=$2 java=$3
+  local available=$1 ttl=$2 java=$3 elapsed=${4:-0}
   [[ $ttl =~ ^[0-9]{1,5}$ && ${CACHE_MIGRATION_SECONDS:-} =~ ^[1-9][0-9]{0,2}$ &&
      ${CACHE_RESTORE_SECONDS:-} =~ ^[1-9][0-9]{0,2}$ ]] || return 1
   if (( available > ttl )); then available=$ttl; fi
   # Health, rollback, stop/dispatch overhead and time for queued work.
-  (( CACHE_MIGRATION_SECONDS <= 180 &&
-     available >= java + 600 + 300 + 60 + 60 + CACHE_RESTORE_SECONDS + CACHE_MIGRATION_SECONDS ))
+  (( CACHE_MIGRATION_SECONDS <= 180 && elapsed >= 0 && elapsed < CACHE_MIGRATION_SECONDS &&
+     available >= java + 600 + 300 + 60 + 60 + CACHE_RESTORE_SECONDS + CACHE_MIGRATION_SECONDS - elapsed ))
 }

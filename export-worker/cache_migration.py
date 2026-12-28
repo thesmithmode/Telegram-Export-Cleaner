@@ -15,6 +15,9 @@ from cache_snapshot import (DEADLINE, Refused, check_time, checkpoint, compare, 
                             inspect_cache, integrity, pragma, rebuild, require, space)
 
 
+APPROVAL_DIR = Path("/tmp")
+
+
 def inspect_source(path: Path) -> tuple[int, dict]:
     private(path)
     require(path.stat().st_size > 0, "empty")
@@ -130,6 +133,24 @@ def resume(state: State, mode: int) -> None:
         require(state.phase in {"preparing", "ready"} and actual == state.source, "unknown source")
 
 
+def authorize(state: State, stats: dict, candidate: Path) -> None:
+    original = state.path.stat().st_size
+    size = candidate.stat().st_size
+    saved = round(100 * (original - size) / original, 3)
+    event(state, step="estimate", before=original, after=size, saved_percent=saved)
+    if stats["free_pages"] * 100 >= stats["pages"]:
+        require(size < original, "no savings")
+    if os.getenv("CACHE_APPROVAL"):
+        event(state, step="await_host")
+        while not (APPROVAL_DIR / "approved").exists():
+            require(not (APPROVAL_DIR / "denied").exists(), "approval denied")
+            check_time()
+            time.sleep(0.1)
+    require(fingerprint(state.path) == state.source, "source changed during approval")
+    require(fingerprint(candidate) == state.candidate, "candidate changed during approval")
+    check_time()
+
+
 def switch(path: Path, sha: str, worker: str, budget: int) -> str:
     previous = load(path)
     mode, stats = inspect_source(path)
@@ -143,13 +164,7 @@ def switch(path: Path, sha: str, worker: str, budget: int) -> str:
     require(fingerprint(path) == state.source, "source changed")
     require(fingerprint(candidate) == state.candidate, "candidate changed")
     space(path, stats["size"], 2)
-    if os.getenv("CACHE_APPROVAL"):
-        event(state, step="await_host")
-        while not Path("/tmp/approved").exists():
-            check_time()
-            time.sleep(0.1)
-    require(fingerprint(path) == state.source, "source changed during approval")
-    check_time()
+    authorize(state, stats, candidate)
     install(candidate, path)
     finish(state)
     return "migrated"
@@ -218,7 +233,7 @@ def confirm_previous(path: Path, sha: str, worker: str) -> str:
         return "released"
 
 
-def main() -> int:
+def main(path: Path = Path("/data/cache/messages.db")) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sha")
     parser.add_argument("worker")
@@ -230,7 +245,6 @@ def main() -> int:
     args = parser.parse_args()
     os.umask(0o077)
     try:
-        path = Path("/data/cache/messages.db")
         private_volume = path.parent.stat()
         require(private_volume.st_uid == os.geteuid() and private_volume.st_gid == os.getegid()
                 and private_volume.st_mode & 0o077 == 0, "volume permissions")
