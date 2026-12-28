@@ -1,0 +1,295 @@
+"""Offline cutover contract against a real, populated worker database."""
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from message_cache import MessageCache
+from models import ExportedMessage
+
+
+def run_migration(path, **kwargs):
+    from cache_migration import migrate
+    return migrate(path, "a" * 40, "b" * 64, **kwargs)
+
+
+def mode(path):
+    with closing(sqlite3.connect(path)) as db:
+        return db.execute("PRAGMA auto_vacuum").fetchone()[0]
+
+
+@pytest.fixture
+async def legacy(tmp_path):
+    path = tmp_path / "messages.db"
+    cache = MessageCache(str(path), artifact_enabled=False)
+    await cache.initialize()
+    try:
+        for topic in (0, 7):
+            items = [ExportedMessage(id=i, date="2026-03-01T12:00:00", text=f"строка {i}")
+                     for i in [3, 5, 6]]
+            await cache.store_messages(-1, items, topic)
+        await cache.mark_id_range_checked(-1, 7, 9)
+    finally:
+        await cache.close()
+    artifact = tmp_path / "fixture.txt"
+    artifact.write_bytes(b"untouched")
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript("""
+            PRAGMA auto_vacuum=NONE;
+            VACUUM;
+            INSERT INTO chat_date_ranges VALUES(-1,7,'2026-02-01','2026-02-03');
+            UPDATE messages SET filter_text=NULL WHERE msg_id=3;
+            CREATE TABLE scratch(data BLOB);
+            INSERT INTO scratch VALUES(zeroblob(1048576));
+            DROP TABLE scratch;
+        """)
+        db.execute("INSERT INTO export_artifacts VALUES(-1,7,'full',123,6,3,9,?,1.5,2)", (str(artifact),))
+        db.commit()
+        assert db.execute("PRAGMA freelist_count").fetchone()[0] > 100
+        assert db.execute("PRAGMA page_size").fetchone() == (8192,)
+    path.chmod(0o600)
+    assert mode(path) == 0
+    return path
+
+
+def rows(path):
+    with closing(sqlite3.connect(path)) as db:
+        tables = db.execute("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name").fetchall()
+        assert len(tables) == 7
+        return {name: sorted(db.execute(f"SELECT * FROM {name}")) for name, in tables}
+
+
+async def test_cutover_preserves_every_row_and_repeat_skips(legacy, capsys):
+    before, size = rows(legacy), legacy.stat().st_size
+    assert run_migration(legacy) == "migrated"
+    assert mode(legacy) == 2 and legacy.stat().st_size < size
+    assert rows(legacy) == before
+    assert (legacy.parent / "fixture.txt").read_bytes() == b"untouched"
+    backup, = legacy.parent.glob(".cache-migration/*/backup.db")
+    assert rows(backup) == before and mode(backup) == 0
+    assert backup.stat().st_mode & 0o777 == 0o600
+    inode = legacy.stat().st_ino
+    assert run_migration(legacy) == "incremental"
+    assert legacy.stat().st_ino == inode
+    log = capsys.readouterr().out
+    assert "armed" in log and "fixture.txt" not in log and "строка" not in log
+    cache = MessageCache(str(legacy), artifact_enabled=False)
+    await cache.initialize()
+    try:
+        assert await cache.get_missing_ranges(-1, 7, 10) == [(10, 10)]
+        assert await cache.get_missing_ranges(-1, 7, 10, 7) == [(7, 10)]
+        assert await cache.get_cached_date_ranges(-1, 7) == [["2026-02-01", "2026-02-03"]]
+    finally:
+        await cache.close()
+
+
+MUTATIONS = {
+    "messages": "UPDATE messages SET data=x'0001'",
+    "visible": "UPDATE chat_id_ranges SET max_id=max_id+1",
+    "coverage": "UPDATE chat_id_coverage_ranges SET checked_at=0",
+    "dates": "UPDATE chat_date_ranges SET to_date='2026-02-04'",
+    "meta": "UPDATE chat_meta SET last_accessed=0",
+    "artifacts": "UPDATE export_artifacts SET file_size=10",
+    "version": "INSERT INTO cache_metadata VALUES('extra','value')",
+    "index": "DROP INDEX idx_msg_ts",
+    "short": "DELETE FROM messages WHERE msg_id=3",
+}
+
+
+@pytest.mark.parametrize("change", MUTATIONS)
+def test_candidate_drift_blocks_replace(legacy, change, monkeypatch):
+    import cache_migration as migration
+    before, inode = rows(legacy), legacy.stat().st_ino
+    rebuild = migration.rebuild
+
+    def corrupt(path):
+        rebuild(path)
+        with closing(sqlite3.connect(path)) as db:
+            db.execute(MUTATIONS[change])
+            db.commit()
+            assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+
+    monkeypatch.setattr(migration, "rebuild", corrupt)
+    with pytest.raises(ValueError):
+        run_migration(legacy)
+    assert legacy.stat().st_ino == inode and rows(legacy) == before
+
+
+@pytest.mark.parametrize("phase", ["preparing", "ready", "installed", "verified", "armed"])
+def test_crash_reentry_never_discards_worker_writes(legacy, phase):
+    original = rows(legacy)
+    script = """
+import os, sys, pathlib, cache_migration as m
+save = m.record
+def crash(*args, **kw):
+    save(*args, **kw)
+    if args[1] == sys.argv[2]:
+        os._exit(79)
+m.record = crash
+m.migrate(pathlib.Path(sys.argv[1]), "a"*40, "b"*64)
+"""
+    result = subprocess.run([sys.executable, "-c", script, str(legacy), phase],
+                            cwd=Path(__file__).resolve().parents[1], timeout=30)
+    assert result.returncode == 79
+    if phase == "armed":
+        with closing(sqlite3.connect(legacy)) as db:
+            db.execute("INSERT INTO cache_metadata VALUES('new','write')")
+            db.commit()
+        original = rows(legacy)
+    assert run_migration(legacy) in ("migrated", "incremental")
+    assert rows(legacy) == original and mode(legacy) == 2
+
+
+def test_before_start_failure_restores_verified_source(legacy, monkeypatch):
+    import cache_migration as migration
+    before = rows(legacy)
+    save = migration.record
+
+    def fail(state, phase):
+        if phase == "verified":
+            raise OSError("failure after replace")
+        save(state, phase)
+
+    monkeypatch.setattr(migration, "record", fail)
+    with pytest.raises(OSError):
+        run_migration(legacy)
+    assert rows(legacy) == before and mode(legacy) == 0
+    assert run_migration(legacy) == "migrated"
+
+
+@pytest.mark.parametrize("case", ["missing", "journal", "empty", "wrong", "link", "unknown", "broken"])
+def test_refuse_ambiguous_source(legacy, case):
+    path = legacy.parent / "absent.db"
+    if case == "journal":
+        Path(str(path) + "-wal").touch()
+    elif case == "link":
+        path.symlink_to(legacy)
+    elif case == "empty":
+        path.touch()
+    elif case == "wrong":
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("CREATE TABLE unrelated(x)")
+    elif case == "unknown":
+        path = legacy
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("UPDATE cache_metadata SET value='999'")
+            db.commit()
+    elif case == "broken":
+        path.write_bytes(b"bad sqlite header")
+    with pytest.raises((ValueError, OSError, sqlite3.Error)):
+        run_migration(path, fresh=case == "journal")
+
+
+def test_first_install_does_not_create_database(tmp_path):
+    path = tmp_path / "messages.db"
+    assert run_migration(path, fresh=True) == "fresh" and not path.exists()
+
+
+@pytest.mark.parametrize("case", ["disk", "writer", "reader", "time", "lock", "sync"])
+def test_unavailable_source_cannot_switch(legacy, monkeypatch, case):
+    import fcntl
+    inode = legacy.stat().st_ino
+    with closing(sqlite3.connect(legacy)) as db, open(legacy, "rb") as lock:
+        if case == "disk":
+            monkeypatch.setattr(shutil, "disk_usage", lambda _: shutil._ntuple_diskusage(0, 0, 0))
+        if case == "writer":
+            db.execute("BEGIN IMMEDIATE")
+        if case == "reader":
+            db.execute("BEGIN")
+            db.execute("SELECT * FROM messages").fetchall()
+        if case == "lock":
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        if case == "sync":
+            monkeypatch.setattr(os, "fsync", lambda _: (_ for _ in ()).throw(OSError("sync")))
+        with pytest.raises((ValueError, OSError, sqlite3.Error)):
+            run_migration(legacy, budget=0 if case == "time" else 180)
+    assert legacy.stat().st_ino == inode and mode(legacy) == 0
+
+
+def test_wal_commit_is_not_lost(legacy):
+    script = """
+import os, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.execute("INSERT INTO cache_metadata VALUES('wal','durable')")
+conn.commit()
+os._exit(0)
+"""
+    subprocess.run([sys.executable, "-c", script, str(legacy)], check=True)
+    assert Path(str(legacy) + "-wal").stat().st_size > 32
+    assert run_migration(legacy) == "migrated"
+    assert ("wal", "durable") in rows(legacy)["cache_metadata"]
+
+
+def test_bad_journal_refuses_even_incremental(legacy):
+    run_migration(legacy)
+    state = legacy.parent / ".cache-migration/state.json"
+    assert json.loads(state.read_text())["phase"] == "armed"
+    state.write_text("{}")
+    with pytest.raises(ValueError):
+        run_migration(legacy)
+
+
+@pytest.mark.parametrize("case", ["replace", "restore", "checkpoint", "late", "backup", "unknown_phase"])
+def test_failed_io_and_uncertain_reentry(legacy, monkeypatch, case):
+    import cache_migration as migration
+    before = rows(legacy)
+    journal = legacy.parent / ".cache-migration/state.json"
+    save, replace = migration.record, os.replace
+
+    def fail(state, phase):
+        save(state, phase)
+        if phase == "ready" and case == "late":
+            raise TimeoutError()
+        if phase == "installed" and case in ("restore", "backup", "unknown_phase"):
+            if case == "backup":
+                next(legacy.parent.glob(".cache-migration/*/backup.db")).write_bytes(b"bad")
+            if case == "unknown_phase":
+                journal.write_text('{"phase":"unsafe"}')
+            raise OSError("install failed")
+
+    def move(src, dst):
+        if Path(dst) == legacy and (case == "replace" or (case == "restore" and mode(legacy) == 2)):
+            raise OSError("I/O")
+        replace(src, dst)
+
+    def busy(*args):
+        raise sqlite3.OperationalError("busy")
+
+    monkeypatch.setattr(migration, "record", fail)
+    monkeypatch.setattr(os, "replace", move)
+    if case == "checkpoint":
+        monkeypatch.setattr(migration, "checkpoint", busy)
+    with pytest.raises((OSError, sqlite3.Error, ValueError)):
+        run_migration(legacy)
+    assert rows(legacy) == before
+    if case in ("replace", "checkpoint", "late"):
+        assert mode(legacy) == 0
+    monkeypatch.undo()
+    if case in ("backup", "unknown_phase"):
+        with pytest.raises((OSError, ValueError, sqlite3.Error)):
+            run_migration(legacy)
+    else:
+        assert run_migration(legacy) in ("migrated", "incremental")
+
+
+async def test_migrated_history_expands_in_both_directions(legacy):
+    assert run_migration(legacy) == "migrated"
+    cache = MessageCache(str(legacy), artifact_enabled=False)
+    await cache.initialize()
+    try:
+        assert await cache.get_missing_ranges(-1, 1, 11) == [(1, 2), (10, 11)]
+        for ids in ((1, 2), (10, 11)):
+            await cache.store_messages(-1, [
+                ExportedMessage(id=i, date="2026-03-01T12:00:00", text=f"row-{i}") for i in ids
+            ])
+        assert await cache.get_missing_ranges(-1, 1, 11) == []
+        assert await cache.count_messages(-1, 1, 11) == 7
+        assert await cache.count_messages(-1, 1, 11, topic_id=7) == 3
+    finally:
+        await cache.close()

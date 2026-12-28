@@ -4,7 +4,8 @@ import asyncio
 import errno
 import json
 import os
-from contextlib import asynccontextmanager
+import sqlite3
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -108,7 +109,26 @@ async def cached_pair(cached_worker):
     return worker
 
 
-async def test_new_manual_export_after_mid_history_cancel_fills_gap_and_sends_once(cached_worker, client):
+def prepare_restart(migrated):
+    path = Path(settings.CACHE_DB_PATH)
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript("PRAGMA auto_vacuum=NONE; VACUUM;")
+        assert db.execute("PRAGMA auto_vacuum").fetchone() == (0,)
+    path.chmod(0o600)
+    if migrated:
+        from cache_migration import migrate
+        assert migrate(path, "a" * 40, "b" * 64) == "migrated"
+
+
+def save_result(name, migrated, requests, bodies):
+    if directory := os.getenv("CACHE_EVIDENCE"):
+        (Path(directory) / f"{name}-{int(migrated)}").write_bytes(
+            json.dumps([requests, bodies], ensure_ascii=False).encode()
+        )
+
+
+@pytest.mark.parametrize("migrated", [False, True], ids=["restart", "migration"])
+async def test_new_manual_export_after_mid_history_cancel_fills_gap_and_sends_once(cached_worker, client, migrated):
     """A replacement may already be reserved when the old cancellation settles."""
     worker = cached_worker
     queue, cache, redis = worker.queue_consumer, worker.message_cache, worker.control_redis
@@ -152,6 +172,9 @@ async def test_new_manual_export_after_mid_history_cancel_fills_gap_and_sends_on
         bodies.append(kwargs["files"]["document"][1].read().decode())
         return httpx.Response(200, json={"ok": True, "result": {"message_id": 71}})
     client._http_client.post.side_effect = post
+    await cache.close()
+    prepare_restart(migrated)
+    await cache.initialize()
     phase = "second"
     assert await queue.get_job() == new
     await asyncio.wait_for(worker._process_job_with_deadline(new), 5)
@@ -160,10 +183,12 @@ async def test_new_manual_export_after_mid_history_cancel_fills_gap_and_sends_on
     assert await redis.hget("job:delivery-receipts:" + new.task_id, "export_history.txt") == "71"
     assert len(bodies) == 1
     assert [bodies[0].count(f"fixture-line-{n}") for n in (1, 2, 3)] == [1, 1, 1]
+    save_result("cancel", migrated, fetches, bodies)
     assert ("second", 1, 3) in fetches  # re-read the gap, not the whole original history
 
 
-async def test_fresh_worker_resumes_same_interrupted_manual_export(open_cached_worker, client):
+@pytest.mark.parametrize("migrated", [False, True], ids=["restart", "migration"])
+async def test_fresh_worker_resumes_same_interrupted_manual_export(open_cached_worker, client, migrated):
     """Shutdown before delivery is retryable; a new process must not lose or duplicate the file."""
     job = ExportRequest(task_id="restart_mid_history", user_id=41, user_chat_id=41, chat_id=-100)
     def item(n):
@@ -199,6 +224,7 @@ async def test_fresh_worker_resumes_same_interrupted_manual_export(open_cached_w
         assert await worker.message_cache.count_messages(job.chat_id, 1, 6) == 3
         client._http_client.post.assert_not_awaited()
 
+    prepare_restart(migrated)
     requests, uploads = [], []
     async def resume(**kw):
         requests.append((kw["min_id"], kw["offset_id"]))
@@ -218,6 +244,7 @@ async def test_fresh_worker_resumes_same_interrupted_manual_export(open_cached_w
         assert await queue.recover_staging_jobs() == 1
         assert await queue.get_job() == job
         await asyncio.wait_for(worker._process_job_with_deadline(job), 5)
+        save_result("resume", migrated, requests, uploads)
         assert (1, 5) in requests  # missing range exactly 2..4; rows 5 and 6 were already durable
         assert len(uploads) == 1
         assert [uploads[0].count(f"row-{n}.") for n in range(1, 7)] == [1] * 6

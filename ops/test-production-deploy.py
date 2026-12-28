@@ -89,6 +89,28 @@ class ProductionComposeTests(unittest.TestCase):
             }
             return result, trace.read_text().splitlines() if trace.exists() else [], files
 
+    def test_cache_cutover_only_between_stop_and_first_possible_start(self):
+        workflow = (LIBRARY.parent.parent / ".github/workflows/build.yml").read_text()
+        markers = ["deployment_cache_preflight", '"$RELEASE_GUARD" >', "--no-start python-worker",
+                   "CANDIDATE_WORKER_ID=$(docker inspect", "deployment_cache_migrate",
+                   "CANDIDATE_WORKER_MAY_HAVE_RUN=1", "deployment_start_candidate_worker"]
+        positions = [workflow.index(marker) for marker in markers]
+        self.assertEqual(positions, sorted(positions))
+        rollback = workflow.split("rollback() {", 1)[1].split("# If pull/up fails", 1)[0]
+        self.assertLess(rollback.index("CACHE_START_BLOCKED"), rollback.index("previous_compose"))
+
+    def test_cache_budget_reserves_health_and_rollback(self):
+        result = subprocess.run(["bash", "-ec", f"""
+            source {LIBRARY}
+            CACHE_MIGRATION_SECONDS=120 CACHE_RESTORE_SECONDS=30
+            deployment_cache_budget 1500 2000 0
+            ! deployment_cache_budget 900 2000 0
+            ! deployment_cache_budget 1500 120 0
+            ! deployment_cache_budget 1150 2000 180
+            ! CACHE_MIGRATION_SECONDS=181 deployment_cache_budget 1500 2000 0
+        """], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_named_connection_guard_fails_closed_and_allows_compatible_images(self):
         import sqlite3
         with tempfile.TemporaryDirectory() as tmp:
