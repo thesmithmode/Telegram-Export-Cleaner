@@ -3,6 +3,7 @@ name: Structure
 on:
   push:
     branches: ['**']
+  workflow_call: {}
   pull_request:
 
 permissions:

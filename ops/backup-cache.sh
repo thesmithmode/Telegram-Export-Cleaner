@@ -67,6 +67,15 @@ if ! exec 9> "$LOCKFILE" || ! flock -n 9; then
     exit 1
 fi
 
+# The one-shot container can outlive the SSH connection and its host lock.
+migration_lock="$BASE/cache/.cache-migration/lock"
+if [[ -e "$migration_lock" ]]; then
+    if ! exec 8< "$migration_lock" || ! flock -n 8; then
+        echo "Cache migration active or lock unavailable" >&2
+        exit 1
+    fi
+fi
+
 had_error=0
 
 # integrity_check cannot detect a lost delivery fence or a swapped journal.

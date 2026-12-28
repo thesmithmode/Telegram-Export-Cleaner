@@ -1,0 +1,177 @@
+# Sourced by the locked deploy shell. No access to bot or Redis secrets in the image.
+cache_now() {
+  local uptime
+  read -r uptime _ < /proc/uptime || return 1
+  echo "${uptime%%.*}"
+}
+
+cache_time_left() {
+  local now ttl
+  now=$(cache_now) || return 1
+  ttl=$("$RELEASE_GUARD" --cache-ttl) || return 1
+  deployment_cache_budget "$((CACHE_END - now))" "$ttl" "$1"
+}
+
+cache_calibrate() {
+  local run elapsed restore size actual
+  local -a trials
+  IFS=, read -ra trials <<< "$CACHE_TRIALS"
+  (( ${#trials[@]} >= 3 )) || return 1
+  actual=$(stat -c %s "$CACHE_VOLUME/messages.db") || return 1
+  CACHE_MIGRATION_SECONDS=0
+  CACHE_RESTORE_SECONDS=0
+  for run in "${trials[@]}"; do
+    [[ $run =~ ^([1-9][0-9]{0,2}):([1-9][0-9]{0,2}):([1-9][0-9]{0,6})$ ]] || return 1
+    elapsed=$(( (BASH_REMATCH[1] * 13 + 9) / 10 ))
+    restore=$(( (BASH_REMATCH[2] * 13 + 9) / 10 ))
+    size=${BASH_REMATCH[3]}
+    (( size * 1048576 >= actual )) || return 1
+    if (( elapsed > CACHE_MIGRATION_SECONDS )); then CACHE_MIGRATION_SECONDS=$elapsed; fi
+    if (( restore > CACHE_RESTORE_SECONDS )); then CACHE_RESTORE_SECONDS=$restore; fi
+  done
+  cache_time_left 180
+}
+
+cache_no_owners() {
+  python3 - "$CACHE_VOLUME/messages.db" "${1:-}" <<'PY'
+import sys
+from pathlib import Path
+
+def identity(path):
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino
+
+files = [Path(sys.argv[1] + suffix) for suffix in ("", "-wal", "-shm", "-journal")]
+wanted = {identity(path) for path in files if path.exists()}
+for directory in Path("/proc").glob("[0-9]*/fd"):
+    if directory.parent.name == sys.argv[2]:
+        continue
+    try:
+        for fd in directory.iterdir():
+            try:
+                if identity(fd) in wanted:
+                    sys.exit("Cache still open")
+            except FileNotFoundError:
+                pass
+    except FileNotFoundError:
+        pass
+PY
+}
+
+cache_image_schema() {
+  docker run --rm -i --network none --read-only --no-healthcheck --user 999:999 \
+    --entrypoint python "$1" -B - <<'PY'
+import ast, hashlib, pathlib, sqlite3
+worker = pathlib.Path("message_cache.py").read_text()
+schema = pathlib.Path("cache_schema.py")
+tree = ast.parse(schema.read_text() if schema.exists() else worker)
+sql, = [v.value for v in ast.walk(tree) if isinstance(v, ast.Constant)
+        and isinstance(v.value, str) and "CREATE TABLE IF NOT EXISTS messages (" in v.value]
+db = sqlite3.connect(":memory:")
+db.execute("PRAGMA auto_vacuum=INCREMENTAL")
+db.executescript(sql)
+assert db.execute("PRAGMA auto_vacuum").fetchone() == (2,)
+assert "PRAGMA auto_vacuum=INCREMENTAL" in worker
+print(hashlib.sha256(sql.encode()).hexdigest())
+PY
+}
+
+cache_previous_compatible() {
+  local schema
+  schema=$(cache_image_schema "$PREV_WORKER_ID") || return 1
+  [[ $schema == "$CACHE_SCHEMA" ]] || return 1
+  if [[ ${1:-} == installed ]]; then
+    docker run --rm --network none --read-only --no-healthcheck --user 999:999 \
+      --mount "type=bind,src=$CACHE_VOLUME,dst=/data/cache,readonly" \
+      --entrypoint python "$PREV_WORKER_ID" -B -c '
+import pathlib, sqlite3
+path = pathlib.Path("/data/cache/messages.db")
+assert not any(pathlib.Path(str(path)+suffix).exists() for suffix in ("-wal","-shm","-journal"))
+db = sqlite3.connect(path.as_uri()+"?mode=ro&immutable=1", uri=True)
+assert db.execute("PRAGMA auto_vacuum").fetchone() in [(0,), (2,)]
+assert db.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+db.execute("SELECT data, format_version FROM messages LIMIT 1").fetchone()
+'
+  fi
+}
+
+deployment_cache_preflight() {
+  local image config remaining
+  CACHE_VOLUME="$HOST_DATA_PATH/cache"
+  [[ -d $CACHE_VOLUME && $(realpath "$CACHE_VOLUME") == "$CACHE_VOLUME" ]] || return 1
+  exec 8>"${BACKUP_LOCKFILE:-/var/run/telegram-cleaner-backup.lock}" || return 1
+  flock -n 8 || return 1
+  config=$(candidate_compose config --format json | python3 -c '
+import json, sys
+worker=json.load(sys.stdin)["services"]["python-worker"]
+env=worker["environment"]
+assert env["CACHE_DB_PATH"] == "/data/cache/messages.db"
+volume, = [v for v in worker["volumes"] if v["target"] == "/data/cache"]
+assert volume["type"]=="bind" and volume["source"]==sys.argv[1]
+print(worker["image"], int(env["EXPORT_MIN_FREE_DISK_MB"]))
+' "$CACHE_VOLUME") || return 1
+  read -r image CACHE_RESERVE <<< "$config"
+  CACHE_IMAGE=$(docker image inspect --format '{{.Id}}' "$image") || return 1
+  [[ $CACHE_IMAGE =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+  CACHE_SCHEMA=$(cache_image_schema "$CACHE_IMAGE") || return 1
+  [[ $CACHE_SCHEMA =~ ^[0-9a-f]{64}$ ]] || return 1
+  CACHE_FLAGS=(--rm --name telegram-export-cache-migration --read-only --user 999:999
+    --network none --no-healthcheck --cpus 0.5 --memory 768m --tmpfs /tmp:size=32m
+    -e SQLITE_TMPDIR=/data/cache -e "EXPORT_MIN_FREE_DISK_MB=$CACHE_RESERVE" --entrypoint python)
+  CACHE_FRESH=()
+  if [[ -z $PREV_WORKER_ID ]]; then
+    CACHE_FRESH=(--fresh)
+  else
+    cache_previous_compatible || return 1
+  fi
+  CACHE_MODE=$(docker run "${CACHE_FLAGS[@]}" --mount "type=bind,src=$CACHE_VOLUME,dst=/data/cache,readonly" \
+    "$CACHE_IMAGE" -B cache_migration.py "$CACHE_SHA" preflight 30 --preflight "${CACHE_FRESH[@]}") || return 1
+  CACHE_FLAGS+=(--mount "type=bind,src=$CACHE_VOLUME,dst=/data/cache")
+  CACHE_MIGRATION_SECONDS=30
+  CACHE_RESTORE_SECONDS=60
+  case $CACHE_MODE in
+    fresh|incremental) CACHE_FLAGS+=(-e CACHE_CHECK_ONLY=1) ;;
+    legacy|pending)
+      if [[ $CACHE_MODE == pending ]]; then CACHE_START_BLOCKED=1; fi
+      remaining=$((CACHE_JOB_LEFT - 30))
+      if (( remaining > 1500 )); then remaining=1500; fi
+      CACHE_END=$((CACHE_BEGIN + remaining))
+      cache_calibrate || { echo "FAIL: cache trials, disk size or time budget insufficient"; return 1; }
+      CACHE_FLAGS+=(-e CACHE_APPROVAL=1 -e "CACHE_RESTORE_SECONDS=$CACHE_RESTORE_SECONDS") ;;
+    *) return 1 ;;
+  esac
+}
+
+cache_authorize() {
+  local line pid
+  while IFS= read -r line; do
+    printf '%s\n' "$line"
+    if [[ $line == *'"step": "await_host"'* ]]; then
+      if pid=$(docker inspect --format '{{.State.Pid}}' telegram-export-cache-migration) &&
+         [[ $pid =~ ^[1-9][0-9]+$ ]] && cache_no_owners "$pid" && cache_time_left 0; then
+        docker exec telegram-export-cache-migration touch /tmp/approved || return 1
+      else
+        echo "Cache switch withheld. Waiting for the offline command to exit."
+      fi
+    fi
+  done
+}
+
+deployment_cache_migrate() {
+  local status
+  status=$(docker inspect --format '{{.Image}} {{.State.Status}} {{.State.StartedAt}}' "$CANDIDATE_WORKER_ID") || return 1
+  [[ $status == "$CACHE_IMAGE created 0001-01-01T00:00:00Z" ]] || return 1
+  cache_no_owners || return 1
+  if [[ $CACHE_MODE == legacy || $CACHE_MODE == pending ]]; then cache_time_left 0 || return 1; fi
+  if docker run "${CACHE_FLAGS[@]}" "$CACHE_IMAGE" -B cache_migration.py \
+      "$CACHE_SHA" "$CANDIDATE_WORKER_ID" "$CACHE_MIGRATION_SECONDS" "${CACHE_FRESH[@]}" | cache_authorize; then
+    deployment_cache_idle || return 1
+    return 0
+  fi
+  deployment_cache_idle || return 1
+  if docker run "${CACHE_FLAGS[@]}" "$CACHE_IMAGE" -B cache_migration.py \
+      "$CACHE_SHA" "$CANDIDATE_WORKER_ID" "$CACHE_RESTORE_SECONDS" --confirm-previous; then
+    CACHE_START_BLOCKED=0
+  fi
+  return 1
+}

@@ -69,6 +69,15 @@ class BackupCacheTest(unittest.TestCase):
         self.assertEqual(list(self.backups.iterdir()), [self.previous])
         self.assertEqual(gzip.decompress(self.previous.read_bytes()), b"previous snapshot")
 
+    def test_backup_cannot_race_a_migration_after_ssh_disconnect(self):
+        import fcntl
+        directory = self.cache.parent / ".cache-migration"
+        directory.mkdir()
+        with (directory / "lock").open("xb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertNotEqual(self.backup().returncode, 0)
+        self.assert_previous_only()
+
     def test_standalone_backup_requires_a_ledger_by_default(self):
         dashboard = self.base / "dashboard/dashboard.db"
         dashboard.parent.mkdir()

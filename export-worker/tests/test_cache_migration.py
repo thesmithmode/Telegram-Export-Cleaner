@@ -293,3 +293,47 @@ async def test_migrated_history_expands_in_both_directions(legacy):
         assert await cache.count_messages(-1, 1, 11, topic_id=7) == 3
     finally:
         await cache.close()
+
+
+def test_late_change_blocks_cutover_and_rollback_certificate(legacy, monkeypatch):
+    import cache_migration as migration
+    save = migration.record
+
+    def change(state, phase):
+        save(state, phase)
+        if phase == "ready":
+            with closing(sqlite3.connect(legacy)) as db:
+                db.execute("INSERT INTO cache_metadata VALUES('external','write')")
+                db.commit()
+
+    monkeypatch.setattr(migration, "record", change)
+    with pytest.raises(ValueError):
+        run_migration(legacy)
+    with pytest.raises(ValueError):
+        migration.confirm_previous(legacy, "a"*40, "b"*64)
+    assert ("external", "write") in rows(legacy)["cache_metadata"]
+
+
+def test_confirm_previous_requires_exact_unstarted_operation(legacy, monkeypatch):
+    import cache_migration as migration
+    monkeypatch.setattr(migration, "rebuild", lambda _: (_ for _ in ()).throw(OSError()))
+    with pytest.raises(OSError):
+        run_migration(legacy)
+    with pytest.raises(ValueError):
+        migration.confirm_previous(legacy, "a"*40, "c"*64)
+    assert migration.confirm_previous(legacy, "a"*40, "b"*64) == "released"
+    monkeypatch.undo()
+    assert run_migration(legacy) == "migrated"
+    with pytest.raises(ValueError):
+        migration.confirm_previous(legacy, "a"*40, "b"*64)
+
+
+def test_header_estimate_never_authorizes_change(legacy, monkeypatch):
+    import cache_migration as migration
+    assert migration.preflight(legacy, False) == "legacy"
+    monkeypatch.setenv("CACHE_CHECK_ONLY", "1")
+    with pytest.raises(ValueError):
+        run_migration(legacy)
+    monkeypatch.delenv("CACHE_CHECK_ONLY")
+    assert run_migration(legacy) == "migrated"
+    assert migration.preflight(legacy, False) == "incremental"

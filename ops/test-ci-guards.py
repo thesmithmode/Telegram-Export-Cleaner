@@ -15,6 +15,27 @@ ABORT = "org.opentest4j.TestAbortedException"
 TRACE = f'<skipped type="{ABORT}"><![CDATA[{ABORT}: {REASON}\n\tat test()]]></skipped>'
 
 
+class CacheEvidenceTests(unittest.TestCase):
+    def test_require_exact_completed_phases(self):
+        from cache_test_gate import complete
+        phases = [["setup", "passed"], ["call", "passed"], ["teardown", "passed"]]
+        self.assertTrue(complete({"case"}, {"case": phases}))
+        for invalid in [None, {}, [], {"case": phases[:-1]}, {"other": phases},
+                        {"case": phases * 2}, {"case": phases[::-1]}]:
+            self.assertFalse(complete({"case"}, invalid))
+        for status in ("skipped", "failed", "xfail", "xpass"):
+            self.assertFalse(complete({"case"}, {"case": [phases[0], ["call", status], phases[2]]}))
+
+    def test_both_pipelines_require_image_rehearsal(self):
+        for name in ("ci", "build"):
+            workflow = (OPS.parent / f".github/workflows/{name}.yml").read_text()
+            self.assertLess(workflow.index("bash ops/check-cache-image.sh"),
+                            workflow.index("Start exact Java and Python images"))
+        python = (OPS.parent / ".github/workflows/python-tests.yml").read_text()
+        self.assertEqual(python.count("-p ops.cache_test_gate"), 2)
+        self.assertIn("tests/test_cache_migration.py", python)
+
+
 class CiGuards(unittest.TestCase):
     def test_third_party_actions_are_pinned_to_commits(self):
         workflows = OPS.parent / ".github/workflows"

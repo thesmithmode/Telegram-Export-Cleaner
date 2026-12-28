@@ -11,6 +11,53 @@ from pathlib import Path
 LIBRARY = Path(__file__).with_name("production-compose.sh")
 
 
+class CacheDeployTests(unittest.TestCase):
+    def test_cache_cutover_only_between_stop_and_first_possible_start(self):
+        workflow = (LIBRARY.parent.parent / ".github/workflows/build.yml").read_text()
+        markers = ["deployment_cache_preflight", '"$RELEASE_GUARD" >', "--no-start python-worker",
+                   "CANDIDATE_WORKER_ID=$(docker inspect", "deployment_cache_migrate",
+                   "CANDIDATE_WORKER_MAY_HAVE_RUN=1", "deployment_start_candidate_worker"]
+        positions = [workflow.index(marker) for marker in markers]
+        self.assertEqual(positions, sorted(positions))
+        rollback = workflow.split("rollback() {", 1)[1].split("# If pull/up fails", 1)[0]
+        self.assertLess(rollback.index("CACHE_START_BLOCKED"), rollback.index("previous_compose"))
+
+    def test_cache_budget_reserves_health_and_rollback(self):
+        result = subprocess.run(["bash", "-ec", f"""
+            source {LIBRARY}
+            CACHE_MIGRATION_SECONDS=120 CACHE_RESTORE_SECONDS=30
+            deployment_cache_budget 1500 2000 0
+            if deployment_cache_budget 900 2000 0; then exit 1; fi
+            if deployment_cache_budget 1500 120 0; then exit 1; fi
+            if deployment_cache_budget 1150 2000 180; then exit 1; fi
+            if CACHE_MIGRATION_SECONDS=181 deployment_cache_budget 1500 2000 0; then exit 1; fi
+        """], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_cache_trials_require_three_sufficient_runs(self):
+        with tempfile.TemporaryDirectory() as volume:
+            (Path(volume) / "messages.db").write_bytes(bytes(1048577))
+            result = subprocess.run(["bash", "-ec", f"""
+                source {LIBRARY.with_name("cache-deploy.sh")}
+                CACHE_VOLUME={volume}
+                cache_time_left() {{ [[ $1 == 180 ]]; }}
+                if CACHE_TRIALS=10:5:2,20:6:2 cache_calibrate; then exit 1; fi
+                if CACHE_TRIALS=10:5:1,20:6:2,21:6:2 cache_calibrate; then exit 1; fi
+                CACHE_TRIALS=10:5:2,20:7:2,21:6:2 cache_calibrate
+                [[ $CACHE_MIGRATION_SECONDS == 28 && $CACHE_RESTORE_SECONDS == 10 ]]
+            """])
+            self.assertEqual(result.returncode, 0)
+
+    def test_migration_inventory_failure_or_orphan_blocks_backup(self):
+        for status, name in [(1, ""), (0, "telegram-export-cache-migration"), (0, "normal")]:
+            result = subprocess.run(["bash", "-ec", f"""
+                source {LIBRARY}
+                docker() {{ echo '{name}'; return {status}; }}
+                deployment_cache_idle
+            """])
+            self.assertEqual(result.returncode == 0, name == "normal")
+
+
 class ProductionComposeTests(unittest.TestCase):
     def run_function(self, function, *, version="2.39.4", fail_candidate=False,
                      previous_link=False):
@@ -88,28 +135,6 @@ class ProductionComposeTests(unittest.TestCase):
                 "root_env": (root / ".env").read_text(),
             }
             return result, trace.read_text().splitlines() if trace.exists() else [], files
-
-    def test_cache_cutover_only_between_stop_and_first_possible_start(self):
-        workflow = (LIBRARY.parent.parent / ".github/workflows/build.yml").read_text()
-        markers = ["deployment_cache_preflight", '"$RELEASE_GUARD" >', "--no-start python-worker",
-                   "CANDIDATE_WORKER_ID=$(docker inspect", "deployment_cache_migrate",
-                   "CANDIDATE_WORKER_MAY_HAVE_RUN=1", "deployment_start_candidate_worker"]
-        positions = [workflow.index(marker) for marker in markers]
-        self.assertEqual(positions, sorted(positions))
-        rollback = workflow.split("rollback() {", 1)[1].split("# If pull/up fails", 1)[0]
-        self.assertLess(rollback.index("CACHE_START_BLOCKED"), rollback.index("previous_compose"))
-
-    def test_cache_budget_reserves_health_and_rollback(self):
-        result = subprocess.run(["bash", "-ec", f"""
-            source {LIBRARY}
-            CACHE_MIGRATION_SECONDS=120 CACHE_RESTORE_SECONDS=30
-            deployment_cache_budget 1500 2000 0
-            ! deployment_cache_budget 900 2000 0
-            ! deployment_cache_budget 1500 120 0
-            ! deployment_cache_budget 1150 2000 180
-            ! CACHE_MIGRATION_SECONDS=181 deployment_cache_budget 1500 2000 0
-        """], capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_named_connection_guard_fails_closed_and_allows_compatible_images(self):
         import sqlite3

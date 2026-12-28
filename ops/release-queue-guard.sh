@@ -24,6 +24,32 @@ redis() {
   ' sh "$@" 2>/dev/null
 }
 
+# Inspect only waiting jobs. Never log payloads, change TTLs or pause intake.
+if [[ ${1:-} == --cache-ttl ]]; then
+  redis EVAL_RO '
+local ttl = 3600
+local function limit(key)
+    ttl = math.min(ttl, math.max(0, redis.call("TTL", key)))
+end
+for i,queue in ipairs(KEYS) do
+    if redis.call("LLEN", queue) > 1024 then return 0 end
+    for _,payload in ipairs(redis.call("LRANGE", queue, 0, -1)) do
+        local job = cjson.decode(payload)
+        local id = job.task_id
+        limit("job_json:" .. id)
+        limit("job_queue:" .. id)
+        if i < 3 then
+            limit("active_export:" .. job.user_id)
+        else
+            limit("subscription:accepted:" .. id)
+        end
+    end
+end
+return ttl
+' 3 telegram_export telegram_export_express telegram_export_subscription
+  exit
+fi
+
 snapshot() {
   local result
   result=$(redis EVAL_RO '

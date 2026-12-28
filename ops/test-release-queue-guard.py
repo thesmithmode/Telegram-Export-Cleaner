@@ -211,8 +211,7 @@ class ReleaseQueueGuardTests(unittest.TestCase):
 
 class WorkerStartupRollbackTests(unittest.TestCase):
     def run_startup(self, scenario):
-        # Exercise the actual two workflow blocks with the real queue guard.
-        # Docker is stubbed so no containers can be created/stopped.
+        # Exercise both workflow blocks with the real guard and a Docker stub.
         workflow = (SCRIPT.parent.parent / ".github/workflows/build.yml").read_text()
         rollback = workflow.split("            rollback() {\n", 1)[1].split("\n            }", 1)[0]
         launch = workflow.split('            echo "Запускаем python-worker..."\n', 1)[1]
@@ -223,6 +222,7 @@ class WorkerStartupRollbackTests(unittest.TestCase):
             "DEPLOY_CANDIDATE=$DEPLOY_ROOT\n"
             "DEPLOY_PREVIOUS=$DEPLOY_ROOT\n"
             f"source {str(compose_helpers)!r}\n"
+            'deployment_cache_migrate() { [[ "$SCENARIO" != uncertain ]]; }\n'
             "rollback() {\n" + textwrap.dedent(rollback) + "\n}\n" + textwrap.dedent(launch)
         )
         with tempfile.TemporaryDirectory() as work:
@@ -300,6 +300,11 @@ class WorkerStartupRollbackTests(unittest.TestCase):
             result = subprocess.run(["bash", "-ec", command], env=env, cwd=SCRIPT.parent.parent,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
             return result, trace.read_text().splitlines() if trace.exists() else []
+
+    def test_ambiguous_migration_cannot_start_either_worker(self):
+        result, calls = self.run_startup("uncertain")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(calls, ["create candidate"], result.stdout)
 
     def test_successful_start_keeps_candidate(self):
         result, calls = self.run_startup("started")
@@ -379,6 +384,20 @@ class StatsSnapshotTests(unittest.TestCase):
 @unittest.skipUnless(shutil.which("redis-server") and shutil.which("redis-cli"),
                      "requires Redis 7 binaries on PATH")
 class RedisFenceIntegrationTest(unittest.TestCase):
+    def check_ttl(self, command, env):
+        def ttl():
+            return int(subprocess.check_output([str(SCRIPT), "--cache-ttl"], env=env, text=True))
+
+        self.assertEqual(ttl(), 3600)
+        command("RPUSH", "telegram_export", '{"task_id":"check","user_id":42}')
+        self.assertEqual(ttl(), 0)
+        for key in ["job_json:check", "job_queue:check", "active_export:42"]:
+            command("SET", key, "check", "EX", "600")
+        command("EXPIRE", "job_queue:check", "90")
+        self.assertTrue(80 < ttl() <= 90)
+        self.assertEqual(command("LLEN", "telegram_export"), "1")
+        command("DEL", "telegram_export", "job_queue:check", "job_json:check", "active_export:42")
+
     def test_legacy_review_markers_are_ignored_but_live_sending_still_blocks(self):
         # A reviewed payload from the previous worker may still have the
         # staging markers that the old recovery path forgot to clear. It is
@@ -507,7 +526,7 @@ class RedisFenceIntegrationTest(unittest.TestCase):
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     timeout=5)
             self.assertEqual(result.returncode, 0, result.stdout)
-
+            self.check_ttl(command, guard_env)
             # The same legacy markers still block when the review payload does
             # not match, so unrelated work cannot be hidden behind a review.
             command("SET", "staging:meta:unrelated",
