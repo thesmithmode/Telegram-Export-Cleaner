@@ -106,20 +106,7 @@ public class CacheMetricsService {
                 Integer tid = (rc.topic_id == 0) ? null : rc.topic_id;
                 Chat dbChat = dbChatMap.get(rc.chat_id + ":" + tid);
 
-                String username = redisOk ? redisVals.get(i * 2) : null;
-                // Blank-check покрывает все Unicode whitespace + zero-width spoofing:
-                // String.isBlank() ловит только ASCII; isSpaceChar ловит NBSP/em-space (Zs);
-                // ZWSP/ZWJ/ZWNJ/BOM (категория Cf) ни тем ни другим не ловятся — telegram
-                // username может содержать только zero-width chars → "невидимый" в UI.
-                if (username != null && username.codePoints().allMatch(cp ->
-                        Character.isWhitespace(cp)
-                                || Character.isSpaceChar(cp)
-                                || isZeroWidth(cp))) {
-                    username = null;
-                }
-                if (username != null && (username.startsWith("-") || username.chars().allMatch(Character::isDigit))) {
-                    username = null;
-                }
+                String username = redisOk ? canonicalUsername(redisVals.get(i * 2)) : null;
                 String redisType = redisOk ? redisVals.get(i * 2 + 1) : null;
                 String dbType = dbChat != null ? dbChat.getChatType() : null;
                 String finalType = (redisType != null && !redisType.isBlank()) ? redisType : dbType;
@@ -165,6 +152,16 @@ public class CacheMetricsService {
                 enrichedTop,
                 heatmap,
                 segmentation);
+    }
+
+    private static String canonicalUsername(String value) {
+        if (value == null || value.startsWith("-") || value.chars().allMatch(Character::isDigit)) {
+            return null;
+        }
+        // Reject names composed entirely of whitespace or invisible format characters.
+        boolean invisible = value.codePoints().allMatch(cp ->
+                Character.isWhitespace(cp) || Character.isSpaceChar(cp) || isZeroWidth(cp));
+        return invisible ? null : value;
     }
 
     // ZWSP/ZWNJ/ZWJ + BOM/word-joiner: Cf-категория, не whitespace по Java API.

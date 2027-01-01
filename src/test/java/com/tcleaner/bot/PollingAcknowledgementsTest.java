@@ -45,38 +45,34 @@ class PollingAcknowledgementsTest {
 
     @Test
     void registeredPollingTransportUsesTheProcessedWatermark() throws Exception {
-        var application = org.mockito.Mockito.mock(
-                org.telegram.telegrambots.longpolling.TelegramBotsLongPollingApplication.class);
-        var bot = org.mockito.Mockito.mock(ExportBot.class);
-        @SuppressWarnings("unchecked")
-        org.springframework.beans.factory.ObjectProvider<org.telegram.telegrambots.meta.TelegramUrl> urls =
-                org.mockito.Mockito.mock(org.springframework.beans.factory.ObjectProvider.class);
-        var tracker = new PollingAcknowledgements();
+        var bot = new ExportBot("synthetic", "https://example.test/mini-app", null, null, null,
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry(), null, null, null);
+        var urls = new org.springframework.beans.factory.support.DefaultListableBeanFactory()
+                .getBeanProvider(org.telegram.telegrambots.meta.TelegramUrl.class);
+        var tracker = (PollingAcknowledgements) org.springframework.test.util.ReflectionTestUtils
+                .getField(bot, "pollingAcknowledgements");
         tracker.register(List.of(update(50), update(51)));
         tracker.finished(51);
 
-        var session = org.mockito.Mockito.mock(org.telegram.telegrambots.longpolling.BotSession.class);
-        var transportCursor = new java.util.concurrent.atomic.AtomicInteger(51);
-        org.mockito.Mockito.when(session.getLastReceivedUpdate()).thenReturn(transportCursor);
-        org.mockito.Mockito.when(application.registerBot(org.mockito.ArgumentMatchers.eq("synthetic"),
-                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(),
-                org.mockito.ArgumentMatchers.same(bot))).thenReturn(session);
-        org.mockito.Mockito.when(bot.getBotToken()).thenReturn("synthetic");
-        org.mockito.Mockito.when(bot.getUpdatesConsumer()).thenReturn(bot);
-        org.mockito.Mockito.when(bot.nextUpdatesRequest(51)).thenAnswer(x -> tracker.nextRequest(51));
-
-        new BotConfig().telegramBotInitializer(application, bot, urls).afterPropertiesSet();
-
-        @SuppressWarnings("unchecked")
-        org.mockito.ArgumentCaptor<java.util.function.Function<Integer,
-                org.telegram.telegrambots.meta.api.methods.updates.GetUpdates>> generator =
-                org.mockito.ArgumentCaptor.forClass(java.util.function.Function.class);
-        org.mockito.Mockito.verify(application).registerBot(org.mockito.ArgumentMatchers.eq("synthetic"),
-                org.mockito.ArgumentMatchers.any(), generator.capture(), org.mockito.ArgumentMatchers.same(bot));
-        org.mockito.Mockito.verify(bot).bindPollingCursor(transportCursor);
-        assertThat(generator.getValue().apply(51).getOffset()).isEqualTo(1);
-        tracker.finished(50);
-        assertThat(generator.getValue().apply(51).getOffset()).isEqualTo(52);
+        try (var application = new org.telegram.telegrambots.longpolling.TelegramBotsLongPollingApplication()) {
+            // Register the real session without starting network polling.
+            application.stop();
+            new BotConfig().telegramBotInitializer(application, bot, urls).afterPropertiesSet();
+            var sessions = (java.util.Map<?, ?>) org.springframework.test.util.ReflectionTestUtils
+                    .getField(application, "botSessions");
+            var session = (org.telegram.telegrambots.longpolling.BotSession) sessions.get("synthetic");
+            assertThat(session.isRunning()).isFalse();
+            assertThat(session.getUpdatesConsumer()).isSameAs(bot);
+            session.getLastReceivedUpdate().set(51);
+            assertThat(org.springframework.test.util.ReflectionTestUtils.getField(tracker, "transportCursor"))
+                    .isSameAs(session.getLastReceivedUpdate());
+            var generator = session.getGetUpdatesGenerator();
+            assertThat(generator.apply(51).getOffset()).isEqualTo(1);
+            tracker.finished(50);
+            assertThat(generator.apply(51).getOffset()).isEqualTo(52);
+        } finally {
+            bot.shutdownUpdates();
+        }
     }
 
     @Test

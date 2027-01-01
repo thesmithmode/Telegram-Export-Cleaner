@@ -124,21 +124,27 @@ public class AiValidationAdmission {
                     List.of(USER_PREFIX + accountId, GLOBAL_KEY, providerKey),
                     leaseId, Integer.toString(GLOBAL_LIMIT), Integer.toString(PROVIDER_LIMIT),
                     Long.toString(leaseMillis), Integer.toString(USER_STATE_TTL_SECONDS), providerId, startField);
-            if (result == null) {
-                return new Decision(Status.UNAVAILABLE, null);
-            }
-            return switch (result.intValue()) {
-                case 0 -> new Decision(Status.ADMITTED, () -> release(accountId, providerKey, leaseId));
-                case 1 -> new Decision(Status.ALREADY_RUNNING, null);
-                case 2 -> new Decision(Status.WAIT, null);
-                case 3 -> new Decision(Status.SATURATED, null);
-                case 4 -> new Decision(Status.COOLDOWN, null);
-                default -> new Decision(Status.UNAVAILABLE, null);
-            };
+            Status status = scriptStatus(result);
+            Lease lease = status == Status.ADMITTED ? () -> release(accountId, providerKey, leaseId) : null;
+            return new Decision(status, lease);
         } catch (RuntimeException ex) {
             // Redis/provider infrastructure failures never become abuse strikes.
             return new Decision(Status.UNAVAILABLE, null);
         }
+    }
+
+    static Status scriptStatus(Long result) {
+        if (result == null || result < 0 || result > 4) {
+            return Status.UNAVAILABLE;
+        }
+        return switch (result.intValue()) {
+            case 0 -> Status.ADMITTED;
+            case 1 -> Status.ALREADY_RUNNING;
+            case 2 -> Status.WAIT;
+            case 3 -> Status.SATURATED;
+            case 4 -> Status.COOLDOWN;
+            default -> Status.UNAVAILABLE;
+        };
     }
 
     private void release(long accountId, String providerKey, String leaseId) {
