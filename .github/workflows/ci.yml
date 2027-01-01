@@ -208,6 +208,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Build Java image for Compose smoke
@@ -229,6 +231,16 @@ jobs:
           tags: ghcr.io/thesmithmode/telegram-export-python-worker:ci-smoke
           cache-from: type=gha,scope=tec-worker
           cache-to: type=gha,mode=max,scope=tec-worker
+      - name: Rehearse offline migration and old worker compatibility
+        env:
+          WORKER_IMAGE: ghcr.io/thesmithmode/telegram-export-python-worker:ci-smoke
+          OLD_REVISION: ${{ github.event.before }}
+        run: bash ops/check-cache-image.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cache-rehearsal-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cache-rehearsal.jsonl
+          if-no-files-found: error
       - name: Start exact Java and Python images under production Compose
         run: bash ops/check-java-production-image.sh ci-smoke with-worker
 
@@ -336,15 +348,16 @@ jobs:
           check "no-key → 401" "401" \
             "$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/api/convert")"
 
+          WRONG_KEY=$(openssl rand -hex 16)
           check "wrong-key → 401" "401" \
             "$(curl -s -o /dev/null -w "%{http_code}" -X POST \
-              -H "X-API-Key: totally-wrong-key" "$BASE/api/convert")"
+              -H "X-API-Key: $WRONG_KEY" "$BASE/api/convert")"
 
           CORRECT_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
             -H "X-API-Key: $API_KEY" "$BASE/api/convert")
           check "valid key without multipart file" "400" "$CORRECT_CODE"
 
-          IDEM_KEY="smoke-idem-test-key-1234567890"
+          IDEM_KEY=$(openssl rand -hex 16)
           printf '%s' '{"messages":[]}' > "$RUNNER_TEMP/empty-export.json"
           check "missing file releases key" "400" \
             "$(curl -s -o /dev/null -w "%{http_code}" -F other=bad \

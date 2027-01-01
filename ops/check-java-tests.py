@@ -33,6 +33,14 @@ def is_zai_overload(skip: ET.Element) -> bool:
     return skip.get("type") == aborted and first_line == f"{aborted}: {ZAI_OVERLOAD_ABORT}"
 
 
+def check_worker_pause(root, suite):
+    if suite == "com.tcleaner.bot.ExportJobProducerRedisIntegrationTest":
+        name = "acceptsInteractiveAndScheduledJobsWithoutRunningWorker"
+        matches = root.findall(f"testcase[@name='{name}']")
+        if len(matches) != 1 or any(matches[0].find(k) is not None for k in ("skipped", "failure", "error")):
+            raise ValueError(f"missing or failed {name}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     required_suites = {
@@ -52,6 +60,7 @@ def main() -> int:
             root = ET.parse(report).getroot()
             if root.tag != "testsuite" or root.attrib.get("name") != suite:
                 raise ValueError("unexpected suite in report")
+            check_worker_pause(root, suite)
             tests, skipped, failures, errors = (
                 int(root.attrib[field]) for field in ("tests", "skipped", "failures", "errors")
             )

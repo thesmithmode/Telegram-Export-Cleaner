@@ -7,7 +7,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
-import org.springframework.transaction.support.TransactionTemplate;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.nio.file.Path;
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
@@ -23,7 +23,7 @@ class ScheduledRecapTransactionTest {
                 mock(RecapQuota.class), mock(org.springframework.beans.factory.ObjectProvider.class),
                 mock(ScheduledRecapService.class), mock(BotI18n.class),
                 mock(com.tcleaner.dashboard.service.ingestion.BotUserUpserter.class),
-                new TransactionTemplate(manager), null);
+                new SqliteTransactionRetry(manager, db, new SimpleMeterRegistry()), null);
         var commits = new java.util.ArrayList<Boolean>();
         when(store.find(1, "task")).thenAnswer(invocation -> {
             org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
@@ -49,10 +49,8 @@ class ScheduledRecapTransactionTest {
 
     @Test void timeoutReleasesOnlyUnsentWorkAndRejectsLateCompletion() {
         var db = RecapPassesTest.database(temp);
-        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/ai-analysis.sql"),
-                new ClassPathResource("db/changelog/scheduled-result.sql"),
-                new ClassPathResource("db/changelog/scheduled-result-retry.sql"),
-                new ClassPathResource("db/changelog/scheduled-result-offered.sql")).execute(db.getDataSource());
+        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/ai-analysis.sql")).execute(db.getDataSource());
+        ScheduledResultStoreTest.installSchema(db.getDataSource());
         var vault = RecapPassesTest.vault(db);
         var store = new ScheduledResultStore(db);
         var quota = new RecapQuota(db, vault);
@@ -63,7 +61,7 @@ class ScheduledRecapTransactionTest {
         var controller = new ScheduledRecapController(store, schedules, vault, quota,
                 mock(org.springframework.beans.factory.ObjectProvider.class), mock(ScheduledRecapService.class),
                 messages, mock(com.tcleaner.dashboard.service.ingestion.BotUserUpserter.class),
-                new TransactionTemplate(new DataSourceTransactionManager(db.getDataSource())), null);
+                new SqliteTransactionRetry(new DataSourceTransactionManager(db.getDataSource()), db, new SimpleMeterRegistry()), null);
         db.update("INSERT INTO recap_free(owner,quota,remaining) VALUES(1,10,9)");
         for (String stage : java.util.List.of("queued", "running")) {
             String export = vault.register(1, stage.getBytes());
@@ -82,9 +80,8 @@ class ScheduledRecapTransactionTest {
 
     @Test void ackRollsBackQuotaAndAnswerWhenResultUpdateFails() {
         var db = RecapPassesTest.database(temp);
-        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/ai-analysis.sql"),
-                new ClassPathResource("db/changelog/scheduled-result.sql"),
-                new ClassPathResource("db/changelog/scheduled-result-retry.sql"), new ClassPathResource("db/changelog/scheduled-result-offered.sql")).execute(db.getDataSource());
+        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/ai-analysis.sql")).execute(db.getDataSource());
+        ScheduledResultStoreTest.installSchema(db.getDataSource());
         var vault = RecapPassesTest.vault(db);
         var store = spy(new ScheduledResultStore(db));
         var quota = new RecapQuota(db, vault);
@@ -101,7 +98,7 @@ class ScheduledRecapTransactionTest {
         var controller = new ScheduledRecapController(store, mock(ScheduledRecaps.class), vault, quota,
                 mock(org.springframework.beans.factory.ObjectProvider.class), mock(ScheduledRecapService.class),
                 mock(BotI18n.class), mock(com.tcleaner.dashboard.service.ingestion.BotUserUpserter.class),
-                new TransactionTemplate(new DataSourceTransactionManager(db.getDataSource())), null);
+                new SqliteTransactionRetry(new DataSourceTransactionManager(db.getDataSource()), db, new SimpleMeterRegistry()), null);
         doReturn(false).when(store).delivered(1, "task", delivery);
         assertThatThrownBy(() -> controller.ack("task", new ScheduledRecapController.Ack(1, delivery)))
                 .isInstanceOf(IllegalStateException.class);
@@ -109,7 +106,10 @@ class ScheduledRecapTransactionTest {
         assertThat(db.queryForObject("SELECT count(*) FROM recap_jobs", Integer.class)).isEqualTo(1);
         assertThat(db.queryForObject("SELECT count(*) FROM recap_usage", Integer.class)).isZero();
         assertThat(store.find(1, "task").orElseThrow().status()).isEqualTo("ready");
-        doCallRealMethod().when(store).delivered(1, "task", delivery);
+        doThrow(new org.springframework.dao.DataAccessResourceFailureException("busy",
+                new org.sqlite.SQLiteException("locked", org.sqlite.SQLiteErrorCode.SQLITE_BUSY)))
+                .doCallRealMethod().when(store).delivered(1, "task", delivery);
+        assertThat(controller.ack("task", new ScheduledRecapController.Ack(1, delivery)).getStatusCode().value()).isEqualTo(200);
         assertThat(controller.ack("task", new ScheduledRecapController.Ack(1, delivery)).getStatusCode().value()).isEqualTo(200);
         assertThat(vault.unsentAnswer(1, delivery)).isEmpty();
         assertThat(db.queryForObject("SELECT count(*) FROM recap_jobs", Integer.class)).isZero();
@@ -118,9 +118,8 @@ class ScheduledRecapTransactionTest {
     }
     @Test void restartRecoversPersistedCheckpoint() {
         var db = RecapPassesTest.database(temp);
-        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/ai-analysis.sql"),
-                new ClassPathResource("db/changelog/scheduled-result.sql"),
-                new ClassPathResource("db/changelog/scheduled-result-retry.sql"), new ClassPathResource("db/changelog/scheduled-result-offered.sql")).execute(db.getDataSource());
+        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/ai-analysis.sql")).execute(db.getDataSource());
+        ScheduledResultStoreTest.installSchema(db.getDataSource());
         var firstVault = RecapPassesTest.vault(db);
         String export = firstVault.register(1, "text".getBytes());
         var firstStore = new ScheduledResultStore(db);
@@ -145,17 +144,15 @@ class ScheduledRecapTransactionTest {
         when(i18n.msg(com.tcleaner.core.BotLanguage.EN, "bot.ai.another_question")).thenReturn("Ask");
         var controller = new ScheduledRecapController(restartedStore, schedules, restartedVault, new RecapQuota(db, restartedVault),
                 mock(org.springframework.beans.factory.ObjectProvider.class), mock(ScheduledRecapService.class), i18n, users,
-                new TransactionTemplate(new DataSourceTransactionManager(db.getDataSource())), null);
+                new SqliteTransactionRetry(new DataSourceTransactionManager(db.getDataSource()), db, new SimpleMeterRegistry()), null);
         assertThat(controller.get("task", 1).getBody()).containsEntry("status", "ready").containsEntry("deliveryId", delivery).containsEntry("text", "answer");
         assertThat(restartedStore.find(1, "task").orElseThrow().status()).isEqualTo("ready");
     }
 
     @Test void cancellationReleasesOnlyAnAnswerNeverOfferedToWorker() {
         var db = RecapPassesTest.database(temp);
-        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/ai-analysis.sql"),
-                new ClassPathResource("db/changelog/scheduled-result.sql"),
-                new ClassPathResource("db/changelog/scheduled-result-retry.sql"),
-                new ClassPathResource("db/changelog/scheduled-result-offered.sql")).execute(db.getDataSource());
+        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/ai-analysis.sql")).execute(db.getDataSource());
+        ScheduledResultStoreTest.installSchema(db.getDataSource());
         var vault = RecapPassesTest.vault(db);
         var store = new ScheduledResultStore(db);
         var quota = new RecapQuota(db, vault);
@@ -173,7 +170,7 @@ class ScheduledRecapTransactionTest {
         var controller = new ScheduledRecapController(store, schedules, vault, quota,
                 mock(org.springframework.beans.factory.ObjectProvider.class), mock(ScheduledRecapService.class),
                 mock(BotI18n.class), mock(com.tcleaner.dashboard.service.ingestion.BotUserUpserter.class),
-                new TransactionTemplate(new DataSourceTransactionManager(db.getDataSource())), null);
+                new SqliteTransactionRetry(new DataSourceTransactionManager(db.getDataSource()), db, new SimpleMeterRegistry()), null);
         assertThat(controller.get("task", 1).getBody()).containsEntry("status", "cancelled");
         assertThat(db.queryForObject("SELECT remaining FROM recap_free WHERE owner=1", Integer.class)).isEqualTo(10);
         assertThat(db.queryForObject("SELECT count(*) FROM recap_jobs", Integer.class)).isZero();

@@ -24,12 +24,41 @@ redis() {
   ' sh "$@" 2>/dev/null
 }
 
+# Inspect only waiting jobs. Never log payloads, change TTLs or pause intake.
+if [[ ${1:-} == --cache-ttl ]]; then
+  redis EVAL_RO '
+local ttl = 3600
+local function limit(key)
+    ttl = math.min(ttl, math.max(0, redis.call("TTL", key)))
+end
+for i,queue in ipairs(KEYS) do
+    if redis.call("LLEN", queue) > 1024 then return 0 end
+    for _,payload in ipairs(redis.call("LRANGE", queue, 0, -1)) do
+        local job = cjson.decode(payload)
+        local id = job.task_id
+        limit("job_json:" .. id)
+        limit("job_queue:" .. id)
+        if i < 3 then
+            limit("active_export:" .. job.user_id)
+        else
+            limit("subscription:accepted:" .. id)
+        end
+    end
+end
+return ttl
+' 3 telegram_export telegram_export_express telegram_export_subscription
+  exit
+fi
+
 snapshot() {
   local result
   result=$(redis EVAL_RO '
 local current = string.match(redis.call("INFO", "server"), "run_id:([0-9a-f]+)")
 if not current or current ~= ARGV[1] then return "unknown" end
-for i=1,6 do
+-- A verified never-started recovery worker cannot drain waiting jobs.
+-- Keep them in Redis. Processing lists and ownership markers must still be empty.
+local first = ARGV[2] == "created" and 4 or 1
+for i=first,6 do
     if redis.call("LLEN", KEYS[i]) > 0 then return "busy" end
 end
 if redis.call("SCARD", KEYS[7]) > 0 then return "busy" end
@@ -68,7 +97,7 @@ local function legacy_review_contains(id)
     legacy_review_cache[id] = found ~= false and found ~= nil
     return legacy_review_cache[id]
 end
--- The six lists and staging set cover normal jobs and a BLMOVE not yet
+-- The processing lists and staging set cover a BLMOVE not yet
 -- acknowledged by the worker. Check orphaned send/ownership markers too, with
 -- a strict ceiling: cursor not completed within this cap means unknown.
 if redis.call("DBSIZE") > 8192 then return "unknown" end
@@ -91,7 +120,7 @@ return "unknown"
 ' 8 telegram_export telegram_export_express telegram_export_subscription \
     telegram_export_processing telegram_export_express_processing \
     telegram_export_subscription_processing staging:jobs \
-    telegram_export_recovery_review "$redis_id") || {
+    telegram_export_recovery_review "$redis_id" "$worker_state") || {
     log "Redis snapshot failed (connection, authentication, ACL, or invalid queue type)"
     return 1
   }
@@ -130,6 +159,10 @@ if ! worker_state=$(timeout 3s docker inspect --format '{{.State.Status}}' "$wor
 fi
 was_running=0
 worker_addresses=
+if [[ -n ${CACHE_RECOVERY_WORKER:-} ]]; then
+  [[ $worker == "$CACHE_RECOVERY_WORKER" && $worker =~ ^[0-9a-f]{64}$ && $worker_state == created ]] ||
+    { log "cache recovery worker changed"; exit 1; }
+fi
 case "$worker_state" in
   running)
     was_running=1
@@ -174,6 +207,9 @@ PYADDR
       log "no verified shared worker/Redis network with usable addresses; refusing rollout"
       exit 1
     fi
+    ;;
+  created)
+    [[ -n ${CACHE_RECOVERY_WORKER:-} ]] || { log "unknown unstarted worker"; exit 1; }
     ;;
   exited) ;;
   *) log "previous worker is not running or cleanly stopped; refusing rollout"; exit 1 ;;
@@ -247,10 +283,15 @@ if (( SECONDS - fence_start > 6 )); then
   log "not enough Redis fence time to stop the worker safely"
   exit 1
 fi
-stop_attempted=1
-if ! timeout 10s docker stop --time 6 "$worker" >/dev/null; then
-  log "could not confirm worker stopped"
-  exit 1
+if [[ $worker_state == created ]]; then
+  status=$(timeout 3s docker inspect --format '{{.State.Status}} {{.State.StartedAt}}' "$worker")
+  [[ $status == 'created 0001-01-01T00:00:00Z' ]] || { log "worker may have started"; exit 1; }
+else
+  stop_attempted=1
+  if ! timeout 10s docker stop --time 6 "$worker" >/dev/null; then
+    log "could not confirm worker stopped"
+    exit 1
+  fi
 fi
 if [[ -n "$worker_addresses" ]]; then
   if ! clients=$(redis CLIENT LIST TYPE NORMAL); then

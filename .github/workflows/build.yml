@@ -79,10 +79,27 @@ jobs:
     uses: ./.github/workflows/python-tests.yml
 
   # ─── 2. Сборка и публикация Docker-образа ────────────────────────────────────
+  structure:
+    uses: ./.github/workflows/structure.yml
+
+  deploy-checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y redis-server sqlite3
+          redis-server --version | grep -Eq 'v=7[.]'
+          python3 ops/test-ci-guards.py
+          python3 ops/test-production-deploy.py
+          python3 ops/test-backup-cache.py
+          python3 ops/test-release-queue-guard.py
+
   docker:
     name: Publish Docker Image
     runs-on: ubuntu-latest
-    needs: [test, python-tests, api-live]
+    needs: [test, python-tests, api-live, structure, deploy-checks]
     timeout-minutes: 30
     permissions:
       contents: read
@@ -91,6 +108,8 @@ jobs:
       image_tag: ${{ steps.meta.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
@@ -141,6 +160,16 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Rehearse offline migration and old worker compatibility
+        env:
+          WORKER_IMAGE: ${{ steps.python_meta.outputs.tags }}
+          OLD_REVISION: ${{ github.event.before }}
+        run: bash ops/check-cache-image.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cache-rehearsal-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cache-rehearsal.jsonl
+          if-no-files-found: error
       - name: Start exact Java and Python images under production Compose
         env:
           TEC_JAVA_IMAGE_TAG: ${{ steps.meta.outputs.version }}
@@ -169,6 +198,7 @@ jobs:
       group: telegram-export-cleaner-production
       cancel-in-progress: false
     steps:
+      - run: echo "CACHE_JOB_START=$(cut -d. -f1 /proc/uptime)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
 
       - name: Test release queue guard
@@ -291,10 +321,18 @@ jobs:
           port: ${{ secrets.SERVER_PORT }}
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SERVER_SSH_KEY }}
-          source: docker-compose.prod.yml,.env,ops/backup-cache.sh,ops/release-queue-guard.sh,ops/production-compose.sh,src/main/resources/db/changelog/recover-bot-users.sql,src/main/resources/db/changelog/recover-export-chats.sql
+          source: docker-compose.prod.yml,.env,ops/backup-cache.sh,ops/release-queue-guard.sh,ops/production-compose.sh,ops/cache-deploy.sh,src/main/resources/db/changelog/recover-bot-users.sql,src/main/resources/db/changelog/recover-export-chats.sql
           target: ${{ secrets.SERVER_DEPLOY_PATH }}/.deploy-${{ github.run_id }}-${{ github.run_attempt }}/
           tar_tmp_path: ${{ secrets.SERVER_DEPLOY_PATH }}/.deploy-${{ github.run_id }}-${{ github.run_attempt }}/
           strip_components: 0
+
+      - name: Bound offline work by remaining job time
+        env:
+          TRIALS: ${{ vars.CACHE_TRIALS }}
+        run: |
+          [[ $TRIALS =~ ^[0-9:,]*$ ]]
+          echo "CACHE_TRIALS=$TRIALS" >> "$GITHUB_ENV"
+          echo "CACHE_JOB_LEFT=$((1920 + CACHE_JOB_START - $(cut -d. -f1 /proc/uptime)))" >> "$GITHUB_ENV"
 
       - name: SSH Deploy
         # SECURITY: pinned to SHA to prevent supply-chain attack (tag can be moved).
@@ -306,10 +344,13 @@ jobs:
           port: ${{ secrets.SERVER_PORT }}
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SERVER_SSH_KEY }}
-          envs: GH_TOKEN,GH_ACTOR,DEPLOY_BASE
+          envs: GH_TOKEN,GH_ACTOR,DEPLOY_BASE,CACHE_TRIALS,CACHE_JOB_LEFT
           command_timeout: 25m
           script: |
             set -euo pipefail
+            CACHE_BEGIN=$(cut -d. -f1 /proc/uptime)
+            CACHE_SHA=${{ github.sha }}
+            CACHE_TRIALS=${CACHE_TRIALS:-}
             cd "$DEPLOY_BASE"
 
             DEPLOY_ROOT=$(pwd -P)
@@ -322,7 +363,9 @@ jobs:
 
             # shellcheck source=ops/production-compose.sh
             source "$DEPLOY_CANDIDATE/ops/production-compose.sh"
+            source "$DEPLOY_CANDIDATE/ops/cache-deploy.sh"
             deployment_preflight
+            deployment_cache_idle || { echo "FAIL: migration inventory uncertain"; exit 1; }
             BACKUP_SCRIPT="$DEPLOY_CANDIDATE/ops/backup-cache.sh"
             RELEASE_GUARD="$DEPLOY_CANDIDATE/ops/release-queue-guard.sh"
 
@@ -400,15 +443,19 @@ jobs:
 
             # Only a successful inventory can establish that this is a first install.
             inventory=$(docker ps -a --format '{{.Names}}') || exit 1
+            CACHE_RECOVERY_WORKER=
             PREV_JAVA_ID=
             PREV_WORKER_ID=
             if grep -Eq '^telegram-export-(java-bot|worker)$' <<< "$inventory"; then
               PREV_JAVA_ID=$(docker inspect --format='{{.Image}}' telegram-export-java-bot) || exit 1
               PREV_WORKER_ID=$(docker inspect --format='{{.Image}}' telegram-export-worker) || exit 1
-              if [[ -z "$PREV_JAVA_ID" || -z "$PREV_WORKER_ID" ]] ||
+              WORKER_STATUS=$(docker inspect --format='{{.State.Status}}' telegram-export-worker) || exit 1
+              if [[ $WORKER_STATUS == created ]] ||
                  ! previous_image_matches java-bot "$PREV_JAVA_ID" ||
-                 ! previous_image_matches python-worker "$PREV_WORKER_ID" ||
-                 ! IMAGE_TAG=rollback previous_compose config --quiet >/dev/null 2>&1; then
+                 ! previous_image_matches python-worker "$PREV_WORKER_ID"; then
+                cache_recover_checkpoint || { echo "FAIL: unknown release or worker state"; exit 1; }
+              fi
+              if [[ -n "$PREV_JAVA_ID" ]] && ! IMAGE_TAG=rollback previous_compose config --quiet >/dev/null 2>&1; then
                 echo "FAIL: previous release is not a valid rollback checkpoint"
                 exit 1
               fi
@@ -422,6 +469,10 @@ jobs:
             rollback() {
               trap - EXIT
               trap '' HUP INT TERM
+              if [[ ${CACHE_START_BLOCKED:-0} == 1 ]]; then
+                echo "FAIL: unresolved cache migration, worker restart blocked"
+                return 1
+              fi
               if [ "$CANDIDATE_WORKER_MAY_HAVE_RUN" = "1" ]; then
                 if ! "$RELEASE_GUARD"; then
                   echo "FAIL: candidate worker is not proven idle; not rolling back over possible in-flight work"
@@ -443,6 +494,9 @@ jobs:
                 echo "FAIL: rollback blocked; preserve the current database for recovery"
                 return 1
               fi
+              if [[ -n ${CACHE_MODE:-} ]]; then
+                cache_previous_compatible installed || return 1
+              fi
               IMAGE_TAG=rollback previous_compose \
                 up -d --force-recreate --remove-orphans --wait --wait-timeout 300
             }
@@ -457,11 +511,12 @@ jobs:
               python3 -c 'import json, sys; print(json.load(sys.stdin)["services"]["java-bot"]["image"])') || exit 1
             deployment_check_java_compatibility "$HOST_DATA_PATH/dashboard/dashboard.db" "$CANDIDATE_JAVA_IMAGE" || exit 1
             chmod 700 "$RELEASE_GUARD"
+            deployment_cache_preflight || { echo "FAIL: cache preflight"; exit 1; }
             RELEASE_GUARD_HANDOFF=$(mktemp)
             cleanup_pre_compose() {
               PREVIOUS_CONTAINER=$(cat "$RELEASE_GUARD_HANDOFF")
               rm -f -- "$RELEASE_GUARD_HANDOFF"
-              if [[ "$PREVIOUS_CONTAINER" =~ ^[0-9a-f]{64}$ ]]; then
+              if [[ ${CACHE_START_BLOCKED:-0} == 0 && "$PREVIOUS_CONTAINER" =~ ^[0-9a-f]{64}$ ]]; then
                 timeout 5s docker start "$PREVIOUS_CONTAINER" >/dev/null \
                   || echo "FAIL: could not resume verified previous worker after interruption"
               fi
@@ -470,7 +525,7 @@ jobs:
             trap 'exit 143' TERM
             trap 'exit 130' INT
             trap 'exit 129' HUP
-            "$RELEASE_GUARD" >"$RELEASE_GUARD_HANDOFF"
+            CACHE_RECOVERY_WORKER="$CACHE_RECOVERY_WORKER" "$RELEASE_GUARD" >"$RELEASE_GUARD_HANDOFF"
             CANDIDATE_WORKER_MAY_HAVE_RUN=0
 
             # Do not let the candidate claim jobs until Java / routing pass.
@@ -484,6 +539,7 @@ jobs:
             }
             trap restore_unpromoted EXIT
             rm -f -- "$RELEASE_GUARD_HANDOFF"
+            cache_finish_interrupted || { echo "FAIL: interrupted cache cutover unresolved"; exit 1; }
             if ! candidate_compose up -d --remove-orphans --scale python-worker=0; then
               echo "FAIL: docker compose up failed; restoring previous images"
               rollback
@@ -573,6 +629,14 @@ jobs:
               rollback
               exit 1
             fi
+            CACHE_START_BLOCKED=1
+            cache_stage_checkpoint || { echo "FAIL: cannot record cache cutover"; exit 1; }
+            if ! deployment_cache_migrate; then
+              echo "FAIL: cache installation rejected"
+              rollback
+              exit 1
+            fi
+            CACHE_START_BLOCKED=0
             CANDIDATE_WORKER_MAY_HAVE_RUN=1
             if ! deployment_start_candidate_worker "$CANDIDATE_WORKER_ID" candidate_compose; then
               # A failed start command alone does not prove the container never ran.

@@ -13,6 +13,15 @@ SCRIPT = Path(__file__).with_name("release-queue-guard.sh")
 
 
 class ReleaseQueueGuardTests(unittest.TestCase):
+    def guard_env(self, tmp, log, stack, snapshots, overrides):
+        return os.environ | {
+            "PATH": f"{tmp}:{os.environ['PATH']}",
+            "FAKE_LOG": str(log),
+            "FAKE_STACK": stack,
+            "FAKE_SNAPSHOTS": snapshots,
+            "DRAIN_TIMEOUT_SECONDS": "0",
+        } | overrides
+
     def run_guard(self, snapshots, *, stack="full", **overrides):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "calls"
@@ -27,12 +36,13 @@ class ReleaseQueueGuardTests(unittest.TestCase):
                       failed) exit 1 ;;
                     esac
                     echo "telegram-export-java-bot old-java"
-                    echo "telegram-export-worker old-worker"
+                    echo "telegram-export-worker ${FAKE_WORKER:-old-worker}"
                     echo "telegram-export-redis old-redis"
                     ;;
                   inspect)
                     case "$3" in
-                      '{{.State.Status}}') echo running ;;
+                      '{{.State.Status}}') echo "${FAKE_STATUS:-running}" ;;
+                      '{{.State.Status}} {{.State.StartedAt}}') echo "created ${FAKE_STARTED:-0001-01-01T00:00:00Z}" ;;
                       *telegram-cleaner_internal*)
                         if [[ "${FAKE_NETWORK:-default}" == default ]]; then echo "running 172.24.0.5"; else echo running; fi
                         ;;
@@ -101,17 +111,27 @@ class ReleaseQueueGuardTests(unittest.TestCase):
                 esac
             """.removeprefix("\\\n")))
             fake.chmod(0o755)
-            env = os.environ | {
-                "PATH": f"{tmp}:{os.environ['PATH']}",
-                "FAKE_LOG": str(log),
-                "FAKE_STACK": stack,
-                "FAKE_SNAPSHOTS": snapshots,
-                "DRAIN_TIMEOUT_SECONDS": "0",
-            } | overrides
+            env = self.guard_env(tmp, log, stack, snapshots, overrides)
             result = subprocess.run([str(SCRIPT)], env=env, text=True,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     timeout=5)
             return result, log.read_text().splitlines() if log.exists() else []
+
+    def test_only_exact_never_started_recovery_worker_can_pass_the_fence(self):
+        worker = "c" * 64
+        env = dict(FAKE_WORKER=worker, FAKE_STATUS="created", CACHE_RECOVERY_WORKER=worker)
+        result, calls = self.run_guard("idle", **env)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(calls, ["redis-info", "snapshot", "CLIENT PAUSE 20000 WRITE",
+                                 "snapshot", "snapshot", "CLIENT UNPAUSE"])
+        for override in (dict(CACHE_RECOVERY_WORKER=""), dict(FAKE_WORKER="d" * 64),
+                         dict(FAKE_STATUS="running"), dict(FAKE_STARTED="2026-01-01T00:00:00Z"),
+                         dict(FAKE_SNAPSHOTS="idle,idle,busy")):
+            result, calls = self.run_guard("idle", **(env | override))
+            self.assertNotEqual(result.returncode, 0, override)
+            self.assertFalse(any(call.startswith(("start", "stop")) for call in calls))
+            if "CLIENT PAUSE 20000 WRITE" in calls:
+                self.assertEqual(calls[-1], "CLIENT UNPAUSE")
 
     def test_idle_only_stops_worker_inside_write_fence(self):
         result, calls = self.run_guard("idle")
@@ -210,21 +230,25 @@ class ReleaseQueueGuardTests(unittest.TestCase):
 
 
 class WorkerStartupRollbackTests(unittest.TestCase):
-    def run_startup(self, scenario):
-        # Exercise the actual two workflow blocks with the real queue guard.
-        # Docker is stubbed so no containers can be created/stopped.
+    def startup_script(self):
+        # Exercise both workflow blocks with the real guard and a Docker stub.
         workflow = (SCRIPT.parent.parent / ".github/workflows/build.yml").read_text()
         rollback = workflow.split("            rollback() {\n", 1)[1].split("\n            }", 1)[0]
         launch = workflow.split('            echo "Запускаем python-worker..."\n', 1)[1]
         launch = launch.split('            WORKER_OK=""', 1)[0]
         compose_helpers = SCRIPT.parent / "production-compose.sh"
-        command = (
+        return (
             "DEPLOY_ROOT=$HOST_DATA_PATH\n"
             "DEPLOY_CANDIDATE=$DEPLOY_ROOT\n"
             "DEPLOY_PREVIOUS=$DEPLOY_ROOT\n"
             f"source {str(compose_helpers)!r}\n"
+            f"source {str(SCRIPT.parent / 'cache-deploy.sh')!r}\n"
+            'deployment_cache_migrate() { [[ "$SCENARIO" != uncertain ]]; }\n'
             "rollback() {\n" + textwrap.dedent(rollback) + "\n}\n" + textwrap.dedent(launch)
         )
+
+    def run_startup(self, scenario):
+        command = self.startup_script()
         with tempfile.TemporaryDirectory() as work:
             folder = Path(work)
             (folder / ".env").write_text('AI_MASTER_KEY=""\n')
@@ -261,6 +285,8 @@ class WorkerStartupRollbackTests(unittest.TestCase):
                     if [[ "$2" == --format=* ]]; then format="${2#--format=}"; target="$3";
                     else format="$3"; target="$4"; fi
                     case "$format" in
+                      '{{.Id}} {{.Image}} {{.State.Status}} {{.State.StartedAt}}')
+                        echo "$FIXTURE_ID $CACHE_IMAGE created 0001-01-01T00:00:00Z" ;;
                       '{{.Id}}') printf '%s\n' "$FIXTURE_ID" ;;
                       '{{.State.Status}}')
                         if [[ "$SCENARIO" == exited-busy ]]; then echo exited; else echo created; fi ;;
@@ -292,7 +318,7 @@ class WorkerStartupRollbackTests(unittest.TestCase):
             fake.chmod(0o700)
             env = os.environ | {
                 "PATH": f"{folder}:{os.environ['PATH']}", "TRACE": str(trace), "SCENARIO": scenario,
-                "FIXTURE_ID": "a" * 64, "DRAIN_TIMEOUT_SECONDS": "0",
+                "FIXTURE_ID": "a" * 64, "CACHE_IMAGE": "sha256:" + "b" * 64, "DRAIN_TIMEOUT_SECONDS": "0",
                 "PREV_JAVA_ID": "previous-java", "PREV_WORKER_ID": "previous-worker",
                 "HOST_DATA_PATH": str(folder), "REQUIRE_DASHBOARD_DB": "0",
                 "RELEASE_GUARD": str(SCRIPT),
@@ -300,6 +326,11 @@ class WorkerStartupRollbackTests(unittest.TestCase):
             result = subprocess.run(["bash", "-ec", command], env=env, cwd=SCRIPT.parent.parent,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
             return result, trace.read_text().splitlines() if trace.exists() else []
+
+    def test_ambiguous_migration_cannot_start_either_worker(self):
+        result, calls = self.run_startup("uncertain")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(calls, ["create candidate"], result.stdout)
 
     def test_successful_start_keeps_candidate(self):
         result, calls = self.run_startup("started")
@@ -379,6 +410,68 @@ class StatsSnapshotTests(unittest.TestCase):
 @unittest.skipUnless(shutil.which("redis-server") and shutil.which("redis-cli"),
                      "requires Redis 7 binaries on PATH")
 class RedisFenceIntegrationTest(unittest.TestCase):
+    def redis_guard_env(self, folder, socket):
+        fake = folder / "docker"
+        fake.write_text(textwrap.dedent(r"""
+            #!/usr/bin/env bash
+            case "$1" in
+              ps) printf '%s\n' 'telegram-export-java-bot old-java' \
+                      "telegram-export-worker ${CACHE_RECOVERY_WORKER:-old-worker}" 'telegram-export-redis old-redis' ;;
+              inspect)
+                case "$3:$4" in
+                  '{{.State.Status}}:old-worker') echo running ;;
+                  '{{.State.Status}}:'*) echo created ;;
+                  '{{.State.Status}} {{.State.StartedAt}}:'*) echo 'created 0001-01-01T00:00:00Z' ;;
+                  *NetworkSettings*:old-worker) echo 'shared-net|172.24.0.5|' ;;
+                  *NetworkSettings*:old-redis) echo 'shared-net|172.24.0.2|' ;;
+                  *) exit 99 ;;
+                esac
+                ;;
+              exec) shift 6; exec redis-cli -e --raw -s "$TEST_REDIS_SOCKET" "$@" ;;
+              stop) echo "$*" >> "$TEST_LOG" ;;
+              *) exit 99 ;;
+            esac
+        """).lstrip())
+        fake.chmod(0o755)
+        return os.environ | {
+            "PATH": f"{folder}:{os.environ['PATH']}",
+            "DRAIN_TIMEOUT_SECONDS": "0",
+            "TEST_REDIS_SOCKET": str(socket),
+            "TEST_LOG": str(folder / "calls"),
+        }
+
+    def check_recovery_queue(self, command, env):
+        def guard(recover):
+            result = subprocess.run([str(SCRIPT)], text=True, capture_output=True, timeout=5,
+                                    env=env | {"CACHE_RECOVERY_WORKER": "c" * 64 if recover else ""})
+            return result.returncode == 0
+
+        payload = '{"task_id":"waiting","user_id":42}'
+        command("RPUSH", "telegram_export", payload)
+        for key in ["job_json:waiting", "job_queue:waiting", "active_export:42"]:
+            command("SET", key, "waiting", "EX", "3600")
+        self.assertFalse(guard(False))
+        self.assertTrue(guard(True))
+        self.assertEqual(command("LINDEX", "telegram_export", "0"), payload)
+        command("RPUSH", "telegram_export_processing", payload)
+        self.assertFalse(guard(True))
+        command("DEL", "telegram_export_processing", "telegram_export", "job_json:waiting",
+                "job_queue:waiting", "active_export:42")
+
+    def check_ttl(self, command, env):
+        def ttl():
+            return int(subprocess.check_output([str(SCRIPT), "--cache-ttl"], env=env, text=True))
+
+        self.assertEqual(ttl(), 3600)
+        command("RPUSH", "telegram_export", '{"task_id":"check","user_id":42}')
+        self.assertEqual(ttl(), 0)
+        for key in ["job_json:check", "job_queue:check", "active_export:42"]:
+            command("SET", key, "check", "EX", "600")
+        command("EXPIRE", "job_queue:check", "90")
+        self.assertTrue(80 < ttl() <= 90)
+        self.assertEqual(command("LLEN", "telegram_export"), "1")
+        command("DEL", "telegram_export", "job_queue:check", "job_json:check", "active_export:42")
+
     def test_legacy_review_markers_are_ignored_but_live_sending_still_blocks(self):
         # A reviewed payload from the previous worker may still have the
         # staging markers that the old recovery path forgot to clear. It is
@@ -477,37 +570,13 @@ class RedisFenceIntegrationTest(unittest.TestCase):
                 command("SET", f"job:processing:{task_id}", "stale")
                 command("SET", f"job:delivery-started:{task_id}", task_id)
 
-            fake = folder / "docker"
-            fake.write_text(textwrap.dedent(r"""
-                #!/usr/bin/env bash
-                case "$1" in
-                  ps) printf '%s\n' 'telegram-export-java-bot old-java' \
-                          'telegram-export-worker old-worker' 'telegram-export-redis old-redis' ;;
-                  inspect)
-                    case "$3:$4" in
-                      '{{.State.Status}}:old-worker') echo running ;;
-                      *NetworkSettings*:old-worker) echo 'shared-net|172.24.0.5|' ;;
-                      *NetworkSettings*:old-redis) echo 'shared-net|172.24.0.2|' ;;
-                      *) exit 99 ;;
-                    esac
-                    ;;
-                  exec) shift 6; exec redis-cli -e --raw -s "$TEST_REDIS_SOCKET" "$@" ;;
-                  stop) echo "$*" >> "$TEST_LOG" ;;
-                  *) exit 99 ;;
-                esac
-            """).lstrip())
-            fake.chmod(0o755)
-            guard_env = os.environ | {
-                "PATH": f"{work}:{os.environ['PATH']}",
-                "DRAIN_TIMEOUT_SECONDS": "0",
-                "TEST_REDIS_SOCKET": str(socket),
-                "TEST_LOG": str(folder / "calls"),
-            }
+            guard_env = self.redis_guard_env(folder, socket)
+            self.check_recovery_queue(command, guard_env)
             result = subprocess.run([str(SCRIPT)], env=guard_env, text=True,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     timeout=5)
             self.assertEqual(result.returncode, 0, result.stdout)
-
+            self.check_ttl(command, guard_env)
             # The same legacy markers still block when the review payload does
             # not match, so unrelated work cannot be hidden behind a review.
             command("SET", "staging:meta:unrelated",

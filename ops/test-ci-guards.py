@@ -15,6 +15,55 @@ ABORT = "org.opentest4j.TestAbortedException"
 TRACE = f'<skipped type="{ABORT}"><![CDATA[{ABORT}: {REASON}\n\tat test()]]></skipped>'
 
 
+class CacheEvidenceTests(unittest.TestCase):
+    def test_rehearsal_uses_release_baseline_and_real_command(self):
+        script = (OPS / "check-cache-image.sh").read_text()
+        self.assertIn("git rev-parse refs/remotes/origin/main", script)
+        self.assertIn("cache_migration.py", script)
+        self.assertIn("--preflight", script)
+        self.assertIn("restore_seconds", script)
+        self.assertIn("peak_extra_bytes", script)
+        self.assertLess(script.index("watcher.start()"), script.index("m.migrate("))
+        self.assertGreater(script.index("watcher.join()"), script.index("process.communicate()"))
+
+    @unittest.skipUnless(sys.platform == "linux", "cache image uses Linux")
+    def test_rehearsal_counts_unlinked_temporary_files_once(self):
+        script = (OPS / "check-cache-image.sh").read_text()
+        sample = "def allocated():" + script.split("def allocated():", 1)[1].split("baseline = allocated()", 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "messages.db"
+            path.touch()
+            scope = dict(path=path, Path=Path, os=os, child=None)
+            exec(sample, scope)
+            allocated = scope["allocated"]
+            before = allocated()
+            with tempfile.TemporaryFile(dir=tmp) as scratch:
+                scratch.write(bytes(65536))
+                scratch.flush()
+                with os.fdopen(os.dup(scratch.fileno()), "rb"):
+                    self.assertEqual(allocated() - before, os.fstat(scratch.fileno()).st_blocks * 512)
+            self.assertEqual(allocated(), before)
+
+    def test_require_exact_completed_phases(self):
+        from cache_test_gate import complete
+        phases = [["setup", "passed"], ["call", "passed"], ["teardown", "passed"]]
+        self.assertTrue(complete({"case"}, {"case": phases}))
+        for invalid in [None, {}, [], {"case": phases[:-1]}, {"other": phases},
+                        {"case": phases * 2}, {"case": phases[::-1]}]:
+            self.assertFalse(complete({"case"}, invalid))
+        for status in ("skipped", "failed", "xfail", "xpass"):
+            self.assertFalse(complete({"case"}, {"case": [phases[0], ["call", status], phases[2]]}))
+
+    def test_both_pipelines_require_image_rehearsal(self):
+        for name in ("ci", "build"):
+            workflow = (OPS.parent / f".github/workflows/{name}.yml").read_text()
+            self.assertLess(workflow.index("bash ops/check-cache-image.sh"),
+                            workflow.index("Start exact Java and Python images"))
+        python = (OPS.parent / ".github/workflows/python-tests.yml").read_text()
+        self.assertEqual(python.count("-p ops.cache_test_gate"), 2)
+        self.assertIn("tests/test_cache_migration.py", python)
+
+
 class CiGuards(unittest.TestCase):
     def test_third_party_actions_are_pinned_to_commits(self):
         workflows = OPS.parent / ".github/workflows"

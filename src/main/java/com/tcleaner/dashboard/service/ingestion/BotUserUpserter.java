@@ -103,6 +103,7 @@ public class BotUserUpserter {
 
     @Transactional
     public void setLanguage(long botUserId, String code) {
+        repository.reserveWriter();
         Instant ts = Instant.now();
         Optional<BotUser> existing = repository.findById(botUserId);
         BotUser user = existing.orElseGet(() -> BotUser.builder()

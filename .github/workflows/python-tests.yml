@@ -50,13 +50,15 @@ jobs:
       - name: Run unit tests
         run: |
           cd export-worker
-          pytest \
+          export PYTHONPATH="$PWD/..:$PWD" CACHE_TEST_GROUP=unit
+          pytest -p ops.cache_test_gate \
             tests/test_recap_document.py \
             tests/test_models.py \
             tests/test_json_converter.py \
             tests/test_rich_page_text.py \
             tests/test_export_worker.py \
             tests/test_export_pipeline.py \
+            tests/test_cache_migration.py \
             tests/test_message_cache.py \
             tests/test_date_coverage_regression.py \
             tests/test_cold_cache_completeness.py \
@@ -90,6 +92,12 @@ jobs:
             tests/test_coverage_round4.py \
             tests/test_coverage_round5.py \
             -v --cov=. --cov-report=term-missing --cov-fail-under=95 --cov-branch
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cache-unit-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cache-unit.json
+          if-no-files-found: error
 
   integration:
     name: Python Integration Tests
@@ -185,7 +193,18 @@ jobs:
       - name: Run E2E tests
         run: |
           cd export-worker
-          pytest tests/test_end_to_end.py tests/test_export_acceptance.py -v --tb=short
+          export PYTHONPATH="$PWD/..:$PWD" CACHE_TEST_GROUP=e2e
+          export CACHE_EVIDENCE="$RUNNER_TEMP/cache-evidence"
+          mkdir "$CACHE_EVIDENCE"
+          pytest -p ops.cache_test_gate tests/test_end_to_end.py tests/test_export_acceptance.py -v --tb=short
+          cmp "$CACHE_EVIDENCE/cancel-0" "$CACHE_EVIDENCE/cancel-1"
+          cmp "$CACHE_EVIDENCE/resume-0" "$CACHE_EVIDENCE/resume-1"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cache-e2e-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cache-e2e.json
+          if-no-files-found: error
 
   security-audit:
     name: Python Security Audit (pip-audit)
@@ -245,3 +264,12 @@ jobs:
         run: |
           cd export-worker
           pytest tests/test_performance.py -v --tb=short
+
+  cache-checks:
+    needs: [unit, integration, e2e, security-audit, performance]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: jq -e 'length == 5 and all(.[]; .result == "success")' <<< "$RESULTS"

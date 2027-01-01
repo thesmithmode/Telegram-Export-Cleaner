@@ -22,7 +22,7 @@ from redis.exceptions import RedisError
 
 from worker_i18n import msg
 from config import settings
-from export_timing import measure, record_upload
+from export_timing import measure, record_upload, record_recap_fallback
 from models import ExportedMessage, SendResponsePayload
 from linked_workspace import current_export_workspace
 from scheduled_delivery import DeliveryCheckUnavailable, ScheduleCancelled, check_current_run, confirmed_ids, short_retry_after as _short_retry_after
@@ -1257,7 +1257,7 @@ class JavaBotClient:
             raise ScheduleCancelled()
 
     async def _scheduled_export(self, payload, path, filename, enabled):
-        from scheduled_delivery import deliver, groups
+        from scheduled_delivery import deliver, groups, prepare_scheduled
         from urllib.parse import quote
 
         size = os.path.getsize(path)
@@ -1294,9 +1294,7 @@ class JavaBotClient:
                 large = size >= 1048576
                 request = {"owner": owner, "subscriptionId": payload.subscription_id, "taskId": payload.task_id,
                            "text": "" if large else Path(path).read_text(encoding="utf-8"), "tooLarge": large}
-                result = await delivery_status(self._post(
-                    root + "/prepare", headers=headers, json=request, timeout=30,
-                ))
+                result = await delivery_status(prepare_scheduled(self._post, root, headers, request))
                 if result["status"] in ("pending", "ready", "failed"):
                     try:
                         async with asyncio.timeout(480):
@@ -1369,6 +1367,7 @@ class JavaBotClient:
                     await self._ack_scheduled_delivery(payload.task_id, owner, result["deliveryId"])
             else:
                 await _confirm_document(confirm, size)
+                record_recap_fallback(result)
             # Persist the final outcome before any cancellable receipt writes.
             if self.delivery_receipt:
                 offset = 0

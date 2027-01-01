@@ -127,6 +127,25 @@ class ExportJobProducerRedisIntegrationTest {
     }
 
     @Test
+    void acceptsInteractiveAndScheduledJobsWithoutRunningWorker() throws Exception {
+        String manual = producer.enqueue(userId, userId, 123L);
+        taskIds.add(manual);
+        String scheduled = producer.enqueueSubscription(userId, userId, "@fixture", 42, "2026-01-01T10:00:00",
+                "2026-01-02T10:00:00", 123L, false);
+        taskIds.add(scheduled);
+        String manualPayload = redis.opsForValue().get("job_json:" + manual);
+        String scheduledPayload = redis.opsForValue().get("job_json:" + scheduled);
+        assertThat(manualPayload).contains(manual);
+        assertThat(scheduledPayload).contains(scheduled);
+        assertThat(redis.opsForList().range(queueName, 0, -1)).containsExactly(manualPayload);
+        assertThat(redis.opsForList().range(queueName + "_subscription", 0, -1)).containsExactly(scheduledPayload);
+        assertThat(redis.opsForValue().get(activeExportKey())).isEqualTo(manual);
+        assertThat(redis.opsForValue().get("job_queue:" + scheduled)).isEqualTo(queueName + "_subscription");
+        assertThat(redis.opsForValue().get("queue_msg_ref_state:" + manual)).isEqualTo("pending");
+        assertThat(redis.getExpire("subscription:accepted:" + scheduled)).isGreaterThan(Duration.ofDays(7).toSeconds());
+    }
+
+    @Test
     void enqueueCreatesReservationPayloadAndQueueEntryTogether() throws Exception {
         long before = System.currentTimeMillis();
         String task = producer.enqueue(userId, userId, 123L);

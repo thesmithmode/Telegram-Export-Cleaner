@@ -11,6 +11,114 @@ from pathlib import Path
 LIBRARY = Path(__file__).with_name("production-compose.sh")
 
 
+class CacheDeployTests(unittest.TestCase):
+    def test_cache_cutover_only_between_stop_and_first_possible_start(self):
+        workflow = (LIBRARY.parent.parent / ".github/workflows/build.yml").read_text()
+        markers = ["deployment_cache_preflight", '"$RELEASE_GUARD" >', "--no-start python-worker",
+                   "CANDIDATE_WORKER_ID=$(docker inspect", "deployment_cache_migrate",
+                   "CANDIDATE_WORKER_MAY_HAVE_RUN=1", "deployment_start_candidate_worker"]
+        positions = [workflow.index(marker) for marker in markers]
+        self.assertEqual(positions, sorted(positions))
+        rollback = workflow.split("rollback() {", 1)[1].split("# If pull/up fails", 1)[0]
+        self.assertLess(rollback.index("CACHE_START_BLOCKED"), rollback.index("previous_compose"))
+
+    def test_interrupted_cutover_keeps_promoted_checkpoint(self):
+        workflow = (LIBRARY.parent.parent / ".github/workflows/build.yml").read_text()
+        selection = workflow.split("# Only a successful inventory", 1)[1].split("# if-форма", 1)[0]
+        selection = textwrap.dedent(selection.split("\n", 1)[1])
+        self.assertLess(workflow.index("cache_stage_checkpoint"), workflow.index("deployment_cache_migrate"))
+        script = r"""
+            set -euo pipefail
+            source "$LIBRARY"
+            source "$(dirname "$LIBRARY")/cache-deploy.sh"
+            DEPLOY_PREVIOUS=$DEPLOY_ROOT/promoted
+            DEPLOY_CANDIDATE=$DEPLOY_ROOT/.deploy-100-1
+            PREV_JAVA_ID=old-java PREV_WORKER_ID=old-worker
+            CACHE_IMAGE=sha256:$(printf 'a%.0s' {1..64})
+            CANDIDATE_WORKER_ID=$(printf 'b%.0s' {1..64})
+            fake_java=$(printf 'c%.0s' {1..64})
+            fake_worker="$CANDIDATE_WORKER_ID $CACHE_IMAGE created 0001-01-01T00:00:00Z"
+            docker() {
+              case "$*" in
+                ps*) printf '%s\n' telegram-export-java-bot telegram-export-worker ;;
+                *State.StartedAt*) echo "$fake_worker" ;;
+                *State.Status*) echo created ;;
+                *.Image*java-bot) echo new-java ;;
+                *.Image*worker) echo new-worker ;;
+                *.Id*java-bot) echo "$fake_java" ;;
+                *) return 1 ;;
+              esac
+            }
+            previous_compose() { [[ $* == 'config --quiet' ]]; }
+            previous_image_matches() {
+              [[ $1:$2 == java-bot:old-java || $1:$2 == python-worker:old-worker ]]
+            }
+            cache_stage_checkpoint
+            DEPLOY_CANDIDATE=$DEPLOY_ROOT/.deploy-100-2
+            case "$CASE" in
+              changed-java) fake_java=other ;;
+              changed-worker) fake_worker="d${fake_worker:1}" ;;
+              started) fake_worker=${fake_worker/created/running} ;;
+              checkpoint) sed -i s/old-java/unrelated/ "$DEPLOY_ROOT/.cache-cutover" ;;
+              promoted) DEPLOY_PREVIOUS=$DEPLOY_ROOT/.deploy-100-1 ;;
+              key) echo AI_MASTER_KEY=other > "$DEPLOY_CANDIDATE/.env" ;;
+            esac
+        """ + selection + r"""
+            [[ $PREV_JAVA_ID == old-java && $PREV_WORKER_ID == old-worker ]]
+            [[ $CACHE_RECOVERY_WORKER == "$CANDIDATE_WORKER_ID" && $CACHE_START_BLOCKED == 1 ]]
+        """
+        for case in ("retry", "changed-java", "changed-worker", "started", "checkpoint", "promoted", "key"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as root:
+                for name in ("promoted", ".deploy-100-1", ".deploy-100-2"):
+                    folder = Path(root) / name
+                    folder.mkdir()
+                    (folder / ".env").write_text("AI_MASTER_KEY=same\n")
+                result = subprocess.run(["bash", "-c", script], text=True, capture_output=True,
+                                        env=os.environ | dict(LIBRARY=str(LIBRARY), CASE=case, DEPLOY_ROOT=root))
+                self.assertEqual(result.returncode == 0, case == "retry", result.stderr + result.stdout)
+
+    def test_cache_budget_reserves_health_and_rollback(self):
+        result = subprocess.run(["bash", "-ec", f"""
+            source {LIBRARY}
+            CACHE_MIGRATION_SECONDS=120 CACHE_RESTORE_SECONDS=30
+            deployment_cache_budget 1500 2000 0
+            deployment_cache_budget 1090 2000 0 80
+            if deployment_cache_budget 1089 2000 0 80; then exit 1; fi
+            if deployment_cache_budget 1500 2000 0 120; then exit 1; fi
+            if deployment_cache_budget 900 2000 0; then exit 1; fi
+            if deployment_cache_budget 1500 120 0; then exit 1; fi
+            if deployment_cache_budget 1150 2000 180; then exit 1; fi
+            if CACHE_MIGRATION_SECONDS=181 deployment_cache_budget 1500 2000 0; then exit 1; fi
+        """], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_cache_trials_require_three_sufficient_runs(self):
+        with tempfile.TemporaryDirectory() as volume:
+            (Path(volume) / "messages.db").write_bytes(bytes(1048577))
+            result = subprocess.run(["bash", "-ec", f"""
+                source {LIBRARY.with_name("cache-deploy.sh")}
+                CACHE_VOLUME={volume}
+                cache_time_left() {{ [[ $1 == 180 ]]; }}
+                if CACHE_TRIALS=10:5:2,20:6:2 cache_calibrate; then exit 1; fi
+                if CACHE_TRIALS=10:5:1,20:6:2,21:6:2 cache_calibrate; then exit 1; fi
+                CACHE_TRIALS=10:5:3,20:7:2,21:6:4 cache_calibrate
+                [[ $CACHE_MIGRATION_SECONDS == 28 && $CACHE_RESTORE_SECONDS == 10 ]]
+                [[ $CACHE_TRIAL_MAX_BYTES == 2097152 ]]
+                truncate -s 1048576 "$CACHE_VOLUME/messages.db-wal"
+                if CACHE_TRIALS=10:5:3,20:7:2,21:6:4 cache_calibrate; then exit 1; fi
+            """])
+            self.assertEqual(result.returncode, 0)
+
+    def test_migration_inventory_failure_or_orphan_blocks_backup(self):
+        for status, name in [(1, ""), (0, "telegram-export-cache-migration"), (0, "normal")]:
+            result = subprocess.run(["bash", "-ec", f"""
+                source {LIBRARY}
+                docker() {{ echo '{name}'; return {status}; }}
+                deployment_cache_idle
+            """])
+            self.assertEqual(result.returncode == 0, name == "normal")
+
+
 class ProductionComposeTests(unittest.TestCase):
     def run_function(self, function, *, version="2.39.4", fail_candidate=False,
                      previous_link=False):
@@ -69,6 +177,7 @@ class ProductionComposeTests(unittest.TestCase):
             script = textwrap.dedent(f"""\
                 set -e
                 source {str(LIBRARY)!r}
+                source {str(LIBRARY.with_name("cache-deploy.sh"))!r}
                 export DEPLOY_ROOT={str(root)!r}
                 export DEPLOY_CANDIDATE={str(candidate)!r}
                 deployment_preflight
@@ -289,6 +398,35 @@ echo ok
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("removed-worker", result.stdout)
                 self.assertEqual(result.stdout.count("restored-checkpoint"), 1, result.stdout)
+
+    def test_recovery_must_finish_before_compose_can_remove_the_worker(self):
+        workflow = (LIBRARY.parent.parent / ".github/workflows/build.yml").read_text()
+        switch = workflow.split("            RELEASE_GUARD_HANDOFF=$(mktemp)", 1)[1]
+        switch = textwrap.dedent(switch.split("            # ── Post-deploy smoke test", 1)[0])
+        for status in ("true", "false"):
+            script = """
+                RELEASE_GUARD_HANDOFF=$(mktemp)
+                RELEASE_GUARD=true
+                CACHE_RECOVERY_WORKER=unstarted CACHE_RECOVERY_IMAGE=old
+                CACHE_MODE=pending CACHE_START_BLOCKED=1
+                deployment_cache_migrate() {
+                    [[ $CANDIDATE_WORKER_ID == unstarted && $1 == old ]] || return 1
+                    echo recovering
+                    "$OUTCOME"
+                }
+                candidate_compose() {
+                    echo removed-worker
+                    [[ $CACHE_MODE == incremental && $CACHE_START_BLOCKED == 0 ]] || exit 99
+                }
+                rollback() {
+                    if [[ $CACHE_START_BLOCKED == 0 ]]; then echo restored; else echo blocked; fi
+                }
+            """
+            result, _, _ = self.run_function("OUTCOME=" + status + "\n" + script + switch + "\nexit 42")
+            expected = ["recovering", "removed-worker", "restored"] if status == "true" else [
+                "recovering", "FAIL: interrupted cache cutover unresolved", "blocked"]
+            self.assertEqual(result.stdout.strip().splitlines(), expected, result.stderr)
+            self.assertEqual(result.returncode, 42 if status == "true" else 1)
 
     def test_candidate_secrets_are_private_even_if_ssh_deploy_never_starts(self):
         workflow = (LIBRARY.parent.parent / ".github/workflows/build.yml").read_text()
