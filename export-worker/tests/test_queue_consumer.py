@@ -2,7 +2,6 @@
 import asyncio
 import json
 import pytest
-from unittest.mock import patch
 
 from models import ExportRequest
 from queue_consumer import QueueConsumer, settings
@@ -96,12 +95,12 @@ class TestQueueConsumerJobManagement:
     async def test_mark_job_processing_sets_key_with_ttl(self, redis_client):
         consumer = QueueConsumer()
         consumer.redis_client = redis_client
-        with patch('queue_consumer.settings.JOB_TIMEOUT', 3600):
-            redis_client.commands.clear()
-            result = await consumer.mark_job_processing("test_123")
+        redis_client.commands.clear()
+        result = await consumer.mark_job_processing("test_123")
         assert result is True
         assert "job:processing:test_123" in redis_client.only_command("SETEX")
-        assert redis_client.only_command("SETEX")[1] == 3600
+        assert redis_client.only_command("SETEX")[1] == settings.JOB_TIMEOUT
+        assert 0 < await redis_client.ttl("job:processing:test_123") <= settings.JOB_TIMEOUT
         assert await redis_client.get("job:processing:test_123") is not None
         assert 0 < await redis_client.ttl("job:processing:test_123") <= 3600
 
