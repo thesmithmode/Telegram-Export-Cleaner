@@ -10,6 +10,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.TaskScheduler;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -40,6 +41,8 @@ class GodModeTransactionTest {
     @Autowired SubscriptionService schedules;
     @Autowired ChatSubscriptionRepository repository;
     @Autowired TransactionTemplate tx;
+    // Background cleanup and cron jobs must not take connections reserved for the competing transactions.
+    @MockitoBean TaskScheduler scheduler;
     @MockitoBean TelegramExporter exporter;
 
     private long grant(long owner) {
@@ -91,24 +94,27 @@ class GodModeTransactionTest {
         long version = repository.findById(next.getId()).orElseThrow().getVersion();
         assertThat(schedules.mayDispatchPending(next.getId(), version)).isTrue();
 
+        var ready = new CountDownLatch(1);
+        var revoked = new CountDownLatch(1);
         var competing = new CountDownLatch(1);
         try (var worker = Executors.newSingleThreadExecutor()) {
-            var creation = tx.execute(outer -> {
-                change(owner, false);
-                var result = worker.submit(() -> {
-                    assertThatThrownBy(() -> tx.executeWithoutResult(inner -> {
-                        competing.countDown();
-                        schedules.create(owner, chat, 24, "11:00", null);
-                    })).isInstanceOf(SubscriptionService.ScheduleLimitReached.class);
+            // Acquire both connections before locking the writer. No reads on the contender yet.
+            var creation = worker.submit(() -> assertThatThrownBy(() -> tx.executeWithoutResult(inner -> {
+                ready.countDown();
+                await(revoked);
+                competing.countDown();
+                schedules.create(owner, chat, 24, "11:00", null);
+            })).isInstanceOf(SubscriptionService.ScheduleLimitReached.class));
+            try {
+                await(ready);
+                tx.executeWithoutResult(outer -> {
+                    change(owner, false);
+                    revoked.countDown();
+                    await(competing);
                 });
-                try {
-                    assertThat(competing.await(10, TimeUnit.SECONDS)).isTrue();
-                } catch (InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
-                    throw new AssertionError(interrupted);
-                }
-                return result;
-            });
+            } finally {
+                revoked.countDown();
+            }
             creation.get(15, TimeUnit.SECONDS);
         }
         assertThat(schedules.mayDispatchPending(next.getId(), version)).isFalse();
@@ -121,5 +127,14 @@ class GodModeTransactionTest {
         assertThat(paused.getPeriodHours()).isEqualTo(48);
         assertThat(paused.getDesiredTimeMsk()).isEqualTo("10:00");
         assertThat(paused.isPreserveLinks()).isTrue();
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            assertThat(latch.await(10, TimeUnit.SECONDS)).isTrue();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(interrupted);
+        }
     }
 }

@@ -13,6 +13,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.TaskScheduler;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -28,10 +29,8 @@ import java.util.concurrent.TimeUnit;
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
-// Only the test controls concurrent writers. Cron must not claim fixtures on a five-minute boundary.
 @DirtiesContext
 @SpringBootTest(properties = {"spring.datasource.hikari.maximum-pool-size=3", "ai.analysis-enabled=true",
-        "subscription.scheduler.cron=-", "subscription.confirmation.cron=-",
         "ai.master-key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="})
 class ScheduledRecapWalTest {
     @TempDir static Path temp;
@@ -42,6 +41,8 @@ class ScheduledRecapWalTest {
                 + "?date_class=text&journal_mode=WAL&foreign_keys=on&synchronous=FULL&busy_timeout=5000");
     }
 
+    // Background cleanup and cron jobs must not take connections reserved for the competing transactions.
+    @MockitoBean TaskScheduler scheduler;
     @MockitoBean TelegramExporter exporter;
     @MockitoBean ScheduledRecapGenerator generator;
     @Autowired SubscriptionService subscriptions;
