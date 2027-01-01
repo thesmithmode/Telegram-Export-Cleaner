@@ -55,7 +55,7 @@ class ZaiLiveSmokeRetryTest {
     }
 
     @Test
-    void secondTimeoutFailsEvenWithAnInterveningOverload() {
+    void secondTimeoutAbortsEvenWithAnInterveningOverload() {
         var calls = new AtomicInteger();
         List<Long> pauses = new ArrayList<>();
         var timeout = new AiProviders.Failure(AiProviders.Error.TIMEOUT);
@@ -63,7 +63,9 @@ class ZaiLiveSmokeRetryTest {
             if (calls.getAndIncrement() == 1) return reply(429, "1305");
             throw timeout;
         });
-        assertThatThrownBy(() -> ZaiLiveSmokeTest.retrySyntheticRecap(recap, pauses::add)).isSameAs(timeout);
+        assertThatThrownBy(() -> ZaiLiveSmokeTest.retrySyntheticRecap(recap, pauses::add))
+                .isInstanceOf(TestAbortedException.class).hasMessage("Z.ai timeout persisted after retry")
+                .hasCause(timeout);
         assertThat(calls.get()).isEqualTo(3);
         assertThat(pauses).containsExactly(10_000L, 10_000L);
     }
@@ -82,6 +84,19 @@ class ZaiLiveSmokeRetryTest {
                 .hasCauseInstanceOf(AiProviders.Failure.class);
         assertThat(calls.get()).isEqualTo(6);
         assertThat(pauses).containsExactly(10_000L, 10_000L, 10_000L, 10_000L, 10_000L);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"503", "529"})
+    void repeatedServiceOverloadAbortsAfterRetries(int status) {
+        var calls = new AtomicInteger();
+        Supplier<String> recap = callWith(() -> {
+            calls.incrementAndGet();
+            return reply(status, "1234");
+        });
+        assertThatThrownBy(() -> ZaiLiveSmokeTest.retrySyntheticRecap(recap, millis -> {}))
+                .isInstanceOf(TestAbortedException.class).hasMessage("Z.ai service overloaded after retries");
+        assertThat(calls.get()).isEqualTo(6);
     }
 
     @ParameterizedTest
@@ -115,7 +130,7 @@ class ZaiLiveSmokeRetryTest {
 
     private static Supplier<String> callWith(Supplier<AiProviders.Reply> respond) {
         var provider = new AiProviders(new ObjectMapper(), request -> respond.get(), "", "").get("zai");
-        byte[] key = "SyntheticGLM1234567890123456.suffix77".getBytes(StandardCharsets.US_ASCII);
+        byte[] key = ("a1".repeat(16) + "." + "b2".repeat(8)).getBytes(StandardCharsets.US_ASCII);
         var model = provider.listTextModels(key).getFirst();
         return () -> provider.generateRecap(key, model, "Return the identifier.", "Verified fixture");
     }

@@ -7,7 +7,11 @@ import sys
 import xml.etree.ElementTree as ET
 
 
-ZAI_OVERLOAD_ABORT = "Z.ai overload (HTTP 429, code 1305) persisted after retries"
+ZAI_OUTAGES = {
+    "Z.ai overload (HTTP 429, code 1305) persisted after retries",
+    "Z.ai service overloaded after retries",
+    "Z.ai timeout persisted after retry",
+}
 
 REDIS_SUITES = {
     "com.tcleaner.bot.ExportJobProducerRedisIntegrationTest": 9,
@@ -23,14 +27,16 @@ MIGRATION_SUITES = {
 TRANSLATION_SUITES = {"com.tcleaner.bot.BotTranslationCompletenessTest": 21}
 
 
-def is_zai_overload(skip: ET.Element) -> bool:
+def zai_outage_reason(skip: ET.Element) -> str:
     if "message" in skip.attrib:
-        return skip.get("message") == ZAI_OVERLOAD_ABORT
-    # Surefire can serialize an aborted test as a stack trace in CDATA.
-    # Match the exception itself, never a nested cause or a substring.
+        return skip.attrib["message"]
+    # Surefire may put the exception in CDATA. Never accept a nested cause.
     aborted = "org.opentest4j.TestAbortedException"
     first_line = (skip.text or "").partition("\n")[0].rstrip("\r")
-    return skip.get("type") == aborted and first_line == f"{aborted}: {ZAI_OVERLOAD_ABORT}"
+    prefix = f"{aborted}: "
+    if skip.get("type") == aborted and first_line.startswith(prefix):
+        return first_line[len(prefix):]
+    return ""
 
 
 def check_worker_pause(root, suite):
@@ -67,12 +73,12 @@ def main() -> int:
             skipped_tests = root.findall("testcase/skipped")
             if (
                 group == "ZaiLiveSmokeTest"
-                and os.environ.get("GITHUB_REF") == "refs/heads/dev"
+                and os.environ.get("GITHUB_REF") in {"refs/heads/dev", "refs/heads/main"}
                 and (tests, skipped, failures, errors) == (1, 1, 0, 0)
                 and len(skipped_tests) == 1
-                and is_zai_overload(skipped_tests[0])
+                and (reason := zai_outage_reason(skipped_tests[0])) in ZAI_OUTAGES
             ):
-                print(f"::warning::{suite}: {ZAI_OVERLOAD_ABORT}")
+                print(f"::warning::{suite}: {reason}")
                 continue
             if tests < minimum or skipped or failures or errors:
                 raise ValueError(
