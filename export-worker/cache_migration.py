@@ -64,6 +64,10 @@ def prepare(state: State, stats: dict) -> Path:
     state.work.mkdir(mode=0o700)
     sync(state.root)
     record(state, "preparing")
+    # Keep a rollback certificate if the volume grew between preflight and drain.
+    if "CACHE_TRIAL_MAX_BYTES" in os.environ:
+        require(stats["size"] <= int(os.environ["CACHE_TRIAL_MAX_BYTES"]), "trial size")
+    stats["free_bytes"] = space(state.path, stats["size"], 4)
     event(state, **stats)
     backup, candidate = state.work / "backup.db", state.work / "candidate.db"
     create(backup)
@@ -179,8 +183,6 @@ def switch(path: Path, sha: str, worker: str, budget: int) -> str:
     if mode == 2:
         return "incremental"
     require(budget > 0 and not os.getenv("CACHE_CHECK_ONLY"), "unmeasured migration")
-    # Only a new rebuild needs four copies. Recovery may just have reclaimed them.
-    stats["free_bytes"] = space(path, stats["size"], 4)
     state = State(path, sha, worker, uuid.uuid4().hex, fingerprint(path))
     candidate = prepare(state, stats)
     require(fingerprint(path) == state.source, "source changed")

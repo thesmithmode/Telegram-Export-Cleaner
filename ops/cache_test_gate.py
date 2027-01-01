@@ -33,6 +33,8 @@ UNIT = (
     | migration("offline_command_requires_host_approval", "approved denied")
     | migration("reclaim_interrupted_copies_before_rechecking_space", "ready released")
     | migration("worker_content_version_compatibility", "3 4")
+    | migration("growth_after_preflight_allows_verified_rollback")
+    | migration("interrupted_first_journal_write_recovers_only_empty_workdir")
     | migration("interrupted_installed_comparison_can_resume")
     | migration("preflight_rejects_unsupported_format_before_drain")
     | migration("damaged_backup_during_approval_blocks_replace")

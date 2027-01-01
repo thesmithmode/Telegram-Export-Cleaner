@@ -101,8 +101,11 @@ class CacheDeployTests(unittest.TestCase):
                 cache_time_left() {{ [[ $1 == 180 ]]; }}
                 if CACHE_TRIALS=10:5:2,20:6:2 cache_calibrate; then exit 1; fi
                 if CACHE_TRIALS=10:5:1,20:6:2,21:6:2 cache_calibrate; then exit 1; fi
-                CACHE_TRIALS=10:5:2,20:7:2,21:6:2 cache_calibrate
+                CACHE_TRIALS=10:5:3,20:7:2,21:6:4 cache_calibrate
                 [[ $CACHE_MIGRATION_SECONDS == 28 && $CACHE_RESTORE_SECONDS == 10 ]]
+                [[ $CACHE_TRIAL_MAX_BYTES == 2097152 ]]
+                truncate -s 1048576 "$CACHE_VOLUME/messages.db-wal"
+                if CACHE_TRIALS=10:5:3,20:7:2,21:6:4 cache_calibrate; then exit 1; fi
             """])
             self.assertEqual(result.returncode, 0)
 
@@ -174,6 +177,7 @@ class ProductionComposeTests(unittest.TestCase):
             script = textwrap.dedent(f"""\
                 set -e
                 source {str(LIBRARY)!r}
+                source {str(LIBRARY.with_name("cache-deploy.sh"))!r}
                 export DEPLOY_ROOT={str(root)!r}
                 export DEPLOY_CANDIDATE={str(candidate)!r}
                 deployment_preflight
@@ -394,6 +398,35 @@ echo ok
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("removed-worker", result.stdout)
                 self.assertEqual(result.stdout.count("restored-checkpoint"), 1, result.stdout)
+
+    def test_recovery_must_finish_before_compose_can_remove_the_worker(self):
+        workflow = (LIBRARY.parent.parent / ".github/workflows/build.yml").read_text()
+        switch = workflow.split("            RELEASE_GUARD_HANDOFF=$(mktemp)", 1)[1]
+        switch = textwrap.dedent(switch.split("            # ── Post-deploy smoke test", 1)[0])
+        for status in ("true", "false"):
+            script = """
+                RELEASE_GUARD_HANDOFF=$(mktemp)
+                RELEASE_GUARD=true
+                CACHE_RECOVERY_WORKER=unstarted CACHE_RECOVERY_IMAGE=old
+                CACHE_MODE=pending CACHE_START_BLOCKED=1
+                deployment_cache_migrate() {
+                    [[ $CANDIDATE_WORKER_ID == unstarted && $1 == old ]] || return 1
+                    echo recovering
+                    "$OUTCOME"
+                }
+                candidate_compose() {
+                    echo removed-worker
+                    [[ $CACHE_MODE == incremental && $CACHE_START_BLOCKED == 0 ]] || exit 99
+                }
+                rollback() {
+                    if [[ $CACHE_START_BLOCKED == 0 ]]; then echo restored; else echo blocked; fi
+                }
+            """
+            result, _, _ = self.run_function("OUTCOME=" + status + "\n" + script + switch + "\nexit 42")
+            expected = ["recovering", "removed-worker", "restored"] if status == "true" else [
+                "recovering", "FAIL: interrupted cache cutover unresolved", "blocked"]
+            self.assertEqual(result.stdout.strip().splitlines(), expected, result.stderr)
+            self.assertEqual(result.returncode, 42 if status == "true" else 1)
 
     def test_candidate_secrets_are_private_even_if_ssh_deploy_never_starts(self):
         workflow = (LIBRARY.parent.parent / ".github/workflows/build.yml").read_text()

@@ -526,3 +526,41 @@ def test_reclaim_interrupted_copies_before_rechecking_space(legacy, monkeypatch,
     assert run_migration(legacy) == "migrated"
     assert not list(state.work.glob("*.db"))
     assert rows(legacy) == before
+
+
+def test_interrupted_first_journal_write_recovers_only_empty_workdir(legacy, monkeypatch):
+    import cache_migration as migration
+    before = rows(legacy)
+
+    def interrupted(*args):
+        raise OSError("journal interrupted")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(migration, "record", interrupted)
+        with pytest.raises(OSError, match="journal interrupted"):
+            run_migration(legacy)
+    root = legacy.parent / ".cache-migration"
+    work, = (child for child in root.iterdir() if child.is_dir())
+    assert migration.preflight(legacy, False) == "legacy"
+    unknown = work / "backup.db"
+    unknown.touch(mode=0o600)
+    with pytest.raises(ValueError, match="missing journal"):
+        run_migration(legacy)
+    unknown.unlink()
+    assert run_migration(legacy) == "migrated"
+    assert rows(legacy) == before
+
+
+def test_growth_after_preflight_allows_verified_rollback(legacy, monkeypatch):
+    import cache_migration as migration
+    assert migration.preflight(legacy, False) == "legacy"
+    monkeypatch.setenv("CACHE_TRIAL_MAX_BYTES", str(legacy.stat().st_size))
+    with closing(sqlite3.connect(legacy)) as db:
+        db.execute("INSERT INTO cache_metadata VALUES('growth',zeroblob(2097152))")
+        db.commit()
+    before = rows(legacy)
+    with pytest.raises(ValueError, match="trial size"):
+        run_migration(legacy)
+    assert not list(legacy.parent.glob(".cache-migration/*/backup.db"))
+    assert migration.confirm_previous(legacy, "a"*40, "b"*64) == "released"
+    assert rows(legacy) == before

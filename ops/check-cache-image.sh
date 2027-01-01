@@ -78,17 +78,6 @@ def fail(state, phase):
         raise RuntimeError("simulate failure before worker")
     save(state, phase)
 m.record = fail
-start = time.monotonic()
-try:
-    m.migrate(path, sys.argv[1], "b"*64)
-except RuntimeError as err:
-    assert str(err) == "simulate failure before worker"
-else:
-    raise AssertionError("restore was not exercised")
-assert m.load(path).phase == "restored"
-restored = time.monotonic()
-m.record = save
-assert preflight() == "pending"
 # Sample allocated blocks on this bind mount only, including temporary SQLite files.
 def allocated():
     total = 0
@@ -106,6 +95,17 @@ def monitor():
         samples.append(allocated())
 watcher = threading.Thread(target=monitor, daemon=True)
 watcher.start()
+start = time.monotonic()
+try:
+    m.migrate(path, sys.argv[1], "b"*64)
+except RuntimeError as err:
+    assert str(err) == "simulate failure before worker"
+else:
+    raise AssertionError("restore was not exercised")
+assert m.load(path).phase == "restored"
+restored = time.monotonic()
+m.record = save
+assert preflight() == "pending"
 start_success = time.monotonic()
 output = subprocess.check_output(command, text=True)
 end = time.monotonic()

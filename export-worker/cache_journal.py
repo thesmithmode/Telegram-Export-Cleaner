@@ -121,7 +121,14 @@ def record(state: State, phase: str) -> None:
 def load(path: Path) -> State | None:
     journal = path.parent / ".cache-migration/state.json"
     if not os.path.lexists(journal):
-        require(not journal.parent.exists() or not any(f.is_dir() for f in journal.parent.iterdir()), "missing journal")
+        # The private UUID directory is synced before the first journal rename.
+        # An empty one cannot contain a backup or candidate from a lost operation.
+        if journal.parent.exists():
+            for child in journal.parent.iterdir():
+                if child.is_dir():
+                    private(child, directory=True)
+                    require(re.fullmatch("[0-9a-f]{32}", child.name) and not any(child.iterdir()),
+                            "missing journal")
         return None
     private(journal)
     data = json.loads(journal.read_text())

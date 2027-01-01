@@ -13,19 +13,26 @@ cache_time_left() {
 }
 
 cache_calibrate() {
-  local run elapsed restore size actual
+  local run elapsed restore size actual wal
   local -a trials
   IFS=, read -ra trials <<< "$CACHE_TRIALS"
   (( ${#trials[@]} >= 3 )) || return 1
   actual=$(stat -c %s "$CACHE_VOLUME/messages.db") || return 1
+  # Use a conservative upper bound while the old worker is still writing.
+  if [[ -e $CACHE_VOLUME/messages.db-wal ]]; then
+    wal=$(stat -c %s "$CACHE_VOLUME/messages.db-wal") || return 1
+    actual=$((actual + wal))
+  fi
+  CACHE_TRIAL_MAX_BYTES=0
   CACHE_MIGRATION_SECONDS=0
   CACHE_RESTORE_SECONDS=0
   for run in "${trials[@]}"; do
     [[ $run =~ ^([1-9][0-9]{0,2}):([1-9][0-9]{0,2}):([1-9][0-9]{0,6})$ ]] || return 1
     elapsed=$(( (BASH_REMATCH[1] * 13 + 9) / 10 ))
     restore=$(( (BASH_REMATCH[2] * 13 + 9) / 10 ))
-    size=${BASH_REMATCH[3]}
-    (( size * 1048576 >= actual )) || return 1
+    size=$((BASH_REMATCH[3] * 1048576))
+    (( size >= actual )) || return 1
+    if (( ! CACHE_TRIAL_MAX_BYTES || size < CACHE_TRIAL_MAX_BYTES )); then CACHE_TRIAL_MAX_BYTES=$size; fi
     if (( elapsed > CACHE_MIGRATION_SECONDS )); then CACHE_MIGRATION_SECONDS=$elapsed; fi
     if (( restore > CACHE_RESTORE_SECONDS )); then CACHE_RESTORE_SECONDS=$restore; fi
   done
@@ -137,7 +144,7 @@ print(worker["image"], int(env["EXPORT_MIN_FREE_DISK_MB"]))
       if (( remaining > 1500 )); then remaining=1500; fi
       CACHE_END=$((CACHE_BEGIN + remaining))
       cache_calibrate || { echo "FAIL: cache trials, disk size or time budget insufficient"; return 1; }
-      CACHE_FLAGS+=(-e CACHE_APPROVAL=1 -e "CACHE_RESTORE_SECONDS=$CACHE_RESTORE_SECONDS") ;;
+      CACHE_FLAGS+=(-e CACHE_APPROVAL=1 -e "CACHE_TRIAL_MAX_BYTES=$CACHE_TRIAL_MAX_BYTES" -e "CACHE_RESTORE_SECONDS=$CACHE_RESTORE_SECONDS") ;;
     *) return 1 ;;
   esac
 }
@@ -159,9 +166,9 @@ cache_authorize() {
 }
 
 deployment_cache_migrate() {
-  local status
+  local status expected_image=${1:-$CACHE_IMAGE}
   status=$(docker inspect --format '{{.Image}} {{.State.Status}} {{.State.StartedAt}}' "$CANDIDATE_WORKER_ID") || return 1
-  [[ $status == "$CACHE_IMAGE created 0001-01-01T00:00:00Z" ]] || return 1
+  [[ $status == "$expected_image created 0001-01-01T00:00:00Z" ]] || return 1
   cache_no_owners || return 1
   if [[ $CACHE_MODE == legacy || $CACHE_MODE == pending ]]; then
     if ! cache_time_left 0; then
@@ -210,7 +217,7 @@ cache_recover_checkpoint() {
   worker=$(docker inspect --format '{{.Id}} {{.Image}} {{.State.Status}} {{.State.StartedAt}}' telegram-export-worker) || return 1
   [[ $java == "${saved[1]}" && $worker == "${saved[2]}" &&
      $worker =~ ^([0-9a-f]{64})\ sha256:[0-9a-f]{64}\ created\ 0001-01-01T00:00:00Z$ ]] || return 1
-  CACHE_RECOVERY_WORKER=${BASH_REMATCH[1]}
+  read -r CACHE_RECOVERY_WORKER CACHE_RECOVERY_IMAGE _ <<< "$worker"
   PREV_JAVA_ID=${saved[3]}
   PREV_WORKER_ID=${saved[4]}
   if [[ -z $PREV_JAVA_ID && -z $PREV_WORKER_ID ]]; then
@@ -220,4 +227,14 @@ cache_recover_checkpoint() {
       previous_image_matches python-worker "$PREV_WORKER_ID" || return 1
   fi
   CACHE_START_BLOCKED=1
+}
+
+# Resolve the interrupted cutover while its exact containers are still present.
+# A later Compose/health failure can then safely use the normal rollback path.
+cache_finish_interrupted() {
+  [[ -n ${CACHE_RECOVERY_WORKER:-} ]] || return 0
+  CANDIDATE_WORKER_ID="$CACHE_RECOVERY_WORKER" deployment_cache_migrate "$CACHE_RECOVERY_IMAGE" || return 1
+  CACHE_START_BLOCKED=0
+  if [[ $CACHE_MODE != fresh ]]; then CACHE_MODE=incremental; fi
+  CACHE_FLAGS+=(-e CACHE_CHECK_ONLY=1)
 }

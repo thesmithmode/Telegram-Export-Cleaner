@@ -23,6 +23,8 @@ class CacheEvidenceTests(unittest.TestCase):
         self.assertIn("--preflight", script)
         self.assertIn("restore_seconds", script)
         self.assertIn("peak_extra_bytes", script)
+        self.assertLess(script.index("watcher.start()"), script.index("m.migrate("))
+        self.assertGreater(script.index("watcher.join()"), script.index("output = subprocess.check_output(command"))
 
     def test_require_exact_completed_phases(self):
         from cache_test_gate import complete
