@@ -2,43 +2,64 @@ package com.tcleaner.bot;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
 import org.junit.jupiter.api.Test;
-import org.mockito.ArgumentCaptor;
-import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.data.redis.core.ValueOperations;
-import org.springframework.data.redis.core.script.RedisScript;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.*;
-import static org.mockito.Mockito.*;
 
+@SpringBootTest
 class ExportJobProducerTimestampTest {
+    private static final String ID = UUID.randomUUID().toString().replace("-", "");
+    private static final String QUEUE = "tec_timestamp_" + ID;
+    private static final long USER = Long.parseUnsignedLong(ID.substring(0, 15), 16);
+
+    @DynamicPropertySource
+    static void properties(DynamicPropertyRegistry registry) {
+        registry.add("telegram.queue.name", () -> QUEUE);
+        registry.add("spring.data.redis.host", () -> System.getenv().getOrDefault("TEC_TEST_REDIS_HOST", "localhost"));
+        registry.add("spring.data.redis.port", () -> System.getenv().getOrDefault("TEC_TEST_REDIS_PORT", "6379"));
+        registry.add("dashboard.stats.stream.key", () -> QUEUE + "_stats");
+    }
+
+    @Autowired private ExportJobProducer producer;
+    @Autowired private StringRedisTemplate redis;
+    @Autowired private ObjectMapper mapper;
+
     @Test
-    @SuppressWarnings({"unchecked", "rawtypes"})
     void interactiveAndSubscriptionPayloadsCarryEnqueueTime() throws Exception {
-        StringRedisTemplate redis = mock(StringRedisTemplate.class);
-        when(redis.opsForValue()).thenReturn(mock(ValueOperations.class));
-        when(redis.execute(any(RedisScript.class), anyList(), anyString(), anyString(),
-                eq("3600"), eq("604800"), eq("1000"))).thenReturn(1L);
-        when(redis.execute(any(RedisScript.class), anyList(), anyString(), eq("3600"))).thenReturn(1L);
-        ObjectMapper mapper = new ObjectMapper();
-        ExportJobProducer producer = new ExportJobProducer(redis, mapper, "queue",
-                mock(ObjectProvider.class), mock(BotUserUpserter.class), mock(ExportAccess.class));
-        long before = System.currentTimeMillis();
-        producer.enqueue(1L, 1L, 123L);
-        producer.enqueueSubscription(1L, 1L, "@fixture", "2026-01-01", "2026-01-02", 7L);
-        long after = System.currentTimeMillis();
-        ArgumentCaptor<String> interactive = ArgumentCaptor.forClass(String.class);
-        ArgumentCaptor<String> subscription = ArgumentCaptor.forClass(String.class);
-        verify(redis).execute(any(RedisScript.class), anyList(), anyString(), interactive.capture(),
-                eq("3600"), eq("604800"), eq("1000"));
-        verify(redis).execute(any(RedisScript.class), anyList(), subscription.capture(), eq("3600"));
-        for (String payload : new String[]{interactive.getValue(), subscription.getValue()}) {
-            JsonNode timestamp = mapper.readTree(payload).path("enqueued_at_ms");
-            assertThat(timestamp.isIntegralNumber()).isTrue();
-            assertThat(timestamp.asLong()).isBetween(before, after);
+        List<String> ids = new ArrayList<>();
+        try {
+            long before = System.currentTimeMillis();
+            ids.add(producer.enqueue(USER, USER, USER));
+            String date = LocalDateTime.now().toString();
+            ids.add(producer.enqueueSubscription(USER, USER, "@fixture", date, date, 7L));
+            long after = System.currentTimeMillis();
+            for (String id : ids) {
+                String payload = redis.opsForValue().get("job_json:" + id);
+                assertThat(payload).isNotNull();
+                JsonNode timestamp = mapper.readTree(payload).path("enqueued_at_ms");
+                assertThat(timestamp.isIntegralNumber()).isTrue();
+                assertThat(timestamp.asLong()).isBetween(before, after);
+            }
+            assertThat(redis.opsForList().size(QUEUE)).isEqualTo(1L);
+            assertThat(redis.opsForList().size(QUEUE + "_subscription")).isEqualTo(1L);
+        } finally {
+            List<String> keys = new ArrayList<>(List.of(QUEUE, QUEUE + "_express", QUEUE + "_subscription",
+                    "active_export:" + USER));
+            for (String id : ids) {
+                keys.addAll(List.of("job_json:" + id, "job_queue:" + id,
+                        "queue_msg_ref_state:" + id, "subscription:accepted:" + id));
+            }
+            redis.delete(keys);
         }
     }
 }
