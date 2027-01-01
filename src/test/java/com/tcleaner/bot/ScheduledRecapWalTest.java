@@ -13,6 +13,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
@@ -27,7 +28,10 @@ import java.util.concurrent.TimeUnit;
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
+// Only the test controls concurrent writers. Cron must not claim fixtures on a five-minute boundary.
+@DirtiesContext
 @SpringBootTest(properties = {"spring.datasource.hikari.maximum-pool-size=3", "ai.analysis-enabled=true",
+        "subscription.scheduler.cron=-", "subscription.confirmation.cron=-",
         "ai.master-key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="})
 class ScheduledRecapWalTest {
     @TempDir static Path temp;
