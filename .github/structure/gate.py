@@ -17,11 +17,47 @@ def by_metric(records):
     groups = defaultdict(list)
     for name, line, metrics in records:
         for metric, value in metrics.items():
-            groups[name, metric].append((value, line))
+            if metric != '_fingerprint':
+                groups[name, metric].append((value, line))
     return groups
 
 
+def callbacks(records):
+    groups = defaultdict(list)
+    for name, line, values in records:
+        if '_fingerprint' in values:
+            groups[name].append((line, values))
+    return groups
+
+
+def callback_regressions(old_callbacks, new_callbacks):
+    for name, items in new_callbacks.items():
+        old = old_callbacks[name][:]
+        unmatched = []
+        for line, values in items:
+            match = next((i for i, (_, prior) in enumerate(old)
+                          if prior['_fingerprint'] == values['_fingerprint']), None)
+            if match is None:
+                unmatched.append((line, values))
+            else:
+                old.pop(match)
+        for index, (line, values) in enumerate(unmatched):
+            prior = old[index][1] if index < len(old) else {}
+            for metric, value in values.items():
+                if metric == '_fingerprint':
+                    continue
+                limit = LIMITS[metric]
+                previous = prior.get(metric, 0)
+                if value > max(limit, previous):
+                    yield name, line, metric, previous, value, limit
+
+
 def regressions(before, after):
+    before = list(before)
+    after = list(after)
+    yield from callback_regressions(callbacks(before), callbacks(after))
+    before = [record for record in before if '_fingerprint' not in record[2]]
+    after = [record for record in after if '_fingerprint' not in record[2]]
     previous = by_metric(before)
     for key, items in by_metric(after).items():
         name, metric = key
@@ -38,15 +74,17 @@ def git(*args):
     return subprocess.check_output(['git', *args])
 
 
-def event_base(event):
+def event_bases(event):
     if 'pull_request' in event:
-        return event['pull_request']['base']['sha']
+        return [event['pull_request']['base']['sha']]
+    default = 'refs/remotes/origin/' + event['repository']['default_branch']
+    bases = [git('merge-base', 'HEAD', default).decode().strip()]
     before = event['before']
     if before != '0' * 40 and subprocess.run(
             ['git', 'cat-file', '-e', before + '^{commit}'], stderr=subprocess.DEVNULL).returncode == 0:
-        return before
-    default = 'refs/remotes/origin/' + event['repository']['default_branch']
-    return git('merge-base', 'HEAD', default).decode().strip()
+        if before not in bases:
+            bases.append(before)
+    return bases
 
 
 def changes(base, staged):
@@ -83,6 +121,15 @@ def compare(base, staged=False):
             yield path, *result
 
 
+def compare_bases(bases):
+    seen = set()
+    for base in bases:
+        for row in compare(base):
+            if row not in seen:
+                seen.add(row)
+                yield row
+
+
 def escape(text):
     return text.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
 
@@ -110,7 +157,9 @@ def main():
     base = args.base or 'HEAD'
     if args.ci:
         event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes())
-        base = event_base(event)
+        bases = event_bases(event)
+        print(f'Structure: {", ".join(bases)} -> HEAD')
+        return report(compare_bases(bases), True)
     if not args.staged:
         print(f'Structure: {base} -> HEAD')
     return report(compare(base, args.staged), args.ci)

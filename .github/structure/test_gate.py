@@ -45,6 +45,28 @@ class Limits(unittest.TestCase):
         self.assertEqual(list(gate.regressions(before, after)),
                          [('C.f(String)', 91, 'function_lines', 90, 91, 80)])
 
+    def test_javascript_callbacks_compare_by_call_context(self):
+        def source(first, second, reverse=False):
+            callbacks = [f"button.addEventListener('open', () => {{\n" + 'x();\n' * first + '});\n',
+                         f"button.addEventListener('close', () => {{\n" + 'x();\n' * second + '});\n']
+            return ''.join(callbacks[::-1] if reverse else callbacks).encode()
+
+        before = list(measure('app.js', source(98, 88)))
+        self.assertFalse(list(gate.regressions(before, list(measure('app.js', source(98, 88, True))))))
+        rows = list(gate.regressions(before, list(measure('app.js', source(88, 93)))))
+        self.assertEqual([(row[2], row[3], row[4]) for row in rows], [('function_lines', 90, 95)])
+
+    def test_identical_call_context_matches_unchanged_callbacks_then_position(self):
+        def source(first, second, reverse=False):
+            callbacks = [f'xs.map(() => {{\n' + 'a();\n' * first + '});\n',
+                         f'xs.map(() => {{\n' + 'b();\n' * second + '});\n']
+            return ''.join(callbacks[::-1] if reverse else callbacks).encode()
+
+        before = list(measure('app.js', source(98, 88)))
+        self.assertFalse(list(gate.regressions(before, list(measure('app.js', source(98, 88, True))))))
+        rows = list(gate.regressions(before, list(measure('app.js', source(88, 93)))))
+        self.assertEqual([(row[2], row[3], row[4]) for row in rows], [('function_lines', 90, 95)])
+
     def test_warnings_do_not_block_but_ci_rejects_growth(self):
         row = ('app.py', 'C', 3, 'methods', 85, 86, 30)
         with patch('builtins.print') as output:
@@ -98,9 +120,25 @@ class GitComparison(unittest.TestCase):
     def test_event_bases(self):
         self.git('update-ref', 'refs/remotes/origin/main', self.base)
         self.git('commit', '--allow-empty', '-qm', 'new')
-        self.assertEqual(gate.event_base({'before': self.base}), self.base)
-        self.assertEqual(gate.event_base({'pull_request': {'base': {'sha': self.base}}}), self.base)
+        self.assertEqual(gate.event_bases({'pull_request': {'base': {'sha': self.base}}}), [self.base])
         event = {'before': '0' * 40, 'repository': {'default_branch': 'main'}}
-        self.assertEqual(gate.event_base(event), self.base)
+        self.assertEqual(gate.event_bases(event), [self.base])
         event['before'] = 'a' * 40  # Previous tip no longer reachable after a force push.
-        self.assertEqual(gate.event_base(event), self.base)
+        self.assertEqual(gate.event_bases(event), [self.base])
+
+    def test_push_checks_cumulative_and_previous_tip_regressions(self):
+        self.git('update-ref', 'refs/remotes/origin/main', self.base)
+        self.path.write_text(self.path.read_text() + '    pass\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'growth')
+        before = self.git('rev-parse', 'HEAD')
+        self.git('commit', '--allow-empty', '-qm', 'next push')
+        event = {'before': before, 'repository': {'default_branch': 'main'}}
+        bases = gate.event_bases(event)
+        self.assertEqual(bases, [self.base, before])
+        self.assertEqual(len(list(gate.compare_bases(bases))), 1)
+        self.path.write_text(self.path.read_text() + '    pass\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'more growth')
+        rows = list(gate.compare_bases(bases))
+        self.assertEqual({row[4] for row in rows}, {82, 83})

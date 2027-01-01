@@ -24,7 +24,7 @@ class TreeMetricsTests(unittest.TestCase):
 
     def test_callback_and_recovered_syntax(self):
         found = metrics('app.js', 'items.map(x => x ? 1 : 0);')
-        self.assertEqual(found['<callback>'][1]['complexity'], 2)
+        self.assertEqual(found['<callback:items.map()>'][1]['complexity'], 2)
         with self.assertWarnsRegex(RuntimeWarning, 'app.js'):
             metrics('app.js', 'function incomplete( {')
 

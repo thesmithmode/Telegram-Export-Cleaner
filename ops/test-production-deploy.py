@@ -22,6 +22,62 @@ class CacheDeployTests(unittest.TestCase):
         rollback = workflow.split("rollback() {", 1)[1].split("# If pull/up fails", 1)[0]
         self.assertLess(rollback.index("CACHE_START_BLOCKED"), rollback.index("previous_compose"))
 
+    def test_checkpoint_write_failure_allows_rollback_before_migration(self):
+        workflow = (LIBRARY.parent.parent / ".github/workflows/build.yml").read_text()
+        cutover = workflow.split("            CACHE_START_BLOCKED=1\n            cache_stage_checkpoint", 1)
+        self.assertEqual(len(cutover), 1, "checkpoint failure must not block rollback")
+        cutover = workflow.split("            cache_stage_checkpoint", 1)[1].split(
+            "            if ! deployment_cache_migrate", 1)[0]
+        self.assertIn("rollback", cutover)
+        self.assertIn("CACHE_START_BLOCKED=1", cutover)
+
+    def test_previous_cache_checkpoint_preserves_committed_wal_and_rejects_owners(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "messages.db"
+            setup = """import os, sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute('PRAGMA journal_mode=WAL')
+c.execute('PRAGMA wal_autocheckpoint=0')
+c.execute('CREATE TABLE messages (data TEXT, format_version INTEGER)')
+c.commit()
+c.execute("INSERT INTO messages VALUES ('committed', 1)")
+c.commit()
+os._exit(0)
+"""
+            subprocess.run(["python3", "-c", setup, str(path)], check=True)
+            self.assertTrue(Path(str(path) + "-wal").exists())
+            script = r"""
+                source "$LIBRARY"
+                CACHE_VOLUME=$VOLUME PREV_WORKER_ID=previous CACHE_SCHEMA=schema
+                cache_image_schema() { echo schema; }
+                docker() {
+                    local code=${!#}
+                    code=${code//\/data\/cache\/messages.db/$VOLUME\/messages.db}
+                    python3 -c "$code"
+                }
+                cache_previous_compatible installed
+            """
+            env = os.environ | {"LIBRARY": str(LIBRARY.with_name("cache-deploy.sh")), "VOLUME": root}
+            # The production ownership check needs to inspect all host processes.
+            command = ["bash", "-c", script]
+            if os.geteuid() != 0:
+                command = ["sudo", "-n", "env", "LIBRARY=" + env["LIBRARY"], "VOLUME=" + root, *command]
+            with sqlite3.connect(path) as holder:
+                holder.execute("SELECT data FROM messages").fetchall()
+                result = subprocess.run(command, env=env, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("Cache still open", result.stderr)
+                self.assertTrue(Path(str(path) + "-wal").exists())
+            holder.close()
+            subprocess.run(["python3", "-c", setup.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS")
+                            .replace("committed", "second"), str(path)], check=True)
+            self.assertTrue(Path(str(path) + "-wal").exists())
+            result = subprocess.run(command, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            with sqlite3.connect(path) as db:
+                self.assertEqual(db.execute("SELECT data FROM messages ORDER BY rowid").fetchall(), [("committed",), ("second",)])
+
     def test_interrupted_cutover_keeps_promoted_checkpoint(self):
         workflow = (LIBRARY.parent.parent / ".github/workflows/build.yml").read_text()
         selection = workflow.split("# Only a successful inventory", 1)[1].split("# if-форма", 1)[0]

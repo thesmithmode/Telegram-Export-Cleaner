@@ -258,7 +258,7 @@ class WorkerStartupRollbackTests(unittest.TestCase):
                 #!/usr/bin/env bash
                 case "$1" in
                   compose)
-                    if [[ " $* " == *" stop java-bot " ]]; then
+                    if [[ " $* " == *" stop java-bot python-worker " ]]; then
                       echo "stop java" >> "$TRACE"
                       [[ "$SCENARIO" != stop-failed ]] || exit 1
                       exit 0

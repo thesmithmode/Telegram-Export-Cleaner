@@ -81,94 +81,21 @@ sudo chmod 750 "$CACHE_VOLUME"
 expect_preflight_failure "volume permissions"
 sudo chmod 700 "$CACHE_VOLUME"
 expect_preflight_failure "CACHE_TRIALS requires at least three measurements"
-docker run "${flags[@]}" "$WORKER_IMAGE" -B - "$GITHUB_SHA" <<'PY' | tee "$RUNNER_TEMP/cache-rehearsal.jsonl"
-import json, os, subprocess, sys, threading, time
-from pathlib import Path
-import cache_migration as m
-os.umask(0o077)
-path = Path("/data/cache/messages.db")
-before = path.stat().st_size
-command = [sys.executable, "-B", "cache_migration.py", sys.argv[1], "c"*64, "180"]
-def preflight():
-    return subprocess.check_output([*command, "--preflight"], text=True).strip()
-assert preflight() == "legacy"
-save = m.record
-def fail(state, phase):
-    global restore_start
-    if phase == "verified":
-        restore_start = time.monotonic()
-        raise RuntimeError("simulate failure before worker")
-    save(state, phase)
-m.record = fail
-# Sample allocated blocks on this bind mount only, including temporary SQLite files.
-child = None
-def allocated():
-    blocks = {}
-    def count(file):
-        info = file.stat()
-        blocks[info.st_dev, info.st_ino] = info.st_blocks
-
-    for file in path.parent.rglob("*"):
-        try:
-            count(file)
-        except FileNotFoundError:
-            pass
-    # VACUUM unlinks its temporary file while the blocks are still in use.
-    # Inspect only this rehearsal and its child, never unrelated processes.
-    active = child
-    for pid in [os.getpid()] + ([active.pid] if active is not None else []):
-        try:
-            descriptors = list(Path(f"/proc/{pid}/fd").iterdir())
-        except FileNotFoundError:
-            continue
-        for fd in descriptors:
-            try:
-                target = fd.readlink()
-                if target.parent == path.parent and target.name.endswith(" (deleted)"):
-                    count(fd)
-            except FileNotFoundError:
-                pass
-    return sum(blocks.values()) * 512
-baseline = allocated()
-samples = [baseline]
-stop = threading.Event()
-def monitor():
-    while not stop.wait(0.1):
-        samples.append(allocated())
-watcher = threading.Thread(target=monitor, daemon=True)
-watcher.start()
-start = time.monotonic()
-try:
-    m.migrate(path, sys.argv[1], "b"*64)
-except RuntimeError as err:
-    assert str(err) == "simulate failure before worker"
-else:
-    raise AssertionError("restore was not exercised")
-assert m.load(path).phase == "restored"
-restored = time.monotonic()
-m.record = save
-assert preflight() == "pending"
-start_success = time.monotonic()
-with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as process:
-    child = process
-    output, _ = process.communicate()
-    child = None
-    assert process.returncode == 0, output
-end = time.monotonic()
-assert watcher.is_alive(), "disk monitor stopped unexpectedly"
-stop.set()
-watcher.join()
-print(output, end="")
-assert json.loads(output.splitlines()[-1])["result"] == "migrated"
-assert path.stat().st_size < before / 2
-assert preflight() == "incremental"
-assert json.loads(subprocess.check_output(command, text=True))["result"] == "incremental"
-print(json.dumps(dict(before=before, after=path.stat().st_size, failed_run_with_restore=restored-start,
-                      restore_seconds=restored-restore_start, peak_extra_bytes=max(samples)-baseline,
-                      migration=end-start_success)))
-PY
+(
+  source ops/cache-trials.sh
+  CACHE_IMAGE=$(docker image inspect --format '{{.Id}}' "$WORKER_IMAGE")
+  CACHE_RESERVE=512
+  DEPLOY_CANDIDATE=$PWD
+  cache_run_trials 16 > "$RUNNER_TEMP/trials"
+  grep -Ex '[1-9][0-9]*:[1-9][0-9]*:1[6-9](,[1-9][0-9]*:[1-9][0-9]*:1[6-9]){2}' "$RUNNER_TEMP/trials"
+)
+docker run "${flags[@]}" "$WORKER_IMAGE" -B - "$GITHUB_SHA" < ops/cache-trial.py | tee "$RUNNER_TEMP/cache-rehearsal.jsonl"
 deployment_cache_preflight
 [[ $CACHE_MODE == incremental && $CACHE_IMAGE == "$(docker image inspect --format '{{.Id}}' "$WORKER_IMAGE")" ]]
 worker "$WORKER_IMAGE" 1
-cache_previous_compatible installed
+sudo -n bash -euc '
+  source ops/cache-deploy.sh
+  CACHE_VOLUME=$1 PREV_WORKER_ID=$2 CACHE_SCHEMA=$3
+  cache_previous_compatible installed
+' bash "$CACHE_VOLUME" "$PREV_WORKER_ID" "$CACHE_SCHEMA"
 worker "$PREV_WORKER_ID" 2

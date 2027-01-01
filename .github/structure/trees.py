@@ -1,6 +1,7 @@
 """Extract physical size and control-flow metrics from supported source files."""
 
 from importlib import import_module
+from hashlib import sha256
 from pathlib import Path
 import re
 import warnings
@@ -50,6 +51,16 @@ def _text(node, data):
     return data[node.start_byte:node.end_byte].decode('utf-8', 'replace')
 
 
+def _callback_name(parent, data):
+    if parent and parent.type == 'arguments' and parent.parent and parent.parent.type == 'call_expression':
+        call = parent.parent.child_by_field_name('function')
+        if call:
+            args = ','.join(re.sub(r'\s+', '', _text(child, data))
+                            for child in parent.named_children if child.type not in FUNCTION_TYPES)
+            return f'<callback:{_text(call, data)}({args})>'
+    return '<callback>'
+
+
 def _name(node, data):
     name = node.child_by_field_name('name')
     if name is None and node.type in {'class_declaration', 'object_declaration', 'function_declaration'}:
@@ -60,7 +71,7 @@ def _name(node, data):
         if parent and parent.type in {'variable_declarator', 'pair', 'public_field_definition', 'field_definition'}:
             name = parent.child_by_field_name('name') or parent.child_by_field_name('key')
         if name is None:
-            return '<callback>'
+            return _callback_name(parent, data)
     return _text(name, data) if name else None
 
 
@@ -148,7 +159,10 @@ def _collect(root, data, offset=0, java=False):
             if java and kind in {'method_declaration', 'constructor_declaration'}:
                 name += _java_signature(node, data)
             next_scope = (*scope, *((receiver,) if receiver else ()), name)
-            results.append(('.'.join(next_scope), node.start_point.row + 1 + offset, _flow(node, data)))
+            values = _flow(node, data)
+            if name.startswith('<callback'):
+                values['_fingerprint'] = sha256(data[node.start_byte:node.end_byte]).hexdigest()
+            results.append(('.'.join(next_scope), node.start_point.row + 1 + offset, values))
             next_owner = None
         stack.extend((child, next_scope, next_owner) for child in reversed(node.named_children))
     results.extend((name, node.start_point.row + 1 + offset,
