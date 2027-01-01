@@ -453,3 +453,76 @@ def test_repeated_denials_do_not_accumulate_staging_copies(legacy, monkeypatch):
         assert (state.work / "backup.db").exists()
         assert migration.confirm_previous(legacy, state.sha, state.worker) == "released"
         assert not list(state.root.glob("*/*.db"))
+
+
+def test_interrupted_installed_comparison_can_resume(legacy):
+    import cache_migration as migration
+    before = rows(legacy)
+    script = """
+import os, sys, pathlib, cache_migration as m, cache_snapshot
+path = pathlib.Path(sys.argv[1])
+original = cache_snapshot.compare_rows
+def crash(left, right, table):
+    count = original(left, right, table)
+    if m.load(path).phase == "installed":
+        os._exit(79)
+    return count
+cache_snapshot.compare_rows = crash
+m.migrate(path, "a"*40, "b"*64)
+"""
+    result = subprocess.run([sys.executable, "-c", script, str(legacy)],
+                            cwd=Path(__file__).resolve().parents[1], timeout=30)
+    assert result.returncode == 79
+    state = migration.load(legacy)
+    assert state.phase == "installed"
+    assert run_migration(legacy) == "incremental"
+    assert migration.load(legacy).phase == "armed"
+    assert rows(legacy) == before
+
+
+@pytest.mark.parametrize("version", ["3", "4"])
+def test_worker_content_version_compatibility(legacy, version):
+    with closing(sqlite3.connect(legacy)) as db:
+        db.execute("UPDATE cache_metadata SET value=? WHERE key='canonical_content_version'", (version,))
+        db.commit()
+    before = rows(legacy)
+    if version == "3":
+        assert run_migration(legacy) == "migrated"
+        assert run_migration(legacy) == "incremental"
+    else:
+        with pytest.raises(ValueError, match="versions"):
+            run_migration(legacy)
+        assert mode(legacy) == 0
+    assert rows(legacy) == before
+
+
+@pytest.mark.parametrize("phase", ["ready", "released"])
+def test_reclaim_interrupted_copies_before_rechecking_space(legacy, monkeypatch, phase):
+    import cache_migration as migration
+    before = rows(legacy)
+
+    def interrupted(*args):
+        raise TimeoutError()
+
+    with monkeypatch.context() as fault:
+        fault.setattr(migration, "authorize", interrupted)
+        with pytest.raises(TimeoutError):
+            run_migration(legacy)
+    state = migration.load(legacy)
+    assert state.phase == "ready"
+    if phase == "released":  # Crash after certification but before unlinking the copies.
+        migration.record(state, "released")
+    size = legacy.stat().st_size
+    reserve = 512 << 20
+    capacity = reserve + 4 * size
+    monkeypatch.setenv("EXPORT_MIN_FREE_DISK_MB", "512")
+
+    def usage(_):
+        used = sum(p.stat().st_size for p in state.work.glob("*.db"))
+        return shutil._ntuple_diskusage(capacity, used, capacity - used)
+
+    monkeypatch.setattr(shutil, "disk_usage", usage)
+    assert migration.preflight(legacy, False) == "pending"
+    assert run_migration(legacy) == "migrated"
+    assert not list(state.work.glob("*.db"))
+    assert rows(legacy) == before

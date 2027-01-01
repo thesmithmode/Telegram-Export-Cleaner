@@ -30,7 +30,7 @@ def inspect_source(path: Path) -> tuple[int, dict]:
                      free_pages=pragma(db, "freelist_count"), page_size=pragma(db, "page_size"),
                      wal=sum(p.stat().st_size for p in sidecars(path) if p.name.endswith("-wal")))
         if mode == 0:
-            stats["free_bytes"] = space(path, size, 4)
+            space(path, size, 0)
             integrity(db)
         checkpoint(db)
     require(not sidecars(path), "source journals")
@@ -51,9 +51,9 @@ def copy_closed(src: Path, dst: Path) -> None:
 def verify(state: State, path: Path, mode: int) -> None:
     backup = state.work / "backup.db"
     require(fingerprint(backup) == state.backup, "backup digest")
-    with database(backup) as left, database(path) as right:
+    # Never create WAL/SHM files on the sealed backup, even if killed mid-scan.
+    with database(backup, immutable=True) as left, database(path) as right:
         counts = compare(left, right, mode)
-        checkpoint(left)
         checkpoint(right)
     require(not sidecars(path) and not sidecars(backup), "verification journals")
     event(state, counts=counts, bytes=path.stat().st_size, mode=mode,
@@ -68,6 +68,7 @@ def prepare(state: State, stats: dict) -> Path:
     backup, candidate = state.work / "backup.db", state.work / "candidate.db"
     create(backup)
     with database(state.path) as source:
+        require(inspect_cache(source) == 0, "source mode")
         with closing(sqlite3.connect(backup, timeout=0)) as dest:
             dest.execute("PRAGMA page_size=8192")
             source.backup(dest, pages=512, progress=check_time, sleep=0.01)
@@ -140,6 +141,8 @@ def resume(state: State, mode: int) -> None:
     actual = fingerprint(state.path)
     if mode == 2:
         require(actual == state.candidate, "unknown candidate")
+        # A failed verification must still be able to save the candidate and restore the backup.
+        space(state.path, state.path.stat().st_size + (state.work / "backup.db").stat().st_size, 1)
         finish(state)
     elif actual == state.backup:
         verify(state, state.path, 0)
@@ -176,6 +179,8 @@ def switch(path: Path, sha: str, worker: str, budget: int) -> str:
     if mode == 2:
         return "incremental"
     require(budget > 0 and not os.getenv("CACHE_CHECK_ONLY"), "unmeasured migration")
+    # Only a new rebuild needs four copies. Recovery may just have reclaimed them.
+    stats["free_bytes"] = space(path, stats["size"], 4)
     state = State(path, sha, worker, uuid.uuid4().hex, fingerprint(path))
     candidate = prepare(state, stats)
     require(fingerprint(path) == state.source, "source changed")
@@ -223,8 +228,9 @@ def preflight(path: Path, fresh: bool) -> str:
         header = stream.read(100)
     require(len(header) == 100 and header[:16] == b"SQLite format 3\0", "header")
     require(int.from_bytes(header[16:18], "big") == 8192 and header[18:20] == b"\x02\x02", "format")
-    if state and state.phase not in {"armed", "released"}:
-        space(path, path.stat().st_size, 4)
+    if state and state.phase != "armed" and (state.phase != "released" or any(state.work.iterdir())):
+        # Keep the reserve and WAL headroom while verifying the interrupted attempt.
+        space(path, path.stat().st_size, 0)
         return "pending"
     if int.from_bytes(header[52:56], "big"):
         require(int.from_bytes(header[64:68], "big"), "unsupported mode")
