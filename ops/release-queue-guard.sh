@@ -55,7 +55,10 @@ snapshot() {
   result=$(redis EVAL_RO '
 local current = string.match(redis.call("INFO", "server"), "run_id:([0-9a-f]+)")
 if not current or current ~= ARGV[1] then return "unknown" end
-for i=1,6 do
+-- A verified never-started recovery worker cannot drain waiting jobs.
+-- Keep them in Redis. Processing lists and ownership markers must still be empty.
+local first = ARGV[2] == "created" and 4 or 1
+for i=first,6 do
     if redis.call("LLEN", KEYS[i]) > 0 then return "busy" end
 end
 if redis.call("SCARD", KEYS[7]) > 0 then return "busy" end
@@ -94,7 +97,7 @@ local function legacy_review_contains(id)
     legacy_review_cache[id] = found ~= false and found ~= nil
     return legacy_review_cache[id]
 end
--- The six lists and staging set cover normal jobs and a BLMOVE not yet
+-- The processing lists and staging set cover a BLMOVE not yet
 -- acknowledged by the worker. Check orphaned send/ownership markers too, with
 -- a strict ceiling: cursor not completed within this cap means unknown.
 if redis.call("DBSIZE") > 8192 then return "unknown" end
@@ -117,7 +120,7 @@ return "unknown"
 ' 8 telegram_export telegram_export_express telegram_export_subscription \
     telegram_export_processing telegram_export_express_processing \
     telegram_export_subscription_processing staging:jobs \
-    telegram_export_recovery_review "$redis_id") || {
+    telegram_export_recovery_review "$redis_id" "$worker_state") || {
     log "Redis snapshot failed (connection, authentication, ACL, or invalid queue type)"
     return 1
   }

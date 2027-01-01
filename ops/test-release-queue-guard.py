@@ -410,6 +410,54 @@ class StatsSnapshotTests(unittest.TestCase):
 @unittest.skipUnless(shutil.which("redis-server") and shutil.which("redis-cli"),
                      "requires Redis 7 binaries on PATH")
 class RedisFenceIntegrationTest(unittest.TestCase):
+    def redis_guard_env(self, folder, socket):
+        fake = folder / "docker"
+        fake.write_text(textwrap.dedent(r"""
+            #!/usr/bin/env bash
+            case "$1" in
+              ps) printf '%s\n' 'telegram-export-java-bot old-java' \
+                      "telegram-export-worker ${CACHE_RECOVERY_WORKER:-old-worker}" 'telegram-export-redis old-redis' ;;
+              inspect)
+                case "$3:$4" in
+                  '{{.State.Status}}:old-worker') echo running ;;
+                  '{{.State.Status}}:'*) echo created ;;
+                  '{{.State.Status}} {{.State.StartedAt}}:'*) echo 'created 0001-01-01T00:00:00Z' ;;
+                  *NetworkSettings*:old-worker) echo 'shared-net|172.24.0.5|' ;;
+                  *NetworkSettings*:old-redis) echo 'shared-net|172.24.0.2|' ;;
+                  *) exit 99 ;;
+                esac
+                ;;
+              exec) shift 6; exec redis-cli -e --raw -s "$TEST_REDIS_SOCKET" "$@" ;;
+              stop) echo "$*" >> "$TEST_LOG" ;;
+              *) exit 99 ;;
+            esac
+        """).lstrip())
+        fake.chmod(0o755)
+        return os.environ | {
+            "PATH": f"{folder}:{os.environ['PATH']}",
+            "DRAIN_TIMEOUT_SECONDS": "0",
+            "TEST_REDIS_SOCKET": str(socket),
+            "TEST_LOG": str(folder / "calls"),
+        }
+
+    def check_recovery_queue(self, command, env):
+        def guard(recover):
+            result = subprocess.run([str(SCRIPT)], text=True, capture_output=True, timeout=5,
+                                    env=env | {"CACHE_RECOVERY_WORKER": "c" * 64 if recover else ""})
+            return result.returncode == 0
+
+        payload = '{"task_id":"waiting","user_id":42}'
+        command("RPUSH", "telegram_export", payload)
+        for key in ["job_json:waiting", "job_queue:waiting", "active_export:42"]:
+            command("SET", key, "waiting", "EX", "3600")
+        self.assertFalse(guard(False))
+        self.assertTrue(guard(True))
+        self.assertEqual(command("LINDEX", "telegram_export", "0"), payload)
+        command("RPUSH", "telegram_export_processing", payload)
+        self.assertFalse(guard(True))
+        command("DEL", "telegram_export_processing", "telegram_export", "job_json:waiting",
+                "job_queue:waiting", "active_export:42")
+
     def check_ttl(self, command, env):
         def ttl():
             return int(subprocess.check_output([str(SCRIPT), "--cache-ttl"], env=env, text=True))
@@ -522,32 +570,8 @@ class RedisFenceIntegrationTest(unittest.TestCase):
                 command("SET", f"job:processing:{task_id}", "stale")
                 command("SET", f"job:delivery-started:{task_id}", task_id)
 
-            fake = folder / "docker"
-            fake.write_text(textwrap.dedent(r"""
-                #!/usr/bin/env bash
-                case "$1" in
-                  ps) printf '%s\n' 'telegram-export-java-bot old-java' \
-                          'telegram-export-worker old-worker' 'telegram-export-redis old-redis' ;;
-                  inspect)
-                    case "$3:$4" in
-                      '{{.State.Status}}:old-worker') echo running ;;
-                      *NetworkSettings*:old-worker) echo 'shared-net|172.24.0.5|' ;;
-                      *NetworkSettings*:old-redis) echo 'shared-net|172.24.0.2|' ;;
-                      *) exit 99 ;;
-                    esac
-                    ;;
-                  exec) shift 6; exec redis-cli -e --raw -s "$TEST_REDIS_SOCKET" "$@" ;;
-                  stop) echo "$*" >> "$TEST_LOG" ;;
-                  *) exit 99 ;;
-                esac
-            """).lstrip())
-            fake.chmod(0o755)
-            guard_env = os.environ | {
-                "PATH": f"{work}:{os.environ['PATH']}",
-                "DRAIN_TIMEOUT_SECONDS": "0",
-                "TEST_REDIS_SOCKET": str(socket),
-                "TEST_LOG": str(folder / "calls"),
-            }
+            guard_env = self.redis_guard_env(folder, socket)
+            self.check_recovery_queue(command, guard_env)
             result = subprocess.run([str(SCRIPT)], env=guard_env, text=True,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     timeout=5)
