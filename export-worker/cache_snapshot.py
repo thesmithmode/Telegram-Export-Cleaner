@@ -1,11 +1,12 @@
 """Offline checks. Never run schema migrations against the files being compared."""
 import os
+import re
 import shutil
 import sqlite3
 import time
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
-from itertools import zip_longest
+from itertools import product, zip_longest
 from pathlib import Path
 
 from cache_schema import CACHE_SCHEMA
@@ -67,10 +68,30 @@ def columns(db: sqlite3.Connection, table: str) -> dict:
     return {name: fields for _, name, *fields in db.execute(f'PRAGMA table_xinfo("{table}")')}
 
 
+def sql_tokens(sql: str) -> tuple:
+    parts = re.findall(r"""'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^]]*\]|[\w$]+|[^\s]""", sql)
+    return tuple(part if part.startswith(("'", '"', "`", "[")) else part.lower() for part in parts)
+
+
+def message_layouts(template: str) -> set:
+    # MessageCache appends whichever of the last three columns were missing,
+    # in declaration order, before the table-level primary key.
+    columns, key = template.rsplit("PRIMARY KEY", 1)
+    prefix, *optional = columns.rstrip().removesuffix(",").rsplit(",", 3)
+    layouts = set()
+    for missing in product((False, True), repeat=len(optional)):
+        ordered = [column for _, column in sorted(zip(missing, optional), key=lambda item: item[0])]
+        layouts.add(sql_tokens(",".join([prefix, *ordered, "PRIMARY KEY" + key])))
+    return layouts
+
+
 with closing(sqlite3.connect(":memory:")) as model:
     model.executescript(CACHE_SCHEMA)
     SCHEMA = objects(model)
     TABLES = {name: columns(model, name) for kind, name in SCHEMA if kind == "table"}
+
+TABLE_SQL = {key: {sql_tokens(sql)} for key, sql in SCHEMA.items() if key[0] == "table"}
+TABLE_SQL[("table", "messages")] = message_layouts(SCHEMA[("table", "messages")])
 
 
 def inspect_cache(db: sqlite3.Connection) -> int:
@@ -79,6 +100,8 @@ def inspect_cache(db: sqlite3.Connection) -> int:
     for table, expected in TABLES.items():
         require(columns(db, table) == expected, "columns")
     for key, sql in SCHEMA.items():
+        if key[0] == "table":
+            require(sql_tokens(actual[key]) in TABLE_SQL[key], "table schema")
         if key[0] == "index":
             require(actual[key] == sql, "index")
     metadata = dict(db.execute("SELECT key,value FROM cache_metadata"))

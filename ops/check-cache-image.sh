@@ -1,22 +1,50 @@
 #!/usr/bin/env bash
 # Disposable CI volume. No production credentials, mounts, or Telegram requests.
 set -euo pipefail
+source ops/production-compose.sh
 source ops/cache-deploy.sh
 : "${RUNNER_TEMP:?}" "${WORKER_IMAGE:?}" "${GITHUB_SHA:?}"
-old=$(mktemp -d)
+build_baseline() {
+  local old
+  old=$(mktemp -d) || return 1
+  git archive "$1" export-worker src/main/resources/redis | tar -x -C "$old" || return 1
+  docker buildx build --load --build-context "redis-scripts=$old/src/main/resources/redis" \
+    -t "cache-previous:$1" "$old/export-worker" >&2 || return 1
+  docker image inspect --format '{{.Id}}' "cache-previous:$1"
+}
 if [[ $GITHUB_REF != refs/heads/main ]]; then
   OLD_REVISION=$(git rev-parse refs/remotes/origin/main)
 elif [[ ! $OLD_REVISION =~ ^[0-9a-f]{40}$ || $OLD_REVISION =~ ^0+$ ]]; then
   OLD_REVISION=$(git rev-parse HEAD^)
 fi
-git archive "$OLD_REVISION" export-worker src/main/resources/redis | tar -x -C "$old"
-docker buildx build --load --build-context "redis-scripts=$old/src/main/resources/redis" \
-  -t cache-previous:ci "$old/export-worker"
-PREV_WORKER_ID=$(docker image inspect --format '{{.Id}}' cache-previous:ci)
-CACHE_SCHEMA=$(cache_image_schema "$WORKER_IMAGE")
-cache_previous_compatible
-CACHE_VOLUME=$(mktemp -d)
-sudo chown 999:999 "$CACHE_VOLUME"
+# The first main release with the migration failed before cutover.
+legacy_revision=0dacd7928985a60da6ce6bd8767843f57433fa79
+PREV_WORKER_ID=$(build_baseline "$legacy_revision")
+previous_main=$PREV_WORKER_ID
+if [[ $OLD_REVISION != "$legacy_revision" ]]; then
+  previous_main=$(build_baseline "$OLD_REVISION")
+fi
+DEPLOY_ROOT=$(mktemp -d)
+DEPLOY_CANDIDATE=$DEPLOY_ROOT
+HOST_DATA_PATH=$DEPLOY_ROOT
+CACHE_VOLUME="$HOST_DATA_PATH/cache"
+BACKUP_LOCKFILE="$DEPLOY_ROOT/backup.lock"
+CACHE_SHA=$GITHUB_SHA
+CACHE_JOB_LEFT=1800
+CACHE_BEGIN=$(cache_now)
+CACHE_TRIALS=
+cp docker-compose.prod.yml "$DEPLOY_CANDIDATE/"
+printf 'HOST_DATA_PATH=%s\nIMAGE_TAG=%s\n' "$HOST_DATA_PATH" "${WORKER_IMAGE##*:}" > "$DEPLOY_CANDIDATE/.env"
+sudo install -d -o 999 -g 999 -m 700 "$CACHE_VOLUME"
+expect_preflight_failure() {
+  local output
+  if output=$(deployment_cache_preflight 2>&1); then
+    echo "Expected cache preflight to refuse $1" >&2
+    exit 1
+  fi
+  printf '%s\n' "$output"
+  [[ $output == *"$1"* ]]
+}
 flags=(--rm -i --read-only --network none --no-healthcheck --user 999:999 --cpus 0.5
   --memory 768m --tmpfs /tmp:size=32m -e SQLITE_TMPDIR=/data/cache --entrypoint python
   -e TELEGRAM_API_ID=1 -e TELEGRAM_API_HASH=test_hash_for_ci -e TELEGRAM_PHONE_NUMBER=+1234567890
@@ -59,92 +87,31 @@ if sys.argv[1] == "0":
 PY
 }
 worker "$PREV_WORKER_ID" 0
-docker run "${flags[@]}" "$WORKER_IMAGE" -B - "$GITHUB_SHA" <<'PY' | tee "$RUNNER_TEMP/cache-rehearsal.jsonl"
-import json, os, subprocess, sys, threading, time
-from pathlib import Path
-import cache_migration as m
-os.umask(0o077)
-path = Path("/data/cache/messages.db")
-before = path.stat().st_size
-command = [sys.executable, "-B", "cache_migration.py", sys.argv[1], "c"*64, "180"]
-def preflight():
-    return subprocess.check_output([*command, "--preflight"], text=True).strip()
-assert preflight() == "legacy"
-save = m.record
-def fail(state, phase):
-    global restore_start
-    if phase == "verified":
-        restore_start = time.monotonic()
-        raise RuntimeError("simulate failure before worker")
-    save(state, phase)
-m.record = fail
-# Sample allocated blocks on this bind mount only, including temporary SQLite files.
-child = None
-def allocated():
-    blocks = {}
-    def count(file):
-        info = file.stat()
-        blocks[info.st_dev, info.st_ino] = info.st_blocks
-
-    for file in path.parent.rglob("*"):
-        try:
-            count(file)
-        except FileNotFoundError:
-            pass
-    # VACUUM unlinks its temporary file while the blocks are still in use.
-    # Inspect only this rehearsal and its child, never unrelated processes.
-    active = child
-    for pid in [os.getpid()] + ([active.pid] if active is not None else []):
-        try:
-            descriptors = list(Path(f"/proc/{pid}/fd").iterdir())
-        except FileNotFoundError:
-            continue
-        for fd in descriptors:
-            try:
-                target = fd.readlink()
-                if target.parent == path.parent and target.name.endswith(" (deleted)"):
-                    count(fd)
-            except FileNotFoundError:
-                pass
-    return sum(blocks.values()) * 512
-baseline = allocated()
-samples = [baseline]
-stop = threading.Event()
-def monitor():
-    while not stop.wait(0.1):
-        samples.append(allocated())
-watcher = threading.Thread(target=monitor, daemon=True)
-watcher.start()
-start = time.monotonic()
-try:
-    m.migrate(path, sys.argv[1], "b"*64)
-except RuntimeError as err:
-    assert str(err) == "simulate failure before worker"
-else:
-    raise AssertionError("restore was not exercised")
-assert m.load(path).phase == "restored"
-restored = time.monotonic()
-m.record = save
-assert preflight() == "pending"
-start_success = time.monotonic()
-with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as process:
-    child = process
-    output, _ = process.communicate()
-    child = None
-    assert process.returncode == 0, output
-end = time.monotonic()
-assert watcher.is_alive(), "disk monitor stopped unexpectedly"
-stop.set()
-watcher.join()
-print(output, end="")
-assert json.loads(output.splitlines()[-1])["result"] == "migrated"
-assert path.stat().st_size < before / 2
-assert preflight() == "incremental"
-assert json.loads(subprocess.check_output(command, text=True))["result"] == "incremental"
-print(json.dumps(dict(before=before, after=path.stat().st_size, failed_run_with_restore=restored-start,
-                      restore_seconds=restored-restore_start, peak_extra_bytes=max(samples)-baseline,
-                      migration=end-start_success)))
-PY
+sudo chmod 750 "$CACHE_VOLUME"
+expect_preflight_failure "volume permissions"
+sudo chmod 700 "$CACHE_VOLUME"
+expect_preflight_failure "CACHE_TRIALS requires at least three measurements"
+(
+  source ops/cache-trials.sh
+  CACHE_IMAGE=$(docker image inspect --format '{{.Id}}' "$WORKER_IMAGE")
+  CACHE_RESERVE=512
+  DEPLOY_CANDIDATE=$PWD
+  cache_run_trials 16 > "$RUNNER_TEMP/trials"
+  grep -Ex '[1-9][0-9]*:[1-9][0-9]*:1[6-9](,[1-9][0-9]*:[1-9][0-9]*:1[6-9]){2}' "$RUNNER_TEMP/trials"
+)
+docker run "${flags[@]}" "$WORKER_IMAGE" -B - "$GITHUB_SHA" < ops/cache-trial.py | tee "$RUNNER_TEMP/cache-rehearsal.jsonl"
+deployment_cache_preflight
+[[ $CACHE_MODE == incremental && $CACHE_IMAGE == "$(docker image inspect --format '{{.Id}}' "$WORKER_IMAGE")" ]]
 worker "$WORKER_IMAGE" 1
-cache_previous_compatible installed
-worker "$PREV_WORKER_ID" 2
+check_rollback() {
+  sudo -n bash -euc '
+    source ops/cache-deploy.sh
+    CACHE_VOLUME=$1 PREV_WORKER_ID=$2 CACHE_SCHEMA=$3
+    cache_previous_compatible installed
+  ' bash "$CACHE_VOLUME" "$1" "$CACHE_SCHEMA"
+  worker "$1" "$2"
+}
+check_rollback "$PREV_WORKER_ID" 2
+if [[ $previous_main != "$PREV_WORKER_ID" ]]; then
+  check_rollback "$previous_main" 3
+fi

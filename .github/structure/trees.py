@@ -1,6 +1,7 @@
 """Extract physical size and control-flow metrics from supported source files."""
 
 from importlib import import_module
+from hashlib import sha256
 from pathlib import Path
 import re
 import warnings
@@ -50,6 +51,16 @@ def _text(node, data):
     return data[node.start_byte:node.end_byte].decode('utf-8', 'replace')
 
 
+def _callback_name(parent, data):
+    if parent and parent.type == 'arguments' and parent.parent and parent.parent.type == 'call_expression':
+        call = parent.parent.child_by_field_name('function')
+        if call:
+            args = ','.join(re.sub(r'\s+', '', _text(child, data))
+                            for child in parent.named_children if child.type not in FUNCTION_TYPES)
+            return f'<callback:{_text(call, data)}({args})>'
+    return '<callback>'
+
+
 def _name(node, data):
     name = node.child_by_field_name('name')
     if name is None and node.type in {'class_declaration', 'object_declaration', 'function_declaration'}:
@@ -60,7 +71,7 @@ def _name(node, data):
         if parent and parent.type in {'variable_declarator', 'pair', 'public_field_definition', 'field_definition'}:
             name = parent.child_by_field_name('name') or parent.child_by_field_name('key')
         if name is None:
-            return '<callback>'
+            return _callback_name(parent, data)
     return _text(name, data) if name else None
 
 
@@ -79,6 +90,30 @@ def _receiver(node, data):
             return _text(current, data)
         stack.extend(reversed(current.named_children))
     return None
+
+
+def _java_signature(node, data):
+    parameters = node.child_by_field_name('parameters')
+    if parameters is None:
+        return ''
+    types = []
+    for parameter in parameters.named_children:
+        if parameter.type not in {'formal_parameter', 'spread_parameter'}:
+            continue
+        type_node = parameter.child_by_field_name('type')
+        if type_node is None:
+            type_node = next((child for child in parameter.named_children
+                              if child.type not in {'modifiers', 'variable_declarator', 'marker_annotation', 'annotation'}), None)
+        if type_node is None:
+            continue
+        dimensions = parameter.child_by_field_name('dimensions')
+        text = re.sub(r'\s+', '', _text(type_node, data))
+        if dimensions:
+            text += re.sub(r'\s+', '', _text(dimensions, data))
+        if parameter.type == 'spread_parameter':
+            text += '[]'
+        types.append(text)
+    return '(' + ','.join(types) + ')'
 
 
 def _flow(node, data):
@@ -101,7 +136,7 @@ def _flow(node, data):
     return {'function_lines': _span(node), 'complexity': complexity, 'nesting': nesting}
 
 
-def _collect(root, data, offset=0):
+def _collect(root, data, offset=0, java=False):
     results = []
     classes = []
 
@@ -121,8 +156,13 @@ def _collect(root, data, offset=0):
             if owner is not None:
                 owner[2] += 1
             receiver = _receiver(node, data)
+            if java and kind in {'method_declaration', 'constructor_declaration'}:
+                name += _java_signature(node, data)
             next_scope = (*scope, *((receiver,) if receiver else ()), name)
-            results.append(('.'.join(next_scope), node.start_point.row + 1 + offset, _flow(node, data)))
+            values = _flow(node, data)
+            if name.startswith('<callback'):
+                values['_fingerprint'] = sha256(data[node.start_byte:node.end_byte]).hexdigest()
+            results.append(('.'.join(next_scope), node.start_point.row + 1 + offset, values))
             next_owner = None
         stack.extend((child, next_scope, next_owner) for child in reversed(node.named_children))
     results.extend((name, node.start_point.row + 1 + offset,
@@ -144,7 +184,7 @@ def measure(path: str, data: bytes):
         return
     root = _parse(extension, data, path)
     if extension != '.svelte':
-        yield from _collect(root, data)
+        yield from _collect(root, data, java=extension == '.java')
         return
     for node in root.named_children:
         if node.type != 'script_element':

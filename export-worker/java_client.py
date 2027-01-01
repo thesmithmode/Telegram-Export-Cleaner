@@ -1257,7 +1257,7 @@ class JavaBotClient:
             raise ScheduleCancelled()
 
     async def _scheduled_export(self, payload, path, filename, enabled):
-        from scheduled_delivery import deliver, groups, prepare_scheduled
+        from scheduled_delivery import deliver, delivery_options, groups, prepare_scheduled
         from urllib.parse import quote
 
         size = os.path.getsize(path)
@@ -1353,9 +1353,7 @@ class JavaBotClient:
                 outcome = await deliver(
                     self, journal, payload.task_id, owner, files, result.get("text"), current,
                     before_send=getattr(payload, "begin_delivery", None),
-                    failed=state == "failed", retry_data=result.get("retryData"),
-                    retry_label=result.get("retryLabel"),
-                    another_data=result.get("anotherData"), another_label=result.get("anotherLabel"),
+                    **delivery_options(result),
                 )
             if outcome == "cancelled":
                 raise ScheduleCancelled()

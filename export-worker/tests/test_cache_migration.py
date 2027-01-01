@@ -414,6 +414,30 @@ def test_offline_command_requires_host_approval(legacy, monkeypatch, capsys, dec
         os.umask(previous)
 
 
+def test_preflight_accounts_for_uncheckpointed_growth(legacy, monkeypatch):
+    import cache_migration as migration
+    from cache_snapshot import Refused
+
+    monkeypatch.setenv("EXPORT_MIN_FREE_DISK_MB", "512")
+    physical = legacy.stat().st_size
+    with closing(sqlite3.connect(legacy)) as writer:
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("INSERT INTO cache_metadata VALUES('growth',zeroblob(2097152))")
+        writer.commit()
+        logical = writer.execute("PRAGMA page_count").fetchone()[0] * 8192
+        assert logical > physical == legacy.stat().st_size
+        wal = Path(f"{legacy}-wal").stat().st_size
+        required = 4 * logical + wal + (512 << 20)
+        usage = shutil.disk_usage(legacy.parent)
+        monkeypatch.setattr(shutil, "disk_usage", lambda _: usage._replace(free=required - 1))
+        with pytest.raises(Refused, match="space"):
+            migration.preflight(legacy, False)
+        monkeypatch.setattr(shutil, "disk_usage", lambda _: usage._replace(free=required))
+        assert migration.preflight(legacy, False) == "legacy"
+        assert legacy.stat().st_size == physical
+        assert Path(f"{legacy}-wal").stat().st_size == wal
+
+
 def test_preflight_rejects_unsupported_format_before_drain(legacy):
     import cache_migration as migration
     with closing(sqlite3.connect(legacy)) as db:

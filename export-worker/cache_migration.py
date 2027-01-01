@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import sqlite3
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -18,6 +19,26 @@ from cache_snapshot import (DEADLINE, Refused, check_time, checkpoint, compare, 
 APPROVAL_DIR = Path("/tmp")
 
 
+def database_size(path: Path, db: sqlite3.Connection) -> int:
+    return max(path.stat().st_size, pragma(db, "page_count") * pragma(db, "page_size"))
+
+
+def live_size(path: Path) -> int:
+    journals = sidecars(path)
+    for extra in journals:
+        private(extra)
+    wal = Path(f"{path}-wal")
+    if wal not in journals or not wal.stat().st_size:
+        # A read-only mount cannot create SQLite sidecars.
+        with database(path, immutable=True) as db:
+            return database_size(path, db)
+    # immutable=1 would ignore pages committed only to the active worker's WAL.
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("BEGIN")
+        return database_size(path, db)
+
+
 def inspect_source(path: Path) -> tuple[int, dict]:
     private(path)
     require(path.stat().st_size > 0, "empty")
@@ -25,7 +46,7 @@ def inspect_source(path: Path) -> tuple[int, dict]:
         private(extra)
     with database(path) as db:
         mode = inspect_cache(db)
-        size = max(path.stat().st_size, pragma(db, "page_count") * pragma(db, "page_size"))
+        size = database_size(path, db)
         stats = dict(mode=mode, size=size, pages=pragma(db, "page_count"),
                      free_pages=pragma(db, "freelist_count"), page_size=pragma(db, "page_size"),
                      wal=sum(p.stat().st_size for p in sidecars(path) if p.name.endswith("-wal")))
@@ -217,7 +238,7 @@ def migrate(path: Path, sha: str, worker: str, *, fresh=False, budget=180) -> st
 
 
 def preflight(path: Path, fresh: bool) -> str:
-    """Read the header only for budgeting. The offline check is authoritative."""
+    """Estimate mode and required space before drain. The offline check is authoritative."""
     root = path.parent / ".cache-migration"
     if fresh and not os.path.lexists(path):
         require(not sidecars(path) and not os.path.lexists(root), "incomplete installation")
@@ -237,7 +258,7 @@ def preflight(path: Path, fresh: bool) -> str:
     if int.from_bytes(header[52:56], "big"):
         require(int.from_bytes(header[64:68], "big"), "unsupported mode")
         return "incremental"
-    space(path, path.stat().st_size, 4)
+    space(path, live_size(path), 4)
     return "legacy"
 
 
@@ -285,7 +306,8 @@ def main(path: Path = Path("/data/cache/messages.db")) -> int:
     except Exception as error:
         print(json.dumps({"result": "blocked", "error": type(error).__name__,
                           "reason": str(error) if type(error) is Refused
-                          else getattr(error, "sqlite_errorname", getattr(error, "errno", None))}))
+                          else getattr(error, "sqlite_errorname", getattr(error, "errno", None))}),
+              file=sys.stderr if args.preflight else sys.stdout)
         return 1
     print(json.dumps({"result": result, "sqlite": sqlite3.sqlite_version}))
     return 0

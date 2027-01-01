@@ -321,10 +321,44 @@ jobs:
           port: ${{ secrets.SERVER_PORT }}
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SERVER_SSH_KEY }}
-          source: docker-compose.prod.yml,.env,ops/backup-cache.sh,ops/release-queue-guard.sh,ops/production-compose.sh,ops/cache-deploy.sh,src/main/resources/db/changelog/recover-bot-users.sql,src/main/resources/db/changelog/recover-export-chats.sql
+          source: docker-compose.prod.yml,.env,ops/backup-cache.sh,ops/release-queue-guard.sh,ops/production-compose.sh,ops/cache-deploy.sh,ops/cache-trials.sh,ops/cache-trial.py,src/main/resources/db/changelog/recover-bot-users.sql,src/main/resources/db/changelog/recover-export-chats.sql
           target: ${{ secrets.SERVER_DEPLOY_PATH }}/.deploy-${{ github.run_id }}-${{ github.run_attempt }}/
           tar_tmp_path: ${{ secrets.SERVER_DEPLOY_PATH }}/.deploy-${{ github.run_id }}-${{ github.run_attempt }}/
           strip_components: 0
+
+      - name: Measure legacy cache migration before drain
+        if: ${{ vars.CACHE_TRIALS == '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_ACTOR: ${{ github.actor }}
+          DEPLOY_BASE: ${{ secrets.SERVER_DEPLOY_PATH }}
+        uses: appleboy/ssh-action@029f5b4aeeeb58fdfe1410a5d17f967dacf36262 # v1.0.3
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          port: ${{ secrets.SERVER_PORT }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          envs: GH_TOKEN,GH_ACTOR,DEPLOY_BASE
+          command_timeout: 15m
+          script: |
+            set -euo pipefail
+            umask 077
+            CACHE_SHA=${{ github.sha }}
+            cd "$DEPLOY_BASE"
+
+            DEPLOY_ROOT=$(pwd -P)
+            DEPLOY_CANDIDATE="$DEPLOY_ROOT/.deploy-${{ github.run_id }}-${{ github.run_attempt }}"
+            chmod 700 "$DEPLOY_CANDIDATE"
+            chmod 600 "$DEPLOY_CANDIDATE/.env"
+
+            exec 9>.production-deploy.lock
+            flock -n 9 || { echo "FAIL: another deployment holds the production lock"; exit 1; }
+
+            # shellcheck source=ops/production-compose.sh
+            source "$DEPLOY_CANDIDATE/ops/production-compose.sh"
+            source "$DEPLOY_CANDIDATE/ops/cache-deploy.sh"
+            source "$DEPLOY_CANDIDATE/ops/cache-trials.sh"
+            cache_measure_release
 
       - name: Bound offline work by remaining job time
         env:
@@ -488,7 +522,7 @@ jobs:
 
               # Stop Java before reading the changelog: a running candidate could
               # otherwise migrate between the check and the old image starting.
-              if ! candidate_compose stop java-bot ||
+              if ! candidate_compose stop java-bot python-worker ||
                  ! deployment_check_rollback_key ||
                  ! deployment_check_java_compatibility "$HOST_DATA_PATH/dashboard/dashboard.db" "$PREV_JAVA_ID"; then
                 echo "FAIL: rollback blocked; preserve the current database for recovery"
@@ -629,8 +663,8 @@ jobs:
               rollback
               exit 1
             fi
+            cache_stage_checkpoint || { echo "FAIL: cannot record cache cutover"; rollback; exit 1; }
             CACHE_START_BLOCKED=1
-            cache_stage_checkpoint || { echo "FAIL: cannot record cache cutover"; exit 1; }
             if ! deployment_cache_migrate; then
               echo "FAIL: cache installation rejected"
               rollback

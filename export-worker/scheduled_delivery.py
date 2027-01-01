@@ -108,8 +108,22 @@ def confirmed_ids(response, count):
         return None
 
 
+def delivery_options(result):
+    return dict(failed=result["status"] == "failed", separate_text=result["status"] == "file_only",
+                retry_data=result.get("retryData"), retry_label=result.get("retryLabel"),
+                another_data=result.get("anotherData"), another_label=result.get("anotherLabel"))
+
+
+def _button(data, label):
+    if not data or not label:
+        return {}
+    keyboard = [[{'text': label, 'callback_data': data}]]
+    return {'reply_markup': json.dumps({'inline_keyboard': keyboard}, ensure_ascii=False)}
+
+
 async def deliver(client, journal, run_key, chat_id, files, text=None, check_current=None, *,
-                  before_send=None, failed=False, retry_data=None, retry_label=None, another_data=None, another_label=None):
+                  before_send=None, failed=False, retry_data=None, retry_label=None, another_data=None, another_label=None,
+                  separate_text=False):
     """Deliver (path, filename) pairs and optional plain text; return status.
 
     'unknown' requires reconciliation, never blind retry. Exceptions in the
@@ -118,18 +132,10 @@ async def deliver(client, journal, run_key, chat_id, files, text=None, check_cur
     """
     if not files:
         raise ValueError('at least one file required')
-    markup = {}
-    if failed and retry_data:
-        markup['reply_markup'] = json.dumps({'inline_keyboard': [[
-            {'text': retry_label or 'Повторить', 'callback_data': retry_data}
-        ]]}, ensure_ascii=False)
-    another_markup = {}
-    if not failed and another_data and another_label:
-        another_markup['reply_markup'] = json.dumps({'inline_keyboard': [[
-            {'text': another_label, 'callback_data': another_data}
-        ]]}, ensure_ascii=False)
+    markup = _button(retry_data, retry_label or 'Повторить') if failed else {}
+    another_markup = {} if failed else _button(another_data, another_label)
     # Telegram albums cannot carry an inline keyboard.
-    separate = len(files) > 1 and (failed or another_markup)
+    separate = len(files) > 1 and (failed or another_markup or separate_text)
     caption = text if text and len(text) <= 1024 and not separate else None
     batches = [1] if len(files) == 1 else list(groups(len(files)))
     began_delivery = False

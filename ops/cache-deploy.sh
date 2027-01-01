@@ -12,31 +12,38 @@ cache_time_left() {
   deployment_cache_budget "$((CACHE_END - now))" "$ttl" "$1" "$((now - ${CACHE_COPY_START:-now}))"
 }
 
+cache_refusal() {
+  printf 'FAIL: cache preflight: %s\n' "$1" >&2
+}
+
 cache_calibrate() {
-  local run elapsed restore size actual wal
+  local run elapsed restore size actual
   local -a trials
-  IFS=, read -ra trials <<< "$CACHE_TRIALS"
-  (( ${#trials[@]} >= 3 )) || return 1
-  actual=$(stat -c %s "$CACHE_VOLUME/messages.db") || return 1
-  # Use a conservative upper bound while the old worker is still writing.
-  if [[ -e $CACHE_VOLUME/messages.db-wal ]]; then
-    wal=$(stat -c %s "$CACHE_VOLUME/messages.db-wal") || return 1
-    actual=$((actual + wal))
+  local sha image measurements="$CACHE_TRIALS"
+  if [[ -z $measurements && -n ${DEPLOY_CANDIDATE:-} && -f $DEPLOY_CANDIDATE/.cache-trials ]]; then
+    read -r sha image measurements < "$DEPLOY_CANDIDATE/.cache-trials" || return 1
+    [[ $sha == "$CACHE_SHA" && $image == "$CACHE_IMAGE" ]] ||
+      { cache_refusal "trial release mismatch"; return 1; }
   fi
+  IFS=, read -ra trials <<< "$measurements"
+  (( ${#trials[@]} >= 3 )) || { cache_refusal "CACHE_TRIALS requires at least three measurements"; return 1; }
+  cache_measure_bytes || return 1
+  actual=$CACHE_LIVE_BYTES
   CACHE_TRIAL_MAX_BYTES=0
   CACHE_MIGRATION_SECONDS=0
   CACHE_RESTORE_SECONDS=0
   for run in "${trials[@]}"; do
-    [[ $run =~ ^([1-9][0-9]{0,2}):([1-9][0-9]{0,2}):([1-9][0-9]{0,6})$ ]] || return 1
+    [[ $run =~ ^([1-9][0-9]{0,2}):([1-9][0-9]{0,2}):([1-9][0-9]{0,6})$ ]] ||
+      { cache_refusal "invalid CACHE_TRIALS format"; return 1; }
     elapsed=$(( (BASH_REMATCH[1] * 13 + 9) / 10 ))
     restore=$(( (BASH_REMATCH[2] * 13 + 9) / 10 ))
     size=$((BASH_REMATCH[3] * 1048576))
-    (( size >= actual )) || return 1
+    (( size >= actual )) || { cache_refusal "trial smaller than database and WAL"; return 1; }
     if (( ! CACHE_TRIAL_MAX_BYTES || size < CACHE_TRIAL_MAX_BYTES )); then CACHE_TRIAL_MAX_BYTES=$size; fi
     if (( elapsed > CACHE_MIGRATION_SECONDS )); then CACHE_MIGRATION_SECONDS=$elapsed; fi
     if (( restore > CACHE_RESTORE_SECONDS )); then CACHE_RESTORE_SECONDS=$restore; fi
   done
-  cache_time_left 180
+  cache_time_left 180 || { cache_refusal "migration or recovery time budget"; return 1; }
 }
 
 cache_no_owners() {
@@ -88,26 +95,38 @@ cache_previous_compatible() {
   schema=$(cache_image_schema "$PREV_WORKER_ID") || return 1
   [[ $schema == "$CACHE_SCHEMA" ]] || return 1
   if [[ ${1:-} == installed ]]; then
+    cache_no_owners || return 1
     docker run --rm --network none --read-only --no-healthcheck --user 999:999 \
-      --mount "type=bind,src=$CACHE_VOLUME,dst=/data/cache,readonly" \
+      --mount "type=bind,src=$CACHE_VOLUME,dst=/data/cache" \
       --entrypoint python "$PREV_WORKER_ID" -B -c '
 import pathlib, sqlite3
 path = pathlib.Path("/data/cache/messages.db")
-assert not any(pathlib.Path(str(path)+suffix).exists() for suffix in ("-wal","-shm","-journal"))
-db = sqlite3.connect(path.as_uri()+"?mode=ro&immutable=1", uri=True)
-assert db.execute("PRAGMA auto_vacuum").fetchone() in [(0,), (2,)]
-assert db.execute("PRAGMA quick_check").fetchall() == [("ok",)]
-db.execute("SELECT data, format_version FROM messages LIMIT 1").fetchone()
+files = [pathlib.Path(str(path)+suffix) for suffix in ("", "-wal", "-shm", "-journal")]
+assert all(not p.is_symlink() for p in files)
+assert not files[3].exists()
+db = sqlite3.connect(path.as_uri()+"?mode=rw", uri=True, timeout=0)
+try:
+    db.execute("PRAGMA trusted_schema=OFF")
+    assert db.execute("PRAGMA auto_vacuum").fetchone() in [(0,), (2,)]
+    assert db.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+    db.execute("SELECT data, format_version FROM messages LIMIT 1").fetchone()
+    busy, _, _ = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    assert busy == 0
+finally:
+    db.close()
+assert not any(p.exists() for p in files[1:])
 '
   fi
 }
 
-deployment_cache_preflight() {
-  local image config remaining
+cache_prepare() {
+  local image config
   CACHE_VOLUME="$HOST_DATA_PATH/cache"
-  [[ -d $CACHE_VOLUME && $(realpath "$CACHE_VOLUME") == "$CACHE_VOLUME" ]] || return 1
-  exec 8>"${BACKUP_LOCKFILE:-/var/run/telegram-cleaner-backup.lock}" || return 1
-  flock -n 8 || return 1
+  [[ -d $CACHE_VOLUME && $(realpath "$CACHE_VOLUME") == "$CACHE_VOLUME" ]] ||
+    { cache_refusal "cache path"; return 1; }
+  exec 8>"${BACKUP_LOCKFILE:-/var/run/telegram-cleaner-backup.lock}" ||
+    { cache_refusal "cannot open backup lock"; return 1; }
+  flock -n 8 || { cache_refusal "backup lock busy"; return 1; }
   config=$(candidate_compose config --format json | python3 -c '
 import json, sys
 worker=json.load(sys.stdin)["services"]["python-worker"]
@@ -116,23 +135,27 @@ assert env["CACHE_DB_PATH"] == "/data/cache/messages.db"
 volume, = [v for v in worker["volumes"] if v["target"] == "/data/cache"]
 assert volume["type"]=="bind" and volume["source"]==sys.argv[1]
 print(worker["image"], int(env["EXPORT_MIN_FREE_DISK_MB"]))
-' "$CACHE_VOLUME") || return 1
+' "$CACHE_VOLUME") || { cache_refusal "candidate compose configuration"; return 1; }
   read -r image CACHE_RESERVE <<< "$config"
-  CACHE_IMAGE=$(docker image inspect --format '{{.Id}}' "$image") || return 1
-  [[ $CACHE_IMAGE =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
-  CACHE_SCHEMA=$(cache_image_schema "$CACHE_IMAGE") || return 1
-  [[ $CACHE_SCHEMA =~ ^[0-9a-f]{64}$ ]] || return 1
-  CACHE_FLAGS=(--rm --name telegram-export-cache-migration --read-only --user 999:999
-    --network none --no-healthcheck --cpus 0.5 --memory 768m --tmpfs /tmp:size=32m
-    -e SQLITE_TMPDIR=/data/cache -e "EXPORT_MIN_FREE_DISK_MB=$CACHE_RESERVE" --entrypoint python)
+  CACHE_IMAGE=$(docker image inspect --format '{{.Id}}' "$image") &&
+    [[ $CACHE_IMAGE =~ ^sha256:[0-9a-f]{64}$ ]] || { cache_refusal "candidate worker image"; return 1; }
+  CACHE_SCHEMA=$(cache_image_schema "$CACHE_IMAGE") &&
+    [[ $CACHE_SCHEMA =~ ^[0-9a-f]{64}$ ]] || { cache_refusal "candidate worker schema"; return 1; }
+  cache_container_flags
   CACHE_FRESH=()
   if [[ -z $PREV_WORKER_ID ]]; then
     CACHE_FRESH=(--fresh)
   else
-    cache_previous_compatible || return 1
+    cache_previous_compatible || { cache_refusal "previous worker schema"; return 1; }
   fi
   CACHE_MODE=$(docker run "${CACHE_FLAGS[@]}" --mount "type=bind,src=$CACHE_VOLUME,dst=/data/cache,readonly" \
-    "$CACHE_IMAGE" -B cache_migration.py "$CACHE_SHA" preflight 30 --preflight "${CACHE_FRESH[@]}") || return 1
+    "$CACHE_IMAGE" -B cache_migration.py "$CACHE_SHA" preflight 30 --preflight "${CACHE_FRESH[@]}") ||
+    { cache_refusal "read-only database check"; return 1; }
+}
+
+deployment_cache_preflight() {
+  local remaining
+  cache_prepare || return 1
   CACHE_FLAGS+=(--mount "type=bind,src=$CACHE_VOLUME,dst=/data/cache")
   CACHE_MIGRATION_SECONDS=30
   CACHE_RESTORE_SECONDS=60
@@ -143,9 +166,9 @@ print(worker["image"], int(env["EXPORT_MIN_FREE_DISK_MB"]))
       remaining=$((CACHE_JOB_LEFT - 30))
       if (( remaining > 1500 )); then remaining=1500; fi
       CACHE_END=$((CACHE_BEGIN + remaining))
-      cache_calibrate || { echo "FAIL: cache trials, disk size or time budget insufficient"; return 1; }
+      cache_calibrate || return 1
       CACHE_FLAGS+=(-e CACHE_APPROVAL=1 -e "CACHE_TRIAL_MAX_BYTES=$CACHE_TRIAL_MAX_BYTES" -e "CACHE_RESTORE_SECONDS=$CACHE_RESTORE_SECONDS") ;;
-    *) return 1 ;;
+    *) cache_refusal "unknown database mode"; return 1 ;;
   esac
 }
 
@@ -237,4 +260,21 @@ cache_finish_interrupted() {
   CACHE_START_BLOCKED=0
   if [[ $CACHE_MODE != fresh ]]; then CACHE_MODE=incremental; fi
   CACHE_FLAGS+=(-e CACHE_CHECK_ONLY=1)
+}
+
+cache_measure_bytes() {
+  local actual wal
+  actual=$(stat -c %s "$CACHE_VOLUME/messages.db") || { cache_refusal "database size"; return 1; }
+  # Use a conservative upper bound while the old worker is still writing.
+  if [[ -e $CACHE_VOLUME/messages.db-wal ]]; then
+    wal=$(stat -c %s "$CACHE_VOLUME/messages.db-wal") || { cache_refusal "WAL size"; return 1; }
+    actual=$((actual + wal))
+  fi
+  CACHE_LIVE_BYTES=$actual
+}
+
+cache_container_flags() {
+  CACHE_FLAGS=(--rm --name telegram-export-cache-migration --read-only --user 999:999
+    --network none --no-healthcheck --cpus 0.5 --memory 768m --tmpfs /tmp:size=32m
+    -e SQLITE_TMPDIR=/data/cache -e "EXPORT_MIN_FREE_DISK_MB=$CACHE_RESERVE" --entrypoint python)
 }

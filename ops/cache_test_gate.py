@@ -40,6 +40,12 @@ UNIT = (
     | migration("damaged_backup_during_approval_blocks_replace")
     | migration("repeated_denials_do_not_accumulate_staging_copies")
     | migration("header_estimate_never_authorizes_change")
+    | migration("preflight_accounts_for_uncheckpointed_growth")
+    | cases("cache_schema_compatibility", "test_unknown_table_schema_refused",
+            "check-0 check-2 collate-0 collate-2 strict-0 strict-2")
+    | cases("cache_schema_compatibility", "test_known_schema_and_legacy_alters",
+            " ".join(f"initial{i}-{mode}" for i in range(8) for mode in (0, 2)))
+    | cases("scheduled_export_integration", "test_busy_file_only_multifile_message", "2 11")
     | cases("cold_cache_completeness", "test_cold_fetch_persists_partial_rows_and_retry_recovers_them")
     | cases("cold_cache_completeness", "test_cold_id_fetch_does_not_skip_conversion_failure_or_mark_gap_checked")
     | cases("id_cache_timeout", "test_id_cache_history_timeout_persists_batch_but_never_returns_partial_export",

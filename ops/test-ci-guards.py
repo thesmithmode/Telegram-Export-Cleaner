@@ -16,8 +16,56 @@ TRACE = f'<skipped type="{ABORT}"><![CDATA[{ABORT}: {REASON}\n\tat test()]]></sk
 
 
 class CacheEvidenceTests(unittest.TestCase):
+    def test_retry_revalidates_automatic_trials_for_each_image(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "messages.db").write_bytes(b"x")
+            (root / ".cache-trials").write_text("sha image 3:1:1,5:2:1,2:4:1\n")
+            subprocess.run(["bash", "-euc", """
+                source "$1/cache-deploy.sh"
+                DEPLOY_CANDIDATE=$2 CACHE_VOLUME=$2 CACHE_SHA=sha CACHE_IMAGE=other CACHE_TRIALS=
+                cache_time_left() { return 0; }
+                if cache_calibrate; then exit 1; fi
+                if cache_calibrate; then exit 1; fi
+                CACHE_IMAGE=image
+                cache_calibrate
+                CACHE_SHA=other
+                if cache_calibrate; then exit 1; fi
+            """, "bash", OPS, root], check=True)
+
+    def test_auto_trials_require_complete_matching_release_and_cover_wal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "messages.db").write_bytes(bytes(1048576))
+            (root / "messages.db-wal").touch()
+            evidence = root / ".cache-trials"
+            for record, ok in [("sha image 3:1:1,5:2:1,2:4:1", True),
+                               ("sha old 3:1:1,5:2:1,2:4:1", False),
+                               ("old image 3:1:1,5:2:1,2:4:1", False),
+                               ("sha image 3:1:1,5:2:1", False)]:
+                evidence.write_text(record + "\n")
+                self.assertEqual(self.calibrated(root), ok, record)
+            evidence.write_text("sha image 3:1:1,5:2:1,2:4:1\n")
+            (root / "messages.db-wal").write_bytes(b"x")
+            self.assertFalse(self.calibrated(root))
+
+    def calibrated(self, root):
+        result = subprocess.run(["bash", "-euc", """
+            source "$1/cache-deploy.sh"
+            DEPLOY_CANDIDATE=$2 CACHE_VOLUME=$2 CACHE_SHA=sha CACHE_IMAGE=image CACHE_TRIALS=
+            cache_time_left() { return 0; }
+            cache_calibrate
+            [[ $CACHE_MIGRATION_SECONDS == 7 && $CACHE_RESTORE_SECONDS == 6 ]]
+        """, "bash", OPS, root])
+        return result.returncode == 0
+
+    def test_measurement_precedes_offline_budget_and_drain(self):
+        workflow = (OPS.parent / ".github/workflows/build.yml").read_text()
+        self.assertLess(workflow.index("cache_measure_release"), workflow.index("Bound offline work"))
+        self.assertLess(workflow.index("Bound offline work"), workflow.index("deployment_cache_preflight"))
+
     def test_rehearsal_uses_release_baseline_and_real_command(self):
-        script = (OPS / "check-cache-image.sh").read_text()
+        script = (OPS / "check-cache-image.sh").read_text() + (OPS / "cache-trial.py").read_text()
         self.assertIn("git rev-parse refs/remotes/origin/main", script)
         self.assertIn("cache_migration.py", script)
         self.assertIn("--preflight", script)
@@ -28,7 +76,7 @@ class CacheEvidenceTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "cache image uses Linux")
     def test_rehearsal_counts_unlinked_temporary_files_once(self):
-        script = (OPS / "check-cache-image.sh").read_text()
+        script = (OPS / "check-cache-image.sh").read_text() + (OPS / "cache-trial.py").read_text()
         sample = "def allocated():" + script.split("def allocated():", 1)[1].split("baseline = allocated()", 1)[0]
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "messages.db"
