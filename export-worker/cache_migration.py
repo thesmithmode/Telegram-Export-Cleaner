@@ -194,8 +194,12 @@ def authorize(state: State, stats: dict, candidate: Path) -> None:
     check_time()
 
 
+def can_preserve(state: State | None) -> bool:
+    return state is None or (state.phase == "released" and not any(state.work.iterdir()))
+
+
 def verify_preserved(path: Path) -> str:
-    require(load(path) is None, "unexpected legacy state")
+    require(can_preserve(load(path)), "unexpected legacy state")
     mode, _ = inspect_source(path)
     require(mode == 0, "unexpected legacy state")
     return "preserved"
@@ -260,7 +264,7 @@ def preflight(path: Path, fresh: bool) -> str:
         header = stream.read(100)
     require(len(header) == 100 and header[:16] == b"SQLite format 3\0", "header")
     require(int.from_bytes(header[16:18], "big") == 8192 and header[18:20] == b"\x02\x02", "format")
-    if state and state.phase != "armed" and (state.phase != "released" or any(state.work.iterdir())):
+    if state and state.phase != "armed" and not can_preserve(state):
         # Keep the reserve and WAL headroom while verifying the interrupted attempt.
         space(path, path.stat().st_size, 0)
         return "pending"
@@ -268,7 +272,7 @@ def preflight(path: Path, fresh: bool) -> str:
         require(int.from_bytes(header[64:68], "big"), "unsupported mode")
         return "incremental"
     if os.getenv("CACHE_KEEP_LEGACY") == "1":
-        require(state is None, "unexpected legacy journal")
+        require(can_preserve(state), "unexpected legacy journal")
         space(path, live_size(path), 0)
         return "preserve"
     space(path, live_size(path), 4)

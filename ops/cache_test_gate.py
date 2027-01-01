@@ -18,6 +18,7 @@ UNIT = (
     migration("cutover_preserves_every_row_and_repeat_skips")
     | migration("keep_legacy_checks_without_replacing_or_rebuilding")
     | migration("keep_legacy_rollback_rechecks_source")
+    | migration("keep_legacy_after_completed_rollback")
     | migration("candidate_drift_blocks_replace", "messages visible coverage dates meta artifacts version index short")
     | migration("crash_reentry_never_discards_worker_writes", "preparing ready installed verified armed")
     | migration("before_start_failure_restores_verified_source")

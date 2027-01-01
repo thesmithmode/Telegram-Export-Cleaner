@@ -79,6 +79,27 @@ def test_keep_legacy_checks_without_replacing_or_rebuilding(legacy, monkeypatch)
         run_migration(legacy)
 
 
+def test_keep_legacy_after_completed_rollback(legacy, monkeypatch):
+    import cache_migration as migration
+    with monkeypatch.context() as fault:
+        fault.setenv("CACHE_TRIAL_MAX_BYTES", "1")
+        with pytest.raises(migration.Refused, match="trial size"):
+            run_migration(legacy)
+    assert migration.confirm_previous(legacy, "a"*40, "b"*64) == "released"
+    with closing(sqlite3.connect(legacy)) as db:
+        db.execute("INSERT INTO cache_metadata VALUES('after_rollback','new')")
+        db.commit()
+    before = rows(legacy)
+    monkeypatch.setenv("CACHE_KEEP_LEGACY", "1")
+    assert migration.preflight(legacy, False) == "preserve"
+    assert run_migration(legacy) == "preserved"
+    assert rows(legacy) == before and mode(legacy) == 0
+    (migration.load(legacy).work / "backup.db").touch(mode=0o600)
+    assert migration.preflight(legacy, False) == "pending"
+    with pytest.raises(migration.Refused, match="unexpected legacy state"):
+        run_migration(legacy)
+
+
 def test_keep_legacy_rollback_rechecks_source(legacy, monkeypatch):
     import cache_migration as migration
 
