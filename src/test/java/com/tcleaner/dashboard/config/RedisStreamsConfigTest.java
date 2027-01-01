@@ -11,87 +11,76 @@ import java.util.UUID;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
-import org.springframework.data.redis.connection.RedisConnectionFactory;
-import org.springframework.data.redis.connection.RedisConnection;
-import org.springframework.data.redis.connection.RedisStreamCommands;
 import org.springframework.data.redis.connection.stream.ReadOffset;
-import org.springframework.data.redis.connection.stream.ByteRecord;
-import org.springframework.data.redis.connection.stream.RecordId;
 import org.springframework.data.redis.connection.stream.StreamOffset;
-import org.springframework.data.redis.connection.stream.StreamRecords;
-import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
-import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.AppenderBase;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.tcleaner.dashboard.service.ingestion.ExportEventIngestionService;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
+import org.springframework.data.redis.connection.stream.MapRecord;
+import org.springframework.data.redis.stream.StreamMessageListenerContainer;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
+import java.time.Duration;
+import java.util.concurrent.ConcurrentLinkedQueue;
 
+import static org.awaitility.Awaitility.await;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.Mockito.doAnswer;
-import static org.mockito.Mockito.spy;
-import static org.mockito.Mockito.times;
-import static org.mockito.Mockito.timeout;
-
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.doThrow;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
 
 @DisplayName("RedisStreamsConfig — ensureConsumerGroup")
 class RedisStreamsConfigTest {
 
-    private StringRedisTemplate redisMock;
-    private RedisConnection connectionMock;
-    private RedisStreamCommands streamCommandsMock;
     private StatsStreamProperties props;
     private RedisStreamsConfig config;
+    private final ThreadPoolTaskScheduler scheduler = new ThreadPoolTaskScheduler();
+    private final Logger logger = (Logger) LoggerFactory.getLogger(RedisStreamsConfig.class);
+    private final Level previousLevel = logger.getLevel();
+    private final ConcurrentLinkedQueue<String> messages = new ConcurrentLinkedQueue<>();
+    private final AppenderBase<ILoggingEvent> appender = new AppenderBase<>() {
+        @Override
+        protected void append(ILoggingEvent event) {
+            messages.add(event.getFormattedMessage());
+        }
+    };
+    private LettuceConnectionFactory realFactory;
+    private StringRedisTemplate realRedis;
+    private String key;
 
-    @SuppressWarnings({"unchecked", "rawtypes"})
     @BeforeEach
-    void setUp() {
-        redisMock = mock(StringRedisTemplate.class);
-        connectionMock = mock(RedisConnection.class);
-        streamCommandsMock = mock(RedisStreamCommands.class);
-        when(connectionMock.streamCommands()).thenReturn(streamCommandsMock);
-        when(redisMock.execute(any(RedisCallback.class))).thenAnswer(invocation ->
-                ((RedisCallback) invocation.getArgument(0)).doInRedis(connectionMock));
-        props = new StatsStreamProperties("stats:events", "dashboard-writer", "java-bot-1", 1000L, false);
-        config = new RedisStreamsConfig(redisMock, props);
+    void connectRedis() {
+        String host = System.getenv("TEC_TEST_REDIS_HOST");
+        String port = System.getenv("TEC_TEST_REDIS_PORT");
+        assertThat(host).as("TEC_TEST_REDIS_HOST is required").isNotBlank();
+        assertThat(port).as("TEC_TEST_REDIS_PORT is required").isNotBlank();
+        realFactory = new LettuceConnectionFactory(new RedisStandaloneConfiguration(host, Integer.parseInt(port)));
+        realFactory.afterPropertiesSet();
+        realFactory.start();
+        realRedis = new StringRedisTemplate(realFactory);
+        realRedis.afterPropertiesSet();
+        key = "test:stats:config:" + UUID.randomUUID();
+        props = new StatsStreamProperties(key, "dashboard-writer", "java-bot-1", 1000L, true);
+        config = new RedisStreamsConfig(realRedis, props);
+    }
+
+    @AfterEach
+    void closeRedis() {
+        if (config != null) config.shutdown();
+        logger.detachAppender(appender);
+        logger.setLevel(previousLevel);
+        appender.stop();
+        scheduler.destroy();
+        if (realRedis != null && key != null) realRedis.delete(java.util.List.of(key, key + ":saved"));
+        if (realFactory != null) realFactory.destroy();
     }
 
     @Nested
     @DisplayName("ensureConsumerGroup (PostConstruct)")
     class EnsureConsumerGroup {
-        private LettuceConnectionFactory realFactory;
-        private StringRedisTemplate realRedis;
-        private String key;
-
-        @BeforeEach
-        void connectRedis() {
-            String host = System.getenv("TEC_TEST_REDIS_HOST");
-            String port = System.getenv("TEC_TEST_REDIS_PORT");
-            assertThat(host).as("TEC_TEST_REDIS_HOST is required").isNotBlank();
-            assertThat(port).as("TEC_TEST_REDIS_PORT is required").isNotBlank();
-            realFactory = new LettuceConnectionFactory(new RedisStandaloneConfiguration(host, Integer.parseInt(port)));
-            realFactory.afterPropertiesSet();
-            realFactory.start();
-            realRedis = new StringRedisTemplate(realFactory);
-            realRedis.afterPropertiesSet();
-            key = "test:stats:config:" + UUID.randomUUID();
-            props = new StatsStreamProperties(key, "dashboard-writer", "java-bot-1", 1000L, true);
-            config = new RedisStreamsConfig(realRedis, props);
-        }
-
-        @AfterEach
-        void closeRedis() {
-            if (realRedis != null && key != null) realRedis.delete(key);
-            if (realFactory != null) realFactory.destroy();
-        }
-
         @Test
         void createsGroupAtBeginningOfRetainedStream() {
             realRedis.opsForStream().add(key, Map.of("payload", "{}"));
@@ -136,59 +125,61 @@ class RedisStreamsConfigTest {
         }
     }
 
-    @Test
-    void readFailureDoesNotCancelSubscriptionAndRetainedEventIsDelivered() throws Exception {
-        assertReadRecovery(new RuntimeException("Redis temporarily unavailable"), false);
+    private StreamMessageListenerContainer<String, MapRecord<String, String, String>> startReader() {
+        scheduler.initialize();
+        var services = new StaticListableBeanFactory().getBeanProvider(ExportEventIngestionService.class);
+        var consumer = new StatsStreamConsumer(new ObjectMapper(), realRedis, props, services, scheduler);
+        logger.setLevel(Level.DEBUG);
+        appender.start();
+        logger.addAppender(appender);
+        return config.statsStreamContainer(realFactory, consumer);
+    }
+
+    private long readFailures() {
+        return messages.stream().filter(line -> line.startsWith("Stats stream read failed")).count();
     }
 
     @Test
-    void missingGroupIsRecreatedBeforeReadingRetainedEvent() throws Exception {
-        assertReadRecovery(new RuntimeException("wrapper", new RuntimeException("NOGROUP missing")), true);
+    void readFailureDoesNotCancelSubscriptionAndRetainedEventIsDelivered() {
+        config.ensureConsumerGroup();
+        realRedis.opsForStream().add(key, Map.of("payload", "{}"));
+        realRedis.rename(key, key + ":saved");
+        realRedis.opsForValue().set(key, "wrong type");
+        assertReadRecovery(false);
     }
 
-    @SuppressWarnings("unchecked")
-    private void assertReadRecovery(RuntimeException failure, boolean groupMissing) throws Exception {
-        config = spy(config);
-        // No wall-clock sleeps: control the outage backoff with a latch.
-        CountDownLatch backoffEntered = new CountDownLatch(1);
-        CountDownLatch releaseBackoff = new CountDownLatch(1);
-        CountDownLatch releaseRead = new CountDownLatch(1);
-        doAnswer(invocation -> {
-            backoffEntered.countDown();
-            assertThat(releaseBackoff.await(5, TimeUnit.SECONDS)).isTrue();
-            return false;
-        }).when(config).awaitReadRetry();
+    @Test
+    void missingGroupIsRecreatedBeforeReadingRetainedEvent() {
+        realRedis.opsForStream().add(key, Map.of("payload", "{}"));
+        assertReadRecovery(true);
+    }
 
-        RedisConnectionFactory factory = mock(RedisConnectionFactory.class);
-        when(factory.getConnection()).thenReturn(connectionMock);
-        ByteRecord record = StreamRecords.newRecord().in(props.key().getBytes())
-                .withId(RecordId.of("1-0"))
-                .ofBytes(Map.of("payload".getBytes(), "{}".getBytes()));
-        when(streamCommandsMock.xReadGroup(any(), any(), any(StreamOffset[].class)))
-                .thenThrow(failure)
-                .thenReturn(List.of(record))
-                .thenAnswer(invocation -> {
-                    releaseRead.await(5, TimeUnit.SECONDS);
-                    return List.of();
-                });
-        StatsStreamConsumer consumer = mock(StatsStreamConsumer.class);
-        var container = config.statsStreamContainer(factory, consumer);
-        try {
-            assertThat(backoffEntered.await(5, TimeUnit.SECONDS)).isTrue();
-            // No busy retry loop while Redis is unavailable.
-            verify(streamCommandsMock).xReadGroup(any(), any(), any(StreamOffset[].class));
-            releaseBackoff.countDown();
-            verify(consumer, timeout(5000)).onMessage(any());
-            verify(consumer).recoverPendingAfterReadFailure();
-            verify(streamCommandsMock, groupMissing ? times(1) : never())
-                    .xGroupCreate(any(byte[].class), anyString(), eq(ReadOffset.from("0")), eq(true));
-            assertThat(container.isRunning()).isTrue();
-        } finally {
-            config.shutdown();
-            releaseBackoff.countDown();
-            releaseRead.countDown();
-        }
+    private void assertReadRecovery(boolean groupMissing) {
+        var container = startReader();
+        await().atMost(Duration.ofSeconds(5)).until(() -> readFailures() == 1);
+        if (!groupMissing) realRedis.rename(key + ":saved", key);
+
+        var executor = scheduler.getScheduledThreadPoolExecutor();
+        await().during(Duration.ofSeconds(1)).atMost(Duration.ofSeconds(3)).untilAsserted(() -> {
+            assertThat(readFailures()).isOne();
+            assertThat(executor.getQueue()).isEmpty();
+            assertThat(realRedis.opsForStream().groups(key)).hasSize(groupMissing ? 0 : 1);
+        });
+        await().atMost(Duration.ofSeconds(40)).untilAsserted(() -> {
+            assertThat(executor.getQueue()).hasSize(1);
+            var groups = realRedis.opsForStream().groups(key);
+            assertThat(groups).hasSize(1);
+            assertThat(groups.get(0).consumerCount()).isOne();
+            assertThat(realRedis.opsForStream().pending(key, props.group()).getTotalPendingMessages()).isZero();
+        });
+        assertThat(readFailures()).isOne();
+        assertThat(messages.stream().filter(line -> line.contains("consumer group " + key)
+                || line.contains("Consumer group " + key)).count()).isEqualTo(groupMissing ? 1 : 0);
+        assertThat(container.isRunning()).isTrue();
+        config.shutdown();
         assertThat(container.isRunning()).isFalse();
+        assertThat(realRedis.opsForStream().read(Consumer.from(props.group(), props.consumer()),
+                StreamOffset.create(key, ReadOffset.lastConsumed()))).isEmpty();
     }
 
     @Test
@@ -199,15 +190,14 @@ class RedisStreamsConfigTest {
     }
 
     @Test
-    void interruptedReaderPreservesInterruptFlag() throws Exception {
-        config = spy(config);
-        var container = mock(org.springframework.data.redis.stream.StreamMessageListenerContainer.class);
-        org.springframework.test.util.ReflectionTestUtils.setField(config, "container", container);
-        when(container.isRunning()).thenReturn(true);
-        doThrow(new InterruptedException()).when(config).awaitReadRetry();
+    void interruptedReaderPreservesInterruptFlag() {
+        config.ensureConsumerGroup();
+        startReader();
         try {
+            Thread.currentThread().interrupt();
             config.handleReadError(new RuntimeException("connection lost"));
             assertThat(Thread.currentThread().isInterrupted()).isTrue();
+            assertThat(readFailures()).isOne();
         } finally {
             Thread.interrupted();
         }
@@ -215,14 +205,12 @@ class RedisStreamsConfigTest {
 
     @Test
     void shutdownDuringBackoffDoesNotRecreateGroup() {
-        var container = mock(org.springframework.data.redis.stream.StreamMessageListenerContainer.class);
-        org.springframework.test.util.ReflectionTestUtils.setField(config, "container", container);
-        when(container.isRunning()).thenReturn(true);
+        realRedis.opsForStream().add(key, Map.of("payload", "{}"));
+        var container = startReader();
+        await().atMost(Duration.ofSeconds(5)).until(() -> readFailures() == 1);
         config.shutdown();
-        config.handleReadError(new RuntimeException("NOGROUP missing"));
-        verify(streamCommandsMock, never()).xGroupCreate(any(byte[].class), anyString(), any(), eq(true));
-        when(container.isRunning()).thenReturn(false);
-        config.handleReadError(new RuntimeException("stopped"));
-        config.shutdown();
+        assertThat(container.isRunning()).isFalse();
+        assertThat(realRedis.opsForStream().groups(key)).isEmpty();
+        assertThat(scheduler.getScheduledThreadPoolExecutor().getQueue()).isEmpty();
     }
 }
