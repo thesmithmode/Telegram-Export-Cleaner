@@ -16,6 +16,7 @@ import pytest
 
 import main as main_module
 from main import ExportWorker
+from account_router import ACCOUNT_STATUS_KEYS
 from .redis_fixture import redis_client
 
 
@@ -195,11 +196,11 @@ async def test_running_job_heartbeat_only_renews_its_own_reservation(redis_clien
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("invalid", [False, True])
-async def test_worker_liveness_tracks_session_state(tmp_path, monkeypatch, invalid):
+async def test_worker_liveness_tracks_session_state(tmp_path, monkeypatch, invalid, redis_client):
     worker = ExportWorker()
     worker.running = True
     worker.session_invalid = invalid
-    worker.control_redis = AsyncMock()
+    worker.control_redis = redis_client
     heartbeat = tmp_path / "heartbeat"
     heartbeat.touch()
     monkeypatch.setattr(worker, "_LIVENESS_FILE", heartbeat)
@@ -212,9 +213,10 @@ async def test_worker_liveness_tracks_session_state(tmp_path, monkeypatch, inval
 
     assert heartbeat.exists() is not invalid
     if invalid:
-        worker.control_redis.set.assert_awaited_once_with("worker:session_invalid", "1", ex=60)
+        assert await redis_client.get("worker:session_invalid") == "1"
+        assert 0 < await redis_client.ttl("worker:session_invalid") <= 60
     else:
-        worker.control_redis.set.assert_not_awaited()
+        assert not await redis_client.exists("worker:session_invalid")
 
 
 @pytest.mark.asyncio
@@ -226,19 +228,18 @@ async def test_worker_liveness_tracks_session_state(tmp_path, monkeypatch, inval
     (True, True, 0, 0, False, "active", "invalid"),
 ])
 async def test_dashboard_heartbeat_is_fresh_read_only_and_anonymous(
-        tmp_path, monkeypatch, disabled, revoked, primary_ms, reserve_ms, maintenance, primary, fallback):
+        tmp_path, monkeypatch, disabled, revoked, primary_ms, reserve_ms, maintenance, primary, fallback, redis_client):
     worker = ExportWorker()
     worker._LIVENESS_FILE = tmp_path / "heartbeat"
     worker.running = True
-    worker.control_redis = AsyncMock()
+    worker.control_redis = redis_client
     connected = SimpleNamespace(client=SimpleNamespace(is_connected=True), account="never expose")
     worker.router = SimpleNamespace(clients=[connected, None if disabled else connected],
                                     enabled=not disabled, fallback_invalid=revoked, local=[0, 0], retry_at=0)
     now = int(time.time() * 1000)
-    worker.control_redis.mget.return_value = [
-        str(now + primary_ms) if primary_ms else None, str(now + reserve_ms) if reserve_ms else None,
-        None, str(now + primary_ms) if maintenance else None,
-    ]
+    for key, deadline in zip(ACCOUNT_STATUS_KEYS, (primary_ms, reserve_ms, 0, primary_ms if maintenance else 0)):
+        if deadline:
+            await redis_client.set(key, str(now + deadline))
 
     async def stop(seconds):
         assert seconds == 10
@@ -247,10 +248,8 @@ async def test_dashboard_heartbeat_is_fresh_read_only_and_anonymous(
     monkeypatch.setattr("main.asyncio.sleep", stop)
     with patch("time.time", return_value=now / 1000):
         await worker._publish_liveness()
-    worker.control_redis.set.assert_awaited_once()
-    key, value = worker.control_redis.set.await_args.args
-    assert key == "worker:status:snapshot"
-    assert worker.control_redis.set.await_args.kwargs == {"ex": 35}
+    value = await redis_client.get("worker:status:snapshot")
+    assert 0 < await redis_client.ttl("worker:status:snapshot") <= 35
     data = json.loads(value)
     assert now // 1000 <= data.pop("generatedAt") <= int(time.time())
     assert data == {"primary": primary, "fallback": fallback, "maintenance": maintenance,
