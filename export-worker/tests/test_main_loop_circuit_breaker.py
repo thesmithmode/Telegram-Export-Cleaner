@@ -16,6 +16,7 @@ import pytest
 
 import main as main_module
 from main import ExportWorker
+from .redis_fixture import redis_client
 
 
 @pytest.fixture(autouse=True)
@@ -163,12 +164,14 @@ async def test_job_deadline_preserves_ambiguous_delivery_and_unblocks_queue(
 
 
 @pytest.mark.asyncio
-async def test_running_job_heartbeat_only_renews_its_own_reservation():
+async def test_running_job_heartbeat_only_renews_its_own_reservation(redis_client):
     from types import SimpleNamespace
 
     job = SimpleNamespace(task_id="running", user_id=42, source="bot")
     worker = ExportWorker()
-    worker.control_redis = AsyncMock()
+    worker.control_redis = redis_client
+    await redis_client.set("active_export:42", "running", ex=30)
+    redis_client.commands.clear()
 
     async def process(current):
         await worker.heartbeat(current.task_id)
@@ -179,14 +182,15 @@ async def test_running_job_heartbeat_only_renews_its_own_reservation():
     await worker.heartbeat(job.task_id)
 
     renewals = [
-        call.args for call in worker.control_redis.eval.await_args_list
-        if call.args[2] == "active_export:42"
+        call[1:] for call in redis_client.commands
+        if call[0] == "EVAL" and call[3] == "active_export:42"
     ]
     assert len(renewals) == 1
     script, keys, key, task, ttl = renewals[0]
     assert (keys, key, task, ttl) == (1, "active_export:42", "running", 3600)
     assert "redis.call('GET', KEYS[1]) == ARGV[1]" in script
     assert "redis.call('EXPIRE', KEYS[1], ARGV[2])" in script
+    assert await redis_client.ttl("active_export:42") > 3500
 
 
 @pytest.mark.asyncio
