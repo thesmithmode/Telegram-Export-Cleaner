@@ -235,7 +235,8 @@ jobs:
     # Use the same Redis major for the pre-SSH guard as in production.
     runs-on: ubuntu-24.04
     needs: [docker, prepare-legacy-cache]
-    timeout-minutes: 32
+    # Allow the optional 15-minute rehearsal before the normal release window.
+    timeout-minutes: 47
     permissions:
       contents: read
       packages: write
@@ -411,7 +412,7 @@ jobs:
         run: |
           [[ $TRIALS =~ ^[0-9:,]*$ ]]
           echo "CACHE_TRIALS=$TRIALS" >> "$GITHUB_ENV"
-          echo "CACHE_JOB_LEFT=$((1920 + CACHE_JOB_START - $(cut -d. -f1 /proc/uptime)))" >> "$GITHUB_ENV"
+          echo "CACHE_JOB_LEFT=$((2820 + CACHE_JOB_START - $(cut -d. -f1 /proc/uptime)))" >> "$GITHUB_ENV"
 
       - name: SSH Deploy
         # SECURITY: pinned to SHA to prevent supply-chain attack (tag can be moved).
@@ -424,7 +425,7 @@ jobs:
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SERVER_SSH_KEY }}
           envs: GH_TOKEN,GH_ACTOR,DEPLOY_BASE,CACHE_TRIALS,CACHE_JOB_LEFT
-          command_timeout: 25m
+          command_timeout: 30m
           script: |
             set -euo pipefail
             CACHE_BEGIN=$(cut -d. -f1 /proc/uptime)

@@ -120,7 +120,9 @@ prepare_legacy_cache
 CACHE_POLICY=migrate expect_preflight_failure "CACHE_TRIALS requires at least three measurements"
 (
   unset CACHE_POLICY
-  cache_time_left() { [[ $1 == 180 ]]; }
+  RELEASE_GUARD=queue_ttl
+  queue_ttl() { [[ $1 == --cache-ttl ]] && echo 3600; }
+  CACHE_BEGIN=$(( $(cache_now) - 120 ))
   deployment_cache_preflight
   [[ $CACHE_MODE == preserve && $CACHE_MIGRATION_SECONDS == 180 ]]
   docker run "${CACHE_FLAGS[@]}" "$CACHE_IMAGE" -B cache_migration.py "$CACHE_SHA" "worker" "$CACHE_MIGRATION_SECONDS" |

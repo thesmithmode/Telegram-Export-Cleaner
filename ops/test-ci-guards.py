@@ -16,6 +16,28 @@ TRACE = f'<skipped type="{ABORT}"><![CDATA[{ABORT}: {REASON}\n\tat test()]]></sk
 
 
 class CacheEvidenceTests(unittest.TestCase):
+    def test_release_deadline_counts_preparation_and_respects_queue_and_job(self):
+        workflow = (OPS.parent / ".github/workflows/build.yml").read_text()
+        deploy = workflow.split("name: Deploy to Production", 1)[1]
+        job = int(re.search(r"timeout-minutes: (\d+)", deploy)[1]) * 60
+        rehearsal, ssh = [int(m) * 60 for m in re.findall(r"command_timeout: (\d+)m", deploy)]
+        self.assertIn(f"CACHE_JOB_LEFT=$(({job} + CACHE_JOB_START", deploy)
+        subprocess.run(["bash", "-euc", """
+            source "$1/production-compose.sh"
+            source "$1/cache-deploy.sh"
+            CACHE_BEGIN=1000 CACHE_JOB_LEFT=$2 CACHE_MIGRATION_SECONDS=180 CACHE_RESTORE_SECONDS=60
+            RELEASE_GUARD=queue_ttl
+            queue_ttl() { [[ $1 == --cache-ttl ]] && echo "$QUEUE_TTL"; }
+            cache_now() { echo 1120; }
+            cache_set_deadline
+            (( CACHE_END <= CACHE_BEGIN + $3 ))
+            QUEUE_TTL=1440 cache_time_left 180
+            if QUEUE_TTL=1439 cache_time_left 180; then exit 1; fi
+            CACHE_JOB_LEFT=1589
+            cache_set_deadline
+            if QUEUE_TTL=3600 cache_time_left 180; then exit 1; fi
+        """, "bash", OPS, str(job - rehearsal - 120), str(ssh)], check=True)
+
     def test_failed_trial_preserves_timeout_without_parsing_partial_output(self):
         result = subprocess.run(["bash", "-euc", """
             source "$1/cache-trials.sh"

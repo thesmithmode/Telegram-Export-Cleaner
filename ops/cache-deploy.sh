@@ -156,9 +156,10 @@ print(worker["image"], int(env["EXPORT_MIN_FREE_DISK_MB"]))
 }
 
 cache_set_deadline() {
-  local remaining=$((CACHE_JOB_LEFT - 30))
-  if (( remaining > 1500 )); then remaining=1500; fi
-  CACHE_END=$((CACHE_BEGIN + remaining))
+  local remaining=$CACHE_JOB_LEFT
+  # Count backup and pulls against the same SSH window. Reserve time for exit.
+  if (( remaining > 1800 )); then remaining=1800; fi
+  CACHE_END=$((CACHE_BEGIN + remaining - 30))
 }
 
 deployment_cache_preflight() {
