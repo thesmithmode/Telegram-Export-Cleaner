@@ -534,9 +534,15 @@ class TestStagingDurability:
         assert not await redis_client.sismember("staging:jobs", "review")
         evals = [cmd for cmd in redis_client.commands if cmd[0] == "EVAL"]
         assert len(evals) == 5
-        assert evals[-1][4] == consumer.queue_name + "_recovery_review"
-        assert evals[-1][5:] == ("3", 1000, 30 * 24 * 60 * 60)
-        assert "max_recovery_attempts_exceeded" in evals[-1][1]
+        express = (consumer.staging_express_name, consumer.express_queue_name)
+        normal = (consumer.staging_name, consumer.queue_name)
+        subscription = (consumer.staging_subscription_name, consumer.subscription_queue_name)
+        assert [cmd[3:5] for cmd in evals] == [express, express, normal, normal, subscription]
+        for cmd in evals:
+            assert cmd[2] == 3
+            assert cmd[5] == consumer.queue_name + "_recovery_review"
+            assert cmd[6:] == ("3", 1000, 30 * 24 * 60 * 60)
+            assert "max_recovery_attempts_exceeded" in cmd[1]
 
     @pytest.mark.asyncio
     async def test_mark_job_completed_untracks_and_removes_staging(self, redis_client):

@@ -196,25 +196,31 @@ async def test_running_job_heartbeat_only_renews_its_own_reservation(redis_clien
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("invalid", [False, True])
-async def test_worker_liveness_tracks_session_state(tmp_path, monkeypatch, invalid, redis_client):
+async def test_worker_liveness_tracks_session_state(tmp_path, invalid, redis_client):
     worker = ExportWorker()
     worker.running = True
     worker.session_invalid = invalid
     worker.control_redis = redis_client
     heartbeat = tmp_path / "heartbeat"
-    heartbeat.touch()
-    monkeypatch.setattr(worker, "_LIVENESS_FILE", heartbeat)
-
-    async def stop(_):
-        worker.running = False
-
-    with patch("main.asyncio.sleep", new=stop):
-        await worker._publish_liveness()
+    worker._LIVENESS_FILE = heartbeat
+    if invalid:
+        heartbeat.touch()
+    task = asyncio.create_task(worker._publish_liveness())
+    try:
+        async with asyncio.timeout(3):
+            while heartbeat.exists() == invalid or (invalid and not await redis_client.exists("worker:status:snapshot")):
+                await asyncio.sleep(0.01)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
 
     assert heartbeat.exists() is not invalid
     if invalid:
         assert await redis_client.get("worker:session_invalid") == "1"
-        assert 0 < await redis_client.ttl("worker:session_invalid") <= 60
+        assert 57 <= await redis_client.ttl("worker:session_invalid") <= 60
+        flags = [cmd for cmd in redis_client.commands if cmd[:2] == ("SET", "worker:session_invalid")]
+        assert len(flags) == 1
     else:
         assert not await redis_client.exists("worker:session_invalid")
 

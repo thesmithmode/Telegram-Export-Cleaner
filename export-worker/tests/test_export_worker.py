@@ -54,21 +54,32 @@ async def test_late_progress_card_reconciled_with_queue_reference(redis_client, 
     await redis.aclose()
 
 
-@pytest.mark.parametrize("redis_offline", [False, True])
-async def test_progress_final_edit_uses_concurrent_java_card(redis_client, redis_offline):
+@pytest.mark.parametrize("first_message", [None, 77])
+@pytest.mark.parametrize("redis_offline", [False, True], ids=["write-denied", "disconnected"])
+async def test_progress_final_edit_uses_concurrent_java_card(redis_client, redis_offline, first_message):
     redis = redis_client
     worker = ExportWorker()
     worker.control_redis = redis
     worker.java_client = _make_mock_java_client()
     job = ExportRequest(task_id="progress", user_id=42, user_chat_id=123, chat_id=100)
     tracker = await worker._create_tracker(job)
-    worker.java_client.send_progress_update.side_effect = [77 if redis_offline else None, 77, 55]
-    await redis.execute_command("ACL", "SETUSER", "default", "-set")
-    try:
-        await tracker.start(total=100)
-        assert not await redis.exists("queue_msg:progress")
-    finally:
-        await redis.execute_command("ACL", "SETUSER", "default", "+set")
+    worker.java_client.send_progress_update.side_effect = [first_message, 77, 55]
+    if redis_offline:
+        await redis.connection_pool.disconnect()
+        offline = redis.socket_path.rename(redis.socket_path.with_suffix(".offline"))
+        try:
+            with pytest.raises(RedisConnectionError):
+                await redis.ping()
+            await tracker.start(total=100)
+        finally:
+            offline.rename(redis.socket_path)
+    else:
+        await redis.execute_command("ACL", "SETUSER", "default", "-set")
+        try:
+            await tracker.start(total=100)
+        finally:
+            await redis.execute_command("ACL", "SETUSER", "default", "+set")
+    assert not await redis.exists("queue_msg:progress")
     await redis.set("queue_msg:progress", "123:55")
     await tracker.finalize(100)
     assert tracker.message_id == 55
@@ -2836,30 +2847,35 @@ class TestCancelBeforeStart:
 class TestActiveProcessingJobHelpers:
 
     @pytest.mark.asyncio
-    async def test_set_active_processing_job(self):
+    async def test_set_active_processing_job(self, redis_client):
         worker = ExportWorker()
-        worker.control_redis = AsyncMock()
-        worker.control_redis.eval = AsyncMock(return_value=1)
-
+        worker.control_redis = redis_client
         await worker.set_active_processing_job("export_abc123")
-
-        worker.control_redis.eval.assert_awaited_once()
-        script, num_keys, key, task_id, ttl = worker.control_redis.eval.await_args.args
+        script, num_keys, key, task_id, ttl = redis_client.only_command("EVAL")
         assert "current ~= ARGV[1]" in script
         assert (num_keys, key, task_id, ttl) == (1, "active_processing_job", "export_abc123", "180")
+        assert await redis_client.get(key) == task_id
+        assert 179 <= await redis_client.ttl(key) <= 180
+        await redis_client.expire(key, 30)
+        await worker.set_active_processing_job("another")
+        assert await redis_client.get(key) == task_id
+        assert 0 < await redis_client.ttl(key) <= 30
+        await worker.set_active_processing_job(task_id)
+        assert 179 <= await redis_client.ttl(key) <= 180
 
     @pytest.mark.asyncio
-    async def test_clear_active_processing_job(self):
+    async def test_clear_active_processing_job(self, redis_client):
         worker = ExportWorker()
-        worker.control_redis = AsyncMock()
-        worker.control_redis.eval = AsyncMock(return_value=1)
-
+        worker.control_redis = redis_client
+        await redis_client.set("active_processing_job", "export_abc123")
+        await worker.clear_active_processing_job("another")
+        assert await redis_client.get("active_processing_job") == "export_abc123"
+        redis_client.commands.clear()
         await worker.clear_active_processing_job("export_abc123")
-
-        worker.control_redis.eval.assert_awaited_once()
-        script, num_keys, key, expected = worker.control_redis.eval.await_args.args
+        script, num_keys, key, expected = redis_client.only_command("EVAL")
         assert "GET', KEYS[1]) == ARGV[1]" in script
         assert (num_keys, key, expected) == (1, "active_processing_job", "export_abc123")
+        assert not await redis_client.exists(key)
 
     @pytest.mark.asyncio
     async def test_set_active_processing_job_no_redis(self):

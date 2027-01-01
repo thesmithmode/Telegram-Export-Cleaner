@@ -467,7 +467,7 @@ class TestExportLines:
         await cache.store_messages(123, [_make_msg(1, text="First draft")], topic_id=7)
         await cache._db.execute("UPDATE messages SET format_version=0, formatted_line=NULL, filter_text=NULL")
         await cache._db.commit()
-        async def wait_for_backfill():
+        async def wait_for_writer():
             while not cache._write_lock._waiters:
                 await asyncio.sleep(0)
 
@@ -476,7 +476,10 @@ class TestExportLines:
 
         async with cache._write_transaction():
             first = asyncio.create_task(read())
-            await asyncio.wait_for(wait_for_backfill(), 5)
+            await asyncio.wait_for(wait_for_writer(), 5)  # _touch is first in the FIFO.
+        # Reacquire behind _touch, before the reader can write its derived fields.
+        async with cache._write_transaction():
+            await asyncio.wait_for(wait_for_writer(), 5)  # Now blocked in backfill.
             await cache.store_messages(123, [_make_msg(1, text="Final revision")], topic_id=7)
         assert await asyncio.wait_for(first, 5) == ["20250101 First draft"]
         # The first stream can validly serve its earlier snapshot. Future ones must agree

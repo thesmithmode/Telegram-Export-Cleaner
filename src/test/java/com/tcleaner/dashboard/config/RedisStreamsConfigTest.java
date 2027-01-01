@@ -22,7 +22,10 @@ import ch.qos.logback.core.AppenderBase;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tcleaner.dashboard.service.ingestion.ExportEventIngestionService;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.support.StaticListableBeanFactory;
+import com.tcleaner.dashboard.repository.BotUserRepository;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.data.redis.connection.stream.MapRecord;
 import org.springframework.data.redis.stream.StreamMessageListenerContainer;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
@@ -32,9 +35,15 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import static org.awaitility.Awaitility.await;
 import static org.assertj.core.api.Assertions.assertThat;
 
+@SpringBootTest
 @DisplayName("RedisStreamsConfig — ensureConsumerGroup")
 class RedisStreamsConfigTest {
 
+    @Autowired
+    private ObjectProvider<ExportEventIngestionService> services;
+    @Autowired
+    private BotUserRepository users;
+    private final long userId = UUID.randomUUID().getMostSignificantBits() & Long.MAX_VALUE;
     private StatsStreamProperties props;
     private RedisStreamsConfig config;
     private final ThreadPoolTaskScheduler scheduler = new ThreadPoolTaskScheduler();
@@ -76,6 +85,7 @@ class RedisStreamsConfigTest {
         scheduler.destroy();
         if (realRedis != null && key != null) realRedis.delete(java.util.List.of(key, key + ":saved"));
         if (realFactory != null) realFactory.destroy();
+        users.deleteById(userId);
     }
 
     @Nested
@@ -127,7 +137,7 @@ class RedisStreamsConfigTest {
 
     private StreamMessageListenerContainer<String, MapRecord<String, String, String>> startReader() {
         scheduler.initialize();
-        var services = new StaticListableBeanFactory().getBeanProvider(ExportEventIngestionService.class);
+        assertThat(services.getObject()).isNotNull();
         var consumer = new StatsStreamConsumer(new ObjectMapper(), realRedis, props, services, scheduler);
         logger.setLevel(Level.DEBUG);
         appender.start();
@@ -142,7 +152,7 @@ class RedisStreamsConfigTest {
     @Test
     void readFailureDoesNotCancelSubscriptionAndRetainedEventIsDelivered() {
         config.ensureConsumerGroup();
-        realRedis.opsForStream().add(key, Map.of("payload", "{}"));
+        publishProfile();
         realRedis.rename(key, key + ":saved");
         realRedis.opsForValue().set(key, "wrong type");
         assertReadRecovery(false);
@@ -150,8 +160,16 @@ class RedisStreamsConfigTest {
 
     @Test
     void missingGroupIsRecreatedBeforeReadingRetainedEvent() {
-        realRedis.opsForStream().add(key, Map.of("payload", "{}"));
+        publishProfile();
         assertReadRecovery(true);
+    }
+
+    private void publishProfile() {
+        assertThat(users.existsById(userId)).isFalse();
+        String payload = """
+                {"type":"bot_user.seen","bot_user_id":%d,"username":"retained_user"}
+                """.formatted(userId);
+        realRedis.opsForStream().add(key, Map.of("payload", payload));
     }
 
     private void assertReadRecovery(boolean groupMissing) {
@@ -170,6 +188,8 @@ class RedisStreamsConfigTest {
             var groups = realRedis.opsForStream().groups(key);
             assertThat(groups).hasSize(1);
             assertThat(groups.get(0).consumerCount()).isOne();
+            assertThat(users.findById(userId)).hasValueSatisfying(user ->
+                    assertThat(user.getUsername()).isEqualTo("retained_user"));
             assertThat(realRedis.opsForStream().pending(key, props.group()).getTotalPendingMessages()).isZero();
         });
         assertThat(readFailures()).isOne();
@@ -205,7 +225,7 @@ class RedisStreamsConfigTest {
 
     @Test
     void shutdownDuringBackoffDoesNotRecreateGroup() {
-        realRedis.opsForStream().add(key, Map.of("payload", "{}"));
+        publishProfile();
         var container = startReader();
         await().atMost(Duration.ofSeconds(5)).until(() -> readFailures() == 1);
         config.shutdown();
