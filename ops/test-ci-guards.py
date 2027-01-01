@@ -162,6 +162,17 @@ class CacheEvidenceTests(unittest.TestCase):
 
 
 class CiGuards(unittest.TestCase):
+    def test_native_redis_jobs_use_ubuntu_with_redis_seven(self):
+        for name in ("python-tests", "ci", "build"):
+            workflow = (OPS.parent / f".github/workflows/{name}.yml").read_text()
+            jobs = re.split(r"(?m)^  [\w-]+:\s*$", workflow)
+            native = [job for job in jobs if "apt-get install -y redis-server" in job]
+            self.assertTrue(native, name)
+            for job in native:
+                with self.subTest(workflow=name, job=job.splitlines()[:2]):
+                    self.assertRegex(job, r"(?m)^    runs-on: ubuntu-24[.]04$")
+                    self.assertIn("redis-server --version | grep -Eq 'v=7[.]'", job)
+
     def test_third_party_actions_are_pinned_to_commits(self):
         workflows = OPS.parent / ".github/workflows"
         unpinned = []
