@@ -24,7 +24,25 @@ class CacheEvidenceTests(unittest.TestCase):
         self.assertIn("restore_seconds", script)
         self.assertIn("peak_extra_bytes", script)
         self.assertLess(script.index("watcher.start()"), script.index("m.migrate("))
-        self.assertGreater(script.index("watcher.join()"), script.index("output = subprocess.check_output(command"))
+        self.assertGreater(script.index("watcher.join()"), script.index("process.communicate()"))
+
+    @unittest.skipUnless(sys.platform == "linux", "cache image uses Linux")
+    def test_rehearsal_counts_unlinked_temporary_files_once(self):
+        script = (OPS / "check-cache-image.sh").read_text()
+        sample = "def allocated():" + script.split("def allocated():", 1)[1].split("baseline = allocated()", 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "messages.db"
+            path.touch()
+            scope = dict(path=path, Path=Path, os=os, child=None)
+            exec(sample, scope)
+            allocated = scope["allocated"]
+            before = allocated()
+            with tempfile.TemporaryFile(dir=tmp) as scratch:
+                scratch.write(bytes(65536))
+                scratch.flush()
+                with os.fdopen(os.dup(scratch.fileno()), "rb"):
+                    self.assertEqual(allocated() - before, os.fstat(scratch.fileno()).st_blocks * 512)
+            self.assertEqual(allocated(), before)
 
     def test_require_exact_completed_phases(self):
         from cache_test_gate import complete

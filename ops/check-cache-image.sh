@@ -79,14 +79,34 @@ def fail(state, phase):
     save(state, phase)
 m.record = fail
 # Sample allocated blocks on this bind mount only, including temporary SQLite files.
+child = None
 def allocated():
-    total = 0
+    blocks = {}
+    def count(file):
+        info = file.stat()
+        blocks[info.st_dev, info.st_ino] = info.st_blocks
+
     for file in path.parent.rglob("*"):
         try:
-            total += file.stat().st_blocks * 512
+            count(file)
         except FileNotFoundError:
             pass
-    return total
+    # VACUUM unlinks its temporary file while the blocks are still in use.
+    # Inspect only this rehearsal and its child, never unrelated processes.
+    active = child
+    for pid in [os.getpid()] + ([active.pid] if active is not None else []):
+        try:
+            descriptors = list(Path(f"/proc/{pid}/fd").iterdir())
+        except FileNotFoundError:
+            continue
+        for fd in descriptors:
+            try:
+                target = fd.readlink()
+                if target.parent == path.parent and target.name.endswith(" (deleted)"):
+                    count(fd)
+            except FileNotFoundError:
+                pass
+    return sum(blocks.values()) * 512
 baseline = allocated()
 samples = [baseline]
 stop = threading.Event()
@@ -107,8 +127,13 @@ restored = time.monotonic()
 m.record = save
 assert preflight() == "pending"
 start_success = time.monotonic()
-output = subprocess.check_output(command, text=True)
+with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as process:
+    child = process
+    output, _ = process.communicate()
+    child = None
+    assert process.returncode == 0, output
 end = time.monotonic()
+assert watcher.is_alive(), "disk monitor stopped unexpectedly"
 stop.set()
 watcher.join()
 print(output, end="")
