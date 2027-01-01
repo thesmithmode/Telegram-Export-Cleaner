@@ -92,6 +92,30 @@ class CacheDeployTests(unittest.TestCase):
         """], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_cache_preflight_reports_stage_without_configuration(self):
+        script = r"""
+            set -euo pipefail
+            source "$LIBRARY"
+            source "$(dirname "$LIBRARY")/cache-deploy.sh"
+            BACKUP_LOCKFILE="$HOST_DATA_PATH/lock"
+            PREV_WORKER_ID=previous CACHE_SHA=revision CACHE_TRIALS=
+            candidate_compose() {
+              printf '{"services":{"python-worker":{"image":"worker","environment":{"CACHE_DB_PATH":"/data/cache/messages.db","EXPORT_MIN_FREE_DISK_MB":"512","PRIVATE":"private-value"},"volumes":[{"type":"bind","source":"%s/cache","target":"/data/cache"}]}}}' "$HOST_DATA_PATH"
+            }
+            docker() { printf 'sha256:%064d\n' 0; }
+            cache_image_schema() { printf '%064d\n' 0; }
+            cache_previous_compatible() { return 1; }
+            deployment_cache_preflight
+        """
+        with tempfile.TemporaryDirectory() as root:
+            for stage in ("cache path", "previous worker schema"):
+                result = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                        env=dict(os.environ, LIBRARY=str(LIBRARY), HOST_DATA_PATH=root))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(stage, result.stderr)
+                self.assertNotIn("private-value", result.stderr + result.stdout)
+                (Path(root) / "cache").mkdir(exist_ok=True)
+
     def test_cache_trials_require_three_sufficient_runs(self):
         with tempfile.TemporaryDirectory() as volume:
             (Path(volume) / "messages.db").write_bytes(bytes(1048577))

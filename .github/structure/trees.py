@@ -81,6 +81,30 @@ def _receiver(node, data):
     return None
 
 
+def _java_signature(node, data):
+    parameters = node.child_by_field_name('parameters')
+    if parameters is None:
+        return ''
+    types = []
+    for parameter in parameters.named_children:
+        if parameter.type not in {'formal_parameter', 'spread_parameter'}:
+            continue
+        type_node = parameter.child_by_field_name('type')
+        if type_node is None:
+            type_node = next((child for child in parameter.named_children
+                              if child.type not in {'modifiers', 'variable_declarator', 'marker_annotation', 'annotation'}), None)
+        if type_node is None:
+            continue
+        dimensions = parameter.child_by_field_name('dimensions')
+        text = re.sub(r'\s+', '', _text(type_node, data))
+        if dimensions:
+            text += re.sub(r'\s+', '', _text(dimensions, data))
+        if parameter.type == 'spread_parameter':
+            text += '[]'
+        types.append(text)
+    return '(' + ','.join(types) + ')'
+
+
 def _flow(node, data):
     complexity = 1
     nesting = 0
@@ -101,7 +125,7 @@ def _flow(node, data):
     return {'function_lines': _span(node), 'complexity': complexity, 'nesting': nesting}
 
 
-def _collect(root, data, offset=0):
+def _collect(root, data, offset=0, java=False):
     results = []
     classes = []
 
@@ -121,6 +145,8 @@ def _collect(root, data, offset=0):
             if owner is not None:
                 owner[2] += 1
             receiver = _receiver(node, data)
+            if java and kind in {'method_declaration', 'constructor_declaration'}:
+                name += _java_signature(node, data)
             next_scope = (*scope, *((receiver,) if receiver else ()), name)
             results.append(('.'.join(next_scope), node.start_point.row + 1 + offset, _flow(node, data)))
             next_owner = None
@@ -144,7 +170,7 @@ def measure(path: str, data: bytes):
         return
     root = _parse(extension, data, path)
     if extension != '.svelte':
-        yield from _collect(root, data)
+        yield from _collect(root, data, java=extension == '.java')
         return
     for node in root.named_children:
         if node.type != 'script_element':

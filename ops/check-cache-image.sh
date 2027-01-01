@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Disposable CI volume. No production credentials, mounts, or Telegram requests.
 set -euo pipefail
+source ops/production-compose.sh
 source ops/cache-deploy.sh
 : "${RUNNER_TEMP:?}" "${WORKER_IMAGE:?}" "${GITHUB_SHA:?}"
 old=$(mktemp -d)
@@ -13,10 +14,27 @@ git archive "$OLD_REVISION" export-worker src/main/resources/redis | tar -x -C "
 docker buildx build --load --build-context "redis-scripts=$old/src/main/resources/redis" \
   -t cache-previous:ci "$old/export-worker"
 PREV_WORKER_ID=$(docker image inspect --format '{{.Id}}' cache-previous:ci)
-CACHE_SCHEMA=$(cache_image_schema "$WORKER_IMAGE")
-cache_previous_compatible
-CACHE_VOLUME=$(mktemp -d)
-sudo chown 999:999 "$CACHE_VOLUME"
+DEPLOY_ROOT=$(mktemp -d)
+DEPLOY_CANDIDATE=$DEPLOY_ROOT
+HOST_DATA_PATH=$DEPLOY_ROOT
+CACHE_VOLUME="$HOST_DATA_PATH/cache"
+BACKUP_LOCKFILE="$DEPLOY_ROOT/backup.lock"
+CACHE_SHA=$GITHUB_SHA
+CACHE_JOB_LEFT=1800
+CACHE_BEGIN=$(cache_now)
+CACHE_TRIALS=
+cp docker-compose.prod.yml "$DEPLOY_CANDIDATE/"
+printf 'HOST_DATA_PATH=%s\nIMAGE_TAG=%s\n' "$HOST_DATA_PATH" "${WORKER_IMAGE##*:}" > "$DEPLOY_CANDIDATE/.env"
+sudo install -d -o 999 -g 999 -m 700 "$CACHE_VOLUME"
+expect_preflight_failure() {
+  local output
+  if output=$(deployment_cache_preflight 2>&1); then
+    echo "Expected cache preflight to refuse $1" >&2
+    exit 1
+  fi
+  printf '%s\n' "$output"
+  [[ $output == *"$1"* ]]
+}
 flags=(--rm -i --read-only --network none --no-healthcheck --user 999:999 --cpus 0.5
   --memory 768m --tmpfs /tmp:size=32m -e SQLITE_TMPDIR=/data/cache --entrypoint python
   -e TELEGRAM_API_ID=1 -e TELEGRAM_API_HASH=test_hash_for_ci -e TELEGRAM_PHONE_NUMBER=+1234567890
@@ -59,6 +77,10 @@ if sys.argv[1] == "0":
 PY
 }
 worker "$PREV_WORKER_ID" 0
+sudo chmod 750 "$CACHE_VOLUME"
+expect_preflight_failure "volume permissions"
+sudo chmod 700 "$CACHE_VOLUME"
+expect_preflight_failure "CACHE_TRIALS requires at least three measurements"
 docker run "${flags[@]}" "$WORKER_IMAGE" -B - "$GITHUB_SHA" <<'PY' | tee "$RUNNER_TEMP/cache-rehearsal.jsonl"
 import json, os, subprocess, sys, threading, time
 from pathlib import Path
@@ -145,6 +167,8 @@ print(json.dumps(dict(before=before, after=path.stat().st_size, failed_run_with_
                       restore_seconds=restored-restore_start, peak_extra_bytes=max(samples)-baseline,
                       migration=end-start_success)))
 PY
+deployment_cache_preflight
+[[ $CACHE_MODE == incremental && $CACHE_IMAGE == "$(docker image inspect --format '{{.Id}}' "$WORKER_IMAGE")" ]]
 worker "$WORKER_IMAGE" 1
 cache_previous_compatible installed
 worker "$PREV_WORKER_ID" 2

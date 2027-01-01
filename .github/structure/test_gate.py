@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import gate
+from trees import measure
 
 
 class Limits(unittest.TestCase):
@@ -31,6 +32,18 @@ class Limits(unittest.TestCase):
         after = before + [('f', 191, {'function_lines': 81})]
         self.assertEqual(list(gate.regressions(before, after)),
                          [('f', 191, 'function_lines', 0, 81, 80)])
+
+    def test_java_overloads_compare_by_parameter_types(self):
+        def source(first, second, first_name='a', second_name='b'):
+            return ('class C {\n' + f'void f(int {first_name}) {{\n' + 'x();\n' * first + '}\n'
+                    + f'void f(String {second_name}) {{\n' + 'x();\n' * second + '}\n}').encode()
+
+        before = list(measure('C.java', source(98, 88)))
+        unchanged = list(measure('C.java', source(98, 88, 'renamed', 'other')))
+        after = list(measure('C.java', source(87, 89)))
+        self.assertFalse(list(gate.regressions(before, unchanged)))
+        self.assertEqual(list(gate.regressions(before, after)),
+                         [('C.f(String)', 91, 'function_lines', 90, 91, 80)])
 
     def test_warnings_do_not_block_but_ci_rejects_growth(self):
         row = ('app.py', 'C', 3, 'methods', 85, 86, 30)

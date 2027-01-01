@@ -26,7 +26,7 @@ def regressions(before, after):
     for key, items in by_metric(after).items():
         name, metric = key
         limit = LIMITS[metric]
-        # Match overloads by descending size per metric, independent of source order.
+        # Match repeated declarations with the same identity independently of source order.
         old = sorted(previous[key], reverse=True)
         for index, (value, line) in enumerate(sorted(items, reverse=True)):
             prior = old[index][0] if index < len(old) else 0

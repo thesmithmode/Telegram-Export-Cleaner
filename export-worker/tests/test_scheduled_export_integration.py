@@ -1,8 +1,11 @@
 import json
 import sqlite3
 from contextlib import closing
+from email.parser import BytesParser
+from email.policy import default
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from urllib.parse import parse_qs
 
 import httpx
 import pytest
@@ -627,6 +630,53 @@ async def test_ack_storage_failure_recovers_success_without_resending(tmp_path, 
         assert not journal.pending()
         assert not journal.pending_scheduled_acks()
         assert routes.count("sendDocument") == routes.count("ack") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [2, 11])
+async def test_busy_file_only_multifile_message(tmp_path, monkeypatch, count):
+    monkeypatch.setattr(java_client.settings, "CACHE_DB_PATH", str(tmp_path / "cache.db"))
+    monkeypatch.setattr(java_client.settings, "EXPORT_TEMP_DIR", str(tmp_path))
+    monkeypatch.setattr(java_client, "TELEGRAM_MAX_FILE_SIZE_BYTES", 4)
+    monkeypatch.setattr("scheduled_delivery.asyncio.sleep", AsyncMock())
+    path = tmp_path / "report.txt"
+    path.write_text("x" * (4 * count))
+    payload = SimpleNamespace(task_id="run", user_id=42, subscription_id=7)
+    calls = []
+    groups = []
+    explanation = "Токены не списаны"
+
+    async def transport(request):
+        route = request.url.path.rsplit("/", 1)[-1]
+        calls.append(route)
+        if route == "prepare":
+            return httpx.Response(503, json={"code": "SQLITE_BUSY", "retryable": True})
+        if route in ("file-only", "run"):
+            return httpx.Response(200, json={"status": "file_only", "text": explanation})
+        if route == "sendMediaGroup":
+            body = await request.aread()
+            message = BytesParser(policy=default).parsebytes(
+                b"Content-Type: " + request.headers["content-type"].encode() + b"\r\n\r\n" + body)
+            media = json.loads(next(part.get_content() for part in message.iter_parts()
+                                    if part.get_param("name", header="content-disposition") == "media"))
+            groups.append(media)
+            return httpx.Response(200, json={"ok": True, "result": [
+                {"message_id": len(groups) * 100 + i} for i in range(len(media))]})
+        if route == "sendMessage":
+            assert parse_qs((await request.aread()).decode())["text"] == [explanation]
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 999}})
+        raise AssertionError(route)
+
+    client = JavaBotClient(max_retries=0)
+    await client.aclose()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+        client._http_client = http
+        assert await client._scheduled_export(payload, str(path), path.name, True)
+    assert calls.count("prepare") == 3
+    assert calls.count("file-only") == 1
+    assert [len(group) for group in groups] == ([2] if count == 2 else [9, 2])
+    assert all("caption" not in item for group in groups for item in group)
+    assert [route for route in calls if route.startswith("send")] == ["sendMediaGroup"] * len(groups) + ["sendMessage"]
 
 
 @pytest.mark.asyncio

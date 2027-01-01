@@ -19,8 +19,8 @@ class TreeMetricsTests(unittest.TestCase):
   void empty() {}
 }''')
         self.assertEqual(found['Example'], (1, {'class_lines': 9, 'methods': 2}))
-        self.assertEqual(found['Example.run'], (2, {'function_lines': 6, 'complexity': 3, 'nesting': 2}))
-        self.assertEqual(found['Example.empty'][1]['complexity'], 1)
+        self.assertEqual(found['Example.run(boolean)'], (2, {'function_lines': 6, 'complexity': 3, 'nesting': 2}))
+        self.assertEqual(found['Example.empty()'][1]['complexity'], 1)
 
     def test_callback_and_recovered_syntax(self):
         found = metrics('app.js', 'items.map(x => x ? 1 : 0);')
