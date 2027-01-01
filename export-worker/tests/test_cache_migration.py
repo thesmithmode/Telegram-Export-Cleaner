@@ -65,6 +65,20 @@ def rows(path):
         return {name: sorted(db.execute(f"SELECT * FROM {name}")) for name, in tables}
 
 
+def test_keep_legacy_checks_without_replacing_or_rebuilding(legacy, monkeypatch):
+    import cache_migration as migration
+    before, inode = rows(legacy), legacy.stat().st_ino
+    monkeypatch.setenv("CACHE_KEEP_LEGACY", "1")
+    assert migration.preflight(legacy, False) == "preserve"
+    assert run_migration(legacy) == "preserved"
+    assert legacy.stat().st_ino == inode and rows(legacy) == before and mode(legacy) == 0
+    assert migration.load(legacy) is None
+    with closing(sqlite3.connect(legacy)) as db:
+        db.execute("CREATE TABLE unexpected(x)")
+    with pytest.raises(migration.Refused, match="schema objects"):
+        run_migration(legacy)
+
+
 async def test_cutover_preserves_every_row_and_repeat_skips(legacy, capsys):
     before, size = rows(legacy), legacy.stat().st_size
     assert run_migration(legacy) == "migrated"

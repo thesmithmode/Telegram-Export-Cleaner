@@ -16,6 +16,33 @@ TRACE = f'<skipped type="{ABORT}"><![CDATA[{ABORT}: {REASON}\n\tat test()]]></sk
 
 
 class CacheEvidenceTests(unittest.TestCase):
+    def test_failed_trial_preserves_timeout_without_parsing_partial_output(self):
+        result = subprocess.run(["bash", "-euc", """
+            source "$1/cache-trials.sh"
+            CACHE_FLAGS=() CACHE_IMAGE=image CACHE_SHA=sha DEPLOY_CANDIDATE=$1/..
+            docker() {
+                echo '{"phase":"preparing","step":"backup"}'
+                echo 'TimeoutError: budget' >&2
+                return 1
+            }
+            cache_trial_result /unused 1082
+        """, "bash", OPS], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("TimeoutError: budget", result.stderr)
+        self.assertNotIn("KeyError", result.stderr)
+
+    def test_regular_release_blocks_unfinished_migration_before_drain(self):
+        result = subprocess.run(["bash", "-euc", """
+            source "$1/cache-deploy.sh"
+            unset CACHE_POLICY
+            cache_prepare() { CACHE_MODE=pending CACHE_VOLUME=/unused; }
+            cache_calibrate() { return 0; }
+            deployment_cache_preflight
+        """, "bash", OPS], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("migration requires explicit release", result.stderr)
+
     def test_retry_revalidates_automatic_trials_for_each_image(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

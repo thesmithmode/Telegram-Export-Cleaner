@@ -197,6 +197,9 @@ def authorize(state: State, stats: dict, candidate: Path) -> None:
 def switch(path: Path, sha: str, worker: str, budget: int) -> str:
     previous = load(path)
     mode, stats = inspect_source(path)
+    if os.getenv("CACHE_KEEP_LEGACY") == "1":
+        require(previous is None and mode == 0, "unexpected legacy state")
+        return "preserved"
     if previous:
         resume(previous, mode)
         if mode == 0 and previous.phase != "armed":
@@ -258,6 +261,10 @@ def preflight(path: Path, fresh: bool) -> str:
     if int.from_bytes(header[52:56], "big"):
         require(int.from_bytes(header[64:68], "big"), "unsupported mode")
         return "incremental"
+    if os.getenv("CACHE_KEEP_LEGACY") == "1":
+        require(state is None, "unexpected legacy journal")
+        space(path, live_size(path), 0)
+        return "preserve"
     space(path, live_size(path), 4)
     return "legacy"
 

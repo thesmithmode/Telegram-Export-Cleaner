@@ -372,7 +372,7 @@ jobs:
           strip_components: 0
 
       - name: Measure legacy cache migration before drain
-        if: ${{ vars.CACHE_TRIALS == '' }}
+        if: ${{ vars.CACHE_MIGRATION_SHA == github.sha && vars.CACHE_TRIALS == '' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_ACTOR: ${{ github.actor }}
@@ -403,11 +403,11 @@ jobs:
             source "$DEPLOY_CANDIDATE/ops/production-compose.sh"
             source "$DEPLOY_CANDIDATE/ops/cache-deploy.sh"
             source "$DEPLOY_CANDIDATE/ops/cache-trials.sh"
-            cache_measure_release
+            CACHE_POLICY=migrate cache_measure_release
 
       - name: Bound offline work by remaining job time
         env:
-          TRIALS: ${{ vars.CACHE_TRIALS }}
+          TRIALS: ${{ vars.CACHE_MIGRATION_SHA == github.sha && vars.CACHE_TRIALS || '' }}
         run: |
           [[ $TRIALS =~ ^[0-9:,]*$ ]]
           echo "CACHE_TRIALS=$TRIALS" >> "$GITHUB_ENV"
@@ -429,6 +429,7 @@ jobs:
             set -euo pipefail
             CACHE_BEGIN=$(cut -d. -f1 /proc/uptime)
             CACHE_SHA=${{ github.sha }}
+            CACHE_POLICY=${{ vars.CACHE_MIGRATION_SHA == github.sha && 'migrate' || 'keep' }}
             CACHE_TRIALS=${CACHE_TRIALS:-}
             cd "$DEPLOY_BASE"
 

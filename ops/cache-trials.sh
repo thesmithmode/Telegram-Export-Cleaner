@@ -1,3 +1,15 @@
+cache_trial_result() {
+  local sandbox=$1 target=$2 output
+  output=$(docker run "${CACHE_FLAGS[@]}" -i --mount "type=bind,src=$sandbox,dst=/data/cache" \
+      "$CACHE_IMAGE" -B - "$CACHE_SHA" "$target" < "$DEPLOY_CANDIDATE/ops/cache-trial.py") || return 1
+  python3 -c '
+import json, math, sys
+record = json.loads(sys.stdin.readlines()[-1])
+print(json.dumps(record), file=sys.stderr)
+print(math.ceil(record["migration"]), math.ceil(record["restore_seconds"]),
+      record["before"] // 1048576, sep=":")' <<< "$output"
+}
+
 # The rehearsal mounts only a disposable sibling of the cache on the same filesystem.
 cache_run_trials() (
   set -euo pipefail
@@ -13,14 +25,7 @@ cache_run_trials() (
   cache_container_flags
   for trial in 1 2 3; do
     echo "Cache rehearsal $trial/3 ($target MiB)" >&2
-    result=$(docker run "${CACHE_FLAGS[@]}" -i --mount "type=bind,src=$sandbox,dst=/data/cache" \
-      "$CACHE_IMAGE" -B - "$CACHE_SHA" "$target" < "$DEPLOY_CANDIDATE/ops/cache-trial.py" |
-      python3 -c '
-import json, math, sys
-record = json.loads(sys.stdin.readlines()[-1])
-print(json.dumps(record), file=sys.stderr)
-print(math.ceil(record["migration"]), math.ceil(record["restore_seconds"]),
-      record["before"] // 1048576, sep=":")')
+    result=$(cache_trial_result "$sandbox" "$target") || return 1
     measurements+=${measurements:+,}$result
   done
   printf '%s\n' "$measurements"
