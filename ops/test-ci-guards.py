@@ -16,6 +16,23 @@ TRACE = f'<skipped type="{ABORT}"><![CDATA[{ABORT}: {REASON}\n\tat test()]]></sk
 
 
 class CacheEvidenceTests(unittest.TestCase):
+    def test_retry_revalidates_automatic_trials_for_each_image(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "messages.db").write_bytes(b"x")
+            (root / ".cache-trials").write_text("sha image 3:1:1,5:2:1,2:4:1\n")
+            subprocess.run(["bash", "-euc", """
+                source "$1/cache-deploy.sh"
+                DEPLOY_CANDIDATE=$2 CACHE_VOLUME=$2 CACHE_SHA=sha CACHE_IMAGE=other CACHE_TRIALS=
+                cache_time_left() { return 0; }
+                if cache_calibrate; then exit 1; fi
+                if cache_calibrate; then exit 1; fi
+                CACHE_IMAGE=image
+                cache_calibrate
+                CACHE_SHA=other
+                if cache_calibrate; then exit 1; fi
+            """, "bash", OPS, root], check=True)
+
     def test_auto_trials_require_complete_matching_release_and_cover_wal(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

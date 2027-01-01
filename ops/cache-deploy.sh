@@ -19,13 +19,13 @@ cache_refusal() {
 cache_calibrate() {
   local run elapsed restore size actual
   local -a trials
-  local sha image
-  if [[ -z $CACHE_TRIALS && -n ${DEPLOY_CANDIDATE:-} && -f $DEPLOY_CANDIDATE/.cache-trials ]]; then
-    read -r sha image CACHE_TRIALS < "$DEPLOY_CANDIDATE/.cache-trials" || return 1
+  local sha image measurements="$CACHE_TRIALS"
+  if [[ -z $measurements && -n ${DEPLOY_CANDIDATE:-} && -f $DEPLOY_CANDIDATE/.cache-trials ]]; then
+    read -r sha image measurements < "$DEPLOY_CANDIDATE/.cache-trials" || return 1
     [[ $sha == "$CACHE_SHA" && $image == "$CACHE_IMAGE" ]] ||
       { cache_refusal "trial release mismatch"; return 1; }
   fi
-  IFS=, read -ra trials <<< "$CACHE_TRIALS"
+  IFS=, read -ra trials <<< "$measurements"
   (( ${#trials[@]} >= 3 )) || { cache_refusal "CACHE_TRIALS requires at least three measurements"; return 1; }
   cache_measure_bytes || return 1
   actual=$CACHE_LIVE_BYTES

@@ -4,16 +4,26 @@ set -euo pipefail
 source ops/production-compose.sh
 source ops/cache-deploy.sh
 : "${RUNNER_TEMP:?}" "${WORKER_IMAGE:?}" "${GITHUB_SHA:?}"
-old=$(mktemp -d)
+build_baseline() {
+  local old
+  old=$(mktemp -d) || return 1
+  git archive "$1" export-worker src/main/resources/redis | tar -x -C "$old" || return 1
+  docker buildx build --load --build-context "redis-scripts=$old/src/main/resources/redis" \
+    -t "cache-previous:$1" "$old/export-worker" >&2 || return 1
+  docker image inspect --format '{{.Id}}' "cache-previous:$1"
+}
 if [[ $GITHUB_REF != refs/heads/main ]]; then
   OLD_REVISION=$(git rev-parse refs/remotes/origin/main)
 elif [[ ! $OLD_REVISION =~ ^[0-9a-f]{40}$ || $OLD_REVISION =~ ^0+$ ]]; then
   OLD_REVISION=$(git rev-parse HEAD^)
 fi
-git archive "$OLD_REVISION" export-worker src/main/resources/redis | tar -x -C "$old"
-docker buildx build --load --build-context "redis-scripts=$old/src/main/resources/redis" \
-  -t cache-previous:ci "$old/export-worker"
-PREV_WORKER_ID=$(docker image inspect --format '{{.Id}}' cache-previous:ci)
+# The first main release with the migration failed before cutover.
+legacy_revision=0dacd7928985a60da6ce6bd8767843f57433fa79
+PREV_WORKER_ID=$(build_baseline "$legacy_revision")
+previous_main=$PREV_WORKER_ID
+if [[ $OLD_REVISION != "$legacy_revision" ]]; then
+  previous_main=$(build_baseline "$OLD_REVISION")
+fi
 DEPLOY_ROOT=$(mktemp -d)
 DEPLOY_CANDIDATE=$DEPLOY_ROOT
 HOST_DATA_PATH=$DEPLOY_ROOT
@@ -93,9 +103,15 @@ docker run "${flags[@]}" "$WORKER_IMAGE" -B - "$GITHUB_SHA" < ops/cache-trial.py
 deployment_cache_preflight
 [[ $CACHE_MODE == incremental && $CACHE_IMAGE == "$(docker image inspect --format '{{.Id}}' "$WORKER_IMAGE")" ]]
 worker "$WORKER_IMAGE" 1
-sudo -n bash -euc '
-  source ops/cache-deploy.sh
-  CACHE_VOLUME=$1 PREV_WORKER_ID=$2 CACHE_SCHEMA=$3
-  cache_previous_compatible installed
-' bash "$CACHE_VOLUME" "$PREV_WORKER_ID" "$CACHE_SCHEMA"
-worker "$PREV_WORKER_ID" 2
+check_rollback() {
+  sudo -n bash -euc '
+    source ops/cache-deploy.sh
+    CACHE_VOLUME=$1 PREV_WORKER_ID=$2 CACHE_SCHEMA=$3
+    cache_previous_compatible installed
+  ' bash "$CACHE_VOLUME" "$1" "$CACHE_SCHEMA"
+  worker "$1" "$2"
+}
+check_rollback "$PREV_WORKER_ID" 2
+if [[ $previous_main != "$PREV_WORKER_ID" ]]; then
+  check_rollback "$previous_main" 3
+fi
