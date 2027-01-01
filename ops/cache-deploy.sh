@@ -219,6 +219,7 @@ deployment_cache_migrate() {
     return 0
   fi
   deployment_cache_idle || return 1
+  cache_no_owners || return 1
   if docker run "${CACHE_FLAGS[@]}" "$CACHE_IMAGE" -B cache_migration.py \
       "$CACHE_SHA" "$CANDIDATE_WORKER_ID" "$CACHE_RESTORE_SECONDS" --confirm-previous; then
     CACHE_START_BLOCKED=0
@@ -268,6 +269,7 @@ cache_recover_checkpoint() {
 cache_finish_interrupted() {
   [[ -n ${CACHE_RECOVERY_WORKER:-} ]] || return 0
   CANDIDATE_WORKER_ID="$CACHE_RECOVERY_WORKER" deployment_cache_migrate "$CACHE_RECOVERY_IMAGE" || return 1
+  unset CACHE_COPY_START
   CACHE_START_BLOCKED=0
   if [[ $CACHE_MODE != fresh && $CACHE_MODE != preserve ]]; then CACHE_MODE=incremental; fi
   CACHE_FLAGS+=(-e CACHE_CHECK_ONLY=1)

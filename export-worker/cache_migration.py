@@ -194,12 +194,18 @@ def authorize(state: State, stats: dict, candidate: Path) -> None:
     check_time()
 
 
+def verify_preserved(path: Path) -> str:
+    require(load(path) is None, "unexpected legacy state")
+    mode, _ = inspect_source(path)
+    require(mode == 0, "unexpected legacy state")
+    return "preserved"
+
+
 def switch(path: Path, sha: str, worker: str, budget: int) -> str:
+    if os.getenv("CACHE_KEEP_LEGACY") == "1":
+        return verify_preserved(path)
     previous = load(path)
     mode, stats = inspect_source(path)
-    if os.getenv("CACHE_KEEP_LEGACY") == "1":
-        require(previous is None and mode == 0, "unexpected legacy state")
-        return "preserved"
     if previous:
         resume(previous, mode)
         if mode == 0 and previous.phase != "armed":
@@ -274,6 +280,8 @@ def confirm_previous(path: Path, sha: str, worker: str) -> str:
     private(root, directory=True)
     private(root / "lock")
     with locked(root / "lock"), locked(path):
+        if os.getenv("CACHE_KEEP_LEGACY") == "1":
+            return verify_preserved(path)
         state = load(path)
         require(state and state.sha == sha and state.worker == worker, "different operation")
         require(state.phase in {"preparing", "ready", "restored"}, "unsafe phase")

@@ -79,6 +79,28 @@ def test_keep_legacy_checks_without_replacing_or_rebuilding(legacy, monkeypatch)
         run_migration(legacy)
 
 
+def test_keep_legacy_rollback_rechecks_source(legacy, monkeypatch):
+    import cache_migration as migration
+
+    def timeout(db):
+        raise TimeoutError
+
+    before = rows(legacy)
+    monkeypatch.setenv("CACHE_KEEP_LEGACY", "1")
+    with monkeypatch.context() as fault:
+        fault.setattr(migration, "integrity", timeout)
+        with pytest.raises(TimeoutError):
+            run_migration(legacy)
+        with pytest.raises(TimeoutError):
+            migration.confirm_previous(legacy, "a"*40, "b"*64)
+    assert migration.confirm_previous(legacy, "a"*40, "b"*64) == "preserved"
+    assert migration.load(legacy) is None and rows(legacy) == before
+    with closing(sqlite3.connect(legacy)) as db:
+        db.execute("CREATE TABLE unexpected(x)")
+    with pytest.raises(migration.Refused, match="schema objects"):
+        migration.confirm_previous(legacy, "a"*40, "b"*64)
+
+
 async def test_cutover_preserves_every_row_and_repeat_skips(legacy, capsys):
     before, size = rows(legacy), legacy.stat().st_size
     assert run_migration(legacy) == "migrated"
@@ -335,6 +357,10 @@ def test_confirm_previous_requires_exact_unstarted_operation(legacy, monkeypatch
     monkeypatch.setattr(migration, "rebuild", lambda _: (_ for _ in ()).throw(OSError()))
     with pytest.raises(OSError):
         run_migration(legacy)
+    with monkeypatch.context() as keep:
+        keep.setenv("CACHE_KEEP_LEGACY", "1")
+        with pytest.raises(migration.Refused, match="unexpected legacy state"):
+            migration.confirm_previous(legacy, "a"*40, "b"*64)
     with pytest.raises(ValueError):
         migration.confirm_previous(legacy, "a"*40, "c"*64)
     assert migration.confirm_previous(legacy, "a"*40, "b"*64) == "released"

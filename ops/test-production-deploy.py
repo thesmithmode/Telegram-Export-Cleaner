@@ -492,10 +492,12 @@ echo ok
                 deployment_cache_migrate() {
                     [[ $CANDIDATE_WORKER_ID == unstarted && $1 == old ]] || return 1
                     echo recovering
+                    CACHE_COPY_START=1
                     "$OUTCOME"
                 }
                 candidate_compose() {
                     echo removed-worker
+                    [[ ! -v CACHE_COPY_START ]] || exit 98
                     [[ $CACHE_MODE == incremental && $CACHE_START_BLOCKED == 0 ]] || exit 99
                 }
                 rollback() {
