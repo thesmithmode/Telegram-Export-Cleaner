@@ -8,24 +8,22 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
-import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
-import static org.mockito.Mockito.mock;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@SuppressWarnings("unchecked")
 class ConversionContractTest {
     private final MockMvc mvc = MockMvcBuilders.standaloneSetup(
             new TelegramController(new TelegramExporter(new ObjectMapper(), new MessageProcessor()),
-                    mock(ObjectProvider.class), new SimpleMeterRegistry()),
-            new WorkerBotController((ObjectProvider<BotExportStatusNotifier>) mock(ObjectProvider.class)))
+                    new StaticListableBeanFactory().getBeanProvider(com.tcleaner.dashboard.events.StatsStreamPublisher.class), new SimpleMeterRegistry()),
+            new WorkerBotController(new StaticListableBeanFactory().getBeanProvider(BotExportStatusNotifier.class)))
             .setControllerAdvice(new ApiExceptionHandler()).build();
 
     @ParameterizedTest

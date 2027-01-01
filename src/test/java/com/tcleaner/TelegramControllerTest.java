@@ -1,115 +1,66 @@
 package com.tcleaner;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tcleaner.api.ApiExceptionHandler;
 import com.tcleaner.api.TelegramController;
+import com.tcleaner.core.MessageProcessor;
 import com.tcleaner.core.TelegramExporter;
-import io.micrometer.core.instrument.MeterRegistry;
+import com.tcleaner.dashboard.events.StatsStreamPublisher;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
-import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
-import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
-import org.springframework.boot.test.context.TestConfiguration;
-import org.springframework.context.annotation.Bean;
-import org.springframework.context.annotation.Import;
-import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import org.springframework.mock.web.MockMultipartFile;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
-import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
-import java.io.Writer;
+import java.nio.charset.StandardCharsets;
 
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.doAnswer;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
-@WebMvcTest(TelegramController.class)
-@AutoConfigureMockMvc(addFilters = false)
-@Import({SecurityConfig.class, ApiExceptionHandler.class, WebConfig.class,
-         TelegramControllerTest.MeterRegistryTestConfig.class})
-@DisplayName("TelegramController")
 class TelegramControllerTest {
-
-    @TestConfiguration
-    static class MeterRegistryTestConfig {
-        // @WebMvcTest не подгружает Actuator autoconfig → MeterRegistry bean
-        // отсутствует. SimpleMeterRegistry — in-memory replacement без зависимостей.
-        @Bean
-        MeterRegistry meterRegistry() {
-            return new SimpleMeterRegistry();
-        }
-    }
-
-    @MockitoBean
-    private TelegramExporter mockExporter;
-
-    // IdempotencyKeyFilter требует StringRedisTemplate; в @WebMvcTest auto-config Redis
-    // не поднимается, поэтому подставляем мок.
-    @MockitoBean
-    private StringRedisTemplate stringRedisTemplate;
-
-    @Autowired
-    private MockMvc mockMvc;
+    private final MockMvc mockMvc = MockMvcBuilders.standaloneSetup(new TelegramController(
+            new TelegramExporter(new ObjectMapper(), new MessageProcessor()),
+            new StaticListableBeanFactory().getBeanProvider(StatsStreamPublisher.class),
+            new SimpleMeterRegistry())).setControllerAdvice(new ApiExceptionHandler()).build();
 
     @Test
     void workerLinkModePassesThroughTheConversionEndpoint() throws Exception {
-        doAnswer(invocation -> {
-            invocation.getArgument(2, Writer.class).write("[guide](https://example.com/guide)");
-            return 1;
-        }).when(mockExporter).processStream(any(), any(), any(), eq(true));
-
-        MockMultipartFile file = new MockMultipartFile("file", "test.json", "application/json", "{}".getBytes());
-        MvcResult result = mockMvc.perform(multipart("/api/convert").file(file).param("taskId", "worker").param("preserveLinks", "true"))
-                .andExpect(request().asyncStarted())
-                .andReturn();
-
-        mockMvc.perform(asyncDispatch(result))
-                .andExpect(status().isOk())
-                .andExpect(content().string("[guide](https://example.com/guide)\n##OK##"));
+        String json = """
+                {"messages":[{"date":"2026-04-04T10:00:00","text":"read the guide",
+                  "rendered_text":"read the [guide](https://example.com/hidden)"}]}
+                """;
+        MockMultipartFile file = new MockMultipartFile("file", "test.json", "application/json", json.getBytes(StandardCharsets.UTF_8));
+        var result = mockMvc.perform(multipart("/api/convert").file(file).param("taskId", "worker").param("preserveLinks", "true"))
+                .andExpect(request().asyncStarted()).andReturn();
+        String output = "20260404 read the [guide](https://example.com/hidden)\n\n##OK##";
+        mockMvc.perform(asyncDispatch(result)).andExpect(status().isOk())
+                .andExpect(header().longValue("Content-Length", output.getBytes(StandardCharsets.UTF_8).length))
+                .andExpect(content().string(output));
     }
 
     @Test
-    @DisplayName("Успешный асинхронный стриминг")
-    void testSuccessfulStreaming() throws Exception {
-        doAnswer(inv -> {
-            Writer w = inv.getArgument(2);
-            w.write("HELLO FROM ASYNC");
-            return 1;
-        }).when(mockExporter).processStream(any(), any(), any(), eq(false));
-
-        MockMultipartFile file = new MockMultipartFile("file", "test.json", "application/json", "{}".getBytes());
-
-        // Выполняем запрос. ОЖИДАЕМ, что асинхронный процесс начнется.
-        MvcResult mvcResult = mockMvc.perform(multipart("/api/convert").file(file))
-                .andExpect(request().asyncStarted())
-                .andReturn();
-
-        // Дожидаемся завершения и проверяем результат
-        mockMvc.perform(asyncDispatch(mvcResult))
-                .andExpect(status().isOk())
-                .andExpect(header().longValue("Content-Length", 16))
-                .andExpect(content().string("HELLO FROM ASYNC"));
+    void successfulStreamingCountsUtf8Bytes() throws Exception {
+        String json = "{\"messages\":[{\"date\":\"2026-04-04T10:00:00\",\"text\":\"Привет\"}]}";
+        MockMultipartFile file = new MockMultipartFile("file", "test.json", "application/json", json.getBytes(StandardCharsets.UTF_8));
+        var result = mockMvc.perform(multipart("/api/convert").file(file))
+                .andExpect(request().asyncStarted()).andReturn();
+        String output = "20260404 Привет\n";
+        mockMvc.perform(asyncDispatch(result)).andExpect(status().isOk())
+                .andExpect(header().longValue("Content-Length", output.getBytes(StandardCharsets.UTF_8).length))
+                .andExpect(content().string(output));
     }
 
     @Test
-    @DisplayName("Пустой файл возвращает 400")
-    void testEmptyFile() throws Exception {
-        MockMultipartFile file = new MockMultipartFile("file", "test.json", "application/json", new byte[0]);
-        mockMvc.perform(multipart("/api/convert").file(file))
+    void emptyFileReturnsBadRequest() throws Exception {
+        mockMvc.perform(multipart("/api/convert").file(new MockMultipartFile("file", new byte[0])))
                 .andExpect(status().isBadRequest());
     }
 
     @Test
-    @DisplayName("Health check работает")
-    void testHealth() throws Exception {
-        mockMvc.perform(get("/api/health"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.status").value("UP"));
+    void healthReturnsUp() throws Exception {
+        mockMvc.perform(get("/api/health")).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("UP"));
     }
 }
