@@ -682,3 +682,42 @@ async def test_unconfirmed_preparation_never_forces_file_only(status, body):
     post = AsyncMock(return_value=response)
     assert await prepare_scheduled(post, "/root", {}, {}) is response
     post.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_lost_file_only_response_replays_caption_without_duplicate_send(tmp_path, monkeypatch, caplog):
+    from export_timing import measure_export
+    caplog.set_level("INFO", logger="export_timing")
+    monkeypatch.setattr(java_client.settings, "CACHE_DB_PATH", str(tmp_path / "cache.db"))
+    monkeypatch.setattr("scheduled_delivery.asyncio.sleep", AsyncMock())
+    path = tmp_path / "report.txt"
+    path.write_text("original export")
+    payload = SimpleNamespace(task_id="replay", user_id=42, subscription_id=7)
+    calls = []
+    terminal = {"status": "file_only", "text": "no tokens charged"}
+
+    async def transport(request):
+        route = request.url.path.split("/")[-1]
+        calls.append(route)
+        if route == "prepare" and "file-only" not in calls:
+            return httpx.Response(503, json={"code": "SQLITE_BUSY", "retryable": True})
+        if route == "file-only":
+            raise httpx.ReadTimeout("lost response after commit", request=request)
+        if route in ("prepare", "replay"):
+            return httpx.Response(200, json=terminal)
+        assert route == "sendDocument"
+        body = await request.aread()
+        assert b"no tokens charged" in body and b"original export" in body
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 112}})
+
+    client = JavaBotClient(max_retries=0)
+    await client.aclose()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+        client._http_client = http
+        with pytest.raises(DeliveryCheckUnavailable):
+            await client._scheduled_export(payload, str(path), path.name, True)
+        assert "sendDocument" not in calls
+        with measure_export(payload):
+            assert await client._scheduled_export(payload, str(path), path.name, True)
+    assert calls.count("sendDocument") == calls.count("file-only") == 1
+    assert "recap_fallback_sent=1" in caplog.text

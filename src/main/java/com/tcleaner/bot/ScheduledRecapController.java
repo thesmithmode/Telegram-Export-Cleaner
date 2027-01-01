@@ -45,16 +45,16 @@ public class ScheduledRecapController {
     public ResponseEntity<Map<String, String>> fileOnly(@RequestBody FileOnly request) {
         if (request.owner() <= 0 || request.subscriptionId() <= 0 || request.taskId() == null
                 || request.taskId().isBlank()) return ResponseEntity.badRequest().build();
-        return transactions.run("file_only", this, () -> {
+        return transactions.prepare("file_only", this, () -> {
             var result = service.fileOnly(request.owner(), request.subscriptionId(), request.taskId());
-            if (!result.status().equals("file_only")
-                    || schedules.fileOnly(request.owner(), request.subscriptionId(), request.taskId())) {
-                return ResponseEntity.ok(Map.of("status", result.status()));
-            }
-            var language = users.getLanguage(request.owner()).flatMap(BotLanguage::fromCode).orElse(BotLanguage.EN);
-            return ResponseEntity.ok(Map.of("status", "file_only", "text",
-                    i18n.msg(language, "bot.ai.scheduled_error_unknown")));
-        });
+            return response(request.owner(), result.status(), result.recapUnavailable());
+        }, java.util.function.Function.identity());
+    }
+
+    private ResponseEntity<Map<String, String>> response(long owner, String status, boolean recapUnavailable) {
+        if (!recapUnavailable || !status.equals("file_only")) return ResponseEntity.ok(Map.of("status", status));
+        var language = users.getLanguage(owner).flatMap(BotLanguage::fromCode).orElse(BotLanguage.EN);
+        return ResponseEntity.ok(Map.of("status", status, "text", i18n.msg(language, "bot.ai.scheduled_error_unknown")));
     }
 
     public record Prepare(long owner, long subscriptionId, String taskId, String text, boolean tooLarge) { }
@@ -76,7 +76,7 @@ public class ScheduledRecapController {
     public ResponseEntity<Map<String, String>> prepare(@RequestBody Prepare request) {
         if (request.owner() <= 0 || request.subscriptionId() <= 0 || request.taskId() == null || request.taskId().isBlank()) return ResponseEntity.badRequest().build();
         if (!request.tooLarge() && request.text() == null) return ResponseEntity.badRequest().build();
-        return transactions.prepare(this, () -> service.prepare(request.owner(), request.subscriptionId(),
+        return transactions.prepare("prepare", this, () -> service.prepare(request.owner(), request.subscriptionId(),
                 request.taskId(), request.text(), request.tooLarge()), prepared -> start(request, prepared));
     }
 
@@ -91,7 +91,7 @@ public class ScheduledRecapController {
                 return ResponseEntity.ok(Map.of("status", "failed"));
             }
         }
-        return ResponseEntity.ok(Map.of("status", prepared.status()));
+        return response(request.owner(), prepared.status(), prepared.recapUnavailable());
     }
 
     @GetMapping("/{taskId}/current")
@@ -120,7 +120,13 @@ public class ScheduledRecapController {
 
     private ResponseEntity<Map<String, String>> readResult(String taskId, long owner) {
         var result = store.find(owner, taskId);
-        if (result.isEmpty()) return store.terminal(owner, taskId).map(value -> ResponseEntity.ok(Map.of("status", value.status().equals("file_only") && !schedules.validTask(owner, value.scheduleId(), taskId) ? "cancelled" : value.status()))).orElseGet(() -> ResponseEntity.notFound().build());
+        if (result.isEmpty()) {
+            return store.terminal(owner, taskId).map(value -> {
+                String status = value.status();
+                if (status.equals("file_only") && !schedules.validTask(owner, value.scheduleId(), taskId)) status = "cancelled";
+                return response(owner, status, value.recapUnavailable());
+            }).orElseGet(() -> ResponseEntity.notFound().build());
+        }
         var row = result.get();
         if ((!row.status().equals("delivered"))
                 && !schedules.current(owner, new ScheduledRecaps.Dispatch(row.revision(), row.run()))) {

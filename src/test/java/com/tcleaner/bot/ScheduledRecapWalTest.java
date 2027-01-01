@@ -41,6 +41,7 @@ class ScheduledRecapWalTest {
     @MockitoBean TelegramExporter exporter;
     @MockitoBean ScheduledRecapGenerator generator;
     @Autowired SubscriptionService subscriptions;
+    @Autowired ScheduledRecaps schedules;
     @Autowired ChatUpserter chats;
     @Autowired BotUserUpserter users;
     @Autowired ExportJobProducer producer;
@@ -107,17 +108,52 @@ class ScheduledRecapWalTest {
     @Test void fileOnlyIsTerminalAndRevocationStillWins() {
         var request = dispatch(43);
         var fallback = new ScheduledRecapController.FileOnly(43, request.subscriptionId(), request.taskId());
-        assertThat(controller.fileOnly(fallback).getBody()).containsEntry("status", "file_only").containsKey("text");
-        assertThat(controller.prepare(request).getBody()).containsEntry("status", "file_only");
+        var first = controller.fileOnly(fallback).getBody();
+        assertThat(first).containsEntry("status", "file_only").containsKey("text");
+        assertThat(schedules.claim(43, request.subscriptionId(), request.taskId())).isEmpty();
+        db.update("DELETE FROM ai_schedules WHERE owner=43");
+        assertThat(controller.prepare(request).getBody()).isEqualTo(first);
+        assertThat(controller.fileOnly(fallback).getBody()).isEqualTo(first);
+        assertThat(controller.get(request.taskId(), 43).getBody()).isEqualTo(first);
         subscriptions.pause(request.subscriptionId());
         assertThat(controller.fileOnly(fallback).getBody()).containsEntry("status", "cancelled");
         verifyNoInteractions(generator);
     }
 
+    @Test void earlierLegacyClaimPreventsFileOnlyRecovery() {
+        var request = dispatch(50);
+        assertThat(schedules.claim(50, request.subscriptionId(), request.taskId())).isPresent();
+        var fallback = new ScheduledRecapController.FileOnly(50, request.subscriptionId(), request.taskId());
+        assertThat(controller.fileOnly(fallback).getBody()).containsOnly(entry("status", "cancelled"));
+        assertThat(db.queryForObject("SELECT count(*) FROM scheduled_terminal WHERE owner=50", Integer.class)).isZero();
+        verifyNoInteractions(generator);
+    }
+
+    @Test void normalFileOnlyStaysSilentAcrossRecovery() {
+        var request = dispatch(48);
+        db.update("DELETE FROM ai_schedules WHERE owner=48");
+        var fallback = new ScheduledRecapController.FileOnly(48, request.subscriptionId(), request.taskId());
+        assertThat(controller.fileOnly(fallback).getBody()).containsOnly(entry("status", "file_only"));
+        assertThat(controller.prepare(request).getBody()).containsOnly(entry("status", "file_only"));
+        verifyNoInteractions(generator);
+    }
+
+    @Test void registrationDoesNotWaitForManualMaterialization(@Autowired com.tcleaner.ai.AiVault vault) throws Exception {
+        var request = dispatch(49);
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            // Synchronized methods lock the service instance, not Spring's transaction proxy.
+            synchronized (org.springframework.test.util.AopTestUtils.getUltimateTargetObject(vault)) {
+                var result = executor.submit(() -> controller.prepare(request));
+                assertThat(result.get(4, TimeUnit.SECONDS).getBody()).containsEntry("status", "pending");
+            }
+        }
+    }
+
     @Test void writerIsHeldBeforeReadsAndConnectionSettingsAreRestored() throws Exception {
-        try (var other = db.getDataSource().getConnection(); var statement = other.createStatement()) {
-            statement.execute("PRAGMA busy_timeout=0");
-            retry.prepare(this, () -> {
+        // Use a disposable contender so a zero timeout cannot leak into the application pool.
+        try (var other = java.sql.DriverManager.getConnection("jdbc:sqlite:" + temp.resolve("wal.db") + "?busy_timeout=0");
+             var statement = other.createStatement()) {
+            retry.prepare("prepare", this, () -> {
                 assertThat(db.queryForObject("PRAGMA busy_timeout", Integer.class)).isEqualTo(5000);
                 em.unwrap(org.hibernate.Session.class).doWork(connection -> {
                     var bound = org.springframework.jdbc.datasource.DataSourceUtils.getConnection(db.getDataSource());
@@ -165,7 +201,7 @@ class ScheduledRecapWalTest {
         var attempts = new java.util.concurrent.atomic.AtomicInteger();
         var busy = new org.springframework.dao.DataAccessResourceFailureException("busy",
                 new org.sqlite.SQLiteException("snapshot", org.sqlite.SQLiteErrorCode.SQLITE_BUSY_SNAPSHOT));
-        assertThatThrownBy(() -> retry.prepare(this, () -> {
+        assertThatThrownBy(() -> retry.prepare("prepare", this, () -> {
             assertThat(db.queryForObject("SELECT last_task FROM ai_schedules WHERE owner=45", String.class)).isNull();
             db.update("UPDATE ai_schedules SET last_task=? WHERE owner=45", request.taskId());
             if (attempts.incrementAndGet() == 1) throw busy;

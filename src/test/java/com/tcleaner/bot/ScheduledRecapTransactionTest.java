@@ -49,10 +49,8 @@ class ScheduledRecapTransactionTest {
 
     @Test void timeoutReleasesOnlyUnsentWorkAndRejectsLateCompletion() {
         var db = RecapPassesTest.database(temp);
-        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/ai-analysis.sql"),
-                new ClassPathResource("db/changelog/scheduled-result.sql"),
-                new ClassPathResource("db/changelog/scheduled-result-retry.sql"),
-                new ClassPathResource("db/changelog/scheduled-result-offered.sql")).execute(db.getDataSource());
+        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/ai-analysis.sql")).execute(db.getDataSource());
+        ScheduledResultStoreTest.installSchema(db.getDataSource());
         var vault = RecapPassesTest.vault(db);
         var store = new ScheduledResultStore(db);
         var quota = new RecapQuota(db, vault);
@@ -82,9 +80,8 @@ class ScheduledRecapTransactionTest {
 
     @Test void ackRollsBackQuotaAndAnswerWhenResultUpdateFails() {
         var db = RecapPassesTest.database(temp);
-        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/ai-analysis.sql"),
-                new ClassPathResource("db/changelog/scheduled-result.sql"),
-                new ClassPathResource("db/changelog/scheduled-result-retry.sql"), new ClassPathResource("db/changelog/scheduled-result-offered.sql")).execute(db.getDataSource());
+        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/ai-analysis.sql")).execute(db.getDataSource());
+        ScheduledResultStoreTest.installSchema(db.getDataSource());
         var vault = RecapPassesTest.vault(db);
         var store = spy(new ScheduledResultStore(db));
         var quota = new RecapQuota(db, vault);
@@ -121,9 +118,8 @@ class ScheduledRecapTransactionTest {
     }
     @Test void restartRecoversPersistedCheckpoint() {
         var db = RecapPassesTest.database(temp);
-        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/ai-analysis.sql"),
-                new ClassPathResource("db/changelog/scheduled-result.sql"),
-                new ClassPathResource("db/changelog/scheduled-result-retry.sql"), new ClassPathResource("db/changelog/scheduled-result-offered.sql")).execute(db.getDataSource());
+        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/ai-analysis.sql")).execute(db.getDataSource());
+        ScheduledResultStoreTest.installSchema(db.getDataSource());
         var firstVault = RecapPassesTest.vault(db);
         String export = firstVault.register(1, "text".getBytes());
         var firstStore = new ScheduledResultStore(db);
@@ -155,10 +151,8 @@ class ScheduledRecapTransactionTest {
 
     @Test void cancellationReleasesOnlyAnAnswerNeverOfferedToWorker() {
         var db = RecapPassesTest.database(temp);
-        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/ai-analysis.sql"),
-                new ClassPathResource("db/changelog/scheduled-result.sql"),
-                new ClassPathResource("db/changelog/scheduled-result-retry.sql"),
-                new ClassPathResource("db/changelog/scheduled-result-offered.sql")).execute(db.getDataSource());
+        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/ai-analysis.sql")).execute(db.getDataSource());
+        ScheduledResultStoreTest.installSchema(db.getDataSource());
         var vault = RecapPassesTest.vault(db);
         var store = new ScheduledResultStore(db);
         var quota = new RecapQuota(db, vault);

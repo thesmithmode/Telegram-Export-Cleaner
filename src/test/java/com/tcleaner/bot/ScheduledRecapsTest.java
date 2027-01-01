@@ -96,9 +96,7 @@ class ScheduledRecapsTest {
 
     @Test
     void configuringAiAfterDispatchKeepsOnlyTheCurrentFile() {
-        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/scheduled-result.sql"),
-                new ClassPathResource("db/changelog/scheduled-result-retry.sql"),
-                new ClassPathResource("db/changelog/scheduled-result-offered.sql")).execute(db.getDataSource());
+        ScheduledResultStoreTest.installSchema(db.getDataSource());
         var store = new ScheduledResultStore(db);
         var service = new ScheduledRecapService(store, recaps, vault);
         recaps.save(42, 7, null, null, null);

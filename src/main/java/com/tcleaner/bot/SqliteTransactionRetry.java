@@ -56,8 +56,8 @@ final class SqliteTransactionRetry {
         return execute(operation, monitor, action, Function.identity(), false);
     }
 
-    <T, R> R prepare(Object monitor, Supplier<T> action, Function<T, R> committed) {
-        return execute("prepare", monitor, action, committed, true);
+    <T, R> R prepare(String operation, Object monitor, Supplier<T> action, Function<T, R> committed) {
+        return execute(operation, monitor, action, committed, true);
     }
 
     private <T, R> R execute(String operation, Object monitor, Supplier<T> action,

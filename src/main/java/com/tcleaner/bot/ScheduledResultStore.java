@@ -91,14 +91,23 @@ public class ScheduledResultStore {
         return db.update("UPDATE scheduled_results SET retry_id=? WHERE owner=? AND export_id=? AND status='preparing'", recoveryId, owner, exportId) == 1;
     }
 
-    record Terminal(long scheduleId, String status) { }
+    record Terminal(long scheduleId, String status, boolean recapUnavailable) {
+        Terminal(long scheduleId, String status) { this(scheduleId, status, false); }
+    }
 
     public Optional<Terminal> terminal(long owner, String task) {
-        return db.query("SELECT schedule_id,status FROM scheduled_terminal WHERE owner=? AND task=?", (rs, i) -> new Terminal(rs.getLong(1), rs.getString(2)), owner, task).stream().findFirst();
+        return db.query("SELECT schedule_id,status,recap_unavailable FROM scheduled_terminal WHERE owner=? AND task=?", (rs, i) -> new Terminal(rs.getLong(1), rs.getString(2), rs.getBoolean(3)), owner, task).stream().findFirst();
     }
 
     public void terminal(long owner, long scheduleId, String task, String status) {
-        db.update("INSERT INTO scheduled_terminal(owner,task,schedule_id,status) VALUES(?,?,?,?) ON CONFLICT(owner,task) DO NOTHING", owner, task, scheduleId, status);
+        terminal(owner, scheduleId, task, status, false);
+    }
+
+    void terminal(long owner, long scheduleId, String task, String status, boolean recapUnavailable) {
+        db.update("""
+                INSERT INTO scheduled_terminal(owner,task,schedule_id,status,recap_unavailable)
+                VALUES(?,?,?,?,?) ON CONFLICT(owner,task) DO NOTHING
+                """, owner, task, scheduleId, status, recapUnavailable);
     }
 
     public boolean expireOrphan(long owner, String task) {

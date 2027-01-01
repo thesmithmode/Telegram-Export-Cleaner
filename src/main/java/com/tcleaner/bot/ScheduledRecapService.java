@@ -17,7 +17,11 @@ public class ScheduledRecapService {
         this.store = store; this.schedules = schedules; this.vault = vault;
     }
 
-    record Prepared(String status, String exportId, int size, ScheduledRecaps.Settings settings) { }
+    record Prepared(String status, String exportId, int size, ScheduledRecaps.Settings settings, boolean recapUnavailable) {
+        Prepared(String status, String exportId, int size, ScheduledRecaps.Settings settings) {
+            this(status, exportId, size, settings, false);
+        }
+    }
 
     @Transactional
     public Prepared prepare(long owner, long subscription, String task, String text, boolean tooLarge) {
@@ -41,18 +45,24 @@ public class ScheduledRecapService {
             if (terminal.get().scheduleId() != subscription) throw new IllegalArgumentException("Task belongs to another schedule");
             String status = terminal.get().status();
             if (status.equals("file_only") && !schedules.validTask(owner, subscription, task)) status = "cancelled";
-            return new Prepared(status, null, 0, null);
+            return new Prepared(status, null, 0, null, terminal.get().recapUnavailable());
         }
         if (!schedules.validTask(owner, subscription, task)) {
             store.terminal(owner, subscription, task, "cancelled");
             return new Prepared("cancelled", null, 0, null);
         }
-        if (fallback || schedules.fileOnly(owner, subscription, task)) {
+        if (schedules.fileOnly(owner, subscription, task)) {
             store.terminal(owner, subscription, task, "file_only");
             return new Prepared("file_only", null, 0, null);
         }
+        // Both the legacy bind endpoint and this API must agree on who owns this run.
+        // A file-only recovery consumes the claim without starting or billing AI.
         var settings = schedules.claim(owner, subscription, task);
         if (settings.isEmpty()) return new Prepared("cancelled", null, 0, null);
+        if (fallback) {
+            store.terminal(owner, subscription, task, "file_only", true);
+            return new Prepared("file_only", null, 0, null, true);
+        }
         if (tooLarge) {
             store.create(owner, task, subscription, settings.get().revision(), settings.get().run().getEpochSecond(), UUID.randomUUID().toString());
             store.failed(owner, task, "too_large");
