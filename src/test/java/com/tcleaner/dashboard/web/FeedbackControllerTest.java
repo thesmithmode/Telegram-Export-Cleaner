@@ -1,7 +1,6 @@
 package com.tcleaner.dashboard.web;
 
 import com.tcleaner.bot.BotMessenger;
-import com.tcleaner.core.TelegramExporter;
 import com.tcleaner.dashboard.DashboardTestUsers;
 import com.tcleaner.dashboard.auth.DashboardUserDetails;
 import com.tcleaner.dashboard.domain.BotUser;
@@ -53,7 +52,6 @@ class FeedbackControllerTest {
     @Autowired private BotUserRepository botUsers;
     @Autowired private CacheManager cacheManager;
 
-    @MockitoBean private TelegramExporter mockExporter;
     @MockitoBean private BotMessenger botMessenger;
 
     private static final DashboardUserDetails USER_42 = DashboardTestUsers.user("alice", 42L);

@@ -1,12 +1,10 @@
 package com.tcleaner.dashboard;
 
-import com.tcleaner.core.TelegramExporter;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 
 import java.nio.file.Files;
@@ -25,7 +23,6 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @AutoConfigureMockMvc
 class DashboardMobileLayoutTest {
     @Autowired MockMvc mvc;
-    @MockitoBean TelegramExporter mockExporter;
 
     @Test
     void renderedOwnerTablesFitPhonesAndKeepAllActions(@TempDir Path pages) throws Exception {

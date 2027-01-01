@@ -1,6 +1,5 @@
 package com.tcleaner.dashboard.auth.telegram;
 
-import com.tcleaner.core.TelegramExporter;
 import com.tcleaner.dashboard.domain.BotUser;
 import com.tcleaner.dashboard.repository.BotUserRepository;
 import com.tcleaner.dashboard.repository.DashboardUserRepository;
@@ -73,8 +72,6 @@ class TelegramAuthControllerTest {
     BotUserRepository botUsers;
     @Autowired
     DashboardUserRepository dashboardUsers;
-    @MockitoBean
-    TelegramExporter exporter;
 
     // Redis в CI не запущен (см. application-test.properties — RedisAutoConfiguration
     // отключена для !testcontainers). Без mock'а реальный setIfAbsent бросает

@@ -1,7 +1,6 @@
 package com.tcleaner.dashboard.web;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.tcleaner.core.TelegramExporter;
 import com.tcleaner.dashboard.DashboardTestUsers;
 import com.tcleaner.dashboard.auth.DashboardUserDetails;
 import com.tcleaner.dashboard.domain.BotUser;
@@ -70,7 +69,6 @@ class SubscriptionControllerTest {
     @MockitoBean private ChatRepository chatRepository;
     @MockitoBean private ChatSubscriptionRepository subscriptionRepository;
     @MockitoBean private BotUserRepository botUserRepository;
-    @MockitoBean private TelegramExporter mockExporter;
 
     private static final DashboardUserDetails ADMIN   = DashboardTestUsers.admin();
     private static final DashboardUserDetails USER_1  = DashboardTestUsers.user("alice", 1L);

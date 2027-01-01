@@ -4,46 +4,26 @@ import pytest
 from unittest.mock import MagicMock, AsyncMock, patch
 
 from models import ExportRequest
-from queue_consumer import QueueConsumer
+from queue_consumer import QueueConsumer, settings
+from .redis_fixture import redis_client
 
 class TestQueueConsumer:
 
     def test_init(self):
-        with patch('queue_consumer.settings') as mock_settings:
-            mock_settings.REDIS_HOST = "redis"
-            mock_settings.REDIS_PORT = 6379
-            mock_settings.REDIS_DB = 0
-            mock_settings.REDIS_PASSWORD = None
-            mock_settings.REDIS_QUEUE_NAME = "telegram_export"
+        consumer = QueueConsumer()
+        assert consumer.queue_name == "telegram_export"
+        assert consumer.redis_client is None
 
-            consumer = QueueConsumer()
-
-            assert consumer.queue_name == "telegram_export"
-            assert consumer.redis_client is None
-
-    def test_redis_url_without_password(self):
-        with patch('queue_consumer.settings') as mock_settings:
-            mock_settings.REDIS_HOST = "redis"
-            mock_settings.REDIS_PORT = 6379
-            mock_settings.REDIS_DB = 0
-            mock_settings.REDIS_PASSWORD = None
-            mock_settings.REDIS_QUEUE_NAME = "telegram_export"
-
-            consumer = QueueConsumer()
-
-            assert consumer.redis_url == "redis://redis:6379/0"
-
-    def test_redis_url_with_password(self):
-        with patch('queue_consumer.settings') as mock_settings:
-            mock_settings.REDIS_HOST = "redis"
-            mock_settings.REDIS_PORT = 6379
-            mock_settings.REDIS_DB = 0
-            mock_settings.REDIS_PASSWORD = "secret123"
-            mock_settings.REDIS_QUEUE_NAME = "telegram_export"
-
-            consumer = QueueConsumer()
-
-            assert consumer.redis_url == "redis://:secret123@redis:6379/0"
+    @pytest.mark.parametrize("password, expected", [
+        (None, "redis://redis:6379/0"),
+        ("secret123", "redis://:secret123@redis:6379/0"),
+    ])
+    def test_redis_url(self, monkeypatch, password, expected):
+        monkeypatch.setattr(settings, "REDIS_HOST", "redis")
+        monkeypatch.setattr(settings, "REDIS_PORT", 6379)
+        monkeypatch.setattr(settings, "REDIS_DB", 0)
+        monkeypatch.setattr(settings, "REDIS_PASSWORD", password)
+        assert QueueConsumer().redis_url == expected
 
     def test_job_serialization(self):
         job = ExportRequest(
@@ -101,114 +81,51 @@ class TestQueueConsumer:
 @pytest.mark.asyncio
 class TestQueueConsumerJobManagement:
 
-    async def test_push_job_serializes_and_rpush(self):
-        with patch('queue_consumer.settings') as mock_settings:
-            mock_settings.REDIS_HOST = "redis"
-            mock_settings.REDIS_PORT = 6379
-            mock_settings.REDIS_DB = 0
-            mock_settings.REDIS_PASSWORD = None
-            mock_settings.REDIS_QUEUE_NAME = "telegram_export"
-
-            with patch('queue_consumer.redis.from_url', new_callable=AsyncMock) as mock_redis:
-                mock_client = AsyncMock()
-                mock_client.rpush = AsyncMock(return_value=1)
-                mock_redis.return_value = mock_client
-
-                consumer = QueueConsumer()
-                consumer.redis_client = mock_client
-
-                job = ExportRequest(
-                    task_id="test_123",
-                    user_id=456,
-                    chat_id=-1001234567890,
-                    limit=100
-                )
-
-                result = await consumer.push_job(job)
-
-                assert result is True
-                mock_client.rpush.assert_called_once()
-                # Verify job was serialized to JSON
-                call_args = mock_client.rpush.call_args
-                assert "telegram_export" in call_args[0]
-                # Check JSON contains task_id
-                json_data = json.loads(call_args[0][1])
-                assert json_data['task_id'] == "test_123"
-
-    async def test_mark_job_processing_sets_key_with_ttl(self):
-        with patch('queue_consumer.settings') as mock_settings:
-            mock_settings.REDIS_HOST = "redis"
-            mock_settings.REDIS_PORT = 6379
-            mock_settings.REDIS_DB = 0
-            mock_settings.REDIS_PASSWORD = None
-            mock_settings.REDIS_QUEUE_NAME = "telegram_export"
-            mock_settings.JOB_TIMEOUT = 3600
-
-            with patch('queue_consumer.redis.from_url', new_callable=AsyncMock) as mock_redis:
-                mock_client = AsyncMock()
-                mock_client.setex = AsyncMock(return_value=True)
-                mock_redis.return_value = mock_client
-
-                consumer = QueueConsumer()
-                consumer.redis_client = mock_client
-
-                result = await consumer.mark_job_processing("test_123")
-
-                assert result is True
-                mock_client.setex.assert_called_once()
-                # Verify key format and TTL
-                call_args = mock_client.setex.call_args
-                assert "job:processing:test_123" in call_args[0]
-                assert call_args[0][1] == 3600  # TTL
-
-    async def test_mark_job_completed_deletes_and_sets(self):
-        with patch('queue_consumer.settings') as mock_settings:
-            mock_settings.REDIS_HOST = "redis"
-            mock_settings.REDIS_PORT = 6379
-            mock_settings.REDIS_DB = 0
-            mock_settings.REDIS_PASSWORD = None
-            mock_settings.REDIS_QUEUE_NAME = "telegram_export"
-
-            with patch('queue_consumer.redis.from_url', new_callable=AsyncMock) as mock_redis:
-                mock_client = AsyncMock()
-                # No staging meta → lrem path skipped
-                mock_client.get = AsyncMock(return_value=None)
-
-                # Pipeline mock: terminal marker and cleanup share one MULTI/EXEC.
-                mock_pipe = MagicMock()
-                mock_pipe.execute = AsyncMock(return_value=[1, 1, 1, True])
-                mock_client.pipeline = MagicMock(return_value=mock_pipe)
-
-                mock_redis.return_value = mock_client
-
-                consumer = QueueConsumer()
-                consumer.redis_client = mock_client
-
-                result = await consumer.mark_job_completed("test_123")
-
-                assert result is True
-                # Regression S2: pipeline с transaction=True — иначе partial-fail
-                # оставит job в несогласованном состоянии.
-                mock_client.pipeline.assert_called_once_with(transaction=True)
-                # SET NX is the last command in the same transaction, after cleanup.
-                mock_pipe.set.assert_called_once()
-                set_call = mock_pipe.set.call_args
-                assert set_call.args[0] == "job:completed:test_123"
-                assert set_call.kwargs.get("nx") is True
-                assert set_call.kwargs.get("ex") is not None
-                # delete queued for processing key
-                mock_pipe.delete.assert_any_call("job:processing:test_123")
-                # Pipeline actually executed (otherwise nothing happens on Redis)
-                mock_pipe.execute.assert_awaited_once()
-
-    async def test_mark_job_failed_stores_error_json(self):
+    async def test_push_job_serializes_and_rpush(self, redis_client):
         consumer = QueueConsumer()
-        consumer.redis_client = AsyncMock()
-        consumer.redis_client.get.return_value = None
-        consumer.redis_client.eval.return_value = 1
+        consumer.redis_client = redis_client
+        job = ExportRequest(task_id="test_123", user_id=456, chat_id=-1001234567890, limit=100)
+        redis_client.commands.clear()
+        result = await consumer.push_job(job)
+        assert result is True
+        assert "telegram_export" in redis_client.only_command("RPUSH")
+        assert json.loads(redis_client.only_command("RPUSH")[1])["task_id"] == "test_123"
+        assert json.loads((await redis_client.lrange(consumer.queue_name, 0, -1))[0]) == job.model_dump()
+
+    async def test_mark_job_processing_sets_key_with_ttl(self, redis_client):
+        consumer = QueueConsumer()
+        consumer.redis_client = redis_client
+        with patch('queue_consumer.settings.JOB_TIMEOUT', 3600):
+            redis_client.commands.clear()
+            result = await consumer.mark_job_processing("test_123")
+        assert result is True
+        assert "job:processing:test_123" in redis_client.only_command("SETEX")
+        assert redis_client.only_command("SETEX")[1] == 3600
+        assert await redis_client.get("job:processing:test_123") is not None
+        assert 0 < await redis_client.ttl("job:processing:test_123") <= 3600
+
+    async def test_mark_job_completed_deletes_and_sets(self, redis_client):
+        consumer = QueueConsumer()
+        consumer.redis_client = redis_client
+        await redis_client.set("job:processing:test_123", "running")
+        assert await consumer.mark_job_completed("test_123")
+        stats = await redis_client.info("commandstats")
+        assert stats["cmdstat_multi"]["calls"] == stats["cmdstat_exec"]["calls"] == 1
+        assert not await redis_client.exists("job:processing:test_123")
+        key = "job:completed:test_123"
+        assert await redis_client.get(key)
+        assert 3590 <= await redis_client.ttl(key) <= 3600
+        await redis_client.set(key, "already completed")
+        assert not await consumer.mark_job_completed("test_123")
+        assert await redis_client.get(key) == "already completed"
+
+    async def test_mark_job_failed_stores_error_json(self, redis_client):
+        consumer = QueueConsumer()
+        consumer.redis_client = redis_client
+        await redis_client.set("job:processing:test_123", "running")
+        redis_client.commands.clear()
         assert await consumer.mark_job_failed("test_123", "Network timeout")
-        consumer.redis_client.eval.assert_awaited_once()
-        args = consumer.redis_client.eval.await_args.args
+        args = redis_client.only_command("EVAL")
         assert args[1:4] == (9, "job:failed:test_123", "job:completed:test_123")
         assert args[8] == "job:processing:test_123"
         assert "redis.call('DEL', KEYS[6], KEYS[7]" in args[0]
@@ -216,30 +133,23 @@ class TestQueueConsumerJobManagement:
         value = json.loads(args[12])
         assert value["error"] == "Network timeout" and "timestamp" in value
         assert json.loads(args[14])["type"] == "export.failed"
+        assert json.loads(await redis_client.get("job:failed:test_123")) == value
+        assert await redis_client.get("job:processing:test_123") is None
+        events = await redis_client.xrange(args[4])
+        assert len(events) == 1
+        assert json.loads(events[0][1]["payload"]) == json.loads(args[14])
 
-    async def test_get_queue_stats_returns_count(self):
-        with patch('queue_consumer.settings') as mock_settings:
-            mock_settings.REDIS_HOST = "redis"
-            mock_settings.REDIS_PORT = 6379
-            mock_settings.REDIS_DB = 0
-            mock_settings.REDIS_PASSWORD = None
-            mock_settings.REDIS_QUEUE_NAME = "telegram_export"
-
-            with patch('queue_consumer.redis.from_url', new_callable=AsyncMock) as mock_redis:
-                mock_client = AsyncMock()
-                mock_client.llen = AsyncMock(return_value=42)
-                mock_redis.return_value = mock_client
-
-                consumer = QueueConsumer()
-                consumer.redis_client = mock_client
-
-                result = await consumer.get_queue_stats()
-
-                assert result is not None
-                assert result['queue_name'] == "telegram_export"
-                assert result['pending_jobs'] == 42
-                assert 'timestamp' in result
-                mock_client.llen.assert_called_once_with("telegram_export")
+    async def test_get_queue_stats_returns_count(self, redis_client):
+        consumer = QueueConsumer()
+        consumer.redis_client = redis_client
+        await redis_client.rpush(consumer.queue_name, *(str(i) for i in range(42)))
+        redis_client.commands.clear()
+        result = await consumer.get_queue_stats()
+        assert result is not None
+        assert result["queue_name"] == "telegram_export"
+        assert result["pending_jobs"] == 42
+        assert "timestamp" in result
+        assert redis_client.only_command("LLEN") == ("telegram_export",)
 
 @pytest.mark.asyncio
 class TestQueueConsumerAsync:

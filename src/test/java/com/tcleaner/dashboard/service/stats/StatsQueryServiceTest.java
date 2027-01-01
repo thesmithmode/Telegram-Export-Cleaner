@@ -1,6 +1,5 @@
 package com.tcleaner.dashboard.service.stats;
 
-import com.tcleaner.core.TelegramExporter;
 import com.tcleaner.dashboard.domain.BotUser;
 import com.tcleaner.dashboard.domain.Chat;
 import com.tcleaner.dashboard.domain.ExportEvent;
@@ -23,7 +22,6 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.cache.CacheManager;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
@@ -57,8 +55,6 @@ class StatsQueryServiceTest {
     @Autowired
     private CacheManager cacheManager;
 
-    @MockitoBean
-    private TelegramExporter mockExporter;
 
     // Тестовый период: 2026-04-08 .. 2026-04-15 (покрывает все тестовые события)
     private static final StatsPeriod PERIOD = new StatsPeriod(

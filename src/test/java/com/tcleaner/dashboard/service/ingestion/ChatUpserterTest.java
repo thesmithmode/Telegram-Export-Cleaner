@@ -1,13 +1,11 @@
 package com.tcleaner.dashboard.service.ingestion;
 
-import com.tcleaner.core.TelegramExporter;
 import com.tcleaner.dashboard.domain.Chat;
 import com.tcleaner.dashboard.repository.ChatRepository;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
@@ -29,8 +27,6 @@ class ChatUpserterTest {
     @Autowired
     private ChatRepository repository;
 
-    @MockitoBean
-    private TelegramExporter mockExporter;
 
     @Test
     @DisplayName("первый upsert создаёт запись, второй с теми же ключами — обновляет ту же")

@@ -196,7 +196,7 @@ jobs:
 
       - name: Test production deploy helpers offline
         if: success() || failure()
-        run: python3 ops/test-production-deploy.py
+        run: GUARD_RUNNER="${{ runner.environment }}" python3 ops/test-production-deploy.py
 
       - name: Test release queue guard without production access
         run: |

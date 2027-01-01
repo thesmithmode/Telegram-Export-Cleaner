@@ -1,7 +1,6 @@
 package com.tcleaner.dashboard.web;
 
 import com.tcleaner.ai.AiVault;
-import com.tcleaner.core.TelegramExporter;
 import com.tcleaner.dashboard.DashboardTestUsers;
 import com.tcleaner.dashboard.service.subscription.SubscriptionService;
 import org.junit.jupiter.api.BeforeEach;
@@ -16,7 +15,6 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 import org.springframework.security.access.AccessDeniedException;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -45,7 +43,6 @@ class StarsAdminControllerTest {
     @Autowired JdbcTemplate db;
     @Autowired StarsAdminController controller;
     @Autowired SubscriptionService subscriptions;
-    @MockitoBean TelegramExporter exporter;
 
     private static final StarsAdminController.LedgerFilter ALL =
             new StarsAdminController.LedgerFilter(null, null, null, null, null, null, null);

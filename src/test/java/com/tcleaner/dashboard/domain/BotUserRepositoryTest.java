@@ -1,12 +1,11 @@
 package com.tcleaner.dashboard.domain;
 
-import com.tcleaner.core.TelegramExporter;
 import com.tcleaner.dashboard.repository.BotUserRepository;
+import jakarta.persistence.EntityManager;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
@@ -24,10 +23,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 class BotUserRepositoryTest {
 
     @Autowired
-    private BotUserRepository repository;
+    private EntityManager entityManager;
 
-    @MockitoBean
-    private TelegramExporter mockExporter;
+    @Autowired
+    private BotUserRepository repository;
 
     @Test
     @DisplayName("save → findById возвращает сохранённую сущность")
@@ -43,6 +42,9 @@ class BotUserRepositoryTest {
                 .totalMessages(0L)
                 .totalBytes(0L)
                 .build());
+
+        entityManager.flush();
+        entityManager.clear();
 
         BotUser found = repository.findById(saved.getBotUserId()).orElseThrow();
 
@@ -61,6 +63,9 @@ class BotUserRepositoryTest {
                 .firstSeen(now)
                 .lastSeen(now)
                 .build());
+
+        entityManager.flush();
+        entityManager.clear();
 
         assertThat(repository.findByUsername("bob")).isPresent();
         assertThat(repository.findByUsername("missing")).isEmpty();

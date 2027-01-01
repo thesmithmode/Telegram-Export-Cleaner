@@ -1,6 +1,5 @@
 package com.tcleaner.dashboard.service.subscription;
 
-import com.tcleaner.core.TelegramExporter;
 import com.tcleaner.bot.BotI18n;
 import com.tcleaner.bot.BotKeyboards;
 import com.tcleaner.bot.BotMessenger;
@@ -22,7 +21,6 @@ import jakarta.persistence.EntityManager;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.data.domain.PageRequest;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
@@ -65,8 +63,6 @@ class SubscriptionServiceTest {
     @Autowired
     private BotUserUpserter botUsers;
 
-    @MockitoBean
-    private TelegramExporter mockExporter;
 
     private static final long BOT_USER_ID = 42L;
     private long chatRefId;

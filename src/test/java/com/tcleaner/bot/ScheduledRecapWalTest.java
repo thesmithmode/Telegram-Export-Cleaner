@@ -1,6 +1,5 @@
 package com.tcleaner.bot;
 
-import com.tcleaner.core.TelegramExporter;
 import com.tcleaner.dashboard.events.StatsEventPayload;
 import com.tcleaner.dashboard.events.StatsEventType;
 import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
@@ -43,7 +42,6 @@ class ScheduledRecapWalTest {
 
     // Background cleanup and cron jobs must not take connections reserved for the competing transactions.
     @MockitoBean TaskScheduler scheduler;
-    @MockitoBean TelegramExporter exporter;
     @MockitoBean ScheduledRecapGenerator generator;
     @Autowired SubscriptionService subscriptions;
     @Autowired ScheduledRecaps schedules;

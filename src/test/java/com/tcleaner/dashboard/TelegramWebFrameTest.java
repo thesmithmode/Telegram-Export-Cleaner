@@ -1,6 +1,5 @@
 package com.tcleaner.dashboard;
 
-import com.tcleaner.core.TelegramExporter;
 import com.tcleaner.dashboard.auth.telegram.TelegramAuthService;
 import com.tcleaner.dashboard.auth.telegram.TelegramLoginService;
 import com.tcleaner.dashboard.domain.DashboardRole;
@@ -29,7 +28,6 @@ import static org.mockito.Mockito.when;
         "server.servlet.session.cookie.path=/dashboard", "server.servlet.session.cookie.same-site=lax"
 })
 class TelegramWebFrameTest {
-    @MockitoBean TelegramExporter exporter;
     @MockitoBean TelegramAuthService auth;
     @Value("${local.server.port}") int port;
 

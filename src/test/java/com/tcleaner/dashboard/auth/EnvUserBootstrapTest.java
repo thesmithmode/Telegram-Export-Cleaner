@@ -1,6 +1,5 @@
 package com.tcleaner.dashboard.auth;
 
-import com.tcleaner.core.TelegramExporter;
 import com.tcleaner.dashboard.domain.AuthProvider;
 import com.tcleaner.dashboard.domain.DashboardRole;
 import com.tcleaner.dashboard.domain.DashboardUser;
@@ -11,7 +10,6 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.TestPropertySource;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
@@ -34,8 +32,6 @@ class EnvUserBootstrapTest {
     @Autowired
     private EnvUserBootstrap bootstrap;
 
-    @MockitoBean
-    private TelegramExporter mockExporter;
 
     @Test
     @DisplayName("ADMIN-запись создаётся по telegram_id без пароля")

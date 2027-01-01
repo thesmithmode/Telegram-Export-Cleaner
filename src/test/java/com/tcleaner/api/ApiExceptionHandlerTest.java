@@ -1,6 +1,5 @@
 package com.tcleaner.api;
 
-import com.tcleaner.core.TelegramExporter;
 import com.tcleaner.core.TelegramExporterException;
 import jakarta.validation.ConstraintViolationException;
 import org.junit.jupiter.api.DisplayName;
@@ -11,7 +10,6 @@ import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.HttpStatus;
 import org.springframework.mock.web.MockMultipartFile;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 
 import java.util.Collections;
@@ -35,8 +33,6 @@ class ApiExceptionHandlerTest {
     @Autowired
     private ApiExceptionHandler handler;
 
-    @MockitoBean
-    private TelegramExporter mockExporter;
 
     private MockMultipartFile dummyFile() {
         return new MockMultipartFile("file", "test.json", "application/json", "{}".getBytes());

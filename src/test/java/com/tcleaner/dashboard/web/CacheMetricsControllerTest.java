@@ -1,6 +1,5 @@
 package com.tcleaner.dashboard.web;
 
-import com.tcleaner.core.TelegramExporter;
 import com.tcleaner.dashboard.DashboardTestUsers;
 import com.tcleaner.dashboard.auth.DashboardUserDetails;
 import com.tcleaner.dashboard.service.cache.CacheMetricsService;
@@ -33,7 +32,6 @@ class CacheMetricsControllerTest {
 
     @Autowired private MockMvc mockMvc;
 
-    @MockitoBean private TelegramExporter mockExporter;
     @MockitoBean private CacheMetricsService cacheMetricsService;
 
     private static final DashboardUserDetails ADMIN = DashboardTestUsers.admin();

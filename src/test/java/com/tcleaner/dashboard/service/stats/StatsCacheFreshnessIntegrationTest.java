@@ -1,6 +1,5 @@
 package com.tcleaner.dashboard.service.stats;
 
-import com.tcleaner.core.TelegramExporter;
 import com.tcleaner.dashboard.dto.TimeSeriesPointDto;
 import com.tcleaner.dashboard.events.StatsEventPayload;
 import com.tcleaner.dashboard.events.StatsEventType;
@@ -10,7 +9,6 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.cache.CacheManager;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -28,7 +26,6 @@ class StatsCacheFreshnessIntegrationTest {
     @Autowired private PlatformTransactionManager transactions;
     @Autowired private JdbcTemplate jdbc;
     @Autowired private CacheManager caches;
-    @MockitoBean private TelegramExporter exporter;
 
     @Test
     void cachedZeroRefreshesAfterCommittedExportAndLateMetricsWithoutWaitingForTtl() {

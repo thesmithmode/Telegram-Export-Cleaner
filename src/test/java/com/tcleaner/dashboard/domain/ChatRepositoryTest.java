@@ -1,12 +1,11 @@
 package com.tcleaner.dashboard.domain;
 
-import com.tcleaner.core.TelegramExporter;
 import com.tcleaner.dashboard.repository.ChatRepository;
+import jakarta.persistence.EntityManager;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
@@ -22,10 +21,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 class ChatRepositoryTest {
 
     @Autowired
-    private ChatRepository repository;
+    private EntityManager entityManager;
 
-    @MockitoBean
-    private TelegramExporter mockExporter;
+    @Autowired
+    private ChatRepository repository;
 
     @Test
     @DisplayName("findByCanonicalChatIdAndTopicId различает NULL и конкретный topicId")
@@ -45,6 +44,9 @@ class ChatRepositoryTest {
                 .firstSeen(now)
                 .lastSeen(now)
                 .build());
+
+        entityManager.flush();
+        entityManager.clear();
 
         assertThat(repository.findByCanonicalChatIdAndTopicId("-100555", null))
                 .isPresent()

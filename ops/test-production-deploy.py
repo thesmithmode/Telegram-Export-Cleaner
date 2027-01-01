@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Offline regression tests for production compose selection and preflight."""
+import json
 import os
 import sqlite3
 import subprocess
@@ -10,6 +11,24 @@ from pathlib import Path
 
 
 LIBRARY = Path(__file__).with_name("production-compose.sh")
+
+
+def docker(*args):
+    return subprocess.check_output(["docker", *args], text=True, timeout=90).strip()
+
+
+def setUpModule():
+    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("GUARD_RUNNER") != "github-hosted":
+        raise RuntimeError("Deployment tests require a disposable GitHub-hosted runner")
+    os.environ.pop("DOCKER_CONTEXT", None)
+    os.environ["DOCKER_HOST"] = "unix:///var/run/docker.sock"
+    names = docker("ps", "-a", "--format", "{{.Names}}").splitlines()
+    if any(name.startswith("telegram-export-") for name in names):
+        raise RuntimeError("Deployment container names already in use")
+    docker("pull", "python:3.11-slim")
+    subprocess.run(["docker", "build", "-t", "cache-check:ci", "-f", "-", "export-worker"],
+                   input="FROM python:3.11-slim\nWORKDIR /app\nCOPY cache_schema.py message_cache.py ./\n",
+                   text=True, check=True, timeout=120)
 
 
 class CacheDeployTests(unittest.TestCase):
@@ -50,13 +69,9 @@ os._exit(0)
             self.assertTrue(Path(str(path) + "-wal").exists())
             script = r"""
                 source "$LIBRARY"
-                CACHE_VOLUME=$VOLUME PREV_WORKER_ID=previous CACHE_SCHEMA=schema
-                cache_image_schema() { echo schema; }
-                docker() {
-                    local code=${!#}
-                    code=${code//\/data\/cache\/messages.db/$VOLUME\/messages.db}
-                    python3 -c "$code"
-                }
+                CACHE_VOLUME=$VOLUME PREV_WORKER_ID=cache-check:ci
+                CACHE_SCHEMA=$(cache_image_schema "$PREV_WORKER_ID") || exit 1
+                [[ $CACHE_SCHEMA =~ ^[0-9a-f]{64}$ ]] || exit 1
                 cache_previous_compatible installed
             """
             env = os.environ | {"LIBRARY": str(LIBRARY.with_name("cache-deploy.sh")), "VOLUME": root}
@@ -74,6 +89,10 @@ os._exit(0)
             subprocess.run(["python3", "-c", setup.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS")
                             .replace("committed", "second"), str(path)], check=True)
             self.assertTrue(Path(str(path) + "-wal").exists())
+            files = [root, *Path(root).iterdir()]
+            subprocess.run(["sudo", "-n", "chgrp", "999", *files], check=True)
+            for file in files:
+                os.chmod(file, 0o770 if file == root else 0o660)
             result = subprocess.run(command, env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             with sqlite3.connect(path) as db:
@@ -90,38 +109,26 @@ os._exit(0)
             source "$(dirname "$LIBRARY")/cache-deploy.sh"
             DEPLOY_PREVIOUS=$DEPLOY_ROOT/promoted
             DEPLOY_CANDIDATE=$DEPLOY_ROOT/.deploy-100-1
-            PREV_JAVA_ID=old-java PREV_WORKER_ID=old-worker
-            CACHE_IMAGE=sha256:$(printf 'a%.0s' {1..64})
-            CANDIDATE_WORKER_ID=$(printf 'b%.0s' {1..64})
-            fake_java=$(printf 'c%.0s' {1..64})
-            fake_worker="$CANDIDATE_WORKER_ID $CACHE_IMAGE created 0001-01-01T00:00:00Z"
-            docker() {
-              case "$*" in
-                ps*) printf '%s\n' telegram-export-java-bot telegram-export-worker ;;
-                *State.StartedAt*) echo "$fake_worker" ;;
-                *State.Status*) echo created ;;
-                *.Image*java-bot) echo new-java ;;
-                *.Image*worker) echo new-worker ;;
-                *.Id*java-bot) echo "$fake_java" ;;
-                *) return 1 ;;
-              esac
-            }
-            previous_compose() { [[ $* == 'config --quiet' ]]; }
-            previous_image_matches() {
-              [[ $1:$2 == java-bot:old-java || $1:$2 == python-worker:old-worker ]]
-            }
+            PREV_JAVA_ID=$(docker image inspect --format '{{.Id}}' python:3.11-slim)
+            PREV_WORKER_ID=$(docker image inspect --format '{{.Id}}' cache-check:ci)
+            CACHE_IMAGE=$PREV_JAVA_ID
+            CANDIDATE_WORKER_ID=$(docker inspect --format '{{.Id}}' telegram-export-worker)
+            old_java=$PREV_JAVA_ID old_worker=$PREV_WORKER_ID
             cache_stage_checkpoint
             DEPLOY_CANDIDATE=$DEPLOY_ROOT/.deploy-100-2
             case "$CASE" in
-              changed-java) fake_java=other ;;
-              changed-worker) fake_worker="d${fake_worker:1}" ;;
-              started) fake_worker=${fake_worker/created/running} ;;
-              checkpoint) sed -i s/old-java/unrelated/ "$DEPLOY_ROOT/.cache-cutover" ;;
+              changed-java|changed-worker)
+                name=telegram-export-worker
+                if [[ $CASE == changed-java ]]; then name=telegram-export-java-bot; fi
+                docker rename "$name" "$name-old"
+                docker create --network none --name "$name" "$CACHE_IMAGE" sleep 60 ;;
+              started) docker start "$CANDIDATE_WORKER_ID" ;;
+              checkpoint) sed -i "4s/$old_java/unrelated/" "$DEPLOY_ROOT/.cache-cutover" ;;
               promoted) DEPLOY_PREVIOUS=$DEPLOY_ROOT/.deploy-100-1 ;;
               key) echo AI_MASTER_KEY=other > "$DEPLOY_CANDIDATE/.env" ;;
             esac
         """ + selection + r"""
-            [[ $PREV_JAVA_ID == old-java && $PREV_WORKER_ID == old-worker ]]
+            [[ $PREV_JAVA_ID == "$old_java" && $PREV_WORKER_ID == "$old_worker" ]]
             [[ $CACHE_RECOVERY_WORKER == "$CANDIDATE_WORKER_ID" && $CACHE_START_BLOCKED == 1 ]]
         """
         for case in ("retry", "changed-java", "changed-worker", "started", "checkpoint", "promoted", "key"):
@@ -130,8 +137,20 @@ os._exit(0)
                     folder = Path(root) / name
                     folder.mkdir()
                     (folder / ".env").write_text("AI_MASTER_KEY=same\n")
-                result = subprocess.run(["bash", "-c", script], text=True, capture_output=True,
-                                        env=os.environ | dict(LIBRARY=str(LIBRARY), CASE=case, DEPLOY_ROOT=root))
+                (Path(root) / "promoted/docker-compose.prod.yml").write_text(json.dumps({
+                    "services": {"java-bot": {"image": "python:3.11-slim"},
+                                 "python-worker": {"image": "cache-check:ci"}}}))
+                names = ("telegram-export-java-bot", "telegram-export-worker")
+                try:
+                    for name in names:
+                        docker("create", "--name", name, "--network", "none", "python:3.11-slim", "sleep", "60")
+                    result = subprocess.run(["bash", "-c", script], text=True, capture_output=True, timeout=45,
+                                            env=os.environ | dict(LIBRARY=str(LIBRARY), CASE=case, DEPLOY_ROOT=root))
+                finally:
+                    for name in names:
+                        docker("rm", "-f", name)
+                    if case in ("changed-java", "changed-worker"):
+                        docker("rm", "-f", names[case == "changed-worker"] + "-old")
                 self.assertEqual(result.returncode == 0, case == "retry", result.stderr + result.stdout)
 
     def test_cache_budget_reserves_health_and_rollback(self):
@@ -155,16 +174,16 @@ os._exit(0)
             source "$LIBRARY"
             source "$(dirname "$LIBRARY")/cache-deploy.sh"
             BACKUP_LOCKFILE="$HOST_DATA_PATH/lock"
-            PREV_WORKER_ID=previous CACHE_SHA=revision CACHE_TRIALS=
-            candidate_compose() {
-              printf '{"services":{"python-worker":{"image":"worker","environment":{"CACHE_DB_PATH":"/data/cache/messages.db","EXPORT_MIN_FREE_DISK_MB":"512","PRIVATE":"private-value"},"volumes":[{"type":"bind","source":"%s/cache","target":"/data/cache"}]}}}' "$HOST_DATA_PATH"
-            }
-            docker() { printf 'sha256:%064d\n' 0; }
-            cache_image_schema() { printf '%064d\n' 0; }
-            cache_previous_compatible() { return 1; }
+            PREV_WORKER_ID=python:3.11-slim CACHE_SHA=revision CACHE_TRIALS=
+            DEPLOY_ROOT=$HOST_DATA_PATH DEPLOY_CANDIDATE=$HOST_DATA_PATH
             deployment_cache_preflight
         """
         with tempfile.TemporaryDirectory() as root:
+            (Path(root) / ".env").touch()
+            (Path(root) / "docker-compose.prod.yml").write_text(json.dumps({"services": {
+                "python-worker": {"image": "cache-check:ci", "volumes": [f"{root}/cache:/data/cache"],
+                                  "environment": {"CACHE_DB_PATH": "/data/cache/messages.db",
+                                                  "EXPORT_MIN_FREE_DISK_MB": "512", "PRIVATE": "private-value"}}}}))
             for stage in ("cache path", "previous worker schema"):
                 result = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
                                         env=dict(os.environ, LIBRARY=str(LIBRARY), HOST_DATA_PATH=root))
@@ -191,13 +210,19 @@ os._exit(0)
             self.assertEqual(result.returncode, 0)
 
     def test_migration_inventory_failure_or_orphan_blocks_backup(self):
-        for status, name in [(1, ""), (0, "telegram-export-cache-migration"), (0, "normal")]:
-            result = subprocess.run(["bash", "-ec", f"""
-                source {LIBRARY}
-                docker() {{ echo '{name}'; return {status}; }}
-                deployment_cache_idle
-            """])
-            self.assertEqual(result.returncode == 0, name == "normal")
+        command = ["bash", "-ec", 'source "$LIBRARY"; deployment_cache_idle']
+        env = os.environ | {"LIBRARY": str(LIBRARY)}
+        with tempfile.TemporaryDirectory() as root:
+            unavailable = env | {"DOCKER_HOST": f"unix://{root}/absent.sock"}
+            self.assertNotEqual(subprocess.run(command, env=unavailable).returncode, 0)
+        name = "telegram-export-cache-migration"
+        container = docker("create", "--name", name, "--network", "none", "cache-check:ci")
+        try:
+            self.assertNotEqual(subprocess.run(command, env=env).returncode, 0)
+            docker("rename", container, "normal")
+            self.assertEqual(subprocess.run(command, env=env).returncode, 0)
+        finally:
+            docker("rm", "-f", container)
 
 
 class ProductionComposeTests(unittest.TestCase):
@@ -579,7 +604,6 @@ class ProductionComposeTests(unittest.TestCase):
                 (dashboard / ("dashboard.db" + suffix)).touch()
                 script = r"""
                     source "$LIBRARY"
-                    docker() { [[ $1 == ps ]]; }
                     unset REQUIRE_DASHBOARD_DB
                     deployment_check_data_mounts "$BASE"
                     [[ $REQUIRE_DASHBOARD_DB == 1 ]]

@@ -1,6 +1,5 @@
 package com.tcleaner.dashboard.web;
 
-import com.tcleaner.core.TelegramExporter;
 import com.tcleaner.dashboard.DashboardTestUsers;
 import com.tcleaner.dashboard.auth.DashboardUserDetails;
 import com.tcleaner.dashboard.domain.BotUser;
@@ -19,7 +18,6 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.cache.CacheManager;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -50,7 +48,6 @@ class DashboardMeApiControllerTest {
     @Autowired private EntityManager em;
     @Autowired private CacheManager cacheManager;
 
-    @MockitoBean private TelegramExporter mockExporter;
 
     private static final DashboardUserDetails ADMIN = DashboardTestUsers.admin();
     private static final DashboardUserDetails USER_42 = DashboardTestUsers.user("alice", 42L);

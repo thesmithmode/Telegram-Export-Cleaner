@@ -9,7 +9,7 @@ import java.util.Map;
 import java.util.TreeMap;
 import java.util.stream.Collectors;
 
-class TelegramAuthTestUtils {
+public class TelegramAuthTestUtils {
 
     static String computeHash(String botToken, String dataCheckString) throws Exception {
         Mac mac = Mac.getInstance("HmacSHA256");
@@ -24,7 +24,7 @@ class TelegramAuthTestUtils {
      * Собирает валидный Telegram Mini App initData с user=JSON (реальный формат).
      * Используется всеми тестами Mini App auth.
      */
-    static String buildMiniAppInitData(String botToken, long id, String firstName,
+    public static String buildMiniAppInitData(String botToken, long id, String firstName,
                                        String username, long authDate) throws Exception {
         StringBuilder userJson = new StringBuilder("{\"id\":").append(id);
         if (firstName != null) {

@@ -1,6 +1,5 @@
 package com.tcleaner.dashboard.service.subscription;
 
-import com.tcleaner.core.TelegramExporter;
 import com.tcleaner.dashboard.DashboardTestUsers;
 import com.tcleaner.dashboard.domain.SubscriptionStatus;
 import com.tcleaner.dashboard.repository.ChatSubscriptionRepository;
@@ -43,7 +42,6 @@ class GodModeTransactionTest {
     @Autowired TransactionTemplate tx;
     // Background cleanup and cron jobs must not take connections reserved for the competing transactions.
     @MockitoBean TaskScheduler scheduler;
-    @MockitoBean TelegramExporter exporter;
 
     private long grant(long owner) {
         db.update("INSERT INTO bot_users(bot_user_id,first_seen,last_seen) VALUES(?,'2026','2026')", owner);
