@@ -51,6 +51,13 @@ jobs:
             .mvn/maven.config
             ops/maven-package.sh
 
+      - name: Install SQLite CLI for host backup checks
+        run: |
+          if ! command -v sqlite3 >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y sqlite3
+          fi
+
       - name: Build and test
         env:
           # origin/main already points at the candidate on this runner.
@@ -94,7 +101,7 @@ jobs:
           python3 ops/test-ci-guards.py
           python3 ops/test-production-deploy.py
           python3 ops/test-backup-cache.py
-          python3 ops/test-release-queue-guard.py
+          GUARD_RUNNER="${{ runner.environment }}" python3 ops/test-release-queue-guard.py
 
   docker:
     name: Publish Docker Image
@@ -253,7 +260,7 @@ jobs:
           sudo apt-get install -y redis-server
           command -v redis-server redis-cli
           redis-server --version | grep -Eq 'v=7[.]'
-          python3 ops/test-release-queue-guard.py
+          GUARD_RUNNER="${{ runner.environment }}" python3 ops/test-release-queue-guard.py
 
       - name: Require current main before any production changes
         run: |

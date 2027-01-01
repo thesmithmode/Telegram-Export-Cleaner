@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the release guard with synthetic Docker and Redis replies."""
+"""Exercise release guard failures and the live Docker/Redis stop sequence."""
 import os
 import shutil
 import subprocess
@@ -7,6 +7,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+import uuid
 from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("release-queue-guard.sh")
@@ -708,6 +709,58 @@ class RedisFenceIntegrationTest(unittest.TestCase):
             if process.poll() is None:
                 process.kill()
             process.communicate(timeout=3)
+
+
+class DockerGuardIntegrationTest(unittest.TestCase):
+    def test_busy_queue_refuses_then_idle_queue_stops_only_worker(self):
+        self.assertEqual(os.environ.get("GITHUB_ACTIONS"), "true")
+        self.assertEqual(os.environ.get("GUARD_RUNNER"), "github-hosted")
+        env = os.environ | {"DOCKER_HOST": "unix:///var/run/docker.sock",
+                            "DRAIN_TIMEOUT_SECONDS": "0"}
+        env.pop("DOCKER_CONTEXT", None)
+
+        def docker(*args):
+            return subprocess.check_output(["docker", *args], env=env, text=True,
+                                           stderr=subprocess.STDOUT, timeout=120).strip()
+
+        def cleanup(*args):
+            subprocess.run(["docker", *args], env=env, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=30, check=False)
+
+        names = ("telegram-export-java-bot", "telegram-export-worker", "telegram-export-redis")
+        existing = docker("ps", "-a", "--format", "{{.Names}}").splitlines()
+        self.assertFalse(set(names) & set(existing), "production container names already exist")
+        docker("pull", "redis:7-alpine")
+        network = docker("network", "create", "queue-guard-test-" + uuid.uuid4().hex)
+        self.addCleanup(cleanup, "network", "rm", network)
+        containers = []
+        for name in names:
+            command = ("redis-server", "--save", "", "--appendonly", "no") if name == names[2] else ("sleep", "300")
+            container = docker("create", "--network", network, "--name", name,
+                               "redis:7-alpine", *command)
+            self.addCleanup(cleanup, "rm", "-f", container)
+            docker("start", container)
+            containers.append(container)
+        redis = containers[2]
+        deadline = time.monotonic() + 15
+        while subprocess.run(["docker", "exec", redis, "redis-cli", "ping"], env=env,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+            if time.monotonic() >= deadline:
+                self.fail("Redis did not become ready")
+            time.sleep(0.1)
+        self.assertEqual(docker("exec", redis, "redis-cli", "LPUSH", "telegram_export", "fixture"), "1")
+        busy = subprocess.run([str(SCRIPT)], env=env, text=True, capture_output=True, timeout=30)
+        self.assertEqual(busy.returncode, 1, busy.stdout + busy.stderr)
+        self.assertIn("queue is busy", busy.stderr)
+        self.assertEqual(docker("exec", redis, "redis-cli", "LRANGE", "telegram_export", "0", "-1"), "fixture")
+        self.assertEqual(docker("inspect", "--format", "{{.State.Status}}", containers[1]), "running")
+        docker("exec", redis, "redis-cli", "DEL", "telegram_export")
+        idle = subprocess.run([str(SCRIPT)], env=env, text=True, capture_output=True, timeout=30)
+        self.assertEqual(idle.returncode, 0, idle.stdout + idle.stderr)
+        self.assertEqual(idle.stdout.strip(), containers[1])
+        self.assertEqual(docker("inspect", "--format", "{{.State.Status}}", containers[1]), "exited")
+        self.assertEqual(docker("inspect", "--format", "{{.State.Status}}", containers[0]), "running")
+        self.assertEqual(docker("inspect", "--format", "{{.State.Status}}", redis), "running")
 
 
 if __name__ == "__main__":

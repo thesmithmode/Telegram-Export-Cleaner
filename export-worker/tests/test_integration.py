@@ -1,247 +1,153 @@
+import json
+from datetime import datetime
+from pathlib import Path
+from uuid import uuid4
 
 import pytest
-from unittest.mock import Mock, AsyncMock, patch
-from datetime import datetime
+from pyrogram import enums, types
 
-from models import ExportRequest, ExportResponse, ExportedMessage, ErrorCode
+from java_client import JavaBotClient
+from json_converter import MessageConverter
+from models import ErrorCode, ExportRequest, ExportResponse
+from pyrogram_client import TelegramClient
+from queue_consumer import QueueConsumer
 
-class TestPyrogramClientIntegration:
 
-    @pytest.mark.asyncio
-    async def test_client_connect_disconnect(self):
-        from pyrogram_client import TelegramClient
+def test_public_chat_validation():
+    validate = TelegramClient._validate_public_export_chat
+    assert validate({"type": "private", "username": "person"}, 123) == "PRIVATE_CHAT_FORBIDDEN"
+    assert validate({"type": "channel", "username": None}, 123) == "PUBLIC_CHAT_REQUIRED"
+    assert validate({"type": "channel", "username": "public_channel"}, 123) is None
 
-        with patch('pyrogram_client.Client') as mock_client:
-            mock_instance = AsyncMock()
-            mock_client.return_value = mock_instance
 
-            client = TelegramClient()
-            # Note: In Phase 3, test with real credentials
-            # For now, verify initialization
-            assert client.session_path.exists()
+@pytest.mark.asyncio
+async def test_disconnected_client_reports_unknown(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    client = TelegramClient()
+    assert await client.verify_and_get_info(123) == (False, None, "UNKNOWN")
 
-    @pytest.mark.asyncio
-    async def test_client_error_handling(self):
-        from pyrogram_client import TelegramClient
 
-        client = TelegramClient()
+@pytest.mark.parametrize("wire", [
+    {"task_id": "export_test", "status": "completed", "message_count": 1,
+     "exported_at": "2025-01-02T03:04:05", "messages": [
+         {"id": 1, "type": "message", "date": "2025-01-02T03:04:05", "text": "Message 1"}]},
+    {"task_id": "export_test", "status": "failed", "message_count": 1,
+     "messages": [{"id": 1, "type": "message", "date": "2025-01-02T03:04:05", "text": "Message 1"}],
+     "error": "Rate limited - FloodWait", "error_code": "RATE_LIMIT"},
+    {"task_id": "export_test", "status": "failed", "message_count": 0, "messages": [],
+     "error": "Chat not accessible", "error_code": "CHAT_NOT_ACCESSIBLE"},
+    {"task_id": "export_test", "status": "failed", "message_count": 1,
+     "messages": [{"id": 1, "type": "message", "date": "2025-01-02T03:04:05", "text": "Message 1"}],
+     "error": "Export interrupted", "error_code": "TIMEOUT"},
+])
+def test_response_wire_roundtrip(wire):
+    response = ExportResponse.model_validate_json(json.dumps(wire))
+    actual = json.loads(response.model_dump_json(exclude_none=True))
+    for key, expected in wire.items():
+        if key == "messages":
+            assert len(actual[key]) == len(expected)
+            for actual_message, expected_message in zip(actual[key], expected):
+                assert all(actual_message[field] == value for field, value in expected_message.items())
+        else:
+            assert actual[key] == expected
 
-        # Mock verify_and_get_info on the instance to raise RuntimeError
-        client.verify_and_get_info = AsyncMock(
-            side_effect=RuntimeError("Channel is private")
-        )
 
-        # Test that verify_and_get_info propagates the error
-        with pytest.raises(RuntimeError):
-            await client.verify_and_get_info(123)
+def test_error_code_wire_values():
+    assert {code.name: code.value for code in ErrorCode} == {
+        "CHAT_NOT_ACCESSIBLE": "CHAT_NOT_ACCESSIBLE", "CHAT_PRIVATE": "CHAT_PRIVATE",
+        "CHAT_ADMIN_REQUIRED": "CHAT_ADMIN_REQUIRED", "INVALID_CHAT_ID": "INVALID_CHAT_ID",
+        "EXPORT_ERROR": "EXPORT_ERROR", "NETWORK_ERROR": "NETWORK_ERROR",
+        "TIMEOUT": "TIMEOUT", "RATE_LIMIT": "RATE_LIMIT",
+    }
 
-    def test_message_conversion_integration(self):
-        from json_converter import MessageConverter
-        from models import ExportedMessage
 
-        # Mock message
-        message = Mock()
-        message.id = 123
-        message.date = datetime.now()
-        message.text = "Test message"
-        message.from_user = Mock()
-        message.from_user.first_name = "John"
-        message.from_user.last_name = "Doe"
-        message.from_user.id = 456
-        message.entities = None
-        message.media = None
-        message.forward_from = None
-        message.forward_sender_name = None
-        message.forward_date = None
-        message.edit_date = None
-        message.reply_to_message_id = None
+@pytest.mark.asyncio
+async def test_real_messages_convert_to_streamed_export():
+    user = types.User(id=456, first_name="John", last_name="Doe")
+    message = types.Message(
+        id=123, date=datetime(2025, 1, 2, 3, 4, 5), from_user=user,
+        text="Hello world", entities=[types.MessageEntity(
+            type=enums.MessageEntityType.BOLD, offset=0, length=5,
+        )],
+    )
+    converted = MessageConverter.convert_message(message)
+    client = JavaBotClient()
+    path = None
+    try:
+        path = Path(await client._stream_to_temp_json([converted], 1))
+        export = json.loads(path.read_text(encoding="utf-8"))
+        assert export["message_count"] == 1
+        result = export["messages"][0]
+        assert result["id"] == 123
+        assert result["date"] == "2025-01-02T03:04:05"
+        assert result["from_user"] == "John Doe"
+        assert result["from_id"] == {"peer_type": "user", "peer_id": 456}
+        assert result["text"] == "Hello world"
+        assert result["text_entities"] == [{"type": "bold", "text": "Hello"}]
+    finally:
+        if path is not None:
+            path.unlink(missing_ok=True)
+        await client._http_client.aclose()
 
-        result = MessageConverter.convert_message(message)
 
-        assert isinstance(result, ExportedMessage)
-        assert result.id == 123
-        assert result.from_user == "John Doe"
-        assert result.text == "Test message"
-
-class TestQueueConsumerIntegration:
-
-    @pytest.mark.asyncio
-    async def test_job_serialization_deserialization(self):
-        import json
-
-        job = ExportRequest(
-            task_id="test_123",
-            user_id=789,
-            chat_id=-1001234567890,
-            limit=100
-        )
-
-        # Simulate Redis storage
-        job_json = json.dumps(job.model_dump())
-        job_data = json.loads(job_json)
-        restored_job = ExportRequest(**job_data)
-
-        assert restored_job.task_id == job.task_id
-        assert restored_job.user_id == job.user_id
-        assert restored_job.chat_id == job.chat_id
-
-    @pytest.mark.asyncio
-    async def test_queue_consumer_context_manager(self):
-        from queue_consumer import QueueConsumer
-
-        with patch('queue_consumer.redis.from_url', new_callable=AsyncMock) as mock_redis:
-            mock_client = AsyncMock()
-            mock_client.ping = AsyncMock(return_value=True)
-            mock_client.aclose = AsyncMock()
-            mock_redis.return_value = mock_client
-
-            async with QueueConsumer() as consumer:
-                assert consumer.redis_client == mock_client
-
-            mock_client.aclose.assert_awaited_once()
-
-class TestJavaClientIntegration:
-
-    @pytest.mark.asyncio
-    async def test_response_validation(self):
-        response = ExportResponse(
-            task_id="test_123",
-            status="completed",
-            message_count=10,
-            exported_at=datetime.now().isoformat()
-        )
-
-        assert response.task_id == "test_123"
-        assert response.status == "completed"
-        assert response.message_count == 10
-
-    @pytest.mark.asyncio
-    async def test_error_response_validation(self):
-        response = ExportResponse(
-            task_id="test_123",
-            status="failed",
-            error="Chat not accessible",
-            error_code=ErrorCode.CHAT_NOT_ACCESSIBLE
-        )
-
-        assert response.status == "failed"
-        assert response.error == "Chat not accessible"
-        assert response.error_code == ErrorCode.CHAT_NOT_ACCESSIBLE.value
-
-    def test_error_code_enum(self):
-        # Non-retryable
-        assert ErrorCode.CHAT_NOT_ACCESSIBLE.value == "CHAT_NOT_ACCESSIBLE"
-        assert ErrorCode.CHAT_PRIVATE.value == "CHAT_PRIVATE"
-
-        # Retryable
-        assert ErrorCode.EXPORT_ERROR.value == "EXPORT_ERROR"
-        assert ErrorCode.NETWORK_ERROR.value == "NETWORK_ERROR"
-
-        # Rate limiting
-        assert ErrorCode.RATE_LIMIT.value == "RATE_LIMIT"
-
-class TestFullExportPipeline:
-
-    @pytest.mark.asyncio
-    async def test_export_request_flow(self):
-        # Create request
-        request = ExportRequest(
-            task_id="export_test",
-            user_id=123,
-            chat_id=-1001234567890,
-            limit=100
-        )
-
-        # Create response with results
-        response = ExportResponse(
-            task_id=request.task_id,
-            status="completed",
-            message_count=100,
-            messages=[
-                ExportedMessage(
-                    id=i,
-                    type="message",
-                    date=datetime.now().isoformat(),
-                    text=f"Message {i}"
+@pytest.mark.asyncio
+async def test_redis_queue_claim_and_completion():
+    consumer = QueueConsumer()
+    task_id = "integration_" + uuid4().hex
+    consumer.redis_url = "redis://localhost:6379/14"
+    consumer.queue_name = task_id
+    consumer.express_queue_name = task_id + "_express"
+    consumer.subscription_queue_name = task_id + "_subscription"
+    consumer.staging_name = task_id + "_processing"
+    consumer.staging_express_name = consumer.express_queue_name + "_processing"
+    consumer.staging_subscription_name = consumer.subscription_queue_name + "_processing"
+    request = ExportRequest(task_id=task_id, user_id=789, chat_id=-1001234567890, limit=100)
+    async with consumer:
+        try:
+            redis = consumer.redis_client
+            assert redis is not None and await redis.ping()
+            assert await consumer.push_job(request)
+            assert await consumer.get_job() == request
+            assert await redis.llen(consumer.queue_name) == 0
+            assert await redis.llen(consumer.staging_name) == 1
+            assert await redis.sismember("staging:jobs", task_id)
+            assert await consumer.mark_job_completed(task_id)
+            assert await redis.exists("job:completed:" + task_id)
+            assert not await redis.llen(consumer.staging_name)
+            assert not await redis.sismember("staging:jobs", task_id)
+            assert not await consumer.mark_job_completed(task_id)
+        finally:
+            if consumer.redis_client is not None:
+                await consumer.redis_client.srem("staging:jobs", task_id)
+                await consumer.redis_client.delete(
+                    consumer.queue_name, consumer.express_queue_name, consumer.subscription_queue_name,
+                    consumer.staging_name, consumer.staging_express_name, consumer.staging_subscription_name,
+                    "staging:meta:" + task_id, "job:completed:" + task_id,
                 )
-                for i in range(1, 101)
-            ]
-        )
 
-        # Verify flow
-        assert response.task_id == request.task_id
-        assert response.message_count == 100
-        assert len(response.messages) == 100
 
-    @pytest.mark.asyncio
-    async def test_partial_export_on_error(self):
-        # Simulate partial export (50 messages before error)
-        response = ExportResponse(
-            task_id="export_test",
-            status="failed",
-            message_count=50,
-            messages=[
-                ExportedMessage(
-                    id=i,
-                    type="message",
-                    date=datetime.now().isoformat(),
-                    text=f"Message {i}"
-                )
-                for i in range(1, 51)
-            ],
-            error="Rate limited - FloodWait",
-            error_code=ErrorCode.RATE_LIMIT
-        )
-
-        assert response.status == "failed"
-        assert response.message_count == 50
-        assert len(response.messages) == 50
-
-class TestErrorHandling:
-
-    def test_error_code_categorization(self):
-        non_retryable = [
-            ErrorCode.CHAT_NOT_ACCESSIBLE,
-            ErrorCode.CHAT_PRIVATE,
-            ErrorCode.CHAT_ADMIN_REQUIRED,
-            ErrorCode.INVALID_CHAT_ID,
-        ]
-
-        retryable = [
-            ErrorCode.EXPORT_ERROR,
-            ErrorCode.NETWORK_ERROR,
-            ErrorCode.TIMEOUT,
-        ]
-
-        rate_limited = [
-            ErrorCode.RATE_LIMIT,
-        ]
-
-        all_codes = non_retryable + retryable + rate_limited
-
-        # Verify all codes are covered
-        for code in ErrorCode:
-            assert code in all_codes
-
-    @pytest.mark.asyncio
-    async def test_response_with_partial_messages(self):
-        response = ExportResponse(
-            task_id="test",
-            status="failed",
-            message_count=10,
-            messages=[
-                ExportedMessage(
-                    id=i,
-                    type="message",
-                    date=datetime.now().isoformat(),
-                    text=f"Message {i}"
-                )
-                for i in range(1, 11)
-            ],
-            error="Export interrupted",
-            error_code=ErrorCode.TIMEOUT
-        )
-
-        assert response.message_count == 10
-        assert len(response.messages) == 10
-        assert response.error is not None
+@pytest.mark.asyncio
+async def test_redis_rejects_invalid_job():
+    consumer = QueueConsumer()
+    name = "integration_" + uuid4().hex
+    consumer.redis_url = "redis://localhost:6379/14"
+    consumer.queue_name = name
+    consumer.express_queue_name = name + "_express"
+    consumer.subscription_queue_name = name + "_subscription"
+    consumer.staging_name = name + "_processing"
+    consumer.staging_express_name = consumer.express_queue_name + "_processing"
+    consumer.staging_subscription_name = consumer.subscription_queue_name + "_processing"
+    async with consumer:
+        try:
+            redis = consumer.redis_client
+            assert redis is not None and await redis.ping()
+            await redis.rpush(name, "not-json")
+            assert await consumer.get_job() is None
+            assert await redis.llen(name) == 0
+            assert await redis.llen(consumer.staging_name) == 0
+            dead = await redis.lrange(name + "_dead", 0, -1)
+            assert len(dead) == 1
+            assert json.loads(dead[0])["raw"] == "not-json"
+        finally:
+            if consumer.redis_client is not None:
+                await consumer.redis_client.delete(name, name + "_dead", consumer.staging_name)

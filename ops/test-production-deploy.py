@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline regression tests for production compose selection and preflight."""
 import os
+import sqlite3
 import subprocess
 import tempfile
 import textwrap
@@ -441,27 +442,24 @@ class ProductionComposeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             (base / "cache").mkdir()
-            (base / "cache/messages.db").write_bytes(b"fixture")
-            (base / "backups").mkdir()
-            previous = base / "backups/messages-old.db.gz"
-            previous.write_bytes(b"last good backup")
-            fake = base / "sqlite3"
-            fake.write_text('''#!/bin/bash
-if [[ "$2" == .backup* ]]; then
-    file=${2:9:-1}
-    touch "$file"
-    exit 1
-fi
-echo ok
-''')
-            fake.chmod(0o700)
-            result = subprocess.run(["bash", str(LIBRARY.with_name("backup-cache.sh"))],
-                env=os.environ | {"PATH": tmp + ":" + os.environ["PATH"], "TELEGRAM_CLEANER_BASE": tmp,
-                                  "BACKUP_LOCKFILE": tmp + "/lock", "BACKUP_KEEP": "1"},
-                capture_output=True, timeout=5)
-            self.assertNotEqual(result.returncode, 0)
+            source = base / "cache/messages.db"
+            with sqlite3.connect(source) as db:
+                db.execute("CREATE TABLE messages(id INTEGER PRIMARY KEY)")
+                db.execute("INSERT INTO messages VALUES(17)")
+            db.close()
+            env = os.environ | {"TELEGRAM_CLEANER_BASE": tmp, "REQUIRE_DASHBOARD_DB": "0",
+                                "BACKUP_LOCKFILE": tmp + "/lock", "BACKUP_KEEP": "1"}
+            command = ["bash", str(LIBRARY.with_name("backup-cache.sh"))]
+            subprocess.run(command, env=env, check=True, capture_output=True, timeout=10)
+            previous, = (base / "backups").iterdir()
+            archive = previous.read_bytes()
+            source.write_bytes(b"invalid SQLite header" * 256)
+            result = subprocess.run(command, env=env, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(b"SQLite backup failed for messages", result.stderr)
+            self.assertIn(b"not a database", result.stderr)
             self.assertEqual(list((base / "backups").iterdir()), [previous])
-            self.assertEqual(previous.read_bytes(), b"last good backup")
+            self.assertEqual(previous.read_bytes(), archive)
 
     def test_interruption_after_worker_removal_restores_checkpoint(self):
         workflow = (LIBRARY.parent.parent / ".github/workflows/build.yml").read_text()

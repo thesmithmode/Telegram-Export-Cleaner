@@ -1,6 +1,7 @@
 import itertools
 import sqlite3
 from contextlib import closing
+from pathlib import Path
 
 import pytest
 
@@ -15,8 +16,13 @@ EXTRA = {
 }
 
 
-def make_cache(path, mode, initial=(), change=None):
-    schema = CACHE_SCHEMA
+@pytest.fixture
+def schemas():
+    return {"legacy": Path(__file__).with_name("cache_0dacd792.sql").read_text(encoding="utf-8"),
+            "current": CACHE_SCHEMA}
+
+
+def make_cache(path, schema, mode, initial=(), change=None):
     for name, definition in EXTRA.items():
         if name not in initial:
             assert definition in schema
@@ -43,8 +49,9 @@ def make_cache(path, mode, initial=(), change=None):
 @pytest.mark.parametrize("mode", [0, 2])
 @pytest.mark.parametrize("initial", [tuple(name for name, present in zip(EXTRA, bits) if present)
                                     for bits in itertools.product((False, True), repeat=3)])
-def test_known_schema_and_legacy_alters(tmp_path, mode, initial):
-    assert make_cache(tmp_path / "cache.db", mode, initial) == mode
+def test_known_schema_and_legacy_alters(tmp_path, schemas, mode, initial):
+    for name, schema in schemas.items():
+        assert make_cache(tmp_path / f"{name}.db", schema, mode, initial) == mode
 
 
 @pytest.mark.parametrize("mode", [0, 2])
@@ -53,6 +60,7 @@ def test_known_schema_and_legacy_alters(tmp_path, mode, initial):
     ("key   TEXT PRIMARY KEY,", "key   TEXT COLLATE NOCASE PRIMARY KEY,"),
     ("PRIMARY KEY (chat_id, topic_id, msg_id)\n            );", "PRIMARY KEY (chat_id, topic_id, msg_id)\n            ) STRICT;"),
 ], ids=["check", "collate", "strict"])
-def test_unknown_table_schema_refused(tmp_path, mode, change):
-    with pytest.raises(Refused, match="table schema"):
-        make_cache(tmp_path / "cache.db", mode, tuple(EXTRA), change)
+def test_unknown_table_schema_refused(tmp_path, schemas, mode, change):
+    for name, schema in schemas.items():
+        with pytest.raises(Refused, match="table schema"):
+            make_cache(tmp_path / f"{name}.db", schema, mode, tuple(EXTRA), change)
