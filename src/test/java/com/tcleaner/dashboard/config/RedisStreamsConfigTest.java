@@ -3,6 +3,11 @@ package com.tcleaner.dashboard.config;
 import com.tcleaner.dashboard.events.StatsStreamConsumer;
 import com.tcleaner.dashboard.events.StatsStreamProperties;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.AfterEach;
+import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
+import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
+import org.springframework.data.redis.connection.stream.Consumer;
+import java.util.UUID;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -30,7 +35,6 @@ import static org.mockito.Mockito.timeout;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.AdditionalMatchers.aryEq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -62,45 +66,62 @@ class RedisStreamsConfigTest {
     @Nested
     @DisplayName("ensureConsumerGroup (PostConstruct)")
     class EnsureConsumerGroup {
+        private LettuceConnectionFactory realFactory;
+        private StringRedisTemplate realRedis;
+        private String key;
 
-        @Test
-        @DisplayName("Happy path: createGroup успешно → нет предупреждений")
-        void createGroupSuccess() {
-            config.ensureConsumerGroup();
+        @BeforeEach
+        void connectRedis() {
+            String host = System.getenv("TEC_TEST_REDIS_HOST");
+            String port = System.getenv("TEC_TEST_REDIS_PORT");
+            assertThat(host).as("TEC_TEST_REDIS_HOST is required").isNotBlank();
+            assertThat(port).as("TEC_TEST_REDIS_PORT is required").isNotBlank();
+            realFactory = new LettuceConnectionFactory(new RedisStandaloneConfiguration(host, Integer.parseInt(port)));
+            realFactory.afterPropertiesSet();
+            realFactory.start();
+            realRedis = new StringRedisTemplate(realFactory);
+            realRedis.afterPropertiesSet();
+            key = "test:stats:config:" + UUID.randomUUID();
+            props = new StatsStreamProperties(key, "dashboard-writer", "java-bot-1", 1000L, true);
+            config = new RedisStreamsConfig(realRedis, props);
+        }
 
-            verify(streamCommandsMock).xGroupCreate(
-                    aryEq("stats:events".getBytes()), eq("dashboard-writer"),
-                    eq(ReadOffset.from("0")), eq(true));
+        @AfterEach
+        void closeRedis() {
+            if (realRedis != null && key != null) realRedis.delete(key);
+            if (realFactory != null) realFactory.destroy();
         }
 
         @Test
-        @DisplayName("BUSYGROUP exception: тихо игнорируется (group уже существует)")
-        void busyGroupExceptionIgnored() {
-            doThrow(new RuntimeException("BUSYGROUP Consumer Group 'dashboard-writer' already exists"))
-                    .when(streamCommandsMock).xGroupCreate(any(byte[].class), anyString(), any(), eq(true));
-
+        void createsGroupAtBeginningOfRetainedStream() {
+            realRedis.opsForStream().add(key, Map.of("payload", "{}"));
             config.ensureConsumerGroup();
+            var records = realRedis.opsForStream().read(Consumer.from(props.group(), props.consumer()),
+                    StreamOffset.create(key, ReadOffset.lastConsumed()));
+            assertThat(records).hasSize(1);
+            assertThat(records.get(0).getValue()).containsEntry("payload", "{}");
         }
 
         @Test
-        @DisplayName("Другое исключение: логируется предупреждение, не пробрасывается")
-        void otherExceptionLogsWarning() {
-            doThrow(new RuntimeException("Connection refused"))
-                    .when(streamCommandsMock).xGroupCreate(any(byte[].class), anyString(), any(), eq(true));
-
+        void existingGroupIsPreserved() {
             config.ensureConsumerGroup();
+            realRedis.opsForStream().add(key, Map.of("payload", "first"));
+            var first = realRedis.opsForStream().read(Consumer.from(props.group(), props.consumer()),
+                    StreamOffset.create(key, ReadOffset.lastConsumed()));
+            assertThat(first).hasSize(1);
+            config.ensureConsumerGroup();
+            realRedis.opsForStream().add(key, Map.of("payload", "second"));
+            var next = realRedis.opsForStream().read(Consumer.from(props.group(), props.consumer()),
+                    StreamOffset.create(key, ReadOffset.lastConsumed()));
+            assertThat(next).hasSize(1);
+            assertThat(next.get(0).getValue()).containsEntry("payload", "second");
         }
 
         @Test
-        @DisplayName("Nested cause содержит BUSYGROUP: распознаётся как busyGroup")
-        void nestedCauseBusyGroup() {
-            RuntimeException root = new RuntimeException("wrapper",
-                    new RuntimeException("BUSYGROUP already exists"));
-            doThrow(root).when(streamCommandsMock).xGroupCreate(any(byte[].class), anyString(), any(), eq(true));
-
+        void wrongKeyTypeDoesNotThrowOrReplaceValue() {
+            realRedis.opsForValue().set(key, "existing");
             config.ensureConsumerGroup();
-
-            verify(streamCommandsMock).xGroupCreate(any(byte[].class), anyString(), any(), eq(true));
+            assertThat(realRedis.opsForValue().get(key)).isEqualTo("existing");
         }
     }
 
