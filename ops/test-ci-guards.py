@@ -156,11 +156,18 @@ class CiGuards(unittest.TestCase):
                                         cwd=tmp, capture_output=True, text=True)
                 self.assertEqual(result.returncode, expected, result.stderr)
 
-    def test_only_exact_zai_overload_is_optional_on_dev(self):
+    def test_only_known_zai_outages_warn_on_release_branches(self):
         for ref, skip, allowed in (
             ("dev", TRACE, True),
             ("dev", f'<skipped message="{REASON}"/>', True),
-            ("main", TRACE, False),
+            ("main", TRACE, True),
+            ("main", f'<skipped message="{REASON}"/>', True),
+            ("main", TRACE.replace(REASON, "Z.ai timeout persisted after retry"), True),
+            ("dev", TRACE.replace(REASON, "Z.ai timeout persisted after retry"), True),
+            ("main", TRACE.replace(REASON, "Z.ai service overloaded after retries"), True),
+            ("main", TRACE.replace("1305", "1302"), False),
+            ("main", "<skipped/>", False),
+            ("feature", TRACE, False),
             ("dev", TRACE.replace("1305", "1302"), False),
             ("dev", TRACE.replace("CDATA[", "CDATA[other cause\\n"), False),
             ("dev", "<skipped/>", False),

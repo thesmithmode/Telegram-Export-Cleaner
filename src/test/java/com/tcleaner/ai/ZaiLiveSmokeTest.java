@@ -51,6 +51,18 @@ class ZaiLiveSmokeTest {
         void pause(long millis) throws InterruptedException;
     }
 
+    private static String overloadReason(AiProviders.Failure ex) {
+        if (ex.error() != AiProviders.Error.OVERLOAD || ex.providerStatus() == null) throw ex;
+        return switch (ex.providerStatus()) {
+            case 429 -> {
+                if (!"1305".equals(ex.diagnosticCode())) throw ex;
+                yield "Z.ai overload (HTTP 429, code 1305) persisted after retries";
+            }
+            case 503, 529 -> "Z.ai service overloaded after retries";
+            default -> throw ex;
+        };
+    }
+
     static String retrySyntheticRecap(Supplier<String> generate, Sleeper sleeper) throws InterruptedException {
         // Only this synthetic CI request may retry, never a user's paid/private export.
         int overloadRetries = 0;
@@ -59,21 +71,21 @@ class ZaiLiveSmokeTest {
             try {
                 return generate.get();
             } catch (AiProviders.Failure ex) {
-                if (ex.error() == AiProviders.Error.TIMEOUT && !timeoutRetried) {
+                if (ex.error() == AiProviders.Error.TIMEOUT && timeoutRetried) {
+                    throw new TestAbortedException("Z.ai timeout persisted after retry", ex);
+                }
+                if (ex.error() == AiProviders.Error.TIMEOUT) {
                     timeoutRetried = true;
                     System.out.println("Z.ai timed out, retrying synthetic request once");
                     sleeper.pause(RETRY_DELAY_MS);
                     continue;
                 }
-                if (ex.error() != AiProviders.Error.OVERLOAD
-                        || !"OVERLOAD (HTTP 429, Z.ai code 1305)".equals(ex.getMessage())) {
-                    throw ex;
-                }
+                String reason = overloadReason(ex);
                 if (overloadRetries++ == MAX_OVERLOAD_RETRIES) {
-                    throw new TestAbortedException("Z.ai overload (HTTP 429, code 1305) persisted after retries", ex);
+                    throw new TestAbortedException(reason, ex);
                 }
-                System.out.printf("Z.ai temporarily overloaded (1305); retrying synthetic request in %ds%n",
-                        RETRY_DELAY_MS / 1_000);
+                System.out.printf("Z.ai temporarily overloaded (HTTP %d); retrying synthetic request in %ds%n",
+                        ex.providerStatus(), RETRY_DELAY_MS / 1_000);
                 sleeper.pause(RETRY_DELAY_MS);
             }
         }
