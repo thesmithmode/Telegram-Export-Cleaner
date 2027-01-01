@@ -4,242 +4,109 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
-import jakarta.servlet.FilterChain;
-import jakarta.servlet.ServletException;
-import jakarta.servlet.http.HttpServletRequest;
-import jakarta.servlet.http.HttpServletResponse;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
-import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.test.context.SpringBootTest;
 
-import java.io.IOException;
-import java.io.PrintWriter;
-import java.io.StringWriter;
-import java.util.List;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.Mockito.*;
 
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+        properties = {"server.address=127.0.0.1", "server.servlet.context-path=/example",
+                "telegram.bot.token=", "api.key=secret-key"})
 class ApiKeyFilterTest {
-
-    private ApiKeyFilter filter;
-    private HttpServletRequest request;
-    private HttpServletResponse response;
-    private FilterChain filterChain;
-    private StringWriter responseContent;
-
-    // Logback ListAppender для проверки содержимого лог-сообщений
-    private ListAppender<ILoggingEvent> logAppender;
-    private Logger filterLogger;
+    @Value("${local.server.port}")
+    private int port;
+    private Logger logger;
+    private ListAppender<ILoggingEvent> appender;
 
     @BeforeEach
-    void setUp() throws IOException {
-        filter = new ApiKeyFilter("secret-key");
-        request = mock(HttpServletRequest.class);
-        when(request.getContextPath()).thenReturn("");
-        response = mock(HttpServletResponse.class);
-        filterChain = mock(FilterChain.class);
-        responseContent = new StringWriter();
-        when(response.getWriter()).thenReturn(new PrintWriter(responseContent));
-
-        // Подключаемся к логгеру фильтра, чтобы перехватывать записи
-        filterLogger = (Logger) LoggerFactory.getLogger(ApiKeyFilter.class);
-        logAppender = new ListAppender<>();
-        logAppender.start();
-        filterLogger.addAppender(logAppender);
+    void attachLogs() {
+        logger = (Logger) LoggerFactory.getLogger(ApiKeyFilter.class);
+        appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
     }
 
     @AfterEach
-    void tearDown() {
-        if (filterLogger != null && logAppender != null) {
-            filterLogger.detachAppender(logAppender);
-            logAppender.stop();
+    void detachLogs() {
+        logger.detachAppender(appender);
+        appender.stop();
+    }
+
+    private HttpResponse<String> request(String path, String key) throws Exception {
+        var builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/example" + path))
+                .header("Content-Type", "multipart/form-data; boundary=synthetic-boundary")
+                .POST(HttpRequest.BodyPublishers.ofString("--synthetic-boundary--\r\n"));
+        if (key != null) builder.header("X-API-Key", key);
+        try (var client = HttpClient.newHttpClient()) {
+            return client.send(builder.build(), HttpResponse.BodyHandlers.ofString());
         }
     }
 
     @Test
-    void testValidApiKey() throws ServletException, IOException {
-        when(request.getRequestURI()).thenReturn("/api/convert");
-        when(request.getHeader("X-API-Key")).thenReturn("secret-key");
+    void validKeyReachesController() throws Exception {
+        var response = request("/api/convert", "secret-key");
+        assertThat(response.statusCode()).isEqualTo(400);
+        assertThat(response.body()).doesNotContain("invalid_api_key");
+        assertThat(appender.list).isEmpty();
+    }
 
-        filter.doFilterInternal(request, response, filterChain);
-
-        verify(filterChain).doFilter(request, response);
-        verify(response, never()).setStatus(anyInt());
+    @ParameterizedTest
+    @ValueSource(strings = {"wrong-key", "x", "SECRET-KEY"})
+    void invalidKeysAreRejected(String key) throws Exception {
+        var response = request("/api/convert", key);
+        assertThat(response.statusCode()).isEqualTo(401);
+        assertThat(response.headers().firstValue("Content-Type")).hasValueSatisfying(type -> assertThat(type).contains("application/json"));
+        assertThat(response.body()).contains("\"code\":\"invalid_api_key\"", "\"message\":\"Invalid API Key\"");
     }
 
     @Test
-    void testInvalidApiKey() throws ServletException, IOException {
-        when(request.getRequestURI()).thenReturn("/api/convert");
-        when(request.getHeader("X-API-Key")).thenReturn("wrong-key");
-
-        filter.doFilterInternal(request, response, filterChain);
-
-        verify(filterChain, never()).doFilter(request, response);
-        verify(response).setStatus(HttpServletResponse.SC_UNAUTHORIZED);
-        verify(response).setContentType("application/json");
-        assertThat(responseContent.toString())
-                .contains("\"code\":\"invalid_api_key\"")
-                .contains("\"message\":\"Invalid API Key\"");
+    void missingKeyUnderApplicationContextIsRejected() throws Exception {
+        assertThat(request("/api/convert", null).statusCode()).isEqualTo(401);
     }
 
     @Test
-    void testMissingApiKey() throws ServletException, IOException {
-        when(request.getRequestURI()).thenReturn("/api/convert");
-        when(request.getHeader("X-API-Key")).thenReturn(null);
-
-        filter.doFilterInternal(request, response, filterChain);
-
-        verify(filterChain, never()).doFilter(request, response);
-        verify(response).setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+    void healthAndNonApiPathsBypassFilter() throws Exception {
+        try (var client = HttpClient.newHttpClient()) {
+            var health = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/example/api/health")).GET().build();
+            assertThat(client.send(health, HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(200);
+            var page = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/example/index.html")).GET().build();
+            assertThat(client.send(page, HttpResponse.BodyHandlers.ofString()).statusCode()).isNotEqualTo(401);
+        }
+        assertThat(appender.list).isEmpty();
     }
 
     @Test
-    void apiUnderApplicationContextStillRequiresKey() throws ServletException, IOException {
-        var contextualRequest = new MockHttpServletRequest(
-                "POST", "/example/api/convert");
-        contextualRequest.setContextPath("/example");
-
-        filter.doFilterInternal(contextualRequest, response, filterChain);
-
-        verify(filterChain, never()).doFilter(contextualRequest, response);
-        verify(response).setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+    void emptyKeyFailsFast() {
+        assertThatThrownBy(() -> new ApiKeyFilter("")).isInstanceOf(IllegalStateException.class).hasMessageContaining("JAVA_API_KEY");
+        assertThatThrownBy(() -> new ApiKeyFilter(null)).isInstanceOf(IllegalStateException.class);
     }
 
     @Test
-    void testHealthEndpointBypassesFilter() throws ServletException, IOException {
-        when(request.getRequestURI()).thenReturn("/api/health");
-
-        filter.doFilterInternal(request, response, filterChain);
-
-        verify(filterChain).doFilter(request, response);
-        verify(response, never()).setStatus(anyInt());
-    }
-
-    @Test
-    void testNonApiEndpointBypassesFilter() throws ServletException, IOException {
-        when(request.getRequestURI()).thenReturn("/index.html");
-
-        filter.doFilterInternal(request, response, filterChain);
-
-        verify(filterChain).doFilter(request, response);
-        verify(response, never()).setStatus(anyInt());
-    }
-
-    @Test
-    void testEmptyKeyFailsFast() {
-        // SECURITY: fail-open при пустом ключе → бан. Конструктор должен бросить.
-        assertThatThrownBy(() -> new ApiKeyFilter(""))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("JAVA_API_KEY");
-        assertThatThrownBy(() -> new ApiKeyFilter(null))
-                .isInstanceOf(IllegalStateException.class);
-    }
-
-    // ================================================================
-    // Regression tests — защищают security-фиксы C3 и C4 от отката.
-    // Смотри также UrlValidatorTest.BlocksProtocolRelative (C5).
-    // ================================================================
-
-    @Test
-    void invalidKeyIsNeverLogged() throws ServletException, IOException {
-        // REGRESSION: до фикса C3 лог содержал полный неверный ключ
-        // log.warn("..., provided={}", ..., providedKey)
-        // Это попадало в SIEM / ELK и было bounty-мишенью.
-        String leakedKey = "super-secret-attacker-guess-abc123xyz";
-        when(request.getRequestURI()).thenReturn("/api/convert");
-        when(request.getHeader("X-API-Key")).thenReturn(leakedKey);
-
-        filter.doFilterInternal(request, response, filterChain);
-
-        verify(response).setStatus(HttpServletResponse.SC_UNAUTHORIZED);
-        // Лог-сообщение НЕ должно содержать сам ключ ни в одном из полей.
-        List<ILoggingEvent> logs = logAppender.list;
-        assertThat(logs).isNotEmpty();
-        for (ILoggingEvent event : logs) {
-            assertThat(event.getFormattedMessage())
-                    .as("Лог-сообщение не должно содержать неверный ключ")
-                    .doesNotContain(leakedKey);
+    void failedAttemptsLogPathAndHeaderPresenceWithoutKey() throws Exception {
+        String secret = "super-secret-attacker-guess-abc123xyz";
+        assertThat(request("/api/convert", secret).statusCode()).isEqualTo(401);
+        assertThat(request("/api/convert", null).statusCode()).isEqualTo(401);
+        var warns = appender.list.stream().filter(event -> event.getLevel() == Level.WARN).toList();
+        assertThat(warns).hasSize(2);
+        assertThat(warns.get(0).getFormattedMessage()).contains("/example/api/convert", "header_present=true");
+        assertThat(warns.get(1).getFormattedMessage()).contains("/example/api/convert", "header_present=false");
+        for (var event : appender.list) {
+            assertThat(event.getFormattedMessage()).doesNotContain(secret, "secret-key");
             for (Object arg : event.getArgumentArray() == null ? new Object[0] : event.getArgumentArray()) {
-                assertThat(String.valueOf(arg))
-                        .as("Аргумент лога не должен содержать неверный ключ")
-                        .doesNotContain(leakedKey);
+                assertThat(String.valueOf(arg)).doesNotContain(secret, "secret-key");
             }
         }
-    }
-
-    @Test
-    void failedAttemptLogsPathAndHeaderPresenceFlag() throws ServletException, IOException {
-        // Логируем именно факт попытки и флаг, был ли header — этого достаточно
-        // для мониторинга без утечки payload.
-        when(request.getRequestURI()).thenReturn("/api/convert");
-        when(request.getHeader("X-API-Key")).thenReturn("wrong");
-
-        filter.doFilterInternal(request, response, filterChain);
-
-        List<ILoggingEvent> warns = logAppender.list.stream()
-                .filter(e -> e.getLevel() == Level.WARN)
-                .toList();
-        assertThat(warns)
-                .as("должен быть warn о неверной попытке")
-                .isNotEmpty();
-        ILoggingEvent warn = warns.get(0);
-        assertThat(warn.getFormattedMessage()).contains("/api/convert");
-        assertThat(warn.getFormattedMessage()).contains("header_present=true");
-    }
-
-    @Test
-    void missingHeaderLogsHeaderPresentFalse() throws ServletException, IOException {
-        when(request.getRequestURI()).thenReturn("/api/convert");
-        when(request.getHeader("X-API-Key")).thenReturn(null);
-
-        filter.doFilterInternal(request, response, filterChain);
-
-        List<ILoggingEvent> warns = logAppender.list.stream()
-                .filter(e -> e.getLevel() == Level.WARN)
-                .toList();
-        assertThat(warns).isNotEmpty();
-        assertThat(warns.get(0).getFormattedMessage()).contains("header_present=false");
-    }
-
-    @Test
-    void nullHeaderDoesNotThrow() throws ServletException, IOException {
-        // REGRESSION: при переходе на MessageDigest.isEqual надо проверить,
-        // что null-header не даёт NPE до явной проверки.
-        when(request.getRequestURI()).thenReturn("/api/convert");
-        when(request.getHeader("X-API-Key")).thenReturn(null);
-
-        // Не должно бросать
-        filter.doFilterInternal(request, response, filterChain);
-
-        verify(response).setStatus(HttpServletResponse.SC_UNAUTHORIZED);
-        verify(filterChain, never()).doFilter(request, response);
-    }
-
-    @Test
-    void keyOfDifferentLengthStillRejected() throws ServletException, IOException {
-        // REGRESSION: MessageDigest.isEqual безопасен для массивов разной длины
-        // (возвращает false без throw). Проверяем явно.
-        when(request.getRequestURI()).thenReturn("/api/convert");
-        when(request.getHeader("X-API-Key")).thenReturn("x"); // 1 байт vs 10 байт
-
-        filter.doFilterInternal(request, response, filterChain);
-
-        verify(response).setStatus(HttpServletResponse.SC_UNAUTHORIZED);
-        verify(filterChain, never()).doFilter(request, response);
-    }
-
-    @Test
-    void keyWithCaseDifferenceIsRejected() throws ServletException, IOException {
-        // API-ключи case-sensitive — никакого нормализации.
-        when(request.getRequestURI()).thenReturn("/api/convert");
-        when(request.getHeader("X-API-Key")).thenReturn("SECRET-KEY"); // != "secret-key"
-
-        filter.doFilterInternal(request, response, filterChain);
-
-        verify(response).setStatus(HttpServletResponse.SC_UNAUTHORIZED);
     }
 }
