@@ -1,7 +1,7 @@
 
+import asyncio
 import json
 import pytest
-from unittest.mock import MagicMock, AsyncMock, patch
 
 from models import ExportRequest
 from queue_consumer import QueueConsumer, settings
@@ -95,12 +95,12 @@ class TestQueueConsumerJobManagement:
     async def test_mark_job_processing_sets_key_with_ttl(self, redis_client):
         consumer = QueueConsumer()
         consumer.redis_client = redis_client
-        with patch('queue_consumer.settings.JOB_TIMEOUT', 3600):
-            redis_client.commands.clear()
-            result = await consumer.mark_job_processing("test_123")
+        redis_client.commands.clear()
+        result = await consumer.mark_job_processing("test_123")
         assert result is True
         assert "job:processing:test_123" in redis_client.only_command("SETEX")
-        assert redis_client.only_command("SETEX")[1] == 3600
+        assert redis_client.only_command("SETEX")[1] == settings.JOB_TIMEOUT
+        assert 0 < await redis_client.ttl("job:processing:test_123") <= settings.JOB_TIMEOUT
         assert await redis_client.get("job:processing:test_123") is not None
         assert 0 < await redis_client.ttl("job:processing:test_123") <= 3600
 
@@ -154,63 +154,35 @@ class TestQueueConsumerJobManagement:
 @pytest.mark.asyncio
 class TestQueueConsumerAsync:
 
-    async def test_context_manager(self):
-        with patch('queue_consumer.settings') as mock_settings:
-            mock_settings.REDIS_HOST = "redis"
-            mock_settings.REDIS_PORT = 6379
-            mock_settings.REDIS_DB = 0
-            mock_settings.REDIS_PASSWORD = None
-            mock_settings.REDIS_QUEUE_NAME = "telegram_export"
+    async def test_context_manager(self, redis_client):
+        consumer = QueueConsumer()
+        consumer.redis_url = f"unix://{redis_client.socket_path}?db=0"
+        async with consumer as connected:
+            assert connected is consumer
+            assert await connected.redis_client.ping()
+            connection = connected.redis_client.connection_pool._available_connections[0]
+            assert connection.is_connected
+        assert not connection.is_connected
 
-            with patch('queue_consumer.redis.from_url', new_callable=AsyncMock) as mock_redis:
-                mock_client = AsyncMock()
-                mock_client.ping = AsyncMock(return_value=True)
-                mock_client.aclose = AsyncMock()
-                mock_redis.return_value = mock_client
+    async def test_connect_success(self, redis_client):
+        consumer = QueueConsumer()
+        consumer.redis_url = f"unix://{redis_client.socket_path}?db=0"
+        assert await consumer.connect()
+        assert consumer.is_connected
+        assert await consumer.redis_client.ping()
+        options = consumer.redis_client.connection_pool.connection_kwargs
+        assert options["socket_timeout"] == 10
+        assert options["socket_connect_timeout"] == 5
+        await consumer.disconnect()
 
-                async with QueueConsumer() as consumer:
-                    assert consumer.redis_client == mock_client
-
-    async def test_connect_success(self):
-        with patch('queue_consumer.settings') as mock_settings:
-            mock_settings.REDIS_HOST = "redis"
-            mock_settings.REDIS_PORT = 6379
-            mock_settings.REDIS_DB = 0
-            mock_settings.REDIS_PASSWORD = None
-            mock_settings.REDIS_QUEUE_NAME = "telegram_export"
-
-            with patch('queue_consumer.redis.from_url', new_callable=AsyncMock) as mock_redis:
-                mock_client = AsyncMock()
-                mock_client.ping = AsyncMock(return_value=True)
-                mock_redis.return_value = mock_client
-
-                consumer = QueueConsumer()
-                result = await consumer.connect()
-
-                assert result is True
-                assert consumer.is_connected is True
-                assert mock_redis.call_args.kwargs["socket_timeout"] == 10
-                assert mock_redis.call_args.kwargs["socket_connect_timeout"] == 5
-
-    async def test_disconnect(self):
-        with patch('queue_consumer.settings') as mock_settings:
-            mock_settings.REDIS_HOST = "redis"
-            mock_settings.REDIS_PORT = 6379
-            mock_settings.REDIS_DB = 0
-            mock_settings.REDIS_PASSWORD = None
-            mock_settings.REDIS_QUEUE_NAME = "telegram_export"
-
-            with patch('queue_consumer.redis.from_url', new_callable=AsyncMock) as mock_redis:
-                mock_client = AsyncMock()
-                mock_client.ping = AsyncMock(return_value=True)
-                mock_client.aclose = AsyncMock()
-                mock_redis.return_value = mock_client
-
-                consumer = QueueConsumer()
-                await consumer.connect()
-                await consumer.disconnect()
-
-                mock_client.aclose.assert_awaited_once()
+    async def test_disconnect(self, redis_client):
+        consumer = QueueConsumer()
+        consumer.redis_url = f"unix://{redis_client.socket_path}?db=0"
+        assert await consumer.connect()
+        connection = consumer.redis_client.connection_pool._available_connections[0]
+        assert connection.is_connected
+        await consumer.disconnect()
+        assert not connection.is_connected
 
 class TestExportRequestIntegration:
 
@@ -280,247 +252,138 @@ class TestExportRequestIntegration:
 @pytest.mark.asyncio
 class TestGetPendingJobs:
 
-    async def test_returns_parsed_jobs(self):
+    async def test_returns_parsed_jobs(self, redis_client):
         job1 = ExportRequest(task_id="t1", user_id=1, chat_id=100)
         job2 = ExportRequest(task_id="t2", user_id=2, chat_id=200)
-
-        with patch('queue_consumer.settings') as mock_settings:
-            mock_settings.REDIS_HOST = "redis"
-            mock_settings.REDIS_PORT = 6379
-            mock_settings.REDIS_DB = 0
-            mock_settings.REDIS_PASSWORD = None
-            mock_settings.REDIS_QUEUE_NAME = "telegram_export"
-
-            consumer = QueueConsumer()
-            mock_client = AsyncMock()
-            mock_client.llen = AsyncMock(side_effect=lambda key: 2 if "express" in key else 0)
-            mock_client.lrange = AsyncMock(return_value=[
-                json.dumps(job1.model_dump()),
-                json.dumps(job2.model_dump()),
-            ])
-            consumer.redis_client = mock_client
-
-            result = await consumer.get_pending_jobs()
-
-            assert result["total_count"] == 2
-            assert len(result["jobs"]) == 2
-            assert result["jobs"][0].task_id == "t1"
-            assert result["jobs"][1].task_id == "t2"
-            mock_client.lrange.assert_called()
+        consumer = QueueConsumer()
+        consumer.redis_client = redis_client
+        await redis_client.rpush(consumer.express_queue_name, json.dumps(job1.model_dump()),
+                                 json.dumps(job2.model_dump()))
+        redis_client.commands.clear()
+        result = await consumer.get_pending_jobs()
+        assert result["total_count"] == 2
+        assert [job.task_id for job in result["jobs"]] == ["t1", "t2"]
+        assert redis_client.only_command("LRANGE") == (consumer.express_queue_name, 0, 1)
 
     async def test_returns_empty_on_no_client(self):
-        with patch('queue_consumer.settings') as mock_settings:
-            mock_settings.REDIS_HOST = "redis"
-            mock_settings.REDIS_PORT = 6379
-            mock_settings.REDIS_DB = 0
-            mock_settings.REDIS_PASSWORD = None
-            mock_settings.REDIS_QUEUE_NAME = "telegram_export"
+        consumer = QueueConsumer()
+        assert await consumer.get_pending_jobs() == {"jobs": [], "total_count": 0}
 
-            consumer = QueueConsumer()
-            # redis_client is None by default
-            result = await consumer.get_pending_jobs()
-            assert result == {"jobs": [], "total_count": 0}
-
-    async def test_skips_invalid_json(self):
+    async def test_skips_invalid_json(self, redis_client):
         valid_job = ExportRequest(task_id="t1", user_id=1, chat_id=100)
-
-        with patch('queue_consumer.settings') as mock_settings:
-            mock_settings.REDIS_HOST = "redis"
-            mock_settings.REDIS_PORT = 6379
-            mock_settings.REDIS_DB = 0
-            mock_settings.REDIS_PASSWORD = None
-            mock_settings.REDIS_QUEUE_NAME = "telegram_export"
-
-            consumer = QueueConsumer()
-            mock_client = AsyncMock()
-            mock_client.llen = AsyncMock(side_effect=lambda key: 2 if "express" in key else 0)
-            mock_client.lrange = AsyncMock(return_value=[
-                "not valid json {",
-                json.dumps(valid_job.model_dump()),
-            ])
-            consumer.redis_client = mock_client
-
-            result = await consumer.get_pending_jobs()
-
-            assert len(result["jobs"]) == 1
-            assert result["jobs"][0].task_id == "t1"
+        consumer = QueueConsumer()
+        consumer.redis_client = redis_client
+        await redis_client.rpush(consumer.express_queue_name, "not valid json {",
+                                 json.dumps(valid_job.model_dump()))
+        result = await consumer.get_pending_jobs()
+        assert result["total_count"] == 2
+        assert [job.task_id for job in result["jobs"]] == ["t1"]
 
 @pytest.mark.asyncio
 class TestDeadLetterQueue:
 
-    def _make_consumer(self, mock_client):
-        with patch('queue_consumer.settings') as mock_settings:
-            mock_settings.REDIS_HOST = "redis"
-            mock_settings.REDIS_PORT = 6379
-            mock_settings.REDIS_DB = 0
-            mock_settings.REDIS_PASSWORD = None
-            mock_settings.REDIS_QUEUE_NAME = "telegram_export"
-            consumer = QueueConsumer()
-        consumer.redis_client = mock_client
-        return consumer
+    async def test_invalid_json_moves_to_dlq(self, redis_client):
+        consumer = QueueConsumer()
+        consumer.redis_client = redis_client
+        raw = "not valid json {"
+        await redis_client.rpush(consumer.queue_name, raw)
+        assert await consumer.get_job() is None
+        [entry] = await redis_client.lrange(f"{consumer.queue_name}_dead", 0, -1)
+        entry = json.loads(entry)
+        assert entry["raw"] == raw
+        assert "JSON parse error" in entry["reason"]
+        assert await redis_client.llen(consumer.staging_name) == 0
+        assert 0 < await redis_client.ttl(f"{consumer.queue_name}_dead") <= 30 * 24 * 60 * 60
+        transfers = [cmd for cmd in redis_client.commands if cmd[0] == "EVAL" and "dead-letter queue" in cmd[1]]
+        assert len(transfers) == 1
+        assert transfers[0][2:4] == (5, f"{consumer.queue_name}_dead")
+        assert "LTRIM" in transfers[0][1] and "EXPIRE" in transfers[0][1]
+        assert transfers[0][9:11] == (1000, 30 * 24 * 60 * 60)
 
-    @staticmethod
-    def _dlq_calls(mock_client):
-        return [
-            c for c in mock_client.eval.call_args_list
-            if c.args and "dead-letter queue" in c.args[0]
-        ]
+    async def test_validation_error_moves_to_dlq(self, redis_client):
+        consumer = QueueConsumer()
+        consumer.redis_client = redis_client
+        raw = json.dumps({"task_id": "t1"})
+        await redis_client.rpush(consumer.queue_name, raw)
+        assert await consumer.get_job() is None
+        [entry] = await redis_client.lrange(f"{consumer.queue_name}_dead", 0, -1)
+        assert "Validation error" in json.loads(entry)["reason"]
+        assert json.loads(entry)["raw"] == raw
+        assert await redis_client.llen(consumer.staging_name) == 0
+        assert not await redis_client.exists("staging:meta:t1")
+        assert not await redis_client.sismember("staging:jobs", "t1")
 
-    async def test_invalid_json_moves_to_dlq(self):
-        mock_client = AsyncMock()
-        mock_client.eval = AsyncMock(return_value=["telegram_export_processing", "not valid json {"])
-        mock_client.rpush = AsyncMock(return_value=1)
-        mock_client.lrem = AsyncMock(return_value=1)
-
-        consumer = self._make_consumer(mock_client)
-        result = await consumer.get_job()
-
-        assert result is None
-        dlq_calls = self._dlq_calls(mock_client)
-        assert len(dlq_calls) == 1, "Невалидный JSON должен ровно один раз уйти в DLQ"
-        dlq_call = dlq_calls[0]
-        assert dlq_call.args[1:3] == (5, "telegram_export_dead")
-        dlq_entry = json.loads(dlq_call.args[7])
-        assert "JSON parse error" in dlq_entry["reason"]
-        assert dlq_entry["raw"] == "not valid json {"
-        # Payload and metadata cleanup happen in one Redis transaction.
-        discard = next(c for c in mock_client.eval.call_args_list
-                       if "claim staging queue" in c.args[0])
-        assert discard.args[4:6] == ("staging:jobs", "telegram_export_processing")
-        assert discard.args[-2:] == ("not valid json {", "")
-        assert "LTRIM" in dlq_call.args[0]
-        assert "EXPIRE" in dlq_call.args[0]
-        assert dlq_call.args[8:10] == (1000, 30 * 24 * 60 * 60)
-
-    async def test_validation_error_moves_to_dlq(self):
-        invalid_job = json.dumps({"task_id": "t1"})  # Missing user_id, chat_id
-        mock_client = AsyncMock()
-        mock_client.eval = AsyncMock(return_value=["telegram_export_processing", invalid_job])
-        mock_client.rpush = AsyncMock(return_value=1)
-        mock_client.lrem = AsyncMock(return_value=1)
-
-        consumer = self._make_consumer(mock_client)
-        result = await consumer.get_job()
-
-        assert result is None
-        dlq_calls = self._dlq_calls(mock_client)
-        assert len(dlq_calls) == 1, "Невалидная задача должна ровно один раз уйти в DLQ"
-        dlq_call = dlq_calls[0]
-        assert dlq_call.args[1:3] == (5, "telegram_export_dead")
-        dlq_entry = json.loads(dlq_call.args[7])
-        assert "Validation error" in dlq_entry["reason"]
-        discard = next(c for c in mock_client.eval.call_args_list
-                       if "claim staging queue" in c.args[0])
-        assert discard.args[-2:] == (invalid_job, "t1")
-
-    async def test_dlq_publishes_failed_event_with_task_id(self):
-        invalid_job = json.dumps({"task_id": "sub_abc123"})  # Missing required fields
-        mock_client = AsyncMock()
-        mock_client.eval = AsyncMock(return_value=["telegram_export_processing", invalid_job])
-        mock_client.rpush = AsyncMock(return_value=1)
-        mock_client.lrem = AsyncMock(return_value=1)
-        mock_client.xadd = AsyncMock(return_value=b"1-0")
-
-        consumer = self._make_consumer(mock_client)
-        result = await consumer.get_job()
-
-        assert result is None
-        [transfer] = self._dlq_calls(mock_client)
-        assert transfer.args[3] == "stats:events"
-        assert "redis.pcall('XADD'" in transfer.args[0]
-        payload = json.loads(transfer.args[-3])
+    async def test_dlq_publishes_failed_event_with_task_id(self, redis_client):
+        consumer = QueueConsumer()
+        consumer.redis_client = redis_client
+        await redis_client.rpush(consumer.queue_name, json.dumps({"task_id": "sub_abc123"}))
+        assert await consumer.get_job() is None
+        [(_, fields)] = await redis_client.xrange(settings.STATS_STREAM_KEY)
+        payload = json.loads(fields["payload"])
         assert payload["type"] == "export.failed"
         assert payload["task_id"] == "sub_abc123"
         assert "DLQ" in payload["error"]
 
-    async def test_dlq_skips_failed_event_when_job_unparseable(self):
-        mock_client = AsyncMock()
-        mock_client.eval = AsyncMock(return_value=["telegram_export_processing", "not valid json {"])
-        mock_client.rpush = AsyncMock(return_value=1)
-        mock_client.lrem = AsyncMock(return_value=1)
-        mock_client.xadd = AsyncMock(return_value=b"1-0")
+    async def test_dlq_skips_failed_event_when_job_unparseable(self, redis_client):
+        consumer = QueueConsumer()
+        consumer.redis_client = redis_client
+        await redis_client.rpush(consumer.queue_name, "not valid json {")
+        assert await consumer.get_job() is None
+        assert not await redis_client.exists(settings.STATS_STREAM_KEY)
+        assert await redis_client.llen(f"{consumer.queue_name}_dead") == 1
 
-        consumer = self._make_consumer(mock_client)
-        await consumer.get_job()
-
-        assert self._dlq_calls(mock_client)[0].args[-3] == ""
-        assert mock_client.xadd.call_count == 0, "Если task_id не извлечь, publish пропускается"
-
-    async def test_valid_job_does_not_go_to_dlq(self):
-        valid_job = json.dumps({
-            "task_id": "export_ok",
-            "user_id": 123,
-            "chat_id": -1001234567890
-        })
-        mock_client = AsyncMock()
-        mock_client.eval = AsyncMock(return_value=["telegram_export_processing", valid_job])
-        mock_client.rpush = AsyncMock()
-
-        consumer = self._make_consumer(mock_client)
+    async def test_valid_job_does_not_go_to_dlq(self, redis_client):
+        consumer = QueueConsumer()
+        consumer.redis_client = redis_client
+        raw = json.dumps({"task_id": "export_ok", "user_id": 123, "chat_id": -1001234567890})
+        await redis_client.rpush(consumer.queue_name, raw)
         result = await consumer.get_job()
-
-        assert result is not None
         assert result.task_id == "export_ok"
-        # В DLQ не уходит; задача сразу атомарно переносится в staging через BLMOVE.
-        assert self._dlq_calls(mock_client) == []
-        claim_script = mock_client.eval.call_args.args[0]
-        assert "SADD" in claim_script and "staging:meta:" in claim_script
+        assert await redis_client.llen(f"{consumer.queue_name}_dead") == 0
+        assert await redis_client.lrange(consumer.staging_name, 0, -1) == [raw]
+        assert await redis_client.sismember("staging:jobs", "export_ok")
+        assert json.loads(await redis_client.get("staging:meta:export_ok")) == {
+            "queue": consumer.staging_name, "payload": raw,
+        }
 
 class TestStagingDurability:
 
-    def _make_consumer(self, mock_redis_client):
-        with patch('queue_consumer.settings') as mock_settings:
-            mock_settings.REDIS_HOST = "redis"
-            mock_settings.REDIS_PORT = 6379
-            mock_settings.REDIS_DB = 0
-            mock_settings.REDIS_PASSWORD = None
-            mock_settings.REDIS_QUEUE_NAME = "telegram_export"
+    def _make_consumer(self, redis_client):
+        consumer = QueueConsumer()
+        consumer.redis_client = redis_client
+        return consumer
 
-            consumer = QueueConsumer()
-            consumer.redis_client = mock_redis_client
-            return consumer
+    async def _stage(self, redis_client, task_id):
+        consumer = self._make_consumer(redis_client)
+        payload = json.dumps({"task_id": task_id, "user_id": 42, "chat_id": 100})
+        await redis_client.rpush(consumer.queue_name, payload)
+        assert (await consumer.get_job()).task_id == task_id
+        return consumer, payload
 
     @pytest.mark.asyncio
-    async def test_mark_job_cancelled_atomically_writes_event_and_cleanup(self):
+    async def test_mark_job_cancelled_atomically_writes_event_and_cleanup(self, redis_client):
         task_id = "export_atomic_cancel"
-        payload = '{"task_id":"export_atomic_cancel"}'
-        raw_meta = json.dumps({"queue": "telegram_export_processing", "payload": payload})
-        mock_redis = AsyncMock()
-        mock_redis.get = AsyncMock(return_value=raw_meta)
-        mock_redis.mget = AsyncMock(return_value=[None, None])
-        mock_redis.eval = AsyncMock(return_value=1)
-        with patch("queue_consumer.settings") as queue_settings:
-            queue_settings.REDIS_HOST = "redis"
-            queue_settings.REDIS_PORT = 6379
-            queue_settings.REDIS_DB = 0
-            queue_settings.REDIS_PASSWORD = None
-            queue_settings.REDIS_QUEUE_NAME = "telegram_export"
-            queue_settings.REDIS_SUBSCRIPTION_QUEUE_SUFFIX = "_subscription"
-            queue_settings.STATS_STREAM_KEY = "stats:events"
-            consumer = self._make_consumer(mock_redis)
-
-        assert await consumer.mark_job_cancelled(task_id, 42) is True
-        args = mock_redis.eval.call_args.args
-        assert args[0].startswith("\nlocal function key_type")
+        consumer, payload = await self._stage(redis_client, task_id)
+        await redis_client.set(f"cancel_export:{task_id}", "1")
+        await redis_client.set(f"job:processing:{task_id}", "1")
+        redis_client.commands.clear()
+        assert await consumer.mark_job_cancelled(task_id, 42)
+        args = redis_client.only_command("EVAL")
         assert args[1] == 9
-        assert args[2:11] == (
-            f"job:completed:{task_id}",
-            f"job:processing:{task_id}",
-            "staging:jobs",
-            "telegram_export_processing",
-            f"staging:meta:{task_id}",
-            "stats:events",
-            f"job:cancelled_event:{task_id}",
-            f"cancel_export:{task_id}",
-            f"job:failed:{task_id}",
-        )
-        event = json.loads(args[14])
-        assert event["type"] == "export.cancelled"
-        assert event["task_id"] == task_id
+        assert args[2:11] == (f"job:completed:{task_id}", f"job:processing:{task_id}",
+                              "staging:jobs", consumer.staging_name, f"staging:meta:{task_id}",
+                              settings.STATS_STREAM_KEY, f"job:cancelled_event:{task_id}",
+                              f"cancel_export:{task_id}", f"job:failed:{task_id}")
+        assert args[15] == "100000" and args[17] == payload
+        assert await consumer.is_job_cancelled(task_id)
+        assert not await redis_client.exists(f"job:processing:{task_id}", f"staging:meta:{task_id}",
+                                             f"cancel_export:{task_id}")
+        assert not await redis_client.sismember("staging:jobs", task_id)
+        assert await redis_client.llen(consumer.staging_name) == 0
+        [(_, fields)] = await redis_client.xrange(settings.STATS_STREAM_KEY)
+        event = json.loads(fields["payload"])
+        assert event["type"] == "export.cancelled" and event["task_id"] == task_id
         assert event["bot_user_id"] == 42
-        assert args[15] == "100000"
-        assert args[16] == raw_meta
-        assert args[17] == payload
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(("message_ref", "reference_state", "expected_final"), [
@@ -531,24 +394,18 @@ class TestStagingDurability:
         (None, None, True),  # The pending marker expired; no late ref is possible.
     ])
     async def test_worker_event_marks_only_resolved_missing_message_refs_final(
-        self, message_ref, reference_state, expected_final
+        self, message_ref, reference_state, expected_final, redis_client
     ):
         task_id = "export_ref_finality"
-        raw_meta = json.dumps({
-            "queue": "telegram_export_processing",
-            "payload": '{"task_id":"export_ref_finality"}',
-        })
-        mock_redis = AsyncMock()
-        mock_redis.get = AsyncMock(return_value=raw_meta)
-        mock_redis.mget = AsyncMock(return_value=[message_ref, reference_state])
-        mock_redis.eval = AsyncMock(return_value=1)
-        consumer = TestStagingDurability()._make_consumer(mock_redis)
-        with patch("queue_consumer.settings") as queue_settings:
-            queue_settings.STATS_STREAM_KEY = "stats:events"
-
-            assert await consumer.mark_job_cancelled(task_id, 42) is True
-
-        event = json.loads(mock_redis.eval.call_args.args[14])
+        consumer, _ = await self._stage(redis_client, task_id)
+        await redis_client.set(f"cancel_export:{task_id}", "1")
+        if message_ref is not None:
+            await redis_client.set(f"queue_msg:{task_id}", message_ref)
+        if reference_state is not None:
+            await redis_client.set(f"queue_msg_ref_state:{task_id}", reference_state)
+        assert await consumer.mark_job_cancelled(task_id, 42)
+        [(_, fields)] = await redis_client.xrange(settings.STATS_STREAM_KEY)
+        event = json.loads(fields["payload"])
         assert event.get("queue_message_ref_final") is (True if expected_final else None)
 
     @pytest.mark.asyncio
@@ -559,27 +416,24 @@ class TestStagingDurability:
         assert await consumer.is_job_cancelled("export_no_redis") is False
 
     @pytest.mark.asyncio
-    async def test_recovery_leaves_empty_queues_unchanged(self):
-        redis = AsyncMock()
-        redis.eval.return_value = 0
-        consumer = self._make_consumer(redis)
+    async def test_recovery_leaves_empty_queues_unchanged(self, redis_client):
+        consumer = self._make_consumer(redis_client)
+        redis_client.commands.clear()
         assert await consumer.recover_staging_jobs() == 0
-        assert redis.eval.await_count == 3
-        redis.delete.assert_not_awaited()
+        assert sum(cmd[0] == "EVAL" for cmd in redis_client.commands) == 3
+        assert not any(cmd[0] == "DEL" for cmd in redis_client.commands)
+        assert await redis_client.dbsize() == 0
 
     @pytest.mark.asyncio
-    async def test_mark_job_cancelled_does_not_confirm_when_eval_fails_before_commit(self):
-        raw_meta = json.dumps({
-            "queue": "telegram_export_processing",
-            "payload": '{"task_id":"export_eval_failure"}',
-        })
-        mock_redis = AsyncMock()
-        mock_redis.get = AsyncMock(return_value=raw_meta)
-        mock_redis.mget = AsyncMock(return_value=[None, None])
-        mock_redis.eval = AsyncMock(side_effect=RuntimeError("before EVAL"))
-        consumer = self._make_consumer(mock_redis)
-
-        assert await consumer.mark_job_cancelled("export_eval_failure", 42) is False
+    async def test_mark_job_cancelled_does_not_confirm_when_eval_fails_before_commit(self, redis_client):
+        task_id = "export_eval_failure"
+        consumer, payload = await self._stage(redis_client, task_id)
+        await redis_client.set(f"cancel_export:{task_id}", "1")
+        await redis_client.set(settings.STATS_STREAM_KEY, "wrong type")
+        assert not await consumer.mark_job_cancelled(task_id, 42)
+        assert await redis_client.lrange(consumer.staging_name, 0, -1) == [payload]
+        assert not await redis_client.exists(f"job:completed:{task_id}", f"job:cancelled_event:{task_id}")
+        assert await redis_client.get(settings.STATS_STREAM_KEY) == "wrong type"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("staging_metadata", [
@@ -588,280 +442,170 @@ class TestStagingDurability:
         json.dumps({"queue": "telegram_export_processing", "payload": None}),
         json.dumps({"queue": [], "payload": "payload"}),
     ])
-    async def test_mark_job_cancelled_requires_valid_staging_metadata(self, staging_metadata):
-        mock_redis = AsyncMock()
-        mock_redis.get = AsyncMock(return_value=staging_metadata)
-        consumer = self._make_consumer(mock_redis)
-
-        assert await consumer.mark_job_cancelled("export_bad_staging_meta", 42) is False
-
-        mock_redis.eval.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_mark_job_cancelled_does_not_confirm_when_lua_rejects_transition(self):
-        raw_meta = json.dumps({
-            "queue": "telegram_export_processing",
-            "payload": '{"task_id":"export_stale_cancel"}',
-        })
-        mock_redis = AsyncMock()
-        mock_redis.get = AsyncMock(return_value=raw_meta)
-        mock_redis.mget = AsyncMock(return_value=[None, None])
-        mock_redis.eval = AsyncMock(return_value=0)
-        consumer = self._make_consumer(mock_redis)
-
-        assert await consumer.mark_job_cancelled("export_stale_cancel", 42) is False
-        mock_redis.eval.assert_awaited_once()
+    async def test_mark_job_cancelled_requires_valid_staging_metadata(self, staging_metadata, redis_client):
+        consumer = self._make_consumer(redis_client)
+        if staging_metadata is not None:
+            await redis_client.set("staging:meta:export_bad_staging_meta", staging_metadata)
+        redis_client.commands.clear()
+        assert not await consumer.mark_job_cancelled("export_bad_staging_meta", 42)
+        assert not any(cmd[0] == "EVAL" for cmd in redis_client.commands)
+        assert not await redis_client.exists("job:completed:export_bad_staging_meta", settings.STATS_STREAM_KEY)
 
     @pytest.mark.asyncio
-    async def test_cancellation_marker_without_completed_state_is_not_confirmed(self):
-        mock_redis = AsyncMock()
-        mock_redis.exists = AsyncMock(return_value=1)
-        consumer = self._make_consumer(mock_redis)
-
-        assert await consumer.is_job_cancelled("export_partial") is False
-        mock_redis.exists.assert_awaited_once_with(
-            "job:cancelled_event:export_partial", "job:completed:export_partial"
-        )
-
-        mock_redis.exists.return_value = 2
-        assert await consumer.is_job_cancelled("export_partial") is True
+    async def test_mark_job_cancelled_does_not_confirm_when_lua_rejects_transition(self, redis_client):
+        task_id = "export_stale_cancel"
+        consumer, payload = await self._stage(redis_client, task_id)
+        redis_client.commands.clear()
+        assert not await consumer.mark_job_cancelled(task_id, 42)
+        assert sum(cmd[0] == "EVAL" for cmd in redis_client.commands) == 1
+        assert await redis_client.lrange(consumer.staging_name, 0, -1) == [payload]
+        assert not await redis_client.exists(f"job:completed:{task_id}", settings.STATS_STREAM_KEY)
 
     @pytest.mark.asyncio
-    async def test_cancellation_marker_read_failure_fails_closed(self):
-        mock_redis = AsyncMock()
-        mock_redis.exists = AsyncMock(side_effect=RuntimeError("Redis unavailable"))
-        consumer = self._make_consumer(mock_redis)
-
-        assert await consumer.is_job_cancelled("export_unavailable") is False
-        mock_redis.exists.assert_awaited_once_with(
-            "job:cancelled_event:export_unavailable", "job:completed:export_unavailable"
-        )
-
-    @pytest.mark.asyncio
-    async def test_get_job_pushes_to_staging(self):
-        valid_job = json.dumps({
-            "task_id": "task_123",
-            "user_id": 456,
-            "chat_id": -1001234567890
-        })
-        mock_client = AsyncMock()
-        mock_client.eval = AsyncMock(return_value=["telegram_export_processing", valid_job])
-        mock_client.rpush = AsyncMock()
-        mock_client.sadd = AsyncMock()
-        mock_client.setex = AsyncMock()
-
-        consumer = self._make_consumer(mock_client)
-        result = await consumer.get_job()
-
-        assert result is not None
-        assert result.task_id == "task_123"
-        mock_client.eval.assert_awaited_once()
-        claim = mock_client.eval.call_args
-        assert claim.args[1] == 8
-        assert claim.args[-4:] == ("staging:jobs", "telegram_export_dead", 1000, 30 * 24 * 60 * 60)
-        assert "LMOVE" in claim.args[0] and "SADD" in claim.args[0]
-        assert "staging:meta:" in claim.args[0]
-        mock_client.sadd.assert_not_awaited()
-        mock_client.set.assert_not_awaited()
+    async def test_cancellation_marker_without_completed_state_is_not_confirmed(self, redis_client):
+        consumer = self._make_consumer(redis_client)
+        await redis_client.set("job:cancelled_event:export_partial", "1")
+        redis_client.commands.clear()
+        assert not await consumer.is_job_cancelled("export_partial")
+        assert redis_client.only_command("EXISTS") == (
+            "job:cancelled_event:export_partial", "job:completed:export_partial")
+        await redis_client.set("job:completed:export_partial", "1")
+        assert await consumer.is_job_cancelled("export_partial")
 
     @pytest.mark.asyncio
-    async def test_express_job_pushes_to_express_staging(self):
-        valid_job = json.dumps({
-            "task_id": "express_task",
-            "user_id": 456,
-            "chat_id": -1001234567890
-        })
-        mock_client = AsyncMock()
-        mock_client.eval = AsyncMock(return_value=["telegram_export_express_processing", valid_job])
-        mock_client.rpush = AsyncMock()
-        mock_client.sadd = AsyncMock()
-        mock_client.setex = AsyncMock()
+    async def test_cancellation_marker_read_failure_fails_closed(self, redis_client):
+        from redis.asyncio import Redis
+        from redis.exceptions import NoPermissionError
 
-        consumer = self._make_consumer(mock_client)
-        result = await consumer.get_job()
-
-        assert result is not None
-        mock_client.eval.assert_awaited_once()
-        claim = mock_client.eval.call_args
-        assert "telegram_export_express_processing" in claim.args
-        assert "staging:meta:" in claim.args[0]
+        await redis_client.execute_command("ACL", "SETUSER", "reader", "on", ">secret", "~*", "+@all", "-exists")
+        restricted = Redis(unix_socket_path=str(redis_client.socket_path), username="reader",
+                           password="secret", decode_responses=True)
+        consumer = self._make_consumer(restricted)
+        try:
+            with pytest.raises(NoPermissionError):
+                await restricted.exists("job:cancelled_event:export_unavailable", "job:completed:export_unavailable")
+            assert not await consumer.is_job_cancelled("export_unavailable")
+        finally:
+            await restricted.aclose()
 
     @pytest.mark.asyncio
-    async def test_invalid_json_goes_to_dlq_and_removed_from_staging(self):
-        invalid_json = "not valid json"
-        mock_client = AsyncMock()
-        mock_client.eval = AsyncMock(return_value=["telegram_export_processing", invalid_json])
-        mock_client.rpush = AsyncMock()
-        mock_client.lrem = AsyncMock()
-
-        consumer = self._make_consumer(mock_client)
-        result = await consumer.get_job()
-
-        assert result is None
-        # Invalid job is removed with matching recovery metadata atomically.
-        discard = next(c for c in mock_client.eval.call_args_list
-                       if "claim staging queue" in c.args[0])
-        assert discard.args[-2:] == (invalid_json, "")
-        # Moved to DLQ
-        dlq_call = [c for c in mock_client.eval.call_args_list if "dead-letter queue" in c.args[0]]
-        assert len(dlq_call) > 0
+    async def test_get_job_pushes_to_staging(self, redis_client):
+        consumer, payload = await self._stage(redis_client, "task_123")
+        assert await redis_client.lrange(consumer.staging_name, 0, -1) == [payload]
+        assert await redis_client.sismember("staging:jobs", "task_123")
+        assert json.loads(await redis_client.get("staging:meta:task_123")) == {
+            "queue": consumer.staging_name, "payload": payload}
 
     @pytest.mark.asyncio
-    async def test_recover_staging_jobs(self):
-        mock_client = AsyncMock()
-        mock_client.eval = AsyncMock(side_effect=[1, 2, 0, 3, 0, 0])
-        consumer = self._make_consumer(mock_client)
+    async def test_express_job_pushes_to_express_staging(self, redis_client):
+        consumer = self._make_consumer(redis_client)
+        payload = json.dumps({"task_id": "express_task", "user_id": 456, "chat_id": -1001234567890})
+        await redis_client.rpush(consumer.express_queue_name, payload)
+        assert (await consumer.get_job()).task_id == "express_task"
+        assert await redis_client.lrange(consumer.staging_express_name, 0, -1) == [payload]
+        assert await redis_client.sismember("staging:jobs", "express_task")
+        assert json.loads(await redis_client.get("staging:meta:express_task")) == {
+            "queue": consumer.staging_express_name, "payload": payload}
+
+    @pytest.mark.asyncio
+    async def test_invalid_json_goes_to_dlq_and_removed_from_staging(self, redis_client):
+        consumer = self._make_consumer(redis_client)
+        payload = "not valid json"
+        await redis_client.rpush(consumer.queue_name, payload)
+        assert await consumer.get_job() is None
+        assert await redis_client.llen(consumer.staging_name) == 0
+        [entry] = await redis_client.lrange(f"{consumer.queue_name}_dead", 0, -1)
+        assert json.loads(entry)["raw"] == payload
+
+    @pytest.mark.asyncio
+    async def test_recover_staging_jobs(self, redis_client):
+        consumer, payload = await self._stage(redis_client, "requeue")
+        second = json.dumps({"task_id": "review", "user_id": 42, "chat_id": 100})
+        await redis_client.rpush(consumer.express_queue_name, second)
+        assert (await consumer.get_job()).task_id == "review"
+        await redis_client.set("job:delivery-started:review", "1")
+        redis_client.commands.clear()
         assert await consumer.recover_staging_jobs() == 1
-        assert mock_client.eval.await_count == 6
-        assert mock_client.eval.call_args.args[4] == "telegram_export_recovery_review"
-        script_args = mock_client.eval.call_args.args
-        recovery_script = script_args[0]
-        assert script_args[5:] == ("3", 1000, 30 * 24 * 60 * 60)
-        assert "staging:recovery-attempts:" in recovery_script
-        assert "max_recovery_attempts_exceeded" in recovery_script
-        # A delivery-started/sending marker must still route the job to review,
-        # never through the automatic retry path.
-        assert "if delivery_started or sending then" in recovery_script
-        assert "reason = 'delivery_may_have_started'" in recovery_script
+        assert await redis_client.lrange(consumer.queue_name, 0, -1) == [payload]
+        assert await redis_client.lrange(consumer.queue_name + "_recovery_review", 0, -1) == [second]
+        [record] = await redis_client.lrange("recovery:review:meta:" + consumer.queue_name + "_recovery_review", 0, -1)
+        assert json.loads(record)["reason"] == "delivery_may_have_started"
+        assert not await redis_client.sismember("staging:jobs", "requeue")
+        assert not await redis_client.sismember("staging:jobs", "review")
+        evals = [cmd for cmd in redis_client.commands if cmd[0] == "EVAL"]
+        assert len(evals) == 5
+        assert evals[-1][4] == consumer.queue_name + "_recovery_review"
+        assert evals[-1][5:] == ("3", 1000, 30 * 24 * 60 * 60)
+        assert "max_recovery_attempts_exceeded" in evals[-1][1]
 
     @pytest.mark.asyncio
-    async def test_mark_job_completed_untracks_and_removes_staging(self):
-        import json as _json
-        staging_meta = _json.dumps({
-            "payload": '{"task_id":"task_123"}',
-            "queue": "telegram_export_processing"
-        })
-        mock_client = AsyncMock()
-        mock_client.get = AsyncMock(return_value=staging_meta)
-
-        # Pipeline mock: sync queueing, async execute
-        mock_pipe = MagicMock()
-        mock_pipe.execute = AsyncMock(return_value=[1, 1, 1, 1, True])
-        mock_client.pipeline = MagicMock(return_value=mock_pipe)
-
-        consumer = self._make_consumer(mock_client)
-        await consumer.mark_job_completed("task_123")
-
-        # Regression S2: transaction=True обязателен — иначе partial-fail
-        # оставит job в несогласованном состоянии (processing deleted, staging
-        # ещё числит → recover_staging_jobs перезапустит уже завершённую).
-        mock_client.pipeline.assert_called_once_with(transaction=True)
-
-        # Staging payload получен ДО pipeline (GET не может быть в MULTI с чтением)
-        mock_client.get.assert_called_with("staging:meta:task_123")
-
-        # Все write-операции заказаны в pipe, а не напрямую в клиент
-        mock_pipe.srem.assert_called_with("staging:jobs", "task_123")
-        mock_pipe.lrem.assert_called_once_with(
-            "telegram_export_processing", 1, '{"task_id":"task_123"}'
-        )
-        # delete вызывается дважды: processing key и staging:meta
-        delete_args = [c.args for c in mock_pipe.delete.call_args_list]
-        assert ("job:processing:task_123",) in delete_args
-        assert ("staging:meta:task_123",) in delete_args
-
-        # Pipeline реально выполнен (execute awaited)
-        mock_pipe.execute.assert_awaited_once()
-        mock_pipe.set.assert_called_once()
+    async def test_mark_job_completed_untracks_and_removes_staging(self, redis_client):
+        consumer, payload = await self._stage(redis_client, "task_123")
+        await redis_client.set("job:processing:task_123", "1")
+        assert await consumer.mark_job_completed("task_123")
+        stats = await redis_client.info("commandstats")
+        assert stats["cmdstat_multi"]["calls"] == stats["cmdstat_exec"]["calls"] == 1
+        assert not await redis_client.exists("job:processing:task_123", "staging:meta:task_123")
+        assert not await redis_client.sismember("staging:jobs", "task_123")
+        assert await redis_client.lrange(consumer.staging_name, 0, -1) == []
+        assert await redis_client.get("job:completed:task_123")
 
     @pytest.mark.asyncio
-    async def test_mark_job_completed_pipeline_failure_reports_false(self):
-        import json as _json
-        staging_meta = _json.dumps({
-            "payload": '{"task_id":"task_123"}',
-            "queue": "telegram_export_processing"
-        })
-        mock_client = AsyncMock()
-        mock_client.get = AsyncMock(return_value=staging_meta)
-
-        mock_pipe = MagicMock()
-        mock_pipe.execute = AsyncMock(side_effect=Exception("EXEC failed"))
-        mock_client.pipeline = MagicMock(return_value=mock_pipe)
-
-        consumer = self._make_consumer(mock_client)
-        result = await consumer.mark_job_completed("task_123")
-
-        assert result is False, (
-            "При падении pipeline.execute() функция ДОЛЖНА вернуть False, "
-            "иначе caller поверит в успех и не перезапустит job"
-        )
-        mock_client.pipeline.assert_called_once_with(transaction=True)
+    async def test_mark_job_completed_pipeline_failure_reports_false(self, redis_client):
+        consumer, _ = await self._stage(redis_client, "task_123")
+        await redis_client.delete("staging:jobs")
+        await redis_client.set("staging:jobs", "wrong type")
+        assert not await consumer.mark_job_completed("task_123")
+        stats = await redis_client.info("commandstats")
+        assert stats["cmdstat_multi"]["calls"] == stats["cmdstat_exec"]["calls"] == 1
 
     @pytest.mark.asyncio
-    async def test_cancel_finalization_retries_after_redis_exec_failure(self):
-        staging_meta = json.dumps({
-            "payload": '{"task_id":"task_123"}',
-            "queue": "telegram_export_processing",
-        })
-        mock_client = AsyncMock()
-        mock_client.get = AsyncMock(return_value=staging_meta)
+    async def test_cancel_finalization_retries_after_redis_exec_failure(self, redis_client):
+        from redis.asyncio import Redis
 
-        failed_pipe = MagicMock()
-        failed_pipe.execute = AsyncMock(side_effect=RuntimeError("Redis connection lost"))
-        recovered_pipe = MagicMock()
-        # Redis committed the first finalization, but the client lost its reply.
-        # The retry must clean stale staging and report success without replacing
-        # the already existing terminal marker.
-        recovered_pipe.execute = AsyncMock(return_value=[1, 1, 1, 1, None])
-        recovered_pipe.set = MagicMock()
-        mock_client.pipeline = MagicMock(side_effect=[failed_pipe, recovered_pipe])
-
-        consumer = self._make_consumer(mock_client)
-        first = await consumer.mark_job_completed("task_123", retry_existing=True)
-        second = await consumer.mark_job_completed("task_123", retry_existing=True)
-
-        assert first is False
-        assert second is True
-        assert mock_client.pipeline.call_count == 2
-        recovered_pipe.lrem.assert_called_once_with(
-            "telegram_export_processing", 1, '{"task_id":"task_123"}'
-        )
-        recovered_pipe.set.assert_called_once_with(
-            "job:completed:task_123", recovered_pipe.set.call_args.args[1],
-            nx=True, ex=recovered_pipe.set.call_args.kwargs["ex"],
-        )
-        recovered_pipe.execute.assert_awaited_once()
+        consumer, payload = await self._stage(redis_client, "task_123")
+        await redis_client.execute_command("ACL", "SETUSER", "noexec", "on", ">secret", "~*", "+@all", "-exec")
+        restricted = Redis(unix_socket_path=str(redis_client.socket_path), username="noexec",
+                           password="secret", decode_responses=True)
+        consumer.redis_client = restricted
+        try:
+            assert not await consumer.mark_job_completed("task_123", retry_existing=True)
+        finally:
+            await restricted.aclose()
+        consumer.redis_client = redis_client
+        assert await redis_client.lrange(consumer.staging_name, 0, -1) == [payload]
+        await redis_client.set("job:completed:task_123", "already committed")
+        assert await consumer.mark_job_completed("task_123", retry_existing=True)
+        assert await redis_client.get("job:completed:task_123") == "already committed"
+        assert not await redis_client.exists("staging:meta:task_123")
+        assert await redis_client.llen(consumer.staging_name) == 0
+        assert not await redis_client.sismember("staging:jobs", "task_123")
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("failed", [True, False])
-    async def test_terminal_event_untracks_and_removes_staging(self, failed):
-        client = AsyncMock()
-        consumer = self._make_consumer(client)
-        meta = json.dumps({"payload": '{"task_id":"task_123"}', "queue": consumer.staging_name})
-        client.get.return_value = meta
-        client.eval.return_value = 1
+    async def test_terminal_event_untracks_and_removes_staging(self, failed, redis_client):
+        consumer, _ = await self._stage(redis_client, "task_123")
         if failed:
             assert await consumer.mark_job_failed("task_123", "some error", bot_user_id=42)
         else:
             assert await consumer.mark_job_completed("task_123", bot_user_id=42, messages_count=0)
-        client.eval.assert_awaited_once()
-        args = client.eval.await_args.args
-        assert args[4:7] == ("stats:events", "staging:jobs", consumer.staging_name)
-        assert args[-2:] == (meta, '{"task_id":"task_123"}')
-        assert "redis.call('SREM', KEYS[4], ARGV[1])" in args[0]
-        assert "redis.call('LREM', KEYS[5], 1, ARGV[6])" in args[0]
-        event = json.loads(args[14])
+        assert not await redis_client.sismember("staging:jobs", "task_123")
+        assert not await redis_client.exists("staging:meta:task_123")
+        assert await redis_client.llen(consumer.staging_name) == 0
+        [(_, fields)] = await redis_client.xrange(settings.STATS_STREAM_KEY)
+        event = json.loads(fields["payload"])
         assert event["type"] == ("export.failed" if failed else "export.completed")
-        assert event["task_id"] == "task_123"
-        assert event["bot_user_id"] == 42
+        assert event["task_id"] == "task_123" and event["bot_user_id"] == 42
         assert "subscription_id" not in event
         if not failed:
             assert event["messages_count"] == 0
 
     @pytest.mark.asyncio
-    async def test_publish_cancelled_event_includes_task_and_user(self):
-        import json as _json
-        mock_client = AsyncMock()
-        mock_client.xadd = AsyncMock(return_value=b"1-0")
-        consumer = self._make_consumer(mock_client)
-        with patch('queue_consumer.settings') as mock_settings:
-            mock_settings.STATS_STREAM_KEY = "stats:events"
-
-            await consumer.publish_cancelled_event("export_cancelled", 42)
-
-        mock_client.xadd.assert_called_once()
-        payload = mock_client.xadd.call_args.args[1]["payload"]
-        event = _json.loads(payload)
+    async def test_publish_cancelled_event_includes_task_and_user(self, redis_client):
+        consumer = self._make_consumer(redis_client)
+        await consumer.publish_cancelled_event("export_cancelled", 42)
+        [(_, fields)] = await redis_client.xrange(settings.STATS_STREAM_KEY)
+        event = json.loads(fields["payload"])
         assert event["type"] == "export.cancelled"
         assert event["task_id"] == "export_cancelled"
         assert event["bot_user_id"] == 42
@@ -870,122 +614,177 @@ class TestStagingDurability:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("connected", [True, False])
-async def test_queue_consumer_factory_only_returns_connected_consumer(connected):
+async def test_queue_consumer_factory_only_returns_connected_consumer(connected, redis_client, monkeypatch):
     from queue_consumer import create_queue_consumer
 
-    with patch.object(QueueConsumer, "connect", AsyncMock(return_value=connected)) as connect:
+    async def forward(reader, writer):
+        upstream_reader, upstream_writer = await asyncio.open_unix_connection(str(redis_client.socket_path))
+
+        async def copy(source, target):
+            try:
+                while data := await source.read(65536):
+                    target.write(data)
+                    await target.drain()
+            finally:
+                target.close()
+
+        await asyncio.gather(copy(reader, upstream_writer), copy(upstream_reader, writer))
+
+    server = await asyncio.start_server(forward, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    monkeypatch.setattr(settings, "REDIS_HOST", "127.0.0.1")
+    monkeypatch.setattr(settings, "REDIS_PORT", port)
+    monkeypatch.setattr(settings, "REDIS_DB", 0)
+    monkeypatch.setattr(settings, "REDIS_PASSWORD", None)
+    if not connected:
+        server.close()
+        await server.wait_closed()
+    try:
         if connected:
-            assert isinstance(await create_queue_consumer(), QueueConsumer)
+            consumer = await create_queue_consumer()
+            assert isinstance(consumer, QueueConsumer)
+            assert await consumer.redis_client.ping()
+            await consumer.disconnect()
         else:
             with pytest.raises(RuntimeError, match="Failed to connect"):
                 await create_queue_consumer()
-        connect.assert_awaited_once()
+    finally:
+        server.close()
+        await server.wait_closed()
 
 
 @pytest.mark.asyncio
-async def test_claim_script_rolls_back_if_staging_metadata_write_fails():
-    import json
+async def test_claim_script_rolls_back_if_staging_metadata_write_fails(redis_client):
+    from redis.asyncio import Redis
 
+    await redis_client.execute_command("ACL", "SETUSER", "limited", "on", ">secret", "~*", "+@all", "-set")
+    restricted = Redis(unix_socket_path=str(redis_client.socket_path), username="limited",
+                       password="secret", decode_responses=True)
     consumer = QueueConsumer()
-    consumer.redis_client = AsyncMock()
+    consumer.redis_client = restricted
     payload = json.dumps({"task_id": "job", "user_id": 42, "chat_id": 100})
-    consumer.redis_client.eval.return_value = [consumer.staging_name, payload]
-    result = await consumer.get_job()
-    assert result.task_id == "job"
-    script = consumer.redis_client.eval.call_args.args[0]
-    assert "Could not store staging metadata" in script
-    assert "LMOVE" in script and "SREM" in script
-    consumer.redis_client.sadd.assert_not_awaited()
-    consumer.redis_client.set.assert_not_awaited()
-    assert "Could not store staging metadata" in consumer.redis_client.eval.call_args.args[0]
-    consumer.redis_client.lrem.assert_not_awaited()
+    await redis_client.rpush(consumer.queue_name, payload)
+    try:
+        assert await consumer.get_job() is None
+        assert consumer.recovery_pending
+        assert await redis_client.lrange(consumer.queue_name, 0, -1) == [payload]
+        assert await redis_client.llen(consumer.staging_name) == 0
+        assert not await redis_client.sismember("staging:jobs", "job")
+        assert not await redis_client.exists("staging:meta:job")
+    finally:
+        await restricted.aclose()
 
 
 @pytest.mark.asyncio
-async def test_only_interactive_queues_are_inspected_for_lease_renewal():
+async def test_only_interactive_queues_are_inspected_for_lease_renewal(redis_client):
     consumer = QueueConsumer()
     await consumer.renew_waiting_export_leases()
-
-    consumer.redis_client = AsyncMock()
+    consumer.redis_client = redis_client
+    for lane, task, user in ((consumer.queue_name, "main", 1),
+                             (consumer.express_queue_name, "express", 2),
+                             (consumer.subscription_queue_name, "sub", 3)):
+        await redis_client.rpush(lane, json.dumps({"task_id": task, "user_id": user}))
+        await redis_client.set(f"active_export:{user}", task, ex=30)
+        await redis_client.set(f"job_json:{task}", "1", ex=30)
+    redis_client.commands.clear()
     await consumer.renew_waiting_export_leases(seconds=600)
-
-    script, count, main, express, ttl = consumer.redis_client.eval.await_args.args
+    script, count, main, express, ttl = redis_client.only_command("EVAL")
     assert (count, main, express, ttl) == (2, consumer.queue_name, consumer.express_queue_name, 600)
     assert "redis.call('GET', active) == job.task_id" in script
-    assert "redis.call('EXPIRE', 'job_json:' .. job.task_id, ARGV[1])" in script
+    assert 590 <= await redis_client.ttl("job_json:main") <= 600
+    assert 590 <= await redis_client.ttl("job_json:express") <= 600
+    assert 0 < await redis_client.ttl("job_json:sub") <= 30
 
 @pytest.mark.asyncio
-async def test_conflicting_claim_is_reported_without_consuming_other_metadata(caplog):
+async def test_conflicting_claim_is_reported_without_consuming_other_metadata(caplog, redis_client):
     consumer = QueueConsumer()
-    consumer.redis_client = AsyncMock()
-    consumer.redis_client.eval.return_value = ["", "Conflicting staging metadata"]
+    consumer.redis_client = redis_client
+    payload = json.dumps({"task_id": "conflict", "user_id": 42, "chat_id": 100})
+    await redis_client.rpush(consumer.queue_name, payload)
+    await redis_client.set("staging:meta:conflict", "other metadata")
     assert await consumer.get_job() is None
     assert "Quarantined queue payload" in caplog.text
-    consumer.redis_client.set.assert_not_called()
+    assert await redis_client.get("staging:meta:conflict") == "other metadata"
+    [entry] = await redis_client.lrange(consumer.queue_name + "_dead", 0, -1)
+    assert json.loads(entry)["raw"] == payload
+    assert json.loads(entry)["reason"] == "Conflicting staging metadata"
 
 
-async def test_claim_after_error_defers_until_recovery_has_scanned_every_lane():
+async def test_claim_after_error_defers_until_recovery_has_scanned_every_lane(redis_client):
     consumer = QueueConsumer()
-    consumer.redis_client = AsyncMock()
-    consumer.redis_client.eval.side_effect = [
-        RuntimeError("reply lost"), RuntimeError("recovery offline"),
-        0, 0, 0, [consumer.staging_name, '{"task_id":"ok","user_id":42,"chat_id":3}'],
-    ]
+    consumer.redis_client = redis_client
+    payload = json.dumps({"task_id": "ok", "user_id": 42, "chat_id": 3})
+    await redis_client.rpush(consumer.queue_name, payload)
+    await redis_client.set("staging:jobs", "wrong type")
+    redis_client.commands.clear()
     assert await consumer.get_job() is None
+    assert consumer.recovery_pending
+    await redis_client.delete("staging:jobs")
+    await redis_client.set(consumer.staging_express_name, "wrong type")
     assert await consumer.get_job() is None
+    assert consumer.recovery_pending
+    assert await redis_client.lrange(consumer.queue_name, 0, -1) == [payload]
+    await redis_client.delete(consumer.staging_express_name)
     assert (await consumer.get_job()).task_id == "ok"
-    assert [c.args[1] for c in consumer.redis_client.eval.await_args_list] == [8, 3, 3, 3, 3, 8]
+    assert not consumer.recovery_pending
+    assert [cmd[2] for cmd in redis_client.commands if cmd[0] == "EVAL"] == [8, 3, 3, 3, 3, 8]
 
 
 @pytest.mark.parametrize("case", ["opposite", "metadata", "stream", "retry"])
-async def test_failure_commit_checks_destinations_before_mutation(case):
+async def test_failure_commit_checks_destinations_before_mutation(case, redis_client):
     consumer = QueueConsumer()
-    consumer.redis_client = AsyncMock()
-    consumer.redis_client.get.return_value = "[]" if case == "metadata" else None
-    consumer.redis_client.eval.return_value = 2 if case == "retry" else 0
-    if case == "stream":
-        consumer.redis_client.eval.side_effect = RuntimeError("wrong type")
+    consumer.redis_client = redis_client
     job = ExportRequest(task_id="failed", chat_id=900, user_id=42)
-    assert await consumer.mark_job_failed(job.task_id, "err", job=job) is (case == "retry")
-    if case == "metadata":
-        consumer.redis_client.eval.assert_not_awaited()
+    if case == "opposite":
+        await redis_client.set("job:completed:failed", "existing")
+    elif case == "metadata":
+        await redis_client.set("staging:meta:failed", "[]")
+    elif case == "stream":
+        await redis_client.set(settings.STATS_STREAM_KEY, "wrong type")
     else:
-        consumer.redis_client.eval.assert_awaited_once()
-
+        await redis_client.set("job:failed:failed", "existing")
+    redis_client.commands.clear()
+    assert await consumer.mark_job_failed(job.task_id, "err", job=job) is (case == "retry")
+    assert sum(cmd[0] == "EVAL" for cmd in redis_client.commands) == (0 if case == "metadata" else 1)
+    if case == "retry":
+        assert await redis_client.get("job:failed:failed") == "existing"
+    else:
+        assert not await redis_client.exists("job:failed:failed")
 
 @pytest.mark.parametrize("chat", [900, "valid_channel", "secret:fixture"])
-async def test_invalid_claim_event_keeps_safe_context_without_validation_input(chat):
+async def test_invalid_claim_event_keeps_safe_context_without_validation_input(chat, redis_client):
     consumer = QueueConsumer()
-    consumer.redis_client = AsyncMock()
-    raw = json.dumps({
-        "task_id": "bad_limit", "limit": "secret:fixture", "chat_id": chat,
-        "user_id": 42, "subscription_id": 88, "source": "subscription", "topic_id": 5,
-    })
-    consumer.redis_client.eval.side_effect = [(consumer.staging_subscription_name, raw), 1]
+    consumer.redis_client = redis_client
+    raw = json.dumps({"task_id": "bad_limit", "limit": "secret:fixture", "chat_id": chat,
+                      "user_id": 42, "subscription_id": 88, "source": "subscription", "topic_id": 5})
+    await redis_client.rpush(consumer.subscription_queue_name, raw)
     assert await consumer.get_job() is None
-    args = consumer.redis_client.eval.await_args.args
-    assert "secret:fixture" not in args[-3]
-    event = json.loads(args[-3])
+    [(_, fields)] = await redis_client.xrange(settings.STATS_STREAM_KEY)
+    assert "secret:fixture" not in fields["payload"]
+    event = json.loads(fields["payload"])
     assert event["subscription_id"] == 88 and event["source"] == "subscription"
     assert event["topic_id"] == 5 and event["bot_user_id"] == 42
     assert event.get("chat_id_raw") == (None if chat == "secret:fixture" else str(chat))
 
 
 @pytest.mark.parametrize("bound", ["2026-03-02T04:29:59", "invalid-date"])
-async def test_rejected_subscription_preserves_only_valid_window_in_both_outcomes(bound):
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_rejected_subscription_preserves_only_valid_window_in_both_outcomes(bound, cancelled, redis_client):
     queue = QueueConsumer()
-    queue.redis_client = AsyncMock()
+    queue.redis_client = redis_client
     raw = json.dumps({"task_id": "bad_window", "source": "subscription", "subscription_id": 11,
                       "user_id": 5, "to_date": bound})
-    await queue._move_to_dlq(raw, "bad job", queue.staging_subscription_name)
-    args = queue.redis_client.eval.await_args.args
-    cancel, failure = (json.loads(item) for item in args[-4:-2])
-    assert [cancel["type"], failure["type"]] == ["export.cancelled", "export.failed"]
-    for event in (cancel, failure):
-        assert event["subscription_id"] == 11
-        if bound == "invalid-date":
-            assert "to_date" not in event
-        else:
-            assert event["to_date"] == bound
-            job = ExportRequest(task_id="valid", chat_id=100, user_id=5, to_date=bound)
-            assert queue._delivery_event_context(job)["to_date"] == bound
+    if cancelled:
+        await redis_client.set("cancel_export:bad_window", "1")
+    await redis_client.rpush(queue.subscription_queue_name, raw)
+    assert await queue.get_job() is None
+    [(_, fields)] = await redis_client.xrange(settings.STATS_STREAM_KEY)
+    event = json.loads(fields["payload"])
+    assert event["type"] == ("export.cancelled" if cancelled else "export.failed")
+    assert event["subscription_id"] == 11
+    if bound == "invalid-date":
+        assert "to_date" not in event
+    else:
+        assert event["to_date"] == bound
+        job = ExportRequest(task_id="valid", chat_id=100, user_id=5, to_date=bound)
+        assert queue._delivery_event_context(job)["to_date"] == bound
