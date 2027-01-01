@@ -3,7 +3,7 @@ import asyncio
 import json
 import time
 
-import fakeredis.aioredis
+from .redis_fixture import redis_client
 import pytest
 from redis.exceptions import ConnectionError as RedisConnectionError
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -32,13 +32,11 @@ def _make_mock_java_client():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("java_wins", [True, False])
-async def test_late_progress_card_reconciled_with_queue_reference(monkeypatch, java_wins):
-    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
-    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+async def test_late_progress_card_reconciled_with_queue_reference(redis_client, java_wins):
+    redis = redis_client
     worker = ExportWorker()
     worker.control_redis = redis
     worker.java_client = _make_mock_java_client()
-    worker._get_queue_message_id = AsyncMock(return_value=None)
     job = ExportRequest(task_id="progress", user_id=42, user_chat_id=123, chat_id=100)
     tracker = await worker._create_tracker(job)
     worker.java_client.send_progress_update.side_effect = [None, 77, 77]
@@ -57,18 +55,20 @@ async def test_late_progress_card_reconciled_with_queue_reference(monkeypatch, j
 
 
 @pytest.mark.parametrize("redis_offline", [False, True])
-async def test_progress_final_edit_uses_concurrent_java_card(monkeypatch, redis_offline):
-    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
-    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+async def test_progress_final_edit_uses_concurrent_java_card(redis_client, redis_offline):
+    redis = redis_client
     worker = ExportWorker()
     worker.control_redis = redis
     worker.java_client = _make_mock_java_client()
-    worker._get_queue_message_id = AsyncMock(return_value=None)
     job = ExportRequest(task_id="progress", user_id=42, user_chat_id=123, chat_id=100)
     tracker = await worker._create_tracker(job)
     worker.java_client.send_progress_update.side_effect = [77 if redis_offline else None, 77, 55]
-    with patch.object(redis, "pipeline", side_effect=ConnectionError()):
+    await redis.execute_command("ACL", "SETUSER", "default", "-set")
+    try:
         await tracker.start(total=100)
+        assert not await redis.exists("queue_msg:progress")
+    finally:
+        await redis.execute_command("ACL", "SETUSER", "default", "+set")
     await redis.set("queue_msg:progress", "123:55")
     await tracker.finalize(100)
     assert tracker.message_id == 55
@@ -89,9 +89,8 @@ def _assert_queue_message_ref_state_written(worker, task_id):
 
 
 @pytest.mark.asyncio
-async def test_delivery_recovery_evidence_expires_without_extending_staging_metadata(monkeypatch):
-    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
-    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+async def test_delivery_recovery_evidence_expires_without_extending_staging_metadata(redis_client):
+    redis = redis_client
     job = ExportRequest(task_id="send-ttl", user_id=42, user_chat_id=42, chat_id=100)
     worker = ExportWorker()
     worker.control_redis = redis
@@ -108,7 +107,9 @@ async def test_delivery_recovery_evidence_expires_without_extending_staging_meta
         assert not await redis.exists(marker)
         await _payload.begin_delivery()
         assert await redis.get(marker) == job.task_id
-        assert 0 < await redis.pttl(metadata) <= await redis.pttl(marker) <= 7 * 24 * 60 * 60 * 1000
+        async with redis.pipeline(transaction=True) as pipe:
+            metadata_ms, marker_ms = await pipe.pttl(metadata).pttl(marker).execute()
+        assert 0 < metadata_ms <= marker_ms <= 7 * 24 * 60 * 60 * 1000
         return True
 
     worker.java_client.send_response.side_effect = accept_result
@@ -124,15 +125,14 @@ async def test_delivery_recovery_evidence_expires_without_extending_staging_meta
 @pytest.mark.parametrize("committed", [False, True], ids=["before-eval", "lost-eval-reply"])
 @pytest.mark.parametrize("restart", [False, True], ids=["live-retry", "restart"])
 async def test_confirmed_delivery_is_finalized_after_redis_recovers(
+    redis_client,
     tmp_path, monkeypatch, committed, restart,
 ):
     journal_path = tmp_path / "delivery-finalizations.db"
     monkeypatch.setattr("main.settings.CACHE_DB_PATH", str(tmp_path / "messages.db"))
     job = ExportRequest(task_id="confirmed-send", user_id=42, user_chat_id=42, chat_id=100)
     queue = QueueConsumer()
-    # fakeredis 2.21 predates the EOF probe in redis-py's RESP2 parser.
-    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
-    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+    redis = redis_client
     queue.redis_client = redis
     worker = ExportWorker()
     worker._delivery_journal = DeliveryJournal(journal_path)
@@ -3598,9 +3598,8 @@ async def test_failed_access_pending_redis_retries_from_journal_without_second_n
     assert not restarted._delivery_journal.pending()
 
 
-async def test_completed_stream_wrong_type_does_not_commit_marker_or_drop_staging(monkeypatch):
-    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
-    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+async def test_completed_stream_wrong_type_does_not_commit_marker_or_drop_staging(redis_client):
+    redis = redis_client
     queue = QueueConsumer()
     queue.redis_client = redis
     job = ExportRequest(task_id="completed-stream", chat_id=900, user_id=42)
@@ -3628,9 +3627,8 @@ async def test_completed_stream_wrong_type_does_not_commit_marker_or_drop_stagin
 
 
 @pytest.mark.asyncio
-async def test_watchdog_after_completed_commit_does_not_replace_success_with_timeout(tmp_path, monkeypatch):
-    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
-    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+async def test_watchdog_after_completed_commit_does_not_replace_success_with_timeout(redis_client, tmp_path):
+    redis = redis_client
     job = ExportRequest(task_id="completed-before-timeout", user_id=41, user_chat_id=41, chat_id=100)
     worker = ExportWorker()
     worker.control_redis = redis
@@ -3679,9 +3677,8 @@ async def test_watchdog_after_completed_commit_does_not_replace_success_with_tim
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("lost_reply", [False, True])
-async def test_failure_after_accepted_cancel_commits_only_cancellation(monkeypatch, tmp_path, lost_reply):
-    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
-    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+async def test_failure_after_accepted_cancel_commits_only_cancellation(redis_client, monkeypatch, tmp_path, lost_reply):
+    redis = redis_client
     job = ExportRequest(task_id="failed-while-cancelling", user_id=41, user_chat_id=41, chat_id=100)
     worker = ExportWorker()
     worker.control_redis = redis
@@ -3763,10 +3760,9 @@ def _fail_card_check(transient, redis, job, outcome):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["cancel", "already_cancelled", "card", "no_card", "restart", "initial_fence",
                                      "pending_failed", "pending_stored", "fence_error", "lookup_error"])
-async def test_manual_failure_awaits_redis_before_notice(monkeypatch, tmp_path, outcome):
-    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
+async def test_manual_failure_awaits_redis_before_notice(redis_client, monkeypatch, tmp_path, outcome):
     worker = ExportWorker()
-    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+    redis = redis_client
     worker.control_redis = redis
     worker.java_client = AsyncMock()
     worker.queue_consumer = QueueConsumer()
@@ -3849,12 +3845,11 @@ async def test_manual_failure_awaits_redis_before_notice(monkeypatch, tmp_path, 
 
 
 @pytest.mark.asyncio
-async def test_failed_conversion_respects_cancel_accepted_during_upload(monkeypatch, tmp_path):
+async def test_failed_conversion_respects_cancel_accepted_during_upload(redis_client, tmp_path):
     from java_client import JavaBotClient
 
-    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
     worker = ExportWorker()
-    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+    redis = redis_client
     worker.control_redis = redis
     worker.queue_consumer = QueueConsumer()
     worker.queue_consumer.redis_client = redis
@@ -3891,10 +3886,9 @@ async def test_failed_conversion_respects_cancel_accepted_during_upload(monkeypa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["sent", "failed", "cancelled"])
-async def test_failure_notice_is_fenced_before_terminal_event(outcome, monkeypatch):
-    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
+async def test_failure_notice_is_fenced_before_terminal_event(redis_client, outcome):
     worker = ExportWorker()
-    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+    redis = redis_client
     worker.control_redis = redis
     job = ExportRequest(task_id="export_1234567890abcdef", user_id=42, user_chat_id=42, chat_id=100)
     pending = f"failure_notice_pending:{job.task_id}"
@@ -3921,9 +3915,8 @@ async def test_failure_notice_is_fenced_before_terminal_event(outcome, monkeypat
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("card", ["stored", "pending", "missing", "fence_error", "lookup_error"])
-async def test_recovery_failure_notice_retry_respects_interactive_card(card, monkeypatch):
-    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
-    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+async def test_recovery_failure_notice_retry_respects_interactive_card(redis_client, card, monkeypatch):
+    redis = redis_client
     worker = ExportWorker()
     worker.control_redis = redis
     job = ExportRequest(task_id="export_1234567890abcdef", user_id=42, user_chat_id=42, chat_id=100)

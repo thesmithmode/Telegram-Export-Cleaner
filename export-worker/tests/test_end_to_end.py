@@ -207,8 +207,7 @@ class TestExportWorkerE2E:
             queue_settings.REDIS_SUBSCRIPTION_QUEUE_SUFFIX = "_subscription"
             queue_settings.STATS_STREAM_KEY = "stats:events"
 
-            # Use real Redis because fakeredis does not execute this Lua recovery
-            # transaction. The end-to-end CI environment provides Redis locally.
+            # The end-to-end CI job provides a dedicated Redis for Lua recovery.
             redis = aioredis.from_url("redis://localhost:6379/14", decode_responses=True)
             await redis.flushdb()
             consumer = QueueConsumer()

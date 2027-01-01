@@ -17,7 +17,7 @@ from config import settings
 from main import ExportWorker
 from pyrogram_client import InvalidTelegramSession, TelegramClient
 from queue_consumer import QueueConsumer
-from redis_fixture import redis_client
+from .redis_fixture import redis_client
 
 
 @pytest_asyncio.fixture

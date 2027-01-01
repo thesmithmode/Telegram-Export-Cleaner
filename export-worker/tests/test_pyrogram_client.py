@@ -11,7 +11,7 @@ from pyrogram.errors import (
 
 from pyrogram_client import TelegramClient
 from models import ExportedMessage
-from redis_fixture import redis_client
+from .redis_fixture import redis_client
 
 class TestTelegramClientConnection:
 
