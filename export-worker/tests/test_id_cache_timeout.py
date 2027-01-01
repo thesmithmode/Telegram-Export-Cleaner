@@ -1,68 +1,81 @@
+from unittest.mock import AsyncMock, MagicMock
+
 import pytest
 
 from main import ExportWorker
-from message_cache import MessageCache
 from models import ExportRequest, ExportedMessage
-from .redis_fixture import redis_client
 
 
 def make_msg(msg_id: int) -> ExportedMessage:
     return ExportedMessage(id=msg_id, date="2025-01-01T12:00:00+00:00", text="partial")
 
 
-class TimedOutHistory:
-    def __init__(self, failed_stage, expected_id):
-        self.failed_stage = failed_stage
-        self.expected_id = expected_id
-        self.calls = []
-
-    async def get_messages_count(self, *args, **kwargs):
-        return 100
-
-    async def get_chat_history(self, **kwargs):
-        self.calls.append(kwargs)
-        target = {"new": (0, 200), "gap": (160, 149), "old": (100, 0)}
-        if (kwargs["offset_id"], kwargs["min_id"]) == target[self.failed_stage]:
-            yield make_msg(self.expected_id)
-            raise TimeoutError(f"{self.failed_stage} history timed out")
+def make_job() -> ExportRequest:
+    return ExportRequest(task_id="incomplete_id_cache", user_id=42, user_chat_id=42,
+                         chat_id=100, limit=0)
 
 
 @pytest.mark.parametrize(
-    ("failed_stage", "expected_id", "coverage", "expected_coverage"),
+    ("failed_stage", "expected_id", "missing_ranges", "coverage_ranges", "unchecked_range"),
     [
-        ("new", 201, [(1, 200)], [[1, 201]]),
-        ("gap", 155, [(100, 149), (160, 200)], [[100, 149], [155, 155], [160, 200]]),
-        ("old", 50, [(100, 200)], [[50, 50], [100, 200]]),
+        ("new", 201, [], [(1, 200)], (201, 201)),
+        ("gap", 155, [(150, 159)], [(100, 100), (160, 200)], (150, 159)),
+        ("old", 50, [], [(100, 200)], (1, 99)),
     ],
     ids=["new", "gap", "old"],
 )
 @pytest.mark.asyncio
 async def test_id_cache_history_timeout_persists_batch_but_never_returns_partial_export(
-    tmp_path, redis_client, failed_stage, expected_id, coverage, expected_coverage
+    failed_stage, expected_id, missing_ranges, coverage_ranges, unchecked_range
 ):
-    cache = MessageCache(db_path=str(tmp_path / "cache.db"))
-    await cache.initialize()
-    try:
-        await cache.store_messages(100, [make_msg(100)])
-        await cache.store_messages(100, [make_msg(200)])
-        for low, high in coverage:
-            await cache.mark_id_range_checked(100, low, high)
-        reader = TimedOutHistory(failed_stage, expected_id)
-        worker = ExportWorker()
-        worker.control_redis = redis_client
-        worker.telegram_client = reader
-        worker.message_cache = cache
-        worker.java_client = None
-        job = ExportRequest(task_id="incomplete_id_cache", user_id=42, user_chat_id=42,
-                            chat_id=100, limit=0)
+    worker = ExportWorker()
+    worker.control_redis = AsyncMock()
+    worker.control_redis.get = AsyncMock(return_value=None)
+    worker.telegram_client = MagicMock()
+    worker.telegram_client.get_messages_count = AsyncMock(return_value=100)
+    worker.message_cache = MagicMock()
+    worker.message_cache.enabled = True
+    worker.message_cache.get_cached_ranges = AsyncMock(return_value=[(100, 200)])
+    worker.message_cache.get_coverage_ranges = AsyncMock(return_value=coverage_ranges)
+    worker.message_cache.get_missing_ranges = AsyncMock(return_value=missing_ranges)
+    worker.message_cache.count_messages = AsyncMock(return_value=2)
+    worker.message_cache.store_messages = AsyncMock()
+    worker.message_cache.mark_id_range_checked = AsyncMock()
+    worker.message_cache.evict_if_needed = AsyncMock()
 
-        with pytest.raises(TimeoutError, match=f"{failed_stage} history timed out"):
-            await worker._export_with_id_cache(job)
+    async def iter_messages(*args, **kwargs):
+        if False:
+            yield
 
-        messages = [message async for message in cache.iter_messages(100, 0, 201)]
-        assert {message.id for message in messages} == {100, 200, expected_id}
-        assert await cache.get_coverage_ranges(100) == expected_coverage
-        assert reader.calls
-        assert all(call["require_complete"] is True for call in reader.calls)
-    finally:
-        await cache.close()
+    worker.message_cache.iter_messages = MagicMock(side_effect=iter_messages)
+    worker.java_client = None
+
+    history_calls = []
+
+    async def history(**kwargs):
+        history_calls.append(kwargs)
+        offset_id, min_id = kwargs["offset_id"], kwargs["min_id"]
+        is_target_stage = (
+            (failed_stage == "new" and offset_id == 0 and min_id == 200)
+            or (failed_stage == "gap" and offset_id == 160 and min_id == 149)
+            or (failed_stage == "old" and offset_id == 100 and min_id == 0)
+        )
+        if is_target_stage:
+            yield make_msg(expected_id)
+            raise TimeoutError(f"{failed_stage} history timed out")
+
+    worker.telegram_client.get_chat_history = history
+
+    with pytest.raises(TimeoutError, match=f"{failed_stage} history timed out"):
+        await worker._export_with_id_cache(make_job())
+
+    worker.message_cache.store_messages.assert_awaited_once()
+    stored = worker.message_cache.store_messages.await_args.args[1]
+    assert [message.id for message in stored] == [expected_id]
+    assert all(
+        call.args[1:3] != unchecked_range
+        for call in worker.message_cache.mark_id_range_checked.await_args_list
+    )
+    assert history_calls
+    assert all(call["require_complete"] is True for call in history_calls)
+    worker.message_cache.iter_messages.assert_not_called()
