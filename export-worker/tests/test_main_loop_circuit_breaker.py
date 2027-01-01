@@ -12,7 +12,6 @@ import subprocess
 import sys
 from pathlib import Path
 import time
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -238,27 +237,40 @@ async def test_worker_liveness_tracks_session_state(tmp_path, invalid, redis_cli
     (True, True, 0, 0, False, "active", "invalid"),
 ])
 async def test_dashboard_heartbeat_is_fresh_read_only_and_anonymous(
-        tmp_path, monkeypatch, disabled, revoked, primary_ms, reserve_ms, maintenance, primary, fallback, redis_client):
+        tmp_path, disabled, revoked, primary_ms, reserve_ms, maintenance, primary, fallback, redis_client):
     worker = ExportWorker()
     worker._LIVENESS_FILE = tmp_path / "heartbeat"
     worker.running = True
     worker.control_redis = redis_client
-    connected = SimpleNamespace(client=SimpleNamespace(is_connected=True), account="never expose")
-    worker.router = SimpleNamespace(clients=[connected, None if disabled else connected],
-                                    enabled=not disabled, fallback_invalid=revoked, local=[0, 0], retry_at=0)
+    worker.router = AccountRouter(redis_client, worker._alert_account_mode)
+    worker.router.enabled = not disabled
+    worker.router.fallback_invalid = revoked
+    for index in range(1 if disabled else 2):
+        reader = TelegramClient()
+        reader.client.is_connected = True
+        worker.router.clients[index] = reader
     now = int(time.time() * 1000)
     for key, deadline in zip(ACCOUNT_STATUS_KEYS, (primary_ms, reserve_ms, 0, primary_ms if maintenance else 0)):
         if deadline:
             await redis_client.set(key, str(now + deadline))
 
-    async def stop(seconds):
-        assert seconds == 10
-        worker.running = False
-
-    monkeypatch.setattr("main.asyncio.sleep", stop)
-    with patch("time.time", return_value=now / 1000):
-        await worker._publish_liveness()
-    value = await redis_client.get("worker:status:snapshot")
+    initial = await redis_client.mget(*ACCOUNT_STATUS_KEYS)
+    started = time.monotonic()
+    task = asyncio.create_task(worker._publish_liveness())
+    try:
+        async with asyncio.timeout(3):
+            while not (value := await redis_client.get("worker:status:snapshot")):
+                await asyncio.sleep(0.01)
+        if not disabled and not primary_ms:
+            async with asyncio.timeout(13):
+                while await redis_client.get("worker:status:snapshot") == value:
+                    await asyncio.sleep(0.05)
+            assert 9.9 <= time.monotonic() - started < 12
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert await redis_client.mget(*ACCOUNT_STATUS_KEYS) == initial
     assert 0 < await redis_client.ttl("worker:status:snapshot") <= 35
     data = json.loads(value)
     assert now // 1000 <= data.pop("generatedAt") <= int(time.time())

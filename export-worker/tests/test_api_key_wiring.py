@@ -1,12 +1,11 @@
 
-import os
 import re
-import tempfile
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
 from pathlib import Path
 import pytest
 
-import asyncio
-from unittest.mock import patch
+from config import settings
 
 from java_client import JavaBotClient
 
@@ -20,68 +19,67 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 # ---------------------------------------------------------------------------
 
 
-class _HeaderCaptureStream:
-    def __init__(self):
-        self.headers = None
-        self.status_code = 400
-
-    def __call__(self, *args, **kwargs):
-        self.headers = kwargs.get("headers")
-        return self
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, exc_type, exc, tb):
-        return False
-
-    async def aread(self):
-        return b"bad request"
-
-
 class TestJavaClientApiKeyHeader:
 
-    def test_keeps_x_api_key_out_of_default_client_headers(self):
-        with patch("java_client.settings") as mock_settings:
-            mock_settings.JAVA_API_BASE_URL = "http://localhost:8080"
-            mock_settings.TELEGRAM_BOT_TOKEN = "t"
-            mock_settings.JAVA_API_KEY = "super-secret"
-            client = JavaBotClient()
+    @pytest.mark.asyncio
+    async def test_keeps_x_api_key_out_of_default_client_headers(self, monkeypatch):
+        monkeypatch.setattr(settings, "JAVA_API_KEY", "super-secret")
+        client = JavaBotClient()
+        try:
             assert "X-API-Key" not in client._http_client.headers
+        finally:
+            await client.aclose()
 
-    def test_builds_java_api_headers_when_key_configured(self):
-        with patch("java_client.settings") as mock_settings:
-            mock_settings.JAVA_API_KEY = "super-secret"
-            assert JavaBotClient._java_api_headers() == {"X-API-Key": "super-secret"}
+    def test_builds_java_api_headers_when_key_configured(self, monkeypatch):
+        monkeypatch.setattr(settings, "JAVA_API_KEY", "super-secret")
+        assert JavaBotClient._java_api_headers() == {"X-API-Key": "super-secret"}
 
-    def test_omits_java_api_headers_when_key_empty(self):
-        with patch("java_client.settings") as mock_settings:
-            mock_settings.JAVA_API_KEY = ""
-            assert JavaBotClient._java_api_headers() == {}
+    def test_omits_java_api_headers_when_key_empty(self, monkeypatch):
+        monkeypatch.setattr(settings, "JAVA_API_KEY", "")
+        assert JavaBotClient._java_api_headers() == {}
 
-    def test_sends_x_api_key_only_on_java_convert_request(self):
-        async def run_case():
-            with patch("java_client.settings") as mock_settings:
-                mock_settings.JAVA_API_BASE_URL = "http://localhost:8080"
-                mock_settings.TELEGRAM_BOT_TOKEN = "t"
-                mock_settings.JAVA_API_KEY = "super-secret"
-                mock_settings.RETRY_BASE_DELAY = 0.0
-                client = JavaBotClient(max_retries=0)
-                stream = _HeaderCaptureStream()
-                client._http_client.stream = stream
-                fd, path = tempfile.mkstemp(suffix=".json")
-                try:
-                    with os.fdopen(fd, "wb") as f:
-                        f.write(b'{"messages":[]}')
-                    await client._upload_file_to_java(path)
-                    assert stream.headers == {"X-API-Key": "super-secret"}
-                finally:
-                    try:
-                        os.unlink(path)
-                    except FileNotFoundError:
-                        pass
+    @pytest.mark.asyncio
+    async def test_sends_x_api_key_only_on_java_convert_request(self, tmp_path, monkeypatch):
+        path = tmp_path / "result.json"
+        path.write_bytes(b'{"messages":[]}')
+        requests = []
 
-        asyncio.run(run_case())
+        statuses = []
+
+        async def record_response(response):
+            statuses.append(response.status_code)
+
+        class Receiver(BaseHTTPRequestHandler):
+            timeout = 5
+
+            def parse_request(self):
+                if not super().parse_request():
+                    return False
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                requests.append((self.command, self.path, self.headers.get_all("X-API-Key"), body))
+                return True
+
+        with HTTPServer(("127.0.0.1", 0), Receiver) as server:
+            monkeypatch.setenv("no_proxy", "127.0.0.1")
+            monkeypatch.setattr(settings, "JAVA_API_BASE_URL", f"http://127.0.0.1:{server.server_port}")
+            monkeypatch.setattr(settings, "JAVA_API_KEY", "super-secret")
+            client = JavaBotClient(max_retries=0)
+            client._http_client.event_hooks["response"].append(record_response)
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                # BaseHTTPRequestHandler rejects POST with HTTP 501.
+                assert await client._upload_file_to_java(str(path)) is None
+                assert statuses == [501]
+                [(method, target, keys, body)] = requests
+                assert (method, target, keys) == ("POST", "/api/convert", ["super-secret"])
+                assert b'name="file"; filename="result.json"' in body
+                assert path.read_bytes() in body
+                assert "X-API-Key" not in client._http_client.headers
+            finally:
+                server.shutdown()
+                thread.join()
+                await client.aclose()
 
 
 class TestDeploymentWiring:
