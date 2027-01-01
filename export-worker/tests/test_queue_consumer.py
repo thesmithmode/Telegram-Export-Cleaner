@@ -154,63 +154,35 @@ class TestQueueConsumerJobManagement:
 @pytest.mark.asyncio
 class TestQueueConsumerAsync:
 
-    async def test_context_manager(self):
-        with patch('queue_consumer.settings') as mock_settings:
-            mock_settings.REDIS_HOST = "redis"
-            mock_settings.REDIS_PORT = 6379
-            mock_settings.REDIS_DB = 0
-            mock_settings.REDIS_PASSWORD = None
-            mock_settings.REDIS_QUEUE_NAME = "telegram_export"
+    async def test_context_manager(self, redis_client):
+        consumer = QueueConsumer()
+        consumer.redis_url = f"unix://{redis_client.socket_path}?db=0"
+        async with consumer as connected:
+            assert connected is consumer
+            assert await connected.redis_client.ping()
+            connection = connected.redis_client.connection_pool._available_connections[0]
+            assert connection.is_connected
+        assert not connection.is_connected
 
-            with patch('queue_consumer.redis.from_url', new_callable=AsyncMock) as mock_redis:
-                mock_client = AsyncMock()
-                mock_client.ping = AsyncMock(return_value=True)
-                mock_client.aclose = AsyncMock()
-                mock_redis.return_value = mock_client
+    async def test_connect_success(self, redis_client):
+        consumer = QueueConsumer()
+        consumer.redis_url = f"unix://{redis_client.socket_path}?db=0"
+        assert await consumer.connect()
+        assert consumer.is_connected
+        assert await consumer.redis_client.ping()
+        options = consumer.redis_client.connection_pool.connection_kwargs
+        assert options["socket_timeout"] == 10
+        assert options["socket_connect_timeout"] == 5
+        await consumer.disconnect()
 
-                async with QueueConsumer() as consumer:
-                    assert consumer.redis_client == mock_client
-
-    async def test_connect_success(self):
-        with patch('queue_consumer.settings') as mock_settings:
-            mock_settings.REDIS_HOST = "redis"
-            mock_settings.REDIS_PORT = 6379
-            mock_settings.REDIS_DB = 0
-            mock_settings.REDIS_PASSWORD = None
-            mock_settings.REDIS_QUEUE_NAME = "telegram_export"
-
-            with patch('queue_consumer.redis.from_url', new_callable=AsyncMock) as mock_redis:
-                mock_client = AsyncMock()
-                mock_client.ping = AsyncMock(return_value=True)
-                mock_redis.return_value = mock_client
-
-                consumer = QueueConsumer()
-                result = await consumer.connect()
-
-                assert result is True
-                assert consumer.is_connected is True
-                assert mock_redis.call_args.kwargs["socket_timeout"] == 10
-                assert mock_redis.call_args.kwargs["socket_connect_timeout"] == 5
-
-    async def test_disconnect(self):
-        with patch('queue_consumer.settings') as mock_settings:
-            mock_settings.REDIS_HOST = "redis"
-            mock_settings.REDIS_PORT = 6379
-            mock_settings.REDIS_DB = 0
-            mock_settings.REDIS_PASSWORD = None
-            mock_settings.REDIS_QUEUE_NAME = "telegram_export"
-
-            with patch('queue_consumer.redis.from_url', new_callable=AsyncMock) as mock_redis:
-                mock_client = AsyncMock()
-                mock_client.ping = AsyncMock(return_value=True)
-                mock_client.aclose = AsyncMock()
-                mock_redis.return_value = mock_client
-
-                consumer = QueueConsumer()
-                await consumer.connect()
-                await consumer.disconnect()
-
-                mock_client.aclose.assert_awaited_once()
+    async def test_disconnect(self, redis_client):
+        consumer = QueueConsumer()
+        consumer.redis_url = f"unix://{redis_client.socket_path}?db=0"
+        assert await consumer.connect()
+        connection = consumer.redis_client.connection_pool._available_connections[0]
+        assert connection.is_connected
+        await consumer.disconnect()
+        assert not connection.is_connected
 
 class TestExportRequestIntegration:
 
@@ -280,70 +252,32 @@ class TestExportRequestIntegration:
 @pytest.mark.asyncio
 class TestGetPendingJobs:
 
-    async def test_returns_parsed_jobs(self):
+    async def test_returns_parsed_jobs(self, redis_client):
         job1 = ExportRequest(task_id="t1", user_id=1, chat_id=100)
         job2 = ExportRequest(task_id="t2", user_id=2, chat_id=200)
-
-        with patch('queue_consumer.settings') as mock_settings:
-            mock_settings.REDIS_HOST = "redis"
-            mock_settings.REDIS_PORT = 6379
-            mock_settings.REDIS_DB = 0
-            mock_settings.REDIS_PASSWORD = None
-            mock_settings.REDIS_QUEUE_NAME = "telegram_export"
-
-            consumer = QueueConsumer()
-            mock_client = AsyncMock()
-            mock_client.llen = AsyncMock(side_effect=lambda key: 2 if "express" in key else 0)
-            mock_client.lrange = AsyncMock(return_value=[
-                json.dumps(job1.model_dump()),
-                json.dumps(job2.model_dump()),
-            ])
-            consumer.redis_client = mock_client
-
-            result = await consumer.get_pending_jobs()
-
-            assert result["total_count"] == 2
-            assert len(result["jobs"]) == 2
-            assert result["jobs"][0].task_id == "t1"
-            assert result["jobs"][1].task_id == "t2"
-            mock_client.lrange.assert_called()
+        consumer = QueueConsumer()
+        consumer.redis_client = redis_client
+        await redis_client.rpush(consumer.express_queue_name, json.dumps(job1.model_dump()),
+                                 json.dumps(job2.model_dump()))
+        redis_client.commands.clear()
+        result = await consumer.get_pending_jobs()
+        assert result["total_count"] == 2
+        assert [job.task_id for job in result["jobs"]] == ["t1", "t2"]
+        assert redis_client.only_command("LRANGE") == (consumer.express_queue_name, 0, 1)
 
     async def test_returns_empty_on_no_client(self):
-        with patch('queue_consumer.settings') as mock_settings:
-            mock_settings.REDIS_HOST = "redis"
-            mock_settings.REDIS_PORT = 6379
-            mock_settings.REDIS_DB = 0
-            mock_settings.REDIS_PASSWORD = None
-            mock_settings.REDIS_QUEUE_NAME = "telegram_export"
+        consumer = QueueConsumer()
+        assert await consumer.get_pending_jobs() == {"jobs": [], "total_count": 0}
 
-            consumer = QueueConsumer()
-            # redis_client is None by default
-            result = await consumer.get_pending_jobs()
-            assert result == {"jobs": [], "total_count": 0}
-
-    async def test_skips_invalid_json(self):
+    async def test_skips_invalid_json(self, redis_client):
         valid_job = ExportRequest(task_id="t1", user_id=1, chat_id=100)
-
-        with patch('queue_consumer.settings') as mock_settings:
-            mock_settings.REDIS_HOST = "redis"
-            mock_settings.REDIS_PORT = 6379
-            mock_settings.REDIS_DB = 0
-            mock_settings.REDIS_PASSWORD = None
-            mock_settings.REDIS_QUEUE_NAME = "telegram_export"
-
-            consumer = QueueConsumer()
-            mock_client = AsyncMock()
-            mock_client.llen = AsyncMock(side_effect=lambda key: 2 if "express" in key else 0)
-            mock_client.lrange = AsyncMock(return_value=[
-                "not valid json {",
-                json.dumps(valid_job.model_dump()),
-            ])
-            consumer.redis_client = mock_client
-
-            result = await consumer.get_pending_jobs()
-
-            assert len(result["jobs"]) == 1
-            assert result["jobs"][0].task_id == "t1"
+        consumer = QueueConsumer()
+        consumer.redis_client = redis_client
+        await redis_client.rpush(consumer.express_queue_name, "not valid json {",
+                                 json.dumps(valid_job.model_dump()))
+        result = await consumer.get_pending_jobs()
+        assert result["total_count"] == 2
+        assert [job.task_id for job in result["jobs"]] == ["t1"]
 
 @pytest.mark.asyncio
 class TestDeadLetterQueue:
