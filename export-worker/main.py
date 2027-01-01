@@ -2747,9 +2747,9 @@ class ExportWorker:
         except Exception:
             logger.debug("Could not read Redis memory usage", exc_info=True)
 
-    async def _renew_waiting_leases(self) -> None:
+    async def _renew_waiting_leases(self, *, interval: float = 60) -> None:
         while self.running:
-            await asyncio.sleep(60)
+            await asyncio.sleep(interval)
             try:
                 await self.queue_consumer.renew_waiting_export_leases()
             except Exception:

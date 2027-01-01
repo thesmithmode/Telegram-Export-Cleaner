@@ -20,6 +20,7 @@ import main as main_module
 from main import ExportWorker
 from account_router import ACCOUNT_STATUS_KEYS, AccountRouter
 from pyrogram_client import TelegramClient
+from queue_consumer import QueueConsumer
 from .redis_fixture import redis_client
 
 
@@ -333,20 +334,47 @@ async def test_dashboard_heartbeat_propagates_cancellation_during_redis_read(red
 
 
 @pytest.mark.asyncio
-async def test_queued_lease_renewal_survives_redis_disconnect(caplog):
+async def test_queued_lease_renewal_survives_redis_disconnect(caplog, redis_client):
     worker = ExportWorker()
     worker.running = True
-    worker.queue_consumer = AsyncMock()
-    worker.queue_consumer.renew_waiting_export_leases.side_effect = TimeoutError("test outage")
+    worker.control_redis = redis_client
+    consumer = QueueConsumer()
+    consumer.redis_client = redis_client
+    worker.queue_consumer = consumer
+    await redis_client.rpush(consumer.queue_name, json.dumps({"task_id": "queued", "user_id": 42}))
+    await redis_client.set("active_export:42", "queued", ex=240)
+    await redis_client.set("job_json:queued", "payload", ex=240)
 
-    async def stop(_):
+    async def wait_for_failure():
+        while "Could not renew queued export leases" not in caplog.text:
+            await asyncio.sleep(0.1)
+
+    async def wait_for_renewal():
+        while await redis_client.ttl("job_json:queued") < 3500:
+            await asyncio.sleep(0.1)
+
+    redis_client.commands.clear()
+    async with redis_client.disconnected():
+        task = asyncio.create_task(worker._renew_waiting_leases(interval=0.25))
+        try:
+            await asyncio.wait_for(wait_for_failure(), timeout=10)
+            assert not task.done()
+            assert any(cmd[0] == "EVAL" for cmd in redis_client.commands)
+        except BaseException:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+
+    try:
+        await asyncio.wait_for(wait_for_renewal(), timeout=10)
+        assert not task.done()
+        assert await redis_client.get("active_export:42") == "queued"
+        assert 3500 < await redis_client.ttl("active_export:42") <= 3600
+        assert 3500 < await redis_client.ttl("job_json:queued") <= 3600
+    finally:
         worker.running = False
-
-    with patch("main.asyncio.sleep", new=stop):
-        await worker._renew_waiting_leases()
-
-    worker.queue_consumer.renew_waiting_export_leases.assert_awaited_once()
-    assert "Could not renew queued export leases" in caplog.text
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio

@@ -64,37 +64,42 @@ public class CacheMetricsService {
     }
 
     private CacheMetricsDto buildDto(RawSnapshot s) {
+        if (s.top_chats == null || s.top_chats.isEmpty()) {
+            return assemble(s, Map.of(), List.of());
+        }
+        // batch DB lookup: one query for all chatIds
+        List<String> chatIdStrs = s.top_chats.stream()
+                .map(rc -> String.valueOf(rc.chat_id))
+                .distinct()
+                .collect(Collectors.toList());
+        Map<String, Chat> dbChatMap = chatRepository.findAllByCanonicalChatIdIn(chatIdStrs)
+                .stream()
+                .collect(Collectors.toMap(
+                        c -> c.getCanonicalChatId() + ":" + c.getTopicId(),
+                        c -> c,
+                        (a, b) -> a));
+
+        // batch Redis mget: canonical:<id> and canonical:<id>:type for each chat
+        List<String> redisKeys = s.top_chats.stream()
+                .flatMap(rc -> Stream.of("canonical:" + rc.chat_id, "canonical:" + rc.chat_id + ":type"))
+                .collect(Collectors.toList());
+        List<String> redisVals;
+        try {
+            redisVals = redis.opsForValue().multiGet(redisKeys);
+        } catch (Exception e) {
+            log.debug("Redis multiGet failed: {}", e.getMessage());
+            redisVals = null;
+        }
+        return assemble(s, dbChatMap, redisVals);
+    }
+
+    static CacheMetricsDto assemble(RawSnapshot s, Map<String, Chat> dbChatMap, List<String> redisVals) {
         List<CacheMetricsDto.ChatCacheEntry> enrichedTop = new ArrayList<>();
         Map<String, CacheMetricsDto.ChatTypeSegment> segmentation = new HashMap<>();
 
         if (s.top_chats != null && !s.top_chats.isEmpty()) {
-            // batch DB lookup: one query for all chatIds
-            List<String> chatIdStrs = s.top_chats.stream()
-                    .map(rc -> String.valueOf(rc.chat_id))
-                    .distinct()
-                    .collect(Collectors.toList());
-            Map<String, Chat> dbChatMap = chatRepository.findAllByCanonicalChatIdIn(chatIdStrs)
-                    .stream()
-                    .collect(Collectors.toMap(
-                            c -> c.getCanonicalChatId() + ":" + c.getTopicId(),
-                            c -> c,
-                            (a, b) -> a));
-
-            // batch Redis mget: canonical:<id> and canonical:<id>:type for each chat
-            List<String> redisKeys = s.top_chats.stream()
-                    .flatMap(rc -> Stream.of("canonical:" + rc.chat_id, "canonical:" + rc.chat_id + ":type"))
-                    .collect(Collectors.toList());
-            List<String> redisVals;
-            try {
-                redisVals = redis.opsForValue().multiGet(redisKeys);
-            } catch (Exception e) {
-                log.debug("Redis multiGet failed: {}", e.getMessage());
-                redisVals = null;
-            }
-            // Lettuce/Jedis возвращают list с size == request (null для missing key); но
-            // при partial response / mock-defaults размер может расходиться — degrade
-            // в "redis недоступен" вместо IOOBE.
-            boolean redisOk = redisVals != null && redisVals.size() == redisKeys.size();
+            // Each chat needs a complete pair of username and type.
+            boolean redisOk = redisVals != null && redisVals.size() == 2 * s.top_chats.size();
 
             for (int i = 0; i < s.top_chats.size(); i++) {
                 RawChat rc = s.top_chats.get(i);

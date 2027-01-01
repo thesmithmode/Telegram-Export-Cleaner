@@ -10,9 +10,16 @@ import com.tcleaner.dashboard.repository.ExportEventRepository;
 import com.tcleaner.dashboard.service.ingestion.ExportEventIngestionService;
 import com.tcleaner.dashboard.service.stats.StatsPeriod;
 import com.tcleaner.dashboard.service.stats.StatsQueryService;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.TestInstance;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.data.domain.Range;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 import org.junit.jupiter.api.Test;
-import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -22,10 +29,19 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.List;
+import java.util.UUID;
 import java.time.LocalDate;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doThrow;
@@ -36,36 +52,58 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.request;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-/**
- * Проверяет, что TelegramController публикует bytes_measured
- * в Stats-стрим после успешной стриминг-конвертации.
- * StreamingResponseBody выполняется асинхронно — используем asyncDispatch.
- */
-@SpringBootTest
-@AutoConfigureMockMvc(addFilters = false)
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+        properties = {"server.address=127.0.0.1", "telegram.bot.token=", "api.key=test-api-key"})
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
 @DisplayName("TelegramController — bytes counting & stats publish")
 class TelegramControllerBytesCountTest {
+    private static final String STREAM = "test:controller:bytes:" + UUID.randomUUID();
 
-    @Autowired
-    private MockMvc mockMvc;
+    @DynamicPropertySource
+    static void streamProperties(DynamicPropertyRegistry properties) {
+        properties.add("dashboard.stats.stream.key", () -> STREAM);
+    }
 
-    @MockitoBean
-    private TelegramExporter mockExporter;
+    @Value("${local.server.port}")
+    private int port;
+    @Autowired private StringRedisTemplate redis;
+    @Autowired private ObjectMapper objectMapper;
+    @Autowired private ExportEventIngestionService ingestion;
+    @Autowired private ExportEventRepository events;
+    @Autowired private BotUserRepository users;
+    @Autowired private StatsQueryService stats;
 
-    @MockitoBean
-    private StatsStreamPublisher statsPublisher;
+    @AfterAll
+    void deleteStream() {
+        redis.delete(STREAM);
+    }
 
-    @Autowired
-    private ExportEventIngestionService ingestion;
+    private HttpResponse<String> convert(String query) throws Exception {
+        String body = "--export-boundary\r\n"
+                + "Content-Disposition: form-data; name=\"file\"; filename=\"result.json\"\r\n"
+                + "Content-Type: application/json\r\n\r\n"
+                + "{\"messages\":[{\"date\":\"2026-04-04T10:00:00\",\"text\":\"Привет\"}]}\r\n"
+                + "--export-boundary--\r\n";
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/api/convert?" + query))
+                .timeout(Duration.ofSeconds(20))
+                .header("X-API-Key", "test-api-key")
+                .header("Content-Type", "multipart/form-data; boundary=export-boundary")
+                .POST(HttpRequest.BodyPublishers.ofString(body)).build();
+        try (var client = HttpClient.newHttpClient()) {
+            return client.send(request, HttpResponse.BodyHandlers.ofString());
+        }
+    }
 
-    @Autowired
-    private ExportEventRepository events;
-
-    @Autowired
-    private BotUserRepository users;
-
-    @Autowired
-    private StatsQueryService stats;
+    private List<StatsEventPayload> conversionEvents(String task) throws Exception {
+        var records = redis.opsForStream().range(STREAM, Range.unbounded());
+        if (records == null) return List.of();
+        var result = new java.util.ArrayList<StatsEventPayload>();
+        for (var record : records) {
+            var event = objectMapper.readValue((String) record.getValue().get("payload"), StatsEventPayload.class);
+            if (task.equals(event.getTaskId())) result.add(event);
+        }
+        return result;
+    }
 
     @Test
     @Transactional
@@ -82,17 +120,15 @@ class TelegramControllerBytesCountTest {
                 .error("Telegram rejected the file").ts(finished).build();
         ingestion.ingest(started);
 
-        MockMultipartFile file = new MockMultipartFile(
-                "file", "result.json", "application/json", "{\"messages\":[]}".getBytes());
-        MvcResult conversion = mockMvc.perform(multipart("/api/convert")
-                        .file(file).param("taskId", task)
-                        .param("botUserId", String.valueOf(userId)).param("messagesCount", "100"))
-                .andExpect(request().asyncStarted()).andReturn();
-        mockMvc.perform(asyncDispatch(conversion)).andExpect(status().isOk());
-
-        ArgumentCaptor<StatsEventPayload> captor = ArgumentCaptor.forClass(StatsEventPayload.class);
-        verify(statsPublisher, atLeastOnce()).publish(captor.capture());
-        var conversionEvents = captor.getAllValues();
+        var response = convert("taskId=" + task + "&botUserId=" + userId + "&messagesCount=100");
+        assertThat(response.statusCode()).isEqualTo(200);
+        String exported = "20260404 Привет\n";
+        assertThat(response.body()).isEqualTo(exported + "\n##OK##");
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                assertThat(conversionEvents(task)).hasSize(1));
+        var conversionEvents = conversionEvents(task);
+        assertThat(conversionEvents.getFirst().getBytesCount())
+                .isEqualTo((long) exported.getBytes(StandardCharsets.UTF_8).length);
         conversionEvents.forEach(ingestion::ingest);
         ingestion.ingest(rejected);
         ingestion.ingest(started);
@@ -117,27 +153,22 @@ class TelegramControllerBytesCountTest {
     @Test
     @DisplayName("POST /api/convert — successful response заканчивается sentinel ##OK##")
     void successfulResponseEndsWithSentinel() throws Exception {
-        // T23: Python java_client проверяет endswith("\n##OK##") как единственный
-        // надёжный признак целостности. HTTP 200 + headers уходят ДО записи body,
-        // status_code=200 не гарантирует non-truncated content.
-        MockMultipartFile file = new MockMultipartFile(
-                "file", "result.json", "application/json",
-                "{\"messages\":[]}".getBytes());
-
-        MvcResult asyncResult = mockMvc.perform(multipart("/api/convert")
-                        .file(file)
-                        .param("taskId", "sentinel-test"))
-                .andExpect(request().asyncStarted())
-                .andReturn();
-        MvcResult dispatched = mockMvc.perform(asyncDispatch(asyncResult))
-                .andExpect(status().isOk())
-                .andReturn();
-
-        String body = dispatched.getResponse().getContentAsString();
-        assertThat(body)
+        var response = convert("taskId=sentinel-test");
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(response.body())
                 .as("успешный response должен заканчиваться sentinel — иначе Python считает truncated")
                 .endsWith("\n##OK##");
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                assertThat(conversionEvents("sentinel-test")).hasSize(1));
     }
+}
+
+@SpringBootTest
+@AutoConfigureMockMvc(addFilters = false)
+class TelegramControllerBytesCountMockTest {
+    @Autowired private MockMvc mockMvc;
+    @MockitoBean private TelegramExporter mockExporter;
+    @MockitoBean private StatsStreamPublisher statsPublisher;
 
     @Test
     @DisplayName("POST /api/convert без taskId — publish не вызывается")
