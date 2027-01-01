@@ -8,6 +8,7 @@ Only one sender may own a run. Keys must identify the run version and part.
 
 import asyncio
 import json
+import logging
 from contextlib import ExitStack
 
 import httpx
@@ -21,6 +22,35 @@ class DeliveryCheckUnavailable(RuntimeError):
 
 class ScheduleCancelled(Exception):
     """The owner paused, removed or superseded the scheduled run."""
+
+
+def _sqlite_busy(response):
+    if response.status_code != 503:
+        return False
+    try:
+        body = response.json()
+    except ValueError:
+        return False
+    return isinstance(body, dict) and body.get("code") == "SQLITE_BUSY" and body.get("retryable") is True
+
+
+async def prepare_scheduled(post, root, headers, request):
+    """Only replay an explicitly rolled-back preparation. Never resend a Telegram request."""
+    response = await post(root + "/prepare", headers=headers, json=request, timeout=30)
+    if not _sqlite_busy(response):
+        return response
+    try:
+        async with asyncio.timeout(20):
+            for delay in (1, 2):
+                await asyncio.sleep(delay)
+                response = await post(root + "/prepare", headers=headers, json=request, timeout=15)
+                if not _sqlite_busy(response):
+                    return response
+            identity = {key: request[key] for key in ("owner", "subscriptionId", "taskId")}
+            logging.getLogger(__name__).warning("Requesting file-only recovery for %s", request["taskId"])
+            return await post(root + "/file-only", headers=headers, json=identity, timeout=10)
+    except TimeoutError as exc:
+        raise DeliveryCheckUnavailable("Scheduled recap recovery timed out") from exc
 
 
 async def check_current_run(check_current):

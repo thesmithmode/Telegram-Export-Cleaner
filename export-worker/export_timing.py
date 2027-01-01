@@ -13,6 +13,7 @@ logger = logging.getLogger(__name__)
 class _Timing:
     durations: dict[str, int] = field(default_factory=dict)
     files_sent: int = 0
+    recap_fallback_sent: int = 0
     upload_429_count: int = 0
     floodwait_count: int = 0
     floodwait_seconds: float = 0
@@ -38,10 +39,10 @@ def measure_export(job):
         logger.info(
             "export_timing task=%s source=%s queue_ms=%s telegram_ms=%d telegram_pause_ms=%d "
             "ai_wait_ms=%d upload_wait_ms=%d upload_ms=%d files_sent=%d "
-            "upload_429_count=%d floodwait_count=%d floodwait_seconds=%g total_ms=%d",
+            "upload_429_count=%d floodwait_count=%d floodwait_seconds=%g recap_fallback_sent=%d total_ms=%d",
             job.task_id, getattr(job, "source", None), delay, timing.ms("telegram"), timing.ms("telegram_pause"),
             timing.ms("ai_wait"), timing.ms("upload_wait"), timing.ms("upload"), timing.files_sent,
-            timing.upload_429_count, timing.floodwait_count, timing.floodwait_seconds,
+            timing.upload_429_count, timing.floodwait_count, timing.floodwait_seconds, timing.recap_fallback_sent,
             (monotonic_ns() - started) // 1_000_000,
         )
 
@@ -71,3 +72,9 @@ def record_upload(count: int, *, throttled: bool = False) -> None:
     if timing is not None:
         timing.files_sent += count
         timing.upload_429_count += int(throttled)
+
+
+def record_recap_fallback(result: dict) -> None:
+    timing = _current.get()
+    if timing is not None and result.get("status") == "file_only" and result.get("text"):
+        timing.recap_fallback_sent = 1

@@ -627,3 +627,58 @@ async def test_ack_storage_failure_recovers_success_without_resending(tmp_path, 
         assert not journal.pending()
         assert not journal.pending_scheduled_acks()
         assert routes.count("sendDocument") == routes.count("ack") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy_count", [1, 3])
+async def test_busy_preparation_reuses_txt_and_sends_once(tmp_path, monkeypatch, busy_count, caplog):
+    from export_timing import measure_export
+    caplog.set_level("INFO", logger="export_timing")
+    monkeypatch.setattr(java_client.settings, "CACHE_DB_PATH", str(tmp_path / "cache.db"))
+    monkeypatch.setattr("scheduled_delivery.asyncio.sleep", AsyncMock())
+    path = tmp_path / "report.txt"
+    path.write_text("already converted")
+    payload = SimpleNamespace(task_id="run", user_id=42, subscription_id=7)
+    calls = []
+    identity = {"taskId": "run", "owner": 42, "subscriptionId": 7}
+
+    async def transport(request):
+        route = request.url.path.split("/")[-1]
+        calls.append(route)
+        if route == "prepare":
+            assert json.loads(request.content) == dict(identity, text="already converted", tooLarge=False)
+            if calls.count(route) <= busy_count:
+                return httpx.Response(503, json={"code": "SQLITE_BUSY", "retryable": True})
+            return httpx.Response(200, json={"status": "file_only"})
+        if route == "file-only":
+            assert json.loads(request.content) == identity
+            return httpx.Response(200, json={"status": "file_only", "text": "no tokens charged"})
+        if route == "run":
+            return httpx.Response(200, json={"status": "file_only"})
+        assert route == "sendDocument"
+        body = await request.aread()
+        assert b"already converted" in body
+        assert (b"no tokens charged" in body) == (busy_count == 3)
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 123}})
+
+    client = JavaBotClient(max_retries=0)
+    await client.aclose()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+        client._http_client = http
+        with measure_export(payload):
+            assert await client._scheduled_export(payload, str(path), path.name, True)
+    assert f"recap_fallback_sent={int(busy_count == 3)}" in caplog.text
+    assert calls.count("prepare") == min(3, busy_count + 1)
+    assert calls.count("file-only") == int(busy_count == 3)
+    assert calls.count("sendDocument") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,body", [(500, {}), (503, None), (503, {"retryable": True}),
+                                         (503, {"code": "SQLITE_BUSY", "retryable": False})])
+async def test_unconfirmed_preparation_never_forces_file_only(status, body):
+    from scheduled_delivery import prepare_scheduled
+    response = httpx.Response(status, json=body)
+    post = AsyncMock(return_value=response)
+    assert await prepare_scheduled(post, "/root", {}, {}) is response
+    post.assert_awaited_once()
