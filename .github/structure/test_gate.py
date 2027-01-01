@@ -89,3 +89,5 @@ class GitComparison(unittest.TestCase):
         self.assertEqual(gate.event_base({'pull_request': {'base': {'sha': self.base}}}), self.base)
         event = {'before': '0' * 40, 'repository': {'default_branch': 'main'}}
         self.assertEqual(gate.event_base(event), self.base)
+        event['before'] = 'a' * 40  # Previous tip no longer reachable after a force push.
+        self.assertEqual(gate.event_base(event), self.base)

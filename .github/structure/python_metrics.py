@@ -37,7 +37,8 @@ class _FunctionMetrics(ast.NodeVisitor):
         self.complexity += 1
         self.visit(node.test)
         self._inside(node.body)
-        if len(node.orelse) == 1 and isinstance(node.orelse[0], ast.If):
+        if (len(node.orelse) == 1 and isinstance(node.orelse[0], ast.If)
+                and node.orelse[0].col_offset == node.col_offset):
             self.visit(node.orelse[0])
         elif node.orelse:
             self._inside(node.orelse)

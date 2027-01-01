@@ -156,6 +156,10 @@ if ! worker_state=$(timeout 3s docker inspect --format '{{.State.Status}}' "$wor
 fi
 was_running=0
 worker_addresses=
+if [[ -n ${CACHE_RECOVERY_WORKER:-} ]]; then
+  [[ $worker == "$CACHE_RECOVERY_WORKER" && $worker =~ ^[0-9a-f]{64}$ && $worker_state == created ]] ||
+    { log "cache recovery worker changed"; exit 1; }
+fi
 case "$worker_state" in
   running)
     was_running=1
@@ -200,6 +204,9 @@ PYADDR
       log "no verified shared worker/Redis network with usable addresses; refusing rollout"
       exit 1
     fi
+    ;;
+  created)
+    [[ -n ${CACHE_RECOVERY_WORKER:-} ]] || { log "unknown unstarted worker"; exit 1; }
     ;;
   exited) ;;
   *) log "previous worker is not running or cleanly stopped; refusing rollout"; exit 1 ;;
@@ -273,10 +280,15 @@ if (( SECONDS - fence_start > 6 )); then
   log "not enough Redis fence time to stop the worker safely"
   exit 1
 fi
-stop_attempted=1
-if ! timeout 10s docker stop --time 6 "$worker" >/dev/null; then
-  log "could not confirm worker stopped"
-  exit 1
+if [[ $worker_state == created ]]; then
+  status=$(timeout 3s docker inspect --format '{{.State.Status}} {{.State.StartedAt}}' "$worker")
+  [[ $status == 'created 0001-01-01T00:00:00Z' ]] || { log "worker may have started"; exit 1; }
+else
+  stop_attempted=1
+  if ! timeout 10s docker stop --time 6 "$worker" >/dev/null; then
+    log "could not confirm worker stopped"
+    exit 1
+  fi
 fi
 if [[ -n "$worker_addresses" ]]; then
   if ! clients=$(redis CLIENT LIST TYPE NORMAL); then

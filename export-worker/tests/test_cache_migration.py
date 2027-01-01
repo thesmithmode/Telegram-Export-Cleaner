@@ -412,3 +412,44 @@ def test_offline_command_requires_host_approval(legacy, monkeypatch, capsys, dec
     finally:
         DEADLINE.reset(token)
         os.umask(previous)
+
+
+def test_preflight_rejects_unsupported_format_before_drain(legacy):
+    import cache_migration as migration
+    with closing(sqlite3.connect(legacy)) as db:
+        db.executescript("PRAGMA journal_mode=DELETE; PRAGMA page_size=4096; VACUUM; PRAGMA journal_mode=WAL;")
+    with pytest.raises(ValueError, match="format"):
+        migration.preflight(legacy, False)
+
+
+def test_damaged_backup_during_approval_blocks_replace(legacy, monkeypatch):
+    import cache_migration as migration
+    before = legacy.stat().st_ino
+    emit = migration.event
+
+    def corrupt(state, **details):
+        emit(state, **details)
+        if details.get("step") == "await_host":
+            (state.work / "backup.db").write_bytes(b"damaged")
+            (legacy.parent / "approved").touch()
+
+    monkeypatch.setattr(migration, "event", corrupt)
+    monkeypatch.setenv("CACHE_APPROVAL", "1")
+    monkeypatch.setattr(migration, "APPROVAL_DIR", legacy.parent)
+    with pytest.raises(ValueError, match="backup"):
+        run_migration(legacy)
+    assert legacy.stat().st_ino == before and mode(legacy) == 0
+
+
+def test_repeated_denials_do_not_accumulate_staging_copies(legacy, monkeypatch):
+    import cache_migration as migration
+    monkeypatch.setenv("CACHE_APPROVAL", "1")
+    monkeypatch.setattr(migration, "APPROVAL_DIR", legacy.parent)
+    (legacy.parent / "denied").touch()
+    for _ in range(3):
+        with pytest.raises(ValueError, match="approval denied"):
+            run_migration(legacy)
+        state = migration.load(legacy)
+        assert (state.work / "backup.db").exists()
+        assert migration.confirm_previous(legacy, state.sha, state.worker) == "released"
+        assert not list(state.root.glob("*/*.db"))

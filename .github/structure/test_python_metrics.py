@@ -24,6 +24,11 @@ class PythonMetricsTests(unittest.TestCase):
         result = self.metrics('''def choose(a, b, items):\n    if a and b:\n        for item in items:\n            if item:\n                return item\n    elif b or a:\n        return 1 if a else 0\n    return 0\n''')
         self.assertEqual(result[('choose', 1)], {'function_lines': 8, 'complexity': 8, 'nesting': 3})
 
+    def test_nested_if_in_else_is_deeper_than_elif(self):
+        for branch, depth in [('elif b:', 1), ('else:\n        if b:', 2)]:
+            source = f'def choose(a, b):\n    if a:\n        return 1\n    {branch}\n            return 2'
+            self.assertEqual(self.metrics(source)[('choose', 1)]['nesting'], depth)
+
     def test_comprehensions_and_exception_handlers(self):
         result = self.metrics('''async def collect(xs):\n    try:\n        return [x for x in xs if x for y in xs if y]\n    except ValueError:\n        return []\n    except TypeError:\n        return []\n''')
         self.assertEqual(result[('collect', 1)], {'function_lines': 7, 'complexity': 7, 'nesting': 3})

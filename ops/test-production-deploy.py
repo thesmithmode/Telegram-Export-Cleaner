@@ -22,6 +22,61 @@ class CacheDeployTests(unittest.TestCase):
         rollback = workflow.split("rollback() {", 1)[1].split("# If pull/up fails", 1)[0]
         self.assertLess(rollback.index("CACHE_START_BLOCKED"), rollback.index("previous_compose"))
 
+    def test_interrupted_cutover_keeps_promoted_checkpoint(self):
+        workflow = (LIBRARY.parent.parent / ".github/workflows/build.yml").read_text()
+        selection = workflow.split("# Only a successful inventory", 1)[1].split("# if-форма", 1)[0]
+        selection = textwrap.dedent(selection.split("\n", 1)[1])
+        self.assertLess(workflow.index("cache_stage_checkpoint"), workflow.index("deployment_cache_migrate"))
+        script = r"""
+            set -euo pipefail
+            source "$LIBRARY"
+            source "$(dirname "$LIBRARY")/cache-deploy.sh"
+            DEPLOY_PREVIOUS=$DEPLOY_ROOT/promoted
+            DEPLOY_CANDIDATE=$DEPLOY_ROOT/.deploy-100-1
+            PREV_JAVA_ID=old-java PREV_WORKER_ID=old-worker
+            CACHE_IMAGE=sha256:$(printf 'a%.0s' {1..64})
+            CANDIDATE_WORKER_ID=$(printf 'b%.0s' {1..64})
+            fake_java=$(printf 'c%.0s' {1..64})
+            fake_worker="$CANDIDATE_WORKER_ID $CACHE_IMAGE created 0001-01-01T00:00:00Z"
+            docker() {
+              case "$*" in
+                ps*) printf '%s\n' telegram-export-java-bot telegram-export-worker ;;
+                *State.StartedAt*) echo "$fake_worker" ;;
+                *State.Status*) echo created ;;
+                *.Image*java-bot) echo new-java ;;
+                *.Image*worker) echo new-worker ;;
+                *.Id*java-bot) echo "$fake_java" ;;
+                *) return 1 ;;
+              esac
+            }
+            previous_compose() { [[ $* == 'config --quiet' ]]; }
+            previous_image_matches() {
+              [[ $1:$2 == java-bot:old-java || $1:$2 == python-worker:old-worker ]]
+            }
+            cache_stage_checkpoint
+            DEPLOY_CANDIDATE=$DEPLOY_ROOT/.deploy-100-2
+            case "$CASE" in
+              changed-java) fake_java=other ;;
+              changed-worker) fake_worker="d${fake_worker:1}" ;;
+              started) fake_worker=${fake_worker/created/running} ;;
+              checkpoint) sed -i s/old-java/unrelated/ "$DEPLOY_ROOT/.cache-cutover" ;;
+              promoted) DEPLOY_PREVIOUS=$DEPLOY_ROOT/.deploy-100-1 ;;
+              key) echo AI_MASTER_KEY=other > "$DEPLOY_CANDIDATE/.env" ;;
+            esac
+        """ + selection + r"""
+            [[ $PREV_JAVA_ID == old-java && $PREV_WORKER_ID == old-worker ]]
+            [[ $CACHE_RECOVERY_WORKER == "$CANDIDATE_WORKER_ID" && $CACHE_START_BLOCKED == 1 ]]
+        """
+        for case in ("retry", "changed-java", "changed-worker", "started", "checkpoint", "promoted", "key"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as root:
+                for name in ("promoted", ".deploy-100-1", ".deploy-100-2"):
+                    folder = Path(root) / name
+                    folder.mkdir()
+                    (folder / ".env").write_text("AI_MASTER_KEY=same\n")
+                result = subprocess.run(["bash", "-c", script], text=True, capture_output=True,
+                                        env=os.environ | dict(LIBRARY=str(LIBRARY), CASE=case, DEPLOY_ROOT=root))
+                self.assertEqual(result.returncode == 0, case == "retry", result.stderr + result.stdout)
+
     def test_cache_budget_reserves_health_and_rollback(self):
         result = subprocess.run(["bash", "-ec", f"""
             source {LIBRARY}

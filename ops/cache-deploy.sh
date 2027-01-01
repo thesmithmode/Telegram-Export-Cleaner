@@ -184,3 +184,40 @@ deployment_cache_migrate() {
   fi
   return 1
 }
+
+# Preserve the promoted images across SSH loss while the new worker is offline.
+# A container ID is immutable. A started or replaced worker invalidates this handoff.
+cache_stage_checkpoint() {
+  local java worker pending
+  java=$(docker inspect --format '{{.Id}}' telegram-export-java-bot) || return 1
+  worker=$(docker inspect --format '{{.Id}} {{.Image}} {{.State.Status}} {{.State.StartedAt}}' telegram-export-worker) || return 1
+  [[ $java =~ ^[0-9a-f]{64}$ && $worker == "$CANDIDATE_WORKER_ID $CACHE_IMAGE created 0001-01-01T00:00:00Z" ]] || return 1
+  pending=$(mktemp "$DEPLOY_ROOT/.cache-cutover.XXXXXX") || return 1
+  printf '%s\n' "${DEPLOY_CANDIDATE##*/}" "$java" "$worker" "$PREV_JAVA_ID" "$PREV_WORKER_ID" > "$pending" || return 1
+  mv -Tf "$pending" "$DEPLOY_ROOT/.cache-cutover"
+}
+
+cache_recover_checkpoint() {
+  local java worker release
+  local -a saved
+  mapfile -t saved < "$DEPLOY_ROOT/.cache-cutover" || return 1
+  [[ ${#saved[@]} == 5 && ${saved[0]} =~ ^\.deploy-[0-9]+-[0-9]+$ ]] || return 1
+  release="$DEPLOY_ROOT/${saved[0]}"
+  [[ -d $release && ! $release -ef "$DEPLOY_PREVIOUS" ]] || return 1
+  # The interrupted Java may already have rewrapped the vault.
+  DEPLOY_PREVIOUS="$release" deployment_check_rollback_key || return 1
+  java=$(docker inspect --format '{{.Id}}' telegram-export-java-bot) || return 1
+  worker=$(docker inspect --format '{{.Id}} {{.Image}} {{.State.Status}} {{.State.StartedAt}}' telegram-export-worker) || return 1
+  [[ $java == "${saved[1]}" && $worker == "${saved[2]}" &&
+     $worker =~ ^([0-9a-f]{64})\ sha256:[0-9a-f]{64}\ created\ 0001-01-01T00:00:00Z$ ]] || return 1
+  CACHE_RECOVERY_WORKER=${BASH_REMATCH[1]}
+  PREV_JAVA_ID=${saved[3]}
+  PREV_WORKER_ID=${saved[4]}
+  if [[ -z $PREV_JAVA_ID && -z $PREV_WORKER_ID ]]; then
+    [[ ! -L "$DEPLOY_ROOT/.production-current" ]] || return 1
+  else
+    previous_image_matches java-bot "$PREV_JAVA_ID" &&
+      previous_image_matches python-worker "$PREV_WORKER_ID" || return 1
+  fi
+  CACHE_START_BLOCKED=1
+}

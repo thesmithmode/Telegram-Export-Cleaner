@@ -443,15 +443,19 @@ jobs:
 
             # Only a successful inventory can establish that this is a first install.
             inventory=$(docker ps -a --format '{{.Names}}') || exit 1
+            CACHE_RECOVERY_WORKER=
             PREV_JAVA_ID=
             PREV_WORKER_ID=
             if grep -Eq '^telegram-export-(java-bot|worker)$' <<< "$inventory"; then
               PREV_JAVA_ID=$(docker inspect --format='{{.Image}}' telegram-export-java-bot) || exit 1
               PREV_WORKER_ID=$(docker inspect --format='{{.Image}}' telegram-export-worker) || exit 1
-              if [[ -z "$PREV_JAVA_ID" || -z "$PREV_WORKER_ID" ]] ||
+              WORKER_STATUS=$(docker inspect --format='{{.State.Status}}' telegram-export-worker) || exit 1
+              if [[ $WORKER_STATUS == created ]] ||
                  ! previous_image_matches java-bot "$PREV_JAVA_ID" ||
-                 ! previous_image_matches python-worker "$PREV_WORKER_ID" ||
-                 ! IMAGE_TAG=rollback previous_compose config --quiet >/dev/null 2>&1; then
+                 ! previous_image_matches python-worker "$PREV_WORKER_ID"; then
+                cache_recover_checkpoint || { echo "FAIL: unknown release or worker state"; exit 1; }
+              fi
+              if [[ -n "$PREV_JAVA_ID" ]] && ! IMAGE_TAG=rollback previous_compose config --quiet >/dev/null 2>&1; then
                 echo "FAIL: previous release is not a valid rollback checkpoint"
                 exit 1
               fi
@@ -521,7 +525,7 @@ jobs:
             trap 'exit 143' TERM
             trap 'exit 130' INT
             trap 'exit 129' HUP
-            "$RELEASE_GUARD" >"$RELEASE_GUARD_HANDOFF"
+            CACHE_RECOVERY_WORKER="$CACHE_RECOVERY_WORKER" "$RELEASE_GUARD" >"$RELEASE_GUARD_HANDOFF"
             CANDIDATE_WORKER_MAY_HAVE_RUN=0
 
             # Do not let the candidate claim jobs until Java / routing pass.
@@ -625,6 +629,7 @@ jobs:
               exit 1
             fi
             CACHE_START_BLOCKED=1
+            cache_stage_checkpoint || { echo "FAIL: cannot record cache cutover"; exit 1; }
             if ! deployment_cache_migrate; then
               echo "FAIL: cache installation rejected"
               rollback

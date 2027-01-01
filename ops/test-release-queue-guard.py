@@ -13,6 +13,15 @@ SCRIPT = Path(__file__).with_name("release-queue-guard.sh")
 
 
 class ReleaseQueueGuardTests(unittest.TestCase):
+    def guard_env(self, tmp, log, stack, snapshots, overrides):
+        return os.environ | {
+            "PATH": f"{tmp}:{os.environ['PATH']}",
+            "FAKE_LOG": str(log),
+            "FAKE_STACK": stack,
+            "FAKE_SNAPSHOTS": snapshots,
+            "DRAIN_TIMEOUT_SECONDS": "0",
+        } | overrides
+
     def run_guard(self, snapshots, *, stack="full", **overrides):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "calls"
@@ -27,12 +36,13 @@ class ReleaseQueueGuardTests(unittest.TestCase):
                       failed) exit 1 ;;
                     esac
                     echo "telegram-export-java-bot old-java"
-                    echo "telegram-export-worker old-worker"
+                    echo "telegram-export-worker ${FAKE_WORKER:-old-worker}"
                     echo "telegram-export-redis old-redis"
                     ;;
                   inspect)
                     case "$3" in
-                      '{{.State.Status}}') echo running ;;
+                      '{{.State.Status}}') echo "${FAKE_STATUS:-running}" ;;
+                      '{{.State.Status}} {{.State.StartedAt}}') echo "created ${FAKE_STARTED:-0001-01-01T00:00:00Z}" ;;
                       *telegram-cleaner_internal*)
                         if [[ "${FAKE_NETWORK:-default}" == default ]]; then echo "running 172.24.0.5"; else echo running; fi
                         ;;
@@ -101,17 +111,27 @@ class ReleaseQueueGuardTests(unittest.TestCase):
                 esac
             """.removeprefix("\\\n")))
             fake.chmod(0o755)
-            env = os.environ | {
-                "PATH": f"{tmp}:{os.environ['PATH']}",
-                "FAKE_LOG": str(log),
-                "FAKE_STACK": stack,
-                "FAKE_SNAPSHOTS": snapshots,
-                "DRAIN_TIMEOUT_SECONDS": "0",
-            } | overrides
+            env = self.guard_env(tmp, log, stack, snapshots, overrides)
             result = subprocess.run([str(SCRIPT)], env=env, text=True,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     timeout=5)
             return result, log.read_text().splitlines() if log.exists() else []
+
+    def test_only_exact_never_started_recovery_worker_can_pass_the_fence(self):
+        worker = "c" * 64
+        env = dict(FAKE_WORKER=worker, FAKE_STATUS="created", CACHE_RECOVERY_WORKER=worker)
+        result, calls = self.run_guard("idle", **env)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(calls, ["redis-info", "snapshot", "CLIENT PAUSE 20000 WRITE",
+                                 "snapshot", "snapshot", "CLIENT UNPAUSE"])
+        for override in (dict(CACHE_RECOVERY_WORKER=""), dict(FAKE_WORKER="d" * 64),
+                         dict(FAKE_STATUS="running"), dict(FAKE_STARTED="2026-01-01T00:00:00Z"),
+                         dict(FAKE_SNAPSHOTS="idle,idle,busy")):
+            result, calls = self.run_guard("idle", **(env | override))
+            self.assertNotEqual(result.returncode, 0, override)
+            self.assertFalse(any(call.startswith(("start", "stop")) for call in calls))
+            if "CLIENT PAUSE 20000 WRITE" in calls:
+                self.assertEqual(calls[-1], "CLIENT UNPAUSE")
 
     def test_idle_only_stops_worker_inside_write_fence(self):
         result, calls = self.run_guard("idle")
@@ -210,21 +230,25 @@ class ReleaseQueueGuardTests(unittest.TestCase):
 
 
 class WorkerStartupRollbackTests(unittest.TestCase):
-    def run_startup(self, scenario):
+    def startup_script(self):
         # Exercise both workflow blocks with the real guard and a Docker stub.
         workflow = (SCRIPT.parent.parent / ".github/workflows/build.yml").read_text()
         rollback = workflow.split("            rollback() {\n", 1)[1].split("\n            }", 1)[0]
         launch = workflow.split('            echo "Запускаем python-worker..."\n', 1)[1]
         launch = launch.split('            WORKER_OK=""', 1)[0]
         compose_helpers = SCRIPT.parent / "production-compose.sh"
-        command = (
+        return (
             "DEPLOY_ROOT=$HOST_DATA_PATH\n"
             "DEPLOY_CANDIDATE=$DEPLOY_ROOT\n"
             "DEPLOY_PREVIOUS=$DEPLOY_ROOT\n"
             f"source {str(compose_helpers)!r}\n"
+            f"source {str(SCRIPT.parent / 'cache-deploy.sh')!r}\n"
             'deployment_cache_migrate() { [[ "$SCENARIO" != uncertain ]]; }\n'
             "rollback() {\n" + textwrap.dedent(rollback) + "\n}\n" + textwrap.dedent(launch)
         )
+
+    def run_startup(self, scenario):
+        command = self.startup_script()
         with tempfile.TemporaryDirectory() as work:
             folder = Path(work)
             (folder / ".env").write_text('AI_MASTER_KEY=""\n')
@@ -261,6 +285,8 @@ class WorkerStartupRollbackTests(unittest.TestCase):
                     if [[ "$2" == --format=* ]]; then format="${2#--format=}"; target="$3";
                     else format="$3"; target="$4"; fi
                     case "$format" in
+                      '{{.Id}} {{.Image}} {{.State.Status}} {{.State.StartedAt}}')
+                        echo "$FIXTURE_ID $CACHE_IMAGE created 0001-01-01T00:00:00Z" ;;
                       '{{.Id}}') printf '%s\n' "$FIXTURE_ID" ;;
                       '{{.State.Status}}')
                         if [[ "$SCENARIO" == exited-busy ]]; then echo exited; else echo created; fi ;;
@@ -292,7 +318,7 @@ class WorkerStartupRollbackTests(unittest.TestCase):
             fake.chmod(0o700)
             env = os.environ | {
                 "PATH": f"{folder}:{os.environ['PATH']}", "TRACE": str(trace), "SCENARIO": scenario,
-                "FIXTURE_ID": "a" * 64, "DRAIN_TIMEOUT_SECONDS": "0",
+                "FIXTURE_ID": "a" * 64, "CACHE_IMAGE": "sha256:" + "b" * 64, "DRAIN_TIMEOUT_SECONDS": "0",
                 "PREV_JAVA_ID": "previous-java", "PREV_WORKER_ID": "previous-worker",
                 "HOST_DATA_PATH": str(folder), "REQUIRE_DASHBOARD_DB": "0",
                 "RELEASE_GUARD": str(SCRIPT),

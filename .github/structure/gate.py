@@ -41,8 +41,10 @@ def git(*args):
 def event_base(event):
     if 'pull_request' in event:
         return event['pull_request']['base']['sha']
-    if event['before'] != '0' * 40:
-        return event['before']
+    before = event['before']
+    if before != '0' * 40 and subprocess.run(
+            ['git', 'cat-file', '-e', before + '^{commit}'], stderr=subprocess.DEVNULL).returncode == 0:
+        return before
     default = 'refs/remotes/origin/' + event['repository']['default_branch']
     return git('merge-base', 'HEAD', default).decode().strip()
 

@@ -120,6 +120,20 @@ def finish(state: State) -> None:
     record(state, "armed")
 
 
+def release_staging(state: State) -> None:
+    """Only retire copies once the original or restored database is confirmed."""
+    if state.phase != "released":
+        record(state, "released")
+    # Keep the journal and its directory for re-entry, including after a partial cleanup.
+    for name in ("backup.db", "candidate.db", "restore.db", "failed.db"):
+        path = state.work / name
+        for file in [*sidecars(path), path]:
+            if os.path.lexists(file):
+                private(file)
+                file.unlink()
+    sync(state.work)
+
+
 def resume(state: State, mode: int) -> None:
     if state.phase in {"armed", "released"}:
         return
@@ -146,6 +160,7 @@ def authorize(state: State, stats: dict, candidate: Path) -> None:
             require(not (APPROVAL_DIR / "denied").exists(), "approval denied")
             check_time()
             time.sleep(0.1)
+    require(fingerprint(state.work / "backup.db") == state.backup, "backup changed during approval")
     require(fingerprint(state.path) == state.source, "source changed during approval")
     require(fingerprint(candidate) == state.candidate, "candidate changed during approval")
     check_time()
@@ -156,6 +171,8 @@ def switch(path: Path, sha: str, worker: str, budget: int) -> str:
     mode, stats = inspect_source(path)
     if previous:
         resume(previous, mode)
+        if mode == 0 and previous.phase != "armed":
+            release_staging(previous)
     if mode == 2:
         return "incremental"
     require(budget > 0 and not os.getenv("CACHE_CHECK_ONLY"), "unmeasured migration")
@@ -205,6 +222,7 @@ def preflight(path: Path, fresh: bool) -> str:
     with path.open("rb") as stream:
         header = stream.read(100)
     require(len(header) == 100 and header[:16] == b"SQLite format 3\0", "header")
+    require(int.from_bytes(header[16:18], "big") == 8192 and header[18:20] == b"\x02\x02", "format")
     if state and state.phase not in {"armed", "released"}:
         space(path, path.stat().st_size, 4)
         return "pending"
@@ -229,7 +247,7 @@ def confirm_previous(path: Path, sha: str, worker: str) -> str:
             require(inspect_cache(db) == 0, "rollback mode")
             integrity(db)
         require(fingerprint(path) == expected, "rollback changed")
-        record(state, "released")
+        release_staging(state)
         return "released"
 
 
