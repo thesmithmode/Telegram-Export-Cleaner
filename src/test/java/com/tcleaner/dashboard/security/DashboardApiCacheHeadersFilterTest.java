@@ -1,11 +1,8 @@
 package com.tcleaner.dashboard.security;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.tcleaner.dashboard.auth.telegram.TelegramAuthTestUtils;
-import com.tcleaner.dashboard.auth.telegram.TelegramMiniAppAuthVerifier;
-import org.springframework.boot.test.context.TestConfiguration;
-import org.springframework.context.annotation.Bean;
-import org.springframework.context.annotation.Primary;
+import com.tcleaner.dashboard.auth.telegram.MiniAppLoginConfig;
+import org.springframework.context.annotation.Import;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -14,9 +11,6 @@ import java.net.CookieManager;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
-import java.time.Clock;
-import java.time.Instant;
-import java.util.UUID;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -24,19 +18,13 @@ import java.net.http.HttpResponse;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
-        properties = {"server.address=127.0.0.1", "telegram.bot.token="})
+        properties = {
+        "spring.data.redis.host=${TEC_TEST_REDIS_HOST}",
+        "spring.data.redis.port=${TEC_TEST_REDIS_PORT}",
+        "spring.data.redis.database=13",
+        "server.address=127.0.0.1", "telegram.bot.token="})
+@Import(MiniAppLoginConfig.class)
 class DashboardApiCacheHeadersFilterTest {
-
-    private static final String LOGIN_KEY = UUID.randomUUID().toString();
-
-    @TestConfiguration
-    static class LoginConfig {
-        @Bean
-        @Primary
-        TelegramMiniAppAuthVerifier loginVerifier() {
-            return new TelegramMiniAppAuthVerifier(LOGIN_KEY, Clock.systemUTC());
-        }
-    }
 
     @Value("${local.server.port}")
     private int port;
@@ -64,8 +52,7 @@ class DashboardApiCacheHeadersFilterTest {
     @Test
     void signedInProfileIsNeverCached() throws Exception {
         String base = "http://127.0.0.1:" + port + "/dashboard";
-        String data = TelegramAuthTestUtils.buildMiniAppInitData(
-                LOGIN_KEY, 999L, "Owner", null, Instant.now().getEpochSecond());
+        String data = MiniAppLoginConfig.ownerInitData();
         var login = HttpRequest.newBuilder(URI.create(base + "/login/telegram"))
                 .header("Content-Type", "application/x-www-form-urlencoded")
                 .POST(HttpRequest.BodyPublishers.ofString("initData=" + URLEncoder.encode(data, StandardCharsets.UTF_8)))

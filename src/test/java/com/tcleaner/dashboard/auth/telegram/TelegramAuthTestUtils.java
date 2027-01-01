@@ -38,12 +38,14 @@ public class TelegramAuthTestUtils {
         TreeMap<String, String> decoded = new TreeMap<>();
         decoded.put("auth_date", String.valueOf(authDate));
         decoded.put("user", userJson.toString());
+        decoded.put("query_id", java.util.UUID.randomUUID().toString());
         String dcs = decoded.entrySet().stream()
                 .map(e -> e.getKey() + "=" + e.getValue())
                 .collect(Collectors.joining("\n"));
         String hash = computeHash(botToken, dcs);
 
         return "auth_date=" + authDate
+                + "&query_id=" + decoded.get("query_id")
                 + "&user=" + URLEncoder.encode(userJson.toString(), StandardCharsets.UTF_8)
                 + "&hash=" + hash;
     }

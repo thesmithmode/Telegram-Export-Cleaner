@@ -12,11 +12,8 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Primary;
-import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.TestPropertySource;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 
 import java.time.Clock;
@@ -26,10 +23,6 @@ import java.time.ZoneOffset;
 import jakarta.servlet.http.Cookie;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
@@ -40,6 +33,9 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @SpringBootTest
 @AutoConfigureMockMvc
 @TestPropertySource(properties = {
+        "spring.data.redis.host=${TEC_TEST_REDIS_HOST}",
+        "spring.data.redis.port=${TEC_TEST_REDIS_PORT}",
+        "spring.data.redis.database=13",
         "dashboard.auth.admin.telegram-id=999",
         "dashboard.auth.bootstrap.enabled=false"
 })
@@ -73,22 +69,10 @@ class TelegramAuthControllerTest {
     @Autowired
     DashboardUserRepository dashboardUsers;
 
-    // Redis в CI не запущен (см. application-test.properties — RedisAutoConfiguration
-    // отключена для !testcontainers). Без mock'а реальный setIfAbsent бросает
-    // RedisConnectionFailureException → fail-closed nonce-check (TD-001) отдаёт
-    // редирект на ?error=infra и happy-path тесты падают. До фикса TD-001
-    // silent-except маскировал эту проблему.
-    @MockitoBean
-    StringRedisTemplate redis;
-    @SuppressWarnings("unchecked")
-    ValueOperations<String, String> redisOps = org.mockito.Mockito.mock(ValueOperations.class);
-
     @BeforeEach
     void cleanDb() {
         dashboardUsers.deleteAll();
         botUsers.deleteAll();
-        when(redis.opsForValue()).thenReturn(redisOps);
-        when(redisOps.setIfAbsent(anyString(), eq("1"), any(java.time.Duration.class))).thenReturn(true);
     }
 
     private String buildInitData(long id, String firstName, String username, long authDate) throws Exception {
@@ -143,7 +127,6 @@ class TelegramAuthControllerTest {
 
     @Test
     void duplicateVerifiedLoginKeepsOnlyTheExistingAdminSession() throws Exception {
-        when(redisOps.setIfAbsent(anyString(), eq("1"), any(java.time.Duration.class))).thenReturn(true, false, false);
         String signed = buildInitData(999L, "Admin", null, 1_000_000L);
         var first = mvc.perform(post("/dashboard/login/telegram").param("initData", signed))
                 .andExpect(redirectedUrl("/dashboard/overview")).andReturn();
@@ -348,13 +331,14 @@ class TelegramAuthControllerTest {
 
     @Test
     void missingOrRepeatedFormFieldEndsOldSession() throws Exception {
-        String signed = buildInitData(999L, "Owner", null, 1_000_000L);
         for (boolean missing : new boolean[]{true, false}) {
             var form = post("/dashboard/login/telegram");
             if (!missing) {
+                String signed = buildInitData(999L, "Owner", null, 1_000_000L);
                 form.param("initData", signed, signed);
             }
-            var login = mvc.perform(post("/dashboard/login/telegram").param("initData", signed))
+            var login = mvc.perform(post("/dashboard/login/telegram")
+                            .param("initData", buildInitData(999L, "Owner", null, 1_000_000L)))
                     .andExpect(redirectedUrl("/dashboard/overview")).andReturn();
             var session = (org.springframework.mock.web.MockHttpSession) login.getRequest().getSession(false);
             mvc.perform(form.session(session))
