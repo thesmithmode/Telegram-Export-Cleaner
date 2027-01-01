@@ -19,6 +19,11 @@ public interface BotUserRepository extends JpaRepository<BotUser, Long> {
 
     Optional<BotUser> findByUsername(String username);
 
+    // Acquire the WAL writer before reading the user to avoid a snapshot upgrade.
+    @Modifying
+    @Query(value = "UPDATE bot_users SET language=language WHERE 0", nativeQuery = true)
+    void reserveWriter();
+
     @Modifying(clearAutomatically = true)
     @Transactional
     @Query("UPDATE BotUser u SET u.feedbackBlocked = :blocked WHERE u.botUserId = :id")

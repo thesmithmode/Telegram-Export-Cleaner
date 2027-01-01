@@ -200,6 +200,28 @@ class ScheduledRecapWalTest {
         assertThat(db.queryForObject("SELECT count(*) FROM ai_exports WHERE owner=44", Integer.class)).isEqualTo(runs);
     }
 
+    @Test void languageChangeWaitsForConcurrentWriter() throws Exception {
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor();
+             var other = db.getDataSource().getConnection(); var statement = other.createStatement()) {
+            var started = new CountDownLatch(1);
+            statement.execute("BEGIN IMMEDIATE");
+            java.util.concurrent.Future<?> change;
+            try {
+                change = executor.submit(() -> {
+                    started.countDown();
+                    users.setLanguage(51, "ru");
+                });
+                await(started);
+                assertThatThrownBy(() -> change.get(400, TimeUnit.MILLISECONDS))
+                        .isInstanceOf(java.util.concurrent.TimeoutException.class);
+            } finally {
+                statement.execute("ROLLBACK");
+            }
+            change.get(5, TimeUnit.SECONDS);
+        }
+        assertThat(users.getLanguage(51)).contains("ru");
+    }
+
     @Test void rollbackBeforeRetryAndNoReplayAfterCommit() {
         var request = dispatch(45);
         var attempts = new java.util.concurrent.atomic.AtomicInteger();
