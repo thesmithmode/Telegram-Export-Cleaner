@@ -2,12 +2,14 @@ package com.tcleaner.dashboard.web;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.core.MethodParameter;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.EmptyResultDataAccessException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.security.access.AccessDeniedException;
+import org.springframework.validation.BeanPropertyBindingResult;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.server.ResponseStatusException;
@@ -16,8 +18,6 @@ import java.time.format.DateTimeParseException;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
 
 @DisplayName("DashboardExceptionHandler")
 class DashboardExceptionHandlerTest {
@@ -58,9 +58,11 @@ class DashboardExceptionHandlerTest {
 
     @Test
     @DisplayName("MethodArgumentTypeMismatchException → 400 bad_request")
-    void handleBadParamTypeMismatch() {
-        MethodArgumentTypeMismatchException ex = mock(MethodArgumentTypeMismatchException.class);
-        when(ex.getMessage()).thenReturn("type mismatch");
+    void handleBadParamTypeMismatch() throws NoSuchMethodException {
+        var method = DashboardApiController.class.getMethod("userDetail",
+                com.tcleaner.dashboard.auth.DashboardUserDetails.class, long.class);
+        var ex = new MethodArgumentTypeMismatchException("invalid", long.class, "botUserId",
+                new MethodParameter(method, 1), new NumberFormatException("invalid"));
 
         ResponseEntity<Map<String, String>> resp = handler.handleBadParam(ex);
 
@@ -101,9 +103,13 @@ class DashboardExceptionHandlerTest {
 
     @Test
     @DisplayName("MethodArgumentNotValidException → 400 validation_failed")
-    void handleBodyValidation() {
-        MethodArgumentNotValidException ex = mock(MethodArgumentNotValidException.class);
-        when(ex.getMessage()).thenReturn("validation");
+    void handleBodyValidation() throws NoSuchMethodException {
+        var method = DashboardMeSettingsController.class.getMethod("updateLanguage",
+                com.tcleaner.dashboard.auth.DashboardUserDetails.class,
+                com.tcleaner.dashboard.dto.LanguageUpdateRequest.class);
+        var binding = new BeanPropertyBindingResult(null, "request");
+        binding.reject("invalid", "validation");
+        var ex = new MethodArgumentNotValidException(new MethodParameter(method, 1), binding);
 
         ResponseEntity<Map<String, String>> resp = handler.handleBodyValidation(ex);
 
