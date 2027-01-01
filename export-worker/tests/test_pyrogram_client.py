@@ -1,5 +1,6 @@
 
 import pytest
+import redis.asyncio as redis
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from datetime import datetime, timezone
@@ -10,6 +11,7 @@ from pyrogram.errors import (
 
 from pyrogram_client import TelegramClient
 from models import ExportedMessage
+from redis_fixture import redis_client
 
 class TestTelegramClientConnection:
 
@@ -3277,17 +3279,12 @@ async def test_history_conversion_recovery_keeps_integrity_and_flood_semantics(o
 
 class TestNumericDialogBudget:
     @staticmethod
-    def worker():
-        from fakeredis import FakeRedis
+    def worker(redis_client):
         from pyrogram.errors import PeerIdInvalid
 
         worker = TelegramClient()
         worker.is_connected = True
-        redis_fixture = FakeRedis()
-        worker.redis_client = AsyncMock()
-        for operation in ("get", "set", "keys", "ttl"):
-            getattr(worker.redis_client, operation).side_effect = getattr(redis_fixture, operation)
-        worker.redis_client.aclose.side_effect = redis_fixture.close
+        worker.redis_client = redis.Redis(unix_socket_path=str(redis_client.socket_path))
         worker.client = MagicMock()
         worker.client.get_chat = AsyncMock(side_effect=PeerIdInvalid("fixture"))
 
@@ -3300,8 +3297,8 @@ class TestNumericDialogBudget:
         return worker
 
     @pytest.mark.asyncio
-    async def test_only_final_miss_is_cached_and_scoped_to_session(self, monkeypatch):
-        worker = self.worker()
+    async def test_only_final_miss_is_cached_and_scoped_to_session(self, monkeypatch, redis_client):
+        worker = self.worker(redis_client)
         monkeypatch.setattr("pyrogram_client.settings.TELEGRAM_SESSION_STRING", "fixture-session")
         try:
             for _ in range(5):
@@ -3318,8 +3315,8 @@ class TestNumericDialogBudget:
             await worker.redis_client.aclose()
 
     @pytest.mark.asyncio
-    async def test_scan_budget_does_not_label_unknown_peer_as_inaccessible(self, monkeypatch):
-        worker = self.worker()
+    async def test_scan_budget_does_not_label_unknown_peer_as_inaccessible(self, monkeypatch, redis_client):
+        worker = self.worker(redis_client)
         now = [1000.0]
         monkeypatch.setattr("pyrogram_client.time.monotonic", lambda: now[0])
         monkeypatch.setattr("pyrogram_client.settings.TELEGRAM_SESSION_STRING", "fixture-session")
@@ -3335,8 +3332,8 @@ class TestNumericDialogBudget:
             await worker.redis_client.aclose()
 
     @pytest.mark.asyncio
-    async def test_dialog_transport_failure_is_not_cached(self, monkeypatch):
-        worker = self.worker()
+    async def test_dialog_transport_failure_is_not_cached(self, monkeypatch, redis_client):
+        worker = self.worker(redis_client)
         monkeypatch.setattr("pyrogram_client.settings.TELEGRAM_SESSION_STRING", "fixture-session")
         try:
             worker.client.get_chat.side_effect = TimeoutError()

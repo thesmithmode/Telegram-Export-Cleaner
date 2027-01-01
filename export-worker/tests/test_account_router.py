@@ -6,8 +6,9 @@ import time
 from contextlib import nullcontext
 from unittest.mock import AsyncMock, MagicMock
 
-import fakeredis.aioredis
 import pytest
+import pytest_asyncio
+import redis.asyncio as redis
 from pyrogram.errors import AuthKeyUnregistered, FloodWait
 from pyrogram.storage import Storage
 
@@ -16,15 +17,20 @@ from config import settings
 from main import ExportWorker
 from pyrogram_client import InvalidTelegramSession, TelegramClient
 from queue_consumer import QueueConsumer
+from redis_fixture import redis_client
 
 
-@pytest.fixture
-def router(monkeypatch):
-    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
-    r = AccountRouter(fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer()), AsyncMock())
+@pytest_asyncio.fixture
+async def router(redis_client):
+    client = redis.Redis(unix_socket_path=str(redis_client.socket_path))
+    r = AccountRouter(client, AsyncMock())
     r.enabled = True
     r.clients = [AsyncMock(account_index=i) for i in range(2)]
-    return r
+    try:
+        yield r
+    finally:
+        await r.close()
+        await client.aclose()
 
 
 def session(user, app):
