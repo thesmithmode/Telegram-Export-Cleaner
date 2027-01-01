@@ -184,12 +184,57 @@ jobs:
             if [ -n "$tag" ]; then docker push "$tag"; fi
           done <<< "$(printf '%s\n%s\n' "$TEC_JAVA_IMAGE_TAGS" "$TEC_WORKER_IMAGE_TAGS")"
 
+  prepare-legacy-cache:
+    name: Prepare legacy cache permissions
+    needs: docker
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    concurrency:
+      group: telegram-export-cleaner-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require current main and load checked maintenance script
+        run: |
+          source ops/production-compose.sh
+          deployment_require_head "$GITHUB_SHA"
+          echo "CACHE_PREP=$(base64 -w0 ops/prepare-legacy-cache.py)" >> "$GITHUB_ENV"
+      - name: Restrict the verified legacy mount before deployment
+        uses: appleboy/ssh-action@029f5b4aeeeb58fdfe1410a5d17f967dacf36262 # v1.0.3
+        env:
+          DEPLOY_BASE: ${{ secrets.SERVER_DEPLOY_PATH }}
+          HOST_DATA_PATH: ${{ secrets.HOST_DATA_PATH }}
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          port: ${{ secrets.SERVER_PORT }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          envs: DEPLOY_BASE,HOST_DATA_PATH,CACHE_PREP
+          script: |
+            set -euo pipefail
+            cd "$DEPLOY_BASE"
+            exec 9>.production-deploy.lock
+            flock -n 9
+            worker=$(docker ps --no-trunc --filter name=^/telegram-export-worker$ --format '{{.ID}}')
+            [[ -n $worker ]] || exit 0
+            revision=$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$worker")
+            [[ $revision == 0dacd7928985a60da6ce6bd8767843f57433fa79 ]] || exit 0
+            mount=$(docker inspect -f '{{range .Mounts}}{{if and (eq .Destination "/data/cache") (eq .Type "bind")}}{{.Source}}{{end}}{{end}}' "$worker")
+            expected="${HOST_DATA_PATH:-/var/lib/telegram-cleaner}/cache"
+            [[ $expected == /* && $mount == "$expected" && $(realpath -e "$mount") == "$expected" ]] ||
+              { echo "FAIL: unexpected legacy cache mount"; exit 1; }
+            exec 8>/var/run/telegram-cleaner-backup.lock
+            flock -n 8
+            printf '%s' "${CACHE_PREP:?}" | base64 -d | docker exec -i --user 999:999 "$worker" python -IB -
+
   # ─── 3. Деплой на сервер ─────────────────────────────────────────────────────
   deploy:
     name: Deploy to Production
     # Use the same Redis major for the pre-SSH guard as in production.
     runs-on: ubuntu-24.04
-    needs: docker
+    needs: [docker, prepare-legacy-cache]
     timeout-minutes: 32
     permissions:
       contents: read

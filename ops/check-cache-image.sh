@@ -89,7 +89,34 @@ PY
 worker "$PREV_WORKER_ID" 0
 sudo chmod 750 "$CACHE_VOLUME"
 expect_preflight_failure "volume permissions"
-sudo chmod 700 "$CACHE_VOLUME"
+prepare_legacy_cache() {
+  docker run "${flags[@]}" "$PREV_WORKER_ID" -IB - < ops/prepare-legacy-cache.py
+}
+sudo chmod 640 "$CACHE_VOLUME/messages.db"
+sudo ln "$CACHE_VOLUME/messages.db" "$CACHE_VOLUME/messages.db-wal"
+if prepare_legacy_cache; then
+  echo "Unexpected acceptance of a linked database" >&2
+  exit 1
+fi
+[[ $(sudo stat -c %a "$CACHE_VOLUME") == 750 ]]
+sudo unlink "$CACHE_VOLUME/messages.db-wal"
+sudo ln -s messages.db "$CACHE_VOLUME/messages.db-shm"
+if prepare_legacy_cache; then
+  echo "Unexpected acceptance of a symlink" >&2
+  exit 1
+fi
+sudo unlink "$CACHE_VOLUME/messages.db-shm"
+sudo chown 0:0 "$CACHE_VOLUME"
+if owner_output=$(prepare_legacy_cache 2>&1); then
+  echo "Unexpected acceptance of a foreign volume" >&2
+  exit 1
+fi
+[[ $owner_output == *"uid=0 gid=0 mode=0750"* ]]
+sudo chown 999:999 "$CACHE_VOLUME"
+prepare_legacy_cache
+prepare_legacy_cache
+[[ $(sudo stat -c %a "$CACHE_VOLUME") == 700 ]]
+[[ $(sudo stat -c %a "$CACHE_VOLUME/messages.db") == 600 ]]
 expect_preflight_failure "CACHE_TRIALS requires at least three measurements"
 (
   source ops/cache-trials.sh
