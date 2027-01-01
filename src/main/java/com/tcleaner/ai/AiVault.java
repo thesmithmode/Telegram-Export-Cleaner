@@ -529,7 +529,7 @@ public class AiVault {
         }
     }
 
-    public synchronized String register(long owner, byte[] content) {
+    public String register(long owner, byte[] content) { // Writer already held. Never wait for materialize here.
         String id = UUID.randomUUID().toString();
         storeExport(owner, id, content);
         return id;

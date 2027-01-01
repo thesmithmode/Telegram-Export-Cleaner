@@ -20,6 +20,22 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class RecapRedeployTest {
     @Test
+    void existingFileOnlyResultsStaySilentAndFallbackSurvivesRestart(@TempDir Path temp) throws Exception {
+        String url = "jdbc:sqlite:" + temp.resolve("dashboard.db");
+        var prior = previousChangelogs(temp);
+        var root = prior.resolve("db.changelog-root.yaml");
+        Files.writeString(root, Files.readString(root).split("  - include:\n      file: scheduled-terminal-recap.sql")[0]);
+        migrate(url, prior);
+        var db = new JdbcTemplate(new DriverManagerDataSource(url));
+        db.update("INSERT INTO scheduled_terminal(owner,task,schedule_id,status) VALUES(42,'old',7,'file_only')");
+        migrate(url);
+        db.update("INSERT INTO scheduled_terminal(owner,task,schedule_id,status,recap_unavailable) VALUES(42,'new',7,'file_only',1)");
+        migrate(url);
+        assertThat(db.queryForList("SELECT recap_unavailable FROM scheduled_terminal ORDER BY task", Integer.class))
+                .containsExactly(1, 0);
+    }
+
+    @Test
     void lifetimePremiumMigratesOnceWithoutPromotingNewHistoryRights(@TempDir Path temp) throws Exception {
         String url = "jdbc:sqlite:" + temp.resolve("dashboard.db");
         var prior = previousChangelogs(temp);

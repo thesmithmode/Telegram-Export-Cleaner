@@ -133,3 +133,6 @@ databaseChangeLog:
       rollback:
         - sql:
             sql: ALTER TABLE chat_subscriptions DROP COLUMN restore_run_at
+  - include:
+      file: scheduled-terminal-recap.sql
+      relativeToChangelogFile: true

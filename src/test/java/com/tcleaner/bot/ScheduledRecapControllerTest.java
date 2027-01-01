@@ -22,7 +22,9 @@ class ScheduledRecapControllerTest {
     OwnerAlerts alerts = mock(OwnerAlerts.class);
     ScheduledRecapController controller;
     @BeforeEach void setUp() { controller = new ScheduledRecapController(store, schedules, vault, quota, generators, service, i18n, users,
-            org.springframework.transaction.support.TransactionOperations.withoutTransaction(), alerts); when(store.offered(anyLong(), anyString(), anyString())).thenReturn(true); }
+            new SqliteTransactionRetry(mock(org.springframework.transaction.PlatformTransactionManager.class),
+                        mock(org.springframework.jdbc.core.JdbcTemplate.class),
+                        new io.micrometer.core.instrument.simple.SimpleMeterRegistry()), alerts); when(store.offered(anyLong(), anyString(), anyString())).thenReturn(true); }
     ScheduledResultStore.Result row(String status, String delivery, String error, String retry) {
         return new ScheduledResultStore.Result(1, "task", 2, "rev", 3, "export", status, delivery, error, retry);
     }
@@ -235,5 +237,36 @@ class ScheduledRecapControllerTest {
         when(i18n.msg(BotLanguage.EN, "bot.ai.scheduled_error_timeout")).thenReturn("timeout");
         assertThat(controller.get("task", 1).getBody()).doesNotContainKey("retryData");
         assertThat(ScheduledRecapErrors.retryable(null)).isFalse();
+    }
+
+    @Test void interruptedBackoffStopsImmediately() {
+        var busy = new org.springframework.dao.DataAccessResourceFailureException("busy",
+                new org.sqlite.SQLiteException("locked", org.sqlite.SQLiteErrorCode.SQLITE_BUSY));
+        when(store.find(1, "task")).thenThrow(busy);
+        Thread.currentThread().interrupt();
+        try {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> controller.get("task", 1))
+                    .isInstanceOf(IllegalStateException.class).hasCauseInstanceOf(InterruptedException.class);
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        } finally {
+            Thread.interrupted();
+        }
+        verify(store).find(1, "task");
+    }
+
+    @Test void beginBusyCanRetryButUncertainCommitCannot() {
+        var manager = mock(org.springframework.transaction.PlatformTransactionManager.class);
+        var status = mock(org.springframework.transaction.TransactionStatus.class);
+        var busy = new org.sqlite.SQLiteException("locked", org.sqlite.SQLiteErrorCode.SQLITE_BUSY);
+        var begin = new org.springframework.transaction.CannotCreateTransactionException("busy", busy);
+        var commit = new org.springframework.transaction.TransactionSystemException("unknown", busy);
+        when(manager.getTransaction(any())).thenThrow(begin).thenReturn(status);
+        doThrow(commit).when(manager).commit(status);
+        var retry = new SqliteTransactionRetry(manager, mock(org.springframework.jdbc.core.JdbcTemplate.class),
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> retry.run("get", this, () -> store.find(1, "task")))
+                .isSameAs(commit);
+        verify(manager, times(2)).getTransaction(any());
+        verify(store).find(1, "task");
     }
 }

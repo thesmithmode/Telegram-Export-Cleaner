@@ -6494,9 +6494,7 @@ class BotAiFlowTest {
     }
 
     private ScheduledResultStore startSilent(String export) {
-        new ResourceDatabasePopulator(new ClassPathResource("db/changelog/scheduled-result.sql"),
-                new ClassPathResource("db/changelog/scheduled-result-retry.sql"),
-                new ClassPathResource("db/changelog/scheduled-result-offered.sql")).execute(jdbc.getDataSource());
+        ScheduledResultStoreTest.installSchema(jdbc.getDataSource());
         var results = new ScheduledResultStore(jdbc);
         results.create(OWNER, "silent", 7, "r", 0, export);
         var schedules = mock(ScheduledRecaps.class);
