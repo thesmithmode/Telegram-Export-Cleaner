@@ -21,6 +21,15 @@ public class ScheduledRecapService {
 
     @Transactional
     public Prepared prepare(long owner, long subscription, String task, String text, boolean tooLarge) {
+        return resolve(owner, subscription, task, text, tooLarge, false);
+    }
+
+    @Transactional
+    public Prepared fileOnly(long owner, long subscription, String task) {
+        return resolve(owner, subscription, task, null, false, true);
+    }
+
+    private Prepared resolve(long owner, long subscription, String task, String text, boolean tooLarge, boolean fallback) {
         var existing = store.find(owner, task);
         if (existing.isPresent()) {
             var row = existing.get();
@@ -38,7 +47,7 @@ public class ScheduledRecapService {
             store.terminal(owner, subscription, task, "cancelled");
             return new Prepared("cancelled", null, 0, null);
         }
-        if (schedules.fileOnly(owner, subscription, task)) {
+        if (fallback || schedules.fileOnly(owner, subscription, task)) {
             store.terminal(owner, subscription, task, "file_only");
             return new Prepared("file_only", null, 0, null);
         }
