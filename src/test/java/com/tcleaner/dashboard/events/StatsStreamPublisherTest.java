@@ -2,117 +2,89 @@ package com.tcleaner.dashboard.events;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
-import org.mockito.ArgumentCaptor;
-import org.springframework.data.redis.connection.RedisConnection;
-import org.springframework.data.redis.connection.RedisStreamCommands;
-import org.springframework.data.redis.connection.RedisStreamCommands.XAddOptions;
-import org.springframework.data.redis.connection.stream.MapRecord;
-import org.springframework.data.redis.connection.stream.RecordId;
-import org.springframework.data.redis.core.RedisCallback;
+import org.springframework.data.domain.Range;
+import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
+import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
 
-import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
+import static org.assertj.core.api.Assertions.assertThatCode;
 
-/**
- * Проверяет, что publisher кладёт в стрим single-field map
- * {@code {"payload": <json>}} + approximate MAXLEN options.
- * Ошибки сети/сериализации молча логируются и возвращают null
- * (статистика не валит основной flow экспорта).
- */
-@DisplayName("StatsStreamPublisher")
 class StatsStreamPublisherTest {
-
-    private ObjectMapper mapper;
+    private LettuceConnectionFactory factory;
     private StringRedisTemplate redis;
-    private StatsStreamProperties props;
+    private String key;
     private StatsStreamPublisher publisher;
 
     @BeforeEach
     void setUp() {
-        mapper = new ObjectMapper().registerModule(new JavaTimeModule());
-        redis = mock(StringRedisTemplate.class);
-        props = new StatsStreamProperties("stats:events", "dashboard-writer", "java-bot-1", 1000, true);
-        publisher = new StatsStreamPublisher(redis, mapper, props);
+        String host = System.getenv("TEC_TEST_REDIS_HOST");
+        String port = System.getenv("TEC_TEST_REDIS_PORT");
+        assertThat(host).as("TEC_TEST_REDIS_HOST is required").isNotBlank();
+        assertThat(port).as("TEC_TEST_REDIS_PORT is required").isNotBlank();
+        factory = new LettuceConnectionFactory(new RedisStandaloneConfiguration(host, Integer.parseInt(port)));
+        factory.afterPropertiesSet();
+        factory.start();
+        redis = new StringRedisTemplate(factory);
+        redis.afterPropertiesSet();
+        key = "test:stats:events:" + UUID.randomUUID();
+        publisher = new StatsStreamPublisher(redis, new ObjectMapper().registerModule(new JavaTimeModule()),
+                new StatsStreamProperties(key, "dashboard-writer", "java-bot-1", 1000, true));
+    }
+
+    @AfterEach
+    void tearDown() {
+        if (redis != null && key != null) redis.delete(key);
+        if (factory != null) factory.destroy();
     }
 
     @Test
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    @DisplayName("publish сериализует payload и вызывает xAdd")
-    void publishInvokesXAddWithPayload() throws Exception {
-        RedisConnection connection = mock(RedisConnection.class);
-        RedisStreamCommands streamCmds = mock(RedisStreamCommands.class);
-        when(connection.streamCommands()).thenReturn(streamCmds);
-        when(streamCmds.xAdd(any(MapRecord.class), any(XAddOptions.class)))
-                .thenReturn(RecordId.of("0-1"));
-        when(redis.execute(any(RedisCallback.class)))
-                .thenAnswer(invocation -> {
-                    RedisCallback<?> callback = invocation.getArgument(0);
-                    return callback.doInRedis(connection);
-                });
-
-        publisher.publish(StatsEventPayload.builder()
-                .type(StatsEventType.EXPORT_STARTED)
-                .taskId("task-1")
-                .botUserId(42L)
-                .ts(Instant.parse("2026-04-15T12:00:00Z"))
-                .build());
-
-        ArgumentCaptor<MapRecord> recordCaptor = ArgumentCaptor.forClass(MapRecord.class);
-        ArgumentCaptor<XAddOptions> optsCaptor = ArgumentCaptor.forClass(XAddOptions.class);
-        verify(streamCmds).xAdd(recordCaptor.capture(), optsCaptor.capture());
-
-        // byte[]-ключи в Map сравниваются по identity — .get() не подходит.
-        // Обходим через entrySet + Arrays.equals, что и стабильнее, и ближе к реальности.
-        MapRecord<byte[], byte[], byte[]> captured = recordCaptor.getValue();
-        byte[] payloadBytes = captured.getValue().entrySet().stream()
-                .filter(e -> java.util.Arrays.equals(e.getKey(), "payload".getBytes(StandardCharsets.UTF_8)))
-                .map(java.util.Map.Entry::getValue)
-                .findFirst()
-                .orElseThrow(() -> new AssertionError("payload-field not found"));
-        String json = new String(payloadBytes, StandardCharsets.UTF_8);
-        assertThat(json)
-                .contains("\"type\":\"export.started\"")
-                .contains("\"task_id\":\"task-1\"");
+    void publishWritesSinglePayloadField() {
+        publisher.publish(StatsEventPayload.builder().type(StatsEventType.EXPORT_STARTED)
+                .taskId("task-1").botUserId(42L).ts(Instant.parse("2026-04-15T12:00:00Z")).build());
+        var records = redis.opsForStream().range(key, Range.unbounded());
+        assertThat(records).hasSize(1);
+        assertThat(records.get(0).getValue()).containsOnlyKeys("payload");
+        assertThat((String) records.get(0).getValue().get("payload"))
+                .contains("\"type\":\"export.started\"").contains("\"task_id\":\"task-1\"");
     }
 
     @Test
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    @DisplayName("сбой Redis → null, но не исключение")
-    void redisFailureDoesNotThrow() {
-        when(redis.execute(any(RedisCallback.class)))
-                .thenThrow(new RuntimeException("connection refused"));
-
-        publisher.publish(StatsEventPayload.builder()
-                .type(StatsEventType.EXPORT_STARTED)
-                .taskId("task-err")
-                .build());
-    }
-
-    @Test
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    @DisplayName("пустой payload не ломает сериализацию — в стрим уходит {} без NPE")
-    void doesNotFailOnEmptyPayload() {
-        RedisConnection connection = mock(RedisConnection.class);
-        RedisStreamCommands streamCmds = mock(RedisStreamCommands.class);
-        when(connection.streamCommands()).thenReturn(streamCmds);
-        when(streamCmds.xAdd(any(MapRecord.class), any(XAddOptions.class)))
-                .thenReturn(RecordId.of("0-2"));
-        when(redis.execute(any(RedisCallback.class)))
-                .thenAnswer(invocation -> {
-                    RedisCallback<?> callback = invocation.getArgument(0);
-                    return callback.doInRedis(connection);
-                });
-
+    void emptyPayloadIsWritten() {
         publisher.publish(new StatsEventPayload());
+        var records = redis.opsForStream().range(key, Range.unbounded());
+        assertThat(records).hasSize(1);
+        assertThat(records.get(0).getValue()).containsOnlyKeys("payload");
+        assertThat((String) records.get(0).getValue().get("payload")).isEqualTo("{}");
+    }
+
+    @Test
+    void redisFailureDoesNotThrow() {
+        LettuceConnectionFactory brokenFactory = new LettuceConnectionFactory("localhost", 1);
+        brokenFactory.afterPropertiesSet();
+        brokenFactory.start();
+        try {
+            StringRedisTemplate brokenRedis = new StringRedisTemplate(brokenFactory);
+            brokenRedis.afterPropertiesSet();
+            StatsStreamPublisher brokenPublisher = new StatsStreamPublisher(brokenRedis, new ObjectMapper(),
+                    new StatsStreamProperties(key, "dashboard-writer", "java-bot-1", 1000, true));
+            assertThatCode(() -> brokenPublisher.publish(StatsEventPayload.builder()
+                    .type(StatsEventType.EXPORT_STARTED).taskId("task-err").build())).doesNotThrowAnyException();
+            assertThat(redis.hasKey(key)).isFalse();
+        } finally {
+            brokenFactory.destroy();
+        }
+    }
+
+    @Test
+    void approximateMaxlenBoundsStream() {
+        for (int i = 0; i < 1300; i++) publisher.publish(new StatsEventPayload());
+        assertThat(redis.opsForStream().size(key)).isBetween(1000L, 1099L);
     }
 }
