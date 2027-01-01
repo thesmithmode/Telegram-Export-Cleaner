@@ -8,6 +8,9 @@
 import asyncio
 import json
 import os
+import subprocess
+import sys
+from pathlib import Path
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -16,7 +19,8 @@ import pytest
 
 import main as main_module
 from main import ExportWorker
-from account_router import ACCOUNT_STATUS_KEYS
+from account_router import ACCOUNT_STATUS_KEYS, AccountRouter
+from pyrogram_client import TelegramClient
 from .redis_fixture import redis_client
 
 
@@ -264,33 +268,56 @@ async def test_dashboard_heartbeat_is_fresh_read_only_and_anonymous(
 
 
 @pytest.mark.asyncio
-async def test_dashboard_heartbeat_handles_reconnect_legacy_sessions_and_unavailable_redis():
+async def test_dashboard_heartbeat_handles_reconnect_legacy_sessions_and_unavailable_redis(redis_client):
     from worker_status import publish_worker_status
 
-    redis = AsyncMock()
-    redis.mget.return_value = [None] * 4
-    reader = SimpleNamespace(client=SimpleNamespace(is_connected=True))
+    key = "worker:status:snapshot"
+    reader = TelegramClient()
+    worker = ExportWorker()
+    router = AccountRouter(redis_client, worker._alert_account_mode)
+    router.clients[0] = reader
+    router.enabled = True
     now = time.monotonic()
-    router = SimpleNamespace(clients=[reader, None], enabled=True, local=[now + 12, 0], retry_at=now + 15)
-    await publish_worker_status(redis, router, None, False)
-    signal = json.loads(redis.set.await_args.args[1])
+    router.local[0] = now + 12
+    router.retry_at = now + 15
+    await publish_worker_status(redis_client, router, None, False)
+    signal = json.loads(await redis_client.get(key))
     assert (signal["primary"], signal["primaryWait"]) == ("waiting", 12)
     assert (signal["fallback"], signal["fallbackWait"]) == ("reconnecting", 15)
-    await publish_worker_status(redis, None, None, True)
-    signal = json.loads(redis.set.await_args.args[1])
+    await redis_client.delete(key)
+    await publish_worker_status(redis_client, None, None, True)
+    signal = json.loads(await redis_client.get(key))
     assert (signal["primary"], signal["fallback"]) == ("invalid", "disabled")
     for invalid, connected, expected in ((False, True, "active"), (True, True, "invalid"), (False, False, "offline")):
+        await redis_client.delete(key)
         reader.client.is_connected = connected
-        await publish_worker_status(redis, None, reader, invalid)
-        signal = json.loads(redis.set.await_args.args[1])
+        await publish_worker_status(redis_client, None, reader, invalid)
+        signal = json.loads(await redis_client.get(key))
         assert (signal["primary"], signal["fallback"]) == (expected, "disabled")
-    redis.set.reset_mock()
-    redis.mget.side_effect = ConnectionError("unavailable")
-    await publish_worker_status(redis, router, None, False)
-    redis.set.assert_not_awaited()
-    redis.mget.side_effect = asyncio.CancelledError()
-    with pytest.raises(asyncio.CancelledError):
-        await publish_worker_status(redis, router, None, False)
+    await redis_client.delete(key)
+    redis_client.commands.clear()
+    async with redis_client.disconnected():
+        await publish_worker_status(redis_client, router, None, False)
+    assert redis_client.only_command("MGET") == tuple(ACCOUNT_STATUS_KEYS)
+    assert not any(cmd[0] == "SET" for cmd in redis_client.commands)
+    assert not await redis_client.exists(key)
+
+
+@pytest.mark.asyncio
+async def test_dashboard_heartbeat_propagates_cancellation_during_redis_read(redis_client):
+    from worker_status import publish_worker_status
+
+    await redis_client.execute_command("CLIENT", "PAUSE", 2000, "ALL")
+    task = asyncio.create_task(publish_worker_status(redis_client, None, None, True))
+    try:
+        async with asyncio.timeout(1):
+            while not any(cmd[0] == "MGET" for cmd in redis_client.commands):
+                await asyncio.sleep(0)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert not any(cmd[0] == "SET" for cmd in redis_client.commands)
 
 
 @pytest.mark.asyncio
@@ -346,37 +373,51 @@ async def test_job_deadline_finishes_an_accepted_cancellation(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_worker_reports_redis_pressure_without_treating_noeviction_as_failure(caplog):
+async def test_worker_reports_redis_pressure_without_treating_noeviction_as_failure(caplog, redis_client):
     worker = ExportWorker()
     await worker._check_queue_memory()
-    worker.control_redis = AsyncMock()
-    worker.control_redis.info.return_value = {"used_memory": 82, "maxmemory": 100}
+    worker.control_redis = redis_client
+    await redis_client.config_set("maxmemory-policy", "noeviction")
+    await worker._check_queue_memory()
+    assert "Redis queue memory pressure" not in caplog.text
+    used = (await redis_client.info("memory"))["used_memory"]
+    await redis_client.config_set("maxmemory", used * 11 // 10)
     await worker._check_queue_memory()
     assert "Redis queue memory pressure" in caplog.text
-    worker.control_redis.info.side_effect = TimeoutError("synthetic outage")
-    await worker._check_queue_memory()
+    redis_client.commands.clear()
+    async with redis_client.disconnected():
+        await worker._check_queue_memory()
+    assert redis_client.only_command("INFO") == ("memory",)
 
 
-@pytest.mark.asyncio
-async def test_noncooperative_job_cannot_hold_worker_or_overlap_next_job(monkeypatch):
+async def _run_noncooperative_job():
     worker = ExportWorker()
     worker._JOB_STOP_GRACE_SECONDS = 0.01
-    started, release = asyncio.Event(), asyncio.Event()
+    started = asyncio.Event()
 
     async def stuck():
         started.set()
         try:
-            await release.wait()
+            await asyncio.Event().wait()
         except asyncio.CancelledError:
-            await release.wait()
+            print("cancellation ignored", flush=True)
+            await asyncio.Event().wait()
 
     task = asyncio.create_task(stuck())
     await started.wait()
     try:
-        with patch("main.os._exit", side_effect=SystemExit(1)) as restart:
-            with pytest.raises(SystemExit):
-                await worker._stop_job(task)
-            restart.assert_called_once_with(1)
+        await worker._stop_job(task)
     finally:
-        release.set()
-        await task
+        print("worker unwound", flush=True)
+
+
+def test_noncooperative_job_cannot_hold_worker_or_overlap_next_job():
+    result = subprocess.run(
+        [sys.executable, "-c", "import asyncio; from tests.test_main_loop_circuit_breaker "
+         "import _run_noncooperative_job; asyncio.run(_run_noncooperative_job())"],
+        cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=20,
+    )
+    assert result.returncode == 1, result.stderr
+    assert "cancellation ignored" in result.stdout
+    assert "worker unwound" not in result.stdout
+    assert "Export ignored cancellation" in result.stderr

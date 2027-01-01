@@ -65,14 +65,10 @@ async def test_progress_final_edit_uses_concurrent_java_card(redis_client, redis
     tracker = await worker._create_tracker(job)
     worker.java_client.send_progress_update.side_effect = [first_message, 77, 55]
     if redis_offline:
-        await redis.connection_pool.disconnect()
-        offline = redis.socket_path.rename(redis.socket_path.with_suffix(".offline"))
-        try:
+        async with redis.disconnected():
             with pytest.raises(RedisConnectionError):
                 await redis.ping()
             await tracker.start(total=100)
-        finally:
-            offline.rename(redis.socket_path)
     else:
         await redis.execute_command("ACL", "SETUSER", "default", "-set")
         try:
@@ -3165,32 +3161,23 @@ class TestExportWorkerTopicSupport:
 @pytest.mark.asyncio
 class TestHeartbeat:
 
-    async def test_heartbeat_writes_key_with_ttl(self):
+    async def test_heartbeat_writes_key_with_ttl(self, redis_client):
         worker = ExportWorker()
-        worker.control_redis = AsyncMock()
-
+        worker.control_redis = redis_client
+        started = int(time.time())
         await worker.heartbeat("task_abc", stage="fetch")
-
-        # active_processing_job is conditionally refreshed via Lua eval; the two
-        # remaining SETs are the heartbeat and job:processing marker.
-        assert worker.control_redis.set.call_count == 2
-        calls = worker.control_redis.set.call_args_list
-        keys = [c.args[0] for c in calls]
-        assert "worker:heartbeat:task_abc" in keys
-        assert "job:processing:task_abc" in keys
-        assert any("active_processing_job" in str(c) for c in worker.control_redis.eval.call_args_list)
-
-        heartbeat_call = next(c for c in calls if c.args[0] == "worker:heartbeat:task_abc")
-        import json as _json
-        payload = _json.loads(heartbeat_call.args[1])
+        keys = [cmd[1] for cmd in redis_client.commands if cmd[0] == "SET"]
+        assert keys == ["worker:heartbeat:task_abc", "job:processing:task_abc"]
+        assert redis_client.only_command("EVAL")[2] == "active_processing_job"
+        assert await redis_client.get("active_processing_job") == "task_abc"
+        heartbeat, processing = await redis_client.mget(*keys)
+        assert heartbeat == processing
+        payload = json.loads(heartbeat)
         assert payload["stage"] == "fetch"
         assert isinstance(payload["ts"], int)
-        assert heartbeat_call.kwargs.get("ex") == 120
-
-        # job:processing:{task_id} TTL = JOB_TIMEOUT (1800s) — long-running protection
-        from config import settings as _settings
-        job_proc_call = next(c for c in calls if c.args[0] == "job:processing:task_abc")
-        assert job_proc_call.kwargs.get("ex") == _settings.JOB_TIMEOUT
+        assert started <= payload["ts"] <= int(time.time())
+        assert 119 <= await redis_client.ttl(keys[0]) <= 120
+        assert settings.JOB_TIMEOUT - 1 <= await redis_client.ttl(keys[1]) <= settings.JOB_TIMEOUT
 
     async def test_heartbeat_without_redis_is_noop(self):
         worker = ExportWorker()
@@ -3198,80 +3185,71 @@ class TestHeartbeat:
         # Не должен падать при отсутствии Redis
         await worker.heartbeat("task_abc")
 
-    async def test_heartbeat_swallows_redis_errors(self):
-        """Redis down не должен ронять экспорт — heartbeat best-effort."""
+    async def test_heartbeat_swallows_redis_errors(self, redis_client):
         worker = ExportWorker()
-        worker.control_redis = AsyncMock()
-        worker.control_redis.set = AsyncMock(side_effect=ConnectionError("Redis down"))
+        worker.control_redis = redis_client
+        async with redis_client.disconnected():
+            with pytest.raises(RedisConnectionError):
+                await redis_client.ping()
+            await worker.heartbeat("task_abc")
+        assert [cmd[1] for cmd in redis_client.commands if cmd[0] == "SET"] == [
+            "worker:heartbeat:task_abc", "job:processing:task_abc"]
+        assert await redis_client.dbsize() == 0
 
-        # Must not raise
+    async def test_clear_heartbeat_deletes_key(self, redis_client):
+        worker = ExportWorker()
+        worker.control_redis = redis_client
         await worker.heartbeat("task_abc")
-
-    async def test_clear_heartbeat_deletes_key(self):
-        worker = ExportWorker()
-        worker.control_redis = AsyncMock()
-
+        assert await redis_client.exists("worker:heartbeat:task_abc")
         await worker.clear_heartbeat("task_abc")
+        assert redis_client.only_command("DEL") == ("worker:heartbeat:task_abc",)
+        assert not await redis_client.exists("worker:heartbeat:task_abc")
+        assert await redis_client.exists("job:processing:task_abc")
 
-        worker.control_redis.delete.assert_called_once_with(
-            "worker:heartbeat:task_abc"
-        )
-
-    async def test_cancel_checker_renews_leases_without_faking_progress(self):
-        """Cancel polling keeps ownership alive without reporting work progress."""
+    async def test_cancel_checker_renews_leases_without_faking_progress(self, redis_client):
         worker = ExportWorker()
-        worker.control_redis = AsyncMock()
-        worker.control_redis.get = AsyncMock(return_value=None)  # не отменено
+        worker.control_redis = redis_client
+        await redis_client.set("queue_msg:task_abc", "42:7", ex=30)
+        redis_client.commands.clear()
+        assert await worker._make_cancel_checker("task_abc")() is False
+        assert redis_client.only_command("GET") == ("cancel_export:task_abc",)
+        assert redis_client.only_command("SET")[0] == "job:processing:task_abc"
+        assert redis_client.only_command("EXPIRE")[0] == "queue_msg:task_abc"
+        assert not await redis_client.exists("worker:heartbeat:task_abc")
+        assert 86399 <= await redis_client.ttl("queue_msg:task_abc") <= 86400
+        assert settings.JOB_TIMEOUT - 1 <= await redis_client.ttl("job:processing:task_abc") <= settings.JOB_TIMEOUT
 
-        check = worker._make_cancel_checker("task_abc")
-        result = await check()
-
-        assert result is False
-        set_calls = worker.control_redis.set.call_args_list
-        assert not any(c.args[0] == "worker:heartbeat:task_abc" for c in set_calls)
-        # Processing and queue leases are renewed.
-        assert any(c.args[0] == "job:processing:task_abc" for c in set_calls)
-        assert any(c.args[0] == "queue_msg:task_abc" for c in worker.control_redis.expire.call_args_list)
-        # cancel-get тоже вызван
-        worker.control_redis.get.assert_called_once_with("cancel_export:task_abc")
-
-    async def test_cancel_checker_lease_failure_does_not_break_cancel(self):
-        """Lease observability failures must not block cancellation."""
+    async def test_cancel_checker_lease_failure_does_not_break_cancel(self, redis_client):
         worker = ExportWorker()
-        worker.control_redis = AsyncMock()
-        worker.control_redis.set = AsyncMock(side_effect=ConnectionError("down"))
-        worker.control_redis.get = AsyncMock(return_value="1")  # отменено
+        worker.control_redis = redis_client
+        await redis_client.set("cancel_export:task_abc", "1")
+        await redis_client.execute_command("ACL", "SETUSER", "default", "-set")
+        redis_client.commands.clear()
+        try:
+            assert await worker._make_cancel_checker("task_abc")() is True
+        finally:
+            await redis_client.execute_command("ACL", "SETUSER", "default", "+set")
+        assert redis_client.only_command("GET") == ("cancel_export:task_abc",)
+        assert redis_client.only_command("SET")[0] == "job:processing:task_abc"
+        assert not await redis_client.exists("job:processing:task_abc")
 
-        check = worker._make_cancel_checker("task_abc")
-        result = await check()
-
-        assert result is True
-        worker.control_redis.get.assert_called_once_with("cancel_export:task_abc")
-
-    async def test_cancel_checker_does_not_emit_heartbeat_as_side_effect(self):
-        """An idle wait must not look like useful work to liveness observers."""
+    async def test_cancel_checker_does_not_emit_heartbeat_as_side_effect(self, redis_client):
         worker = ExportWorker()
-        worker.control_redis = AsyncMock()
-        worker.control_redis.get = AsyncMock(return_value=None)
+        worker.control_redis = redis_client
+        key = "worker:heartbeat:task_abc"
+        await redis_client.set(key, "previous", ex=20)
+        redis_client.commands.clear()
+        assert await worker._make_cancel_checker("task_abc")() is False
+        assert redis_client.only_command("GET") == ("cancel_export:task_abc",)
+        assert not any(cmd[:2] == ("SET", key) for cmd in redis_client.commands)
+        assert await redis_client.get(key) == "previous"
+        assert 0 < await redis_client.ttl(key) <= 20
 
-        check = worker._make_cancel_checker("task_abc")
-        result = await check()
-
-        assert result is False
-        set_calls = worker.control_redis.set.call_args_list
-        assert not any(
-            call_args.args[0] == "worker:heartbeat:task_abc"
-            for call_args in set_calls
-        )
-        worker.control_redis.get.assert_called_once_with("cancel_export:task_abc")
-
-    async def test_cleanup_job_clears_heartbeat(self):
-        """После завершения job — убираем heartbeat, чтобы observer видел
-        'job закончился', а не 'живёт ещё 2 минуты по TTL'."""
+    async def test_cleanup_job_clears_heartbeat(self, redis_client):
         worker = ExportWorker()
-        worker.control_redis = AsyncMock()
-        worker.control_redis.get = AsyncMock(return_value=None)
-
+        worker.control_redis = redis_client
+        await worker.heartbeat("task_abc")
+        assert await redis_client.exists("worker:heartbeat:task_abc")
         job = ExportRequest(
             task_id="task_abc", user_id=1, chat_id=-100,
             limit=0, offset_id=0,
@@ -3279,8 +3257,8 @@ class TestHeartbeat:
         )
         await worker._cleanup_job(job)
 
-        delete_calls = [c.args[0] for c in worker.control_redis.delete.call_args_list]
-        assert "worker:heartbeat:task_abc" in delete_calls
+        assert ("DEL", "worker:heartbeat:task_abc") in redis_client.commands
+        assert not await redis_client.exists("worker:heartbeat:task_abc")
 
 
 class TestPublicChatWorkerBoundary:

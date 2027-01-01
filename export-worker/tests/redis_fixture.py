@@ -16,6 +16,15 @@ class RecordedRedis(redis.Redis):
         self.commands.append(args)
         return await super().execute_command(*args, **kwargs)
 
+    @asynccontextmanager
+    async def disconnected(self):
+        await self.connection_pool.disconnect()
+        offline = self.socket_path.rename(self.socket_path.with_suffix(".offline"))
+        try:
+            yield
+        finally:
+            offline.rename(self.socket_path)
+
     def only_command(self, name):
         [args] = [cmd[1:] for cmd in self.commands if cmd[0] == name]
         return args
