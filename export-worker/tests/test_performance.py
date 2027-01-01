@@ -6,27 +6,13 @@ from datetime import datetime
 
 from models import ExportedMessage, ExportRequest, ExportResponse
 from json_converter import MessageConverter
-from unittest.mock import Mock
+from pyrogram import types
 
 class TestMessageConversionPerformance:
 
     def test_single_message_conversion_speed(self):
-        # Create mock message
-        message = Mock(caption_entities=None)
-        message.id = 1
-        message.date = datetime.now()
-        message.text = "Test message"
-        message.from_user = Mock()
-        message.from_user.first_name = "John"
-        message.from_user.last_name = "Doe"
-        message.from_user.id = 123
-        message.entities = None
-        message.media = None
-        message.forward_from = None
-        message.forward_sender_name = None
-        message.forward_date = None
-        message.edit_date = None
-        message.reply_to_message_id = None
+        message = types.Message(id=1, date=datetime.now(), text="Test message",
+                                from_user=types.User(id=123, first_name="John", last_name="Doe"))
 
         # Measure conversion time
         start = time.time()
@@ -40,22 +26,10 @@ class TestMessageConversionPerformance:
     def test_batch_message_conversion_speed(self):
         messages = []
         for i in range(100):
-            msg = Mock(caption_entities=None)
-            msg.id = i
-            msg.date = datetime.now()
-            msg.text = f"Message {i}"
-            msg.from_user = Mock()
-            msg.from_user.first_name = "John"
-            msg.from_user.last_name = "Doe"
-            msg.from_user.id = 123
-            msg.entities = None
-            msg.media = None
-            msg.forward_from = None
-            msg.forward_sender_name = None
-            msg.forward_date = None
-            msg.edit_date = None
-            msg.reply_to_message_id = None
-            messages.append(msg)
+            messages.append(types.Message(
+                id=i, date=datetime.now(), text=f"Message {i}",
+                from_user=types.User(id=123, first_name="John", last_name="Doe"),
+            ))
 
         # Measure batch conversion time
         start = time.time()
@@ -71,22 +45,10 @@ class TestMessageConversionPerformance:
     def test_large_batch_conversion(self):
         messages = []
         for i in range(1000):
-            msg = Mock(caption_entities=None)
-            msg.id = i
-            msg.date = datetime.now()
-            msg.text = f"Message {i}"
-            msg.from_user = Mock()
-            msg.from_user.first_name = "John"
-            msg.from_user.id = 123
-            msg.from_user.last_name = None
-            msg.entities = None
-            msg.media = None
-            msg.forward_from = None
-            msg.forward_sender_name = None
-            msg.forward_date = None
-            msg.edit_date = None
-            msg.reply_to_message_id = None
-            messages.append(msg)
+            messages.append(types.Message(
+                id=i, date=datetime.now(), text=f"Message {i}",
+                from_user=types.User(id=123, first_name="John", last_name="Doe"),
+            ))
 
         start = time.time()
         results = MessageConverter.convert_messages(messages)
@@ -144,25 +106,13 @@ class TestDataModelPerformance:
 class TestConcurrency:
 
     async def test_multiple_concurrent_operations(self):
-        # Create mock messages
+        # Create messages
         messages = []
         for i in range(10):
-            msg = Mock(caption_entities=None)
-            msg.id = i
-            msg.date = datetime.now()
-            msg.text = f"Message {i}"
-            msg.from_user = Mock()
-            msg.from_user.first_name = "John"
-            msg.from_user.last_name = "Doe"
-            msg.from_user.id = 123
-            msg.entities = None
-            msg.media = None
-            msg.forward_from = None
-            msg.forward_sender_name = None
-            msg.forward_date = None
-            msg.edit_date = None
-            msg.reply_to_message_id = None
-            messages.append(msg)
+            messages.append(types.Message(
+                id=i, date=datetime.now(), text=f"Message {i}",
+                from_user=types.User(id=123, first_name="John", last_name="Doe"),
+            ))
 
         # Convert all concurrently
         async def convert_message(msg):
@@ -280,22 +230,10 @@ class TestExportRateBenchmark:
         # Simulate exporting 100 messages
         messages = []
         for i in range(100):
-            msg = Mock(caption_entities=None)
-            msg.id = i
-            msg.date = datetime.now()
-            msg.text = f"Message {i}"
-            msg.from_user = Mock()
-            msg.from_user.first_name = "John"
-            msg.from_user.last_name = "Doe"
-            msg.from_user.id = 123
-            msg.entities = None
-            msg.media = None
-            msg.forward_from = None
-            msg.forward_sender_name = None
-            msg.forward_date = None
-            msg.edit_date = None
-            msg.reply_to_message_id = None
-            messages.append(msg)
+            messages.append(types.Message(
+                id=i, date=datetime.now(), text=f"Message {i}",
+                from_user=types.User(id=123, first_name="John", last_name="Doe"),
+            ))
 
         # Convert all messages
         start = time.time()

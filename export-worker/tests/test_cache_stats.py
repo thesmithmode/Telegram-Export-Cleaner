@@ -4,7 +4,7 @@
 import json
 import time
 import pytest
-from unittest.mock import AsyncMock
+from .redis_fixture import redis_client
 
 from message_cache import MessageCache
 from cache_stats import (
@@ -190,18 +190,14 @@ class TestSerialization:
         assert "generated_at" in parsed
 
     @pytest.mark.asyncio
-    async def test_publish_snapshot_writes_to_redis_with_ttl(self, cache):
-        redis_mock = AsyncMock()
+    async def test_publish_snapshot_writes_to_redis_with_ttl(self, cache, redis_client):
         snap = await build_snapshot(cache)
-
-        await publish_snapshot(redis_mock, snap)
-
-        redis_mock.set.assert_awaited_once()
-        call_args = redis_mock.set.await_args
-        assert call_args.args[0] == REDIS_SNAPSHOT_KEY
-        assert call_args.kwargs.get("ex") == REDIS_SNAPSHOT_TTL
-        # значение — валидный JSON
-        json.loads(call_args.args[1])
+        await publish_snapshot(redis_client, snap)
+        assert json.loads(await redis_client.get(REDIS_SNAPSHOT_KEY)) == json.loads(snap.to_json())
+        assert 0 < await redis_client.ttl(REDIS_SNAPSHOT_KEY) <= REDIS_SNAPSHOT_TTL
+        args = redis_client.only_command("SET")
+        assert args[0] == REDIS_SNAPSHOT_KEY
+        assert args[-2:] == ("EX", REDIS_SNAPSHOT_TTL)
 
     def test_redis_ttl_is_five_minutes(self):
         assert REDIS_SNAPSHOT_TTL == 300
