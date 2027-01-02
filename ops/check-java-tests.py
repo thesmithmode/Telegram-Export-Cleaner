@@ -13,10 +13,28 @@ ZAI_OUTAGES = {
     "Z.ai timeout persisted after retry",
 }
 
+REQUIRED_CASES = {
+    "com.tcleaner.bot.ExportJobProducerRedisIntegrationTest": (
+        "acceptsInteractiveAndScheduledJobsWithoutRunningWorker",
+    ),
+    "com.tcleaner.api.IdempotencyKeyFilterIntegrationTest": (
+        "firstRequestPasses",
+        "definitiveBadRequestReleasesTheReservationForACorrectedRequest",
+        "duplicateRequestReturns409",
+        "setIfAbsentIsAtomic",
+        "invalidKeyDoesNotReserveRedisEntry",
+        "successfulRequestReservesKeyForOneDay",
+    ),
+    "com.tcleaner.api.IdempotencyKeyFilterUriIntegrationTest": ("sameKeyDifferentUrisAreIndependent",),
+    "com.tcleaner.api.IdempotencyKeyFilterUnavailableIntegrationTest": ("failClosedReturns503WhenRedisDown",),
+}
+
 REDIS_SUITES = {
     "com.tcleaner.bot.ExportJobProducerRedisIntegrationTest": 9,
     "com.tcleaner.ai.AiValidationAdmissionRedisIntegrationTest": 3,
     "com.tcleaner.api.IdempotencyKeyFilterIntegrationTest": 6,
+    "com.tcleaner.api.IdempotencyKeyFilterUriIntegrationTest": 1,
+    "com.tcleaner.api.IdempotencyKeyFilterUnavailableIntegrationTest": 1,
 }
 MIGRATION_SUITES = {
     "com.tcleaner.dashboard.migration.LiquibaseDriftGateTest": 2,
@@ -39,9 +57,8 @@ def zai_outage_reason(skip: ET.Element) -> str:
     return ""
 
 
-def check_worker_pause(root, suite):
-    if suite == "com.tcleaner.bot.ExportJobProducerRedisIntegrationTest":
-        name = "acceptsInteractiveAndScheduledJobsWithoutRunningWorker"
+def check_required_cases(root, suite):
+    for name in REQUIRED_CASES.get(suite, ()):
         matches = root.findall(f"testcase[@name='{name}']")
         if len(matches) != 1 or any(matches[0].find(k) is not None for k in ("skipped", "failure", "error")):
             raise ValueError(f"missing or failed {name}")
@@ -66,7 +83,7 @@ def main() -> int:
             root = ET.parse(report).getroot()
             if root.tag != "testsuite" or root.attrib.get("name") != suite:
                 raise ValueError("unexpected suite in report")
-            check_worker_pause(root, suite)
+            check_required_cases(root, suite)
             tests, skipped, failures, errors = (
                 int(root.attrib[field]) for field in ("tests", "skipped", "failures", "errors")
             )

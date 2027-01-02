@@ -20,6 +20,9 @@ import java.time.Duration;
 import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
@@ -95,8 +98,37 @@ class IdempotencyKeyFilterIntegrationTest {
     @Test
     void setIfAbsentIsAtomic() throws Exception {
         String key = key();
+        var start = new CyclicBarrier(2);
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            java.util.concurrent.Callable<Integer> request = () -> {
+                start.await(10, TimeUnit.SECONDS);
+                return convert(key, true).statusCode();
+            };
+            var first = pool.submit(request);
+            var second = pool.submit(request);
+            assertThat(java.util.List.of(first.get(), second.get())).containsExactlyInAnyOrder(200, 409);
+        }
+    }
+
+    @Test
+    void invalidKeyDoesNotReserveRedisEntry() throws Exception {
+        String invalid = key() + "!";
+        String entry = IdempotencyKeyFilter.KEY_PREFIX + "/api/convert:" + invalid;
+        ownedKeys.add(entry);
+        var rejected = convert(invalid, true);
+        assertThat(rejected.statusCode()).isEqualTo(400);
+        assertThat(rejected.body()).contains("invalid_idempotency_key");
+        assertThat(redis.hasKey(entry)).isFalse();
+    }
+
+    @Test
+    void successfulRequestReservesKeyForOneDay() throws Exception {
+        String key = key();
+        long start = System.nanoTime();
         assertThat(convert(key, true).statusCode()).isEqualTo(200);
-        assertThat(convert(key, true).statusCode()).isEqualTo(409);
+        long remaining = redis.getExpire(IdempotencyKeyFilter.KEY_PREFIX + "/api/convert:" + key, TimeUnit.SECONDS);
+        long elapsed = TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - start);
+        assertThat(remaining).isBetween(86400L - elapsed - 1, 86400L);
     }
 }
 

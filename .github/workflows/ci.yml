@@ -77,7 +77,9 @@ jobs:
           bash ops/maven-package.sh
 
       - name: Require Redis integration tests to pass
-        run: python3 ops/check-java-tests.py redis
+        run: |
+          python3 ops/check-java-tests.py redis
+          python3 ops/test-redis-reports.py
 
       - name: Require SQLite upgrade and recovery tests to pass
         run: python3 ops/check-java-tests.py migration
