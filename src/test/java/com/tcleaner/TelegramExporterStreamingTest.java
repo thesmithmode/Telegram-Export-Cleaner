@@ -46,6 +46,22 @@ class TelegramExporterStreamingTest {
     }
 
     @Test
+    void strictStreamRejectsNonObjectsAndDuplicateMessageArrays() {
+        for (String input : List.of("""
+                {"messages":[42]}
+                """, """
+                {"messages":[],"metadata":{},"messages":[]}
+                """)) {
+            var stream = new java.io.ByteArrayInputStream(input.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            var output = new StringWriter();
+            assertThatThrownBy(() -> exporter.processStream(stream, null, output, false))
+                    .isInstanceOfSatisfying(TelegramExporterException.class,
+                            ex -> assertThat(ex.getErrorCode()).isEqualTo("INVALID_JSON"));
+            assertThat(output.toString()).isEmpty();
+        }
+    }
+
+    @Test
     void workerLinkModeRendersAfterFilteringVisibleText() throws IOException {
         Path input = Files.writeString(tempDir.resolve("links.json"), """
                 {"messages":[{"date":"2026-04-04T10:00:00","text":"read the guide",

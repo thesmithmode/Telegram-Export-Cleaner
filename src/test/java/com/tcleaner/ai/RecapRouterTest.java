@@ -46,6 +46,9 @@ class RecapRouterTest {
         assertThat(attempt.count()).isEqualTo(3);
         assertThat(attempt.invocations()).isEqualTo(3);
         assertThat(attempt.succeeded("Answer")).isEqualTo("Answer");
+        assertThatThrownBy(() -> attempt.succeeded("Duplicate")).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> attempt.failed(new AiProviders.Failure(AiProviders.Error.TIMEOUT)))
+                .isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(attempt::provider).isInstanceOf(IllegalStateException.class);
     }
 
@@ -111,6 +114,9 @@ class RecapRouterTest {
     void paidOnlyNeverRetriesAndCannotServeFreeRequests() {
         var router = new RecapRouter(providers(), json.createArrayNode().add(paid));
         assertThat(router.hasFree()).isFalse();
+        assertThatThrownBy(() -> router.attempts(true))
+                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                        failure -> assertThat(failure.error()).isEqualTo(AiProviders.Error.MODEL));
         assertThat(router.providerNames(true)).isEmpty();
         assertThatThrownBy(() -> router.generateFree("Q", "T", () -> {}))
                 .isInstanceOfSatisfying(AiProviders.Failure.class,

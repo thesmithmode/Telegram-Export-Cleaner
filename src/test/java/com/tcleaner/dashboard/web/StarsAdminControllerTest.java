@@ -11,6 +11,68 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class StarsAdminControllerTest extends StarsAdminFixture {
     @Test
+    void rejectsInvalidGiftIdentifiersAndMissingPlanWithoutChangingRights() throws Exception {
+        for (String grant : new String[]{"null", "\" \"", "\"" + "g".repeat(101) + "\""}) {
+            postJson(API + "/gift/revoke", "{\"owner\":42,\"grantId\":" + grant + ",\"reason\":\"correction\"}")
+                    .expectStatus().isBadRequest();
+        }
+        for (String plan : new String[]{"null", "\" \""}) {
+            postJson(API + "/override", "{\"owner\":42,\"planId\":" + plan
+                    + ",\"quota\":1,\"reset\":false,\"reason\":\"correction\"}").expectStatus().isBadRequest();
+        }
+        postJson(API + "/balance", "{\"owner\":42,\"source\":\"paid\",\"planId\":null,\"operation\":\"add\",\"amount\":1,\"expectedRemaining\":1,\"reason\":\"correction\"}")
+                .expectStatus().isBadRequest();
+        postJson(API + "/override", "{\"owner\":42,\"planId\":\"plus\",\"quota\":null,\"reset\":false,\"reason\":\"correction\"}")
+                .expectStatus().isBadRequest();
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM recap_usage WHERE reason='correction'", Integer.class)).isZero();
+        assertThat(db.queryForObject("SELECT remaining FROM recap_orders WHERE admin_ref=?", Integer.class, ACTIVE)).isEqualTo(1);
+    }
+
+    @Test
+    void godModeRejectsInvalidAndRepeatedChangesWithoutDuplicateAudit() throws Exception {
+        postJson(API + "/god-mode", "{\"owner\":4503599627370496,\"enabled\":true}").expectStatus().isBadRequest();
+        postJson(API + "/god-mode", "{\"owner\":42,\"enabled\":null}").expectStatus().isBadRequest();
+        postJson(API + "/god-mode", "{\"owner\":42,\"enabled\":true}").expectStatus().isNoContent();
+        postJson(API + "/god-mode", "{\"owner\":42,\"enabled\":true}").expectStatus().isEqualTo(409);
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM recap_usage WHERE owner=42 AND kind='god_grant'", Integer.class)).isOne();
+        assertThat(db.queryForObject("SELECT god_mode FROM export_premium WHERE owner=42", Integer.class)).isOne();
+    }
+
+    @Test
+    void cannotResumeSalesWithoutAnEnabledPaidPlan() throws Exception {
+        db.update("UPDATE recap_plans SET enabled=0 WHERE price>0");
+        db.update("UPDATE recap_sales SET paused=1");
+        postJson(API + "/sales", "{\"paused\":false}").expectStatus().isEqualTo(409);
+        assertThat(db.queryForObject("SELECT paused FROM recap_sales", Integer.class)).isOne();
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM recap_usage WHERE kind='sales_resumed'", Integer.class)).isZero();
+    }
+
+    @Test
+    void rejectsInvalidRefundRequestsWithoutQueuingPayment() throws Exception {
+        for (String body : new String[]{
+                "{\"owner\":42,\"charge\":\"charge-alpha\",\"price\":0}",
+                "{\"owner\":42,\"charge\":null,\"price\":50}",
+                "{\"owner\":42,\"charge\":\" \",\"price\":50}"}) {
+            postJson(API + "/refund", body).expectStatus().isBadRequest();
+        }
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM recap_refund_approvals WHERE charge='charge-alpha'", Integer.class)).isZero();
+    }
+
+    @Test
+    void rejectsOutOfRangeScheduleLimitsAndEnablingRetiredPlan() throws Exception {
+        for (String id : new String[]{"plus", "pro"}) {
+            int revision = db.queryForObject("SELECT revision FROM recap_plans WHERE id=?", Integer.class, id);
+            int[] limits = id.equals("plus") ? new int[]{0, 101} : new int[]{1};
+            for (int limit : limits) {
+                postJson(API + "/plans/" + id, "{\"price\":10000,\"quota\":1,\"enabled\":true,\"revision\":"
+                        + revision + ",\"scheduleLimit\":" + limit + ",\"reason\":\"invalid limit\"}")
+                        .expectStatus().isBadRequest();
+            }
+            assertThat(db.queryForObject("SELECT revision FROM recap_plans WHERE id=?", Integer.class, id)).isEqualTo(revision);
+        }
+    }
+
+    @Test
     void filterPurchasesBeforePagingWithoutChangingTotalsOrRevealingCharges() throws Exception {
         db.update("INSERT INTO bot_users(bot_user_id,username,first_seen,last_seen) VALUES(51,'a_bob','2020','2020')");
         db.update("UPDATE recap_orders SET created=70,plan_id='plus',contract_charge='original' WHERE owner=51");

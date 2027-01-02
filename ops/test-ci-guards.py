@@ -43,9 +43,7 @@ class LocalMavenRepository:
             f"pid {root / 'nginx.pid'}; error_log {root / 'error.log'};\n"
             "events { worker_connections 64; }\n"
             "http { limit_conn_zone $binary_remote_addr zone=per_client:1m;\n"
-            # Above Resolver's five-minute limit, so one HTTP failure reaches
-            # the package wrapper immediately on each Maven invocation.
-            'map $status $retry_after { default ""; 429 600; 503 600; }\n'
+            'map $status $retry_after { default ""; 429 1; 503 1; }\n'
             "add_header Retry-After $retry_after always;\n"
             "log_format evidence '$status $uri $msec';\n"
             f"access_log {self.access_log} evidence;\n"
@@ -103,7 +101,9 @@ class LocalMavenRepository:
 
     def release_after_rejection(self):
         while not self.stop.wait(0.05):
-            if self.access_log.exists() and "429 /local/test/parent/1/parent-1.pom " in self.access_log.read_text():
+            # Keep throttling through Maven's own retries until the wrapper backs off.
+            trace = self.root / "wrapper.trace"
+            if trace.exists() and "+ sleep 15\n" in trace.read_text():
                 self.response.close()
                 self.held.close()
                 return
@@ -408,15 +408,17 @@ class CiGuards(unittest.TestCase):
                         start = time.monotonic()
                         repository.hold_connection(recover)
                         self.assertLess(time.monotonic() - start, 5, "nginx throttled the response headers")
-                    result = subprocess.run(
-                        ["bash", OPS / "maven-package.sh", "-U", "-s", str(repository.settings),
-                         "-gs", str(repository.settings), "-Djava.net.useSystemProxies=false",
-                         f"-Dmaven.repo.local={root / 'repository'}",
-                         "-Dmaven.resolver.transport=native",
-                         "-Daether.connector.http.retryHandler.count=0", "-DskipTests"],
-                        cwd=root, env=env, capture_output=True, text=True, timeout=180,
-                    )
-                    self.assertEqual(result.returncode, 0 if recover else 1, result.stdout + result.stderr)
+                    trace = root / "wrapper.trace"
+                    with trace.open("w") as stderr:
+                        result = subprocess.run(
+                            ["bash", "-x", OPS / "maven-package.sh", "-U", "-s", str(repository.settings),
+                             "-gs", str(repository.settings), "-Djava.net.useSystemProxies=false",
+                             f"-Dmaven.repo.local={root / 'repository'}", "-DskipTests"],
+                            cwd=root, env=env, stdout=subprocess.PIPE, stderr=stderr, text=True, timeout=180,
+                        )
+                    self.assertEqual(result.returncode, 0 if recover else 1, result.stdout + trace.read_text())
+                    self.assertEqual(re.findall(r"^\+ sleep (\d+)$", trace.read_text(), re.MULTILINE),
+                                     ["0", "15", "45"][:calls])
                     self.assertEqual(result.stdout.count("Scanning for projects..."), calls, result.stdout)
                     lines = repository.access_log.read_text().splitlines() if repository.access_log.exists() else []
                     self.check_retry_requests(lines, status, recover, calls)
@@ -425,17 +427,29 @@ class CiGuards(unittest.TestCase):
         attempts = [(int(code), float(timestamp)) for code, path, timestamp in
                     (line.split() for line in lines) if path == "/local/test/parent/1/parent-1.pom"]
         if status in (429, 503):
-            self.assertEqual([code for code, _ in attempts],
-                             [status] * (calls - int(recover)) + ([200] if recover else []))
-            if calls > 1:
-                self.assertGreaterEqual(attempts[1][1] - attempts[0][1], 15)
-            if calls > 2:
-                self.assertGreaterEqual(attempts[2][1] - attempts[1][1], 45)
+            self.check_maven_backoff(attempts, status, recover, calls)
         elif status == 403:
             self.assertTrue(any(line.startswith("403 /local/test/parent/1/parent-1.pom/")
                                 for line in lines), lines)
         else:
             self.assertFalse(lines)
+
+    def check_maven_backoff(self, attempts, status, recover, calls):
+        groups = []
+        for code, timestamp in attempts:
+            if not groups or timestamp - groups[-1][-1][1] >= 15:
+                groups.append([])
+            groups[-1].append((code, timestamp))
+        self.assertEqual(len(groups), calls, attempts)
+        for index, group in enumerate(groups):
+            if index:
+                self.assertGreaterEqual(group[0][1] - groups[index - 1][-1][1], (15, 45)[index - 1])
+            codes = [code for code, _ in group]
+            if recover and index == calls - 1:
+                self.assertEqual(codes, [200])
+            else:
+                self.assertLessEqual(len(codes), 4)
+                self.assertEqual(set(codes), {status})
 
     def test_retry_classifier_rejects_compilation_failure(self):
         with tempfile.TemporaryDirectory() as tmp:

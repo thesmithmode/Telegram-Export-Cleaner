@@ -72,6 +72,11 @@ class ScheduledResultStoreTest {
         assertThat(store.retire(1, "file", 2, 101)).isFalse();
         assertThat(store.terminal(1, "file")).isPresent();
         db.update("UPDATE chat_subscriptions SET last_run_at=datetime('now')");
+        assertThat(store.retire(0, "file", 2, 101)).isFalse();
+        assertThat(store.retire(1, "file", 0, 101)).isFalse();
+        assertThat(store.retire(1, null, 2, 101)).isFalse();
+        assertThat(store.retire(1, " ", 2, 101)).isFalse();
+        assertThat(store.terminal(1, "file")).isPresent();
         assertThat(store.retire(1, "file", 2, 101)).isTrue();
         assertThat(store.retire(1, "file", 2, 101)).isTrue(); // lost HTTP response
         assertThat(store.terminal(1, "file")).isEmpty();
