@@ -2811,22 +2811,32 @@ async def test_exact_cache_window_is_inclusive_and_supports_open_edges(cache):
     ) == 2
 
 
-def test_cache_budget_keeps_space_for_exports(monkeypatch, tmp_path):
-    import shutil
+@pytest.mark.parametrize("logical,free,reserve,expected", [
+    (64, 12, 32, 44),
+    (64, 31, 32, 63),
+    (64, 32, 32, 64),
+    (64, 0, 80, 0),
+    (64, 480, 32, 256),
+])
+def test_cache_budget_keeps_space_for_exports(logical, free, reserve, expected):
+    from message_cache import _cache_target_bytes
 
     unit = 1024 * 1024
-    before = shutil.disk_usage(tmp_path)
-    reserve_mb = before.free // unit + 32
-    monkeypatch.setattr("message_cache.settings.EXPORT_MIN_FREE_DISK_MB", reserve_mb)
-    cache = MessageCache(str(tmp_path / "cache.db"), max_disk_bytes=2**60)
-    target = cache._effective_cache_target(64 * unit)
-    after = shutil.disk_usage(tmp_path)
-    assert before.total == after.total
-    expected = [min(int(cache.max_disk_bytes * 0.9), sample.total // 2,
-                    max(0, 64 * unit + sample.free - reserve_mb * unit))
-                for sample in (before, after)]
-    assert min(expected) <= target <= max(expected)
-    assert 31 * unit <= expected[0] <= 32 * unit
+    assert _cache_target_bytes(400 * unit, logical * unit, 512 * unit,
+                               free * unit, reserve * unit) == expected * unit
+
+
+def test_cache_budget_respects_configured_limit_and_real_filesystem(tmp_path):
+    import shutil
+    from tests.worker_settings import worker_settings
+
+    unit = 1024 * 1024
+    capacity = shutil.disk_usage(tmp_path).total // unit
+    cache = MessageCache(str(tmp_path / "cache.db"), max_disk_bytes=10 * unit)
+    with worker_settings(EXPORT_MIN_FREE_DISK_MB=0):
+        assert cache._effective_cache_target(10 * unit) == 9 * unit
+    with worker_settings(EXPORT_MIN_FREE_DISK_MB=capacity + 11):
+        assert cache._effective_cache_target(10 * unit) == 0
 
 
 def test_legacy_rebuild_keeps_rows_and_a_recoverable_backup(tmp_path):

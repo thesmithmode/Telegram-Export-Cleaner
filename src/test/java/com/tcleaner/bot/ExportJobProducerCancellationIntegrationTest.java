@@ -369,7 +369,10 @@ class ExportJobProducerCancellationIntegrationTest extends ExportJobProducerRedi
         assertThat(redis.opsForList().range(queueName, 0, -1)).containsExactly(payload);
         assertThat(redis.hasKey("cancel_export:" + old)).isFalse();
         assertThat(producer.cancelExportIfCurrent(userId, current)).isTrue();
-        assertThat(redis.opsForValue().get("cancel_export:" + current)).isEqualTo("1");
+        assertThat(producer.isJobCancelled(current)).isTrue();
+        assertThat(redis.hasKey("cancel_export:" + current)).isFalse();
+        assertThat(redis.opsForList().range(queueName, 0, -1)).isEmpty();
+        assertThat(redis.opsForStream().size(statsStreamKey)).isEqualTo(1L);
         assertThat(redis.hasKey(activeExportKey())).isFalse();
     }
 

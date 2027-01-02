@@ -14,6 +14,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 
 from deployment_test_fixture import ComposeFixture
@@ -444,8 +445,9 @@ class ProductionComposeTests(unittest.TestCase):
             self, "unrelated" if supported else "named-connections") for supported in (False, True)}
         for supported, stop_ok, key in ((False, True, "old-key"), (True, True, "old-key"),
                                          (True, False, "old-key"), (True, True, "rotated-key")):
-            with self.subTest(supported=supported, stop_ok=stop_ok, key=key):
+            with self.subTest(supported=supported, stop_ok=stop_ok, key=key), ExitStack() as cleanup:
                 fixture = ComposeFixture(self)
+                cleanup.callback(fixture.cleanup)
                 dashboard = fixture.root / "dashboard"
                 dashboard.mkdir()
                 database = dashboard / "dashboard.db"
@@ -466,16 +468,15 @@ class ProductionComposeTests(unittest.TestCase):
                 started = fixture.run("candidate_compose up -d --no-deps java-bot python-worker")
                 self.assertEqual(started.returncode, 0, started.stdout + started.stderr)
                 java = docker("inspect", "--format", "{{.Id}}", "telegram-export-java-bot")
-                if not stop_ok:
-                    docker("pause", java)
-                    self.addCleanup(subprocess.run, ["docker", "unpause", java], check=False,
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 env = {"HOST_DATA_PATH": str(fixture.root), "PREV_JAVA_ID": images[supported],
                        "PREV_WORKER_ID": docker("image", "inspect", "--format", "{{.Id}}", "python:3.11-slim"),
                        "CANDIDATE_WORKER_MAY_HAVE_RUN": "0", "REQUIRE_DASHBOARD_DB": "1"}
-                result = fixture.run(rollback, extra_env=env)
+                command = rollback if stop_ok else 'export DOCKER_HOST="unix://$DEPLOY_ROOT/absent.sock"\n' + rollback
+                result = fixture.run(command, extra_env=env)
                 allowed = supported and stop_ok and key == "old-key"
                 self.assertEqual(result.returncode == 0, allowed, result.stdout + result.stderr)
+                if not allowed:
+                    self.assertIn("FAIL: rollback blocked", result.stdout)
                 if allowed:
                     self.assertNotEqual(docker("inspect", "--format", "{{.Id}}", "telegram-export-java-bot"), java)
                     self.assertEqual(docker("inspect", "--format", "{{.Image}}", "telegram-export-java-bot"),
@@ -484,12 +485,10 @@ class ProductionComposeTests(unittest.TestCase):
                                      "running")
                 else:
                     self.assertEqual(docker("inspect", "--format", "{{.Id}}", "telegram-export-java-bot"), java)
-                    self.assertNotEqual(docker("inspect", "--format", "{{.State.Status}}", java), "running")
+                    self.assertEqual(docker("inspect", "--format", "{{.State.Status}}", java),
+                                     "exited" if stop_ok else "running")
                 with sqlite3.connect(database) as conn:
                     self.assertEqual(conn.execute("SELECT value FROM preserved").fetchall(), [("retained",)])
-                if not stop_ok:
-                    docker("unpause", java)
-                fixture.cleanup()
 
     def test_backup_error_never_publishes_or_rotates_an_empty_database(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -558,8 +557,9 @@ class ProductionComposeTests(unittest.TestCase):
         block = workflow.split("            rollback() {", 1)[1].split("            # If pull/up fails", 1)[0]
         rollback = "rollback() {" + textwrap.dedent(block)
         for damaged in (False, True):
-            with self.subTest(damaged=damaged):
+            with self.subTest(damaged=damaged), ExitStack() as cleanup:
                 fixture = ComposeFixture(self)
+                cleanup.callback(fixture.cleanup)
                 image = self.build_cache_image(fixture)
                 fixture.start_guard_stack(worker_image=image, worker_started=False)
                 cache = fixture.root / "cache"
@@ -604,7 +604,6 @@ class ProductionComposeTests(unittest.TestCase):
                 docker("run", "--rm", "--network", "none", "--user", "0:0", "--mount",
                        f"type=bind,src={cache},dst=/data/cache", image, "test", "-f",
                        "/data/cache/.cache-migration/state.json")
-                fixture.cleanup()
 
     def build_cache_image(self, fixture):
         build = fixture.root / "build"
@@ -856,9 +855,6 @@ class DeploymentPolicyTests(unittest.TestCase):
             fixture.cleanup()
 
     def start_dashboard_nginx(self, root, response):
-        for port in (80, 443):
-            with socket.socket() as probe:
-                probe.bind(("127.0.0.1", port))
         root.chmod(0o755)
         cert, key = root / "cert.pem", root / "key.pem"
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",

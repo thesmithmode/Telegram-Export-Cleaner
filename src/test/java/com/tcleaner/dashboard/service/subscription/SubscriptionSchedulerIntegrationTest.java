@@ -506,15 +506,17 @@ class SubscriptionSchedulerIntegrationTest {
 
     private void assertExpiredAccessClosesPending(org.springframework.data.redis.core.StringRedisTemplate redis,
             String queue, SubscriptionScheduler scheduler, ChatSubscription saved) {
-        Instant claimed = Instant.now().minus(java.time.Duration.ofDays(6)).minus(java.time.Duration.ofHours(12))
-                .truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        Instant today = java.time.LocalDate.now(java.time.ZoneOffset.UTC)
+                .atStartOfDay(java.time.ZoneOffset.UTC).toInstant();
+        // Outside the free calendar window, but still eligible for dispatch retry.
+        Instant claimed = today.minus(java.time.Duration.ofDays(6)).minusSeconds(1);
         assertThat(new com.tcleaner.bot.ExportAccess(jdbc).historyLocked(BOT_USER_ID)).isTrue();
         assertThat(subscriptionService.claimRun(saved.getId(), saved.getVersion(), claimed,
                 claimed.minus(java.time.Duration.ofDays(1)))).isTrue();
         entityManager.clear();
         var pending = subscriptionRepo.findById(saved.getId()).orElseThrow();
         assertThat(subscriptionService.mayDispatchPending(pending.getId(), pending.getVersion())).isTrue();
-        scheduler.runDueSubscriptions();
+        assertThat(scheduler.processCandidate(pending, chatRepo.findById(chatRefId).orElseThrow(), today)).isFalse();
         assertThat(redis.opsForList().size(queue)).isEqualTo(2);
         entityManager.clear();
         var closed = subscriptionRepo.findById(saved.getId()).orElseThrow();

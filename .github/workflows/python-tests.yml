@@ -66,6 +66,7 @@ jobs:
         run: |
           cd export-worker
           ruff check --select F,E9,W605 --exclude tests .
+          ruff check --select F821,F823 tests
 
       - name: Run unit tests
         run: |

@@ -1,4 +1,5 @@
 
+import asyncio
 import os
 import json
 import tempfile
@@ -2454,8 +2455,7 @@ async def test_missing_bot_token_cannot_confirm_a_telegram_delivery(tmp_path, ro
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("removal", ["cap", "reconfigured_cap", "date_refresh", "ttl", "legacy_trim"])
-async def test_full_export_never_extends_a_prefix_missing_from_refreshed_history(tmp_path, removal):
-    from pathlib import Path
+async def test_full_export_never_extends_a_prefix_missing_from_refreshed_history(tmp_path, removal, delivery):
     from message_cache import MessageCache
 
     cache = MessageCache(
@@ -2464,90 +2464,110 @@ async def test_full_export_never_extends_a_prefix_missing_from_refreshed_history
         artifact_dir=str(tmp_path / "artifacts"), artifact_min_bytes=1,
     )
     await cache.initialize()
-    client, config_patch = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
-    delivered = []
-
-    async def capture(chat_id, task_id, file_path, filename):
-        delivered.append(Path(file_path).read_text(encoding="utf-8"))
-        return True
+    client, requests = delivery
 
     def rows(*ids):
         return [ExportedMessage(id=i, type="message", date=f"2025-01-0{i}T12:00:00", text=f"row-{i}")
                 for i in ids]
 
-    async def send(high):
+    async def send(high, expected):
         count = await cache.count_messages(100, 0, high, topic_id=7)
-        payload = SendResponsePayload(task_id=f"export_{high}", status="completed", messages=_raising_messages(),
-                                      actual_count=count, user_chat_id=42, chat_title="History")
+        spool = _JsonlMessageIterator(tmp_path / "unopened.jsonl")
+        payload = SendResponsePayload(task_id=f"history_{removal}_{high}", status="completed",
+                                      messages=spool, actual_count=count, user_chat_id=42, chat_title="History")
         context = dict(chat_id=100, topic_id=7, range_type="id", low_id=0, high_id=high,
                        coverage_max_id=high, message_count=count, full_export=True)
-        sent, _ = await client.send_cached_response_direct(payload, cache=cache, cache_context=context)
-        assert sent
+        if high == 4:
+            assert await client.send_cached_response_direct(payload, cache, context) == (False, len(expected))
+            assert methods(requests) == ["sendDocument", "sendMessage"]
+            assert parts(requests[0])["document"].get_payload(decode=True) == expected
+            requests.clear()
+        await client.delivery_receipt(payload.task_id, "History_all.txt", high)
+        assert await client.send_cached_response_direct(payload, cache, context) == (True, len(expected))
+        assert not requests
+        assert not spool._closed and spool._file is None
+        artifact = await cache.get_full_export_artifact(100, 7, high, count)
+        assert artifact is not None
+        assert Path(artifact[0]).read_bytes() == expected
 
     try:
-        with patch.object(client, "_send_file_path_to_user", side_effect=capture):
-            async with cache.protect_export(100, 7):
-                await cache.store_messages(100, rows(1, 2, 3), topic_id=7)
-                await send(3)
-                assert await cache.get_full_export_artifact(100, 7, 3, 3)
-                assert "row-1" in delivered[0]
-            if removal == "reconfigured_cap":
-                cache.max_messages_per_chat = 2
-                await cache.evict_if_needed()
-            elif removal == "date_refresh":
-                from datetime import datetime, timezone
-                day = datetime(2025, 1, 1, 12, tzinfo=timezone.utc)
-                await cache.begin_date_refresh(100, 7, day, day)
-                await cache.finish_date_refresh(100, 7)
-            elif removal == "ttl":
-                cache.ttl = 3600
-                await cache._db.execute("UPDATE chat_meta SET last_accessed=0")
-                await cache._db.commit()
-                await cache.evict_if_needed()
-                assert await cache.get_full_export_artifact(100, 7, 3, 3) is None
-                await cache.store_messages(100, rows(2, 3), topic_id=7)
+        async with cache.protect_export(100, 7):
+            await cache.store_messages(100, rows(1, 2, 3), topic_id=7)
+            await send(3, b"20250101 row-1\n20250102 row-2\n20250103 row-3\n")
+        if removal == "reconfigured_cap":
+            cache.max_messages_per_chat = 2
+            await cache.evict_if_needed()
+        elif removal == "date_refresh":
+            from datetime import datetime, timezone
+            day = datetime(2025, 1, 1, 12, tzinfo=timezone.utc)
+            await cache.begin_date_refresh(100, 7, day, day)
+            await cache.finish_date_refresh(100, 7)
+        elif removal == "ttl":
+            cache.ttl = 3600
+            await cache._db.execute("UPDATE chat_meta SET last_accessed=0")
+            await cache._db.commit()
+            await cache.evict_if_needed()
+            assert await cache.get_full_export_artifact(100, 7, 3, 3) is None
+            await cache.store_messages(100, rows(2, 3), topic_id=7)
 
-            async with cache.protect_export(100, 7):
-                assert await cache.count_messages(100, 1, 1, topic_id=7) == 0
-                # One new post, and the newly read historical gap is now empty.
-                await cache.store_messages(100, rows(4), topic_id=7)
-                if removal != "legacy_trim":
-                    await cache.mark_id_range_checked(100, 1, 1, topic_id=7)
-                    assert await cache.get_latest_full_export_artifact(100, 7, 4, 3) is None
-                await send(4)
-                assert delivered[1] == "20250102 row-2\n20250103 row-3\n20250104 row-4\n"
+        async with cache.protect_export(100, 7):
+            assert await cache.count_messages(100, 1, 1, topic_id=7) == 0
+            # One new post, and the newly read historical gap is now empty.
+            await cache.store_messages(100, rows(4), topic_id=7)
+            if removal != "legacy_trim":
+                await cache.mark_id_range_checked(100, 1, 1, topic_id=7)
+                assert await cache.get_latest_full_export_artifact(100, 7, 4, 3) is None
+            await send(4, b"20250102 row-2\n20250103 row-3\n20250104 row-4\n")
     finally:
-        config_patch.stop()
         await cache.close()
 
 
-@pytest.mark.parametrize("fail_at", ["initial", "append", "never"])
-async def test_incremental_reserve_is_rechecked_before_writing_a_large_row(tmp_path, monkeypatch, fail_at):
-    from types import SimpleNamespace
-    from pathlib import Path
-
-    base = tmp_path / "existing.txt"
-    base.write_bytes(b"first")
-    cache = _LineCache(lines=[None, "next row"], latest_artifact=(str(base), 5, 10, 1))
-    context = {"chat_id": 100, "topic_id": 0, "coverage_max_id": 11, "message_count": 2}
-    client, patcher = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
-    monkeypatch.setattr(java_client, "_DISK_FREE_CHECK_INTERVAL_BYTES", 8)
-    checks = MagicMock(side_effect=[fail_at != "initial", fail_at != "append"])
-    monkeypatch.setattr(client, "_has_free_disk_for_write", checks)
+async def wait_for_extension(task, tmp_path, minimum):
     try:
-        request = client._try_extend_full_export_artifact(SimpleNamespace(task_id="copy"), cache, context)
+        async with asyncio.timeout(15):
+            while not task.done():
+                if any(path.stat().st_size >= minimum for path in tmp_path.glob("tg_direct_inc_*")):
+                    return
+                await asyncio.sleep(0)
+    except TimeoutError:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+    await task
+    pytest.fail(f"Extension finished without a visible write of {minimum} bytes")
+
+
+@pytest.mark.parametrize("fail_at", ["initial", "append", "never"])
+async def test_incremental_reserve_is_rechecked_before_writing_a_large_row(tmp_path, fail_at, direct_cache, java_api):
+    unit = 1024 * 1024
+    base = tmp_path / "existing.txt"
+    prefix = b"x" * unit
+    base.write_bytes(prefix)
+    # Each formatted row occupies exactly 4 KiB, including date, space and newline.
+    text = "t" * (4096 - 10)
+    count = java_client._DISK_FREE_CHECK_INTERVAL_BYTES // 4096
+    rows = [direct_row(10)] + [direct_row(i, text) for i in range(11, 11 + count)]
+    assert await direct_cache.store_messages(100, rows) == len(rows)
+    assert await direct_cache.save_full_export_artifact(100, 0, 10, 1, str(base)) is not None
+    reserve = shutil.disk_usage(tmp_path).total // unit + 1
+    with worker_settings(EXPORT_MIN_FREE_DISK_MB=reserve if fail_at == "initial" else 1) as settings:
+        task = asyncio.create_task(java_api._try_extend_full_export_artifact(
+            direct_payload("copy", rows), direct_cache, full_context(rows[-1].id, len(rows))
+        ))
+        if fail_at == "append":
+            await wait_for_extension(task, tmp_path, len(prefix))
+            settings.EXPORT_MIN_FREE_DISK_MB = reserve
         if fail_at == "never":
-            result = Path(await request)
-            assert result.read_bytes() == b"first\nnext row\n"
+            result = Path(await task)
+            assert result.read_bytes() == prefix + b"\n" + (b"20260609 " + text.encode() + b"\n") * count
             result.unlink()
         else:
-            with pytest.raises(OSError):
-                await request
-        assert checks.call_count == (1 if fail_at == "initial" else 2)
-        assert base.read_bytes() == b"first"
-        assert not list(tmp_path.glob("tg_direct_inc_*"))
-    finally:
-        patcher.stop()
+            reason = ("Not enough free disk space to extend export" if fail_at == "initial"
+                      else "Export extension exhausted the disk reserve")
+            with pytest.raises(OSError, match=reason):
+                await task
+    assert base.read_bytes() == prefix
+    assert not list(tmp_path.glob("tg_direct_inc_*"))
 
 
 @pytest.mark.parametrize("content", ["abcdef", "abcdёж"])
@@ -2599,37 +2619,34 @@ async def test_only_the_last_confirmed_part_commits_the_entire_document(tmp_path
 
 
 @pytest.mark.parametrize("stage", ["copy_prefix", "append_rows", "split", "scan_blank"])
-async def test_local_file_scans_observe_queued_stop_and_discard_partial_output(tmp_path, stage):
-    import asyncio
-    from types import SimpleNamespace
-
-    client, patcher = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
+async def test_local_file_scans_observe_queued_stop_and_discard_partial_output(tmp_path, stage, direct_cache, java_api):
     src = tmp_path / "original.txt"
     data = {"copy_prefix": b"x" * (2 * 1024 * 1024), "append_rows": b"prefix\n",
             "split": b"m\n" * 4096, "scan_blank": b" " * (2 * 1024 * 1024)}[stage]
     src.write_bytes(data)
     published_parts = []
 
-    async def work():
-        if stage in ("copy_prefix", "append_rows"):
-            cache = _LineCache(lines=[None] * 4096 if stage == "append_rows" else [],
-                               latest_artifact=(str(src), len(data), 10, 1))
-            context = dict(chat_id=100, topic_id=0, coverage_max_id=11, message_count=2)
-            return await client._try_extend_full_export_artifact(SimpleNamespace(task_id="resume"), cache, context)
-        if stage == "scan_blank":
-            return await client._file_is_effectively_empty(str(src))
-        async for part in client._split_file_by_size(str(src), len(data) + 1):
+    async def split():
+        async for part in java_api._split_file_by_size(str(src), len(data) + 1):
             published_parts.append(part)
             os.unlink(part)
 
-    try:
-        task = asyncio.create_task(work())
-        # The scan begins first; stopping it must NOT require finishing the entire file.
+    if stage in ("copy_prefix", "append_rows"):
+        direct_cache.artifact_max_bytes = 4 * 1024 * 1024
+        rows = [direct_row(i, "tail") for i in range(10, 4107 if stage == "append_rows" else 12)]
+        assert await direct_cache.store_messages(100, rows) == len(rows)
+        assert await direct_cache.save_full_export_artifact(100, 0, 10, 1, str(src)) is not None
+        task = asyncio.create_task(java_api._try_extend_full_export_artifact(
+            direct_payload("resume", rows), direct_cache, full_context(rows[-1].id, len(rows))
+        ))
+        await wait_for_extension(task, tmp_path, 1024 * 1024 if stage == "copy_prefix" else len(data) + 1)
+        assert task.cancel()
+    else:
+        task = asyncio.create_task(java_api._file_is_effectively_empty(str(src)) if stage == "scan_blank" else split())
         asyncio.get_running_loop().call_soon(task.cancel)
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        assert published_parts == []
-        assert list(tmp_path.iterdir()) == [src]
-        assert src.read_bytes() == data
-    finally:
-        patcher.stop()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert published_parts == []
+    assert not list(tmp_path.glob("tg_direct_inc_*"))
+    assert not list(tmp_path.glob("tg_part_*"))
+    assert src.read_bytes() == data

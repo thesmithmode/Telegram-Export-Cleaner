@@ -121,13 +121,13 @@ class TestTelegramClientConnection:
     async def test_disconnect_not_connected(self, caplog):
         client = TelegramClient()
         assert client.is_connected is False
-        assert client.client.is_connected is False
+        assert client.client.is_connected is None
 
         with caplog.at_level("ERROR", logger="pyrogram_client"):
             await client.disconnect()
 
         assert client.is_connected is False
-        assert client.client.is_connected is False
+        assert client.client.is_connected is None
         assert not caplog.records
 
 class TestTelegramClientVerifyAccess:
@@ -272,7 +272,7 @@ class TestTelegramClientVerifyAccess:
         async def _empty_dialog_gen(*args, **kwargs):
             dialog_kwargs.update(kwargs)
             return
-            yield  # noqa: make it an async generator
+            yield  # make it an async generator
         mock_pyrogram.get_dialogs = _empty_dialog_gen
         mock_pyrogram.invoke = AsyncMock(return_value=MagicMock())
         client.client = mock_pyrogram
@@ -316,7 +316,7 @@ class TestTelegramClientVerifyAccess:
 
         async def _empty_dialog_gen(*args, **kwargs):
             return
-            yield  # noqa: make it an async generator
+            yield  # make it an async generator
 
         mock_pyrogram.get_dialogs = _empty_dialog_gen
         mock_pyrogram.invoke = AsyncMock(return_value=MagicMock())

@@ -47,7 +47,8 @@ class LocalMavenRepository:
             f"access_log {self.access_log} evidence;\n"
             f"server {{ listen 127.0.0.1:{self.port}; root {repository}; "
             f"limit_conn per_client 1; limit_conn_status {status if status in (429, 503) else 503}; "
-            "location = /hold { limit_rate 1; } } }\n"
+            # Only the body must stay in flight for the duration of Maven's retries.
+            "location = /hold { limit_rate_after 4k; limit_rate 128; } } }\n"
         )
         self.settings = root / "settings.xml"
         self.settings.write_text(
@@ -400,7 +401,9 @@ class CiGuards(unittest.TestCase):
                        ("MAVEN_OPTS", "MAVEN_ARGS", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS")}
                 with LocalMavenRepository(root, status, parent, child) as repository:
                     if status in (429, 503):
+                        start = time.monotonic()
                         repository.hold_connection(recover)
+                        self.assertLess(time.monotonic() - start, 5, "nginx throttled the response headers")
                     result = subprocess.run(
                         ["bash", OPS / "maven-package.sh", "-U", "-s", str(repository.settings),
                          "-gs", str(repository.settings), "-Djava.net.useSystemProxies=false",

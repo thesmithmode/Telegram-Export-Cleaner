@@ -47,7 +47,7 @@ class ComposeFixture:
         (directory / ".env").write_text(f"IMAGE_TAG={release}\n")
 
     def run(self, commands, *, preflight=True, extra_env=None, root=False):
-        script = f'set -e\nsource "{LIBRARY}"\nsource "{LIBRARY.with_name("cache-deploy.sh")}"\n'
+        script = f'set -eo pipefail\nsource "{LIBRARY}"\nsource "{LIBRARY.with_name("cache-deploy.sh")}"\n'
         if preflight:
             script += "deployment_preflight\n"
         environment = self.env | (extra_env or {})
