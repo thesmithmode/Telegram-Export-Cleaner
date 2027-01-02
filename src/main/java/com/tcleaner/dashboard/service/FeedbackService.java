@@ -82,8 +82,7 @@ public class FeedbackService {
         if (topic == null) return Result.FORBIDDEN;
         if ("reply_button".equals(topic)) {
             long target = Long.parseLong(action.substring(REPLY.length()));
-            return messenger != null && messenger.sendSensitive(target, message, null)
-                    ? Result.SENT : Result.SEND_FAILED;
+            return deliveryResult(messenger != null && messenger.sendSensitive(target, message, null));
         }
         return submit(owner, message, topic);
     }
@@ -92,26 +91,43 @@ public class FeedbackService {
         return submit(botUserId, rawMessage, null);
     }
 
+    sealed interface Preparation permits Notification, Rejected {}
+    record Notification(long sender, long recipient, String text, InlineKeyboardMarkup keyboard)
+            implements Preparation {}
+    record Rejected(Result reason) implements Preparation {}
+
     private Result submit(long botUserId, String rawMessage, String topic) {
+        return switch (prepare(botUserId, rawMessage, topic)) {
+            case Rejected rejected -> rejected.reason();
+            case Notification pending -> complete(pending, messenger.trySendWithKeyboard(
+                    pending.recipient(), pending.text(), pending.keyboard()));
+        };
+    }
+
+    Preparation prepare(long botUserId, String rawMessage, String topic) {
         Objects.requireNonNull(rawMessage, "rawMessage");
         if (messenger == null) {
             log.warn("Feedback rejected (messenger unavailable, bot token missing) botUserId={}", botUserId);
-            return Result.SEND_FAILED;
+            return new Rejected(Result.SEND_FAILED);
         }
         if (botUserId == adminTelegramId) {
             log.info("Feedback FORBIDDEN: admin self-feedback blocked botUserId={}", botUserId);
-            return Result.FORBIDDEN;
+            return new Rejected(Result.FORBIDDEN);
         }
 
         BotUser user = botUsers.findById(botUserId).orElse(null);
         if (topic == null && user != null && user.isFeedbackBlocked()) {
-            return Result.BLOCKED;
+            return new Rejected(Result.BLOCKED);
         }
 
+        return reserve(botUserId, user, rawMessage, topic);
+    }
+
+    Preparation reserve(long botUserId, BotUser user, String rawMessage, String topic) {
         // putIfAbsent — атомарный CAS claim слота, без гонки check-then-act.
         if (rateLimit.putIfAbsent(botUserId, Boolean.TRUE) != null) {
             log.info("Feedback RATE_LIMITED botUserId={}", botUserId);
-            return Result.RATE_LIMITED;
+            return new Rejected(Result.RATE_LIMITED);
         }
 
         String username = user != null ? user.getUsername() : null;
@@ -142,18 +158,24 @@ public class FeedbackService {
             } catch (RuntimeException unavailable) {
                 rateLimit.evict(botUserId);
                 log.warn("Feedback archive unavailable, notification withheld");
-                return Result.SEND_FAILED;
+                return new Rejected(Result.SEND_FAILED);
             }
         }
-        if (!messenger.trySendWithKeyboard(adminTelegramId, text, keyboard)) {
-            // Освобождаем слот: ошибка доставки не расходует лимит пользователя.
-            rateLimit.evict(botUserId);
-            log.warn("Feedback SEND_FAILED: TG API failure для botUserId={}", botUserId);
-            return Result.SEND_FAILED;
-        }
+        return new Notification(botUserId, adminTelegramId, text, keyboard);
+    }
 
-        log.info("Feedback SENT админу: botUserId={} chars={}", botUserId, text.length());
-        return Result.SENT;
+    Result complete(Notification pending, boolean delivered) {
+        if (!delivered) {
+            rateLimit.evict(pending.sender());
+            log.warn("Feedback SEND_FAILED: TG API failure для botUserId={}", pending.sender());
+        } else {
+            log.info("Feedback SENT админу: botUserId={} chars={}", pending.sender(), pending.text().length());
+        }
+        return deliveryResult(delivered);
+    }
+
+    static Result deliveryResult(boolean delivered) {
+        return delivered ? Result.SENT : Result.SEND_FAILED;
     }
 
     /** Both actor and destination must be the configured admin's private chat. */

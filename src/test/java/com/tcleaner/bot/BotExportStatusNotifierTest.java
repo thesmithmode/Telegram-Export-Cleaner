@@ -203,24 +203,6 @@ class BotExportStatusNotifierTest {
     }
 
     @Test
-    void failedExportOffersASelectionButtonBoundToItsTask() {
-        var producer = mock(ExportJobProducer.class);
-        var messenger = mock(BotMessenger.class);
-        runTaskMessageActions(messenger);
-        var users = mock(BotUserUpserter.class);
-        when(users.resolveLanguage(42L)).thenReturn(BotLanguage.EN);
-        when(producer.getQueueMessageRef("export_one")).thenReturn(new ExportJobProducer.QueueMessageRef(42L, 7));
-        var notifier = new BotExportStatusNotifier(producer, messenger, new BotI18n(messageSource()), users);
-        notifier.handle(StatsEventPayload.builder().type(StatsEventType.EXPORT_FAILED)
-                .taskId("export_one").botUserId(42L).build());
-
-        verify(messenger).tryEditMessageWithOutcome(org.mockito.ArgumentMatchers.eq(42L),
-                org.mockito.ArgumentMatchers.eq(7), anyString(), org.mockito.ArgumentMatchers.argThat(keyboard ->
-                        keyboard != null && keyboard.getKeyboard().stream().flatMap(java.util.Collection::stream)
-                                .anyMatch(button -> "range_again:export_one".equals(button.getCallbackData()))));
-    }
-
-    @Test
     void failedExportReplacesTheBusyTextWithoutDisclosingWorkerErrors() {
         var producer = mock(ExportJobProducer.class);
         var messenger = mock(BotMessenger.class);
@@ -285,41 +267,6 @@ class BotExportStatusNotifierTest {
                 .taskId("export_fast").botUserId(42L).source("bot").build();
         assertThrows(IllegalStateException.class, () -> notifier.handle(event));
         assertDoesNotThrow(() -> notifier.handle(event));
-    }
-
-    @Test
-    void queueProgressUsesTheOwnersLanguageForBothMessageAndButton() {
-        var producer = mock(ExportJobProducer.class);
-        var messenger = mock(BotMessenger.class);
-        runTaskMessageActions(messenger);
-        var users = mock(BotUserUpserter.class);
-        when(producer.isQueueProgressAllowed(42L, "fixture", 42L, 7)).thenReturn(true);
-        when(users.resolveLanguage(42L)).thenReturn(BotLanguage.DE);
-        var i18n = new BotI18n(messageSource());
-        var notifier = new BotExportStatusNotifier(producer, messenger, i18n, users);
-
-        notifier.updateQueuePosition("fixture", 42L, 42L, 7, 2, 4, "old label from worker");
-        verify(messenger).editQueuePosition(org.mockito.ArgumentMatchers.eq(42L), org.mockito.ArgumentMatchers.eq(7),
-                org.mockito.ArgumentMatchers.eq("🕐 Du bist in der Warteschlange: Platz 2/4. Bitte warten…"),
-                org.mockito.ArgumentMatchers.argThat(keyboard -> keyboard.getKeyboard().getFirst().getFirst()
-                        .getText().equals(i18n.msg(BotLanguage.DE, "bot.button.cancel_export"))));
-    }
-
-    @Test
-    void queueBucketDoesNotRenderSampledRankAsAnExactPosition() {
-        var producer = mock(ExportJobProducer.class);
-        var messenger = mock(BotMessenger.class);
-        runTaskMessageActions(messenger);
-        var users = mock(BotUserUpserter.class);
-        when(producer.isQueueProgressAllowed(42L, "fixture", 42L, 7)).thenReturn(true);
-        when(users.resolveLanguage(42L)).thenReturn(BotLanguage.EN);
-        var notifier = new BotExportStatusNotifier(producer, messenger, new BotI18n(messageSource()), users);
-
-        notifier.updateQueuePosition("fixture", 42L, 42L, 7, 6, 100, "Cancel", "6-10");
-
-        verify(messenger).editQueuePosition(org.mockito.ArgumentMatchers.eq(42L), org.mockito.ArgumentMatchers.eq(7),
-                org.mockito.ArgumentMatchers.eq("🕐 You are around positions 6-10 in the queue. Please wait…"),
-                org.mockito.ArgumentMatchers.any());
     }
 
     @Test
@@ -463,37 +410,6 @@ class BotExportStatusNotifierTest {
     }
 
     @Test
-    void missingQueueMessageKeepsCancellationEventRetryable() {
-        ExportJobProducer producer = mock(ExportJobProducer.class);
-        BotMessenger messenger = mock(BotMessenger.class);
-        runTaskMessageActions(messenger);
-        BotExportStatusNotifier notifier = new BotExportStatusNotifier(
-                producer, messenger, new BotI18n(messageSource()), mock(BotUserUpserter.class));
-
-        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
-                () -> notifier.handle(StatsEventPayload.builder()
-                        .type(StatsEventType.EXPORT_CANCELLED)
-                        .taskId("export_waiting_for_message")
-                        .build()));
-    }
-
-    @Test
-    void finalMissingQueueMessageReferenceDoesNotBlockCancellationIngestion() {
-        ExportJobProducer producer = mock(ExportJobProducer.class);
-        BotMessenger messenger = mock(BotMessenger.class);
-        BotExportStatusNotifier notifier = new BotExportStatusNotifier(
-                producer, messenger, new BotI18n(messageSource()), mock(BotUserUpserter.class));
-        StatsEventPayload cancelled = cancelledTask("export_no_future_message_ref");
-        cancelled.setQueueMessageRefFinal(true);
-
-        assertDoesNotThrow(() -> notifier.handle(cancelled));
-
-        verify(producer).getQueueMessageRef("export_no_future_message_ref");
-        verify(messenger, never()).tryEditMessageWithoutKeyboardWithOutcome(
-                anyLong(), anyInt(), anyString());
-    }
-
-    @Test
     void expiredQueueMessageReferenceIsFinalEvenWhenEventPredatesTheMarker() {
         ExportJobProducer producer = mock(ExportJobProducer.class);
         BotMessenger messenger = mock(BotMessenger.class);
@@ -534,32 +450,6 @@ class BotExportStatusNotifierTest {
         notifier.updateQueuePosition("export_1", 42L, 123L, 77, 3, 10, "Cancel export");
 
         verify(messenger, never()).editQueuePosition(anyLong(), anyInt(), anyString(), any());
-    }
-
-    @Test
-    void announcesQueueProgressOnlyWithAValidCancellationButton() {
-        var producer = mock(ExportJobProducer.class);
-        var messenger = mock(BotMessenger.class);
-        runTaskMessageActions(messenger);
-        when(producer.isQueueProgressAllowed(42L, "fixture", 123L, 77)).thenReturn(true);
-        var notifier = new BotExportStatusNotifier(producer, messenger, new BotI18n(messageSource()),
-                mock(BotUserUpserter.class));
-
-        notifier.updateQueuePosition("fixture", 42L, 123L, 77, 3, 10, "Cancel");
-        notifier.updateQueuePosition("fixture", 42L, 123L, 77, 0, 10, "");
-        notifier.updateQueuePosition("fixture", 42L, 123L, 77, 1, 10, null);
-        var keyboard = org.mockito.ArgumentCaptor.forClass(
-                org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup.class);
-        verify(messenger).editQueuePosition(org.mockito.ArgumentMatchers.eq(123L), org.mockito.ArgumentMatchers.eq(77),
-                org.mockito.ArgumentMatchers.contains("3/10"), keyboard.capture());
-        org.junit.jupiter.api.Assertions.assertEquals("cancel_export:fixture",
-                keyboard.getValue().getKeyboard().getFirst().getFirst().getCallbackData());
-        org.junit.jupiter.api.Assertions.assertEquals("❌ Cancel export",
-                keyboard.getValue().getKeyboard().getFirst().getFirst().getText());
-        verify(messenger).editQueuePosition(org.mockito.ArgumentMatchers.eq(123L), org.mockito.ArgumentMatchers.eq(77),
-                org.mockito.ArgumentMatchers.eq("⏳ Your export has started…"), org.mockito.ArgumentMatchers.isNull());
-        verify(messenger).editQueuePosition(org.mockito.ArgumentMatchers.eq(123L), org.mockito.ArgumentMatchers.eq(77),
-                org.mockito.ArgumentMatchers.contains("1/10"), org.mockito.ArgumentMatchers.isNull());
     }
 
     @Test

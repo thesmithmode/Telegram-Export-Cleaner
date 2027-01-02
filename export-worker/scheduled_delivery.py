@@ -97,15 +97,21 @@ def confirmed_ids(response, count):
         return None
     try:
         body = response.json()
-        result = body.get('result') if isinstance(body, dict) and body.get('ok') is True else None
-        if count == 1:
-            result = [result]
-        if not isinstance(result, list) or len(result) != count:
-            return None
-        ids = [item.get('message_id') if isinstance(item, dict) else None for item in result]
-        return ids if all(type(i) is int and i > 0 for i in ids) and len(set(ids)) == count else None
     except (ValueError, TypeError):
         return None
+    return confirmed_message_ids(response.status_code, body, count)
+
+
+def confirmed_message_ids(status, body, count):
+    if status != 200:
+        return None
+    result = body.get('result') if isinstance(body, dict) and body.get('ok') is True else None
+    if count == 1:
+        result = [result]
+    if not isinstance(result, list) or len(result) != count:
+        return None
+    ids = [item.get('message_id') if isinstance(item, dict) else None for item in result]
+    return ids if all(type(i) is int and i > 0 for i in ids) and len(set(ids)) == count else None
 
 
 def delivery_options(result):

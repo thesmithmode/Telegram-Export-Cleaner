@@ -1,9 +1,9 @@
 """The first Telegram document must carry the recap button."""
 import json
-from types import SimpleNamespace
 import httpx
 import pytest
 import java_client
+from models import ExportRequest
 
 
 @pytest.mark.parametrize("size", [12, 1048575, 1048576])
@@ -31,8 +31,8 @@ async def test_first_document_has_recap_or_size_notice(tmp_path, monkeypatch, si
             return httpx.Response(200, json={"ok": True})
         raise AssertionError(route)
 
-    payload = SimpleNamespace(source="bot", subscription_id=None, user_id=42,
-                              user_chat_id=42, task_id="synthetic", language="ru")
+    payload = ExportRequest(source="bot", subscription_id=None, user_id=42,
+                            user_chat_id=42, chat_id=42, task_id="synthetic", language="ru")
     client = java_client.JavaBotClient()
     await client.aclose()
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:

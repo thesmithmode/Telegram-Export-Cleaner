@@ -22,6 +22,14 @@ deployment_check_rollback_key() {
   fi
 }
 
+deployment_compose_version_supported() {
+  local version=${1#v}
+  local minimum=2.39.4
+  # Ubuntu appends package metadata, e.g. +ds1-0ubuntu1~24.04.1.
+  [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+][A-Za-z0-9.~-]+)?$ ]] &&
+    [[ "$(printf '%s\n' "$minimum" "${version%%+*}" | sort -V | head -n 1)" == "$minimum" ]]
+}
+
 deployment_preflight() {
   local version
   local minimum=2.39.4
@@ -31,10 +39,7 @@ deployment_preflight() {
     echo "FAIL: Docker Compose $minimum or newer is required" >&2
     return 1
   fi
-  version=${version#v}
-  # Ubuntu appends package metadata, e.g. +ds1-0ubuntu1~24.04.1.
-  if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+][A-Za-z0-9.~-]+)?$ ]] ||
-     [[ "$(printf '%s\n' "$minimum" "${version%%+*}" | sort -V | head -n 1)" != "$minimum" ]]; then
+  if ! deployment_compose_version_supported "$version"; then
     echo "FAIL: Docker Compose $minimum or newer is required" >&2
     return 1
   fi
@@ -70,6 +75,10 @@ deployment_start_candidate_worker() {
   [[ "$(docker inspect --format '{{.Id}}' telegram-export-worker)" == "$expected" ]] || return 1
   "$@" start python-worker || return 1
   [[ "$(docker inspect --format '{{.Id}}' telegram-export-worker)" == "$expected" ]]
+}
+
+deployment_worker_never_started() {
+  [[ ${1:-} == 'created 0001-01-01T00:00:00Z' ]]
 }
 
 deployment_promote() {
@@ -116,8 +125,13 @@ deployment_check_dashboard() (
 # Check the actual bind mounts, including stopped containers. No previous
 # containers is the first-install case. Docker errors must not look like it.
 deployment_check_data_mounts() {
-  local base=$1 containers name directory destination source
+  local base=$1 containers
   containers=$(docker ps -a --format '{{.Names}}') || return 1
+  deployment_check_data_mounts_inventory "$base" "$containers"
+}
+
+deployment_check_data_mounts_inventory() {
+  local base=$1 containers=$2 name directory destination source
   # Only an actual first install may start with a missing ledger.
   if grep -Fxq telegram-export-java-bot <<< "$containers"; then
     local previous_path
@@ -138,6 +152,11 @@ deployment_check_data_mounts() {
   else
     export REQUIRE_DASHBOARD_DB="${REQUIRE_DASHBOARD_DB:-0}"
   fi
+  deployment_check_data_mount_bindings "$base" "$containers"
+}
+
+deployment_check_data_mount_bindings() {
+  local base=$1 containers=$2 name directory destination source
   while read -r name directory destination; do
     if ! grep -Fxq "$name" <<< "$containers"; then
       continue

@@ -38,7 +38,10 @@ public class BotUserLocaleResolver implements LocaleResolver {
                 return stored;
             }
         }
-        Locale fromHeader = request.getLocale();
+        return headerOrDefault(request.getLocale(), defaultLocale);
+    }
+
+    static Locale headerOrDefault(Locale fromHeader, Locale defaultLocale) {
         if (fromHeader != null) {
             Locale normalized = BotLanguage.fromCode(fromHeader.getLanguage())
                     .map(BotLanguage::getLocale)

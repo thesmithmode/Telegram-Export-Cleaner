@@ -1,5 +1,9 @@
 package com.tcleaner.dashboard.web;
 
+import org.junit.jupiter.api.extension.RegisterExtension;
+import com.tcleaner.dashboard.DashboardHttp;
+import com.tcleaner.dashboard.DashboardHttpTest;
+import com.tcleaner.dashboard.DashboardDatabase;
 import com.tcleaner.dashboard.DashboardTestUsers;
 import com.tcleaner.dashboard.auth.DashboardUserDetails;
 import com.tcleaner.dashboard.domain.BotUser;
@@ -13,38 +17,24 @@ import com.tcleaner.dashboard.repository.ExportEventRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
-import jakarta.persistence.EntityManager;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
-import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.cache.CacheManager;
-import org.springframework.test.web.servlet.MockMvc;
-import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
 
-import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
  * RBAC-matrix интеграционные тесты {@code /dashboard/api/**}.
- * Использует {@code SecurityMockMvcRequestPostProcessors.user(...)} для подстановки
- * {@link DashboardUserDetails} в SecurityContext (нельзя обычным {@code @WithMockUser},
- * т.к. он создаёт generic-principal без {@code botUserId}).
  */
-@SpringBootTest
-@AutoConfigureMockMvc
-@Transactional
+@DashboardHttpTest
 @DisplayName("DashboardApiController")
 class DashboardApiControllerTest {
 
-    @Autowired private MockMvc mockMvc;
+    @RegisterExtension final DashboardHttp http = new DashboardHttp();
+    @RegisterExtension final DashboardDatabase database = new DashboardDatabase();
     @Autowired private BotUserRepository botUserRepo;
     @Autowired private ChatRepository chatRepo;
     @Autowired private ExportEventRepository eventRepo;
-    @Autowired private EntityManager em;
     @Autowired private CacheManager cacheManager;
 
 
@@ -76,7 +66,6 @@ class DashboardApiControllerTest {
                 Instant.parse("2026-04-12T12:00:00Z"), ExportStatus.COMPLETED, 200L, 2000L));
         eventRepo.save(event("t3", 2L, chat.getId(),
                 Instant.parse("2026-04-14T12:00:00Z"), ExportStatus.FAILED, 50L, 500L));
-        em.flush();
         cacheManager.getCacheNames().forEach(n -> cacheManager.getCache(n).clear());
     }
 
@@ -85,20 +74,21 @@ class DashboardApiControllerTest {
     @Test
     @DisplayName("/me для ADMIN: role=ADMIN, botUserId=null")
     void meAdmin() throws Exception {
-        mockMvc.perform(get("/dashboard/api/me").with(user(ADMIN)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.username").value("admin"))
-                .andExpect(jsonPath("$.role").value("ADMIN"))
-                .andExpect(jsonPath("$.botUserId").value(org.hamcrest.Matchers.nullValue()));
+        http.as(ADMIN).get().uri("/dashboard/api/me").exchange()
+                .expectStatus().isOk()
+                .expectBody().jsonPath("$.username").isEqualTo("admin")
+                .jsonPath("$.role").isEqualTo("ADMIN")
+                .jsonPath("$.botUserId").hasJsonPath()
+                .jsonPath("$.botUserId").doesNotExist();
     }
 
     @Test
     @DisplayName("/me для USER: role=USER, botUserId=1")
     void meUser() throws Exception {
-        mockMvc.perform(get("/dashboard/api/me").with(DashboardTestUsers.controllerPrincipal(USER_1)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.role").value("USER"))
-                .andExpect(jsonPath("$.botUserId").value(1));
+        http.controllers().as(USER_1).get().uri("/dashboard/api/me").exchange()
+                .expectStatus().isOk()
+                .expectBody().jsonPath("$.role").isEqualTo("USER")
+                .jsonPath("$.botUserId").isEqualTo(1);
     }
 
     // ─── /stats/overview ─────────────────────────────────────────────────────
@@ -106,51 +96,41 @@ class DashboardApiControllerTest {
     @Test
     @DisplayName("ADMIN: /overview без userId — суммирует всех")
     void overviewAdminNoFilter() throws Exception {
-        mockMvc.perform(get("/dashboard/api/stats/overview")
-                        .param("period", "custom")
-                        .param("from", "2026-04-08")
-                        .param("to", "2026-04-15")
-                        .with(user(ADMIN)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.totalExports").value(3))
-                .andExpect(jsonPath("$.totalMessages").value(350));
+        http.as(ADMIN).get()
+                .uri("/dashboard/api/stats/overview?period={p0}&from={p1}&to={p2}", "custom", "2026-04-08", "2026-04-15")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody().jsonPath("$.totalExports").isEqualTo(3)
+                .jsonPath("$.totalMessages").isEqualTo(350);
     }
 
     @Test
     @DisplayName("ADMIN: /overview?userId=2 — только bob")
     void overviewAdminFilteredByUser() throws Exception {
-        mockMvc.perform(get("/dashboard/api/stats/overview")
-                        .param("period", "custom")
-                        .param("from", "2026-04-08")
-                        .param("to", "2026-04-15")
-                        .param("userId", "2")
-                        .with(user(ADMIN)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.totalExports").value(1));
+        http.as(ADMIN).get()
+                .uri("/dashboard/api/stats/overview?period={p0}&from={p1}&to={p2}&userId={p3}", "custom", "2026-04-08", "2026-04-15", "2")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody().jsonPath("$.totalExports").isEqualTo(1);
     }
 
     @Test
     @DisplayName("USER: /overview — всегда своя статистика")
     void overviewUserOnlyOwn() throws Exception {
-        mockMvc.perform(get("/dashboard/api/stats/overview")
-                        .param("period", "custom")
-                        .param("from", "2026-04-08")
-                        .param("to", "2026-04-15")
-                        .with(DashboardTestUsers.controllerPrincipal(USER_1)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.totalExports").value(2));
+        http.controllers().as(USER_1).get()
+                .uri("/dashboard/api/stats/overview?period={p0}&from={p1}&to={p2}", "custom", "2026-04-08", "2026-04-15")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody().jsonPath("$.totalExports").isEqualTo(2);
     }
 
     @Test
     @DisplayName("USER: /overview?userId=2 — 403 (чужой id)")
     void overviewUserForbiddenOnOtherId() throws Exception {
-        mockMvc.perform(get("/dashboard/api/stats/overview")
-                        .param("period", "custom")
-                        .param("from", "2026-04-08")
-                        .param("to", "2026-04-15")
-                        .param("userId", "2")
-                        .with(DashboardTestUsers.controllerPrincipal(USER_1)))
-                .andExpect(status().isForbidden());
+        http.controllers().as(USER_1).get()
+                .uri("/dashboard/api/stats/overview?period={p0}&from={p1}&to={p2}&userId={p3}", "custom", "2026-04-08", "2026-04-15", "2")
+                .exchange()
+                .expectStatus().isForbidden();
     }
 
     // ─── /stats/users (ADMIN-only) ───────────────────────────────────────────
@@ -158,10 +138,9 @@ class DashboardApiControllerTest {
     @Test
     @DisplayName("ADMIN: /stats/users — список юзеров")
     void usersListAdmin() throws Exception {
-        mockMvc.perform(get("/dashboard/api/stats/users").with(user(ADMIN)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$", org.hamcrest.Matchers.hasSize(
-                        org.hamcrest.Matchers.greaterThanOrEqualTo(2))));
+        http.as(ADMIN).get().uri("/dashboard/api/stats/users").exchange()
+                .expectStatus().isOk()
+                .expectBody().jsonPath("$").value(items -> org.assertj.core.api.Assertions.assertThat((java.util.List<?>) items).hasSizeGreaterThanOrEqualTo(2));
     }
 
 
@@ -170,19 +149,18 @@ class DashboardApiControllerTest {
     void usersListAdminEmpty() throws Exception {
         eventRepo.deleteAll();
         botUserRepo.deleteAll();
-        em.flush();
         cacheManager.getCacheNames().forEach(n -> cacheManager.getCache(n).clear());
 
-        mockMvc.perform(get("/dashboard/api/stats/users").with(user(ADMIN)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$", org.hamcrest.Matchers.hasSize(0)));
+        http.as(ADMIN).get().uri("/dashboard/api/stats/users").exchange()
+                .expectStatus().isOk()
+                .expectBody().jsonPath("$").value(items -> org.assertj.core.api.Assertions.assertThat((java.util.List<?>) items).hasSize(0));
     }
 
     @Test
     @DisplayName("USER: /stats/users — 403 (URL-guard в security config)")
     void usersListUserForbidden() throws Exception {
-        mockMvc.perform(get("/dashboard/api/stats/users").with(user(USER_1)))
-                .andExpect(status().isForbidden());
+        http.as(USER_1).get().uri("/dashboard/api/stats/users").exchange()
+                .expectStatus().isForbidden();
     }
 
     // ─── /stats/user/{botUserId} ─────────────────────────────────────────────
@@ -190,24 +168,24 @@ class DashboardApiControllerTest {
     @Test
     @DisplayName("ADMIN: /stats/user/1 — деталь alice")
     void userDetailAdmin() throws Exception {
-        mockMvc.perform(get("/dashboard/api/stats/user/1").with(user(ADMIN)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.username").value("alice"));
+        http.as(ADMIN).get().uri("/dashboard/api/stats/user/1").exchange()
+                .expectStatus().isOk()
+                .expectBody().jsonPath("$.username").isEqualTo("alice");
     }
 
     @Test
     @DisplayName("USER_1: /stats/user/1 — свои данные, 200")
     void userDetailUserOwn() throws Exception {
-        mockMvc.perform(get("/dashboard/api/stats/user/1").with(DashboardTestUsers.controllerPrincipal(USER_1)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.username").value("alice"));
+        http.controllers().as(USER_1).get().uri("/dashboard/api/stats/user/1").exchange()
+                .expectStatus().isOk()
+                .expectBody().jsonPath("$.username").isEqualTo("alice");
     }
 
     @Test
     @DisplayName("USER_1: /stats/user/2 — чужие данные, 403")
     void userDetailUserForbidden() throws Exception {
-        mockMvc.perform(get("/dashboard/api/stats/user/2").with(DashboardTestUsers.controllerPrincipal(USER_1)))
-                .andExpect(status().isForbidden());
+        http.controllers().as(USER_1).get().uri("/dashboard/api/stats/user/2").exchange()
+                .expectStatus().isForbidden();
     }
 
     // ─── /stats/chats ────────────────────────────────────────────────────────
@@ -215,13 +193,11 @@ class DashboardApiControllerTest {
     @Test
     @DisplayName("ADMIN: /stats/chats — три экспорта в чате")
     void chatsAdmin() throws Exception {
-        mockMvc.perform(get("/dashboard/api/stats/chats")
-                        .param("period", "custom")
-                        .param("from", "2026-04-08")
-                        .param("to", "2026-04-15")
-                        .with(user(ADMIN)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$[0].exportCount").value(3));
+        http.as(ADMIN).get()
+                .uri("/dashboard/api/stats/chats?period={p0}&from={p1}&to={p2}", "custom", "2026-04-08", "2026-04-15")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody().jsonPath("$[0].exportCount").isEqualTo(3);
     }
 
     // ─── /stats/timeseries ───────────────────────────────────────────────────
@@ -229,103 +205,79 @@ class DashboardApiControllerTest {
     @Test
     @DisplayName("ADMIN: /stats/timeseries?metric=exports — все 8 дней (пустые = 0)")
     void timeSeriesAdmin() throws Exception {
-        mockMvc.perform(get("/dashboard/api/stats/timeseries")
-                        .param("period", "custom")
-                        .param("from", "2026-04-08")
-                        .param("to", "2026-04-15")
-                        .param("metric", "exports")
-                        .with(user(ADMIN)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$", org.hamcrest.Matchers.hasSize(8)));
+        http.as(ADMIN).get()
+                .uri("/dashboard/api/stats/timeseries?period={p0}&from={p1}&to={p2}&metric={p3}", "custom", "2026-04-08", "2026-04-15", "exports")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody().jsonPath("$").value(items -> org.assertj.core.api.Assertions.assertThat((java.util.List<?>) items).hasSize(8));
     }
 
     @Test
     @DisplayName("/stats/timeseries?granularity=bogus — 400")
     void timeSeriesBadGranularity() throws Exception {
-        mockMvc.perform(get("/dashboard/api/stats/timeseries")
-                        .param("period", "custom")
-                        .param("from", "2026-04-08")
-                        .param("to", "2026-04-15")
-                        .param("granularity", "bogus")
-                        .with(user(ADMIN)))
-                .andExpect(status().isBadRequest());
+        http.as(ADMIN).get()
+                .uri("/dashboard/api/stats/timeseries?period={p0}&from={p1}&to={p2}&granularity={p3}", "custom", "2026-04-08", "2026-04-15", "bogus")
+                .exchange()
+                .expectStatus().isBadRequest();
     }
 
     @Test
     @DisplayName("/stats/timeseries?granularity=day — 200, явное day grouping")
     void timeSeriesGranularityDay() throws Exception {
-        mockMvc.perform(get("/dashboard/api/stats/timeseries")
-                        .param("period", "custom")
-                        .param("from", "2026-04-08")
-                        .param("to", "2026-04-15")
-                        .param("granularity", "day")
-                        .with(user(ADMIN)))
-                .andExpect(status().isOk());
+        http.as(ADMIN).get()
+                .uri("/dashboard/api/stats/timeseries?period={p0}&from={p1}&to={p2}&granularity={p3}", "custom", "2026-04-08", "2026-04-15", "day")
+                .exchange()
+                .expectStatus().isOk();
     }
 
     @Test
     @DisplayName("/stats/timeseries?granularity=week — 200, week grouping")
     void timeSeriesGranularityWeek() throws Exception {
-        mockMvc.perform(get("/dashboard/api/stats/timeseries")
-                        .param("period", "custom")
-                        .param("from", "2026-04-08")
-                        .param("to", "2026-04-15")
-                        .param("granularity", "week")
-                        .with(user(ADMIN)))
-                .andExpect(status().isOk());
+        http.as(ADMIN).get()
+                .uri("/dashboard/api/stats/timeseries?period={p0}&from={p1}&to={p2}&granularity={p3}", "custom", "2026-04-08", "2026-04-15", "week")
+                .exchange()
+                .expectStatus().isOk();
     }
 
     @Test
     @DisplayName("/stats/timeseries?granularity=month — 200, month grouping")
     void timeSeriesGranularityMonth() throws Exception {
-        mockMvc.perform(get("/dashboard/api/stats/timeseries")
-                        .param("period", "custom")
-                        .param("from", "2026-04-08")
-                        .param("to", "2026-04-15")
-                        .param("granularity", "month")
-                        .with(user(ADMIN)))
-                .andExpect(status().isOk());
+        http.as(ADMIN).get()
+                .uri("/dashboard/api/stats/timeseries?period={p0}&from={p1}&to={p2}&granularity={p3}", "custom", "2026-04-08", "2026-04-15", "month")
+                .exchange()
+                .expectStatus().isOk();
     }
 
     @Test
     @DisplayName("/stats/timeseries?granularity=auto — 200, дефолтная (base granularity сохранена)")
     void timeSeriesGranularityAuto() throws Exception {
-        mockMvc.perform(get("/dashboard/api/stats/timeseries")
-                        .param("period", "custom")
-                        .param("from", "2026-04-08")
-                        .param("to", "2026-04-15")
-                        .param("granularity", "auto")
-                        .with(user(ADMIN)))
-                .andExpect(status().isOk());
+        http.as(ADMIN).get()
+                .uri("/dashboard/api/stats/timeseries?period={p0}&from={p1}&to={p2}&granularity={p3}", "custom", "2026-04-08", "2026-04-15", "auto")
+                .exchange()
+                .expectStatus().isOk();
     }
 
     @Test
     @DisplayName("/stats/timeseries?granularity= (пустая строка) — 200, ранний выход из overrideGranularity")
     void timeSeriesGranularityBlank() throws Exception {
-        mockMvc.perform(get("/dashboard/api/stats/timeseries")
-                        .param("period", "custom")
-                        .param("from", "2026-04-08")
-                        .param("to", "2026-04-15")
-                        .param("granularity", "  ")
-                        .with(user(ADMIN)))
-                .andExpect(status().isOk());
+        http.as(ADMIN).get()
+                .uri("/dashboard/api/stats/timeseries?period={p0}&from={p1}&to={p2}&granularity={p3}", "custom", "2026-04-08", "2026-04-15", "  ")
+                .exchange()
+                .expectStatus().isOk();
     }
 
     @Test
     @DisplayName("/stats/users?period=all → topUsers (без period filter)")
     void usersAllBranch() throws Exception {
-        mockMvc.perform(get("/dashboard/api/stats/users")
-                        .param("period", "all")
-                        .with(user(ADMIN)))
-                .andExpect(status().isOk());
+        http.as(ADMIN).get().uri("/dashboard/api/stats/users?period={p0}", "all").exchange()
+                .expectStatus().isOk();
     }
 
     @Test
     @DisplayName("/stats/users без period → topUsers (period==null branch)")
     void usersNoPeriodBranch() throws Exception {
-        mockMvc.perform(get("/dashboard/api/stats/users")
-                        .with(user(ADMIN)))
-                .andExpect(status().isOk());
+        http.as(ADMIN).get().uri("/dashboard/api/stats/users").exchange()
+                .expectStatus().isOk();
     }
 
     // ─── /stats/status-breakdown ─────────────────────────────────────────────
@@ -333,14 +285,12 @@ class DashboardApiControllerTest {
     @Test
     @DisplayName("ADMIN: /stats/status-breakdown — COMPLETED=2, FAILED=1")
     void statusBreakdownAdmin() throws Exception {
-        mockMvc.perform(get("/dashboard/api/stats/status-breakdown")
-                        .param("period", "custom")
-                        .param("from", "2026-04-08")
-                        .param("to", "2026-04-15")
-                        .with(user(ADMIN)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.COMPLETED").value(2))
-                .andExpect(jsonPath("$.FAILED").value(1));
+        http.as(ADMIN).get()
+                .uri("/dashboard/api/stats/status-breakdown?period={p0}&from={p1}&to={p2}", "custom", "2026-04-08", "2026-04-15")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody().jsonPath("$.COMPLETED").isEqualTo(2)
+                .jsonPath("$.FAILED").isEqualTo(1);
     }
 
     // ─── /stats/recent ───────────────────────────────────────────────────────
@@ -348,38 +298,34 @@ class DashboardApiControllerTest {
     @Test
     @DisplayName("ADMIN: /stats/recent — 3 записи DESC по started_at")
     void eventsAdmin() throws Exception {
-        mockMvc.perform(get("/dashboard/api/stats/recent").with(user(ADMIN)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$", org.hamcrest.Matchers.hasSize(3)))
-                .andExpect(jsonPath("$[0].taskId").value("t3"));
+        http.as(ADMIN).get().uri("/dashboard/api/stats/recent").exchange()
+                .expectStatus().isOk()
+                .expectBody().jsonPath("$").value(items -> org.assertj.core.api.Assertions.assertThat((java.util.List<?>) items).hasSize(3))
+                .jsonPath("$[0].taskId").isEqualTo("t3");
     }
 
     @Test
     @DisplayName("USER_1: /stats/recent — только свои 2 записи")
     void eventsUserOnlyOwn() throws Exception {
-        mockMvc.perform(get("/dashboard/api/stats/recent").with(DashboardTestUsers.controllerPrincipal(USER_1)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$", org.hamcrest.Matchers.hasSize(2)));
+        http.controllers().as(USER_1).get().uri("/dashboard/api/stats/recent").exchange()
+                .expectStatus().isOk()
+                .expectBody().jsonPath("$").value(items -> org.assertj.core.api.Assertions.assertThat((java.util.List<?>) items).hasSize(2));
     }
 
     @Test
     @DisplayName("USER_1: /stats/recent?userId=2 — 403")
     void eventsUserForbidden() throws Exception {
-        mockMvc.perform(get("/dashboard/api/stats/recent")
-                        .param("userId", "2")
-                        .with(DashboardTestUsers.controllerPrincipal(USER_1)))
-                .andExpect(status().isForbidden());
+        http.controllers().as(USER_1).get().uri("/dashboard/api/stats/recent?userId={p0}", "2").exchange()
+                .expectStatus().isForbidden();
     }
 
     @Test
     @DisplayName("ADMIN: /stats/recent?status=FAILED — только 1 запись")
     void eventsFilterByStatus() throws Exception {
-        mockMvc.perform(get("/dashboard/api/stats/recent")
-                        .param("status", "FAILED")
-                        .with(user(ADMIN)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$", org.hamcrest.Matchers.hasSize(1)))
-                .andExpect(jsonPath("$[0].status").value("FAILED"));
+        http.as(ADMIN).get().uri("/dashboard/api/stats/recent?status={p0}", "FAILED").exchange()
+                .expectStatus().isOk()
+                .expectBody().jsonPath("$").value(items -> org.assertj.core.api.Assertions.assertThat((java.util.List<?>) items).hasSize(1))
+                .jsonPath("$[0].status").isEqualTo("FAILED");
     }
 
     // ─── Bad params ──────────────────────────────────────────────────────────
@@ -387,11 +333,10 @@ class DashboardApiControllerTest {
     @Test
     @DisplayName("/stats/timeseries?from=bad-date → 400")
     void badDateParam() throws Exception {
-        mockMvc.perform(get("/dashboard/api/stats/timeseries")
-                        .param("period", "custom")
-                        .param("from", "not-a-date")
-                        .with(user(ADMIN)))
-                .andExpect(status().isBadRequest());
+        http.as(ADMIN).get()
+                .uri("/dashboard/api/stats/timeseries?period={p0}&from={p1}", "custom", "not-a-date")
+                .exchange()
+                .expectStatus().isBadRequest();
     }
 
     private ExportEvent event(String taskId, long botUserId, long chatRefId,

@@ -12,6 +12,29 @@ def _msg(msg_id: int, iso_date: str) -> ExportedMessage:
 
 
 @pytest.mark.asyncio
+async def test_disconnected_telegram_never_marks_date_coverage(tmp_path):
+    from main import ExportWorker
+    from models import ExportRequest
+    from pyrogram_client import TelegramClient
+
+    worker = ExportWorker()
+    worker.telegram_client = TelegramClient()
+    worker.message_cache = MessageCache(db_path=str(tmp_path / "disconnected.db"))
+    await worker.message_cache.initialize()
+    job = ExportRequest(task_id="disconnected", user_id=1, chat_id=789,
+                        from_date="2025-01-01", to_date="2025-01-02")
+    try:
+        with pytest.raises(RuntimeError, match="Not connected to Telegram"):
+            await worker._export_with_date_cache(job)
+        assert await worker.message_cache.get_cached_date_ranges(789) == []
+        assert await worker.message_cache.get_missing_date_ranges(789, "2025-01-01", "2025-01-02") == [
+            ("2025-01-01", "2025-01-02")
+        ]
+    finally:
+        await worker.message_cache.close()
+
+
+@pytest.mark.asyncio
 async def test_partial_day_batch_does_not_hide_wider_date_request(tmp_path):
     cache = MessageCache(db_path=str(tmp_path / "dates.db"))
     await cache.initialize()

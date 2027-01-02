@@ -1,92 +1,86 @@
 package com.tcleaner.dashboard.web;
 
+import com.tcleaner.dashboard.DashboardDatabase;
+import com.tcleaner.dashboard.DashboardHttp;
+import com.tcleaner.dashboard.DashboardHttpTest;
 import com.tcleaner.dashboard.DashboardTestUsers;
-import com.tcleaner.dashboard.auth.DashboardUserDetails;
+import com.tcleaner.dashboard.domain.Chat;
+import com.tcleaner.dashboard.repository.ChatRepository;
 import com.tcleaner.dashboard.service.cache.CacheMetricsService;
-import com.tcleaner.dashboard.dto.CacheMetricsDto;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
-import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
-import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.data.redis.core.StringRedisTemplate;
 
+import java.time.Instant;
 import java.util.List;
-import java.util.Map;
 
-import static org.mockito.Mockito.when;
-import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
-
-/**
- * RBAC + JSON-контракт /dashboard/api/admin/cache-metrics.
- * Сервис мокается — проверяется именно гейт и сериализация DTO.
- */
-@SpringBootTest
-@AutoConfigureMockMvc
+@DashboardHttpTest
 @DisplayName("CacheMetricsController")
 class CacheMetricsControllerTest {
+    private static final String API = "/dashboard/api/admin/cache-metrics";
 
-    @Autowired private MockMvc mockMvc;
+    @RegisterExtension final DashboardHttp http = new DashboardHttp();
+    @RegisterExtension final DashboardDatabase database = new DashboardDatabase();
+    @Autowired private StringRedisTemplate redis;
+    @Autowired private ChatRepository chats;
 
-    @MockitoBean private CacheMetricsService cacheMetricsService;
-
-    private static final DashboardUserDetails ADMIN = DashboardTestUsers.admin();
-    private static final DashboardUserDetails USER_1 = DashboardTestUsers.user("alice", 1L);
-
-    @Test
-    @DisplayName("ADMIN: 200 + DTO")
-    void adminSeesMetrics() throws Exception {
-        when(cacheMetricsService.get()).thenReturn(new CacheMetricsDto(
-                true, 1_000_000L, 10_000_000L, 10.0, 3L, 250L, 1700000000L,
-                List.of(new CacheMetricsDto.ChatCacheEntry(
-                        -1001L, null, "Test Chat", "testchat", "supergroup",
-                        100L, 500_000L, 50.0, 1700000000.0)),
-                List.of(new CacheMetricsDto.HeatmapBucket("hot", 2L, 700_000L),
-                        new CacheMetricsDto.HeatmapBucket("warm", 1L, 300_000L),
-                        new CacheMetricsDto.HeatmapBucket("cold", 0L, 0L)),
-                Map.of("supergroup", new CacheMetricsDto.ChatTypeSegment(1L, 500_000L, 100L))));
-
-        mockMvc.perform(get("/dashboard/api/admin/cache-metrics").with(user(ADMIN)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.available").value(true))
-                .andExpect(jsonPath("$.usedBytes").value(1000000))
-                .andExpect(jsonPath("$.limitBytes").value(10000000))
-                .andExpect(jsonPath("$.pct").value(10.0))
-                .andExpect(jsonPath("$.totalChats").value(3))
-                .andExpect(jsonPath("$.topChats[0].title").value("Test Chat"))
-                .andExpect(jsonPath("$.topChats[0].username").value("testchat"))
-                .andExpect(jsonPath("$.topChats[0].chatType").value("supergroup"))
-                .andExpect(jsonPath("$.heatmap[0].bucket").value("hot"))
-                .andExpect(jsonPath("$.chatTypeSegmentation.supergroup.chatCount").value(1));
+    @AfterEach
+    void cleanup() {
+        redis.delete(List.of(CacheMetricsService.SNAPSHOT_KEY, "canonical:-1001", "canonical:-1001:type"));
     }
 
     @Test
-    @DisplayName("USER: 403 (ADMIN-only endpoint)")
-    void userForbidden() throws Exception {
-        mockMvc.perform(get("/dashboard/api/admin/cache-metrics").with(user(USER_1)))
-                .andExpect(status().isForbidden());
+    void adminSeesMetrics() {
+        var now = Instant.now();
+        chats.saveAndFlush(Chat.builder().canonicalChatId("-1001").chatIdRaw("-1001")
+                .firstSeen(now).lastSeen(now).chatTitle("Test Chat").build());
+        redis.opsForValue().set("canonical:-1001", "testchat");
+        redis.opsForValue().set("canonical:-1001:type", "supergroup");
+        redis.opsForValue().set(CacheMetricsService.SNAPSHOT_KEY, """
+                {"used_bytes":1000000,"limit_bytes":10000000,"pct":10.0,"total_chats":3,
+                 "total_messages":250,"generated_at":1700000000,
+                 "top_chats":[{"chat_id":-1001,"msg_count":100,"size_bytes":500000,
+                               "pct":50.0,"last_accessed":1700000000}],
+                 "heatmap":{"hot":{"chat_count":2,"size_bytes":700000},
+                            "warm":{"chat_count":1,"size_bytes":300000},
+                            "cold":{"chat_count":0,"size_bytes":0}}}
+                """);
+
+        http.as(DashboardTestUsers.admin()).get().uri(API).exchange().expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.available").isEqualTo(true)
+                .jsonPath("$.usedBytes").isEqualTo(1000000)
+                .jsonPath("$.limitBytes").isEqualTo(10000000)
+                .jsonPath("$.pct").isEqualTo(10.0)
+                .jsonPath("$.totalChats").isEqualTo(3)
+                .jsonPath("$.topChats[0].title").isEqualTo("Test Chat")
+                .jsonPath("$.topChats[0].username").isEqualTo("testchat")
+                .jsonPath("$.topChats[0].chatType").isEqualTo("supergroup")
+                .jsonPath("$.heatmap[0].bucket").isEqualTo("hot")
+                .jsonPath("$.chatTypeSegmentation.supergroup.chatCount").isEqualTo(1);
     }
 
     @Test
-    @DisplayName("Аноним: 302 на /login (не аутентифицирован)")
-    void anonymousRedirect() throws Exception {
-        mockMvc.perform(get("/dashboard/api/admin/cache-metrics"))
-                .andExpect(status().is3xxRedirection());
+    void userForbidden() {
+        http.as(DashboardTestUsers.user("alice", 1L)).get().uri(API).exchange().expectStatus().isForbidden();
     }
 
     @Test
-    @DisplayName("ADMIN + нет снапшота: 200 с available=false")
-    void adminNoSnapshot() throws Exception {
-        when(cacheMetricsService.get()).thenReturn(CacheMetricsDto.unavailable());
+    void anonymousRedirect() {
+        http.anonymous().get().uri(API).exchange().expectStatus().isFound()
+                .expectHeader().value("Location", url -> http.assertLocation("/dashboard/login", url));
+    }
 
-        mockMvc.perform(get("/dashboard/api/admin/cache-metrics").with(user(ADMIN)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.available").value(false))
-                .andExpect(jsonPath("$.usedBytes").value(0))
-                .andExpect(jsonPath("$.topChats").isEmpty());
+    @Test
+    void adminNoSnapshot() {
+        redis.delete(CacheMetricsService.SNAPSHOT_KEY);
+        http.as(DashboardTestUsers.admin()).get().uri(API).exchange().expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.available").isEqualTo(false)
+                .jsonPath("$.usedBytes").isEqualTo(0)
+                .jsonPath("$.topChats").isEmpty();
     }
 }

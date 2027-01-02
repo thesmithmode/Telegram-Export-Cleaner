@@ -3,7 +3,6 @@ package com.tcleaner.ai;
 import com.tcleaner.bot.BotI18n;
 import com.tcleaner.bot.BotI18nConfig;
 import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
-import com.tcleaner.dashboard.repository.BotUserRepository;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -15,16 +14,16 @@ import org.springframework.http.HttpStatus;
 
 import java.nio.file.Path;
 import java.util.Base64;
-import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+@com.tcleaner.dashboard.DashboardHttpTest
 class AiExportControllerTest {
     @TempDir Path temp;
     private JdbcTemplate db;
     private AiVault vault;
-    private BotUserUpserter users;
+    @org.springframework.beans.factory.annotation.Autowired BotUserUpserter users;
     private AiShorterExportService sources;
     private AiExportController controller;
 
@@ -36,9 +35,6 @@ class AiExportControllerTest {
         byte[] key = new byte[32];
         java.util.Arrays.fill(key, (byte) 3);
         vault = new AiVault(db, Base64.getEncoder().encodeToString(key), "");
-        users = new BotUserUpserter(null) {
-            @Override public Optional<String> getLanguage(long id) { return Optional.empty(); }
-        };
         sources = new AiShorterExportService(db, new com.fasterxml.jackson.databind.ObjectMapper(), vault);
         controller = new AiExportController(vault, new BotI18n(new BotI18nConfig().botMessageSource()), users, sources);
     }
@@ -103,10 +99,8 @@ class AiExportControllerTest {
 
     @Test
     void mapsStorageFailureToUnavailableAndSupportsLegacyConstructor() {
-        var invalidSources = new AiShorterExportService(db, new com.fasterxml.jackson.databind.ObjectMapper(), vault) {
-            @Override public void record(long owner, String id, Metadata metadata) { throw new AiVault.Unavailable(); }
-        };
-        controller = new AiExportController(vault, new BotI18n(new BotI18nConfig().botMessageSource()), users, invalidSources);
+        db.execute("CREATE TRIGGER reject_ai_source BEFORE INSERT ON ai_export_sources "
+                + "BEGIN SELECT RAISE(ABORT, 'write rejected'); END");
         assertThat(controller.offer(new AiExportController.OfferRequest(42, 9, 100, "@fixture", null, null,
                 null, null, null, null, null, null, null, null, null)).getStatusCode())
                 .isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);

@@ -664,7 +664,7 @@ class TestExportArtifacts:
         await c._touch(1, 0)
         assert await c._evict_impl() == 0
 
-    async def test_artifact_path_safety_and_unlink_edges(self, tmp_path, caplog, monkeypatch):
+    async def test_artifact_path_safety_and_unlink_edges(self, tmp_path, caplog):
         c = MessageCache(
             db_path=str(tmp_path / "artifact_paths.db"),
             artifact_dir=str(tmp_path / "artifacts"),
@@ -686,14 +686,10 @@ class TestExportArtifacts:
 
             c._unlink_artifact_file(str(safe_path))
 
-            safe_path.write_text("data", encoding="utf-8")
-
-            def fail_unlink(_):
-                raise OSError("cannot unlink")
-
-            monkeypatch.setattr(os, "unlink", fail_unlink)
+            safe_path.mkdir()
             with caplog.at_level("WARNING"):
-                c._unlink_artifact_file(str(safe_path))
+                assert c._unlink_artifact_file(str(safe_path)) is False
+            assert safe_path.is_dir()
             assert any("Failed to unlink export artifact" in r.message for r in caplog.records)
         finally:
             await c.close()
@@ -741,21 +737,14 @@ class TestExportArtifacts:
 
             orphan = root / "orphan.txt"
             orphan.write_text("orphan artifact", encoding="utf-8")
-            original_root = c._artifact_root
-            c._artifact_root = lambda: root
-
-            path_cls = type(root)
-            original_iterdir = path_cls.iterdir
-
-            def fail_iterdir(_self):
-                raise OSError("scan failed")
-
-            monkeypatch.setattr(path_cls, "iterdir", fail_iterdir)
+            original_artifact_dir = c.artifact_dir
+            c.artifact_dir = str(active)
             with caplog.at_level("WARNING"):
                 assert await c._cleanup_orphan_artifacts() == 0
             assert any("Failed to scan artifact root" in r.message for r in caplog.records)
-            monkeypatch.setattr(path_cls, "iterdir", original_iterdir)
+            c.artifact_dir = original_artifact_dir
 
+            path_cls = type(root)
             original_resolve = path_cls.resolve
 
             def fail_orphan_resolve(self, *args, **kwargs):
@@ -783,7 +772,8 @@ class TestExportArtifacts:
             assert await c._cleanup_orphan_artifacts() == 1
             assert not orphan.exists()
         finally:
-            c._artifact_root = original_root if "original_root" in locals() else c._artifact_root
+            if "original_artifact_dir" in locals():
+                c.artifact_dir = original_artifact_dir
             await c.close()
 
     async def test_small_file_does_not_create_artifact(self, tmp_path):
@@ -913,30 +903,48 @@ class TestExportArtifacts:
         finally:
             await c.close()
 
-    async def test_artifact_copy_failure_removes_tmp_file(self, tmp_path, monkeypatch):
-        c = MessageCache(
-            db_path=str(tmp_path / "artifact_copy_fail.db"),
-            artifact_dir=str(tmp_path / "artifacts"),
-            artifact_min_bytes=1,
-            artifact_max_bytes=10 * 1024,
-        )
-        await c.initialize()
+    async def test_artifact_copy_failure_removes_tmp_file(self, tmp_path):
+        import subprocess
+        import sys
+        from pathlib import Path
+
         source = tmp_path / "source.txt"
-        source.write_text("content", encoding="utf-8")
+        source.write_bytes(b"x" * 8192)
+        script = """
+import asyncio
+import errno
+import resource
+import sys
+from pathlib import Path
+from message_cache import MessageCache
 
-        def fail_copy(*args, **kwargs):
-            raise RuntimeError("copy failed")
-
-        monkeypatch.setattr("message_cache._copy_artifact_block", fail_copy)
+async def main():
+    root, source = map(Path, sys.argv[1:])
+    cache = MessageCache(db_path=str(root / 'cache.db'), artifact_enabled=True,
+                         artifact_dir=str(root / 'artifacts'), artifact_min_bytes=1,
+                         artifact_max_bytes=10240)
+    await cache.initialize()
+    old_limit = resource.getrlimit(resource.RLIMIT_FSIZE)
+    try:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (1024, old_limit[1]))
         try:
-            with pytest.raises(RuntimeError, match="copy failed"):
-                await c.save_full_export_artifact(1, 0, 1, 1, str(source))
+            await cache.save_full_export_artifact(1, 0, 1, 1, str(source))
+        except OSError as exc:
+            assert exc.errno == errno.EFBIG, exc
+        else:
+            raise AssertionError('copy unexpectedly succeeded')
+        assert not list((root / 'artifacts').glob('*.tmp'))
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, old_limit)
+        await cache.close()
 
-            artifact_root = c._artifact_root()
-            leftovers = list(artifact_root.glob("*.tmp")) if artifact_root.exists() else []
-            assert leftovers == []
-        finally:
-            await c.close()
+asyncio.run(main())
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", script, str(tmp_path), str(source)],
+            cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
 
     async def test_latest_artifact_metadata_is_dropped_when_file_missing(self, tmp_path):
         c = MessageCache(
@@ -1100,7 +1108,7 @@ class TestArtifactEviction:
             await c.close()
 
     async def test_chat_eviction_drops_metadata_when_artifact_unlink_fails(
-        self, tmp_path, monkeypatch
+        self, tmp_path
     ):
         c = MessageCache(
             db_path=str(tmp_path / "chat_evict_artifact_unlink_fail.db"),
@@ -1112,34 +1120,30 @@ class TestArtifactEviction:
         await c.initialize()
         source = tmp_path / "artifact.txt"
         source.write_text("artifact data", encoding="utf-8")
-        original_unlink = os.unlink
         try:
             await c.store_messages(1, [_make_msg(1, text="message large enough")])
             saved = await c.save_full_export_artifact(1, 0, 1, 1, str(source))
             assert saved is not None
             saved_path, _ = saved
 
-            def fail_saved_path(path):
-                if str(path) == saved_path:
-                    raise OSError("busy")
-                return original_unlink(path)
-
+            os.unlink(saved_path)
+            os.mkdir(saved_path)
             c.max_disk_bytes = 10
-            monkeypatch.setattr(os, "unlink", fail_saved_path)
             assert await c.evict_if_needed() == 1
 
-            assert os.path.exists(saved_path)
+            assert os.path.isdir(saved_path)
             assert await c._artifact_total_bytes() == 0
             assert await c.get_messages(1, 1, 1) == []
             async with c._db.execute("SELECT COUNT(*) FROM export_artifacts") as cur:
                 row = await cur.fetchone()
             assert row[0] == 0
 
-            monkeypatch.setattr(os, "unlink", original_unlink)
+            os.rmdir(saved_path)
+            with open(saved_path, "w", encoding="utf-8") as orphan:
+                orphan.write("orphan artifact")
             assert await c._cleanup_orphan_artifacts() == 1
             assert not os.path.exists(saved_path)
         finally:
-            monkeypatch.setattr(os, "unlink", original_unlink)
             await c.close()
 
     async def test_chat_eviction_keeps_messages_when_db_delete_fails_after_artifact_cleanup(
@@ -1227,7 +1231,7 @@ class TestArtifactEviction:
             await c.close()
 
     async def test_artifact_eviction_drops_metadata_when_unlink_fails(
-        self, tmp_path, monkeypatch, caplog
+        self, tmp_path, caplog
     ):
         c = MessageCache(
             db_path=str(tmp_path / "artifact_unlink_retry.db"),
@@ -1238,38 +1242,34 @@ class TestArtifactEviction:
         await c.initialize()
         source = tmp_path / "artifact.txt"
         source.write_text("artifact data", encoding="utf-8")
-        original_unlink = os.unlink
         try:
             saved = await c.save_full_export_artifact(1, 0, 1, 1, str(source))
             assert saved is not None
             saved_path, _ = saved
 
-            def fail_saved_path(path):
-                if str(path) == saved_path:
-                    raise OSError("busy")
-                return original_unlink(path)
-
-            monkeypatch.setattr(os, "unlink", fail_saved_path)
+            os.unlink(saved_path)
+            os.mkdir(saved_path)
             with caplog.at_level("WARNING"):
                 assert await c.evict_artifacts_if_needed(max_bytes=0) == 1
 
-            assert os.path.exists(saved_path)
+            assert os.path.isdir(saved_path)
             assert await c._artifact_total_bytes() == 0
             async with c._db.execute("SELECT COUNT(*) FROM export_artifacts") as cur:
                 row = await cur.fetchone()
             assert row[0] == 0
             assert any("Failed to unlink export artifact" in r.message for r in caplog.records)
 
-            monkeypatch.setattr(os, "unlink", original_unlink)
+            os.rmdir(saved_path)
+            with open(saved_path, "w", encoding="utf-8") as orphan:
+                orphan.write("orphan artifact")
             assert await c._cleanup_orphan_artifacts() == 1
 
             assert not os.path.exists(saved_path)
         finally:
-            monkeypatch.setattr(os, "unlink", original_unlink)
             await c.close()
 
     async def test_artifact_eviction_drops_all_metadata_before_unlinking_files(
-        self, tmp_path, monkeypatch
+        self, tmp_path
     ):
         c = MessageCache(
             db_path=str(tmp_path / "artifact_partial_unlink.db"),
@@ -1283,7 +1283,6 @@ class TestArtifactEviction:
         first.parent.mkdir(parents=True, exist_ok=True)
         first.write_text("first artifact", encoding="utf-8")
         second.write_text("second artifact", encoding="utf-8")
-        original_unlink = os.unlink
         try:
             await c._db.executemany(
                 """
@@ -1300,27 +1299,22 @@ class TestArtifactEviction:
             )
             await c._db.commit()
 
-            def fail_second(path):
-                if str(path) == str(second):
-                    raise OSError("busy")
-                return original_unlink(path)
-
-            monkeypatch.setattr(os, "unlink", fail_second)
+            second.unlink()
+            second.mkdir()
             assert await c.evict_artifacts_if_needed(max_bytes=0) == 2
 
             assert not first.exists()
-            assert second.exists()
+            assert second.is_dir()
             async with c._db.execute(
                 "SELECT scope FROM export_artifacts ORDER BY scope"
             ) as cur:
                 rows = await cur.fetchall()
             assert rows == []
         finally:
-            monkeypatch.setattr(os, "unlink", original_unlink)
             await c.close()
 
     async def test_artifact_eviction_commits_deleted_rows_once(
-        self, tmp_path, monkeypatch
+        self, tmp_path
     ):
         c = MessageCache(
             db_path=str(tmp_path / "artifact_single_commit.db"),
@@ -1336,23 +1330,16 @@ class TestArtifactEviction:
         try:
             assert await c.save_full_export_artifact(1, 0, 1, 1, str(first)) is not None
             assert await c.save_full_export_artifact(2, 0, 1, 1, str(second)) is not None
-            commit_calls = 0
-            original_commit = c._db.commit
-
-            async def count_commit():
-                nonlocal commit_calls
-                commit_calls += 1
-                await original_commit()
-
-            monkeypatch.setattr(c._db, "commit", count_commit)
-
+            statements = []
+            await c._db.set_trace_callback(statements.append)
             assert await c.evict_artifacts_if_needed(max_bytes=0) == 2
-            assert commit_calls == 1
+            await c._db.set_trace_callback(None)
+            assert sum(statement.strip().upper() == "COMMIT" for statement in statements) == 1
         finally:
             await c.close()
 
     async def test_replacing_artifact_commits_new_metadata_when_old_unlink_fails(
-        self, tmp_path, monkeypatch
+        self, tmp_path
     ):
         c = MessageCache(
             db_path=str(tmp_path / "artifact_replace_unlink_fail.db"),
@@ -1365,34 +1352,28 @@ class TestArtifactEviction:
         second = tmp_path / "second.txt"
         first.write_text("first artifact", encoding="utf-8")
         second.write_text("second artifact", encoding="utf-8")
-        original_unlink = os.unlink
         try:
             saved_first = await c.save_full_export_artifact(1, 0, 10, 1, str(first))
             assert saved_first is not None
             old_path, _ = saved_first
 
-            def fail_old_path(path):
-                if str(path) == old_path:
-                    raise OSError("busy")
-                return original_unlink(path)
-
-            monkeypatch.setattr(os, "unlink", fail_old_path)
+            os.unlink(old_path)
+            os.mkdir(old_path)
             saved_second = await c.save_full_export_artifact(1, 0, 11, 1, str(second))
             assert saved_second is not None
 
-            assert os.path.exists(old_path)
+            assert os.path.isdir(old_path)
             assert await c.get_full_export_artifact(1, 0, 11, 1) == saved_second
 
-            monkeypatch.setattr(os, "unlink", original_unlink)
+            os.rmdir(old_path)
+            with open(old_path, "w", encoding="utf-8") as orphan:
+                orphan.write("orphan artifact")
             assert await c._cleanup_orphan_artifacts() == 1
             assert not os.path.exists(old_path)
         finally:
-            monkeypatch.setattr(os, "unlink", original_unlink)
             await c.close()
 
-    async def test_save_artifact_removes_new_file_when_metadata_commit_fails(
-        self, tmp_path, monkeypatch
-    ):
+    async def test_save_artifact_removes_new_file_when_metadata_commit_fails(self, tmp_path):
         c = MessageCache(
             db_path=str(tmp_path / "artifact_save_commit_fail.db"),
             artifact_dir=str(tmp_path / "artifacts"),
@@ -1402,18 +1383,13 @@ class TestArtifactEviction:
         await c.initialize()
         source = tmp_path / "source.txt"
         source.write_text("artifact data", encoding="utf-8")
-        original_execute = c._db.execute
         try:
-            def fail_insert(sql, *args, **kwargs):
-                if "INSERT INTO export_artifacts" in sql:
-                    async def fail():
-                        raise RuntimeError("metadata write failed")
-
-                    return fail()
-                return original_execute(sql, *args, **kwargs)
-
-            monkeypatch.setattr(c._db, "execute", fail_insert)
-            with pytest.raises(RuntimeError, match="metadata write failed"):
+            await c._db.execute(
+                "CREATE TRIGGER fail_artifact BEFORE INSERT ON export_artifacts "
+                "BEGIN SELECT RAISE(ABORT, 'metadata write failed'); END"
+            )
+            await c._db.commit()
+            with pytest.raises(aiosqlite.IntegrityError, match="metadata write failed"):
                 await c.save_full_export_artifact(1, 0, 1, 1, str(source))
 
             artifact_root = c._artifact_root()
@@ -1790,7 +1766,9 @@ class TestEviction:
                 new_topic_size = int((await cursor.fetchone())[0])
             # The resulting target fits the newer capped topic, but not both.
             target_bytes = new_topic_size + old_topic_size // 2
-            monkeypatch.setattr(cache, "_effective_cache_target", lambda _size: target_bytes)
+            monkeypatch.setattr("message_cache.settings.EXPORT_MIN_FREE_DISK_MB", 0)
+            cache.max_disk_bytes = (target_bytes * 10 + 8) // 9
+            assert cache._effective_cache_target(old_topic_size + new_topic_size) == target_bytes
 
             assert await cache.evict_if_needed() == 2
             assert await cache.get_cached_ranges(100) == []
@@ -2776,10 +2754,11 @@ class TestPageSizeMigration:
         await first.store_messages(1, _make_messages(list(range(1, 11))))
         await first.close()
 
-        # Mock disk_usage чтобы вернуть очень мало free
-        from collections import namedtuple
-        Usage = namedtuple("Usage", ["total", "used", "free"])
-        monkeypatch.setattr(shutil, "disk_usage", lambda _: Usage(0, 0, 1024))
+        # A sparse extension changes the real file size without consuming free space.
+        free_bytes = shutil.disk_usage(tmp_path).free
+        os.truncate(db_path, free_bytes)
+        assert os.path.getsize(db_path) == free_bytes
+        assert os.stat(db_path).st_blocks * 512 < free_bytes
 
         monkeypatch.setattr(settings, "CACHE_VACUUM_PAGE_SIZE_ON_START", True)
         monkeypatch.setattr(settings, "CACHE_TARGET_PAGE_SIZE", 8192)
@@ -2835,12 +2814,19 @@ async def test_exact_cache_window_is_inclusive_and_supports_open_edges(cache):
 def test_cache_budget_keeps_space_for_exports(monkeypatch, tmp_path):
     import shutil
 
-    cache = MessageCache(str(tmp_path / "cache.db"), max_disk_bytes=2**30)
-    monkeypatch.setattr("message_cache.settings.EXPORT_MIN_FREE_DISK_MB", 32)
-    monkeypatch.setattr(shutil, "disk_usage", lambda _: shutil._ntuple_diskusage(
-        512 * 2**20, 500 * 2**20, 12 * 2**20
-    ))
-    assert cache._effective_cache_target(64 * 2**20) == 44 * 2**20
+    unit = 1024 * 1024
+    before = shutil.disk_usage(tmp_path)
+    reserve_mb = before.free // unit + 32
+    monkeypatch.setattr("message_cache.settings.EXPORT_MIN_FREE_DISK_MB", reserve_mb)
+    cache = MessageCache(str(tmp_path / "cache.db"), max_disk_bytes=2**60)
+    target = cache._effective_cache_target(64 * unit)
+    after = shutil.disk_usage(tmp_path)
+    assert before.total == after.total
+    expected = [min(int(cache.max_disk_bytes * 0.9), sample.total // 2,
+                    max(0, 64 * unit + sample.free - reserve_mb * unit))
+                for sample in (before, after)]
+    assert min(expected) <= target <= max(expected)
+    assert 31 * unit <= expected[0] <= 32 * unit
 
 
 def test_legacy_rebuild_keeps_rows_and_a_recoverable_backup(tmp_path):
@@ -2917,20 +2903,21 @@ def test_legacy_rebuild_checks_disk_budget_before_making_a_backup(tmp_path, monk
     assert not backup.exists()
 
 
-def test_legacy_cache_command_reports_rebuild_and_noop(tmp_path, monkeypatch, capsys):
+def test_legacy_cache_command_reports_rebuild_and_noop(tmp_path):
     import sqlite3
+    import subprocess
     import sys
-    import compact_legacy_cache as maintenance
+    from pathlib import Path
 
     db = tmp_path / "cache.db"
     backup = tmp_path / "backup.db"
     with sqlite3.connect(db) as conn:
         conn.executescript("CREATE TABLE messages(body); CREATE TABLE chat_meta(id); CREATE TABLE chat_id_ranges(id);")
-    monkeypatch.setattr(sys, "argv", ["compact_legacy_cache.py", str(db), str(backup)])
-    maintenance.main()
-    assert "backup retained" in capsys.readouterr().out
-    maintenance.main()
-    assert "Already incremental" in capsys.readouterr().out
+    command = [sys.executable, str(Path(__file__).resolve().parents[1] / "compact_legacy_cache.py"), str(db), str(backup)]
+    first = subprocess.run(command, check=True, capture_output=True, text=True)
+    assert "backup retained" in first.stdout
+    second = subprocess.run(command, check=True, capture_output=True, text=True)
+    assert "Already incremental" in second.stdout
 
 
 def test_legacy_rebuild_removes_an_incomplete_backup_and_leaves_original(tmp_path, monkeypatch):
@@ -3133,53 +3120,50 @@ async def test_concurrent_artifact_saves_and_eviction_keep_protected_paths(tmp_p
         await c.close()
 
 @pytest.mark.asyncio
-async def test_cross_chat_writer_failure_cannot_rollback_other_chat(cache, monkeypatch):
-    entered, resume = asyncio.Event(), asyncio.Event()
-    original = cache._add_range
-    async def injected(chat_id, *args):
-        if chat_id == 1:
-            entered.set()
-            await resume.wait()
-        if chat_id == 2:
-            raise RuntimeError("injected")
-        return await original(chat_id, *args)
-    monkeypatch.setattr(cache, "_add_range", injected)
-    first = asyncio.create_task(cache.store_messages(1, _make_messages([1])))
-    await entered.wait()
-    second = asyncio.create_task(cache.store_messages(2, _make_messages([1])))
-    await asyncio.sleep(0.05)
-    was_blocked = not second.done()
-    resume.set()
-    assert await first == 1
-    with pytest.raises(RuntimeError, match="injected"):
-        await second
-    assert was_blocked
+async def test_cross_chat_writer_failure_cannot_rollback_other_chat(cache):
+    async with cache._db.execute(
+        "CREATE TRIGGER fail_chat_two BEFORE INSERT ON chat_id_ranges "
+        "WHEN NEW.chat_id = 2 BEGIN SELECT RAISE(ABORT, 'range rejected'); END"
+    ):
+        pass
+    await cache._db.commit()
+    with sqlite3.connect(cache.db_path) as blocker:
+        blocker.execute("BEGIN IMMEDIATE")
+        first = asyncio.create_task(cache.store_messages(1, _make_messages([1])))
+        async with asyncio.timeout(3):
+            while not cache._write_lock.locked():
+                await asyncio.sleep(0.01)
+        second = asyncio.create_task(cache.store_messages(2, _make_messages([1])))
+        await asyncio.sleep(0.05)
+        assert not first.done() and not second.done()
+        blocker.rollback()
+        assert await first == 1
+        with pytest.raises(sqlite3.IntegrityError, match="range rejected"):
+            await second
     assert await cache.count_messages(1, 0, 10) == 1
     assert await cache.count_messages(2, 0, 10) == 0
 
 @pytest.mark.asyncio
-async def test_cancelled_writer_rolls_back_before_next_writer(cache, monkeypatch):
-    entered = asyncio.Event()
-    original = cache._add_range
-    async def injected(chat_id, *args):
-        if chat_id == 1:
-            entered.set()
-            await asyncio.Event().wait()
-        return await original(chat_id, *args)
-    monkeypatch.setattr(cache, "_add_range", injected)
-    first = asyncio.create_task(cache.store_messages(1, _make_messages([1])))
-    await entered.wait()
-    second = asyncio.create_task(cache.store_messages(2, _make_messages([1])))
-    await asyncio.sleep(0.05)
-    first.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await first
-    assert await second == 1
+async def test_cancelled_writer_rolls_back_before_next_writer(cache):
+    with sqlite3.connect(cache.db_path) as blocker:
+        blocker.execute("BEGIN IMMEDIATE")
+        first = asyncio.create_task(cache.store_messages(1, _make_messages([1])))
+        async with asyncio.timeout(3):
+            while not cache._write_lock.locked():
+                await asyncio.sleep(0.01)
+        second = asyncio.create_task(cache.store_messages(2, _make_messages([1])))
+        await asyncio.sleep(0.05)
+        assert not first.done() and not second.done()
+        first.cancel()
+        blocker.rollback()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert await second == 1
     assert await cache.count_messages(1, 0, 10) == 0
     assert await cache.count_messages(2, 0, 10) == 1
 
 @pytest.mark.asyncio
-async def test_cancelled_artifact_save_waiting_for_eviction_removes_new_copy(tmp_path, monkeypatch):
+async def test_cancelled_artifact_save_waiting_for_eviction_removes_new_copy(tmp_path):
     c = MessageCache(db_path=str(tmp_path / "cache.db"), artifact_enabled=True,
                      artifact_dir=str(tmp_path / "artifacts"), artifact_min_bytes=1,
                      artifact_max_bytes=1024 * 1024)
@@ -3189,15 +3173,11 @@ async def test_cancelled_artifact_save_waiting_for_eviction_removes_new_copy(tmp
     try:
         initial = await c.save_full_export_artifact(1, 0, 1, 1, str(source))
         async with c._eviction_lock:
-            waiting, original_acquire = asyncio.Event(), c._eviction_lock.acquire
-
-            async def observe_wait():
-                waiting.set()
-                return await original_acquire()
-
-            monkeypatch.setattr(c._eviction_lock, "acquire", observe_wait)
             task = asyncio.create_task(c.save_full_export_artifact(1, 0, 2, 2, str(source)))
-            await asyncio.wait_for(waiting.wait(), 3)
+            async with asyncio.timeout(3):
+                while not c._eviction_lock._waiters:
+                    await asyncio.sleep(0.01)
+            assert not task.done()
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
@@ -3253,24 +3233,32 @@ async def test_cancelled_artifact_commit_keeps_only_referenced_files(tmp_path, m
 
 
 @pytest.mark.asyncio
-async def test_failed_artifact_commit_preserves_previous_file(tmp_path, monkeypatch):
+async def test_failed_artifact_commit_preserves_previous_file(tmp_path):
     c = MessageCache(db_path=str(tmp_path / "cache.db"), artifact_enabled=True,
                      artifact_dir=str(tmp_path / "artifacts"), artifact_min_bytes=1,
                      artifact_max_bytes=1024 * 1024)
     await c.initialize()
     source = tmp_path / "source.txt"
     source.write_text("data", encoding="utf-8")
-    commit = c._db.commit
-
-    async def failing_commit():
-        raise RuntimeError("commit failed")
-
     try:
         initial = await c.save_full_export_artifact(1, 0, 1, 1, str(source))
-        monkeypatch.setattr(c._db, "commit", failing_commit)
-        with pytest.raises(RuntimeError, match="commit failed"):
+        await c._db.execute("PRAGMA foreign_keys=ON")
+        await c._db.execute("CREATE TABLE commit_parent (id INTEGER PRIMARY KEY)")
+        await c._db.execute("""
+            CREATE TABLE commit_child (
+                parent_id INTEGER REFERENCES commit_parent(id)
+                DEFERRABLE INITIALLY DEFERRED
+            )
+        """)
+        await c._db.execute("""
+            CREATE TRIGGER fail_artifact_commit BEFORE INSERT ON export_artifacts
+            BEGIN
+                INSERT INTO commit_child(parent_id) VALUES (1);
+            END
+        """)
+        await c._db.commit()
+        with pytest.raises(aiosqlite.IntegrityError, match="FOREIGN KEY constraint failed"):
             await c.save_full_export_artifact(1, 0, 2, 2, str(source))
-        monkeypatch.setattr(c._db, "commit", commit)
         assert await c.get_full_export_artifact(1, 0, 1, 1) == initial
         assert set(map(str, c._artifact_root().glob("*.txt"))) == {initial[0]}
     finally:

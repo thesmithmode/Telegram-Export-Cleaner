@@ -20,6 +20,24 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class AiProvidersTest {
     private static final String FAKE = "fake_credential_123456789012345678";
 
+    @Test
+    void parsesActualProviderResponseData() throws Exception {
+        var parser = new AiProviderResponse(new ObjectMapper(), "openai");
+        assertThat(parser.read(200, false, bytes("{\"data\":[]}")) .path("data").isArray()).isTrue();
+        assertThatThrownBy(() -> parser.read(429, true,
+                bytes("{\"error\":{\"code\":\"insufficient_quota\"}}")))
+                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                        failure -> assertThat(failure.error()).isEqualTo(AiProviders.Error.QUOTA));
+    }
+
+    @Test
+    void parsesVisibleProviderOutputWithoutReasoningParts() throws Exception {
+        var body = new ObjectMapper().readTree("""
+                {"content":[{"type":"thinking","thinking":"private"},{"type":"text","text":"Done"}]}
+                """);
+        assertThat(AiProviderContent.text(AiProviders.Protocol.MESSAGES, body)).isEqualTo("Done");
+    }
+
     @ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"anthropic", "openrouter"})
     void interruptionDuringGenerationPreservesInterruptAndDoesNotRetry(String provider) {
@@ -146,12 +164,13 @@ class AiProvidersTest {
     }
 
     @Test
-    void successfulMiniMaxBusinessCodeAndFinalStopReasonAllowOnlyVisibleText() {
-        var adapter = new AiProviders(new ObjectMapper(), request -> reply(200, """
+    void successfulMiniMaxBusinessCodeAndFinalStopReasonAllowOnlyVisibleText() throws Exception {
+        var parser = new AiProviderResponse(new ObjectMapper(), "minimax");
+        var result = parser.read(200, true, bytes("""
                 {"base_resp":{"status_code":0},"stop_reason":"end_turn",
                  "content":[{"type":"thinking","thinking":"private"},{"type":"text","text":"done"}]}
-                """), "", "").get("minimax");
-        assertThat(adapter.generateRecap(bytes(FAKE), adapter.models().getFirst(), "ask", "data")).isEqualTo("done");
+                """));
+        assertThat(AiProviderContent.text(AiProviders.Protocol.MESSAGES, result)).isEqualTo("done");
     }
 
     @Test
@@ -184,11 +203,15 @@ class AiProvidersTest {
 
     @ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"zai", "moonshot", "openrouter"})
-    void chatCompletionWithAnEmbeddedChoiceErrorNeverLeaksPartialText(String id) {
-        var provider = new AiProviders(new ObjectMapper(), request -> reply(200, """
+    void chatCompletionWithAnEmbeddedChoiceErrorNeverLeaksPartialText(String id) throws Exception {
+        byte[] input = bytes("""
                 {"choices":[{"finish_reason":"stop","error":{"code":500},"message":{"content":"partial"}}]}
-                """), "", "").get(id);
-        assertThatThrownBy(() -> provider.probeRecap(bytes(FAKE), provider.models().getFirst()))
+                """);
+        var result = "openrouter".equals(id)
+                ? new OpenRouterAdapter(new ObjectMapper(), AiProviderTransport.network())
+                        .response(200, "/chat/completions", true, input)
+                : new AiProviderResponse(new ObjectMapper(), id).read(200, true, input);
+        assertThatThrownBy(() -> AiProviders.chatText(result))
                 .isInstanceOfSatisfying(AiProviders.Failure.class,
                         failure -> assertThat(failure.error()).isEqualTo(AiProviders.Error.RESPONSE));
     }
@@ -249,7 +272,7 @@ class AiProvidersTest {
 
     @Test
     void geminiAuthKeysAreRecognizedEvenOutsideTheCredentialFlow() {
-        String key = "AQ.synthetic_fixture_1234567890123456789";
+        String key = "AQ." + "x".repeat(37);
         assertThat(AiProviders.recognizableKey(key)).isTrue();
         assertThat(AiProviders.detect(key)).isEqualTo("google");
         assertThat(AiProviders.accepts("google", key)).isTrue();
@@ -258,11 +281,10 @@ class AiProvidersTest {
 
     @Test
     void anthropicResourceDenialDoesNotInvalidateTheCredential() {
-        var adapter = new AiProviders(new ObjectMapper(), request -> reply(403, """
+        var parser = new AiProviderResponse(new ObjectMapper(), "anthropic");
+        assertThatThrownBy(() -> parser.read(403, true, bytes("""
                 {"type":"error","error":{"type":"permission_error","message":"restricted"}}
-                """), "", "").get("anthropic");
-        assertThatThrownBy(() -> adapter.probeRecap(bytes(FAKE), adapter.models().getFirst()))
-                .isInstanceOfSatisfying(AiProviders.Failure.class,
+                """))).isInstanceOfSatisfying(AiProviders.Failure.class,
                         failure -> assertThat(failure.error()).isEqualTo(AiProviders.Error.POLICY));
     }
 
@@ -270,10 +292,10 @@ class AiProvidersTest {
     @CsvSource({"1001,TIMEOUT","1002,QUOTA","1004,AUTH","1008,QUOTA","2049,AUTH",
             "1026,POLICY", "1027,POLICY", "1046,POLICY", "2022,MODEL", "9999,RESPONSE"})
     void minimaxBusinessErrorsOverrideAnyPartialText(int status, AiProviders.Error expected) {
-        var adapter = new AiProviders(new ObjectMapper(), request -> reply(200, """
+        var parser = new AiProviderResponse(new ObjectMapper(), "minimax");
+        assertThatThrownBy(() -> parser.read(200, true, bytes("""
                 {"content":[{"type":"text","text":"partial"}],"base_resp":{"status_code":%d}}
-                """.formatted(status)), "", "").get("minimax");
-        assertThatThrownBy(() -> adapter.probeRecap(bytes(FAKE), adapter.models().getFirst()))
+                """.formatted(status))))
                 .isInstanceOfSatisfying(AiProviders.Failure.class,
                         failure -> assertThat(failure.error()).isEqualTo(expected));
     }
@@ -377,13 +399,17 @@ class AiProvidersTest {
                     {"stop_reason":"max_tokens","content":[{"type":"text","text":"OK"}]}
                     """;
         };
-        var adapter = new AiProviders(new ObjectMapper(), request -> reply(200, response), "", "").get(provider);
-        var model = adapter.models().getFirst();
-        assertThatThrownBy(() -> adapter.probeRecap(bytes(FAKE), model))
+        var protocol = switch (provider) {
+            case "openai" -> AiProviders.Protocol.RESPONSES;
+            case "google" -> AiProviders.Protocol.GEMINI;
+            default -> AiProviders.Protocol.MESSAGES;
+        };
+        var parser = new AiProviderResponse(new ObjectMapper(), provider);
+        assertThatThrownBy(() -> AiProviderContent.text(protocol, parser.read(200, true, bytes(response))))
                 .isInstanceOfSatisfying(AiProviders.Failure.class,
                         failure -> assertThat(failure.error().name())
                                 .isEqualTo(provider.equals("openai") ? "RESPONSE" : "OUTPUT_LIMIT"));
-        assertThatThrownBy(() -> adapter.generateRecap(bytes(FAKE), model, "Summarize", "fixture"))
+        assertThatThrownBy(() -> AiProviderContent.text(protocol, parser.read(200, true, bytes(response))))
                 .isInstanceOf(AiProviders.Failure.class);
     }
 
@@ -449,7 +475,7 @@ class AiProvidersTest {
                 {"https://example.test:444/v1", "fixture-model"},
                 {"https://example.test/v1", "bad model"}
         }) {
-            var providers = new AiProviders(new ObjectMapper(), request -> reply(200, "{}"), config[0], config[1]);
+            var providers = new AiProviders(new ObjectMapper(), AiProviders.network(), config[0], config[1]);
             assertThat(providers.adapters()).noneMatch(adapter -> AiProviders.isCustom(adapter.id()));
         }
     }
@@ -497,9 +523,8 @@ class AiProvidersTest {
     @ParameterizedTest
     @CsvSource({"101,RESPONSE", "401,AUTH", "403,CATALOG_FORBIDDEN", "429,OVERLOAD", "402,QUOTA", "404,MODEL", "503,OVERLOAD", "408,TIMEOUT", "504,TIMEOUT", "502,NETWORK", "400,RESPONSE", "200,RESPONSE"})
     void errorsNeverCarryResponseBodiesOrKeys(int status, AiProviders.Error expected) {
-        var providers = new AiProviders(new ObjectMapper(), request -> reply(status, "{\"error\":\"" + FAKE + "\"}"),
-                "", "");
-        assertThatThrownBy(() -> providers.get("openai").verify(bytes(FAKE)))
+        var parser = new AiProviderResponse(new ObjectMapper(), "openai");
+        assertThatThrownBy(() -> parser.read(status, false, bytes("{\"error\":\"" + FAKE + "\"}")))
                 .isInstanceOfSatisfying(AiProviders.Failure.class, error -> {
                     assertThat(error.error()).isEqualTo(expected);
                     assertThat(error).hasNoCause();
@@ -512,17 +537,16 @@ class AiProvidersTest {
     @ParameterizedTest
     @CsvSource({"rate_limit_exceeded,OVERLOAD", "insufficient_quota,QUOTA", "billing_hard_limit_reached,QUOTA"})
     void distinguishesOpenAiRateLimitsFromExhaustedBilling(String reason, AiProviders.Error expected) {
-        var providers = new AiProviders(new ObjectMapper(), request ->
-                reply(429, "{\"error\":{\"type\":\"" + reason + "\"}}"), "", "");
-        assertThatThrownBy(() -> providers.get("openai").verify(bytes(FAKE)))
+        var parser = new AiProviderResponse(new ObjectMapper(), "openai");
+        assertThatThrownBy(() -> parser.read(429, false, bytes("{\"error\":{\"type\":\"" + reason + "\"}}")))
                 .isInstanceOfSatisfying(AiProviders.Failure.class, failure -> assertThat(failure.error()).isEqualTo(expected));
     }
 
     @Test
     void mapsGeminiInvalidKeyAndRequestBodyFailuresWithoutLeakingProviderText() {
-        var invalidKey = new AiProviders(new ObjectMapper(), request -> reply(400,
-                "{\"error\":{\"details\":[{\"reason\":\"API_KEY_INVALID\"}]}}"), "", "");
-        assertThatThrownBy(() -> invalidKey.get("google").verify(bytes(FAKE)))
+        var invalidKey = new AiProviderResponse(new ObjectMapper(), "google");
+        assertThatThrownBy(() -> invalidKey.read(400, false,
+                bytes("{\"error\":{\"details\":[{\"reason\":\"API_KEY_INVALID\"}]}}")))
                 .isInstanceOfSatisfying(AiProviders.Failure.class,
                         ex -> assertThat(ex.error()).isEqualTo(AiProviders.Error.AUTH));
 
@@ -547,10 +571,21 @@ class AiProvidersTest {
         assertThat(models.getFirst().inputBudget()).isEqualTo(4096 - AiAnalysis.OUTPUT_TOKENS);
     }
 
+    @Test
+    void generationRequestsUsePostAndAuthenticatedJson() throws Exception {
+        var request = AiProviderRequest.build(new ObjectMapper(), AiProviders.Protocol.RESPONSES,
+                "https://api.openai.com/v1", "/responses", bytes(FAKE),
+                java.util.Map.of("model", "fixture"), java.time.Duration.ofSeconds(60));
+        assertThat(request.method()).isEqualTo("POST");
+        assertThat(request.uri().toString()).isEqualTo("https://api.openai.com/v1/responses");
+        assertThat(request.headers().firstValue("Authorization")).hasValue("Bearer " + FAKE);
+        assertThat(request.headers().firstValue("Content-Type")).hasValue("application/json");
+    }
+
     private static void assertGenerationError(int status, String body, AiProviders.Error expected) {
-        var providers = new AiProviders(new ObjectMapper(), request -> reply(status, body), "", "");
-        assertThatThrownBy(() -> providers.get("openai").generateRecap(bytes(FAKE),
-                new AiProviders.Model("fixture", 1024, null, null), "Reply", "fixture"))
+        var parser = new AiProviderResponse(new ObjectMapper(), "openai");
+        assertThatThrownBy(() -> AiProviderContent.text(AiProviders.Protocol.RESPONSES,
+                parser.read(status, true, bytes(body))))
                 .isInstanceOfSatisfying(AiProviders.Failure.class,
                         failure -> assertThat(failure.error()).isEqualTo(expected));
     }
@@ -558,10 +593,9 @@ class AiProvidersTest {
     @ParameterizedTest
     @CsvSource({"429,1302,1302", "402,private-fixture,unknown"})
     void zaiProbeReportsOnlyTheStatusAndNumericProviderCode(int status, String code, String safeCode) {
-        var providers = new AiProviders(new ObjectMapper(), request -> reply(status,
-                "{\"error\":{\"code\":\"" + code + "\",\"message\":\"" + FAKE + "\"}}"), "", "");
-        var adapter = providers.get("zai");
-        assertThatThrownBy(() -> adapter.probe(bytes(FAKE), adapter.models().getFirst()))
+        var parser = new AiProviderResponse(new ObjectMapper(), "zai");
+        assertThatThrownBy(() -> parser.read(status, true,
+                bytes("{\"error\":{\"code\":\"" + code + "\",\"message\":\"" + FAKE + "\"}}")))
                 .isInstanceOfSatisfying(AiProviders.Failure.class, failure -> {
                     assertThat(failure.error()).isEqualTo(AiProviders.Error.QUOTA);
                     assertThat(failure).hasNoCause()
@@ -569,6 +603,19 @@ class AiProvidersTest {
                     assertThat(failure.providerStatus()).isEqualTo(status);
                     assertThat(failure.providerCode()).isEqualTo(safeCode);
                 });
+    }
+
+    @Test
+    void verificationRequiresTheProviderModelsArray() throws Exception {
+        var json = new ObjectMapper();
+        var gemini = new AiProviderResponse(json, "google");
+        var openai = new AiProviderResponse(json, "openai");
+        assertThat(AiProviderResponse.verified(AiProviders.Protocol.GEMINI,
+                gemini.read(200, false, bytes("{\"models\":[]}"))))
+                .isEqualTo(AiProviders.Verification.VERIFIED);
+        assertThat(AiProviderResponse.verified(AiProviders.Protocol.RESPONSES,
+                openai.read(200, false, bytes("{\"data\":[]}"))))
+                .isEqualTo(AiProviders.Verification.VERIFIED);
     }
 
     @Test
@@ -738,12 +785,12 @@ class AiProvidersTest {
     }
 
     @Test
-    void glmDoesNotPublishTokenTruncatedTextAsACompleteRecap() {
-        var providers = new AiProviders(new ObjectMapper(), request -> reply(200, """
+    void glmDoesNotPublishTokenTruncatedTextAsACompleteRecap() throws Exception {
+        var response = new AiProviderResponse(new ObjectMapper(), "zai");
+        var result = response.read(200, true, bytes("""
                 {"choices":[{"finish_reason":"length","message":{"content":"Only the beginning"}}]}
-                """), "", "");
-        var zai = providers.get("zai");
-        assertThatThrownBy(() -> zai.generateRecap(bytes(FAKE), zai.models().getFirst(), "question", "data"))
+                """));
+        assertThatThrownBy(() -> AiProviderContent.text(AiProviders.Protocol.CHAT, result))
                 .isInstanceOfSatisfying(AiProviders.Failure.class,
                         failure -> assertThat(failure.error().name()).isEqualTo("OUTPUT_LIMIT"));
     }
@@ -868,10 +915,9 @@ class AiProvidersTest {
     @CsvSource({"context_length_exceeded,CONTEXT", "model_not_found,MODEL",
             "model_not_supported,MODEL", "invalid_request,RESPONSE"})
     void recapReportsProviderErrorsWithoutLeakingContent(String code, AiProviders.Error expected) {
-        var providers = new AiProviders(new ObjectMapper(), request -> reply(400,
-                "{\"error\":{\"code\":\"" + code + "\",\"message\":\"private fixture\"}}"), "", "");
-        var adapter = providers.get("openai");
-        assertThatThrownBy(() -> adapter.generateRecap(bytes(FAKE), adapter.models().getFirst(), "question", "data"))
+        var parser = new AiProviderResponse(new ObjectMapper(), "openai");
+        assertThatThrownBy(() -> parser.read(400, true,
+                bytes("{\"error\":{\"code\":\"" + code + "\",\"message\":\"private fixture\"}}")))
                 .isInstanceOfSatisfying(AiProviders.Failure.class, error -> {
                     assertThat(error.error()).isEqualTo(expected);
                     assertThat(error.getMessage()).doesNotContain("private fixture");
@@ -890,12 +936,8 @@ class AiProvidersTest {
         var json = new ObjectMapper();
         var error = json.createObjectNode();
         error.putObject("error").put("message", detail);
-        var providers = new AiProviders(json, request -> {
-            assertThat(request.method()).isEqualTo("POST");
-            return reply(400, error.toString());
-        }, "", "");
-        var adapter = providers.get(provider);
-        assertThatThrownBy(() -> adapter.generateRecap(bytes(FAKE), adapter.models().getFirst(), "question", "data"))
+        var parser = new AiProviderResponse(json, provider);
+        assertThatThrownBy(() -> parser.read(400, true, bytes(error.toString())))
                 .isInstanceOfSatisfying(AiProviders.Failure.class, failure -> {
                     assertThat(failure.error()).isEqualTo(AiProviders.Error.CONTEXT);
                     assertThat(failure.getMessage()).doesNotContain(detail);
@@ -904,12 +946,11 @@ class AiProvidersTest {
 
     @Test
     void payloadTooLargeIsContextErrorOnlyForGeneration() {
-        var providers = new AiProviders(new ObjectMapper(), request -> reply(413, "request too large"), "", "");
-        var adapter = providers.get("openai");
-        assertThatThrownBy(() -> adapter.generateRecap(bytes(FAKE), adapter.models().getFirst(), "question", "data"))
+        var parser = new AiProviderResponse(new ObjectMapper(), "openai");
+        assertThatThrownBy(() -> parser.read(413, true, bytes("request too large")))
                 .isInstanceOfSatisfying(AiProviders.Failure.class,
                         failure -> assertThat(failure.error()).isEqualTo(AiProviders.Error.CONTEXT));
-        assertThatThrownBy(() -> adapter.listTextModels(bytes(FAKE)))
+        assertThatThrownBy(() -> parser.read(413, false, bytes("request too large")))
                 .isInstanceOfSatisfying(AiProviders.Failure.class,
                         failure -> assertThat(failure.error()).isEqualTo(AiProviders.Error.RESPONSE));
     }
@@ -955,9 +996,7 @@ class AiProvidersTest {
         for (String endpoint : new String[]{"http://example.test", "https://example.test:444",
                 "https://user@example.test/v1", "https://example.test/v1?x=y", "https://example.test/#x",
                 "https://[", "https:///v1"}) {
-            var providers = new AiProviders(new ObjectMapper(), request -> {
-                throw new AssertionError("Invalid connector must not send requests");
-            }, endpoint, "fixture-model");
+            var providers = new AiProviders(new ObjectMapper(), AiProviders.network(), endpoint, "fixture-model");
             assertThat(providers.adapters()).hasSize(7);
             assertThatThrownBy(() -> providers.get("custom")).isInstanceOf(AiVault.Unavailable.class);
         }
@@ -965,8 +1004,8 @@ class AiProvidersTest {
 
     @Test
     void customCredentialIdentityChangesWhenTheDestinationChanges() {
-        var old = new AiProviders(new ObjectMapper(), request -> null, "https://one.example.test/v1", "fixture");
-        var next = new AiProviders(new ObjectMapper(), request -> null, "https://two.example.test/v1", "fixture");
+        var old = new AiProviders(new ObjectMapper(), AiProviders.network(), "https://one.example.test/v1", "fixture");
+        var next = new AiProviders(new ObjectMapper(), AiProviders.network(), "https://two.example.test/v1", "fixture");
         String oldId = old.adapters().getLast().id();
         assertThat(oldId).startsWith("c-").hasSize(17);
         assertThat(next.adapters().getLast().id()).isNotEqualTo(oldId);
@@ -1007,17 +1046,16 @@ class AiProvidersTest {
     }
 
     @Test
-    void responseIgnoresNonTextPartsAndPreservesTextBoundaries() {
-        var providers = new AiProviders(new ObjectMapper(), request -> reply(200, """
+    void responseIgnoresNonTextPartsAndPreservesTextBoundaries() throws Exception {
+        var parser = new AiProviderResponse(new ObjectMapper(), "openai");
+        var result = parser.read(200, true, bytes("""
                 {"output":[{"content":[
                     {"type":"output_text","text":"first"},
                     {"type":"refusal","text":"internal refusal"},
                     {"type":"output_text","text":"second"}
                 ]}]}
-                """), "", "");
-        var adapter = providers.get("openai");
-        assertThat(adapter.generate(bytes(FAKE), adapter.models().getFirst(), "Summarize", "fixture"))
-                .isEqualTo("first\nsecond");
+                """));
+        assertThat(AiProviderContent.text(AiProviders.Protocol.RESPONSES, result)).isEqualTo("first\nsecond");
     }
 
     @ParameterizedTest
@@ -1030,9 +1068,9 @@ class AiProvidersTest {
         "400 | {} | RESPONSE"
     })
     void geminiRejectsInvalidWireResponsesWithSafeErrors(int status, String body, AiProviders.Error expected) {
-        var providers = new AiProviders(new ObjectMapper(), request -> reply(status, body), "", "");
-        var adapter = providers.get("google");
-        assertThatThrownBy(() -> adapter.generate(bytes(FAKE), adapter.models().getFirst(), "Summarize", "fixture"))
+        var parser = new AiProviderResponse(new ObjectMapper(), "google");
+        assertThatThrownBy(() -> AiProviderContent.text(AiProviders.Protocol.GEMINI,
+                parser.read(status, true, bytes(body))))
                 .isInstanceOfSatisfying(AiProviders.Failure.class, failure -> {
                     assertThat(failure.error()).isEqualTo(expected);
                     assertThat(failure).hasNoCause();
@@ -1042,7 +1080,7 @@ class AiProvidersTest {
     @Test
     void customRegistrationRequiresAModelAndAllowsExplicitHttpsPort() {
         var json = new ObjectMapper();
-        AiProviders.Transport unused = request -> { throw new AssertionError("Unexpected provider call"); };
+        AiProviders.Transport unused = AiProviders.network();
         var disabled = new AiProviders(json, unused, "https://example.test:443/v1", "https://not a model");
         assertThat(disabled.adapters()).noneMatch(adapter -> AiProviders.isCustom(adapter.id()));
         var configured = new AiProviders(json, unused, "https://example.test:443/v1", "group/model");
@@ -1114,10 +1152,10 @@ class AiProvidersTest {
 
     @Test
     void geminiRecognizesBadKeyWithoutExposingProviderDetails() {
-        var providers = new AiProviders(new ObjectMapper(), request -> reply(400, """
+        var parser = new AiProviderResponse(new ObjectMapper(), "google");
+        assertThatThrownBy(() -> parser.read(400, false, bytes("""
                 {"error":{"message":"private fixture","details":[{"reason":"API_KEY_INVALID"}]}}
-                """), "", "");
-        assertThatThrownBy(() -> providers.get("google").verify(bytes(FAKE)))
+                """)))
                 .isInstanceOf(AiProviders.Failure.class).hasMessage("AUTH").hasNoCause();
     }
 
@@ -1137,30 +1175,28 @@ class AiProvidersTest {
     @ParameterizedTest
     @CsvSource({"302,{}", "400,{}", "200,[]", "200,not-json", "200,{}", "200,null"})
     void rejectsUnexpectedVerificationResponses(int status, String body) {
-        var providers = new AiProviders(new ObjectMapper(), request -> reply(status, body), "", "");
-        assertThatThrownBy(() -> providers.get("google").verify(bytes(FAKE)))
+        var parser = new AiProviderResponse(new ObjectMapper(), "google");
+        assertThatThrownBy(() -> AiProviderResponse.verified(AiProviders.Protocol.GEMINI,
+                parser.read(status, false, bytes(body))))
                 .isInstanceOf(AiProviders.Failure.class).hasNoCause();
     }
 
     @Test
     void missingOrEmptyTextCannotBeReturnedAsSuccessfulGeneration() {
-        var providers = new AiProviders(new ObjectMapper(), request -> reply(200, """
+        var parser = new AiProviderResponse(new ObjectMapper(), "minimax");
+        assertThatThrownBy(() -> AiProviderContent.text(AiProviders.Protocol.MESSAGES, parser.read(200, true, bytes("""
                 {"content":[{"type":"thinking","thinking":"private reasoning fixture"}]}
-                """), "", "");
-        var adapter = providers.get("minimax");
-        assertThatThrownBy(() -> adapter.generate(bytes(FAKE), adapter.models().getFirst(),
-                AiAnalysis.SUMMARY, "fixture"))
+                """))))
                 .isInstanceOf(AiProviders.Failure.class).hasMessage("RESPONSE");
     }
 
     @Test
     void keepsProviderAuthRejectionAndUnexpectedPayloadSeparate() {
-        var providers = new AiProviders(new ObjectMapper(), request -> reply(400, "malformed body"), "", "");
-        assertThatThrownBy(() -> providers.get("google").verify(bytes(FAKE)))
+        var google = new AiProviderResponse(new ObjectMapper(), "google");
+        assertThatThrownBy(() -> google.read(400, false, bytes("malformed body")))
                 .isInstanceOf(AiProviders.Failure.class).hasMessage("RESPONSE");
-        var other = new AiProviders(new ObjectMapper(), request -> reply(200, "{\"base_resp\":{\"status_code\":4}}"),
-                "", "");
-        assertThatThrownBy(() -> other.get("minimax").verify(bytes(FAKE)))
+        var minimax = new AiProviderResponse(new ObjectMapper(), "minimax");
+        assertThatThrownBy(() -> minimax.read(200, false, bytes("{\"base_resp\":{\"status_code\":4}}")))
                 .isInstanceOf(AiProviders.Failure.class).hasMessage("RESPONSE");
     }
 

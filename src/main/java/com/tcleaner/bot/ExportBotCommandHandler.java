@@ -258,16 +258,8 @@ public class ExportBotCommandHandler {
         String dateInfo = queueDisplayBuilder.dateInfo(lang, session);
         String from = session.getFromDate();
         String to = session.getToDate();
-        // Invalidate all submitting buttons before attempting Telegram or Redis status updates.
-        session.accepted(taskId);
-
-        String queueInfo = "";
-        try {
-            queueInfo = queueDisplayBuilder.build(lang, jobProducer.getUserQueuePosition(taskId));
-        } catch (org.springframework.dao.DataAccessException ex) {
-            // The reservation is already committed. Queue position is optional.
-            log.warn("Queue position unavailable for accepted task {}", taskId, ex);
-        }
+        // Invalidate submitting buttons before attempting Telegram or Redis status updates.
+        String queueInfo = AcceptedExport.queueInfo(session, taskId, jobProducer, queueDisplayBuilder, lang);
 
         String resultText = i18n.msg(lang, "bot.task.accepted",
                 taskId, chatDisplay, dateInfo, queueInfo);

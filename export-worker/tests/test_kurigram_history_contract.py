@@ -6,9 +6,27 @@ from types import SimpleNamespace
 import pytest
 from pyrogram import Client
 from pyrogram.errors import FloodWait
+from pyrogram.types import Message
 
 import pyrogram.methods.messages.get_chat_history as history_method
-from pyrogram_client import TelegramClient
+from pyrogram_client import TelegramClient, _history_request_args, _history_retry_wait
+
+
+def test_history_request_keeps_bounds_and_remaining_limit_after_resume():
+    to_date = datetime(2025, 1, 31, 23, 59, 59, tzinfo=timezone.utc)
+    assert _history_request_args(123, 5, 2, 10, 501, 501, to_date) == {
+        "chat_id": 123, "limit": 3, "min_id": 11, "max_id": 500,
+        "offset_date": datetime(2025, 2, 1, tzinfo=timezone.utc),
+    }
+    assert _history_request_args(123, 5, 2, 10, 501, 400, to_date)["max_id"] == 399
+    assert _history_request_args(123, 0, 2, 0, 0, 0, None) == {
+        "chat_id": 123, "limit": 0, "min_id": 0,
+    }
+
+
+def test_history_floodwait_retry_never_underestimates_server_delay():
+    assert _history_retry_wait(FloodWait(value=30), 0, 2) == 30
+    assert _history_retry_wait(FloodWait(value=1), 3, 2) == 16
 
 
 @pytest.mark.asyncio
@@ -17,11 +35,11 @@ async def test_worker_history_ceiling_and_min_id_survive_kurigram_translation(mo
     captured = []
 
     rows = [
-        SimpleNamespace(id=501, date=datetime(2025, 1, 31, tzinfo=timezone.utc)),
-        SimpleNamespace(id=500, date=datetime(2025, 1, 31, 23, 59, 59, tzinfo=timezone.utc)),
-        SimpleNamespace(id=11, date=datetime(2025, 1, 2, tzinfo=timezone.utc)),
-        SimpleNamespace(id=10, date=datetime(2025, 1, 2, tzinfo=timezone.utc)),
-        SimpleNamespace(id=500, date=datetime(2025, 2, 1, tzinfo=timezone.utc)),
+        Message(id=501, date=datetime(2025, 1, 31, tzinfo=timezone.utc)),
+        Message(id=500, date=datetime(2025, 1, 31, 23, 59, 59, tzinfo=timezone.utc)),
+        Message(id=11, date=datetime(2025, 1, 2, tzinfo=timezone.utc)),
+        Message(id=10, date=datetime(2025, 1, 2, tzinfo=timezone.utc)),
+        Message(id=500, date=datetime(2025, 2, 1, tzinfo=timezone.utc)),
     ]
 
     async def get_chunk(**kwargs):
@@ -97,7 +115,7 @@ async def test_pinned_kurigram_iterator_forwards_both_id_bounds(monkeypatch):
 @pytest.mark.asyncio
 async def test_worker_tightens_max_id_after_floodwait_resume(monkeypatch):
     captured = []
-    message = SimpleNamespace(id=400, date=datetime(2025, 1, 15, tzinfo=timezone.utc))
+    message = Message(id=400, date=datetime(2025, 1, 15, tzinfo=timezone.utc))
 
     async def get_chunk(**kwargs):
         captured.append(kwargs)
@@ -136,9 +154,9 @@ async def test_worker_tightens_max_id_after_floodwait_resume(monkeypatch):
 async def test_normal_history_replays_unfinalized_window_after_floodwait(monkeypatch):
     captured = []
     rows = [
-        SimpleNamespace(id=400, date=datetime(2025, 1, 15, tzinfo=timezone.utc)),
-        SimpleNamespace(id=399, date=datetime(2025, 1, 14, tzinfo=timezone.utc)),
-        SimpleNamespace(id=398, date=datetime(2025, 1, 13, tzinfo=timezone.utc)),
+        Message(id=400, date=datetime(2025, 1, 15, tzinfo=timezone.utc)),
+        Message(id=399, date=datetime(2025, 1, 14, tzinfo=timezone.utc)),
+        Message(id=398, date=datetime(2025, 1, 13, tzinfo=timezone.utc)),
     ]
 
     async def get_chunk(**kwargs):
@@ -184,8 +202,8 @@ async def test_topic_history_requests_only_remaining_limit_after_floodwait(monke
     from unittest.mock import AsyncMock, MagicMock
 
     topic_messages = [
-        SimpleNamespace(id=500, date=datetime(2025, 1, 15, tzinfo=timezone.utc)),
-        SimpleNamespace(id=499, date=datetime(2025, 1, 14, tzinfo=timezone.utc)),
+        Message(id=500, date=datetime(2025, 1, 15, tzinfo=timezone.utc)),
+        Message(id=499, date=datetime(2025, 1, 14, tzinfo=timezone.utc)),
     ]
 
     def page(message):

@@ -31,17 +31,20 @@ final class DeadlineTelegramClient extends OkHttpTelegramClient {
             var request = chain.request();
             var body = request.body();
             if (body == null) return chain.proceed(request);
-            var once = new RequestBody() {
-                @Override public MediaType contentType() { return body.contentType(); }
-                @Override public long contentLength() throws IOException { return body.contentLength(); }
-                @Override public void writeTo(BufferedSink sink) throws IOException { body.writeTo(sink); }
-                @Override public boolean isOneShot() { return true; }
-            };
-            return chain.proceed(request.newBuilder().method(request.method(), once).build());
+            return chain.proceed(request.newBuilder().method(request.method(), oneShot(body)).build());
         }).build();
         singleAttempt = new OkHttpTelegramClient(singleAttemptHttp, token, url);
         this.token = token;
         this.url = url;
+    }
+
+    static RequestBody oneShot(RequestBody body) {
+        return new RequestBody() {
+            @Override public MediaType contentType() { return body.contentType(); }
+            @Override public long contentLength() throws IOException { return body.contentLength(); }
+            @Override public void writeTo(BufferedSink sink) throws IOException { body.writeTo(sink); }
+            @Override public boolean isOneShot() { return true; }
+        };
     }
 
     <T extends Serializable> T executeOnce(BotApiMethod<T> method) throws TelegramApiException {

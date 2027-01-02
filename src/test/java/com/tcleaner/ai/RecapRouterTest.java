@@ -4,13 +4,9 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.EnumSource;
 
-import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CancellationException;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -20,7 +16,6 @@ class RecapRouterTest {
     private static final String ROUTER = "sk-or-v1-synthetic_key_123456789";
     private static final String PAID = "sk-proj-synthetic_key_123456789";
     private final ObjectMapper json = new ObjectMapper();
-    private final List<String> calls = new ArrayList<>();
     private final ObjectNode zai = route("zai", "glm-4.5-flash", ZAI);
     private final ObjectNode free = route("openrouter", "openrouter/free", ROUTER);
     private final ObjectNode paid = route("openai", "gpt-6-luna", PAID);
@@ -29,152 +24,133 @@ class RecapRouterTest {
         return json.createObjectNode().put("provider", provider).put("model", model).put("key", key);
     }
 
-    private AiProviders providers(AiProviders.Reply... replies) {
-        return new AiProviders(json, request -> {
-            int index = calls.size();
-            calls.add(request.uri().getHost());
-            assertThat(request.method()).isEqualTo("POST");
-            String expected = switch (request.uri().getHost()) {
-                case "api.z.ai" -> ZAI;
-                case "openrouter.ai" -> ROUTER;
-                default -> PAID;
-            };
-            assertThat(request.headers().firstValue("Authorization")).contains("Bearer " + expected);
-            return replies[index];
-        }, "", "");
+    private AiProviders providers() {
+        return new AiProviders(json, "", "");
     }
 
-    private static AiProviders.Reply reply(int status, String body) {
-        return new AiProviders.Reply(status, body.getBytes(StandardCharsets.UTF_8));
+    private RecapRouter router() {
+        return new RecapRouter(providers(), json.createArrayNode().add(zai).add(free).add(paid));
     }
 
     @Test
-    void invalidRoutesAndUnusableRepliesNeverReachPaidFallback() {
-        var config = json.createArrayNode().add(free).add(paid);
-        assertThatThrownBy(() -> new RecapRouter(null, config)).isInstanceOf(IllegalArgumentException.class);
-        var providers = org.mockito.Mockito.mock(AiProviders.class);
-        var adapter = org.mockito.Mockito.mock(AiProviders.Adapter.class);
-        org.mockito.Mockito.when(providers.get("openrouter")).thenReturn(adapter);
-        org.mockito.Mockito.when(providers.get("openai")).thenReturn(adapter);
-        org.mockito.Mockito.when(adapter.id()).thenReturn("openrouter");
-        var router = new RecapRouter(providers, config);
-        org.mockito.Mockito.when(adapter.generateRecap(org.mockito.ArgumentMatchers.any(),
-                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyString(),
-                org.mockito.ArgumentMatchers.anyString())).thenReturn(null, "   ");
-        for (int i=0; i<2; i++) {
-            assertThatThrownBy(() -> router.generate("Question", "Export", () -> {}))
-                    .isInstanceOf(AiProviders.Failure.class).hasMessage("RESPONSE");
-        }
-        org.mockito.Mockito.verify(adapter, org.mockito.Mockito.times(2)).generateRecap(
-                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(),
-                org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString());
-    }
-
-    @Test
-    void truncationAndFreeTierOverloadReachTheConfiguredPaidModelOnce() {
-        var providers = providers(reply(429, "{}"), reply(200, """
-                {"choices":[{"finish_reason":"length","message":{"content":"partial"}}]}
-                """), reply(200, """
-                {"status":"completed","output":[{"content":[{"type":"output_text","text":"Answer"}]}]}
-                """));
-        var router = new RecapRouter(providers, json.createArrayNode().add(zai).add(free).add(paid));
+    void fallbackMovesThroughConfiguredRoutesAndStopsOnSuccess() {
+        var router = router();
         assertThat(router.providerNames(false)).isEqualTo("zai → openrouter → openai");
-        assertThat(router.routeSignature()).isEqualTo(
-                "zai/glm-4.5-flash → openrouter/openrouter/free → openai/gpt-6-luna");
-        var checks = new AtomicInteger();
-        assertThat(router.generate("Question", "Export", checks::incrementAndGet)).isEqualTo("Answer");
-        assertThat(calls).containsExactly("api.z.ai", "openrouter.ai", "api.openai.com");
-        assertThat(checks.get()).isEqualTo(3);
+        assertThat(router.routeSignature()).isEqualTo("zai/glm-4.5-flash → openrouter/openrouter/free → openai/gpt-6-luna");
+        var attempt = router.attempts(false);
+        assertThat(attempt.next(() -> {})).isEqualTo("zai");
+        attempt.failed(new AiProviders.Failure(AiProviders.Error.OVERLOAD, 429, "Z.ai", "1305"));
+        assertThat(attempt.next(() -> {})).isEqualTo("openrouter");
+        attempt.failed(new AiProviders.Failure(AiProviders.Error.OUTPUT_LIMIT));
+        assertThat(attempt.next(() -> {})).isEqualTo("openai");
+        assertThat(attempt.count()).isEqualTo(3);
+        assertThat(attempt.invocations()).isEqualTo(3);
+        assertThat(attempt.succeeded("Answer")).isEqualTo("Answer");
+        assertThatThrownBy(attempt::provider).isInstanceOf(IllegalStateException.class);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = AiProviders.Error.class, names = {"NETWORK", "TIMEOUT", "OVERLOAD", "MODEL", "OUTPUT_LIMIT", "QUOTA", "CONTEXT"})
+    void transientFailuresAdvanceOnlyToNextRoute(AiProviders.Error error) {
+        var attempt = router().attempts(false);
+        attempt.failed(new AiProviders.Failure(error));
+        assertThat(attempt.provider()).isEqualTo("openrouter");
+        assertThat(attempt.count()).isEqualTo(2);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = AiProviders.Error.class, names = {"POLICY", "AUTH", "CATALOG_FORBIDDEN", "RESPONSE"})
+    void nonRetryableFailureNeverReachesPaidRoute(AiProviders.Error error) {
+        var attempt = router().attempts(false);
+        var failure = new AiProviders.Failure(error);
+        assertThatThrownBy(() -> attempt.failed(failure)).isSameAs(failure);
+        assertThat(attempt.count()).isEqualTo(1);
+        assertThatThrownBy(attempt::provider).isInstanceOf(IllegalStateException.class);
     }
 
     @Test
-    void freeOnlyStopsAtTheLastFreeRouteEvenWhenItExhaustsOutputTokens() {
-        var router = new RecapRouter(providers(reply(503, "{}"), reply(200, """
-                {"choices":[{"finish_reason":"length","message":{"content":"partial"}}]}
-                """)), json.createArrayNode().add(zai).add(free).add(paid));
+    void realCompletionParserFeedsTruncationAndModerationTransitions() throws Exception {
+        var truncated = json.readTree("{\"choices\":[{\"finish_reason\":\"length\",\"message\":{\"content\":\"partial\"}}]}");
+        var refused = json.readTree("{\"choices\":[{\"finish_reason\":\"content_filter\",\"message\":{\"content\":\"partial\"}}]}");
+        var attempt = router().attempts(false);
+        try {
+            AiProviders.chatText(truncated);
+            throw new AssertionError("Truncated completion was accepted");
+        } catch (AiProviders.Failure failure) {
+            assertThat(failure.error()).isEqualTo(AiProviders.Error.OUTPUT_LIMIT);
+            attempt.failed(failure);
+        }
+        assertThat(attempt.provider()).isEqualTo("openrouter");
+        try {
+            AiProviders.chatText(refused);
+            throw new AssertionError("Moderation was accepted");
+        } catch (AiProviders.Failure failure) {
+            assertThat(failure.error()).isEqualTo(AiProviders.Error.RESPONSE);
+            assertThatThrownBy(() -> attempt.failed(failure)).isSameAs(failure);
+        }
+        assertThat(attempt.count()).isEqualTo(2);
+    }
+
+    @Test
+    void freeOnlyStopsAtLastFreeRoute() {
+        var router = router();
         assertThat(router.hasFree()).isTrue();
+        assertThat(router.providerNames(true)).isEqualTo("zai → openrouter");
         assertThatThrownBy(() -> router.generateFree("Q", "\001".repeat(30_000), () -> {}))
                 .isInstanceOfSatisfying(AiProviders.Failure.class,
                         failure -> assertThat(failure.error()).isEqualTo(AiProviders.Error.CONTEXT));
-        assertThat(calls).isEmpty();
-        assertThat(router.providerNames(true)).isEqualTo("zai → openrouter");
-        var checks = new AtomicInteger();
-        assertThatThrownBy(() -> router.generateFree("Q", "T", checks::incrementAndGet))
-                .isInstanceOfSatisfying(AiProviders.Failure.class,
-                        failure -> assertThat(failure.error()).isEqualTo(AiProviders.Error.OUTPUT_LIMIT));
-        assertThat(checks.get()).isEqualTo(2);
-        assertThat(calls).containsExactly("api.z.ai", "openrouter.ai");
+        var attempt = router.attempts(true);
+        attempt.failed(new AiProviders.Failure(AiProviders.Error.OVERLOAD, 503, "Z.ai", null));
+        assertThat(attempt.provider()).isEqualTo("openrouter");
+        var last = new AiProviders.Failure(AiProviders.Error.OUTPUT_LIMIT);
+        assertThatThrownBy(() -> attempt.failed(last)).isSameAs(last);
+        assertThat(attempt.count()).isEqualTo(2);
     }
 
     @Test
-    void paidOnlyCannotServeAnyFreeRequests() {
+    void paidOnlyNeverRetriesAndCannotServeFreeRequests() {
         var router = new RecapRouter(providers(), json.createArrayNode().add(paid));
         assertThat(router.hasFree()).isFalse();
         assertThat(router.providerNames(true)).isEmpty();
         assertThatThrownBy(() -> router.generateFree("Q", "T", () -> {}))
                 .isInstanceOfSatisfying(AiProviders.Failure.class,
                         failure -> assertThat(failure.error()).isEqualTo(AiProviders.Error.MODEL));
-        assertThat(calls).isEmpty();
+        var attempt = router.attempts(false);
+        var timeout = new AiProviders.Failure(AiProviders.Error.TIMEOUT);
+        assertThatThrownBy(() -> attempt.failed(timeout)).isSameAs(timeout);
+        assertThat(attempt.count()).isEqualTo(1);
     }
 
     @Test
-    void freeOnlyUsesSecondFreeRouteOnTransientFailure() {
-        var router = new RecapRouter(providers(reply(429, "{}"), reply(200, """
-                {"choices":[{"finish_reason":"stop","message":{"content":"Answer"}}]}
-                """)), json.createArrayNode().add(zai).add(free).add(paid));
-        assertThat(router.generateFree("Q", "T", () -> {})).isEqualTo("Answer");
-        assertThat(calls).containsExactly("api.z.ai", "openrouter.ai");
+    void invalidAnswersAndAnyRouteSecretFailWithoutFallback() {
+        var router = router();
+        for (String answer : new String[] {null, "   ", "echo " + PAID, "echo " + ROUTER}) {
+            var attempt = router.attempts(false);
+            assertThatThrownBy(() -> attempt.succeeded(answer)).isInstanceOf(AiProviders.Failure.class)
+                    .hasMessage("RESPONSE").hasMessageNotContaining(PAID).hasMessageNotContaining(ROUTER);
+            assertThat(attempt.count()).isEqualTo(1);
+            assertThatThrownBy(attempt::provider).isInstanceOf(IllegalStateException.class);
+        }
+        var named = new RecapRouter(providers(), json.createArrayNode()
+                .add(free.put("model", "company/test-1.0:free")).add(paid)).attempts(false);
+        assertThat(named.provider()).isEqualTo("openrouter");
+        assertThat(named.succeeded("Answer")).isEqualTo("Answer");
+        assertThat(named.count()).isEqualTo(1);
     }
 
     @Test
-    void successfulNamedFreeModelPreventsBilling() {
-        var router = new RecapRouter(providers(reply(200, """
-                {"choices":[{"finish_reason":"stop","message":{"content":"Answer"}}]}
-                """)), json.createArrayNode().add(free.put("model", "company/test-1.0:free")).add(paid));
-        assertThat(router.generate("Question", "Export", () -> {})).isEqualTo("Answer");
-        assertThat(calls).containsExactly("openrouter.ai");
-    }
-
-    @Test
-    void cancellationStopsBeforeThePaidRequest() {
-        var router = new RecapRouter(providers(reply(503, "{}")), json.createArrayNode().add(free).add(paid));
-        assertThatThrownBy(() -> router.generate("Question", "Export", () -> {
-            if (!calls.isEmpty()) {
-                throw new CancellationException();
-            }
-        })).isInstanceOf(CancellationException.class);
-        assertThat(calls).containsExactly("openrouter.ai");
-    }
-
-    @Test
-    void paidOnlyTimeoutIsNeverRetried() {
-        var router = new RecapRouter(providers(reply(504, "{}")), json.createArrayNode().add(paid));
-        assertThatThrownBy(() -> router.generate("Question", "Export", () -> {}))
-                .isInstanceOfSatisfying(AiProviders.Failure.class,
-                        failure -> assertThat(failure.error()).isEqualTo(AiProviders.Error.TIMEOUT));
-        assertThat(calls).containsExactly("api.openai.com");
-    }
-
-    @ParameterizedTest
-    @ValueSource(ints = {403, 200})
-    void noFallbackForModerationEvenIfEncodedAsACompletion(int status) {
-        var router = new RecapRouter(providers(reply(status, """
-                {"choices":[{"finish_reason":"content_filter","message":{"content":"partial"}}]}
-                """)), json.createArrayNode().add(free).add(paid));
-        assertThatThrownBy(() -> router.generate("Question", "Export", () -> {}))
-                .isInstanceOf(AiProviders.Failure.class);
-        assertThat(calls).containsExactly("openrouter.ai");
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {PAID, ROUTER})
-    void blocksEchoOfAnyRouteSecret(String secret) {
-        var router = new RecapRouter(providers(reply(200, """
-                {"choices":[{"finish_reason":"stop","message":{"content":"echo %s"}}]}
-                """.formatted(secret))), json.createArrayNode().add(free).add(paid));
-        assertThatThrownBy(() -> router.generate("Question", "Export", () -> {}))
-                .isInstanceOf(AiProviders.Failure.class).hasMessageNotContaining(secret);
-        assertThat(calls).containsExactly("openrouter.ai");
+    void cancellationIsCheckedBeforeAnyNetworkCall() {
+        assertThatThrownBy(() -> router().generate("Q", "T", () -> { throw new java.util.concurrent.CancellationException(); }))
+                .isInstanceOf(java.util.concurrent.CancellationException.class);
+        var attempt = new RecapRouter(providers(), json.createArrayNode().add(free).add(paid)).attempts(false);
+        assertThat(attempt.next(() -> {})).isEqualTo("openrouter");
+        attempt.failed(new AiProviders.Failure(AiProviders.Error.OVERLOAD, 503, "Z.ai", null));
+        assertThatThrownBy(() -> attempt.next(() -> { throw new java.util.concurrent.CancellationException(); }))
+                .isInstanceOf(java.util.concurrent.CancellationException.class);
+        assertThat(attempt.count()).isEqualTo(2);
+        assertThat(attempt.invocations()).isEqualTo(1);
+        assertThatThrownBy(() -> new RecapRouter(null, json.createArrayNode().add(free).add(paid)))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
@@ -204,6 +180,5 @@ class RecapRouterTest {
                     .hasMessageNotContaining(ZAI).hasMessageNotContaining(ROUTER);
         }
         assertThatThrownBy(() -> new RecapRouter(providers, null)).isInstanceOf(IllegalArgumentException.class);
-        assertThat(calls).isEmpty();
     }
 }

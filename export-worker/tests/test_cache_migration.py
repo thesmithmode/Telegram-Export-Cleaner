@@ -178,22 +178,41 @@ def test_candidate_drift_blocks_replace(legacy, change, monkeypatch):
     assert legacy.stat().st_ino == inode and rows(legacy) == before
 
 
+def stop_traced_process(script, *args):
+    import select
+    import signal
+
+    process = subprocess.Popen([sys.executable, "-c", script, *map(str, args)],
+                               cwd=Path(__file__).resolve().parents[1],
+                               stderr=subprocess.PIPE)
+    try:
+        ready, _, _ = select.select([process.stderr], [], [], 30)
+        assert ready and process.stderr.readline() == b"ready\n"
+        process.kill()
+        assert process.wait(timeout=10) == -signal.SIGKILL
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=10)
+        process.stderr.close()
+
+
 @pytest.mark.parametrize("phase", ["preparing", "ready", "installed", "verified", "armed"])
 def test_crash_reentry_never_discards_worker_writes(legacy, phase):
     original = rows(legacy)
     script = """
-import os, sys, pathlib, cache_migration as m
-save = m.record
-def crash(*args, **kw):
-    save(*args, **kw)
-    if args[1] == sys.argv[2]:
-        os._exit(79)
-m.record = crash
+import os, signal, sys, pathlib, cache_migration as m, cache_journal
+def trace(frame, event, arg):
+    if (frame.f_code is cache_journal.record.__code__ and event == "return"
+            and frame.f_locals["phase"] == sys.argv[2]):
+        sys.stderr.write("ready\\n")
+        sys.stderr.flush()
+        os.kill(os.getpid(), signal.SIGSTOP)
+    return trace
+sys.settrace(trace)
 m.migrate(pathlib.Path(sys.argv[1]), "a"*40, "b"*64)
 """
-    result = subprocess.run([sys.executable, "-c", script, str(legacy), phase],
-                            cwd=Path(__file__).resolve().parents[1], timeout=30)
-    assert result.returncode == 79
+    stop_traced_process(script, legacy, phase)
     if phase == "armed":
         with closing(sqlite3.connect(legacy)) as db:
             db.execute("INSERT INTO cache_metadata VALUES('new','write')")
@@ -256,7 +275,8 @@ def test_unavailable_source_cannot_switch(legacy, monkeypatch, case):
     inode = legacy.stat().st_ino
     with closing(sqlite3.connect(legacy)) as db, open(legacy, "rb") as lock:
         if case == "disk":
-            monkeypatch.setattr(shutil, "disk_usage", lambda _: shutil._ntuple_diskusage(0, 0, 0))
+            free_mb = shutil.disk_usage(legacy.parent).free // (1024 * 1024)
+            monkeypatch.setenv("EXPORT_MIN_FREE_DISK_MB", str(free_mb + 1))
         if case == "writer":
             db.execute("BEGIN IMMEDIATE")
         if case == "reader":
@@ -544,20 +564,19 @@ def test_interrupted_installed_comparison_can_resume(legacy):
     import cache_migration as migration
     before = rows(legacy)
     script = """
-import os, sys, pathlib, cache_migration as m, cache_snapshot
+import os, signal, sys, pathlib, cache_migration as m, cache_snapshot
 path = pathlib.Path(sys.argv[1])
-original = cache_snapshot.compare_rows
-def crash(left, right, table):
-    count = original(left, right, table)
-    if m.load(path).phase == "installed":
-        os._exit(79)
-    return count
-cache_snapshot.compare_rows = crash
+def trace(frame, event, arg):
+    if (frame.f_code is cache_snapshot.compare_rows.__code__ and event == "return"
+            and m.load(path).phase == "installed"):
+        sys.stderr.write("ready\\n")
+        sys.stderr.flush()
+        os.kill(os.getpid(), signal.SIGSTOP)
+    return trace
+sys.settrace(trace)
 m.migrate(path, "a"*40, "b"*64)
 """
-    result = subprocess.run([sys.executable, "-c", script, str(legacy)],
-                            cwd=Path(__file__).resolve().parents[1], timeout=30)
-    assert result.returncode == 79
+    stop_traced_process(script, legacy)
     state = migration.load(legacy)
     assert state.phase == "installed"
     assert run_migration(legacy) == "incremental"

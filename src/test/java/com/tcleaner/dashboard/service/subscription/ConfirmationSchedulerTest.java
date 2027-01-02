@@ -9,464 +9,443 @@ import com.tcleaner.dashboard.domain.ChatSubscription;
 import com.tcleaner.dashboard.repository.ChatSubscriptionRepository;
 import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
-import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.Mock;
-import org.mockito.junit.jupiter.MockitoExtension;
-import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
-import org.telegram.telegrambots.meta.api.methods.send.SendMessage;
-import org.telegram.telegrambots.meta.api.objects.ApiResponse;
-import org.telegram.telegrambots.meta.api.objects.message.Message;
-import org.telegram.telegrambots.meta.exceptions.TelegramApiRequestException;
-import org.telegram.telegrambots.meta.generics.TelegramClient;
 
 import java.time.Instant;
 import java.util.List;
-import java.util.Optional;
 
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.doThrow;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoInteractions;
-import static org.mockito.Mockito.when;
-
-@ExtendWith(MockitoExtension.class)
-@DisplayName("ConfirmationScheduler")
-class ConfirmationSchedulerTest {
-
-    private static final long BOT_USER_ID_1 = 101L;
-    private static final long BOT_USER_ID_2 = 102L;
-    private static final long SUB_ID_1 = 1L;
-    private static final long SUB_ID_2 = 2L;
-
-    @Mock private ChatSubscriptionRepository repository;
-    @Mock private SubscriptionService subscriptionService;
-    @Mock private BotMessenger messenger;
-    @Mock private BotI18n i18n;
-    @Mock private BotKeyboards keyboards;
-    @Mock private BotUserUpserter userUpserter;
-
-    private ConfirmationScheduler scheduler;
-
-    @BeforeEach
-    void initScheduler() {
-        scheduler = new ConfirmationScheduler(repository, subscriptionService, messenger,
-                i18n, keyboards, userUpserter, new SimpleMeterRegistry());
-    }
-
-    // ------------------------------------------------------------------ helpers
-
-    private static ChatSubscription sub(long id, long botUserId) {
-        return ChatSubscription.builder()
-                .id(id)
-                .botUserId(botUserId)
-                .lastConfirmAt(Instant.now().minusSeconds(10L * 24 * 60 * 60))
-                .build();
-    }
-
-    // ------------------------------------------------------------------ tests
+@org.springframework.boot.test.context.SpringBootTest
+@org.springframework.transaction.annotation.Transactional
+class ConfirmationSchedulerPersistenceTest {
+    @org.springframework.beans.factory.annotation.Autowired SubscriptionService service;
+    @org.springframework.beans.factory.annotation.Autowired ChatSubscriptionRepository subscriptions;
+    @org.springframework.beans.factory.annotation.Autowired com.tcleaner.dashboard.repository.BotUserRepository users;
+    @org.springframework.beans.factory.annotation.Autowired com.tcleaner.dashboard.repository.ChatRepository chats;
+    @org.springframework.beans.factory.annotation.Autowired BotUserUpserter botUsers;
+    @org.springframework.beans.factory.annotation.Autowired jakarta.persistence.EntityManager entityManager;
+    @org.springframework.beans.factory.annotation.Autowired org.springframework.jdbc.core.JdbcTemplate jdbc;
 
     @Test
-    @DisplayName("tick: пустые выборки репозитория → никаких вызовов messenger")
-    void tick_emptyRepositoryResults_noMessengerCalls() {
-        when(repository.findDueForConfirmation(any())).thenReturn(List.of());
-        when(repository.findDueForArchive(any())).thenReturn(List.of());
-
-        scheduler.tick();
-
-        verify(messenger, never()).sendWithKeyboard(anyLong(), anyString(), any());
-        verify(messenger, never()).trySend(anyLong(), anyString());
-        verify(subscriptionService, never()).archiveIfStillDue(anyLong(), any(), any());
-    }
-
-    @Test
-    @DisplayName("sendConfirmationPrompts: для найденных подписок отправляет сообщение и фиксирует его условно")
-    void sendConfirmationPrompts_foundSubscriptions_sendsMessageAndMarksConfirmSent() {
-        ChatSubscription sub1 = sub(SUB_ID_1, BOT_USER_ID_1);
-        ChatSubscription sub2 = sub(SUB_ID_2, BOT_USER_ID_2);
-        when(repository.findDueForConfirmation(any())).thenReturn(List.of(sub1, sub2));
-        successfulConfirmationSend();
-        when(subscriptionService.markConfirmSentIfUnchanged(anyLong(), any(), anyString())).thenReturn(true);
-
-        InlineKeyboardMarkup kb = mock(InlineKeyboardMarkup.class);
-        when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.RU);
-        when(userUpserter.resolveLanguage(BOT_USER_ID_2)).thenReturn(BotLanguage.RU);
-        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_1), anyString())).thenReturn(kb);
-        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_2), anyString())).thenReturn(kb);
-        when(i18n.msg(eq(BotLanguage.RU), eq("bot.sub.confirm.request"))).thenReturn("Подтвердите подписку");
-
-        scheduler.sendConfirmationPrompts(Instant.now());
-
-        verify(messenger).trySendWithKeyboardOutcome(BOT_USER_ID_1, "Подтвердите подписку", kb);
-        verify(messenger).trySendWithKeyboardOutcome(BOT_USER_ID_2, "Подтвердите подписку", kb);
-        verify(subscriptionService).markConfirmSentIfUnchanged(eq(SUB_ID_1), eq(sub1.getLastConfirmAt()), anyString());
-        verify(subscriptionService).markConfirmSentIfUnchanged(eq(SUB_ID_2), eq(sub2.getLastConfirmAt()), anyString());
-    }
-
-    @Test
-    @DisplayName("sendConfirmationPrompts: exception в messenger оставляет confirmation due")
-    void sendConfirmationPrompts_messengerThrows_leavesConfirmationDue() {
-        ChatSubscription sub1 = sub(SUB_ID_1, BOT_USER_ID_1);
-        ChatSubscription sub2 = sub(SUB_ID_2, BOT_USER_ID_2);
-        when(repository.findDueForConfirmation(any())).thenReturn(List.of(sub1, sub2));
-
-        InlineKeyboardMarkup kb = mock(InlineKeyboardMarkup.class);
-        when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.RU);
-        when(userUpserter.resolveLanguage(BOT_USER_ID_2)).thenReturn(BotLanguage.RU);
-        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_1), anyString())).thenReturn(kb);
-        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_2), anyString())).thenReturn(kb);
-        when(i18n.msg(eq(BotLanguage.RU), eq("bot.sub.confirm.request"))).thenReturn("Подтвердите подписку");
-
-        doThrow(new RuntimeException("boom"))
-                .when(messenger).trySendWithKeyboardOutcome(eq(BOT_USER_ID_1), anyString(), any());
-        when(messenger.trySendWithKeyboardOutcome(eq(BOT_USER_ID_2), anyString(), any()))
-                .thenReturn(BotMessenger.SendOutcome.DELIVERED);
-        when(subscriptionService.markConfirmSentIfUnchanged(anyLong(), any(), anyString())).thenReturn(true);
-
-        scheduler.sendConfirmationPrompts(Instant.now());
-
-        verify(subscriptionService, never()).markConfirmSentIfUnchanged(eq(SUB_ID_1), any(), anyString());
-        verify(subscriptionService).markConfirmSentIfUnchanged(eq(SUB_ID_2), any(), anyString());
-        verify(messenger).trySendWithKeyboardOutcome(BOT_USER_ID_2, "Подтвердите подписку", kb);
-    }
-
-    @Test
-    @DisplayName("временный отказ Telegram оставляет confirmation due и не запускает archive deadline")
-    void temporaryTelegramFailureLeavesConfirmationDue() throws Exception {
-        TelegramClient telegram = mock(TelegramClient.class);
-        TelegramApiRequestException refusal = telegramFailure(429);
-        when(telegram.execute(any(SendMessage.class))).thenThrow(refusal);
-        ConfirmationScheduler schedulerWithTelegram = schedulerWithTelegram(telegram);
-        when(repository.findDueForConfirmation(any())).thenReturn(List.of(sub(SUB_ID_1, BOT_USER_ID_1)));
-        when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.RU);
-        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_1), anyString()))
-                .thenReturn(mock(InlineKeyboardMarkup.class));
-        when(i18n.msg(eq(BotLanguage.RU), eq("bot.sub.confirm.request"))).thenReturn("confirm");
-
-        schedulerWithTelegram.sendConfirmationPrompts(Instant.now());
-
-        verify(subscriptionService, never()).markConfirmSentIfUnchanged(eq(SUB_ID_1), any(), anyString());
-    }
-
-    @Test
-    @DisplayName("успешная отправка confirmation запускает archive deadline")
-    void successfulTelegramDeliveryStartsArchiveDeadline() throws Exception {
-        TelegramClient telegram = mock(TelegramClient.class);
-        when(telegram.execute(any(SendMessage.class))).thenReturn(new Message());
-        ConfirmationScheduler schedulerWithTelegram = schedulerWithTelegram(telegram);
-        when(repository.findDueForConfirmation(any())).thenReturn(List.of(sub(SUB_ID_1, BOT_USER_ID_1)));
-        when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.RU);
-        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_1), anyString()))
-                .thenReturn(mock(InlineKeyboardMarkup.class));
-        when(i18n.msg(eq(BotLanguage.RU), eq("bot.sub.confirm.request"))).thenReturn("confirm");
-
-        schedulerWithTelegram.sendConfirmationPrompts(Instant.now());
-
-        verify(subscriptionService).markConfirmSentIfUnchanged(eq(SUB_ID_1), any(), anyString());
-    }
-
-    @Test
-    @DisplayName("успешная отправка не восстанавливает deadline, если подтверждение изменилось во время доставки")
-    void successfulDeliveryDoesNotRestoreChangedConfirmationState() throws Exception {
-        TelegramClient telegram = mock(TelegramClient.class);
-        when(telegram.execute(any(SendMessage.class))).thenReturn(new Message());
-        ConfirmationScheduler schedulerWithTelegram = schedulerWithTelegram(telegram);
-        ChatSubscription subscription = sub(SUB_ID_1, BOT_USER_ID_1);
-        when(repository.findDueForConfirmation(any())).thenReturn(List.of(subscription));
-        when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.RU);
-        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_1), anyString()))
-                .thenReturn(mock(InlineKeyboardMarkup.class));
-        when(i18n.msg(eq(BotLanguage.RU), eq("bot.sub.confirm.request"))).thenReturn("confirm");
-        when(subscriptionService.markConfirmSentIfUnchanged(eq(SUB_ID_1), eq(subscription.getLastConfirmAt()), anyString()))
-                .thenReturn(false);
-
-        schedulerWithTelegram.sendConfirmationPrompts(Instant.now());
-
-        verify(subscriptionService).markConfirmSentIfUnchanged(eq(SUB_ID_1), eq(subscription.getLastConfirmAt()), anyString());
-        verify(subscriptionService, never()).archiveUnreachableIfUnchanged(eq(SUB_ID_1), any());
-    }
-
-    @Test
-    @DisplayName("403 от Telegram архивирует недоступного получателя сразу")
-    void blockedTelegramRecipientIsArchivedImmediately() throws Exception {
-        TelegramClient telegram = mock(TelegramClient.class);
-        TelegramApiRequestException refusal = telegramFailure(403);
-        when(telegram.execute(any(SendMessage.class))).thenThrow(refusal);
-        ConfirmationScheduler schedulerWithTelegram = schedulerWithTelegram(telegram);
-        when(repository.findDueForConfirmation(any())).thenReturn(List.of(sub(SUB_ID_1, BOT_USER_ID_1)));
-        when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.RU);
-        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_1), anyString()))
-                .thenReturn(mock(InlineKeyboardMarkup.class));
-        when(i18n.msg(eq(BotLanguage.RU), eq("bot.sub.confirm.request"))).thenReturn("confirm");
-
-        schedulerWithTelegram.sendConfirmationPrompts(Instant.now());
-
-        verify(subscriptionService, never()).markConfirmSentIfUnchanged(eq(SUB_ID_1), any(), anyString());
-        verify(subscriptionService).archiveUnreachableIfUnchanged(eq(SUB_ID_1), any());
-    }
-
-    @Test
-    @DisplayName("400 от Telegram не архивирует адресата и не запускает confirmation deadline")
-    void permanentRequestErrorLeavesConfirmationDue() throws Exception {
-        TelegramClient telegram = mock(TelegramClient.class);
-        TelegramApiRequestException refusal = telegramFailure(400);
-        when(telegram.execute(any(SendMessage.class))).thenThrow(refusal);
-        ConfirmationScheduler schedulerWithTelegram = schedulerWithTelegram(telegram);
-        when(repository.findDueForConfirmation(any())).thenReturn(List.of(sub(SUB_ID_1, BOT_USER_ID_1)));
-        when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.RU);
-        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_1), anyString()))
-                .thenReturn(mock(InlineKeyboardMarkup.class));
-        when(i18n.msg(eq(BotLanguage.RU), eq("bot.sub.confirm.request"))).thenReturn("confirm");
-
-        schedulerWithTelegram.sendConfirmationPrompts(Instant.now());
-
-        verify(subscriptionService, never()).markConfirmSentIfUnchanged(eq(SUB_ID_1), any(), anyString());
-        verify(subscriptionService, never()).archiveUnreachableIfUnchanged(eq(SUB_ID_1), any());
-    }
-
-    private ConfirmationScheduler schedulerWithTelegram(TelegramClient telegram) {
-        return new ConfirmationScheduler(repository, subscriptionService,
-                new BotMessenger(telegram, "synthetic"), i18n, keyboards, userUpserter,
+    void emptyTickDoesNotIssueTelegramRequests() {
+        Instant now = Instant.now();
+        org.assertj.core.api.Assertions.assertThat(subscriptions.findDueForConfirmation(now.minusSeconds(30L * 86400))).isEmpty();
+        org.assertj.core.api.Assertions.assertThat(subscriptions.findDueForArchive(now.minusSeconds(48L * 3600))).isEmpty();
+        org.assertj.core.api.Assertions.assertThat(subscriptions.findDueForReminder(
+                now.minusSeconds(48L * 3600), now.minusSeconds(6L * 3600))).isEmpty();
+        var requests = new java.util.concurrent.CopyOnWriteArrayList<okhttp3.Request>();
+        var http = new okhttp3.OkHttpClient.Builder().eventListener(new okhttp3.EventListener() {
+            @Override public void callStart(okhttp3.Call call) { requests.add(call.request()); }
+        }).build();
+        var url = new org.telegram.telegrambots.meta.TelegramUrl("http", "127.0.0.1", 1, false);
+        var i18n = new BotI18n(new com.tcleaner.bot.BotI18nConfig().botMessageSource());
+        var scheduler = new ConfirmationScheduler(subscriptions, service,
+                new BotMessenger(new org.telegram.telegrambots.client.okhttp.OkHttpTelegramClient(
+                        http, "synthetic", url), "synthetic"), i18n, new BotKeyboards(i18n), botUsers,
                 new SimpleMeterRegistry());
-    }
-
-    private void successfulConfirmationSend() {
-        when(messenger.trySendWithKeyboardOutcome(anyLong(), anyString(), any()))
-                .thenReturn(BotMessenger.SendOutcome.DELIVERED);
-    }
-
-    private static TelegramApiRequestException telegramFailure(int status) {
-        ApiResponse<?> response = mock(ApiResponse.class);
-        when(response.getErrorCode()).thenReturn(status);
-        when(response.getErrorDescription()).thenReturn("synthetic refusal");
-        return new TelegramApiRequestException("synthetic failure", response);
+        try {
+            scheduler.tick();
+            org.assertj.core.api.Assertions.assertThat(requests).isEmpty();
+        } finally {
+            http.dispatcher().executorService().shutdown();
+            http.connectionPool().evictAll();
+        }
     }
 
     @Test
-    @DisplayName("archiveUnconfirmed: условный archive + уведомление пользователя")
-    void archiveUnconfirmed_foundSubscriptions_archivesAndNotifiesUser() {
-        ChatSubscription sub1 = sub(SUB_ID_1, BOT_USER_ID_1);
-        sub1.setConfirmSentAt(Instant.now().minusSeconds(72 * 3600));
-        when(repository.findDueForArchive(any())).thenReturn(List.of(sub1));
-        when(subscriptionService.archiveIfStillDue(eq(SUB_ID_1), any(), any())).thenReturn(true);
-
-        when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.RU);
-        when(i18n.msg(eq(BotLanguage.RU), eq("bot.sub.archived"))).thenReturn("Подписка архивирована");
-
-        scheduler.archiveUnconfirmed(Instant.now());
-
-        verify(subscriptionService).archiveIfStillDue(eq(SUB_ID_1), any(), any());
-        verify(messenger).trySend(BOT_USER_ID_1, "Подписка архивирована");
+    void closedRateLimiterLeavesEachOwnerDueAndContinuesTheBatch() {
+        Instant now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        var due = new java.util.ArrayList<ChatSubscription>();
+        for (int i = 1; i <= 2; i++) {
+            long owner = 100L + i;
+            users.save(com.tcleaner.dashboard.domain.BotUser.builder().botUserId(owner).firstSeen(now)
+                    .lastSeen(now).totalExports(0).totalMessages(0L).totalBytes(0L).build());
+            var chat = chats.save(Chat.builder().canonicalChatId("-10012345678" + i)
+                    .chatIdRaw("-10012345678" + i).firstSeen(now).lastSeen(now).build());
+            due.add(subscriptions.save(ChatSubscription.builder().botUserId(owner).chatRefId(chat.getId())
+                    .periodHours(24).desiredTimeMsk("10:30").sinceDate(now)
+                    .lastConfirmAt(now.minusSeconds(31L * 86400))
+                    .status(com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE).build()));
+        }
+        subscriptions.flush();
+        var factory = new org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory();
+        factory.afterPropertiesSet();
+        var redis = new org.springframework.data.redis.core.StringRedisTemplate(factory);
+        redis.afterPropertiesSet();
+        factory.destroy();
+        var requests = new java.util.concurrent.CopyOnWriteArrayList<okhttp3.Request>();
+        var http = new okhttp3.OkHttpClient.Builder().eventListener(new okhttp3.EventListener() {
+            @Override public void callStart(okhttp3.Call call) { requests.add(call.request()); }
+        }).build();
+        var url = new org.telegram.telegrambots.meta.TelegramUrl("http", "127.0.0.1", 1, false);
+        var i18n = new BotI18n(new com.tcleaner.bot.BotI18nConfig().botMessageSource());
+        var metrics = new SimpleMeterRegistry();
+        var scheduler = new ConfirmationScheduler(subscriptions, service,
+                new BotMessenger(new org.telegram.telegrambots.client.okhttp.OkHttpTelegramClient(
+                        http, "synthetic", url), "synthetic", redis), i18n,
+                new BotKeyboards(i18n), botUsers, metrics);
+        try {
+            scheduler.sendConfirmationPrompts(now);
+            org.assertj.core.api.Assertions.assertThat(metrics.get("subscription.confirmation.errors").counter().count())
+                    .isEqualTo(2.0);
+            org.assertj.core.api.Assertions.assertThat(requests).isEmpty();
+            entityManager.clear();
+            for (var row : due) {
+                var saved = subscriptions.findById(row.getId()).orElseThrow();
+                org.assertj.core.api.Assertions.assertThat(saved.getConfirmSentAt()).isNull();
+                org.assertj.core.api.Assertions.assertThat(saved.getConfirmToken()).isNull();
+            }
+        } finally {
+            http.dispatcher().executorService().shutdown();
+            http.connectionPool().evictAll();
+        }
     }
 
     @Test
-    @DisplayName("archiveUnconfirmed: exception в archive → уведомление НЕ шлётся, но процесс продолжается")
-    void archiveUnconfirmed_archiveThrows_notificationNotSentButContinues() {
-        ChatSubscription sub1 = sub(SUB_ID_1, BOT_USER_ID_1);
-        ChatSubscription sub2 = sub(SUB_ID_2, BOT_USER_ID_2);
-        sub1.setConfirmSentAt(Instant.now().minusSeconds(72 * 3600));
-        sub2.setConfirmSentAt(Instant.now().minusSeconds(72 * 3600));
-        when(repository.findDueForArchive(any())).thenReturn(List.of(sub1, sub2));
-
-        doThrow(new RuntimeException("db error"))
-                .when(subscriptionService).archiveIfStillDue(eq(SUB_ID_1), any(), any());
-        when(subscriptionService.archiveIfStillDue(eq(SUB_ID_2), any(), any())).thenReturn(true);
-
-        when(userUpserter.resolveLanguage(BOT_USER_ID_2)).thenReturn(BotLanguage.RU);
-        when(i18n.msg(eq(BotLanguage.RU), eq("bot.sub.archived"))).thenReturn("Подписка архивирована");
-
-        scheduler.archiveUnconfirmed(Instant.now());
-
-        // sub1: archive бросил исключение — уведомление не должно быть отправлено
-        verify(messenger, never()).trySend(eq(BOT_USER_ID_1), anyString());
-        // sub2: обработана успешно
-        verify(subscriptionService).archiveIfStillDue(eq(SUB_ID_2), any(), any());
-        verify(messenger).trySend(BOT_USER_ID_2, "Подписка архивирована");
+    void separateOwnersUseTheirLanguageAndRecordTheirOwnDelivery() throws Exception {
+        Instant now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        var due = new java.util.ArrayList<ChatSubscription>();
+        for (int i = 1; i <= 2; i++) {
+            long owner = 100L + i;
+            users.save(com.tcleaner.dashboard.domain.BotUser.builder().botUserId(owner)
+                    .language(i == 1 ? "ru" : null).firstSeen(now).lastSeen(now)
+                    .totalExports(0).totalMessages(0L).totalBytes(0L).build());
+            var chat = chats.save(Chat.builder().canonicalChatId("-10012345678" + i)
+                    .chatIdRaw("-10012345678" + i).chatTitle("test").chatType("supergroup")
+                    .firstSeen(now).lastSeen(now).build());
+            due.add(subscriptions.save(ChatSubscription.builder().botUserId(owner).chatRefId(chat.getId())
+                    .periodHours(24).desiredTimeMsk("10:30").sinceDate(now).lastConfirmAt(now.minusSeconds(31L * 86400))
+                    .status(com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE).build()));
+        }
+        subscriptions.flush();
+        var requests = new java.util.concurrent.CopyOnWriteArrayList<okhttp3.Request>();
+        var http = new okhttp3.OkHttpClient.Builder().eventListener(new okhttp3.EventListener() {
+            @Override public void callStart(okhttp3.Call call) { requests.add(call.request()); }
+        }).build();
+        var url = new org.telegram.telegrambots.meta.TelegramUrl("http", "127.0.0.1", 1, false);
+        var i18n = new BotI18n(new com.tcleaner.bot.BotI18nConfig().botMessageSource());
+        var scheduler = new ConfirmationScheduler(subscriptions, service,
+                new BotMessenger(new org.telegram.telegrambots.client.okhttp.OkHttpTelegramClient(
+                        http, "synthetic", url), "synthetic"), i18n, new BotKeyboards(i18n), botUsers,
+                new SimpleMeterRegistry());
+        try {
+            scheduler.sendConfirmationPrompts(now);
+            org.assertj.core.api.Assertions.assertThat(requests).hasSize(2);
+            var sentTokens = new java.util.HashMap<Long, String>();
+            var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+            for (var request : requests) {
+                var body = new okio.Buffer();
+                request.body().writeTo(body);
+                var json = mapper.readTree(body.readUtf8());
+                long owner = Long.parseLong(json.path("chat_id").asText());
+                BotLanguage lang = owner == 101L ? BotLanguage.RU : BotLanguage.EN;
+                org.assertj.core.api.Assertions.assertThat(json.path("text").asText())
+                        .contains(i18n.msg(lang, "bot.sub.confirm.request"));
+                String callback = json.path("reply_markup").path("inline_keyboard").get(0).get(0)
+                        .path("callback_data").asText();
+                sentTokens.put(owner, callback.substring(callback.lastIndexOf(':') + 1));
+            }
+            org.assertj.core.api.Assertions.assertThat(sentTokens).containsOnlyKeys(101L, 102L);
+            for (var sub : due) {
+                scheduler.applyConfirmationOutcome(List.of(sub), java.util.Map.of(sub.getId(),
+                        sentTokens.get(sub.getBotUserId())), BotMessenger.SendOutcome.DELIVERED);
+            }
+            entityManager.clear();
+            for (var row : due) {
+                var saved = subscriptions.findById(row.getId()).orElseThrow();
+                org.assertj.core.api.Assertions.assertThat(saved.getConfirmSentAt()).isNotNull();
+                org.assertj.core.api.Assertions.assertThat(saved.getConfirmToken()).isEqualTo(sentTokens.get(row.getBotUserId()));
+            }
+        } finally {
+            http.dispatcher().executorService().shutdown();
+            http.connectionPool().evictAll();
+        }
     }
 
     @Test
-    @DisplayName("resolveLang: если юзер выбрал ru → возвращает BotLanguage.RU; если не выбран → EN fallback")
-    void resolveLang_ruLanguageSelected_returnsBotLanguageRu_andFallbackToEnWhenAbsent() {
-        ChatSubscription subWithRu = sub(SUB_ID_1, BOT_USER_ID_1);
-        ChatSubscription subWithNoLang = sub(SUB_ID_2, BOT_USER_ID_2);
-        when(repository.findDueForConfirmation(any())).thenReturn(List.of(subWithRu, subWithNoLang));
-        successfulConfirmationSend();
-        when(subscriptionService.markConfirmSentIfUnchanged(anyLong(), any(), anyString())).thenReturn(true);
-
-        InlineKeyboardMarkup kb = mock(InlineKeyboardMarkup.class);
-        when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.RU);
-        when(userUpserter.resolveLanguage(BOT_USER_ID_2)).thenReturn(BotLanguage.EN);
-        when(keyboards.subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_1), anyString())).thenReturn(kb);
-        when(keyboards.subConfirmKeyboard(eq(BotLanguage.EN), eq(SUB_ID_2), anyString())).thenReturn(kb);
-        when(i18n.msg(eq(BotLanguage.RU), eq("bot.sub.confirm.request"))).thenReturn("ru-text");
-        when(i18n.msg(eq(BotLanguage.EN), eq("bot.sub.confirm.request"))).thenReturn("en-text");
-
-        scheduler.sendConfirmationPrompts(Instant.now());
-
-        // Для sub1 использован RU
-        verify(keyboards).subConfirmKeyboard(eq(BotLanguage.RU), eq(SUB_ID_1), anyString());
-        verify(messenger).trySendWithKeyboardOutcome(BOT_USER_ID_1, "ru-text", kb);
-        // Для sub2 использован EN (fallback)
-        verify(keyboards).subConfirmKeyboard(eq(BotLanguage.EN), eq(SUB_ID_2), anyString());
-        verify(messenger).trySendWithKeyboardOutcome(BOT_USER_ID_2, "en-text", kb);
+    void archiveFailureDoesNotStopTheNextOwner() throws Exception {
+        Instant now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        Instant sent = now.minusSeconds(72 * 3600);
+        var due = new java.util.ArrayList<ChatSubscription>();
+        for (int i = 1; i <= 2; i++) {
+            long owner = 100L + i;
+            users.save(com.tcleaner.dashboard.domain.BotUser.builder().botUserId(owner).firstSeen(now)
+                    .lastSeen(now).totalExports(0).totalMessages(0L).totalBytes(0L).build());
+            var chat = chats.save(Chat.builder().canonicalChatId("-10012345678" + i)
+                    .chatIdRaw("-10012345678" + i).chatTitle("test").chatType("supergroup")
+                    .firstSeen(now).lastSeen(now).build());
+            due.add(subscriptions.save(ChatSubscription.builder().botUserId(owner).chatRefId(chat.getId())
+                    .periodHours(24).desiredTimeMsk("10:30").sinceDate(now).lastConfirmAt(sent.minusSeconds(86400))
+                    .confirmSentAt(sent).confirmToken("token" + i)
+                    .status(com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE).build()));
+        }
+        subscriptions.flush();
+        jdbc.execute("CREATE TEMP TRIGGER deny_first_archive BEFORE UPDATE OF status ON chat_subscriptions "
+                + "WHEN OLD.id = " + due.getFirst().getId() + " AND NEW.status = 'ARCHIVED' "
+                + "BEGIN SELECT RAISE(FAIL, 'archive denied'); END");
+        var requests = new java.util.concurrent.CopyOnWriteArrayList<okhttp3.Request>();
+        var http = new okhttp3.OkHttpClient.Builder().eventListener(new okhttp3.EventListener() {
+            @Override public void callStart(okhttp3.Call call) { requests.add(call.request()); }
+        }).build();
+        var url = new org.telegram.telegrambots.meta.TelegramUrl("http", "127.0.0.1", 1, false);
+        var i18n = new BotI18n(new com.tcleaner.bot.BotI18nConfig().botMessageSource());
+        var scheduler = new ConfirmationScheduler(subscriptions, service,
+                new BotMessenger(new org.telegram.telegrambots.client.okhttp.OkHttpTelegramClient(
+                        http, "synthetic", url), "synthetic"), i18n, new BotKeyboards(i18n), botUsers,
+                new SimpleMeterRegistry());
+        try {
+            scheduler.archiveCandidates(due, now.minusSeconds(48 * 3600));
+            entityManager.clear();
+            org.assertj.core.api.Assertions.assertThat(subscriptions.findById(due.getFirst().getId()).orElseThrow().getStatus())
+                    .isEqualTo(com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE);
+            org.assertj.core.api.Assertions.assertThat(subscriptions.findById(due.getLast().getId()).orElseThrow().getStatus())
+                    .isEqualTo(com.tcleaner.dashboard.domain.SubscriptionStatus.ARCHIVED);
+            org.assertj.core.api.Assertions.assertThat(requests).hasSize(1);
+            var body = new okio.Buffer();
+            requests.getFirst().body().writeTo(body);
+            var json = new com.fasterxml.jackson.databind.ObjectMapper().readTree(body.readUtf8());
+            org.assertj.core.api.Assertions.assertThat(json.path("chat_id").asText()).isEqualTo("102");
+            org.assertj.core.api.Assertions.assertThat(json.path("text").asText())
+                    .isEqualTo(i18n.msg(BotLanguage.EN, "bot.sub.archived"));
+        } finally {
+            jdbc.execute("DROP TRIGGER IF EXISTS deny_first_archive");
+            http.dispatcher().executorService().shutdown();
+            http.connectionPool().evictAll();
+        }
     }
 
     @Test
-    void twoPromptsForTheSameSubscriptionCannotShareTheSameConfirmationButton() {
-        var sender = new ConfirmationScheduler(repository, subscriptionService, messenger,
-                i18n, new BotKeyboards(i18n), userUpserter, new SimpleMeterRegistry());
-        var sub = sub(Long.MAX_VALUE, BOT_USER_ID_1);
-        when(repository.findDueForConfirmation(any())).thenReturn(List.of(sub));
-        when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.EN);
-        when(i18n.msg(eq(BotLanguage.EN), anyString())).thenReturn("Confirm");
-        successfulConfirmationSend();
-        sender.sendConfirmationPrompts(Instant.now());
-        sub.setLastConfirmAt(Instant.now());
-        sender.sendConfirmationPrompts(Instant.now());
-        var captured = org.mockito.ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
-        verify(messenger, org.mockito.Mockito.times(2)).trySendWithKeyboardOutcome(
-                eq(BOT_USER_ID_1), eq("Confirm"), captured.capture());
-        var callbacks = captured.getAllValues().stream()
-                .map(k -> k.getKeyboard().getFirst().getFirst().getCallbackData()).toList();
+    void expiredRequestsSendOneArchiveNoticePerOwner() throws Exception {
+        Instant now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        Instant sent = now.minusSeconds(72 * 3600);
+        users.save(com.tcleaner.dashboard.domain.BotUser.builder().botUserId(101L).firstSeen(now)
+                .lastSeen(now).totalExports(0).totalMessages(0L).totalBytes(0L).build());
+        var due = new java.util.ArrayList<ChatSubscription>();
+        for (int i = 1; i <= 2; i++) {
+            var chat = chats.save(Chat.builder().canonicalChatId("-10012345678" + i)
+                    .chatIdRaw("-10012345678" + i).chatTitle("test").chatType("supergroup")
+                    .firstSeen(now).lastSeen(now).build());
+            var sub = subscriptions.save(ChatSubscription.builder().botUserId(101L).chatRefId(chat.getId())
+                    .periodHours(24).desiredTimeMsk("10:30").sinceDate(now).lastConfirmAt(sent.minusSeconds(86400))
+                    .confirmSentAt(sent).confirmToken("token" + i)
+                    .status(com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE).build());
+            due.add(sub);
+        }
+        subscriptions.flush();
+        var requests = new java.util.concurrent.CopyOnWriteArrayList<okhttp3.Request>();
+        var http = new okhttp3.OkHttpClient.Builder().eventListener(new okhttp3.EventListener() {
+            @Override public void callStart(okhttp3.Call call) { requests.add(call.request()); }
+        }).build();
+        var url = new org.telegram.telegrambots.meta.TelegramUrl("http", "127.0.0.1", 1, false);
+        var i18n = new BotI18n(new com.tcleaner.bot.BotI18nConfig().botMessageSource());
+        var scheduler = new ConfirmationScheduler(subscriptions, service,
+                new BotMessenger(new org.telegram.telegrambots.client.okhttp.OkHttpTelegramClient(
+                        http, "synthetic", url), "synthetic"), i18n, new BotKeyboards(i18n), botUsers,
+                new SimpleMeterRegistry());
+        try {
+            scheduler.archiveUnconfirmed(now);
+            entityManager.clear();
+            for (var row : due) {
+                org.assertj.core.api.Assertions.assertThat(subscriptions.findById(row.getId()).orElseThrow().getStatus())
+                        .isEqualTo(com.tcleaner.dashboard.domain.SubscriptionStatus.ARCHIVED);
+            }
+            org.assertj.core.api.Assertions.assertThat(requests).hasSize(1);
+            var body = new okio.Buffer();
+            requests.getFirst().body().writeTo(body);
+            var json = new com.fasterxml.jackson.databind.ObjectMapper().readTree(body.readUtf8());
+            org.assertj.core.api.Assertions.assertThat(json.path("chat_id").asText()).isEqualTo("101");
+            org.assertj.core.api.Assertions.assertThat(json.path("text").asText())
+                    .isEqualTo(i18n.msg(BotLanguage.EN, "bot.sub.archived.batch", 2));
+        } finally {
+            http.dispatcher().executorService().shutdown();
+            http.connectionPool().evictAll();
+        }
+    }
+
+    @Test
+    void reminderClaimsOnceAndRetainsItsDeadlineAfterRealConnectionFailure() throws Exception {
+        Instant first = Instant.parse("2026-04-01T10:00:00Z");
+        Instant now = first.plusSeconds(6 * 3600);
+        users.save(com.tcleaner.dashboard.domain.BotUser.builder().botUserId(101L).firstSeen(first)
+                .lastSeen(first).totalExports(0).totalMessages(0L).totalBytes(0L).build());
+        var chat = chats.save(Chat.builder().canonicalChatId("-100123456789")
+                .chatIdRaw("-100123456789").chatTitle("test").chatType("supergroup")
+                .firstSeen(first).lastSeen(first).build());
+        var sub = service.create(101L, chat.getId(), 24, "09:00", null);
+        sub.setLastConfirmAt(first.minusSeconds(31L * 86400));
+        sub.setConfirmSentAt(first);
+        sub.setConfirmToken("existing");
+        subscriptions.saveAndFlush(sub);
+        var requests = new java.util.concurrent.CopyOnWriteArrayList<okhttp3.Request>();
+        var http = new okhttp3.OkHttpClient.Builder().eventListener(new okhttp3.EventListener() {
+            @Override public void callStart(okhttp3.Call call) { requests.add(call.request()); }
+        }).build();
+        var url = new org.telegram.telegrambots.meta.TelegramUrl("http", "127.0.0.1", 1, false);
+        var i18n = new BotI18n(new com.tcleaner.bot.BotI18nConfig().botMessageSource());
+        var metrics = new SimpleMeterRegistry();
+        var scheduler = new ConfirmationScheduler(subscriptions, service,
+                new BotMessenger(new org.telegram.telegrambots.client.okhttp.OkHttpTelegramClient(
+                        http, "synthetic", url), "synthetic"), i18n, new BotKeyboards(i18n), botUsers, metrics);
+        try {
+            scheduler.sendConfirmationReminders(now);
+            scheduler.sendConfirmationReminders(now);
+            scheduler.recordReminderOutcome(BotMessenger.SendOutcome.RECIPIENT_UNREACHABLE);
+            entityManager.clear();
+            var saved = subscriptions.findById(sub.getId()).orElseThrow();
+            org.assertj.core.api.Assertions.assertThat(saved.getStatus())
+                    .isEqualTo(com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE);
+            org.assertj.core.api.Assertions.assertThat(saved.getConfirmSentAt()).isEqualTo(first);
+            org.assertj.core.api.Assertions.assertThat(saved.getConfirmToken()).isEqualTo("existing");
+            org.assertj.core.api.Assertions.assertThat(saved.getConfirmReminderAt()).isEqualTo(now);
+            org.assertj.core.api.Assertions.assertThat(requests).hasSize(1);
+            var body = new okio.Buffer();
+            requests.getFirst().body().writeTo(body);
+            String json = body.readUtf8();
+            org.assertj.core.api.Assertions.assertThat(json).contains("2026-04-03 10:00 UTC", "existing");
+            org.assertj.core.api.Assertions.assertThat(metrics.get("subscription.confirmation.errors").counter().count())
+                    .isEqualTo(2.0);
+        } finally {
+            http.dispatcher().executorService().shutdown();
+            http.connectionPool().evictAll();
+        }
+    }
+
+    @Test
+    void deliveredBatchRecordsEachPreparedConfirmation() {
+        Instant now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        users.save(com.tcleaner.dashboard.domain.BotUser.builder().botUserId(101L).firstSeen(now)
+                .lastSeen(now).totalExports(0).totalMessages(0L).totalBytes(0L).build());
+        var due = new java.util.ArrayList<ChatSubscription>();
+        for (int i = 1; i <= 20; i++) {
+            var chat = chats.save(Chat.builder().canonicalChatId("-10012345" + i)
+                    .chatIdRaw("-10012345" + i).chatTitle("test").chatType("supergroup")
+                    .firstSeen(now).lastSeen(now).build());
+            due.add(subscriptions.save(ChatSubscription.builder().botUserId(101L).chatRefId(chat.getId())
+                    .periodHours(24).desiredTimeMsk("10:30").sinceDate(now).lastConfirmAt(now.minusSeconds(31L * 86400))
+                    .status(com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE).build()));
+        }
+        subscriptions.flush();
+        var i18n = new BotI18n(new com.tcleaner.bot.BotI18nConfig().botMessageSource());
+        var card = new ConfirmationCard(i18n, new BotKeyboards(i18n)).prepare(due, java.util.Map.of(), BotLanguage.RU, false);
+        var http = new okhttp3.OkHttpClient();
+        var url = new org.telegram.telegrambots.meta.TelegramUrl("http", "127.0.0.1", 1, false);
+        var messenger = new BotMessenger(new org.telegram.telegrambots.client.okhttp.OkHttpTelegramClient(
+                http, "synthetic", url), "synthetic");
+        var scheduler = new ConfirmationScheduler(subscriptions, service, messenger, i18n,
+                new BotKeyboards(i18n), botUsers, new SimpleMeterRegistry());
+        try {
+            scheduler.applyConfirmationOutcome(due, card.tokens(), BotMessenger.SendOutcome.DELIVERED);
+            entityManager.clear();
+            for (var row : due) {
+                var saved = subscriptions.findById(row.getId()).orElseThrow();
+                org.assertj.core.api.Assertions.assertThat(saved.getConfirmSentAt()).isNotNull();
+                org.assertj.core.api.Assertions.assertThat(saved.getConfirmToken()).isEqualTo(card.tokens().get(row.getId()));
+            }
+        } finally {
+            http.dispatcher().executorService().shutdown();
+            http.connectionPool().evictAll();
+        }
+    }
+
+    @Test
+    void successfulDeliveryDoesNotRestoreChangedConfirmationState() {
+        Instant now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        users.save(com.tcleaner.dashboard.domain.BotUser.builder().botUserId(101L).firstSeen(now)
+                .lastSeen(now).totalExports(0).totalMessages(0L).totalBytes(0L).build());
+        var chat = chats.save(Chat.builder().canonicalChatId("-100123456789")
+                .chatIdRaw("-100123456789").chatTitle("test").chatType("supergroup")
+                .firstSeen(now).lastSeen(now).build());
+        var sub = service.create(101L, chat.getId(), 24, "09:00", null);
+        sub.setLastConfirmAt(now.minusSeconds(31L * 86400));
+        subscriptions.saveAndFlush(sub);
+        entityManager.detach(sub);
+        var current = subscriptions.findById(sub.getId()).orElseThrow();
+        current.setLastConfirmAt(now);
+        subscriptions.saveAndFlush(current);
+        var i18n = new BotI18n(new com.tcleaner.bot.BotI18nConfig().botMessageSource());
+        var http = new okhttp3.OkHttpClient();
+        var url = new org.telegram.telegrambots.meta.TelegramUrl("http", "127.0.0.1", 1, false);
+        var messenger = new BotMessenger(new org.telegram.telegrambots.client.okhttp.OkHttpTelegramClient(
+                http, "synthetic", url), "synthetic");
+        var scheduler = new ConfirmationScheduler(subscriptions, service, messenger, i18n,
+                new BotKeyboards(i18n), botUsers, new SimpleMeterRegistry());
+        try {
+            scheduler.applyConfirmationOutcome(List.of(sub), java.util.Map.of(sub.getId(), "stale"),
+                    BotMessenger.SendOutcome.DELIVERED);
+            entityManager.clear();
+            var saved = subscriptions.findById(sub.getId()).orElseThrow();
+            org.assertj.core.api.Assertions.assertThat(saved.getStatus())
+                    .isEqualTo(com.tcleaner.dashboard.domain.SubscriptionStatus.ACTIVE);
+            org.assertj.core.api.Assertions.assertThat(saved.getLastConfirmAt()).isEqualTo(now);
+            org.assertj.core.api.Assertions.assertThat(saved.getConfirmSentAt()).isNull();
+            org.assertj.core.api.Assertions.assertThat(saved.getConfirmToken()).isNull();
+        } finally {
+            http.dispatcher().executorService().shutdown();
+            http.connectionPool().evictAll();
+        }
+    }
+}
+
+class ConfirmationCardTest {
+    private final BotI18n i18n = new BotI18n(new com.tcleaner.bot.BotI18nConfig().botMessageSource());
+    private final ConfirmationCard cards = new ConfirmationCard(i18n, new BotKeyboards(i18n));
+
+    @Test
+    void reminderPreservesDeadlineAndTruncatesTheChatLabel() {
+        var row = ChatSubscription.builder().id(1L).botUserId(101L).chatRefId(8L)
+                .periodHours(24).desiredTimeMsk("10:30").confirmToken("existing")
+                .confirmSentAt(Instant.parse("2026-04-01T10:00:00Z")).build();
+        var card = cards.prepare(List.of(row), java.util.Map.of(8L,
+                Chat.builder().id(8L).chatIdRaw("x".repeat(100)).topicId(11).build()), BotLanguage.EN, true);
+        org.assertj.core.api.Assertions.assertThat(card.text()).isEqualTo(
+                i18n.msg(BotLanguage.EN, "bot.sub.confirm.reminder") + "\n\n" + "x".repeat(95)
+                        + "… / 11 · " + i18n.msg(BotLanguage.EN, "bot.subui.period.0")
+                        + " · 10:30 MSK · 2026-04-03 10:00 UTC");
+        org.assertj.core.api.Assertions.assertThat(card.tokens()).containsEntry(1L, "existing");
+        org.assertj.core.api.Assertions.assertThat(card.keyboard().getKeyboard().getFirst().getFirst().getCallbackData())
+                .contains("existing");
+    }
+
+    @Test
+    void promptsUseDifferentButtonsForTheSameSchedule() {
+        var row = ChatSubscription.builder().id(Long.MAX_VALUE).botUserId(101L).build();
+        var first = cards.prepare(List.of(row), java.util.Map.of(), BotLanguage.EN, false);
+        var second = cards.prepare(List.of(row), java.util.Map.of(), BotLanguage.EN, false);
+        var callbacks = java.util.stream.Stream.of(first, second)
+                .map(card -> card.keyboard().getKeyboard().getFirst().getFirst().getCallbackData()).toList();
         org.assertj.core.api.Assertions.assertThat(callbacks).doesNotHaveDuplicates()
                 .allMatch(value -> value.startsWith("sub_confirm:") && value.length() <= 64);
     }
 
     @Test
-    void oneCardWithIndependentActionsForTwentyOfOneHundredSchedules() {
-        var sender = new ConfirmationScheduler(repository, subscriptionService, messenger,
-                i18n, new BotKeyboards(i18n), userUpserter, new SimpleMeterRegistry());
+    void groupsLimitEachOwnerAndRenderIndependentButtons() {
         var due = new java.util.ArrayList<ChatSubscription>();
-        for (int i=1; i<=100; i++) {
-            var row = sub(i, BOT_USER_ID_1);
-            row.setChatRefId((long)i);
-            row.setPeriodHours(24);
-            row.setDesiredTimeMsk("10:30");
-            due.add(row);
+        for (int i = 1; i <= 100; i++) {
+            due.add(ChatSubscription.builder().id((long) i).botUserId(101L).chatRefId((long) i)
+                    .periodHours(24).desiredTimeMsk("10:30").build());
         }
-        when(repository.confirmationChats(any())).thenReturn(List.of(
-                Chat.builder().id(1L).chatIdRaw("@test").topicId(11).build()));
-        when(repository.findDueForConfirmation(any())).thenReturn(due);
-        when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.RU);
-        when(i18n.msg(eq(BotLanguage.RU), anyString())).thenReturn("Каждый день");
-        successfulConfirmationSend();
-        when(subscriptionService.markConfirmSentIfUnchanged(anyLong(), any(), anyString())).thenReturn(true);
-        sender.sendConfirmationPrompts(Instant.now());
-        var captured = org.mockito.ArgumentCaptor.forClass(InlineKeyboardMarkup.class);
-        var body = org.mockito.ArgumentCaptor.forClass(String.class);
-        verify(messenger).trySendWithKeyboardOutcome(eq(BOT_USER_ID_1), body.capture(), captured.capture());
-        var rows = captured.getValue().getKeyboard();
-        org.assertj.core.api.Assertions.assertThat(body.getValue()).contains("1. @test / 11 · Каждый день · 10:30 МСК",
-                "20. #20").doesNotContain("21. #21");
+        var groups = ConfirmationCard.groups(due);
+        org.assertj.core.api.Assertions.assertThat(groups).containsOnlyKeys(101L);
+        var card = cards.prepare(groups.get(101L), java.util.Map.of(1L,
+                Chat.builder().id(1L).chatIdRaw("@test").topicId(11).build()), BotLanguage.RU, false);
+        String daily = i18n.msg(BotLanguage.RU, "bot.subui.period.0");
+        org.assertj.core.api.Assertions.assertThat(card.text()).contains("1. @test / 11 · " + daily + " · 10:30 МСК", "20. #20")
+                .doesNotContain("21. #21");
+        var rows = card.keyboard().getKeyboard();
         org.assertj.core.api.Assertions.assertThat(rows).hasSize(20);
-        org.assertj.core.api.Assertions.assertThat(rows.getFirst().getFirst().getText()).isEqualTo("1. Каждый день");
+        org.assertj.core.api.Assertions.assertThat(rows.getFirst().getFirst().getText()).isEqualTo("1. " + i18n.msg(BotLanguage.RU, "bot.button.sub_confirm"));
         org.assertj.core.api.Assertions.assertThat(rows.stream().flatMap(List::stream).map(b -> b.getCallbackData()).toList())
                 .hasSize(40).doesNotHaveDuplicates().allMatch(v -> v.length() <= 64);
-        verify(subscriptionService, org.mockito.Mockito.times(20)).markConfirmSentIfUnchanged(anyLong(), any(), anyString());
-    }
-
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
-    void reminderUsesOriginalDeadlineAndTokenOnlyAfterClaim(boolean claimed) {
-        var row = sub(SUB_ID_1, BOT_USER_ID_1);
-        Instant first = Instant.parse("2026-04-01T10:00:00Z");
-        Instant now = first.plusSeconds(6 * 3600);
-        Instant archiveCutoff = now.minusSeconds(48 * 3600);
-        row.setConfirmSentAt(first);
-        row.setConfirmToken("existing");
-        row.setChatRefId(5L);
-        row.setPeriodHours(24);
-        when(repository.findDueForReminder(archiveCutoff, first)).thenReturn(List.of(row));
-        when(subscriptionService.claimConfirmationReminder(SUB_ID_1, first, now, archiveCutoff, first))
-                .thenReturn(claimed);
-        if (claimed) {
-            when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.RU);
-            when(i18n.msg(BotLanguage.RU, "bot.sub.confirm.reminder")).thenReturn("Reminder");
-            var keyboard = mock(InlineKeyboardMarkup.class);
-            when(keyboards.subConfirmKeyboard(BotLanguage.RU, SUB_ID_1, "existing")).thenReturn(keyboard);
-            successfulConfirmationSend();
-        }
-
-        scheduler.sendConfirmationReminders(now);
-
-        if (claimed) {
-            verify(messenger).trySendWithKeyboardOutcome(eq(BOT_USER_ID_1),
-                    org.mockito.ArgumentMatchers.contains("2026-04-03 10:00 UTC"), any());
-        } else {
-            verifyNoInteractions(messenger);
-        }
-        verify(subscriptionService, never()).markConfirmSentIfUnchanged(anyLong(), any(), anyString());
+        org.assertj.core.api.Assertions.assertThat(card.tokens()).hasSize(20);
     }
 
     @Test
-    void failedReminderKeepsOriginalDeadlineAndDoesNotArchiveTheSchedule() {
-        var metrics = new SimpleMeterRegistry();
-        var sender = new ConfirmationScheduler(repository, subscriptionService, messenger,
-                i18n, keyboards, userUpserter, metrics);
-        Instant first = Instant.parse("2026-04-01T10:00:00Z");
-        Instant now = first.plusSeconds(6 * 3600);
-        Instant cutoff = now.minusSeconds(48 * 3600);
-        var row = sub(SUB_ID_1, BOT_USER_ID_1);
-        row.setConfirmSentAt(first);
-        row.setConfirmToken("existing");
-        row.setChatRefId(8L);
-        row.setPeriodHours(24);
-        row.setDesiredTimeMsk("10:30");
-        when(repository.findDueForReminder(cutoff, first)).thenReturn(List.of(row));
-        when(subscriptionService.claimConfirmationReminder(SUB_ID_1, first, now, cutoff, first)).thenReturn(true);
-        when(repository.confirmationChats(any())).thenReturn(List.of(
-                Chat.builder().id(8L).chatIdRaw("x".repeat(100)).topicId(11).build()));
-        when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.EN);
-        when(i18n.msg(BotLanguage.EN, "bot.sub.confirm.reminder")).thenReturn("Reminder");
-        when(i18n.msg(BotLanguage.EN, "bot.subui.period.0")).thenReturn("Daily");
-        var keyboard = mock(InlineKeyboardMarkup.class);
-        when(keyboards.subConfirmKeyboard(BotLanguage.EN, SUB_ID_1, "existing")).thenReturn(keyboard);
-        when(messenger.trySendWithKeyboardOutcome(eq(BOT_USER_ID_1), anyString(), eq(keyboard)))
-                .thenReturn(BotMessenger.SendOutcome.RECIPIENT_UNREACHABLE);
-
-        sender.sendConfirmationReminders(now);
-
-        verify(messenger).trySendWithKeyboardOutcome(BOT_USER_ID_1,
-                "Reminder\n\n" + "x".repeat(95) + "… / 11 · Daily · 10:30 MSK · 2026-04-03 10:00 UTC", keyboard);
-        org.assertj.core.api.Assertions.assertThat(metrics.get("subscription.confirmation.errors").counter().count())
-                .isEqualTo(1.0);
-        verify(subscriptionService).claimConfirmationReminder(SUB_ID_1, first, now, cutoff, first);
-        org.mockito.Mockito.verifyNoMoreInteractions(subscriptionService);
-    }
-
-    @Test
-    void aSinglePromptShowsChatTimeAndFrequency() {
-        var row = sub(SUB_ID_1, BOT_USER_ID_1);
-        row.setChatRefId(8L);
-        row.setPeriodHours(168);
-        row.setDesiredTimeMsk("23:55");
-        when(repository.findDueForConfirmation(any())).thenReturn(List.of(row));
-        when(repository.confirmationChats(any())).thenReturn(List.of(Chat.builder().id(8L).chatIdRaw("@news").build()));
-        when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.RU);
-        when(i18n.msg(BotLanguage.RU, "bot.sub.confirm.request")).thenReturn("Оставить?");
-        when(i18n.msg(BotLanguage.RU, "bot.subui.period.3")).thenReturn("Раз в неделю");
-        successfulConfirmationSend();
-        scheduler.sendConfirmationPrompts(Instant.now());
-        verify(messenger).trySendWithKeyboardOutcome(eq(BOT_USER_ID_1),
-                eq("Оставить?\n\n@news · Раз в неделю · 23:55 МСК"), any());
-    }
-
-    @Test
-    void expiredRequestsSendOneArchiveNoticePerOwner() {
-        var rows = List.of(sub(1L, BOT_USER_ID_1), sub(2L, BOT_USER_ID_1));
-        rows.forEach(row -> row.setConfirmSentAt(Instant.now().minusSeconds(72 * 3600)));
-        when(repository.findDueForArchive(any())).thenReturn(rows);
-        when(subscriptionService.archiveIfStillDue(anyLong(), any(), any())).thenReturn(true);
-        when(userUpserter.resolveLanguage(BOT_USER_ID_1)).thenReturn(BotLanguage.RU);
-        when(i18n.msg(BotLanguage.RU, "bot.sub.archived.batch", 2)).thenReturn("В архиве 2");
-        scheduler.archiveUnconfirmed(Instant.now());
-        verify(messenger).trySend(BOT_USER_ID_1, "В архиве 2");
+    void singlePromptShowsChatTimeAndFrequency() {
+        var row = ChatSubscription.builder().id(1L).botUserId(101L).chatRefId(8L)
+                .periodHours(168).desiredTimeMsk("23:55").build();
+        var card = cards.prepare(List.of(row), java.util.Map.of(8L,
+                Chat.builder().id(8L).chatIdRaw("@news").build()), BotLanguage.RU, false);
+        org.assertj.core.api.Assertions.assertThat(card.text()).isEqualTo(
+                i18n.msg(BotLanguage.RU, "bot.sub.confirm.request") + "\n\n@news · "
+                        + i18n.msg(BotLanguage.RU, "bot.subui.period.3") + " · 23:55 МСК");
     }
 }

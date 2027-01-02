@@ -1,35 +1,26 @@
 package com.tcleaner.dashboard.web;
 
+import org.junit.jupiter.api.extension.RegisterExtension;
+import static org.assertj.core.api.Assertions.assertThat;
+import com.tcleaner.dashboard.DashboardHttp;
+import com.tcleaner.dashboard.DashboardHttpTest;
 import com.tcleaner.dashboard.DashboardTestUsers;
 import com.tcleaner.dashboard.auth.DashboardUserDetails;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
-import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.test.web.servlet.MockMvc;
 
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.redirectedUrl;
-import static org.hamcrest.Matchers.containsString;
-import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.model;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.view;
 
 /**
  * Интеграционные тесты страницы {@code /dashboard/subscriptions}.
  * Проверяют: USER и ADMIN получают 200 с правильным шаблоном,
  * анонимный — редирект на логин, модель содержит role/userBotId.
  */
-@SpringBootTest
-@AutoConfigureMockMvc
+@DashboardHttpTest
 @DisplayName("SubscriptionPageController")
 class SubscriptionPageControllerTest {
 
-    @Autowired
-    private MockMvc mockMvc;
+    @RegisterExtension final DashboardHttp http = new DashboardHttp();
 
 
     private static final DashboardUserDetails USER  = DashboardTestUsers.user("alice", 1L);
@@ -38,52 +29,52 @@ class SubscriptionPageControllerTest {
     @Test
     @DisplayName("GET /dashboard/subscriptions (USER) → 200, title содержит Subscriptions")
     void userGetsSubscriptionsPage() throws Exception {
-        mockMvc.perform(get("/dashboard/subscriptions").with(DashboardTestUsers.controllerPrincipal(USER)))
-                .andExpect(status().isOk())
-                .andExpect(content().contentTypeCompatibleWith("text/html"))
-                .andExpect(view().name("dashboard/subscriptions"))
-                .andExpect(content().string(containsString("subscriptions-page")));
+        http.controllers().as(USER).get().uri("/dashboard/subscriptions").exchange()
+                .expectStatus().isOk()
+                .expectHeader().contentTypeCompatibleWith("text/html")
+                .expectBody(String.class).value(html -> assertThat(html).contains("class=\"subscriptions-page\""))
+                .value(html -> assertThat(html).contains("subscriptions-page"));
     }
 
     @Test
     @DisplayName("GET /dashboard/subscriptions (USER) → модель содержит role=USER")
     void modelContainsRoleForUser() throws Exception {
-        mockMvc.perform(get("/dashboard/subscriptions").with(DashboardTestUsers.controllerPrincipal(USER)))
-                .andExpect(status().isOk())
-                .andExpect(model().attribute("role", "USER"));
+        http.controllers().as(USER).get().uri("/dashboard/subscriptions").exchange()
+                .expectStatus().isOk()
+                .expectBody(String.class).value(html -> assertThat(html).contains("data-role=\"USER\""));
     }
 
     @Test
     @DisplayName("GET /dashboard/subscriptions (ADMIN) → 200, модель role=ADMIN")
     void adminGetsSubscriptionsPage() throws Exception {
-        mockMvc.perform(get("/dashboard/subscriptions").with(user(ADMIN)))
-                .andExpect(status().isOk())
-                .andExpect(view().name("dashboard/subscriptions"))
-                .andExpect(model().attribute("role", "ADMIN"));
+        http.as(ADMIN).get().uri("/dashboard/subscriptions").exchange()
+                .expectStatus().isOk()
+                .expectBody(String.class).value(html -> assertThat(html).contains("class=\"subscriptions-page\""))
+                .value(html -> assertThat(html).contains("data-role=\"ADMIN\""));
     }
 
     @Test
     @DisplayName("GET /dashboard/subscriptions (anon) → 302 redirect на login")
     void anonymousRedirectedToLogin() throws Exception {
-        mockMvc.perform(get("/dashboard/subscriptions"))
-                .andExpect(status().is3xxRedirection())
-                .andExpect(redirectedUrl("/dashboard/login"));
+        http.anonymous().get().uri("/dashboard/subscriptions").exchange()
+                .expectStatus().is3xxRedirection()
+                .expectHeader().value("Location", url -> http.assertLocation("/dashboard/login", url));
     }
 
     @Test
     @DisplayName("GET /dashboard/subscriptions (USER) → страница содержит форму создания")
     void userSeesCreateForm() throws Exception {
-        mockMvc.perform(get("/dashboard/subscriptions").with(DashboardTestUsers.controllerPrincipal(USER)))
-                .andExpect(status().isOk())
-                .andExpect(content().string(containsString("create-subscription-form")));
+        http.controllers().as(USER).get().uri("/dashboard/subscriptions").exchange()
+                .expectStatus().isOk()
+                .expectBody(String.class).value(html -> assertThat(html).contains("create-subscription-form"));
     }
 
     @Test
     @DisplayName("GET /dashboard/subscriptions (USER) → страница содержит таблицу подписок")
     void userSeesTable() throws Exception {
-        mockMvc.perform(get("/dashboard/subscriptions").with(DashboardTestUsers.controllerPrincipal(USER)))
-                .andExpect(status().isOk())
-                .andExpect(content().string(containsString("subscriptions-table")))
-                .andExpect(content().string(containsString("subscriptions.js")));
+        http.controllers().as(USER).get().uri("/dashboard/subscriptions").exchange()
+                .expectStatus().isOk()
+                .expectBody(String.class).value(html -> assertThat(html).contains("subscriptions-table"))
+                .value(html -> assertThat(html).contains("subscriptions.js"));
     }
 }

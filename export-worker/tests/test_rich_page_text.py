@@ -18,12 +18,11 @@ def caption(text, credit=""):
 
 
 def test_render_rich_text_preserves_concat_and_url():
-    value = node(
-        "TextConcat",
+    value = raw.types.TextConcat(
         texts=[
-            plain("Read "),
-            node("TextBold", text=plain("this")),
-            node("TextUrl", text=plain(" guide"), url="https://example.test"),
+            raw.types.TextPlain(text="Read "),
+            raw.types.TextBold(text=raw.types.TextPlain(text="this")),
+            raw.types.TextUrl(text=raw.types.TextPlain(text=" guide"), url="https://example.test", webpage_id=0),
         ],
     )
 
@@ -33,42 +32,42 @@ def test_render_rich_text_preserves_concat_and_url():
 def test_render_rich_text_handles_empty_inline_and_future_wrappers():
     assert render_rich_text(None) == ""
     assert render_rich_text("plain") == "plain"
-    assert render_rich_text(node("TextEmpty")) == ""
+    assert render_rich_text(raw.types.TextEmpty()) == ""
     assert render_rich_text(node("TextImage", document_id=1)) == "[Image]"
-    assert render_rich_text(node("TextBold", text=plain("bold"))) == "bold"
+    assert render_rich_text(raw.types.TextBold(text=raw.types.TextPlain(text="bold"))) == "bold"
     assert render_rich_text(node("FutureRichText", title=plain("future"))) == "future"
     assert render_rich_text(node("UnknownRichText")) == ""
 
 
 def test_render_rich_text_does_not_duplicate_visible_link_target():
-    value = node(
-        "TextUrl",
-        text=plain("https://example.test"),
+    value = raw.types.TextUrl(
+        text=raw.types.TextPlain(text="https://example.test"),
         url="https://example.test",
+        webpage_id=0,
     )
 
     assert render_rich_text(value) == "https://example.test"
 
 
 def test_render_page_keeps_block_order_details_photo_and_table():
-    page = SimpleNamespace(
+    page = raw.types.Page(
+        url="https://example.test/article", photos=[], documents=[],
         blocks=[
-            node("PageBlockTitle", text=plain("Release notes")),
-            node("PageBlockParagraph", text=plain("Before image")),
-            node("PageBlockPhoto", caption=caption("Diagram")),
-            node("PageBlockParagraph", text=plain("After image")),
-            node(
-                "PageBlockTable",
-                title=plain("Compatibility"),
+            raw.types.PageBlockTitle(text=raw.types.TextPlain(text="Release notes")),
+            raw.types.PageBlockParagraph(text=raw.types.TextPlain(text="Before image")),
+            raw.types.PageBlockPhoto(photo_id=1, caption=raw.types.PageCaption(
+                text=raw.types.TextPlain(text="Diagram"), credit=raw.types.TextEmpty())),
+            raw.types.PageBlockParagraph(text=raw.types.TextPlain(text="After image")),
+            raw.types.PageBlockTable(
+                title=raw.types.TextPlain(text="Compatibility"),
                 rows=[
-                    SimpleNamespace(cells=[SimpleNamespace(text=plain("Client")), SimpleNamespace(text=plain("Status"))]),
-                    SimpleNamespace(cells=[SimpleNamespace(text=plain("Desktop")), SimpleNamespace(text=plain("OK"))]),
+                    raw.types.PageTableRow(cells=[raw.types.PageTableCell(text=raw.types.TextPlain(text="Client")), raw.types.PageTableCell(text=raw.types.TextPlain(text="Status"))]),
+                    raw.types.PageTableRow(cells=[raw.types.PageTableCell(text=raw.types.TextPlain(text="Desktop")), raw.types.PageTableCell(text=raw.types.TextPlain(text="OK"))]),
                 ],
             ),
-            node(
-                "PageBlockDetails",
-                title=plain("More"),
-                blocks=[node("PageBlockParagraph", text=plain("Hidden details"))],
+            raw.types.PageBlockDetails(
+                title=raw.types.TextPlain(text="More"),
+                blocks=[raw.types.PageBlockParagraph(text=raw.types.TextPlain(text="Hidden details"))],
             ),
         ]
     )
@@ -207,14 +206,16 @@ def test_container_captions_are_not_lost_but_surrounding_widgets_are_ignored():
 
 def test_renderer_has_depth_and_size_guards(monkeypatch):
     monkeypatch.setattr(rich_page_text, "MAX_RICH_PAGE_CHARS", 5)
-    page = SimpleNamespace(blocks=[node("PageBlockParagraph", text=plain("123456789"))])
+    page = raw.types.Page(url="https://example.test", photos=[], documents=[], blocks=[
+        raw.types.PageBlockParagraph(text=raw.types.TextPlain(text="123456789"))])
 
     assert render_cached_page(page) == f"12345\n{TRUNCATED_MARKER}"
 
 
 def test_renderer_has_node_guard(monkeypatch):
     monkeypatch.setattr(rich_page_text, "MAX_RICH_PAGE_NODES", 1)
-    page = SimpleNamespace(blocks=[node("PageBlockParagraph", text=plain("hidden"))])
+    page = raw.types.Page(url="https://example.test", photos=[], documents=[], blocks=[
+        raw.types.PageBlockParagraph(text=raw.types.TextPlain(text="hidden"))])
 
     assert render_cached_page(page) == TRUNCATED_MARKER
 

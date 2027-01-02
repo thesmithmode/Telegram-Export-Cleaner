@@ -182,13 +182,9 @@ public class StatsStreamConsumer implements StreamListener<String, MapRecord<Str
                         PENDING_RETRY_MIN_IDLE,
                         staleIds.toArray(RecordId[]::new));
                 List<MapRecord<String, String, String>> safeClaimed = claimed == null ? List.of() : claimed;
-                Set<String> claimedIds = new HashSet<>();
-                safeClaimed.forEach(record -> claimedIds.add(record.getId().getValue()));
                 // XCLAIM может вернуть неполный набор при race с ACK/другим consumer.
                 // Адресная проверка безопасно различит этот race и временную ошибку.
-                staleIds.stream()
-                        .map(RecordId::getValue)
-                        .filter(id -> !claimedIds.contains(id))
+                unclaimedRecordIds(staleIds, claimed)
                         .forEach(id -> scheduleRecordRetry(id, Duration.ofSeconds(1)));
 
                 if (!safeClaimed.isEmpty()) {
@@ -245,16 +241,23 @@ public class StatsStreamConsumer implements StreamListener<String, MapRecord<Str
                 elapsed = message.getElapsedTimeSinceLastDelivery();
                 break;
             }
-            Duration remaining = PENDING_RETRY_MIN_IDLE.minus(elapsed);
-            if (remaining.isNegative() || remaining.isZero()) {
-                remaining = Duration.ofSeconds(1);
-            }
-            scheduleRecordRetry(id, remaining);
+            scheduleRecordRetry(id, recordRetryDelay(elapsed));
         } catch (Exception ex) {
             log.warn("Не удалось адресно повторить pending-событие {} в {}:{}: {}",
                     id, props.key(), props.group(), ex.getMessage());
             scheduleRecordRetry(id, PENDING_RETRY_MIN_IDLE);
         }
+    }
+
+    static List<String> unclaimedRecordIds(List<RecordId> ids, List<MapRecord<String, String, String>> claimed) {
+        Set<String> claimedIds = new HashSet<>();
+        if (claimed != null) claimed.forEach(record -> claimedIds.add(record.getId().getValue()));
+        return ids.stream().map(RecordId::getValue).filter(id -> !claimedIds.contains(id)).toList();
+    }
+
+    static Duration recordRetryDelay(Duration elapsed) {
+        Duration remaining = PENDING_RETRY_MIN_IDLE.minus(elapsed);
+        return remaining.isNegative() || remaining.isZero() ? Duration.ofSeconds(1) : remaining;
     }
 
     private void scheduleRecordRetry(String id, Duration delay) {

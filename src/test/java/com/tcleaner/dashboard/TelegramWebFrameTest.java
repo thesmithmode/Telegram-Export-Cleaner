@@ -17,7 +17,7 @@ import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-// MockMvc does not emit the container's JSESSIONID. Exercise real Tomcat behind a loopback TLS proxy.
+// Check the container's JSESSIONID behind a loopback TLS proxy.
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "spring.data.redis.host=${TEC_TEST_REDIS_HOST}",
         "spring.data.redis.port=${TEC_TEST_REDIS_PORT}",

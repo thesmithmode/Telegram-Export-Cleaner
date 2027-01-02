@@ -27,10 +27,11 @@ class OpenRouterAdapterTest {
             "openrouter_free_tier_per_day", "openrouter_in_flight_budget", "openrouter_key_limit"
     })
     void knownQuotaSourcesRetainOnlyTheStableIdentifier(String source) {
-        var adapter = new OpenRouterAdapter(new ObjectMapper(), request -> reply(429, """
+        var adapter = new OpenRouterAdapter(new ObjectMapper(), AiProviderTransport.network());
+        byte[] response = """
                 {"error":{"metadata":{"limit_source":"%s","raw":"PRIVATE_DETAIL"}}}
-                """.formatted(source)));
-        assertThatThrownBy(() -> adapter.verify(KEY.getBytes(StandardCharsets.US_ASCII)))
+                """.formatted(source).getBytes(StandardCharsets.UTF_8);
+        assertThatThrownBy(() -> adapter.response(429, "/key", false, response))
                 .isInstanceOfSatisfying(AiProviders.Failure.class, failure -> {
                     assertThat(failure.error()).isEqualTo(AiProviders.Error.QUOTA);
                     assertThat(failure.diagnosticCode()).isEqualTo(source);
@@ -39,9 +40,25 @@ class OpenRouterAdapterTest {
     }
 
     @Test
-    void optionalCatalogFieldsCanBeNullButUnknownPricesAreNeverZero() {
-        var adapter = new OpenRouterAdapter(new ObjectMapper(), request -> request.uri().getPath().endsWith("/key")
-                ? reply(200, "{\"data\":{}}") : reply(200, """
+    void parsesProtocolResponsesAndClassifiesProviderErrors() throws Exception {
+        var adapter = new OpenRouterAdapter(new ObjectMapper(), AiProviderTransport.network());
+        var valid = "{\"data\":{\"label\":\"verified\"}}".getBytes(StandardCharsets.UTF_8);
+        assertThat(adapter.response(200, "/key", false, valid).at("/data/label").asText())
+                .isEqualTo("verified");
+        var error = "{\"error\":{\"metadata\":{\"limit_source\":\"openrouter_key_limit\","
+                + "\"raw\":\"PRIVATE_DETAIL\"}}}";
+        assertThatThrownBy(() -> adapter.response(429, "/chat/completions", true,
+                error.getBytes(StandardCharsets.UTF_8)))
+                .isInstanceOfSatisfying(AiProviders.Failure.class, failure -> {
+                    assertThat(failure.error()).isEqualTo(AiProviders.Error.QUOTA);
+                    assertThat(failure.providerCode()).isEqualTo("openrouter_key_limit");
+                    assertThat(failure.getMessage()).doesNotContain("PRIVATE_DETAIL");
+                });
+    }
+
+    @Test
+    void optionalCatalogFieldsCanBeNullButUnknownPricesAreNeverZero() throws Exception {
+        var models = catalogModels("""
                 {"data":[
                  {"id":"vendor/unknown","context_length":4096,"expiration_date":" ","endpoints":null,
                   "architecture":{"input_modalities":null,"output_modalities":null},
@@ -49,8 +66,7 @@ class OpenRouterAdapterTest {
                  {"id":"vendor/future","context_length":4096,"expiration_date":"2999-01-01T00:00:00Z"},
                  {"id":"vendor/expired","context_length":4096,"expiration_date":"not a date"}
                 ]}
-                """));
-        var models = adapter.listTextModels(KEY.getBytes(StandardCharsets.US_ASCII));
+                """, false);
         assertThat(models).extracting(AiProviders.Model::id)
                 .containsExactly("openrouter/free", "vendor/future", "vendor/unknown");
         assertThat(models.getLast().inputPrice()).isNull();
@@ -58,17 +74,13 @@ class OpenRouterAdapterTest {
     }
 
     @Test
-    void neverAdvertisesPerRequestOrReasoningChargesAsFree() {
+    void neverAdvertisesPerRequestOrReasoningChargesAsFree() throws Exception {
         for (String field : List.of("request", "internal_reasoning")) {
             for (boolean freeTier : List.of(true, false)) {
-                var provider = new OpenRouterAdapter(new ObjectMapper(), request ->
-                        request.uri().getPath().endsWith("/key")
-                                ? reply(200, "{\"data\":{\"is_free_tier\":" + freeTier + "}}")
-                                : reply(200, """
-                                {"data":[{"id":"vendor/test:free","context_length":8192,
-                                    "pricing":{"prompt":"0","completion":"0","%s":"0.001"}}]}
-                                """.formatted(field)));
-                var models = provider.listTextModels(KEY.getBytes(StandardCharsets.US_ASCII));
+                var models = catalogModels("""
+                        {"data":[{"id":"vendor/test:free","context_length":8192,
+                            "pricing":{"prompt":"0","completion":"0","%s":"0.001"}}]}
+                        """.formatted(field), freeTier);
                 if (freeTier) {
                     assertThat(models).extracting(AiProviders.Model::id).containsExactly("openrouter/free");
                 } else {
@@ -78,6 +90,15 @@ class OpenRouterAdapterTest {
                 }
             }
         }
+    }
+
+    private static List<AiProviders.Model> catalogModels(String input, boolean freeTier) throws Exception {
+        var adapter = new OpenRouterAdapter(new ObjectMapper(), AiProviderTransport.network());
+        var models = new java.util.TreeMap<String, AiProviders.Model>();
+        var defaultModel = adapter.models().getFirst();
+        models.put(defaultModel.id(), defaultModel);
+        OpenRouterCatalog.addCatalogModels(new ObjectMapper().readTree(input).path("data"), freeTier, models);
+        return OpenRouterCatalog.sorted(models);
     }
 
     @Test
@@ -255,11 +276,11 @@ class OpenRouterAdapterTest {
             "openrouter_guardrail_budget", "openrouter_workspace_budget", "openrouter_key_limit"
     })
     void budgetDenialIsQuotaAndNotAnInvalidKeyOrModelPolicy(String source) {
-        var adapter = new OpenRouterAdapter(new ObjectMapper(), request -> reply(403, """
+        var adapter = new OpenRouterAdapter(new ObjectMapper(), AiProviderTransport.network());
+        byte[] response = """
                 {"error":{"code":403,"metadata":{"limit_source":"%s"}}}
-                """.formatted(source)));
-        assertThatThrownBy(() -> adapter.probeRecap(KEY.getBytes(StandardCharsets.US_ASCII),
-                new AiProviders.Model("vendor/model", 8000, null, null)))
+                """.formatted(source).getBytes(StandardCharsets.UTF_8);
+        assertThatThrownBy(() -> adapter.response(403, "/chat/completions", true, response))
                 .isInstanceOfSatisfying(AiProviders.Failure.class, failure -> {
                     assertThat(failure.error()).isEqualTo(AiProviders.Error.QUOTA);
                     assertThat(failure.providerCode()).isEqualTo(source);
@@ -293,11 +314,9 @@ class OpenRouterAdapterTest {
                 new Object[]{504, AiProviders.Error.TIMEOUT})) {
             int status = (int) entry[0];
             AiProviders.Error error = (AiProviders.Error) entry[1];
-            var providers = new AiProviders(new ObjectMapper(), request -> reply(status,
-                    "{\"error\":{\"message\":\"" + KEY + "\"}}"), "", "");
-            assertThatThrownBy(() -> providers.get("openrouter").generateRecap(
-                    KEY.getBytes(StandardCharsets.US_ASCII),
-                    new AiProviders.Model("vendor/model", 1000, null, null), "Reply", ""))
+            var adapter = new OpenRouterAdapter(new ObjectMapper(), AiProviderTransport.network());
+            byte[] response = ("{\"error\":{\"message\":\"" + KEY + "\"}}").getBytes(StandardCharsets.UTF_8);
+            assertThatThrownBy(() -> adapter.response(status, "/chat/completions", true, response))
                     .isInstanceOfSatisfying(AiProviders.Failure.class, failure -> {
                         assertThat(failure.error()).isEqualTo(error);
                         assertThat(failure.getMessage()).doesNotContain(KEY);
@@ -316,12 +335,8 @@ class OpenRouterAdapterTest {
     }
 
     @Test
-    void catalogKeepsMalformedPricesUnknownAndOptionalSchemaFieldsSafe() {
-        var providers = new AiProviders(new ObjectMapper(), request -> {
-            if (request.uri().getPath().endsWith("/key")) {
-                return reply(200, "{\"data\":{}}");
-            }
-            return reply(200, """
+    void catalogKeepsMalformedPricesUnknownAndOptionalSchemaFieldsSafe() throws Exception {
+        var models = catalogModels("""
                     {"data":[
                       {"id":"vendor/no-architecture","context_length":8192},
                       {"id":"vendor/no-input-modalities","architecture":{"output_modalities":["text"]},"context_length":8192},
@@ -338,10 +353,8 @@ class OpenRouterAdapterTest {
                       {"id":"vendor/invalid-id!","context_length":8192},
                       {"id":"vendor/no-context","context_length":64}
                     ]}
-                    """);
-        }, "", "");
+                    """, false);
 
-        var models = providers.get("openrouter").listTextModels(KEY.getBytes(StandardCharsets.US_ASCII));
 
         assertThat(models).extracting(AiProviders.Model::id)
                 .containsExactly("openrouter/free", "vendor/empty-prices", "vendor/malformed-prices",
@@ -356,12 +369,8 @@ class OpenRouterAdapterTest {
     }
 
     @Test
-    void catalogOrdersModelsWithPartiallyFreePricesAfterFullyFreeModels() {
-        var providers = new AiProviders(new ObjectMapper(), request -> {
-            if (request.uri().getPath().endsWith("/key")) {
-                return reply(200, "{\"data\":{}}");
-            }
-            return reply(200, """
+    void catalogOrdersModelsWithPartiallyFreePricesAfterFullyFreeModels() throws Exception {
+        var models = catalogModels("""
                     {"data":[
                       {"id":"vendor/zero-input","context_length":8192,
                        "pricing":{"prompt":"0","completion":"0.000001"}},
@@ -369,10 +378,8 @@ class OpenRouterAdapterTest {
                        "pricing":{"prompt":"0.000001","completion":"0"}},
                       {"id":"vendor/fully-free","context_length":8192,"pricing":{"prompt":"0","completion":"0"}}
                     ]}
-                    """);
-        }, "", "");
+                    """, false);
 
-        var models = providers.get("openrouter").listTextModels(KEY.getBytes(StandardCharsets.US_ASCII));
 
         assertThat(models).extracting(AiProviders.Model::id).containsExactly(
                 "openrouter/free", "vendor/fully-free", "vendor/zero-input", "vendor/zero-output");
@@ -398,12 +405,10 @@ class OpenRouterAdapterTest {
     @org.junit.jupiter.params.provider.CsvSource({"401,AUTH", "403,POLICY", "408,TIMEOUT"})
     void generationPolicyDenialIsRecoverableButInvalidKeyStillMeansAuthenticationFailure(
             int status, AiProviders.Error expected) {
-        var providers = new AiProviders(new ObjectMapper(), request -> reply(status,
-                "{\"error\":{\"message\":\"synthetic generation policy denial\"}}"), "", "");
-        var model = new AiProviders.Model("vendor/model:free", 8000, null, null);
-
-        assertThatThrownBy(() -> providers.get("openrouter")
-                .generateRecap(KEY.getBytes(StandardCharsets.US_ASCII), model, "Summarize", "Synthetic export"))
+        var adapter = new OpenRouterAdapter(new ObjectMapper(), AiProviderTransport.network());
+        byte[] response = "{\"error\":{\"message\":\"synthetic generation policy denial\"}}"
+                .getBytes(StandardCharsets.UTF_8);
+        assertThatThrownBy(() -> adapter.response(status, "/chat/completions", true, response))
                 .isInstanceOfSatisfying(AiProviders.Failure.class,
                         ex -> assertThat(ex.error()).isEqualTo(expected));
     }
@@ -417,24 +422,27 @@ class OpenRouterAdapterTest {
 
     @Test
     void mapsOversizedChatRequestToContextFailure() {
-        var providers = new AiProviders(new ObjectMapper(), request -> reply(413, "{}"), "", "");
-        var model = new AiProviders.Model("vendor/model", 8000, null, null);
-
-        assertThatThrownBy(() -> providers.get("openrouter")
-                .probeRecap(KEY.getBytes(StandardCharsets.US_ASCII), model))
+        var adapter = new OpenRouterAdapter(new ObjectMapper(), AiProviderTransport.network());
+        assertThatThrownBy(() -> adapter.response(413, "/chat/completions", true,
+                "{}".getBytes(StandardCharsets.UTF_8)))
                 .isInstanceOfSatisfying(AiProviders.Failure.class,
                         ex -> assertThat(ex.error()).isEqualTo(AiProviders.Error.CONTEXT));
     }
 
     @Test
-    void mapsPayloadTooLargeOnCatalogProbeToResponseFailure() {
-        var providers = new AiProviders(new ObjectMapper(), request -> {
-            assertThat(request.uri().getPath()).isEqualTo("/api/v1/key");
-            return reply(413, "{}");
-        }, "", "");
+    void keyProbeBuildsTheFixedAuthenticatedGetRequest() throws Exception {
+        var request = OpenRouterRequest.build(new ObjectMapper(), KEY.getBytes(StandardCharsets.US_ASCII),
+                "/key", null, OpenRouterAdapter.READ_TIMEOUT);
+        assertThat(request.uri().toString()).isEqualTo("https://openrouter.ai/api/v1/key");
+        assertThat(request.method()).isEqualTo("GET");
+        assertThat(request.headers().firstValue("Authorization")).hasValue("Bearer " + KEY);
+    }
 
-        assertThatThrownBy(() -> providers.get("openrouter")
-                .listTextModels(KEY.getBytes(StandardCharsets.US_ASCII)))
+    @Test
+    void mapsPayloadTooLargeOnCatalogProbeToResponseFailure() {
+        var adapter = new OpenRouterAdapter(new ObjectMapper(), AiProviderTransport.network());
+        assertThatThrownBy(() -> adapter.response(413, "/key", false,
+                "{}".getBytes(StandardCharsets.UTF_8)))
                 .isInstanceOfSatisfying(AiProviders.Failure.class,
                         ex -> assertThat(ex.error()).isEqualTo(AiProviders.Error.RESPONSE));
     }
@@ -451,6 +459,28 @@ class OpenRouterAdapterTest {
                 KEY.getBytes(StandardCharsets.US_ASCII), model, "summarize", oversized))
                 .isInstanceOfSatisfying(AiProviders.Failure.class,
                         ex -> assertThat(ex.error()).isEqualTo(AiProviders.Error.CONTEXT));
+    }
+
+    @Test
+    void catalogPageStateAccumulatesAndRejectsRepeatedFullPages() throws Exception {
+        var adapter = new OpenRouterAdapter(new ObjectMapper(), AiProviderTransport.network());
+        var pages = new OpenRouterCatalogPages(false, adapter.models().getFirst(), 2);
+        var json = new ObjectMapper();
+        var full = json.readTree("""
+                {"data":[{"id":"vendor/one","context_length":8192},
+                         {"id":"vendor/two","context_length":8192}]}
+                """);
+        assertThat(pages.accept(full)).isFalse();
+        assertThat(pages.result()).extracting(AiProviders.Model::id)
+                .containsExactly("openrouter/free", "vendor/one", "vendor/two");
+        assertThatThrownBy(() -> pages.accept(full))
+                .isInstanceOfSatisfying(AiProviders.Failure.class, failure -> {
+                    assertThat(failure.error()).isEqualTo(AiProviders.Error.RESPONSE);
+                    assertThat(failure.diagnosticCode()).isEqualTo("catalog_repeated_page");
+                });
+        var shortPages = new OpenRouterCatalogPages(false, adapter.models().getFirst(), 2);
+        assertThat(shortPages.accept(json.readTree("{\"data\":[]}"))).isTrue();
+        assertThat(shortPages.result()).extracting(AiProviders.Model::id).containsExactly("openrouter/free");
     }
 
     @Test
@@ -592,38 +622,25 @@ class OpenRouterAdapterTest {
     }
 
     @Test
-    void futureAndBlankExpirationDatesRemainEligible() {
-        var providers = new AiProviders(new ObjectMapper(), request -> {
-            if (request.uri().getPath().endsWith("/key")) {
-                return reply(200, "{\"data\":{}}");
-            }
-            return reply(200, """
+    void futureAndBlankExpirationDatesRemainEligible() throws Exception {
+        var models = catalogModels("""
                     {"data":[
                       {"id":"vendor/future","context_length":8192,"expiration_date":"2099-01-01T00:00:00Z"},
                       {"id":"vendor/no-expiry","context_length":8192,"expiration_date":"  "}
                     ]}
-                    """);
-        }, "", "");
+                    """, false);
 
-        var models = providers.get("openrouter").listTextModels(KEY.getBytes(StandardCharsets.US_ASCII));
 
         assertThat(models).extracting(AiProviders.Model::id)
                 .contains("vendor/future", "vendor/no-expiry");
     }
 
     @Test
-    void acceptsChatEndpointAfterOtherAdvertisedEndpoint() {
-        var providers = new AiProviders(new ObjectMapper(), request -> {
-            if (request.uri().getPath().endsWith("/key")) {
-                return reply(200, "{\"data\":{}}");
-            }
-            return reply(200, "{\"data\":[{\"id\":\"vendor/multi-endpoint\","
-                    + "\"context_length\":8192,\"endpoints\":[\"/api/v1/responses\","
-                    + "\"/api/v1/chat/completions\"]}]}");
-        }, "", "");
-
-        assertThat(providers.get("openrouter").listTextModels(KEY.getBytes(StandardCharsets.US_ASCII)))
-                .extracting(AiProviders.Model::id).contains("vendor/multi-endpoint");
+    void acceptsChatEndpointAfterOtherAdvertisedEndpoint() throws Exception {
+        var models = catalogModels("{\"data\":[{\"id\":\"vendor/multi-endpoint\","
+                + "\"context_length\":8192,\"endpoints\":[\"/api/v1/responses\","
+                + "\"/api/v1/chat/completions\"]}]}", false);
+        assertThat(models).extracting(AiProviders.Model::id).contains("vendor/multi-endpoint");
     }
 
     @Test
@@ -648,14 +665,9 @@ class OpenRouterAdapterTest {
                 "{\"finish_reason\":\"stop\",\"message\":{\"content\":123}}",
                 "{\"finish_reason\":\"length\",\"message\":{\"content\":\"partial\"}}",
                 "{\"finish_reason\":\"stop\",\"message\":{\"content\":\"  \"}}")) {
-            var providers = new AiProviders(new ObjectMapper(), request -> {
-                if (request.uri().getPath().endsWith("/key")) {
-                    return reply(200, "{\"data\":{}}");
-                }
-                return reply(200, "{\"choices\":[" + choice + "]}");
-            }, "", "");
-            assertThatThrownBy(() -> providers.get("openrouter").probeRecap(
-                    KEY.getBytes(StandardCharsets.US_ASCII), new AiProviders.Model("vendor/model", 8000, null, null)))
+            var adapter = new OpenRouterAdapter(new ObjectMapper(), AiProviderTransport.network());
+            byte[] response = ("{\"choices\":[" + choice + "]}").getBytes(StandardCharsets.UTF_8);
+            assertThatThrownBy(() -> AiProviders.chatText(adapter.response(200, "/chat/completions", true, response)))
                     .isInstanceOfSatisfying(AiProviders.Failure.class,
                             ex -> assertThat(ex.error().name())
                                     .isEqualTo(choice.contains("length") ? "OUTPUT_LIMIT" : "RESPONSE"));
@@ -664,36 +676,26 @@ class OpenRouterAdapterTest {
 
     @Test
     void rejectsSuccessfulKeyProbeWithoutAnObjectDataEnvelope() {
-        var providers = new AiProviders(new ObjectMapper(), request -> reply(200, "{\"data\":[]}"), "", "");
-
-        assertThatThrownBy(() -> providers.get("openrouter")
-                .listTextModels(KEY.getBytes(StandardCharsets.US_ASCII)))
+        var adapter = new OpenRouterAdapter(new ObjectMapper(), AiProviderTransport.network());
+        assertThatThrownBy(() -> OpenRouterCatalog.keyData(adapter.response(200, "/key", false,
+                "{\"data\":[]}".getBytes(StandardCharsets.UTF_8))))
                 .isInstanceOfSatisfying(AiProviders.Failure.class,
                         ex -> assertThat(ex.error()).isEqualTo(AiProviders.Error.RESPONSE));
     }
 
     private static void assertCatalogStatus(int status, AiProviders.Error expected) {
-        var providers = new AiProviders(new ObjectMapper(), request -> {
-            if (request.uri().getPath().endsWith("/key")) {
-                return reply(200, "{\"data\":{}}");
-            }
-            return reply(status, "{}");
-        }, "", "");
-        assertThatThrownBy(() -> providers.get("openrouter")
-                .listTextModels(KEY.getBytes(StandardCharsets.US_ASCII)))
+        var adapter = new OpenRouterAdapter(new ObjectMapper(), AiProviderTransport.network());
+        assertThatThrownBy(() -> adapter.response(status, "/models/user", false,
+                "{}".getBytes(StandardCharsets.UTF_8)))
                 .isInstanceOfSatisfying(AiProviders.Failure.class,
                         ex -> assertThat(ex.error()).isEqualTo(expected));
     }
 
     private static void assertCatalogFailure(String body, AiProviders.Error expected) {
-        var providers = new AiProviders(new ObjectMapper(), request -> {
-            if (request.uri().getPath().endsWith("/key")) {
-                return reply(200, "{\"data\":{}}");
-            }
-            return reply(200, body);
-        }, "", "");
-        assertThatThrownBy(() -> providers.get("openrouter")
-                .listTextModels(KEY.getBytes(StandardCharsets.US_ASCII)))
+        var adapter = new OpenRouterAdapter(new ObjectMapper(), AiProviderTransport.network());
+        var pages = new OpenRouterCatalogPages(false, adapter.models().getFirst(), 200);
+        assertThatThrownBy(() -> pages.accept(adapter.response(200, "/models/user", false,
+                body.getBytes(StandardCharsets.UTF_8))))
                 .isInstanceOfSatisfying(AiProviders.Failure.class,
                         ex -> assertThat(ex.error()).isEqualTo(expected));
     }
@@ -718,13 +720,12 @@ class OpenRouterAdapterTest {
 
     @Test
     void preservesOpenRouterContextRejectionWithoutLeakingProviderText() {
-        var providers = new AiProviders(new ObjectMapper(), request -> reply(400, """
+        var adapter = new OpenRouterAdapter(new ObjectMapper(), AiProviderTransport.network());
+        byte[] response = """
                 {"error":{"code":400,"message":"This endpoint's maximum context length is 32768 tokens.",
                     "metadata":{"reason":"context_length_exceeded","raw":"PRIVATE_SENTINEL"}}}
-                """), "", "");
-        var model = new AiProviders.Model("openrouter/free", 24576, null, null);
-        assertThatThrownBy(() -> providers.get("openrouter").generateRecap(
-                KEY.getBytes(StandardCharsets.US_ASCII), model, "Перескажи чат", "Небольшой синтетический текст."))
+                """.getBytes(StandardCharsets.UTF_8);
+        assertThatThrownBy(() -> adapter.response(400, "/chat/completions", true, response))
                 .isInstanceOfSatisfying(AiProviders.Failure.class, failure -> {
                     assertThat(failure.error()).isEqualTo(AiProviders.Error.CONTEXT);
                     assertThat(failure.providerStatus()).isEqualTo(400);
@@ -774,32 +775,23 @@ class OpenRouterAdapterTest {
 
 
     @Test
-    void freeTierKeyDoesNotOfferPaidOrUnknownPriceModelsDuringSetup() {
-        var providers = new AiProviders(new ObjectMapper(), request -> {
-            if (request.uri().getPath().endsWith("/key")) {
-                return reply(200, "{\"data\":{\"is_free_tier\":true}}");
-            }
-            return reply(200, """
+    void freeTierKeyDoesNotOfferPaidOrUnknownPriceModelsDuringSetup() throws Exception {
+        var models = catalogModels("""
                     {"data":[
                       {"id":"vendor/free-model:free","context_length":8192,"pricing":{"prompt":"0","completion":"0"}},
                       {"id":"vendor/paid-model","context_length":8192,"pricing":{"prompt":"0","completion":"0.000002"}},
                       {"id":"vendor/not-priced","context_length":8192},
                       {"id":"vendor/per-request","context_length":8192,"pricing":{"prompt":"0","completion":"0","request":"0.01"}}
                     ]}
-                    """);
-        }, "", "");
-        assertThat(providers.get("openrouter").listTextModels(KEY.getBytes(StandardCharsets.US_ASCII)))
+                    """, true);
+        assertThat(models)
                 .extracting(AiProviders.Model::id).containsExactly("openrouter/free", "vendor/free-model:free");
     }
 
 
     @Test
-    void filtersFreeVariantsWithNonzeroOrUnknownRequestPricing() {
-        var adapter = new OpenRouterAdapter(new ObjectMapper(), request -> {
-            if (request.uri().getPath().endsWith("/key")) {
-                return reply(200, "{\"data\":{\"is_free_tier\":true}}");
-            }
-            return reply(200, """
+    void filtersFreeVariantsWithNonzeroOrUnknownRequestPricing() throws Exception {
+        var models = catalogModels("""
                     {"data":[
                       {"id":"a/zero-request:free","context_length":8192,"pricing":{"prompt":"0","completion":"0","request":"0"}},
                       {"id":"vendor/paid:free","context_length":8192,"pricing":{"prompt":"0","completion":"0.01","request":"0"}},
@@ -812,9 +804,8 @@ class OpenRouterAdapterTest {
                       {"id":"vendor/missing-price:free","context_length":8192},
                       {"id":"vendor/modality:free","context_length":8192,"architecture":{"input_modalities":["audio"]}}
                     ]}
-                    """);
-        });
-        assertThat(adapter.listTextModels(KEY.getBytes(StandardCharsets.US_ASCII)))
+                    """, true);
+        assertThat(models)
                 .extracting(AiProviders.Model::id).containsExactly("a/zero-request:free", "openrouter/free");
     }
 
@@ -830,9 +821,9 @@ class OpenRouterAdapterTest {
                 new Response("{\"error\":{\"message\":\"The prompt is too long: private detail\"}}", AiProviders.Error.CONTEXT),
                 new Response("{\"error\":{\"message\":\"Unrecognized option: PRIVATE_DETAIL\"}}", AiProviders.Error.RESPONSE));
         for (Response r : responses) {
-            var adapter = new OpenRouterAdapter(new ObjectMapper(), request -> reply(400, r.body()));
-            assertThatThrownBy(() -> adapter.generateRecap(KEY.getBytes(StandardCharsets.US_ASCII),
-                    new AiProviders.Model("openrouter/free", 24576, null, null), "Summarize", "Synthetic export"))
+            var adapter = new OpenRouterAdapter(new ObjectMapper(), AiProviderTransport.network());
+            assertThatThrownBy(() -> adapter.response(400, "/chat/completions", true,
+                    r.body().getBytes(StandardCharsets.UTF_8)))
                     .isInstanceOfSatisfying(AiProviders.Failure.class, failure -> {
                         assertThat(failure.error()).as(r.body()).isEqualTo(r.expected());
                         assertThat(failure.providerStatus()).isEqualTo(400);
@@ -891,25 +882,16 @@ class OpenRouterAdapterTest {
 
     @Test
     void upstreamProxyAndMalformedSuccessfulRepliesDoNotExposeRawDetails() throws Exception {
-        var model = new AiProviders.Model("openrouter/free", 24576, null, null);
-        var adapter = new OpenRouterAdapter(new ObjectMapper(), request -> reply(429, "PRIVATE_PROXY_PAGE"));
-        assertThatThrownBy(() -> adapter.generateRecap(KEY.getBytes(StandardCharsets.US_ASCII),
-                model, "Summarize", "Synthetic export"))
+        var adapter = new OpenRouterAdapter(new ObjectMapper(), AiProviderTransport.network());
+        assertThatThrownBy(() -> adapter.response(429, "/chat/completions", true,
+                "PRIVATE_PROXY_PAGE".getBytes(StandardCharsets.UTF_8)))
                 .isInstanceOfSatisfying(AiProviders.Failure.class, failure -> {
                     assertThat(failure.error()).isEqualTo(AiProviders.Error.QUOTA);
                     assertThat(failure.providerStatus()).isEqualTo(429);
                     assertThat(failure.providerCode()).isNull();
                     assertThat(failure.getMessage()).doesNotContain("PRIVATE_PROXY_PAGE");
                 });
-        ObjectMapper parser = org.mockito.Mockito.mock(ObjectMapper.class);
-        org.mockito.Mockito.when(parser.writeValueAsString(org.mockito.ArgumentMatchers.any()))
-                .thenReturn("{\"instruction\":\"stub\",\"export\":\"stub\"}");
-        org.mockito.Mockito.when(parser.writeValueAsBytes(org.mockito.ArgumentMatchers.any()))
-                .thenReturn(new byte[]{1});
-        org.mockito.Mockito.when(parser.readTree(new byte[]{1})).thenReturn((JsonNode) null);
-        var malformed = new OpenRouterAdapter(parser, request -> new AiProviders.Reply(200, new byte[]{1}));
-        assertThatThrownBy(() -> malformed.generateRecap(KEY.getBytes(StandardCharsets.US_ASCII),
-                model, "Summarize", "Synthetic export"))
+        assertThatThrownBy(() -> adapter.response(200, "/chat/completions", true, new byte[0]))
                 .isInstanceOfSatisfying(AiProviders.Failure.class,
                         failure -> assertThat(failure.error()).isEqualTo(AiProviders.Error.RESPONSE));
     }

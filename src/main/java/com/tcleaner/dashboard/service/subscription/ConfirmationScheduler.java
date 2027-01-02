@@ -34,8 +34,6 @@ public class ConfirmationScheduler {
     private static final Duration CONFIRM_THRESHOLD = Duration.ofDays(30);
     private static final Duration REMINDER_INTERVAL = Duration.ofHours(6);
     private static final Duration ARCHIVE_THRESHOLD = SubscriptionService.CONFIRMATION_WINDOW;
-    private static final java.time.format.DateTimeFormatter DEADLINE = java.time.format.DateTimeFormatter
-            .ofPattern("uuuu-MM-dd HH:mm 'UTC'", java.util.Locale.ROOT).withZone(java.time.ZoneOffset.UTC);
 
     private final ChatSubscriptionRepository repository;
     private final SubscriptionService subscriptionService;
@@ -91,11 +89,10 @@ public class ConfirmationScheduler {
     }
 
     private void sendCards(List<ChatSubscription> due, Instant reminderNow) {
-        var groups = due.stream().collect(Collectors.groupingBy(ChatSubscription::getBotUserId,
-                LinkedHashMap::new, Collectors.toList()));
+        var groups = ConfirmationCard.groups(due);
         groups.forEach((owner, rows) -> {
             try {
-                sendCard(owner, rows.stream().limit(BotKeyboards.CONFIRMATION_CARD_SIZE).toList(), reminderNow);
+                sendCard(owner, rows, reminderNow);
             } catch (Exception e) {
                 errorsCounter.increment();
                 log.error("Failed to prepare a confirmation card", e);
@@ -112,35 +109,26 @@ public class ConfirmationScheduler {
             if (rows.isEmpty()) return;
         }
         BotLanguage lang = resolveLang(owner);
-        boolean group = rows.size() > 1;
         var chats = repository.confirmationChats(rows.stream().map(ChatSubscription::getChatRefId).distinct().toList())
                 .stream().collect(Collectors.toMap(Chat::getId, c -> c));
-        var tokens = new LinkedHashMap<Long, String>();
-        String key = reminder ? "bot.sub.confirm.reminder"
-                : group ? "bot.sub.confirm.batch" : "bot.sub.confirm.request";
-        StringBuilder text = new StringBuilder(i18n.msg(lang, key));
-        for (var row : rows) {
-            String token = reminder ? row.getConfirmToken()
-                    : (group ? "g" : "") + UUID.randomUUID().toString().replace("-", "").substring(0, 24);
-            tokens.put(row.getId(), token);
-            if (row.getChatRefId() == null && !reminder) continue;
-            text.append(group ? "\n" + tokens.size() + ". " : "\n\n");
-            text.append(scheduleLabel(row, chats.get(row.getChatRefId()), lang));
-            if (reminder) {
-                text.append(" · ").append(DEADLINE.format(row.getConfirmSentAt().plus(ARCHIVE_THRESHOLD)));
-            }
-        }
-        long first = rows.getFirst().getId();
-        var keyboard = group ? keyboards.confirmationChoices(lang, tokens)
-                : keyboards.subConfirmKeyboard(lang, first, tokens.get(first));
-        var outcome = messenger.trySendWithKeyboardOutcome(owner, text.toString(), keyboard);
+        var card = new ConfirmationCard(i18n, keyboards).prepare(rows, chats, lang, reminder);
+        var outcome = messenger.trySendWithKeyboardOutcome(owner, card.text(), card.keyboard());
         if (reminder) {
-            if (outcome != BotMessenger.SendOutcome.DELIVERED) {
-                errorsCounter.increment();
-                log.warn("Confirmation reminder was not delivered: {}", outcome);
-            }
+            recordReminderOutcome(outcome);
             return;
         }
+        applyConfirmationOutcome(rows, card.tokens(), outcome);
+    }
+
+    void recordReminderOutcome(BotMessenger.SendOutcome outcome) {
+        if (outcome != BotMessenger.SendOutcome.DELIVERED) {
+            errorsCounter.increment();
+            log.warn("Confirmation reminder was not delivered: {}", outcome);
+        }
+    }
+
+    void applyConfirmationOutcome(List<ChatSubscription> rows, java.util.Map<Long, String> tokens,
+                                  BotMessenger.SendOutcome outcome) {
         for (var row : rows) {
             try {
                 switch (outcome) {
@@ -161,15 +149,6 @@ public class ConfirmationScheduler {
         }
     }
 
-    private String scheduleLabel(ChatSubscription row, Chat chat, BotLanguage lang) {
-        String name = chat == null ? "#" + row.getChatRefId() : chat.getChatIdRaw();
-        if (name.length() > 96) name = name.substring(0, 95) + "…";
-        if (chat != null && chat.getTopicId() != null) name += " / " + chat.getTopicId();
-        int period = List.of(24, 48, 72, 168).indexOf(row.getPeriodHours());
-        return name + " · " + i18n.msg(lang, "bot.subui.period." + period) + " · "
-                + row.getDesiredTimeMsk() + (lang == BotLanguage.RU ? " МСК" : " MSK");
-    }
-
     /**
      * Архивирует подписки, в которых пользователь не ответил
      * на запрос подтверждения в течение 48 часов.
@@ -185,7 +164,10 @@ public class ConfirmationScheduler {
      */
     void archiveUnconfirmed(Instant now) {
         Instant archiveCutoff = now.minus(ARCHIVE_THRESHOLD);
-        List<ChatSubscription> due = repository.findDueForArchive(archiveCutoff);
+        archiveCandidates(repository.findDueForArchive(archiveCutoff), archiveCutoff);
+    }
+
+    void archiveCandidates(List<ChatSubscription> due, Instant archiveCutoff) {
         var archived = new LinkedHashMap<Long, Integer>();
         for (ChatSubscription sub : due) {
             try {

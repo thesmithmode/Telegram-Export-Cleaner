@@ -8,6 +8,7 @@ from pyrogram.errors import (
     Unauthorized, BadRequest, PeerIdInvalid, FloodWait,
     UserDeactivated, AuthKeyUnregistered, SessionExpired, SessionRevoked,
 )
+from pyrogram.types import Message
 
 from pyrogram_client import TelegramClient
 from models import ExportedMessage
@@ -117,15 +118,17 @@ class TestTelegramClientConnection:
         mock_pyrogram.stop.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_disconnect_not_connected(self):
+    async def test_disconnect_not_connected(self, caplog):
         client = TelegramClient()
-        client.is_connected = False
-        mock_pyrogram = AsyncMock()
-        client.client = mock_pyrogram
+        assert client.is_connected is False
+        assert client.client.is_connected is False
 
-        await client.disconnect()
+        with caplog.at_level("ERROR", logger="pyrogram_client"):
+            await client.disconnect()
 
-        mock_pyrogram.stop.assert_not_called()
+        assert client.is_connected is False
+        assert client.client.is_connected is False
+        assert not caplog.records
 
 class TestTelegramClientVerifyAccess:
 
@@ -386,19 +389,24 @@ class TestTelegramClientVerifyAccess:
 class TestTelegramClientHistoryExport:
 
     def _make_msg(self, msg_id: int, text: str = ""):
-        return MagicMock(
+        return Message(
             id=msg_id,
             text=text or f"Message {msg_id}",
             date=datetime(2025, 1, 1, 0, 0, msg_id % 60),
-            from_user=None,
-            entities=None,
-            media=None,
-            forward_from=None,
-            forward_sender_name=None,
-            forward_date=None,
-            edit_date=None,
-            reply_to_message_id=None,
         )
+
+    @pytest.mark.asyncio
+    async def test_real_history_batch_converts_messages_in_order(self):
+        client = TelegramClient()
+        messages = [self._make_msg(3, "third"), self._make_msg(2, "second")]
+        budget = [0]
+
+        outcomes = await client._convert_history_batch_with_refetch(123, messages, budget, None)
+
+        assert [(message.id, message.text, error) for message, error in outcomes] == [
+            (3, "third", None), (2, "second", None),
+        ]
+        assert budget == [0]
 
     @pytest.mark.asyncio
     async def test_get_chat_history_success(self):

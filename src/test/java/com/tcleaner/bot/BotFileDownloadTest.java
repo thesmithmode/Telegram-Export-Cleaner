@@ -1,17 +1,18 @@
 package com.tcleaner.bot;
 
-import com.sun.net.httpserver.HttpServer;
+import com.sun.net.httpserver.SimpleFileServer;
 import com.tcleaner.ai.AiVault;
-import okhttp3.Call;
-import okhttp3.EventListener;
 import okhttp3.OkHttpClient;
+import okhttp3.Request;
 import org.junit.jupiter.api.Test;
-import org.telegram.telegrambots.client.okhttp.OkHttpTelegramClient;
+import org.junit.jupiter.api.io.TempDir;
+import org.telegram.telegrambots.meta.api.objects.File;
 
-import java.io.IOException;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
-import java.nio.charset.StandardCharsets;
-import java.util.concurrent.CountDownLatch;
+import java.net.ServerSocket;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
@@ -19,122 +20,115 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class BotFileDownloadTest {
-    @Test
-    void interruptionClosesTheActualFileRequestWhileTheServerStillHoldsItsBody() throws Exception {
-        try (var fixture = new HeldDownload()) {
-            var reading = fixture.threads.submit(() -> fixture.messenger.readExportDocument("synthetic", 10));
-            assertThat(fixture.bodyStarted.await(5, TimeUnit.SECONDS)).isTrue();
-            assertThat(reading.cancel(true)).isTrue();
-            assertThat(fixture.httpClosed.await(3, TimeUnit.SECONDS)).isTrue();
-        }
-    }
+    @TempDir Path directory;
 
     @Test
-    void rejectsAnOversizedChunkedBodyBeforeTheServerSendsTheRest() throws Exception {
-        try (var fixture = new HeldDownload()) {
-            var reading = fixture.threads.submit(() -> fixture.messenger.readExportDocument("synthetic", 2));
-            assertThat(fixture.bodyStarted.await(5, TimeUnit.SECONDS)).isTrue();
-            assertThatThrownBy(() -> reading.get(3, TimeUnit.SECONDS))
-                    .hasCauseInstanceOf(AiVault.Unavailable.class);
-        }
-    }
-
-    @Test
-    void readsAnExportOfTheApprovedSize() throws Exception {
-        try (var fixture = new HeldDownload()) {
-            var reading = fixture.threads.submit(() -> fixture.messenger.readExportDocument("synthetic", 4));
-            assertThat(fixture.bodyStarted.await(5, TimeUnit.SECONDS)).isTrue();
-            fixture.releaseBody.countDown();
-            assertThat(reading.get(3, TimeUnit.SECONDS)).containsExactly((byte) 1, (byte) 2, (byte) 3, (byte) 4);
-        }
-    }
-
-    @Test
-    void rejectsTruncatedExports() throws Exception {
-        try (var fixture = new HeldDownload()) {
-            fixture.releaseBody.countDown();
-            assertThatThrownBy(() -> fixture.messenger.readExportDocument("synthetic", 5))
+    void downloadsAnActualFileAndRejectsWrongSizesAndMissingFile() throws Exception {
+        Files.write(directory.resolve("export.bin"), new byte[] {1, 2, 3, 4});
+        var server = SimpleFileServer.createFileServer(new InetSocketAddress("127.0.0.1", 0),
+                directory, SimpleFileServer.OutputLevel.NONE);
+        server.start();
+        var http = new OkHttpClient();
+        try {
+            String url = "http://127.0.0.1:" + server.getAddress().getPort();
+            assertThat(BotFileDownload.read(call(http, url + "/export.bin"), 4))
+                    .containsExactly((byte) 1, (byte) 2, (byte) 3, (byte) 4);
+            assertThatThrownBy(() -> BotFileDownload.read(call(http, url + "/export.bin"), 5))
                     .isInstanceOf(AiVault.Unavailable.class);
+            assertThatThrownBy(() -> BotFileDownload.read(call(http, url + "/export.bin"), 2))
+                    .isInstanceOf(AiVault.Unavailable.class);
+            assertThatThrownBy(() -> BotFileDownload.read(call(http, url + "/missing"), 10))
+                    .isInstanceOf(AiVault.Unavailable.class);
+        } finally {
+            server.stop(0);
+            http.dispatcher().executorService().shutdown();
+            http.connectionPool().evictAll();
+        }
+    }
+
+    @Test
+    void interruptionCancelsTheActualFileRequest() throws Exception {
+        var closed = new java.util.concurrent.CountDownLatch(1);
+        var http = new OkHttpClient.Builder().eventListener(new okhttp3.EventListener() {
+            @Override public void callFailed(okhttp3.Call call, java.io.IOException error) { closed.countDown(); }
+        }).build();
+        try (var listener = new ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"));
+             var threads = Executors.newSingleThreadExecutor()) {
+            listener.setSoTimeout(3000);
+            var call = call(http, "http://127.0.0.1:" + listener.getLocalPort() + "/export.bin");
+            var reading = threads.submit(() -> BotFileDownload.read(call, 10));
+            try (var connection = listener.accept()) {
+                connection.setSoTimeout(3000);
+                assertThat(connection.getInputStream().read()).isNotNegative();
+                assertThat(reading.cancel(true)).isTrue();
+                assertThat(closed.await(3, TimeUnit.SECONDS)).isTrue();
+                assertThat(call.isCanceled()).isTrue();
+            } finally {
+                reading.cancel(true);
+            }
+        } finally {
+            http.dispatcher().executorService().shutdown();
+            http.connectionPool().evictAll();
+        }
+    }
+
+    @Test
+    void telegramFilePathBuildsTheActualSdkDownloadUrl() {
+        var file = new File("synthetic", "file", null, "file.txt");
+        assertThat(BotFileDownload.request(file, "synthetic").url().toString())
+                .isEqualTo("https://api.telegram.org/file/botsynthetic/file.txt");
+    }
+
+    @Test
+    void rejectsAnOversizedStreamWithoutWaitingForItToFinish() throws Exception {
+        var http = new OkHttpClient();
+        var call = call(http, "http://127.0.0.1/export.bin");
+        try (var input = new java.io.PipedInputStream();
+             var output = new java.io.PipedOutputStream(input);
+             var threads = Executors.newSingleThreadExecutor()) {
+            output.write(new byte[] {1, 2, 3});
+            output.flush();
+            var reading = threads.submit(() -> BotFileDownload.readApprovedBody(call, input, 2));
+            try {
+                assertThatThrownBy(() -> reading.get(3, TimeUnit.SECONDS))
+                        .hasCauseInstanceOf(AiVault.Unavailable.class);
+                assertThat(call.isCanceled()).isTrue();
+            } finally {
+                reading.cancel(true);
+            }
+        } finally {
+            http.dispatcher().executorService().shutdown();
+            http.connectionPool().evictAll();
         }
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({"503,0", "200,20"})
-    void rejectsBadStatusOrExcessiveContentLengthWithoutWaitingForTheBody(int status, int contentLength)
-            throws Exception {
-        try (var fixture = new HeldDownload(status, contentLength)) {
-            var reading = fixture.threads.submit(() -> fixture.messenger.readExportDocument("synthetic", 10));
-            assertThat(fixture.bodyStarted.await(5, TimeUnit.SECONDS)).isTrue();
-            assertThatThrownBy(() -> reading.get(3, TimeUnit.SECONDS))
-                    .hasCauseInstanceOf(AiVault.Unavailable.class);
+    @org.junit.jupiter.params.provider.CsvSource({"503, 4", "200, 5"})
+    void rejectsBadStatusOrDeclaredExcessSizeBeforeReadingBody(int status, long length) throws Exception {
+        var http = new OkHttpClient();
+        var call = call(http, "http://127.0.0.1/export.bin");
+        try (var input = new java.io.PipedInputStream();
+             var output = new java.io.PipedOutputStream(input);
+             var threads = Executors.newSingleThreadExecutor()) {
+            var body = okhttp3.ResponseBody.create(null, length, okio.Okio.buffer(okio.Okio.source(input)));
+            try (var response = new okhttp3.Response.Builder().request(call.request())
+                    .protocol(okhttp3.Protocol.HTTP_1_1).code(status).message("response").body(body).build()) {
+                var reading = threads.submit(() -> BotFileDownload.readResponse(call, response, 4));
+                try {
+                    assertThatThrownBy(() -> reading.get(3, TimeUnit.SECONDS))
+                            .hasCauseInstanceOf(AiVault.Unavailable.class);
+                    assertThat(call.isCanceled()).isTrue();
+                } finally {
+                    reading.cancel(true);
+                }
+            }
+        } finally {
+            http.dispatcher().executorService().shutdown();
+            http.connectionPool().evictAll();
         }
     }
 
-    private static final class HeldDownload implements AutoCloseable {
-        final CountDownLatch bodyStarted = new CountDownLatch(1);
-        final CountDownLatch httpClosed = new CountDownLatch(1);
-        final CountDownLatch releaseBody = new CountDownLatch(1);
-        final java.util.concurrent.ExecutorService threads = Executors.newVirtualThreadPerTaskExecutor();
-        final HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        final BotMessenger messenger;
-        final OkHttpClient http;
-
-        HeldDownload() throws IOException {
-            this(200, 0);
-        }
-
-        HeldDownload(int status, int contentLength) throws IOException {
-            server.setExecutor(threads);
-            server.createContext("/bot", exchange -> {
-                byte[] result = """
-                        {"ok":true,"result":{"file_id":"synthetic","file_unique_id":"file","file_path":"file.txt"}}
-                        """.getBytes(StandardCharsets.UTF_8);
-                try (exchange) {
-                    exchange.sendResponseHeaders(200, result.length);
-                    exchange.getResponseBody().write(result);
-                }
-            });
-            server.createContext("/file", exchange -> {
-                try (exchange) {
-                    exchange.sendResponseHeaders(status, contentLength);
-                    bodyStarted.countDown();
-                    exchange.getResponseBody().write(new byte[]{1, 2, 3});
-                    exchange.getResponseBody().flush();
-                    if (releaseBody.await(10, TimeUnit.SECONDS)) {
-                        exchange.getResponseBody().write(4);
-                    }
-                } catch (InterruptedException ex) {
-                    Thread.currentThread().interrupt();
-                }
-            });
-            server.start();
-            http = new OkHttpClient.Builder()
-                    .addInterceptor(chain -> {
-                        var request = chain.request();
-                        String path = request.url().encodedPath();
-                        return chain.proceed(request.newBuilder().url("http://127.0.0.1:"
-                                + server.getAddress().getPort() + path).build());
-                    })
-                    .eventListener(new EventListener() {
-                        @Override
-                        public void callFailed(Call call, IOException exception) {
-                            if (call.request().url().encodedPath().startsWith("/file/")) {
-                                httpClosed.countDown();
-                            }
-                        }
-                    })
-                    .build();
-            String token = "synthetic";
-            messenger = new BotMessenger(new OkHttpTelegramClient(http, token), http, token);
-        }
-
-        @Override
-        public void close() {
-            releaseBody.countDown();
-            server.stop(0);
-            http.dispatcher().executorService().shutdown();
-            http.connectionPool().evictAll();
-            threads.close();
-        }
+    private static okhttp3.Call call(OkHttpClient http, String url) {
+        return http.newCall(new Request.Builder().url(url).build());
     }
 }

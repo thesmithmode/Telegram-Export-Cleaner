@@ -1,10 +1,8 @@
 package com.tcleaner.api;
 
-import com.tcleaner.core.TelegramExporter;
 import com.tcleaner.dashboard.domain.ExportStatus;
 import com.tcleaner.dashboard.events.StatsEventPayload;
 import com.tcleaner.dashboard.events.StatsEventType;
-import com.tcleaner.dashboard.events.StatsStreamPublisher;
 import com.tcleaner.dashboard.repository.BotUserRepository;
 import com.tcleaner.dashboard.repository.ExportEventRepository;
 import com.tcleaner.dashboard.service.ingestion.ExportEventIngestionService;
@@ -21,12 +19,7 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.mock.web.MockMultipartFile;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
-import org.springframework.test.web.servlet.MockMvc;
-import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.net.URI;
@@ -42,18 +35,10 @@ import java.time.LocalDate;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.atLeastOnce;
-import static org.mockito.Mockito.doThrow;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoInteractions;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.request;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
         properties = {"server.address=127.0.0.1", "telegram.bot.token=", "api.key=test-api-key"})
+@org.springframework.context.annotation.Import(TelegramControllerBytesCountTest.FailureServletConfig.class)
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 @DisplayName("TelegramController — bytes counting & stats publish")
 class TelegramControllerBytesCountTest {
@@ -62,6 +47,14 @@ class TelegramControllerBytesCountTest {
     @DynamicPropertySource
     static void streamProperties(DynamicPropertyRegistry properties) {
         properties.add("dashboard.stats.stream.key", () -> STREAM);
+        properties.add("spring.data.redis.host", () -> requiredEnv("TEC_TEST_REDIS_HOST"));
+        properties.add("spring.data.redis.port", () -> requiredEnv("TEC_TEST_REDIS_PORT"));
+    }
+
+    private static String requiredEnv(String name) {
+        String value = System.getenv(name);
+        if (value == null || value.isBlank()) throw new IllegalStateException(name + " is required");
+        return value;
     }
 
     @Value("${local.server.port}")
@@ -150,6 +143,62 @@ class TelegramControllerBytesCountTest {
                 .containsExactly(StatsEventType.EXPORT_BYTES_MEASURED);
     }
 
+    @org.springframework.boot.test.context.TestConfiguration
+    static class FailureServletConfig {
+        @org.springframework.context.annotation.Bean
+        org.springframework.boot.web.servlet.ServletRegistrationBean<jakarta.servlet.http.HttpServlet> failureServlet(
+                TelegramController controller) {
+            var servlet = new jakarta.servlet.http.HttpServlet() {
+                @Override protected void doPost(jakarta.servlet.http.HttpServletRequest request,
+                                                jakarta.servlet.http.HttpServletResponse response)
+                        throws java.io.IOException {
+                    var resolver = new org.springframework.web.multipart.support.StandardServletMultipartResolver();
+                    var multipart = resolver.resolveMultipart(request);
+                    try {
+                        var result = controller.convert(multipart.getFile("file"), null, null, null, null,
+                                request.getParameter("taskId"), 42L, null, null, null, false);
+                        try (var output = java.nio.file.Files.newOutputStream(java.nio.file.Path.of("/dev/full"))) {
+                            result.getBody().writeTo(output);
+                        }
+                    } finally {
+                        resolver.cleanupMultipart(multipart);
+                    }
+                }
+            };
+            org.springframework.boot.web.servlet.ServletRegistrationBean<jakarta.servlet.http.HttpServlet> registration =
+                    new org.springframework.boot.web.servlet.ServletRegistrationBean<>(servlet, "/api/test-stream-failure");
+            registration.setMultipartConfig(new jakarta.servlet.MultipartConfigElement(""));
+            return registration;
+        }
+    }
+
+    @Test
+    @DisplayName("POST /api/convert при ошибке стриминга возвращает ответ без sentinel")
+    void streamingFailureLeavesOutcomeToWorker() throws Exception {
+        long before = redis.opsForStream().size(STREAM);
+        String task = "task-fail-" + UUID.randomUUID();
+        String body = "--failure-boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"result.json\"\r\n"
+                + "Content-Type: application/json\r\n\r\n"
+                + "{\"messages\":[{\"date\":\"2026-04-04T10:00:00\",\"text\":\"failure\"}]}\r\n"
+                + "--failure-boundary--\r\n";
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port
+                        + "/api/test-stream-failure?taskId=" + task))
+                .header("X-API-Key", "test-api-key")
+                .header("Content-Type", "multipart/form-data; boundary=failure-boundary")
+                .POST(HttpRequest.BodyPublishers.ofString(body)).build();
+        try (var client = HttpClient.newHttpClient()) {
+            var response = client.send(request, HttpResponse.BodyHandlers.ofString());
+            assertThat(response.statusCode()).isEqualTo(500);
+            assertThat(response.body()).doesNotEndWith("\n##OK##");
+        }
+        String probe = "probe-" + UUID.randomUUID();
+        assertThat(convert("taskId=" + probe).statusCode()).isEqualTo(200);
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                assertThat(conversionEvents(probe)).hasSize(1));
+        assertThat(conversionEvents(task)).isEmpty();
+        assertThat(redis.opsForStream().size(STREAM)).isEqualTo(before + 1);
+    }
+
     @Test
     @DisplayName("POST /api/convert — successful response заканчивается sentinel ##OK##")
     void successfulResponseEndsWithSentinel() throws Exception {
@@ -161,92 +210,57 @@ class TelegramControllerBytesCountTest {
         await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
                 assertThat(conversionEvents("sentinel-test")).hasSize(1));
     }
+    @Test
+    void noPublishWhenNoTaskId() throws Exception {
+        assertNoPublish("");
+    }
+
+    @Test
+    void noPublishWhenBlankTaskId() throws Exception {
+        assertNoPublish("taskId=%20%20%20");
+    }
+
+    private void assertNoPublish(String query) throws Exception {
+        long before = redis.opsForStream().size(STREAM);
+        var response = convert(query);
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(response.body()).isEqualTo("20260404 Привет\n");
+
+        String probe = "probe-" + UUID.randomUUID();
+        assertThat(convert("taskId=" + probe).statusCode()).isEqualTo(200);
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                assertThat(conversionEvents(probe)).hasSize(1));
+        assertThat(redis.opsForStream().size(STREAM)).isEqualTo(before + 1);
+    }
+
 }
 
-@SpringBootTest
-@AutoConfigureMockMvc(addFilters = false)
-class TelegramControllerBytesCountMockTest {
-    @Autowired private MockMvc mockMvc;
-    @MockitoBean private TelegramExporter mockExporter;
-    @MockitoBean private StatsStreamPublisher statsPublisher;
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+        properties = {"server.address=127.0.0.1", "telegram.bot.token=", "api.key=test-api-key"})
+@org.springframework.test.annotation.DirtiesContext
+class TelegramControllerPublisherRejectionTest {
+    @Value("${local.server.port}") private int port;
+    @Autowired @org.springframework.beans.factory.annotation.Qualifier("applicationTaskExecutor")
+    private org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor executor;
+    @Autowired private io.micrometer.core.instrument.MeterRegistry meters;
 
     @Test
-    @DisplayName("POST /api/convert без taskId — publish не вызывается")
-    void noPublishWhenNoTaskId() throws Exception {
-        MockMultipartFile file = new MockMultipartFile(
-                "file", "result.json", "application/json",
-                "{\"messages\":[]}".getBytes());
-
-        MvcResult asyncResult = mockMvc.perform(multipart("/api/convert").file(file))
-                .andExpect(request().asyncStarted())
-                .andReturn();
-        mockMvc.perform(asyncDispatch(asyncResult)).andExpect(status().isOk());
-
-        verify(statsPublisher, org.mockito.Mockito.never()).publish(any());
-    }
-
-    @Test
-    @DisplayName("POST /api/convert с пустым taskId='   ' — publish не вызывается")
-    void noPublishWhenBlankTaskId() throws Exception {
-        MockMultipartFile file = new MockMultipartFile(
-                "file", "result.json", "application/json",
-                "{\"messages\":[]}".getBytes());
-
-        MvcResult asyncResult = mockMvc.perform(multipart("/api/convert")
-                        .file(file)
-                        .param("taskId", "   "))
-                .andExpect(request().asyncStarted())
-                .andReturn();
-        mockMvc.perform(asyncDispatch(asyncResult)).andExpect(status().isOk());
-
-        verify(statsPublisher, org.mockito.Mockito.never()).publish(any());
-    }
-
-    @Test
-    @DisplayName("publisher.publish бросает exception при bytes_measured → ошибка проглатывается, response 200")
     void publisherExceptionOnBytesMeasuredSwallowed() throws Exception {
-        doThrow(new RuntimeException("Redis down"))
-                .when(statsPublisher).publish(any(StatsEventPayload.class));
-
-        MockMultipartFile file = new MockMultipartFile(
-                "file", "result.json", "application/json",
-                "{\"messages\":[]}".getBytes());
-
-        MvcResult asyncResult = mockMvc.perform(multipart("/api/convert")
-                        .file(file)
-                        .param("taskId", "task-pub-fail")
-                        .param("botUserId", "42"))
-                .andExpect(request().asyncStarted())
-                .andReturn();
-
-        // Streaming должен завершиться успешно, даже если publish упал
-        mockMvc.perform(asyncDispatch(asyncResult)).andExpect(status().isOk());
-
-        // publish был хотя бы раз вызван (bytes_measured) перед exception
-        verify(statsPublisher, atLeastOnce()).publish(any(StatsEventPayload.class));
-    }
-
-    @Test
-    @DisplayName("POST /api/convert при ошибке стриминга возвращает ответ без sentinel")
-    void streamingFailureLeavesOutcomeToWorker() throws Exception {
-        org.mockito.Mockito.doReturn(0).doThrow(new RuntimeException("simulated streaming failure"))
-                .when(mockExporter).processStream(any(), any(), any(), org.mockito.ArgumentMatchers.eq(false));
-
-        MockMultipartFile file = new MockMultipartFile(
-                "file", "result.json", "application/json",
-                "{\"messages\":[]}".getBytes());
-
-        MvcResult asyncResult = mockMvc.perform(multipart("/api/convert")
-                        .file(file)
-                        .param("taskId", "task-fail")
-                        .param("botUserId", "42"))
-                .andExpect(request().asyncStarted())
-                .andReturn();
-        MvcResult dispatched = mockMvc.perform(asyncDispatch(asyncResult))
-                .andExpect(status().isInternalServerError())
-                .andReturn();
-
-        assertThat(dispatched.getResponse().getContentAsString()).doesNotEndWith("\n##OK##");
-        verifyNoInteractions(statsPublisher);
+        double before = meters.counter("stats.publish.errors").count();
+        executor.shutdown();
+        String body = "--boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"result.json\"\r\n"
+                + "Content-Type: application/json\r\n\r\n{\"messages\":[]}\r\n--boundary--\r\n";
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port
+                        + "/api/convert?taskId=task-pub-fail&botUserId=42"))
+                .timeout(Duration.ofSeconds(20)).header("X-API-Key", "test-api-key")
+                .header("Content-Type", "multipart/form-data; boundary=boundary")
+                .POST(HttpRequest.BodyPublishers.ofString(body)).build();
+        try (var client = HttpClient.newHttpClient()) {
+            var response = client.send(request, HttpResponse.BodyHandlers.ofString());
+            assertThat(response.statusCode()).isEqualTo(200);
+            assertThat(response.body()).endsWith("\n##OK##");
+        }
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                assertThat(meters.counter("stats.publish.errors").count()).isEqualTo(before + 1));
     }
 }

@@ -1,5 +1,9 @@
 package com.tcleaner.dashboard.web;
 
+import org.junit.jupiter.api.extension.RegisterExtension;
+import com.tcleaner.dashboard.DashboardHttp;
+import com.tcleaner.dashboard.DashboardHttpTest;
+import com.tcleaner.dashboard.DashboardDatabase;
 import com.tcleaner.dashboard.DashboardTestUsers;
 import com.tcleaner.dashboard.auth.DashboardUserDetails;
 import com.tcleaner.dashboard.domain.BotUser;
@@ -13,21 +17,11 @@ import com.tcleaner.dashboard.repository.ExportEventRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
-import jakarta.persistence.EntityManager;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
-import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.cache.CacheManager;
-import org.springframework.test.web.servlet.MockMvc;
-import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
 
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.redirectedUrl;
-import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
  * Тесты личного API {@code /dashboard/api/me/**}.
@@ -35,17 +29,15 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * Любой {@code ?userId=...} в query-string контроллером не принимается и ни
  * на что не влияет — защита от IDOR.
  */
-@SpringBootTest
-@AutoConfigureMockMvc
-@Transactional
+@DashboardHttpTest
 @DisplayName("DashboardMeApiController")
 class DashboardMeApiControllerTest {
 
-    @Autowired private MockMvc mockMvc;
+    @RegisterExtension final DashboardHttp http = new DashboardHttp();
+    @RegisterExtension final DashboardDatabase database = new DashboardDatabase();
     @Autowired private BotUserRepository botUserRepo;
     @Autowired private ChatRepository chatRepo;
     @Autowired private ExportEventRepository eventRepo;
-    @Autowired private EntityManager em;
     @Autowired private CacheManager cacheManager;
 
 
@@ -78,7 +70,6 @@ class DashboardMeApiControllerTest {
                 Instant.parse("2026-04-12T12:00:00Z"), ExportStatus.COMPLETED, 200L, 2000L));
         eventRepo.save(ev("m1", 999L, chat.getId(),
                 Instant.parse("2026-04-14T12:00:00Z"), ExportStatus.COMPLETED, 5000L, 50000L));
-        em.flush();
         cacheManager.getCacheNames().forEach(n -> cacheManager.getCache(n).clear());
     }
 
@@ -87,54 +78,49 @@ class DashboardMeApiControllerTest {
     @Test
     @DisplayName("USER botUserId=42 → /overview возвращает только свои счётчики")
     void overviewScopedToPrincipal() throws Exception {
-        mockMvc.perform(get("/dashboard/api/me/overview")
-                        .param("period", "custom")
-                        .param("from", "2026-04-08")
-                        .param("to", "2026-04-15")
-                        .with(DashboardTestUsers.controllerPrincipal(USER_42)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.totalExports").value(2))
-                .andExpect(jsonPath("$.totalMessages").value(300));
+        http.controllers().as(USER_42).get()
+                .uri("/dashboard/api/me/overview?period={p0}&from={p1}&to={p2}", "custom", "2026-04-08", "2026-04-15")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody().jsonPath("$.totalExports").isEqualTo(2)
+                .jsonPath("$.totalMessages").isEqualTo(300);
     }
 
     @Test
     @DisplayName("IDOR: USER botUserId=42 + ?userId=999 — параметр игнорируется, отвечаем по 42")
     void overviewIgnoresUserIdParam() throws Exception {
-        mockMvc.perform(get("/dashboard/api/me/overview")
-                        .param("period", "custom")
-                        .param("from", "2026-04-08")
-                        .param("to", "2026-04-15")
-                        .param("userId", "999")
-                        .with(DashboardTestUsers.controllerPrincipal(USER_42)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.totalExports").value(2))
-                .andExpect(jsonPath("$.totalMessages").value(300));
+        http.controllers().as(USER_42).get()
+                .uri("/dashboard/api/me/overview?period={p0}&from={p1}&to={p2}&userId={p3}", "custom", "2026-04-08", "2026-04-15", "999")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody().jsonPath("$.totalExports").isEqualTo(2)
+                .jsonPath("$.totalMessages").isEqualTo(300);
     }
 
     @Test
     @DisplayName("USER без botUserId → пустой OverviewDto, HTTP 200")
     void overviewEmptyForUnboundUser() throws Exception {
-        mockMvc.perform(get("/dashboard/api/me/overview").with(DashboardTestUsers.controllerPrincipal(UNBOUND)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.totalExports").value(0))
-                .andExpect(jsonPath("$.totalMessages").value(0))
-                .andExpect(jsonPath("$.totalBytes").value(0));
+        http.controllers().as(UNBOUND).get().uri("/dashboard/api/me/overview").exchange()
+                .expectStatus().isOk()
+                .expectBody().jsonPath("$.totalExports").isEqualTo(0)
+                .jsonPath("$.totalMessages").isEqualTo(0)
+                .jsonPath("$.totalBytes").isEqualTo(0);
     }
 
     @Test
     @DisplayName("ADMIN без bot-привязки → пустой DTO (ADMIN пользуется /api/stats/*)")
     void overviewAdminWithoutBotUserId() throws Exception {
-        mockMvc.perform(get("/dashboard/api/me/overview").with(user(ADMIN)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.totalExports").value(0));
+        http.as(ADMIN).get().uri("/dashboard/api/me/overview").exchange()
+                .expectStatus().isOk()
+                .expectBody().jsonPath("$.totalExports").isEqualTo(0);
     }
 
     @Test
     @DisplayName("Анонимный → 302 на /dashboard/login")
     void overviewAnonymous() throws Exception {
-        mockMvc.perform(get("/dashboard/api/me/overview"))
-                .andExpect(status().is3xxRedirection())
-                .andExpect(redirectedUrl("/dashboard/login"));
+        http.anonymous().get().uri("/dashboard/api/me/overview").exchange()
+                .expectStatus().is3xxRedirection()
+                .expectHeader().value("Location", url -> http.assertLocation("/dashboard/login", url));
     }
 
     // ─── /chats ─────────────────────────────────────────────────────────────
@@ -142,22 +128,20 @@ class DashboardMeApiControllerTest {
     @Test
     @DisplayName("USER → /chats возвращает чаты только по своему botUserId")
     void chatsScoped() throws Exception {
-        mockMvc.perform(get("/dashboard/api/me/chats")
-                        .param("period", "custom")
-                        .param("from", "2026-04-08")
-                        .param("to", "2026-04-15")
-                        .with(DashboardTestUsers.controllerPrincipal(USER_42)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$[0].exportCount").value(2));
+        http.controllers().as(USER_42).get()
+                .uri("/dashboard/api/me/chats?period={p0}&from={p1}&to={p2}", "custom", "2026-04-08", "2026-04-15")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody().jsonPath("$[0].exportCount").isEqualTo(2);
     }
 
     @Test
     @DisplayName("USER botUserId=null → /chats отдаёт []")
     void chatsEmptyForUnbound() throws Exception {
-        mockMvc.perform(get("/dashboard/api/me/chats").with(DashboardTestUsers.controllerPrincipal(UNBOUND)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$").isArray())
-                .andExpect(jsonPath("$").isEmpty());
+        http.controllers().as(UNBOUND).get().uri("/dashboard/api/me/chats").exchange()
+                .expectStatus().isOk()
+                .expectBody().jsonPath("$").isArray()
+                .jsonPath("$").isEmpty();
     }
 
     // ─── /events ────────────────────────────────────────────────────────────
@@ -165,18 +149,18 @@ class DashboardMeApiControllerTest {
     @Test
     @DisplayName("USER → /events только свои 2 записи, не видит события чужого botUserId")
     void eventsScoped() throws Exception {
-        mockMvc.perform(get("/dashboard/api/me/events").with(DashboardTestUsers.controllerPrincipal(USER_42)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$", org.hamcrest.Matchers.hasSize(2)));
+        http.controllers().as(USER_42).get().uri("/dashboard/api/me/events").exchange()
+                .expectStatus().isOk()
+                .expectBody().jsonPath("$").value(items -> org.assertj.core.api.Assertions.assertThat((java.util.List<?>) items).hasSize(2));
     }
 
     @Test
     @DisplayName("USER botUserId=null → /events отдаёт []")
     void eventsEmptyForUnbound() throws Exception {
-        mockMvc.perform(get("/dashboard/api/me/events").with(DashboardTestUsers.controllerPrincipal(UNBOUND)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$").isArray())
-                .andExpect(jsonPath("$").isEmpty());
+        http.controllers().as(UNBOUND).get().uri("/dashboard/api/me/events").exchange()
+                .expectStatus().isOk()
+                .expectBody().jsonPath("$").isArray()
+                .jsonPath("$").isEmpty();
     }
 
     // ─── /timeseries ────────────────────────────────────────────────────────
@@ -184,14 +168,11 @@ class DashboardMeApiControllerTest {
     @Test
     @DisplayName("USER → /timeseries только свои точки, пустые дни = 0")
     void timeseriesScoped() throws Exception {
-        mockMvc.perform(get("/dashboard/api/me/timeseries")
-                        .param("period", "custom")
-                        .param("from", "2026-04-08")
-                        .param("to", "2026-04-15")
-                        .param("metric", "exports")
-                        .with(DashboardTestUsers.controllerPrincipal(USER_42)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$", org.hamcrest.Matchers.hasSize(8)));
+        http.controllers().as(USER_42).get()
+                .uri("/dashboard/api/me/timeseries?period={p0}&from={p1}&to={p2}&metric={p3}", "custom", "2026-04-08", "2026-04-15", "exports")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody().jsonPath("$").value(items -> org.assertj.core.api.Assertions.assertThat((java.util.List<?>) items).hasSize(8));
     }
 
     // ─── /status-breakdown ──────────────────────────────────────────────────
@@ -199,13 +180,11 @@ class DashboardMeApiControllerTest {
     @Test
     @DisplayName("USER → /status-breakdown только по своим событиям")
     void statusBreakdownScoped() throws Exception {
-        mockMvc.perform(get("/dashboard/api/me/status-breakdown")
-                        .param("period", "custom")
-                        .param("from", "2026-04-08")
-                        .param("to", "2026-04-15")
-                        .with(DashboardTestUsers.controllerPrincipal(USER_42)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.COMPLETED").value(2));
+        http.controllers().as(USER_42).get()
+                .uri("/dashboard/api/me/status-breakdown?period={p0}&from={p1}&to={p2}", "custom", "2026-04-08", "2026-04-15")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody().jsonPath("$.COMPLETED").isEqualTo(2);
     }
 
     private ExportEvent ev(String taskId, long botUserId, long chatRefId,

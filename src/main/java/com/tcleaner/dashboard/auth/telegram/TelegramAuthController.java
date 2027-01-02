@@ -56,9 +56,7 @@ public class TelegramAuthController {
         TelegramAuthService.LoginOutcome outcome = values != null && values.length > 1
                 ? TelegramAuthService.LoginOutcome.fail("invalid")
                 : authService.login(initData, ip, adminTelegramId);
-        if (!outcome.isFailure() && (outcome.tgUserId() != adminTelegramId
-                || outcome.loginResult().role() != DashboardRole.ADMIN
-                || !Long.valueOf(adminTelegramId).equals(outcome.loginResult().user().getTelegramId()))) {
+        if (!outcome.isFailure() && !isOwnerLogin(outcome.loginResult(), outcome.tgUserId(), adminTelegramId)) {
             outcome = TelegramAuthService.LoginOutcome.fail("forbidden");
         }
         if (outcome.isFailure()) {
@@ -90,6 +88,11 @@ public class TelegramAuthController {
             return "redirect:/dashboard/login?error=" + outcome.errorCode();
         }
         return finalizeLogin(outcome.loginResult(), outcome.tgUserId(), request, response, ip);
+    }
+
+    static boolean isOwnerLogin(TelegramLoginService.LoginResult result, long signedId, long adminTelegramId) {
+        return signedId == adminTelegramId && result.role() == DashboardRole.ADMIN
+                && Long.valueOf(adminTelegramId).equals(result.user().getTelegramId());
     }
 
     private String finalizeLogin(TelegramLoginService.LoginResult result,

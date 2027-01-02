@@ -1,32 +1,26 @@
 package com.tcleaner.dashboard.web;
 
+import org.junit.jupiter.api.extension.RegisterExtension;
+import static org.assertj.core.api.Assertions.assertThat;
+import com.tcleaner.dashboard.DashboardHttp;
+import com.tcleaner.dashboard.DashboardHttpTest;
 import com.tcleaner.dashboard.DashboardTestUsers;
 import com.tcleaner.dashboard.auth.DashboardUserDetails;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
-import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.test.web.servlet.MockMvc;
 
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.redirectedUrl;
-import static org.hamcrest.Matchers.containsString;
-import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
  * Тесты страницы {@code /dashboard/me} — персональный дашборд.
  * Ключевое: USER и ADMIN оба получают 200, анонимный — редирект на логин,
  * в HTML нет ссылок на admin-страницы.
  */
-@SpringBootTest
-@AutoConfigureMockMvc
+@DashboardHttpTest
 @DisplayName("DashboardMePageController")
 class DashboardMePageControllerTest {
 
-    @Autowired private MockMvc mockMvc;
+    @RegisterExtension final DashboardHttp http = new DashboardHttp();
 
 
     private static final DashboardUserDetails USER = DashboardTestUsers.user("alice", 42L);
@@ -35,32 +29,32 @@ class DashboardMePageControllerTest {
 
     @Test
     void userCannotOpenMyDashboard() throws Exception {
-        mockMvc.perform(get("/dashboard/me").with(user(USER)))
-                .andExpect(status().isForbidden());
+        http.as(USER).get().uri("/dashboard/me").exchange()
+                .expectStatus().isForbidden();
     }
 
     @Test
     @DisplayName("USER без botUserId → 200 + empty-state баннер")
     void unboundUserSeesEmptyState() throws Exception {
-        mockMvc.perform(get("/dashboard/me").with(DashboardTestUsers.controllerPrincipal(UNBOUND)))
-                .andExpect(status().isOk())
-                .andExpect(content().string(containsString("empty-state")))
-                .andExpect(content().string(containsString("data-has-bot-user-id=\"false\"")));
+        http.controllers().as(UNBOUND).get().uri("/dashboard/me").exchange()
+                .expectStatus().isOk()
+                .expectBody(String.class).value(html -> assertThat(html).contains("empty-state"))
+                .value(html -> assertThat(html).contains("data-has-bot-user-id=\"false\""));
     }
 
     @Test
     @DisplayName("ADMIN → 200, та же страница (единый UI)")
     void adminCanSeeMePage() throws Exception {
-        mockMvc.perform(get("/dashboard/me").with(user(ADMIN)))
-                .andExpect(status().isOk())
-                .andExpect(content().string(containsString("user-detail")));
+        http.as(ADMIN).get().uri("/dashboard/me").exchange()
+                .expectStatus().isOk()
+                .expectBody(String.class).value(html -> assertThat(html).contains("user-detail"));
     }
 
     @Test
     @DisplayName("Анонимный → 302 на /dashboard/login")
     void anonymousRedirected() throws Exception {
-        mockMvc.perform(get("/dashboard/me"))
-                .andExpect(status().is3xxRedirection())
-                .andExpect(redirectedUrl("/dashboard/login"));
+        http.anonymous().get().uri("/dashboard/me").exchange()
+                .expectStatus().is3xxRedirection()
+                .expectHeader().value("Location", url -> http.assertLocation("/dashboard/login", url));
     }
 }

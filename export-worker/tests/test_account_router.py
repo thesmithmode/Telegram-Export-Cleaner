@@ -38,6 +38,25 @@ def session(user, app):
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
+@pytest_asyncio.fixture
+async def real_router(redis_client, monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "TELEGRAM_SESSION_STRING", session(1, 1))
+    monkeypatch.setattr(settings, "TELEGRAM_FALLBACK_SESSION_STRING", session(2, 2))
+    monkeypatch.setattr(settings, "TELEGRAM_FALLBACK_API_ID", "2")
+    monkeypatch.setattr(settings, "TELEGRAM_FALLBACK_API_HASH", "test")
+    monkeypatch.setattr(settings, "ADMIN_TG_ID", None)
+    monkeypatch.setattr(settings, "CACHE_DB_PATH", str(tmp_path / "messages.db"))
+    client = redis.Redis(unix_socket_path=str(redis_client.socket_path))
+    worker = ExportWorker()
+    router = AccountRouter(client, worker._alert_account_mode)
+    router.clients = [TelegramClient(), TelegramClient(fallback=True)]
+    try:
+        yield router
+    finally:
+        await router.close()
+        await client.aclose()
+
+
 async def test_requires_distinct_session_and_peer_database(monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "TELEGRAM_SESSION_STRING", session(1, 1))
     monkeypatch.setattr(settings, "TELEGRAM_FALLBACK_API_ID", "2")
@@ -74,7 +93,8 @@ async def test_deadlines_restart_concurrent_extension_and_recovery(router):
     assert [c.args[0] for c in router.alert.await_args_list] == ["fallback", "primary"]
 
 
-async def test_legacy_wait_without_reserve_blocks_startup(router):
+async def test_legacy_wait_without_reserve_blocks_startup(real_router):
+    router = real_router
     router.enabled = False
     router.clients = [None, None]
     seconds, micros = await router.redis.time()
@@ -133,7 +153,8 @@ async def test_one_admission_one_delivery_or_one_notice(router, sample_export_re
     await router.close()
 
 
-async def test_schedule_deferred_exactly_once(router):
+async def test_schedule_deferred_exactly_once(real_router):
+    router = real_router
     q = QueueConsumer()
     q.redis_client = router.redis
     task = "scheduled"
@@ -219,7 +240,8 @@ async def test_localized_maintenance_notice():
         await client.aclose()
 
 
-async def test_check_uses_local_deadline_when_redis_key_is_missing(router, monkeypatch):
+async def test_check_uses_local_deadline_when_redis_key_is_missing(real_router):
+    router = real_router
     router.local[0] = time.monotonic() + 4.2
     await router.redis.delete("tg:account:primary:flood_until")
     with pytest.raises(FloodWait) as error:
@@ -227,7 +249,8 @@ async def test_check_uses_local_deadline_when_redis_key_is_missing(router, monke
     assert error.value.value >= 4
 
 
-async def test_expired_maintenance_mode_does_not_turn_a_new_short_wait_into_an_outage(router):
+async def test_expired_maintenance_mode_does_not_turn_a_new_short_wait_into_an_outage(real_router):
+    router = real_router
     # The mode key outlives both deadlines if the worker was stopped.
     router.enabled = False
     await router.redis.set("tg:account:mode", "maintenance")
@@ -409,7 +432,8 @@ async def test_lua_floodwait_boundary_includes_router_extra_second(
     assert bool(maintenance_alerts) is maintenance
 
 
-async def test_lua_uses_earliest_account_and_keeps_existing_maintenance_until_expiry(router):
+async def test_lua_uses_earliest_account_and_keeps_existing_maintenance_until_expiry(real_router):
+    router = real_router
     await router.pause(0, 120)
     await router.pause(1, 3)
     primary, fallback, wait = await router.status()
@@ -566,19 +590,25 @@ async def test_scheduled_maintenance_is_not_reported_as_failure(sample_export_re
 
 async def test_healthy_and_paused_accounts_retain_independent_peer_hashes(tmp_path):
     from pyrogram_client import PersistentPeerStorageAdapter
-    from pyrogram import utils
+    from pyrogram import Client, utils
     channel = utils.get_channel_id(42)
-    first = PersistentPeerStorageAdapter(AsyncMock(), "primary", str(tmp_path / "messages.db"))
-    second = PersistentPeerStorageAdapter(AsyncMock(), "reserve", str(tmp_path / "messages.db"), fallback=True)
+    primary_session, reserve_session = session(1, 1), session(2, 2)
+    first = PersistentPeerStorageAdapter(
+        Client("primary", session_string=primary_session, api_id=1, api_hash="test").storage,
+        primary_session, str(tmp_path / "messages.db"))
+    second = PersistentPeerStorageAdapter(
+        Client("reserve", session_string=reserve_session, api_id=2, api_hash="test").storage,
+        reserve_session, str(tmp_path / "messages.db"), fallback=True)
     for reader, access in ((first, 123), (second, 456)):
         await reader.open()
-        reader._storage.get_peer_by_id.return_value = None
-        reader._storage.get_peer_by_username.return_value = None
-        await reader.update_peers([(channel, access, "channel", "example", None)])
+        await reader.update_peers([(channel, access, "channel", None)])
+        await reader.update_usernames([(channel, ["example"])])
+        await reader.close()
+        await reader.open()
     try:
         assert (await first.get_peer_by_id(channel)).access_hash == 123
         assert (await second.get_peer_by_username("example")).access_hash == 456
-        await second.update_peers([(channel, 456, "channel", None, None)])
+        await second.update_usernames([(channel, [])])
         with pytest.raises(KeyError):
             await second.get_peer_by_username("example")
         assert (await first.get_peer_by_username("example")).access_hash == 123

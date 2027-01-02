@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # Retry Central throttling after Maven's own retries, only before tests start.
 set -euo pipefail
+maven_is_transient_central_error() {
+    grep -Eq '^\[ERROR\].*Could not transfer artifact .* from/to central .*status code: (429|502|503|504)\b' "$1"
+}
+
+maven_package() {
 log=$(mktemp)
 trap 'rm -f -- "$log"' EXIT
 for delay in 0 15 45; do
@@ -15,6 +20,11 @@ for delay in 0 15 45; do
         exit 0
     fi
     [[ ! -e target/surefire-reports ]] || exit 1
-    grep -Eq '^\[ERROR\].*Could not transfer artifact .* from/to central .*status code: (429|502|503|504)\b' "$log" || exit 1
+    maven_is_transient_central_error "$log" || exit 1
 done
 exit 1
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    maven_package "$@"
+fi

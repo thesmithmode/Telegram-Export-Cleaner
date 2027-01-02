@@ -8,9 +8,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.stereotype.Service;
-import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
-import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKeyboardButton;
-import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKeyboardRow;
 
 /** Updates the task's original message when its worker reports a terminal state. */
 @Service
@@ -74,31 +71,27 @@ public class BotExportStatusNotifier {
                 return;
             }
             BotLanguage lang = userUpserter.resolveLanguage(userId);
-            String messageKey = switch (type) {
-                case EXPORT_CANCELLED -> "bot.cancel.ok";
-                case EXPORT_FAILED -> delivered ? "bot.task.status_sent" : "bot.task.failed";
-                default -> "bot.task.completed";
-            };
-            String text = i18n.msg(lang, messageKey, payload.getTaskId());
+            var terminal = BotTerminalMessage.render(i18n, lang, payload, delivered);
             BotMessenger.EditOutcome outcome;
-            String callback = BotKeyboards.RANGE_AGAIN + payload.getTaskId();
-            if (type == StatsEventType.EXPORT_FAILED && !delivered && payload.getSubscriptionId() == null
-                    && callback.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= 64) {
-                var choose = InlineKeyboardButton.builder().text(i18n.msg(lang, "bot.button.choose_period"))
-                        .callbackData(callback).build();
-                var keyboard = InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(choose)).build();
-                outcome = messenger.tryEditMessageWithOutcome(message.chatId(), message.messageId(), text, keyboard);
+            if (terminal.keyboard() != null) {
+                outcome = messenger.tryEditMessageWithOutcome(message.chatId(), message.messageId(),
+                        terminal.text(), terminal.keyboard());
             } else {
-                outcome = messenger.tryEditMessageWithoutKeyboardWithOutcome(message.chatId(), message.messageId(), text);
+                outcome = messenger.tryEditMessageWithoutKeyboardWithOutcome(message.chatId(), message.messageId(),
+                        terminal.text());
             }
-            if (outcome == BotMessenger.EditOutcome.RETRYABLE_FAILURE) {
-                throw new IllegalStateException("Temporary Telegram failure while editing terminal status");
-            }
+            requireTerminalEdit(outcome);
             if (outcome == BotMessenger.EditOutcome.PERMANENT_FAILURE) {
                 log.warn("Cannot update Telegram message for terminal task {} (chat={}, message={})",
                         payload.getTaskId(), message.chatId(), message.messageId());
             }
         });
+    }
+
+    static void requireTerminalEdit(BotMessenger.EditOutcome outcome) {
+        if (outcome == BotMessenger.EditOutcome.RETRYABLE_FAILURE) {
+            throw new IllegalStateException("Temporary Telegram failure while editing terminal status");
+        }
     }
 
     private ExportJobProducer.QueueMessageRef resolveMessage(StatsEventPayload payload) {
@@ -136,21 +129,8 @@ public class BotExportStatusNotifier {
                 return;
             }
             BotLanguage lang = userUpserter.resolveLanguage(userId);
-            String text = positionBucket != null
-                    ? i18n.msg(lang, "bot.queue.worker_position_bucket", positionBucket)
-                    : position == 0
-                        ? i18n.msg(lang, "bot.queue.worker_started")
-                        : i18n.msg(lang, "bot.queue.worker_position", Integer.toString(position), Integer.toString(total));
-            InlineKeyboardMarkup keyboard = null;
-            if (cancelButtonText != null && !cancelButtonText.isBlank()) {
-                keyboard = InlineKeyboardMarkup.builder()
-                        .keyboardRow(new InlineKeyboardRow(InlineKeyboardButton.builder()
-                                .text(i18n.msg(lang, "bot.button.cancel_export"))
-                                .callbackData(ExportBot.CB_CANCEL_EXPORT + ":" + taskId)
-                                .build()))
-                        .build();
-            }
-            messenger.editQueuePosition(chatId, messageId, text, keyboard);
+            var progress = BotQueueProgress.render(i18n, lang, taskId, position, total, cancelButtonText, positionBucket);
+            messenger.editQueuePosition(chatId, messageId, progress.text(), progress.keyboard());
         });
     }
 }
