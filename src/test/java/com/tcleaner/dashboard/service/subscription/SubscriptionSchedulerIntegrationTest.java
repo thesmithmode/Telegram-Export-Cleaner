@@ -320,6 +320,7 @@ class SubscriptionSchedulerIntegrationTest {
         first.setStatus(SubscriptionStatus.ACTIVE);
         first.setDesiredTimeMsk(desired);
         first.setSinceDate(now.minusSeconds(25 * 3600));
+        first.setLastRunAt(now.minusSeconds(25 * 3600));
         subscriptionRepo.saveAndFlush(first);
         long otherOwner = 43L;
         botUserRepo.save(BotUser.builder().botUserId(otherOwner).firstSeen(now).lastSeen(now)

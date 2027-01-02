@@ -109,7 +109,7 @@ class TelegramAuthControllerTest extends TelegramLoginFixture {
     }
     private void clearedIdentity(java.net.http.HttpResponse<String> response) {
         assertThat(response.headers().allValues("Set-Cookie"))
-                .anyMatch(value -> value.startsWith("tg_uid=") && value.contains("Max-Age=0"));
+                .anyMatch(value -> value.startsWith("tg_uid=") && TelegramLoginFixture.deletesCookie(value));
     }
 
     @Test void adminLoginSucceeds() throws Exception {
@@ -243,7 +243,7 @@ class TelegramAuthControllerTest extends TelegramLoginFixture {
         var cookies = logout.headers().allValues("Set-Cookie");
         for (String name : java.util.List.of("JSESSIONID", "tg_uid")) {
             assertThat(cookies).anyMatch(value -> value.startsWith(name + "=") && value.contains("Path=/dashboard")
-                    && value.contains("Max-Age=0") && value.contains("Secure"));
+                    && TelegramLoginFixture.deletesCookie(value) && value.contains("Secure"));
         }
     }
 

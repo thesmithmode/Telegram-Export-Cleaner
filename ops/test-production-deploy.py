@@ -697,41 +697,44 @@ class DeploymentPolicyTests(unittest.TestCase):
         workflow = (LIBRARY.parent.parent / ".github/workflows/build.yml").read_text()
         for mode in ("first", "match", "dashboard", "cache", "unavailable"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                for name in ("dashboard", "cache", "other"):
-                    (root / name).mkdir()
-                owned = []
-                try:
-                    names = ("telegram-export-java-bot", "telegram-export-worker")
-                    self.assertFalse(set(names) & set(docker("ps", "-a", "--format", "{{.Names}}")
-                                                     .splitlines()))
-                    if mode not in ("first", "unavailable"):
-                        for name, directory, destination in zip(names, ("dashboard", "cache"),
-                                                                ("/data/stats", "/data/cache")):
-                            source = root / ("other" if mode == directory else directory)
-                            container = docker("create", "--network", "none", "--name", name,
-                                               "--mount", f"type=bind,src={source},dst={destination}",
-                                               "-e", "DASHBOARD_DB_PATH=/data/stats/dashboard.db",
-                                               "redis:7-alpine", "sleep", "300")
-                            owned.append(container)
-                    script = r"""
-                        source "$LIBRARY"
-                        unset REQUIRE_DASHBOARD_DB
-                        deployment_check_data_mounts "$BASE"
-                        [[ "$REQUIRE_DASHBOARD_DB" == "$EXPECTED" ]]
-                    """
-                    env = {**os.environ, "LIBRARY": str(LIBRARY), "BASE": tmp,
-                           "EXPECTED": "0" if mode == "first" else "1"}
-                    if mode == "unavailable":
-                        env["DOCKER_HOST"] = f"unix://{root / 'missing.sock'}"
-                    result = subprocess.run(["bash", "-ec", script], capture_output=True, text=True, env=env)
-                    self.assertEqual(result.returncode == 0, mode in ("first", "match"), result.stderr)
-                finally:
-                    for container in owned:
-                        subprocess.run(["docker", "rm", "-f", container], check=True,
-                                       stdout=subprocess.DEVNULL)
+                self.check_existing_data_mounts(mode, tmp)
         self.assertLess(workflow.index('deployment_check_data_mounts "$HOST_DATA_PATH"'),
                         workflow.index('TELEGRAM_CLEANER_BASE="$HOST_DATA_PATH" "$BACKUP_SCRIPT"'))
+
+    def check_existing_data_mounts(self, mode, tmp):
+        root = Path(tmp)
+        for name in ("dashboard", "cache", "other"):
+            (root / name).mkdir()
+        owned = []
+        try:
+            names = ("telegram-export-java-bot", "telegram-export-worker")
+            self.assertFalse(set(names) & set(docker("ps", "-a", "--format", "{{.Names}}")
+                                             .splitlines()))
+            if mode not in ("first", "unavailable"):
+                for name, directory, destination in zip(names, ("dashboard", "cache"),
+                                                        ("/data/stats", "/data/cache")):
+                    source = root / ("other" if mode == directory else directory)
+                    container = docker("create", "--network", "none", "--name", name,
+                                       "--mount", f"type=bind,src={source},dst={destination}",
+                                       "-e", "DASHBOARD_DB_PATH=/data/stats/dashboard.db",
+                                       "redis:7-alpine", "sleep", "300")
+                    owned.append(container)
+            script = r"""
+                source "$LIBRARY"
+                unset REQUIRE_DASHBOARD_DB
+                deployment_check_data_mounts "$BASE"
+                [[ "$REQUIRE_DASHBOARD_DB" == "$EXPECTED" ]]
+            """
+            env = {**os.environ, "LIBRARY": str(LIBRARY), "BASE": tmp,
+                   "EXPECTED": "0" if mode == "first" else "1"}
+            if mode == "unavailable":
+                env["DOCKER_HOST"] = f"unix://{root / 'missing.sock'}"
+            result = subprocess.run(["bash", "-ec", script], capture_output=True, text=True, env=env)
+            self.assertEqual(result.returncode == 0, mode in ("first", "match"), result.stderr)
+        finally:
+            for container in owned:
+                subprocess.run(["docker", "rm", "-f", container], check=True,
+                               stdout=subprocess.DEVNULL)
 
     def test_mount_inspection_failure_is_not_a_match(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -823,31 +826,34 @@ class DeploymentPolicyTests(unittest.TestCase):
         rollback = "rollback() {" + textwrap.dedent(block)
         for response in ("missing", "bad-gateway", "default", "login"):
             with self.subTest(response=response), tempfile.TemporaryDirectory() as tmp:
-                fixture = ComposeFixture(self)
-                nginx, cert = self.start_dashboard_nginx(Path(tmp), response)
-                try:
-                    for directory in (fixture.root, fixture.candidate):
-                        with (directory / ".env").open("a") as env_file:
-                            env_file.write("AI_MASTER_KEY=fixture-key\n")
-                    started = fixture.run("candidate_compose up -d --no-deps java-bot python-worker")
-                    self.assertEqual(started.returncode, 0, started.stdout + started.stderr)
-                    original = docker("inspect", "--format", "{{.Id}}", "telegram-export-worker")
-                    image = docker("image", "inspect", "--format", "{{.Id}}", "python:3.11-slim")
-                    env = {"DOMAIN": "fixture.example", "CURL_CA_BUNDLE": str(cert),
-                           "HOST_DATA_PATH": str(fixture.root), "PREV_JAVA_ID": image,
-                           "PREV_WORKER_ID": image, "CANDIDATE_WORKER_MAY_HAVE_RUN": "0"}
-                    result = fixture.run(rollback + "\n" + smoke + "\necho start-worker", extra_env=env)
-                    valid = response == "login"
-                    self.assertEqual(result.returncode == 0, valid, result.stdout + result.stderr)
-                    self.assertEqual("start-worker" in result.stdout, valid, result.stdout)
-                    worker = docker("inspect", "--format", "{{.Id}}", "telegram-export-worker")
-                    self.assertEqual(worker == original, valid, result.stdout + result.stderr)
-                    self.assertEqual(docker("inspect", "--format", "{{.State.Status}}", worker), "running")
-                finally:
-                    subprocess.run(["sudo", "-n", "nginx", "-c", str(Path(tmp) / "nginx.conf"),
-                                    "-s", "stop"], check=True, timeout=15)
-                    nginx.wait(timeout=15)
-                    fixture.cleanup()
+                self.check_dashboard_response(response, tmp, rollback, smoke)
+
+    def check_dashboard_response(self, response, tmp, rollback, smoke):
+        fixture = ComposeFixture(self)
+        nginx, cert = self.start_dashboard_nginx(Path(tmp), response)
+        try:
+            for directory in (fixture.root, fixture.candidate):
+                with (directory / ".env").open("a") as env_file:
+                    env_file.write("AI_MASTER_KEY=fixture-key\n")
+            started = fixture.run("candidate_compose up -d --no-deps java-bot python-worker")
+            self.assertEqual(started.returncode, 0, started.stdout + started.stderr)
+            original = docker("inspect", "--format", "{{.Id}}", "telegram-export-worker")
+            image = docker("image", "inspect", "--format", "{{.Id}}", "python:3.11-slim")
+            env = {"DOMAIN": "fixture.example", "CURL_CA_BUNDLE": str(cert),
+                   "HOST_DATA_PATH": str(fixture.root), "PREV_JAVA_ID": image,
+                   "PREV_WORKER_ID": image, "CANDIDATE_WORKER_MAY_HAVE_RUN": "0"}
+            result = fixture.run(rollback + "\n" + smoke + "\necho start-worker", extra_env=env)
+            valid = response == "login"
+            self.assertEqual(result.returncode == 0, valid, result.stdout + result.stderr)
+            self.assertEqual("start-worker" in result.stdout, valid, result.stdout)
+            worker = docker("inspect", "--format", "{{.Id}}", "telegram-export-worker")
+            self.assertEqual(worker == original, valid, result.stdout + result.stderr)
+            self.assertEqual(docker("inspect", "--format", "{{.State.Status}}", worker), "running")
+        finally:
+            subprocess.run(["sudo", "-n", "nginx", "-c", str(Path(tmp) / "nginx.conf"),
+                            "-s", "stop"], check=True, timeout=15)
+            nginx.wait(timeout=15)
+            fixture.cleanup()
 
     def start_dashboard_nginx(self, root, response):
         for port in (80, 443):

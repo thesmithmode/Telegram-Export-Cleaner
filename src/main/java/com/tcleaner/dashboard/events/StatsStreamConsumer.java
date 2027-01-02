@@ -145,9 +145,10 @@ public class StatsStreamConsumer implements StreamListener<String, MapRecord<Str
 
         try {
             StreamOperations<String, String, String> stream = redis.opsForStream();
+            // XPENDING requires the exclusive marker in the serialized ID.
             Range<String> range = startAfterId == null
                     ? Range.unbounded()
-                    : Range.rightUnbounded(Range.Bound.exclusive(startAfterId));
+                    : Range.rightUnbounded(Range.Bound.inclusive("(" + startAfterId));
             PendingMessages pending = stream.pending(
                     props.key(), props.group(), range, PENDING_RETRY_BATCH_SIZE);
             if (pending == null) {

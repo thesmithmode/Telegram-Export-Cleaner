@@ -198,6 +198,15 @@ public class SubscriptionController {
             throw new ResponseStatusException(CONFLICT, e.getMessage());
         } catch (org.springframework.dao.DataIntegrityViolationException e) {
             throw new ResponseStatusException(CONFLICT, "Subscription conflict");
+        } catch (org.springframework.orm.jpa.JpaSystemException e) {
+            for (Throwable cause = e; cause != null; cause = cause.getCause()) {
+                if (cause instanceof org.sqlite.SQLiteException sqlite
+                        && (sqlite.getResultCode() == org.sqlite.SQLiteErrorCode.SQLITE_CONSTRAINT_UNIQUE
+                        || sqlite.getResultCode() == org.sqlite.SQLiteErrorCode.SQLITE_CONSTRAINT_PRIMARYKEY)) {
+                    throw new ResponseStatusException(CONFLICT, "Subscription conflict", e);
+                }
+            }
+            throw e;
         }
         String display = formatChatDisplay(chat);
         SubscriptionDto dto = SubscriptionDto.fromEntity(created, display);

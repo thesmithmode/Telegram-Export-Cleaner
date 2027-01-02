@@ -405,7 +405,8 @@ class CiGuards(unittest.TestCase):
                         ["bash", OPS / "maven-package.sh", "-U", "-s", str(repository.settings),
                          "-gs", str(repository.settings), "-Djava.net.useSystemProxies=false",
                          f"-Dmaven.repo.local={root / 'repository'}",
-                         "-Dmaven.wagon.http.retryHandler.count=0", "-DskipTests"],
+                         "-Dmaven.wagon.http.retryHandler.count=0",
+                         "-Daether.connector.http.retryHandler.count=0", "-DskipTests"],
                         cwd=root, env=env, capture_output=True, text=True, timeout=180,
                     )
                     self.assertEqual(result.returncode, 0 if recover else 1, result.stdout + result.stderr)
@@ -434,6 +435,9 @@ class CiGuards(unittest.TestCase):
             log = Path(tmp) / "maven.log"
             for output, expected in (
                 ("[ERROR] Compilation failure", 1),
+                ("[ERROR] Could not transfer artifact a:b from/to central (url): HTTP Status: 503", 0),
+                ("[ERROR] Could not transfer artifact a:b from/to central (url): HTTP Status: 403", 1),
+                ("[ERROR] Could not transfer artifact a:b from/to other (url): HTTP Status: 503", 1),
                 ("[ERROR] Could not transfer artifact a:b from/to central (url): status code: 403, reason", 1),
                 ("[ERROR] Could not transfer artifact a:b from/to central (url): status code: 429, reason", 0),
                 ("[ERROR] Could not transfer artifact a:b from/to central (url): status code: 502, reason", 0),

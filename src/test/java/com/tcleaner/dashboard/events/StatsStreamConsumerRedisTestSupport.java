@@ -158,8 +158,7 @@ abstract class StatsStreamConsumerRedisTestSupport {
                     restrictedRedis, props, ingestion, scheduler));
         } finally {
             if (restrictedFactory != null) restrictedFactory.destroy();
-            redis.execute((RedisCallback<Object>) connection ->
-                    connection.execute("ACL", bytes("DELUSER"), bytes(username)));
+            com.tcleaner.RedisTestAcl.deleteUser(username);
         }
     }
 

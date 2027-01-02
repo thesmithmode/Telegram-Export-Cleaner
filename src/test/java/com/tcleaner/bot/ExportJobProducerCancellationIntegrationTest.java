@@ -356,7 +356,7 @@ class ExportJobProducerCancellationIntegrationTest extends ExportJobProducerRedi
             assertThat(result.accepted()).isTrue();
             assertThat(result.removedFromQueue()).isFalse();
             assertThat(redis.opsForValue().get("cancel_export:" + task)).isEqualTo("1");
-            assertThat(redis.opsForValue().get(activeExportKey())).isEqualTo(task);
+            assertThat(redis.hasKey(activeExportKey())).isFalse();
             assertThat(redis.opsForList().range(queueName + suffix, 0, -1)).contains(payload);
             redis.delete(queueName + suffix);
         }
@@ -370,7 +370,7 @@ class ExportJobProducerCancellationIntegrationTest extends ExportJobProducerRedi
         assertThat(redis.hasKey("cancel_export:" + old)).isFalse();
         assertThat(producer.cancelExportIfCurrent(userId, current)).isTrue();
         assertThat(redis.opsForValue().get("cancel_export:" + current)).isEqualTo("1");
-        assertThat(redis.opsForValue().get(activeExportKey())).isEqualTo(current);
+        assertThat(redis.hasKey(activeExportKey())).isFalse();
     }
 
     @Test

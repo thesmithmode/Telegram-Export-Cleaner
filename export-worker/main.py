@@ -54,7 +54,6 @@ from queue_consumer import (
     create_queue_consumer,
 )
 from redis_ops import RedisKeys, RedisOps
-from worker_status import publish_worker_status
 from java_client import (
     JavaBotClient, ScheduleCancelled, ProgressTracker, _safe_err, create_java_client,
     is_interactive_export_task, on_document_confirmed,
@@ -65,7 +64,7 @@ from scheduled_delivery import DeliveryCheckUnavailable
 from models import ExportRequest, ExportedMessage, SendResponsePayload
 from linked_workspace import current_export_workspace, export_workspace_scope
 from cache_stats import build_snapshot, publish_snapshot
-from worker_loop import main_loop_backoff as _main_loop_backoff, run_ready_loop, wait_for_job_or_watchdog
+from worker_loop import run_ready_loop, wait_for_job_or_watchdog
 
 logging.basicConfig(
     level=getattr(logging, settings.LOG_LEVEL),
@@ -2743,37 +2742,6 @@ class ExportWorker:
                 await self._stop_job(process_task)
 
     _LIVENESS_FILE = Path("/tmp/tec-worker-heartbeat")
-
-    async def _publish_liveness(self) -> None:
-        while self.running:
-            if self.session_invalid:
-                self._LIVENESS_FILE.unlink(missing_ok=True)
-                await self._redis_ops.safe_set("worker:session_invalid", "1", ex=60)
-            else:
-                self._LIVENESS_FILE.touch()
-            await publish_worker_status(self.control_redis, self.router, self.telegram_client, self.session_invalid)
-            await asyncio.sleep(10)
-
-    async def _check_queue_memory(self) -> None:
-        if self.control_redis is None:
-            return
-        try:
-            stats = await self.control_redis.info("memory")
-            used = int(stats.get("used_memory", 0))
-            limit = int(stats.get("maxmemory", 0))
-            if limit > 0 and used >= limit * 0.8:
-                logger.warning("Redis queue memory pressure: %d of %d bytes", used, limit)
-        except Exception:
-            logger.debug("Could not read Redis memory usage", exc_info=True)
-
-    async def _renew_waiting_leases(self, *, interval: float = 60) -> None:
-        while self.running:
-            await asyncio.sleep(interval)
-            try:
-                await self.queue_consumer.renew_waiting_export_leases()
-            except Exception:
-                logger.warning("Could not renew queued export leases", exc_info=True)
-            await self._check_queue_memory()
 
     async def run(self):
         self._LIVENESS_FILE.unlink(missing_ok=True)

@@ -55,7 +55,7 @@ final class AiProviderResponse {
         if (code == 403) {
             throw zaiFailure(!generation ? Error.CATALOG_FORBIDDEN : Error.POLICY, code, body);
         }
-        if (code == 401 || "google".equals(id) && code == 400 && geminiInvalidKey(body)) {
+        if (code == 401 || invalidGoogleKey(code, body)) {
             throw zaiFailure(Error.AUTH, code, body);
         }
         if (code == 402 || code == 429) {
@@ -73,6 +73,10 @@ final class AiProviderResponse {
         if (code < 200 || code >= 300) {
             throw zaiFailure(otherError(code), code, body);
         }
+    }
+
+    private boolean invalidGoogleKey(int code, byte[] body) {
+        return "google".equals(id) && code == 400 && geminiInvalidKey(body);
     }
 
     private Error otherError(int code) {

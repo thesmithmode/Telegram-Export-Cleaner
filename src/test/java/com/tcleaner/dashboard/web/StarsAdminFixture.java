@@ -33,6 +33,10 @@ abstract class StarsAdminFixture {
 
     @BeforeEach
     void seed() {
+        assertThat(db.queryForList("""
+                SELECT name FROM sqlite_temp_master WHERE type='trigger'
+                AND name IN ('skip_plan','skip_free','skip_gift')
+                """, String.class)).isEmpty();
         db.update("DELETE FROM recap_orders");
         db.update("DELETE FROM recap_free_day");
         assertThat(db.queryForObject("SELECT paused FROM recap_sales", Integer.class)).isOne();

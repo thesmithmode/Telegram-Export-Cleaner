@@ -439,9 +439,9 @@ class StarsEntitlementTest extends StarsAdminFixture {
         postJson(API + "/sales", "{\"paused\":true}").expectStatus().isEqualTo(409);
 
         // Simulate a write that lost the race after the controller read the original row.
-        db.execute("CREATE TEMP TRIGGER skip_plan BEFORE UPDATE ON recap_plans BEGIN SELECT RAISE(IGNORE); END");
-        db.execute("CREATE TEMP TRIGGER skip_gift BEFORE INSERT ON recap_grants BEGIN SELECT RAISE(IGNORE); END");
-        db.execute("CREATE TEMP TRIGGER skip_free BEFORE INSERT ON recap_free BEGIN SELECT RAISE(IGNORE); END");
+        db.execute("CREATE TRIGGER skip_plan BEFORE UPDATE ON recap_plans BEGIN SELECT RAISE(IGNORE); END");
+        db.execute("CREATE TRIGGER skip_gift BEFORE INSERT ON recap_grants BEGIN SELECT RAISE(IGNORE); END");
+        db.execute("CREATE TRIGGER skip_free BEFORE INSERT ON recap_free BEGIN SELECT RAISE(IGNORE); END");
         postJson(API + "/plans/start", """
                 {"price":105,"quota":100,"enabled":true,"revision":1,"reason":"price review"}
                 """).expectStatus().isEqualTo(409);

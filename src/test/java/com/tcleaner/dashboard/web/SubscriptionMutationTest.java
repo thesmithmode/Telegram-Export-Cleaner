@@ -110,11 +110,26 @@ class SubscriptionMutationTest extends SubscriptionHttpFixture {
         long id = subscriptions.findAll().getFirst().getId();
         service.pause(id);
         db.execute("CREATE UNIQUE INDEX unique_owner_chat ON chat_subscriptions(bot_user_id,chat_ref_id)");
-        create(ALICE, "@valid_chat", 48).expectStatus().isEqualTo(409);
-        assertThat(subscriptions.count()).isOne();
-        var original = subscriptions.findById(id).orElseThrow();
-        assertThat(original.getPeriodHours()).isEqualTo(24);
-        assertThat(original.getStatus()).isEqualTo(PAUSED);
+        try {
+            create(ALICE, "@valid_chat", 48).expectStatus().isEqualTo(409);
+            assertThat(subscriptions.count()).isOne();
+            var original = subscriptions.findById(id).orElseThrow();
+            assertThat(original.getPeriodHours()).isEqualTo(24);
+            assertThat(original.getStatus()).isEqualTo(PAUSED);
+        } finally {
+            db.execute("DROP INDEX unique_owner_chat");
+        }
+    }
+
+    @Test
+    void unrelatedDatabaseFailureDuringInsertRemainsInternalError() {
+        db.execute("CREATE TRIGGER reject_schedule BEFORE INSERT ON chat_subscriptions BEGIN SELECT RAISE(ABORT, 'unavailable'); END");
+        try {
+            create(ALICE, "@valid_chat", 24).expectStatus().is5xxServerError();
+            assertThat(subscriptions.count()).isZero();
+        } finally {
+            db.execute("DROP TRIGGER reject_schedule");
+        }
     }
 
     @Test

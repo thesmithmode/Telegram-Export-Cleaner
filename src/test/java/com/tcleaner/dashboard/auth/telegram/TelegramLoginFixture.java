@@ -4,6 +4,12 @@ import org.springframework.beans.factory.annotation.Autowired;
 import static org.assertj.core.api.Assertions.assertThat;
 
 abstract class TelegramLoginFixture {
+    static boolean deletesCookie(String header) {
+        return java.util.Arrays.stream(header.split("; *")).skip(1).anyMatch(attribute ->
+                attribute.equalsIgnoreCase("Max-Age=0")
+                        || attribute.equalsIgnoreCase("Expires=Thu, 01 Jan 1970 00:00:10 GMT"));
+    }
+
     private static final String PASSWORD = "temporary-test-password";
     private static final java.nio.file.Path KEYSTORE = createKeystore();
 

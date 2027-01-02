@@ -6,6 +6,7 @@ import sys
 import time
 
 from config import settings
+from worker_status import publish_worker_status
 
 logger = logging.getLogger("main")
 
@@ -21,6 +22,38 @@ async def wait_for_job_or_watchdog(process_task: asyncio.Task, watchdog_task: as
     if process_task in done:
         return await process_task
     return await watchdog_task
+
+
+async def publish_liveness(worker) -> None:
+    while worker.running:
+        if worker.session_invalid:
+            worker._LIVENESS_FILE.unlink(missing_ok=True)
+            await worker._redis_ops.safe_set("worker:session_invalid", "1", ex=60)
+        else:
+            worker._LIVENESS_FILE.touch()
+        await publish_worker_status(worker.control_redis, worker.router, worker.telegram_client, worker.session_invalid)
+        await asyncio.sleep(10)
+
+async def check_queue_memory(worker) -> None:
+    if worker.control_redis is None:
+        return
+    try:
+        stats = await worker.control_redis.info("memory")
+        used = int(stats.get("used_memory", 0))
+        limit = int(stats.get("maxmemory", 0))
+        if limit > 0 and used >= limit * 0.8:
+            logger.warning("Redis queue memory pressure: %d of %d bytes", used, limit)
+    except Exception:
+        logger.debug("Could not read Redis memory usage", exc_info=True)
+
+async def renew_waiting_leases(worker, *, interval: float = 60) -> None:
+    while worker.running:
+        await asyncio.sleep(interval)
+        try:
+            await worker.queue_consumer.renew_waiting_export_leases()
+        except Exception:
+            logger.warning("Could not renew queued export leases", exc_info=True)
+        await check_queue_memory(worker)
 
 
 class _ReadyLoop:
@@ -133,8 +166,8 @@ class _ReadyLoop:
         if worker.message_cache and worker.message_cache.enabled and worker.control_redis:
             worker._cache_stats_task = asyncio.create_task(worker._cache_stats_loop())
         background = [
-            asyncio.create_task(worker._publish_liveness(), name="worker-liveness"),
-            asyncio.create_task(worker._renew_waiting_leases(), name="queued-export-leases"),
+            asyncio.create_task(publish_liveness(worker), name="worker-liveness"),
+            asyncio.create_task(renew_waiting_leases(worker), name="queued-export-leases"),
             asyncio.create_task(worker._review_recovery_queue(), name="recovery-review"),
             asyncio.create_task(worker._retry_scheduled_acks(), name="scheduled-ack-retry"),
             asyncio.create_task(worker._retire_scheduled_deliveries(), name="scheduled-retirement"),

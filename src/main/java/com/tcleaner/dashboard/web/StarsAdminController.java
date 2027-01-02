@@ -169,7 +169,7 @@ public class StarsAdminController {
         requireOwner(principal);
         pageArgs(page, size);
         long credits = prepaidCredits();
-        String reserve = reserveUsd(credits);
+        boolean paidPlans = hasPaidPlans();
         var summary = db.queryForObject("""
                 SELECT (SELECT paused FROM recap_sales WHERE id=1) AS paused,
                        (SELECT COALESCE(SUM(price),0) FROM recap_orders WHERE charge IS NOT NULL)
@@ -194,8 +194,8 @@ public class StarsAdminController {
                 """ + PENDING_PAYMENTS, (rs, row) -> new Summary(missing.isEmpty(), rs.getBoolean("paused"),
                 rs.getLong("gross"), rs.getLong("returned"), rs.getLong("gross") - rs.getLong("returned"),
                 rs.getLong("subscriptions"), rs.getLong("active"), rs.getLong("refunds"),
-                rs.getLong("paid"), rs.getLong("free"), reserve, credits,
-                USD_PER_CREDIT.toPlainString(), rs.getLong("pending"), hasPaidPlans(), missing));
+                rs.getLong("paid"), rs.getLong("free"), reserveUsd(credits), credits,
+                USD_PER_CREDIT.toPlainString(), rs.getLong("pending"), paidPlans, missing));
         String username = usernameExpression("recap_orders.owner");
         var args = new ArrayList<Object>();
         String where = conditions(filter, "username", true, args);

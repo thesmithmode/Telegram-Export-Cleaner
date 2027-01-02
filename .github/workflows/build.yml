@@ -101,7 +101,10 @@ jobs:
           sudo systemctl stop nginx.service
           source ops/production-compose.sh
           if ! deployment_compose_version_supported "$(docker compose version --short)"; then
-            sudo apt-get install -y docker-compose-plugin
+            sudo apt-get install -y docker-compose-v2
+            export DOCKER_CONFIG="$(mktemp -d)"
+            mkdir -p "$DOCKER_CONFIG/cli-plugins"
+            ln -s /usr/libexec/docker/cli-plugins/docker-compose "$DOCKER_CONFIG/cli-plugins/docker-compose"
             deployment_compose_version_supported "$(docker compose version --short)"
           fi
           redis-server --version | grep -Eq 'v=7[.]'
@@ -272,7 +275,10 @@ jobs:
           redis-server --version | grep -Eq 'v=7[.]'
           source ops/production-compose.sh
           if ! deployment_compose_version_supported "$(docker compose version --short)"; then
-            sudo apt-get install -y docker-compose-plugin
+            sudo apt-get install -y docker-compose-v2
+            export DOCKER_CONFIG="$(mktemp -d)"
+            mkdir -p "$DOCKER_CONFIG/cli-plugins"
+            ln -s /usr/libexec/docker/cli-plugins/docker-compose "$DOCKER_CONFIG/cli-plugins/docker-compose"
             deployment_compose_version_supported "$(docker compose version --short)"
           fi
           docker pull python:3.11-slim

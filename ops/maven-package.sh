@@ -2,7 +2,7 @@
 # Retry Central throttling after Maven's own retries, only before tests start.
 set -euo pipefail
 maven_is_transient_central_error() {
-    grep -Eq '^\[ERROR\].*Could not transfer artifact .* from/to central .*status code: (429|502|503|504)\b' "$1"
+    grep -Eq '^\[ERROR\].*Could not transfer artifact .* from/to central .*(status code: |HTTP Status: )(429|502|503|504)\b' "$1"
 }
 
 maven_package() {

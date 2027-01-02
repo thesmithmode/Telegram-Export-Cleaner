@@ -22,7 +22,7 @@ from models import ExportRequest
 from account_router import ACCOUNT_STATUS_KEYS, AccountRouter
 from pyrogram_client import TelegramClient
 from queue_consumer import QueueConsumer
-from worker_loop import run_ready_loop
+from worker_loop import check_queue_memory, main_loop_backoff, publish_liveness, renew_waiting_leases, run_ready_loop
 from .redis_fixture import redis_client
 
 
@@ -115,7 +115,7 @@ async def test_main_loop_resets_counter_on_success(monkeypatch, redis_client, tm
 
 
 def test_main_loop_uses_exponential_backoff():
-    assert [main_module._main_loop_backoff(n) for n in range(1, 8)] == [2, 4, 8, 16, 32, 60, 60]
+    assert [main_loop_backoff(n) for n in range(1, 8)] == [2, 4, 8, 16, 32, 60, 60]
 
 
 async def _staged_worker(redis_client, tmp_path, *task_ids):
@@ -241,7 +241,7 @@ async def test_worker_liveness_tracks_session_state(tmp_path, invalid, redis_cli
     worker._LIVENESS_FILE = heartbeat
     if invalid:
         heartbeat.touch()
-    task = asyncio.create_task(worker._publish_liveness())
+    task = asyncio.create_task(publish_liveness(worker))
     try:
         async with asyncio.timeout(3):
             while heartbeat.exists() == invalid or (invalid and not await redis_client.exists("worker:status:snapshot")):
@@ -305,7 +305,7 @@ async def test_dashboard_heartbeat_is_fresh_read_only_and_anonymous(
 
     initial = await redis_client.mget(*ACCOUNT_STATUS_KEYS)
     started = time.monotonic()
-    task = asyncio.create_task(worker._publish_liveness())
+    task = asyncio.create_task(publish_liveness(worker))
     try:
         async with asyncio.timeout(3):
             while not (value := await redis_client.get("worker:status:snapshot")):
@@ -402,7 +402,7 @@ async def test_queued_lease_renewal_survives_redis_disconnect(caplog, redis_clie
 
     redis_client.commands.clear()
     async with redis_client.disconnected():
-        task = asyncio.create_task(worker._renew_waiting_leases(interval=0.25))
+        task = asyncio.create_task(renew_waiting_leases(worker, interval=0.25))
         try:
             await asyncio.wait_for(wait_for_failure(), timeout=10)
             assert not task.done()
@@ -494,18 +494,18 @@ async def test_job_deadline_finishes_an_accepted_cancellation(monkeypatch, redis
 @pytest.mark.asyncio
 async def test_worker_reports_redis_pressure_without_treating_noeviction_as_failure(caplog, redis_client):
     worker = ExportWorker()
-    await worker._check_queue_memory()
+    await check_queue_memory(worker)
     worker.control_redis = redis_client
     await redis_client.config_set("maxmemory-policy", "noeviction")
-    await worker._check_queue_memory()
+    await check_queue_memory(worker)
     assert "Redis queue memory pressure" not in caplog.text
     used = (await redis_client.info("memory"))["used_memory"]
     await redis_client.config_set("maxmemory", used * 11 // 10)
-    await worker._check_queue_memory()
+    await check_queue_memory(worker)
     assert "Redis queue memory pressure" in caplog.text
     redis_client.commands.clear()
     async with redis_client.disconnected():
-        await worker._check_queue_memory()
+        await check_queue_memory(worker)
     assert redis_client.only_command("INFO") == ("memory",)
 
 

@@ -1,6 +1,5 @@
 package com.tcleaner.api;
 
-import com.tcleaner.bot.BotExportStatusNotifier;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -16,31 +15,8 @@ import static org.assertj.core.api.Assertions.assertThat;
         properties = {"server.address=127.0.0.1", "telegram.bot.token=", "api.key=test-api-key",
                 "spring.data.redis.host=${TEC_TEST_REDIS_HOST}", "spring.data.redis.port=${TEC_TEST_REDIS_PORT}",
                 "spring.data.redis.database=13"})
-@org.springframework.context.annotation.Import(WorkerBotControllerTest.Notifications.class)
+@org.springframework.context.annotation.Import(com.tcleaner.bot.WorkerNotifications.class)
 class WorkerBotControllerTest {
-    @org.springframework.boot.test.context.TestConfiguration(proxyBeanMethods = false)
-    static class Notifications {
-        @org.springframework.context.annotation.Bean(destroyMethod = "close")
-        java.net.ServerSocket telegramEndpoint() throws java.io.IOException {
-            var socket = new java.net.ServerSocket(0, 2, java.net.InetAddress.getByName("127.0.0.1"));
-            socket.setSoTimeout(8000);
-            return socket;
-        }
-
-        @org.springframework.context.annotation.Bean
-        BotExportStatusNotifier notifier(java.net.ServerSocket socket, com.tcleaner.bot.ExportJobProducer producer,
-                                        com.tcleaner.bot.BotI18n i18n,
-                                        com.tcleaner.dashboard.service.ingestion.BotUserUpserter users,
-                                        org.springframework.data.redis.core.StringRedisTemplate redis) {
-            var sdk = new org.telegram.telegrambots.client.okhttp.OkHttpTelegramClient(
-                    new okhttp3.OkHttpClient.Builder().retryOnConnectionFailure(false)
-                            .callTimeout(java.time.Duration.ofSeconds(5)).build(), "123456:LOCAL_TEST",
-                    new org.telegram.telegrambots.meta.TelegramUrl("http", "127.0.0.1", socket.getLocalPort(), false));
-            var messenger = new com.tcleaner.bot.BotMessenger(sdk, "123456:LOCAL_TEST", redis);
-            return new BotExportStatusNotifier(producer, messenger, i18n, users);
-        }
-    }
-
     @Value("${local.server.port}") private int port;
     @org.springframework.beans.factory.annotation.Autowired java.net.ServerSocket socket;
     @org.springframework.beans.factory.annotation.Autowired com.tcleaner.bot.BotI18n i18n;

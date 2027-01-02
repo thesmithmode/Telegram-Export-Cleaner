@@ -270,7 +270,8 @@ class SubscriptionConfirmationIntegrationTest {
         var sub = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null);
         sub.setLastConfirmAt(Instant.now().minusSeconds(31L * 24 * 3600));
         subscriptionRepo.saveAndFlush(sub);
-        Instant previousConfirmation = sub.getLastConfirmAt();
+        entityManager.clear();
+        Instant previousConfirmation = subscriptionRepo.findById(sub.getId()).orElseThrow().getLastConfirmAt();
         var snapshot = List.of(sub);
         var i18n = new BotI18n(new com.tcleaner.bot.BotI18nConfig().botMessageSource());
         var http = new okhttp3.OkHttpClient();

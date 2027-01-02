@@ -118,7 +118,7 @@ class ExportJobProducerQueueIntegrationTest extends ExportJobProducerRedisFixtur
         redis.opsForList().rightPush(queueName, "payload");
         assertThat(producer.getActiveExport(userId)).isEqualTo(task);
         redis.delete(queueName);
-        redis.opsForList().rightPush(queueName + "_express", "payload", "other");
+        redis.opsForList().rightPushAll(queueName + "_express", "payload", "other");
         assertThat(producer.getActiveExport(userId)).isEqualTo(task);
         redis.delete(queueName + "_express");
         redis.opsForList().rightPush(queueName + "_processing", "payload");

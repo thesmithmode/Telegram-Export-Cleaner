@@ -454,7 +454,7 @@ final class IdempotencyHttpHarness implements AutoCloseable {
             if (ownsMaintenance && maintenanceOwner.equals(redis.opsForValue().get("tg:maintenance_until"))) {
                 redis.delete("tg:maintenance_until");
             }
-            if (aclUser != null) acl("DELUSER", aclUser);
+            if (aclUser != null) com.tcleaner.RedisTestAcl.deleteUser(aclUser);
         } finally {
             if (filterFactory != adminFactory) filterFactory.destroy();
             adminFactory.destroy();

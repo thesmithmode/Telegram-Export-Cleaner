@@ -210,7 +210,7 @@ class ExportJobProducerRedisIntegrationTest extends ExportJobProducerRedisFixtur
                 deniedFactory.destroy();
             }
         } finally {
-            redis.execute((RedisCallback<Object>) connection -> connection.execute("ACL", bytes("DELUSER"), bytes(username)));
+            com.tcleaner.RedisTestAcl.deleteUser(username);
         }
     }
 
@@ -332,7 +332,7 @@ class ExportJobProducerRedisIntegrationTest extends ExportJobProducerRedisFixtur
                 deniedFactory.destroy();
             }
         } finally {
-            redis.execute((RedisCallback<Object>) connection -> connection.execute("ACL", bytes("DELUSER"), bytes(username)));
+            com.tcleaner.RedisTestAcl.deleteUser(username);
         }
     }
 

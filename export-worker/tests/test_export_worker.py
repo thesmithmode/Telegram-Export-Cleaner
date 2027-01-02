@@ -19,6 +19,7 @@ from models import ExportRequest, ExportedMessage
 from pyrogram_client import ExportCancelled
 from queue_consumer import QueueConsumer
 from redis_ops import RedisKeys
+from worker_loop import publish_liveness, renew_waiting_leases
 
 def _make_mock_java_client():
     client = AsyncMock()
@@ -1132,6 +1133,15 @@ async def test_recovery_review_scan_notifies_without_chat_and_advances_offset(re
     finally:
         await worker.java_client.aclose()
 
+async def _wait_for_recovery_sleep(redis_client, task):
+    async with asyncio.timeout(2):
+        while not any(cmd[0] == "LRANGE" for cmd in redis_client.commands):
+            await asyncio.sleep(0.001)
+        while task.get_coro().cr_await is None or getattr(
+            task.get_coro().cr_await, "cr_code", None) is not asyncio.sleep.__code__:
+            await asyncio.sleep(0.001)
+
+
 @pytest.mark.asyncio
 async def test_recovery_review_scan_redis_failure_returns_and_loop_sleeps(redis_client, caplog):
     from java_client import JavaBotClient
@@ -1154,12 +1164,7 @@ async def test_recovery_review_scan_redis_failure_returns_and_loop_sleeps(redis_
             redis_client.commands.clear()
             task = asyncio.create_task(worker._review_recovery_queue())
             try:
-                async with asyncio.timeout(2):
-                    while not any(cmd[0] == "LRANGE" for cmd in redis_client.commands):
-                        await asyncio.sleep(0.001)
-                    while task.get_coro().cr_await is None or getattr(
-                        task.get_coro().cr_await, "cr_code", None) is not asyncio.sleep.__code__:
-                        await asyncio.sleep(0.001)
+                await _wait_for_recovery_sleep(redis_client, task)
                 sleep = task.get_coro().cr_await
                 assert sleep.cr_frame.f_locals["delay"] == 60
                 assert len([cmd for cmd in redis_client.commands if cmd[0] == "LRANGE"]) == 1
@@ -1179,7 +1184,7 @@ async def test_liveness_and_waiting_lease_background_loops(tmp_path, redis_clien
     worker._LIVENESS_FILE = tmp_path / "liveness"
     worker.running = True
     worker.session_invalid = False
-    liveness = asyncio.create_task(worker._publish_liveness())
+    liveness = asyncio.create_task(publish_liveness(worker))
     try:
         async with asyncio.timeout(2):
             while not worker._LIVENESS_FILE.exists():
@@ -1190,7 +1195,7 @@ async def test_liveness_and_waiting_lease_background_loops(tmp_path, redis_clien
         await asyncio.gather(liveness, return_exceptions=True)
 
     worker.session_invalid = True
-    liveness = asyncio.create_task(worker._publish_liveness())
+    liveness = asyncio.create_task(publish_liveness(worker))
     try:
         async with asyncio.timeout(2):
             while await redis_client.get("worker:session_invalid") != "1":
@@ -1204,7 +1209,7 @@ async def test_liveness_and_waiting_lease_background_loops(tmp_path, redis_clien
     job = ExportRequest(task_id="waiting-lease", user_id=42, chat_id=100)
     await redis_client.rpush(worker.queue_consumer.queue_name, job.model_dump_json())
     await redis_client.set(RedisKeys.active_export(job.user_id), job.task_id, ex=30)
-    leases = asyncio.create_task(worker._renew_waiting_leases(interval=0.01))
+    leases = asyncio.create_task(renew_waiting_leases(worker, interval=0.01))
     try:
         async with asyncio.timeout(2):
             while await redis_client.ttl(RedisKeys.active_export(job.user_id)) <= 30:
@@ -1216,7 +1221,7 @@ async def test_liveness_and_waiting_lease_background_loops(tmp_path, redis_clien
 
     async with redis_client.disconnected():
         caplog.clear()
-        leases = asyncio.create_task(worker._renew_waiting_leases(interval=0.01))
+        leases = asyncio.create_task(renew_waiting_leases(worker, interval=0.01))
         try:
             async with asyncio.timeout(2):
                 while "Could not renew queued export leases" not in caplog.text:

@@ -110,7 +110,7 @@ class TelegramOwnerSessionHttpTest {
                     .endsWith("/dashboard/login?error=invalid");
             assertThat(session.isValid()).isFalse();
             assertThat(response.headers().allValues("Set-Cookie"))
-                    .anyMatch(cookie -> cookie.startsWith("tg_uid=") && cookie.contains("Max-Age=0"));
+                    .anyMatch(cookie -> cookie.startsWith("tg_uid=") && TelegramLoginFixture.deletesCookie(cookie));
         } finally {
             if (session != null && session.isValid()) session.expire();
             if (initialSession != null && initialSession.isValid()) initialSession.expire();
